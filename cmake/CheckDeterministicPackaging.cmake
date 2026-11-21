@@ -324,7 +324,14 @@ if(NOT FSIM_SOURCE_ONLY)
     message(FATAL_ERROR "binary package exceeds 10000 entries")
   endif()
   foreach(FSIM_RELATIVE IN LISTS FSIM_BINARY_FILES)
-    if(FSIM_RELATIVE MATCHES "(^|/)\\.fsim(/|$)")
+    # The precompiled standard libraries (std/ieee per VHDL edition, uvm per
+    # UVM release) are managed library stores built at fsim build time and
+    # shipped read-only: share/fsim/lib/<cache>/<edition>/.fsim/libraries/
+    # <library>/{library.sqlite3,*.fsimobj}. Any other .fsim entry is
+    # generated workspace state.
+    if(FSIM_RELATIVE MATCHES "(^|/)\\.fsim(/|$)"
+       AND NOT FSIM_RELATIVE MATCHES
+         "^share/fsim/lib/[^/]+/(vhdl-[0-9]+|systemverilog/uvm-[^/]+)/\\.fsim/libraries/[A-Za-z0-9_]+/(library\\.sqlite3|[^/]+\\.fsimobj)$")
       message(FATAL_ERROR "binary package contains generated workspace state: ${FSIM_RELATIVE}")
     endif()
     if(IS_SYMLINK "${FSIM_ROOT}/${FSIM_RELATIVE}")
