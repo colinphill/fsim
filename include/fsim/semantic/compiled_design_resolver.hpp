@@ -609,6 +609,14 @@ public:
     [[nodiscard]] bool vhdl_package_member_visible(
         const vhdl::Unit& lookup_unit, const vhdl::Unit& package,
         std::string_view member) const;
+    /// The VHDL units (ids, table order, each once) for which
+    /// vhdl_package_member_visible(lookup_unit, unit, m) can be true for some
+    /// member m: STD.STANDARD, the package of a package body lookup_unit,
+    /// and every unit a use clause `L.P.X` / `P.X` of lookup_unit or its
+    /// primary unit names (through referenced contexts, as that predicate
+    /// visits them). A superset: callers re-apply the predicate (BD2 E1).
+    [[nodiscard]] std::vector<UnitId> vhdl_use_clause_package_units(
+        const vhdl::Unit& lookup_unit) const;
 
     /// Return whether a simple library name is directly visible at a VHDL
     /// use site through the implicit STD/WORK libraries, an explicit library
@@ -821,9 +829,6 @@ private:
     std::span<const CompiledBindingFrame> binding_frames_;
     const BoundaryFallback* boundary_fallback_ { };
     mutable std::vector<ExpressionId> resolving_expression_names_;
-    mutable std::optional<
-        std::unordered_map<std::uint32_t, std::vector<const sv::Statement*>>>
-        import_statements_;
 };
 
 } // namespace fsim::semantic

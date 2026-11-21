@@ -1388,10 +1388,11 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_access_expression(
                 const auto type = specialized_hir_unit_->find_type(type_id);
                 const auto& semantic_types
                     = specialized_hir_unit_->design().semantics.types();
-                const auto semantic_type = std::ranges::find(
-                    semantic_types, type_id, &semantic::Type::id);
+                // BD2 E1 R2: the model's type table is dense (find_by_id).
+                const auto* semantic_type
+                    = semantic::find_by_id(semantic_types, type_id);
                 if (!type || type->vhdl == nullptr
-                    || semantic_type == semantic_types.end()) {
+                    || semantic_type == nullptr) {
                     return std::nullopt;
                 }
                 const auto& definition = *type->vhdl;
@@ -1541,8 +1542,40 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_access_expression(
             }
         }
         const semantic::vhdl::TypeDefinition* selected = nullptr;
-        for (const auto& stored :
-            specialized_hir_unit_->design().vhdl_hir.types()) {
+        // BD2 E1 R2d: the old walk visited every stored type and judged its
+        // specialized-view record (find_type). A record is an access type
+        // when the stored one is (hub) or when the specialization's overlay
+        // replaces it by one: candidates = access positions of the design
+        // UNION the stored positions of the overlay's own types, sorted into
+        // table order; the old form check and base-type predicate then run
+        // unchanged.
+        std::vector<std::uint32_t> access_candidates;
+        {
+            const auto& design_types
+                = specialized_hir_unit_->design().vhdl_hir.types();
+            const auto stored_access
+                = specialized_hir_unit_->design().vhdl_types_of_form(
+                    semantic::vhdl::TypeForm::access);
+            access_candidates.assign(stored_access.begin(), stored_access.end());
+            for (const auto& replacement :
+                specialized_hir_unit_->vhdl_types()) {
+                const auto* stored_record
+                    = specialized_hir_unit_->design().vhdl_hir.find_type(
+                        replacement.id);
+                if (stored_record != nullptr) {
+                    access_candidates.push_back(static_cast<std::uint32_t>(
+                        stored_record - design_types.data()));
+                }
+            }
+            std::ranges::sort(access_candidates);
+            access_candidates.erase(
+                std::unique(access_candidates.begin(), access_candidates.end()),
+                access_candidates.end());
+        }
+        for (const auto stored_position : access_candidates) {
+            const auto& stored
+                = specialized_hir_unit_->design().vhdl_hir.types()
+                    [stored_position];
             const auto candidate = specialized_hir_unit_->find_type(
                 stored.id);
             if (!candidate || candidate->vhdl == nullptr
@@ -2118,15 +2151,29 @@ bool Lowerer::is_hir_vhdl_access_deallocation(
     }
     const auto statement = specialized_hir_unit_->find_statement(
         statement_id);
-    return statement && statement->vhdl != nullptr
-        && statement->vhdl->kind
-            == semantic::vhdl::StatementKind::procedure_call
-        && equal_ignoring_ascii_case(
-            statement->vhdl->procedure.canonical.empty()
-                ? statement->vhdl->procedure.spelling
-                : statement->vhdl->procedure.canonical,
-            "deallocate")
-        && statement->vhdl->procedure_arguments.size() == 1U;
+    if (!statement || statement->vhdl == nullptr
+        || statement->vhdl->kind
+            != semantic::vhdl::StatementKind::procedure_call
+        || statement->vhdl->procedure_arguments.size() != 1U) {
+        return false;
+    }
+    // The implicit DEALLOCATE of an access type (IEEE 1076-2019 5.4.3) is
+    // stored on the call of an analyzed unit.
+    if (statement->vhdl->predefined_operation
+        != semantic::vhdl::PredefinedOperation::none) {
+        return statement->vhdl->predefined_operation
+            == semantic::vhdl::PredefinedOperation::deallocate;
+    }
+    if (statement->vhdl->resolved_procedure) {
+        return false;
+    }
+    // A call the typing did not decide (a generic access type, BD2 E4) and
+    // a unit analysis did not type (BD2 E6) read the spelling.
+    return equal_ignoring_ascii_case(
+        statement->vhdl->procedure.canonical.empty()
+            ? statement->vhdl->procedure.spelling
+            : statement->vhdl->procedure.canonical,
+        "deallocate");
 }
 
 bool Lowerer::is_hir_vhdl_access_assignment(

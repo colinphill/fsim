@@ -687,7 +687,10 @@ namespace codec_detail {
                 && value <= semantic::vhdl::AnalysisExemption::generic_type;
         } else if constexpr (std::same_as<T, semantic::vhdl::AnchoredSlot>) {
             return value >= semantic::vhdl::AnchoredSlot::expression_resolved_declaration
-                && value <= semantic::vhdl::AnchoredSlot::instance_port_formal_selected;
+                && value <= semantic::vhdl::AnchoredSlot::last;
+        } else if constexpr (std::same_as<T, semantic::vhdl::ConstructKind>) {
+            return value >= semantic::vhdl::ConstructKind::none
+                && value <= semantic::vhdl::ConstructKind::last;
         } else if constexpr (std::same_as<T, support::VhdlStandardPackageForm>) {
             return value >= support::VhdlStandardPackageForm::none
                 && value <= support::VhdlStandardPackageForm::projection;

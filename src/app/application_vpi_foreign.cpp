@@ -2012,10 +2012,8 @@ private:
         const bool generate_scope = false)
     {
         const auto& design = simulation_.design_ir();
-        const auto occurrence = std::ranges::find(design.processes(), running,
-            &semantic::design::ProcessOccurrence::runtime_index);
-        if (occurrence == design.processes().end()
-            || !occurrence->source_process) {
+        const auto* const occurrence = process_occurrence(running);
+        if (occurrence == nullptr || !occurrence->source_process) {
             return std::nullopt;
         }
         const auto& specialization = design.specializations().at(
@@ -2279,9 +2277,8 @@ private:
         const runtime::simir::ProcessId running)
     {
         const auto& design = simulation_.design_ir();
-        const auto occurrence = std::ranges::find(design.processes(), running,
-            &semantic::design::ProcessOccurrence::runtime_index);
-        if (occurrence == design.processes().end()) {
+        const auto* const occurrence = process_occurrence(running);
+        if (occurrence == nullptr) {
             return std::nullopt;
         }
         const auto& specialization = design.specializations().at(
@@ -2563,11 +2560,8 @@ private:
         if (!module || !module->type || !module->type->semantic_unit_id) {
             return nullptr;
         }
-        const auto& units = simulation_.systemverilog_hir().units();
-        const auto unit = std::ranges::find(units,
-            semantic::UnitId::from_index(*module->type->semantic_unit_id),
-            &semantic::sv::Unit::id);
-        return unit == units.end() ? nullptr : &*unit;
+        return simulation_.systemverilog_hir().find_unit(
+            semantic::UnitId::from_index(*module->type->semantic_unit_id));
     }
 
     [[nodiscard]] const semantic::sv::ConcurrentAssertion* concurrent_assertion(
@@ -2780,27 +2774,41 @@ private:
             const auto* const origin = span(declared->source);
             // The process of the directive: the one with the assertion's
             // name that starts where it does, else the first of that name.
-            auto process = std::ranges::find_if(hir.processes(),
-                [&](const semantic::sv::Process& candidate) {
-                    const auto* const at = span(candidate.source);
-                    return candidate.concurrent_assertion
-                        && candidate.name == declared->name && at != nullptr
-                        && origin != nullptr
-                        && at->begin.offset == origin->begin.offset;
-                });
-            if (process == hir.processes().end()) {
-                process = std::ranges::find_if(hir.processes(),
-                    [&](const semantic::sv::Process& candidate) {
-                        return candidate.concurrent_assertion
-                            && candidate.name == declared->name;
-                    });
-            }
-            if (process != hir.processes().end()) {
-                std::unordered_map<std::uint32_t, const semantic::sv::Statement*>
-                    statements;
-                for (const auto& statement : hir.statements()) {
-                    statements.emplace(statement.id.value(), &statement);
+            if (!fail_expression_maps_built_) {
+                fail_expression_maps_built_ = true;
+                for (const auto& candidate : hir.processes()) {
+                    if (candidate.concurrent_assertion) {
+                        assertion_processes_by_name_[candidate.name]
+                            .push_back(&candidate);
+                    }
                 }
+                for (const auto& candidate : hir.expressions()) {
+                    if (const auto* const at = span(candidate.source)) {
+                        expressions_by_begin_
+                            [(static_cast<std::uint64_t>(at->begin.line) << 32U)
+                                | at->begin.column]
+                                .push_back(&candidate);
+                    }
+                }
+            }
+            const semantic::sv::Process* process { };
+            if (const auto named = assertion_processes_by_name_.find(declared->name);
+                named != assertion_processes_by_name_.end()) {
+                for (const auto* const candidate : named->second) {
+                    const auto* const at = span(candidate->source);
+                    if (at != nullptr && origin != nullptr
+                        && at->begin.offset == origin->begin.offset) {
+                        process = candidate;
+                        break;
+                    }
+                }
+                if (process == nullptr)
+                    process = named->second.front();
+            }
+            if (process != nullptr) {
+                const auto statement_at = [&](const semantic::StatementId id) {
+                    return hir.find_statement(id);
+                };
                 std::unordered_set<std::uint32_t> seen;
                 const semantic::sv::Expression* best { };
                 std::uint64_t best_width { };
@@ -2836,11 +2844,11 @@ private:
                       };
                 const std::function<void(semantic::StatementId)> visit_statement
                     = [&](const semantic::StatementId id) {
-                          const auto at = statements.find(id.value());
-                          if (at == statements.end()) {
+                          const auto* const at = statement_at(id);
+                          if (at == nullptr) {
                               return;
                           }
-                          const auto& statement = *at->second;
+                          const auto& statement = *at;
                           for (const auto& expression : { statement.target,
                                    statement.value, statement.condition }) {
                               if (expression) {
@@ -2882,32 +2890,29 @@ private:
                 // elaboration folded or moved), the expressions written in the
                 // directive are searched, then those of the unit (a named
                 // property is declared outside the directive).
-                if (best == nullptr && origin != nullptr) {
-                    for (const auto& expression : hir.expressions()) {
-                        const auto* const at = span(expression.source);
-                        if (at == nullptr || at->begin.line != line
-                            || at->begin.column != column
-                            || at->begin.offset < origin->begin.offset
+                const auto begun_here = expressions_by_begin_.find(
+                    (static_cast<std::uint64_t>(line) << 32U) | column);
+                if (best == nullptr && origin != nullptr
+                    && begun_here != expressions_by_begin_.end()) {
+                    for (const auto* const expression : begun_here->second) {
+                        const auto* const at = span(expression->source);
+                        if (at->begin.offset < origin->begin.offset
                             || at->end.offset > origin->end.offset) {
                             continue;
                         }
                         const auto width = at->end.offset - at->begin.offset;
                         if (best == nullptr || width > best_width) {
-                            best = &expression;
+                            best = expression;
                             best_width = width;
                         }
                     }
                 }
-                if (best == nullptr) {
-                    for (const auto& expression : hir.expressions()) {
-                        const auto* const at = span(expression.source);
-                        if (at == nullptr || at->begin.line != line
-                            || at->begin.column != column) {
-                            continue;
-                        }
+                if (best == nullptr && begun_here != expressions_by_begin_.end()) {
+                    for (const auto* const expression : begun_here->second) {
+                        const auto* const at = span(expression->source);
                         const auto width = at->end.offset - at->begin.offset;
                         if (best == nullptr || width > best_width) {
-                            best = &expression;
+                            best = expression;
                             best_width = width;
                         }
                     }
@@ -9686,11 +9691,8 @@ private:
         if (!instance.type || !instance.type->semantic_unit_id) {
             return nullptr;
         }
-        const auto& units = simulation_.systemverilog_hir().units();
-        const auto unit = std::ranges::find(units,
-            semantic::UnitId::from_index(*instance.type->semantic_unit_id),
-            &semantic::sv::Unit::id);
-        return unit == units.end() ? nullptr : &*unit;
+        return simulation_.systemverilog_hir().find_unit(
+            semantic::UnitId::from_index(*instance.type->semantic_unit_id));
     }
 
     [[nodiscard]] std::optional<ClockingView> clocking_view(
@@ -9865,10 +9867,8 @@ private:
         }
         const auto definition = virtual_interface_definition(variable);
         const auto block = name.substr(dot + 1U);
-        for (const auto& unit : simulation_.systemverilog_hir().units()) {
-            if (unit.name != definition) {
-                continue;
-            }
+        if (const auto* const unit_found = sv_unit_named(definition)) {
+            const auto& unit = *unit_found;
             if (std::ranges::none_of(unit.clocking_blocks,
                     [&](const auto& declared) { return declared.name == block; })) {
                 return 0U;
@@ -10011,19 +10011,11 @@ private:
             return std::nullopt;
         }
         const auto& hir = simulation_.systemverilog_hir();
-        const auto& scopes = simulation_.semantics().scopes();
         const auto unit
             = semantic::UnitId::from_index(*instance->type->semantic_unit_id);
-        for (const auto& declaration : hir.declarations()) {
-            if (declaration.form
-                    != semantic::sv::DeclarationForm::nettype_declaration
-                || declaration.name != object->name
-                || !declaration.declared_type || !declaration.scope.valid()
-                || declaration.scope.value() >= scopes.size()
-                || scopes[declaration.scope.value()].unit != unit) {
-                continue;
-            }
-            if (const auto* type = hir.find_type(*declaration.declared_type)) {
+        if (const auto* const declaration
+            = nettype_declaration(unit.value(), object->name)) {
+            if (const auto* type = hir.find_type(*declaration->declared_type)) {
                 return NettypeView { type, object->parent };
             }
         }
@@ -10522,28 +10514,24 @@ private:
                 const auto& hir = simulation_.systemverilog_hir();
                 std::optional<semantic::DeclarationId> bound;
                 std::string bound_instance;
-                const auto callee = std::ranges::find_if(
-                    specialization->vpi_callees,
-                    [&](const elaboration::VpiCalleeInfo& recorded) {
-                        return recorded.statement == statement
-                            && recorded.id == id;
-                    });
-                if (callee != specialization->vpi_callees.end()
-                    && callee->dpi.valid()) {
+                const auto* const callee = vpi_callee_at(
+                    specialization->vpi_callees, statement, id);
+                if (callee != nullptr && callee->dpi.valid()) {
                     return dpi_import_object(*owner, callee->dpi);
                 }
-                if (callee != specialization->vpi_callees.end()) {
+                if (callee != nullptr) {
                     bound = callee->declaration;
                     bound_instance = callee->instance;
                 } else if (statement) {
-                    if (const auto* const record = semantic::find_by_id(
-                            hir.statements(),
+                    if (const auto* const record = hir.find_statement(
                             semantic::StatementId::from_index(id))) {
                         bound = record->task.selected;
                     }
-                } else if (const auto* const record = semantic::find_by_id(
-                               hir.expressions(),
-                               semantic::ExpressionId::from_index(id));
+                } else if (const auto* const record = id
+                                   >= semantic::sv::interned_constant_base
+                               ? nullptr
+                               : hir.find_expression(
+                                   semantic::ExpressionId::from_index(id));
                            record != nullptr && record->referenced_name) {
                     bound = record->referenced_name->selected;
                 }
@@ -10564,12 +10552,11 @@ private:
                 }
                 // A callable the instance's module declares (37.38): one
                 // made directly in the unit's scope.
-                const auto& units = simulation_.systemverilog_hir().units();
-                const auto unit = std::ranges::find(units,
-                    semantic::UnitId::from_index(
-                        *instance.value->type->semantic_unit_id),
-                    &semantic::sv::Unit::id);
-                if (unit == units.end() || declaration->scope != unit->scope) {
+                const auto* const unit
+                    = simulation_.systemverilog_hir().find_unit(
+                        semantic::UnitId::from_index(
+                            *instance.value->type->semantic_unit_id));
+                if (unit == nullptr || declaration->scope != unit->scope) {
                     return 0U;
                 }
                 const auto member = registry_.find_child(
@@ -13175,10 +13162,8 @@ private:
             return 0U;
         }
         const auto& design = simulation_.design_ir();
-        const auto occurrence = std::ranges::find(design.processes(),
-            frame.design_process,
-            &semantic::design::ProcessOccurrence::runtime_index);
-        if (occurrence == design.processes().end()) {
+        const auto* const occurrence = process_occurrence(frame.design_process);
+        if (occurrence == nullptr) {
             return 0U;
         }
         const auto& specialization = design.specializations().at(
@@ -13213,12 +13198,10 @@ private:
             return 0U;
         }
         // A callable the instance's module declares (37.38).
-        const auto& units = simulation_.systemverilog_hir().units();
-        const auto unit = std::ranges::find(units,
+        const auto* const unit = simulation_.systemverilog_hir().find_unit(
             semantic::UnitId::from_index(
-                *instance.value->type->semantic_unit_id),
-            &semantic::sv::Unit::id);
-        if (unit == units.end() || declaration->scope != unit->scope) {
+                *instance.value->type->semantic_unit_id));
+        if (unit == nullptr || declaration->scope != unit->scope) {
             return 0U;
         }
         const auto member
@@ -14614,10 +14597,8 @@ private:
         }
         std::vector<fsim_vpi_handle_v1> continuous;
         for (const auto& [driver, running] : drivers) {
-            const auto occurrence
-                = std::ranges::find(design.processes(), running,
-                    &semantic::design::ProcessOccurrence::runtime_index);
-            if (occurrence != design.processes().end()
+            const auto* const occurrence = process_occurrence(running);
+            if (occurrence != nullptr
                 && occurrence->specialization.value() == specialization
                 && !occurrence->source_process
                 && !primitive_drivers.contains(running)) {
@@ -14668,10 +14649,8 @@ private:
                 fsim_vpi_handle_v1 found { };
                 std::size_t candidates { };
                 for (const auto& [driver, running] : drivers) {
-                    const auto occurrence
-                        = std::ranges::find(design.processes(), running,
-                            &semantic::design::ProcessOccurrence::runtime_index);
-                    if (span && occurrence != design.processes().end()
+                    const auto* const occurrence = process_occurrence(running);
+                    if (span && occurrence != nullptr
                         && occurrence->source
                         && *occurrence->source == *span
                         && occurrence->name.starts_with(scope_prefix)) {
@@ -15073,10 +15052,9 @@ private:
                 if (type.dpi_index < hir.dpi_declarations().size()) {
                     declaration = &hir.dpi_declarations()[type.dpi_index];
                 }
-            } else if (const auto unit = std::ranges::find(hir.units(),
-                           semantic::UnitId::from_index(type.dpi_unit),
-                           &semantic::sv::Unit::id);
-                unit != hir.units().end()
+            } else if (const auto* const unit = hir.find_unit(
+                           semantic::UnitId::from_index(type.dpi_unit));
+                unit != nullptr
                 && type.dpi_index < unit->dpi_declarations.size()) {
                 declaration = &unit->dpi_declarations[type.dpi_index];
             }
@@ -15092,10 +15070,9 @@ private:
             return found == list.end() ? nullptr : &*found;
         };
         if (owner.type && owner.type->semantic_unit_id) {
-            const auto unit = std::ranges::find(hir.units(),
-                semantic::UnitId::from_index(*owner.type->semantic_unit_id),
-                &semantic::sv::Unit::id);
-            if (unit != hir.units().end()) {
+            const auto* const unit = hir.find_unit(
+                semantic::UnitId::from_index(*owner.type->semantic_unit_id));
+            if (unit != nullptr) {
                 if (const auto* const declaration
                     = find_declaration(unit->dpi_declarations)) {
                     return import_of(
@@ -15103,8 +15080,15 @@ private:
                 }
             }
         }
-        const auto* const declaration
-            = find_declaration(hir.dpi_declarations());
+        if (!dpi_by_origin_built_) {
+            dpi_by_origin_built_ = true;
+            for (const auto& listed : hir.dpi_declarations())
+                dpi_by_origin_.try_emplace(listed.origin.value(), &listed);
+        }
+        const auto* const declaration = [&]() -> const semantic::sv::DpiDeclaration* {
+            const auto found = dpi_by_origin_.find(origin.value());
+            return found == dpi_by_origin_.end() ? nullptr : found->second;
+        }();
         if (declaration == nullptr
             || declaration->owner_kind
                 != semantic::sv::DpiOwnerKind::compilation_unit) {
@@ -15135,9 +15119,8 @@ private:
         // unit is an object of that package (37.10): not a local of a task
         // or block of it, and not a member of a module or interface.
         const auto& hir = simulation_.systemverilog_hir();
-        const auto owner_unit = std::ranges::find(
-            hir.units(), unit, &semantic::sv::Unit::id);
-        if (owner_unit == hir.units().end()
+        const auto* const owner_unit = hir.find_unit(unit);
+        if (owner_unit == nullptr
             || (owner_unit->kind != semantic::sv::UnitKind::package
                 && owner_unit->kind
                     != semantic::sv::UnitKind::compilation_unit)
@@ -24060,6 +24043,102 @@ private:
     std::uint64_t frame_hook_ { };
     std::unordered_set<runtime::simir::ProcessId> thread_sources_;
     bool thread_sources_built_ { };
+    // Gate BD2 E1: lookup maps over the finished tables of the simulation
+    // (made on first use; first match in table order wins).
+    mutable std::unordered_map<std::uint32_t,
+        const semantic::design::ProcessOccurrence*> process_by_runtime_index_;
+    mutable bool process_by_runtime_index_built_ { };
+    // The occurrence of the running process `running`, or null.
+    [[nodiscard]] const semantic::design::ProcessOccurrence*
+    process_occurrence(const runtime::simir::ProcessId running) const
+    {
+        if (!process_by_runtime_index_built_) {
+            process_by_runtime_index_built_ = true;
+            for (const auto& candidate : simulation_.design_ir().processes()) {
+                process_by_runtime_index_.try_emplace(
+                    candidate.runtime_index, &candidate);
+            }
+        }
+        const auto found = process_by_runtime_index_.find(running);
+        return found == process_by_runtime_index_.end() ? nullptr
+                                                        : found->second;
+    }
+    mutable std::unordered_map<std::string_view,
+        const semantic::sv::Unit*> sv_unit_by_name_;
+    mutable bool sv_unit_by_name_built_ { };
+    // The first HIR unit named `name`, or null.
+    [[nodiscard]] const semantic::sv::Unit* sv_unit_named(
+        const std::string_view name) const
+    {
+        if (!sv_unit_by_name_built_) {
+            sv_unit_by_name_built_ = true;
+            for (const auto& unit : simulation_.systemverilog_hir().units())
+                sv_unit_by_name_.try_emplace(unit.name, &unit);
+        }
+        const auto found = sv_unit_by_name_.find(name);
+        return found == sv_unit_by_name_.end() ? nullptr : found->second;
+    }
+    // The first nettype declaration of each (semantic unit, name).
+    mutable std::map<std::pair<std::uint32_t, std::string_view>,
+        const semantic::sv::Declaration*> nettype_by_unit_name_;
+    mutable bool nettype_by_unit_name_built_ { };
+    [[nodiscard]] const semantic::sv::Declaration* nettype_declaration(
+        const std::uint32_t unit, const std::string_view name) const
+    {
+        if (!nettype_by_unit_name_built_) {
+            nettype_by_unit_name_built_ = true;
+            const auto& scopes = simulation_.semantics().scopes();
+            for (const auto& declaration :
+                simulation_.systemverilog_hir().declarations()) {
+                if (declaration.form
+                        != semantic::sv::DeclarationForm::nettype_declaration
+                    || !declaration.declared_type || !declaration.scope.valid()
+                    || declaration.scope.value() >= scopes.size()) {
+                    continue;
+                }
+                nettype_by_unit_name_.try_emplace(
+                    std::pair<std::uint32_t, std::string_view> {
+                        scopes[declaration.scope.value()].unit.value(),
+                        declaration.name },
+                    &declaration);
+            }
+        }
+        const auto found = nettype_by_unit_name_.find(
+            std::pair<std::uint32_t, std::string_view> { unit, name });
+        return found == nettype_by_unit_name_.end() ? nullptr : found->second;
+    }
+    // The call a callee record of a specialization names, by (statement, id).
+    mutable std::map<std::tuple<const void*, bool, std::uint32_t>,
+        const elaboration::VpiCalleeInfo*> vpi_callee_by_site_;
+    mutable std::set<const void*> vpi_callee_sites_built_;
+    [[nodiscard]] const elaboration::VpiCalleeInfo* vpi_callee_at(
+        const std::vector<elaboration::VpiCalleeInfo>& callees,
+        const bool statement, const std::uint32_t id) const
+    {
+        if (vpi_callee_sites_built_.insert(&callees).second) {
+            for (const auto& recorded : callees) {
+                vpi_callee_by_site_.try_emplace(
+                    std::tuple<const void*, bool, std::uint32_t> {
+                        &callees, recorded.statement,
+                        recorded.id },
+                    &recorded);
+            }
+        }
+        const auto found = vpi_callee_by_site_.find(
+            std::tuple<const void*, bool, std::uint32_t> { &callees, statement, id });
+        return found == vpi_callee_by_site_.end() ? nullptr : found->second;
+    }
+    // Concurrent-assertion HIR processes by name, and HIR expressions by where
+    // they begin (line, column), in table order.
+    mutable std::unordered_map<std::string_view,
+        std::vector<const semantic::sv::Process*>> assertion_processes_by_name_;
+    mutable std::unordered_map<std::uint64_t,
+        std::vector<const semantic::sv::Expression*>> expressions_by_begin_;
+    mutable bool fail_expression_maps_built_ { };
+    // The first compilation-unit-level DPI declaration of each origin.
+    mutable std::unordered_map<std::uint32_t,
+        const semantic::sv::DpiDeclaration*> dpi_by_origin_;
+    mutable bool dpi_by_origin_built_ { };
     // A force or release a process executed, waiting for the next safe
     // point.
     struct ForceEvent {

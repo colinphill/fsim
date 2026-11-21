@@ -6,12 +6,18 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 
 void run_compiled_design_tests();
+int run_verify_lookup_guard();
 
-int main() {
+int main(int argc, char** argv) {
     using namespace fsim::semantic;
+
+    if (argc > 1 && std::string_view { argv[1] } == "--verify-lookup-guard") {
+        return run_verify_lookup_guard();
+    }
 
     Model model;
     const auto source = model.intern_source_file(

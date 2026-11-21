@@ -6,6 +6,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 
 namespace fsim::app {
@@ -39,56 +40,96 @@ namespace {
         return std::nullopt;
     }
 
-    [[nodiscard]] const semantic::sv::Unit* find_unit(
-        const semantic::sv::Hir& hir, const std::string_view identity,
-        const semantic::sv::UnitKind kind)
-    {
-        const semantic::sv::Unit* result = nullptr;
-        for (const auto& unit : hir.units()) {
-            if (unit.kind != kind || unit_identity(unit) != identity)
-                continue;
-            if (result != nullptr)
-                return nullptr;
-            result = &unit;
-        }
-        return result;
-    }
-
-    [[nodiscard]] const semantic::sv::ClassDeclaration* find_class(
-        const semantic::sv::Hir& hir, const std::string_view identity)
-    {
-        const semantic::sv::ClassDeclaration* result = nullptr;
-        for (const auto& declaration : hir.classes()) {
-            if (declaration.canonical_identity != identity)
-                continue;
-            if (result != nullptr)
-                return nullptr;
-            result = &declaration;
-        }
-        return result;
-    }
-
     struct AssertionOwner {
         const semantic::sv::Unit* unit { };
         const semantic::sv::ConcurrentAssertion* assertion { };
     };
 
-    [[nodiscard]] AssertionOwner find_assertion(
-        const semantic::sv::Hir& hir, const std::string_view identity)
-    {
-        AssertionOwner result;
-        for (const auto& unit : hir.units()) {
-            for (const auto& assertion : unit.concurrent_assertions) {
-                const auto candidate = unit_identity(unit) + "." + assertion.name;
-                if (candidate != identity)
-                    continue;
-                if (result.assertion != nullptr)
-                    return { };
-                result = { &unit, &assertion };
+    // BD2 E1 R2: the HIR's units (by kind and identity), classes (by
+    // canonical identity) and concurrent assertions (by owner identity),
+    // each with the number of records sharing the key, built once per
+    // application (an owner is unique only when exactly one record has it).
+    class OwnerIndex {
+    public:
+        explicit OwnerIndex(const semantic::sv::Hir& hir)
+        {
+            for (const auto& unit : hir.units()) {
+                note(units_, unit_key(unit.kind, unit_identity(unit)), &unit);
+                for (const auto& assertion : unit.concurrent_assertions) {
+                    auto& slot = assertions_[unit_identity(unit) + "." + assertion.name];
+                    if (++slot.count == 1U)
+                        slot.owner = { &unit, &assertion };
+                }
             }
+            for (const auto& declaration : hir.classes())
+                note(classes_, declaration.canonical_identity, &declaration);
         }
-        return result;
-    }
+
+        [[nodiscard]] const semantic::sv::Unit* find_unit(
+            const std::string_view identity,
+            const semantic::sv::UnitKind kind) const
+        {
+            return unique(units_, unit_key(kind, identity));
+        }
+
+        [[nodiscard]] const semantic::sv::ClassDeclaration* find_class(
+            const std::string_view identity) const
+        {
+            return unique(classes_, std::string { identity });
+        }
+
+        [[nodiscard]] AssertionOwner find_assertion(
+            const std::string_view identity) const
+        {
+            const auto found = assertions_.find(std::string { identity });
+            return found == assertions_.end() || found->second.count != 1U
+                ? AssertionOwner { }
+                : found->second.owner;
+        }
+
+    private:
+        template <typename Record>
+        struct Slot {
+            const Record* record { };
+            std::size_t count { };
+        };
+        struct AssertionSlot {
+            AssertionOwner owner;
+            std::size_t count { };
+        };
+
+        static std::string unit_key(
+            const semantic::sv::UnitKind kind, const std::string_view identity)
+        {
+            return std::to_string(static_cast<unsigned>(kind)) + ':'
+                + std::string { identity };
+        }
+
+        template <typename Record>
+        static void note(std::unordered_map<std::string, Slot<Record>>& table,
+            std::string key, const Record* record)
+        {
+            auto& slot = table[std::move(key)];
+            if (++slot.count == 1U)
+                slot.record = record;
+        }
+
+        template <typename Record>
+        static const Record* unique(
+            const std::unordered_map<std::string, Slot<Record>>& table,
+            const std::string& key)
+        {
+            const auto found = table.find(key);
+            return found == table.end() || found->second.count != 1U
+                ? nullptr
+                : found->second.record;
+        }
+
+        std::unordered_map<std::string, Slot<semantic::sv::Unit>> units_;
+        std::unordered_map<std::string, Slot<semantic::sv::ClassDeclaration>>
+            classes_;
+        std::unordered_map<std::string, AssertionSlot> assertions_;
+    };
 
     [[nodiscard]] SdfMixedSystemVerilogRegion assertion_region(
         const semantic::sv::AssertionRegion region)
@@ -136,7 +177,7 @@ namespace {
         return binding.event_region == SdfMixedSystemVerilogRegion::Active;
     }
 
-    [[nodiscard]] bool resolve_owner(const semantic::sv::Hir& hir,
+    [[nodiscard]] bool resolve_owner(const OwnerIndex& owners,
         const SdfMixedSystemVerilogBinding& binding,
         SdfMixedSystemVerilogEndpoint& endpoint)
     {
@@ -144,10 +185,10 @@ namespace {
         endpoint.evaluation_region = binding.event_region;
         endpoint.action_region = binding.event_region;
         if (const auto kind = unit_kind(binding.owner_kind))
-            return find_unit(hir, binding.owner_identity, *kind) != nullptr;
+            return owners.find_unit(binding.owner_identity, *kind) != nullptr;
         if (binding.owner_kind == SdfMixedSystemVerilogOwnerKind::Class)
-            return find_class(hir, binding.owner_identity) != nullptr;
-        const auto owner = find_assertion(hir, binding.owner_identity);
+            return owners.find_class(binding.owner_identity) != nullptr;
+        const auto owner = owners.find_assertion(binding.owner_identity);
         if (owner.assertion == nullptr)
             return false;
         endpoint.sampling_region
@@ -242,6 +283,7 @@ SdfMixedSystemVerilogResult apply_sdf_mixed_systemverilog(
     }
 
     std::vector<SdfMixedSystemVerilogEndpoint> endpoints;
+    const OwnerIndex owner_index { hir };
     std::set<std::string> owners;
     std::size_t identity_bytes { };
     for (const auto& binding : bindings) {
@@ -271,7 +313,7 @@ SdfMixedSystemVerilogResult apply_sdf_mixed_systemverilog(
         endpoint.source = binding.source;
         if (!systemverilog_signal_profile(*boundary, binding)
             || !expected_region(binding)
-            || !resolve_owner(hir, binding, endpoint)) {
+            || !resolve_owner(owner_index, binding, endpoint)) {
             diagnose(result.diagnostics, "FSIM-SDF-MIXED-SYSTEMVERILOG-003",
                 "mixed SystemVerilog endpoint widens its signal, changes its event region, or lacks matching HIR ownership",
                 binding.source);

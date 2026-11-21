@@ -1499,10 +1499,12 @@ bool Lowerer::reject_hir_lowering(std::string reason)
 
 std::optional<Lowerer::LoopControlContext> Lowerer::lower_hir_loop_body(
     const std::string_view label,
-    const std::span<const semantic::StatementId> statements)
+    const std::span<const semantic::StatementId> statements,
+    const std::optional<semantic::StatementId> statement)
 {
     LoopControlContext loop;
     loop.label = std::string { label };
+    loop.statement = statement;
     loop_controls_.push_back(std::move(loop));
     if (!lower_hir_statements(statements)) {
         loop_controls_.pop_back();
@@ -2647,15 +2649,16 @@ bool Lowerer::lower_hir_force_release(
                         return false;
                     }
                     const auto& placed = *instance->systemverilog;
-                    const auto child = std::ranges::find_if(
-                        design.systemverilog_units(),
-                        [&](const semantic::sv::Unit& candidate) {
-                            return candidate.name
-                                == simple_name_of(placed.target.spelling);
-                        });
-                    if (child == design.systemverilog_units().end()) {
+                    // BD2 E1 R2: the first unit (table order) of that name.
+                    const auto child_positions
+                        = design.systemverilog_units_named(
+                            simple_name_of(placed.target.spelling));
+                    if (child_positions.empty()) {
                         return false;
                     }
+                    const auto child
+                        = design.systemverilog_units().begin()
+                        + child_positions.front();
                     // The resolved associations include `.*` and `.name`
                     // connections (23.3.2).
                     const auto associations
@@ -3144,12 +3147,11 @@ Lowerer::hir_named_clocking_event(
     // The clocking blocks of the unit declaring the statement:
     // an interface task called through a virtual interface
     // keeps its own (IEEE 1800-2017 25.9).
-    const auto& scopes
-        = specialized_hir_unit_->design().semantics.scopes();
-    const auto scope_record = std::ranges::find(
-        scopes, scope, &semantic::Scope::id);
+    // BD2 E1 R2: scope ids are dense: find_scope is the id match.
+    const auto* scope_record
+        = specialized_hir_unit_->design().find_scope(scope);
     const auto selected = specialized_hir_unit_->design()
-        .find_unit(scope_record != scopes.end()
+        .find_unit(scope_record != nullptr
                 ? scope_record->unit
                 : specialized_hir_unit_->unit());
     if (!selected || selected->systemverilog == nullptr) {
@@ -3388,11 +3390,15 @@ Lowerer::hir_named_clocking_event(
                   << interface_type->interface_type << " flag=" << use_flag
                   << '\n';
     }
-    for (const auto& unit :
-        specialized_hir_unit_->design().systemverilog_units()) {
-        if (!interface_unit || unit.id != *interface_unit) {
-            continue;
+    // BD2 E1 R2: the (first) unit with the interface's id; every path of the
+    // old loop body returned.
+    if (interface_unit) {
+        const auto interface_view
+            = specialized_hir_unit_->design().find_unit(*interface_unit);
+        if (!interface_view || interface_view->systemverilog == nullptr) {
+            return std::nullopt;
         }
+        const auto& unit = *interface_view->systemverilog;
         const auto interface_block = std::ranges::find(
             unit.clocking_blocks,
             std::string_view { name }.substr(separator + 1U),
@@ -4590,7 +4596,10 @@ bool Lowerer::lower_hir_statement_unsuspended(
 
     const auto lower_loop_control = [&, this](
                                         const std::string_view label,
-                                        const bool is_break) {
+                                        const bool is_break,
+                                        const std::optional<
+                                            semantic::StatementId> target
+                                        = std::nullopt) {
         if (loop_controls_.empty()) {
             report(
                 "FSIM-ELAB-078",
@@ -4601,7 +4610,23 @@ bool Lowerer::lower_hir_statement_unsuspended(
             return true;
         }
         auto context = std::prev(loop_controls_.end());
-        if (!label.empty()) {
+        if (target) {
+            // The loop name analysis stored for the statement (10.11,
+            // 10.12): the loop its label names, else the innermost one.
+            const auto found = std::ranges::find(
+                loop_controls_.rbegin(), loop_controls_.rend(), target,
+                &LoopControlContext::statement);
+            if (found == loop_controls_.rend()) {
+                report(
+                    "FSIM-ELAB-080",
+                    "loop-control target loop is not enclosing",
+                    span);
+                return true;
+            }
+            context = std::prev(found.base());
+        } else if (!label.empty()) {
+            // BD2 E6: only units that are not analyzed have no stored
+            // loop target; the label text is their only denotation.
             const auto found = std::ranges::find(
                 loop_controls_.rbegin(), loop_controls_.rend(),
                 label, &LoopControlContext::label);
@@ -5308,20 +5333,35 @@ bool Lowerer::lower_hir_statement_unsuspended(
                 return false;
             }
             // No expression of the body names a subprogram.
-            for (const auto& stored : design.vhdl_hir.expressions()) {
-                if (!stored.referenced_name || !within_body(stored.scope)) {
-                    continue;
+            // BD2 E1 R2: the expressions whose scope is the body scope or
+            // one of its descendants (hub scope_children + expressions per
+            // scope); the verdict does not depend on visiting order.
+            std::vector<semantic::ScopeId> pending { body_scope };
+            while (!pending.empty()) {
+                const auto current_scope = pending.back();
+                pending.pop_back();
+                for (const auto position :
+                    design.vhdl_expressions_in_scope(current_scope)) {
+                    const auto& stored = design.vhdl_hir.expressions()[position];
+                    if (!stored.referenced_name || !within_body(stored.scope)) {
+                        continue;
+                    }
+                    const auto& name = *stored.referenced_name;
+                    const auto callable
+                        = [&](const semantic::DeclarationId named) {
+                              const auto declaration
+                                  = specialized_hir_unit_->find_declaration(
+                                      named);
+                              return declaration && declaration->vhdl != nullptr
+                                  && declaration->vhdl->callable.has_value();
+                          };
+                    if ((name.selected && callable(*name.selected))
+                        || std::ranges::any_of(name.overloads, callable)) {
+                        return false;
+                    }
                 }
-                const auto& name = *stored.referenced_name;
-                const auto callable = [&](const semantic::DeclarationId named) {
-                    const auto declaration
-                        = specialized_hir_unit_->find_declaration(named);
-                    return declaration && declaration->vhdl != nullptr
-                        && declaration->vhdl->callable.has_value();
-                };
-                if ((name.selected && callable(*name.selected))
-                    || std::ranges::any_of(name.overloads, callable)) {
-                    return false;
+                for (const auto child : design.scope_children(current_scope)) {
+                    pending.push_back(child);
                 }
             }
             return true;
@@ -5676,9 +5716,20 @@ bool Lowerer::lower_hir_statement_unsuspended(
                         // (IEEE 1076-2019 16.7).
                         set({ }, support::StandardDeclaration::none,
                             semantic::vhdl::ValueDomain::logic9, 1U);
-                        for (const auto& declaration :
-                            specialized_hir_unit_->design()
-                                .vhdl_hir.declarations()) {
+                        // BD2 E1 R2: the native-identity index (stamped
+                        // declarations, table order) + the old predicate.
+                        for (const auto declaration_id :
+                            semantic::vhdl_native_declarations(
+                                specialized_hir_unit_->design(),
+                                semantic::VhdlNativePackage::ieee_std_logic_1164,
+                                semantic::VhdlNativeName::std_logic)) {
+                            const auto* declaration_record
+                                = specialized_hir_unit_->design()
+                                      .vhdl_hir.find_declaration(declaration_id);
+                            if (declaration_record == nullptr) {
+                                continue;
+                            }
+                            const auto& declaration = *declaration_record;
                             if (!declaration.declared_type
                                 || !semantic::vhdl_native_is(declaration,
                                     semantic::VhdlNativePackage::
@@ -17673,16 +17724,12 @@ bool Lowerer::lower_hir_statement_unsuspended(
                                     = resolver.resolve_vhdl_named_type(
                                         "std.standard.bit_vector",
                                         selector_scope);
-                                const auto selector_scope_record
-                                    = std::ranges::find(
-                                        specialized_hir_unit_->design()
-                                            .semantics.scopes(),
-                                        selector_scope,
-                                        &semantic::Scope::id);
+                                // BD2 E1 R2: scope ids are dense.
+                                const auto* selector_scope_record
+                                    = specialized_hir_unit_->design()
+                                          .find_scope(selector_scope);
                                 const auto selector_unit
-                                    = selector_scope_record
-                                            != specialized_hir_unit_->design()
-                                                   .semantics.scopes().end()
+                                    = selector_scope_record != nullptr
                                         ? specialized_hir_unit_->design()
                                               .find_unit(
                                                   selector_scope_record->unit)
@@ -20616,7 +20663,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                         UnknownBranchPolicy::when_false });
                     const auto body = static_cast<InstructionIndex>(
                         process_.operations.size());
-                    auto body_control = lower_hir_loop_body(label, statements);
+                    auto body_control = lower_hir_loop_body(label, statements, statement_id);
                     if (!body_control) {
                         restore_scope();
                         return false;
@@ -20711,7 +20758,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                         active, 0U, 0U, UnknownBranchPolicy::when_false });
                     const auto body = static_cast<InstructionIndex>(
                         process_.operations.size());
-                    auto body_control = lower_hir_loop_body(label, statements);
+                    auto body_control = lower_hir_loop_body(label, statements, statement_id);
                     if (!body_control) {
                         restore_scope();
                         return false;
@@ -20775,7 +20822,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                         *active, 0U, 0U, UnknownBranchPolicy::when_false });
                     const auto body = static_cast<InstructionIndex>(
                         process_.operations.size());
-                    auto body_control = lower_hir_loop_body(label, statements);
+                    auto body_control = lower_hir_loop_body(label, statements, statement_id);
                     if (!body_control) {
                         restore_scope();
                         return false;
@@ -20845,7 +20892,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                 process_.operations.size());
             if (statement->systemverilog != nullptr
                 && statement->systemverilog->loop_post_test) {
-                auto body_control = lower_hir_loop_body(label, statements);
+                auto body_control = lower_hir_loop_body(label, statements, statement_id);
                 if (!body_control) {
                     restore_scope();
                     return false;
@@ -20897,7 +20944,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                 *active, 0U, 0U, unknown_policy });
             const auto body = static_cast<InstructionIndex>(
                 process_.operations.size());
-            auto body_control = lower_hir_loop_body(label, statements);
+            auto body_control = lower_hir_loop_body(label, statements, statement_id);
             if (!body_control) {
                 restore_scope();
                 return false;
@@ -21714,6 +21761,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                 process_.operations.size());
             LoopControlContext loop;
             loop.label = label;
+            loop.statement = statement_id;
             loop_controls_.push_back(std::move(loop));
             if (!lower_hir_statements(statements)) {
                 loop_controls_.pop_back();
@@ -21953,6 +22001,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                         process_.operations.size());
                     LoopControlContext loop;
                     loop.label = label;
+                    loop.statement = statement_id;
                     loop_controls_.push_back(std::move(loop));
                     if (!lower_hir_statements(statements)) {
                         loop_controls_.pop_back();
@@ -22093,6 +22142,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                         process_.operations.size());
                     LoopControlContext loop;
                     loop.label = label;
+                    loop.statement = statement_id;
                     loop_controls_.push_back(std::move(loop));
                     if (!lower_hir_statements(statements)) {
                         loop_controls_.pop_back();
@@ -22190,6 +22240,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
         }
         LoopControlContext loop;
         loop.label = label;
+        loop.statement = statement_id;
         loop_controls_.push_back(std::move(loop));
         std::optional<RegisterId> vhdl_loop_parameter;
         std::optional<std::int64_t> vhdl_loop_initial;
@@ -27286,9 +27337,11 @@ bool Lowerer::lower_hir_statement_unsuspended(
     case semantic::vhdl::StatementKind::loop:
         return lower_loop(input.loop_label);
     case semantic::vhdl::StatementKind::exit_loop:
-        return lower_loop_control(input.loop_control_label, true);
+        return lower_loop_control(
+            input.loop_control_label, true, input.loop_target);
     case semantic::vhdl::StatementKind::next_loop:
-        return lower_loop_control(input.loop_control_label, false);
+        return lower_loop_control(
+            input.loop_control_label, false, input.loop_target);
     case semantic::vhdl::StatementKind::block:
         return lower_block(input.label, false);
     case semantic::vhdl::StatementKind::assertion:
@@ -28681,9 +28734,12 @@ void Lowerer::materialize_hir_procedural_continuous_assignments()
             read_only_container_objects_,
             diagnostics_);
         driver_lowerer.set_specialized_hir_unit(specialized_hir_unit_);
-        driver_lowerer.set_systemverilog_interface_handles(
+        driver_lowerer.set_systemverilog_interface_tables(
             systemverilog_interface_handles_, systemverilog_interface_types_,
-            systemverilog_instance_units_, systemverilog_interface_exports_);
+            systemverilog_instance_units_, systemverilog_interface_exports_,
+            nullptr);
+        driver_lowerer.systemverilog_interface_handle_index_
+            = systemverilog_interface_handle_index_;
         driver_lowerer.set_systemverilog_program_owner(
             systemverilog_program_owner_);
         driver_lowerer.vhdl_standard_ = vhdl_standard_;
@@ -29212,7 +29268,10 @@ Lowerer::hir_named_class_property(const std::string_view name,
                     ? 0U : qualifier.rfind("::") + 2U);
             const auto member = name.substr(scoped + 2U);
             std::optional<HirNamedClassProperty> found;
-            for (const auto& candidate : classes) {
+            // BD2 E1 R2: classes of that name (hub, table order); old filter.
+            for (const auto candidate_position : specialized_hir_unit_->design()
+                     .systemverilog_classes_named(class_name)) {
+                const auto& candidate = classes[candidate_position];
                 if (candidate.forward_declaration
                     || candidate.name != class_name) {
                     continue;
@@ -29232,7 +29291,11 @@ Lowerer::hir_named_class_property(const std::string_view name,
         if (!declaration) {
             return std::nullopt;
         }
-        for (const auto& candidate : classes) {
+        // BD2 E1 R2: the classes listing the declaration, table order.
+        for (const auto& holder : specialized_hir_unit_->design()
+                                      .systemverilog_classes_holding_member(
+                                          *declaration)) {
+            const auto& candidate = classes[holder.class_position];
             for (const auto& property : candidate.properties) {
                 if (property.declaration != *declaration) {
                     continue;
@@ -29270,11 +29333,12 @@ Lowerer::hir_named_class_property(const std::string_view name,
     const auto& class_identity
         = object_declaration->systemverilog->type->class_identity;
     const auto member = name.substr(separator + 1U);
-    for (const auto& candidate : classes) {
-        if (semantic::sv::class_declaration_identity(candidate)
-            != class_identity) {
-            continue;
-        }
+    // BD2 E1 R2: the classes whose class_declaration_identity is the
+    // object's class identity (hub index, exact, table order).
+    for (const auto candidate_position :
+        specialized_hir_unit_->design()
+            .systemverilog_classes_with_declaration_identity(class_identity)) {
+        const auto& candidate = classes[candidate_position];
         for (const auto& property : candidate.properties) {
             if (property.name == member) {
                 return describe(property, *object);
@@ -29603,9 +29667,12 @@ void Lowerer::materialize_hir_monitor_drivers()
             read_only_container_objects_,
             diagnostics_);
         driver_lowerer.set_specialized_hir_unit(specialized_hir_unit_);
-        driver_lowerer.set_systemverilog_interface_handles(
+        driver_lowerer.set_systemverilog_interface_tables(
             systemverilog_interface_handles_, systemverilog_interface_types_,
-            systemverilog_instance_units_, systemverilog_interface_exports_);
+            systemverilog_instance_units_, systemverilog_interface_exports_,
+            nullptr);
+        driver_lowerer.systemverilog_interface_handle_index_
+            = systemverilog_interface_handle_index_;
         driver_lowerer.set_systemverilog_program_owner(
             systemverilog_program_owner_);
         driver_lowerer.vhdl_standard_ = vhdl_standard_;

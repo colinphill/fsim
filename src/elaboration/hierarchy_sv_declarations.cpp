@@ -2084,14 +2084,10 @@ bool HierarchyBuilder::materialize_compiled_systemverilog_declaration(
             const auto alias = container_objects.find(
                 declaration.name);
             if (alias != container_objects.end()) {
-                const auto info = std::ranges::find_if(
-                    design_.container_object_info_.rbegin(),
-                    design_.container_object_info_.rend(),
-                    [&](const ContainerObjectInfo& candidate) {
-                        return candidate.id == alias->second;
-                    });
-                if (info
-                    == design_.container_object_info_.rend()) {
+                // BD2 E1 R2: object ids are info-table positions.
+                const auto* const info
+                    = container_object_info_for(alias->second);
+                if (info == nullptr) {
                     report(
                         "FSIM-ELAB-HIR-001",
                         "compiled container port association for '"

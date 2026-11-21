@@ -208,8 +208,15 @@ model `none`; enabled foundation coverage uses
 rejected directly.
 
 The compiled-HIR bundle is schema 14 and embeds semantic schema 9,
-SystemVerilog HIR schema 47, and VHDL HIR schema 27. VHDL HIR schema 27
-adds `Expression::range_direction`: the direction a range or slice node was
+SystemVerilog HIR schema 47, and VHDL HIR schema 28. VHDL HIR schema 28
+adds the structural analysis results of gate BD2 E1: `Name::construct`
+(the labeled or enclosing named construct a name's leading parts denote,
+IEEE 1076-2019 8.3), `Statement::loop_target` (10.11, 10.12),
+`Statement::predefined_operation` (implicit file operations and
+DEALLOCATE, 5.4.3, 5.5.2), the conversion of a formal part
+(`ProcedureAssociation::conversion`, `Association::conversion`, 6.5.7.1)
+and anchored slots for alias targets and formal-part conversions. VHDL HIR
+schema 27 adds `Expression::range_direction`: the direction a range or slice node was
 written with, decided when the HIR is built. VHDL HIR schema 26
 adds `Name::analyzed`: compile-time name analysis resolved the name, and its
 stored selection is the complete result. VHDL HIR schema 25

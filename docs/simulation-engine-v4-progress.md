@@ -138,6 +138,33 @@ per completed phase).
 
 ## 4. Log
 
+### 2026-11-21: Gate BD2 build E1: structural HIR and anchors, scan-free lookups (V8), compile-time loop labels and homographs (sweeps `e1b2v`, frozen `e1b2`)
+
+E1 is the first build of gate BD2. It adds the structural HIR fields the later builds read (construct denotations, loop targets, statement predefined operations, association conversions, the nested formal-subelement marker, alias-target and conversion anchors; VHDL HIR schema 28) and the STANDARD catalog rows the 2019 text has (DIRECTION, FILE_OPEN_STATE, FILE_ORIGIN_KIND, READ_WRITE_MODE, TO_BSTRING aliases). It also carries the V8 fix folded in by the owner after the gate BD push: no lookup over a design-sized table is a linear scan.
+
+**Contents:**
+- **Scan-free lookups:** `CompiledDesign` record positions stay valid across in-place HIR writes (currency = table storage + size + structure generation; a grown table is caught up, a moved or shrunk one re-indexed, never searched); `Hir::find_*` through dense id indexes; every primary whole-table loop over design-sized tables in semantic, elaboration, the static-kernel planner and the app (six worker rounds) answered from an index in `CompiledDesign::LookupIndexContent` (superset index + the old predicate, table order). Writers of key fields report `note_structure_changed`. `FSIM_VERIFY_LOOKUP_INDEXES=1` compares cached indexes with a fresh build after every unreported change and aborts on a difference; `fsim.semantic.verify-lookup-guard` checks that it does.
+- **Analysis:** `exit L` / `next L` naming no enclosing loop = FSIM-VHDL-NAME-001, unlabeled exit/next outside a loop = new FSIM-VHDL-LOOP-001 at compile (10.11/10.12); same-region non-overloadable homographs = FSIM-VHDL-NAME-004 at compile (12.3); a component name with more than one visible candidate after 12.3/12.4 ranking = VHCOMP-002 (no profile pick); formals matched by declaration id, linker formals by interned symbol, structural formal parts (no unmarked single-choice conversion), a user DEALLOCATE is not the implicit one, block/generate labels as actuals rejected by their construct denotation.
+- **Build #1 regressions (fixed in one incremental build):** an unused hub index keyed on a type mark's analysis-stored selection went stale in every design with an access type to a user type (verify-mode abort: 11 ctests, nvc 19, vests 65); the native-path and run-state classification checks; the guard test's `cmake -E env` wrapper.
+
+**Changed results (each accepted by the owner):** loop labels at compile (NAME-001 / LOOP-001); unmatched_overload_top VHCOMP-012 -> BIND-019 and same-region duplicate components removed from tests; d7_duplicate_variable and vests tc2632 = NAME-004 (was ELAB-053); strict matches (formals by id, no unmarked single-choice conversion, user DEALLOCATE, READ/WRITE/FLUSH first-actual heuristic deleted, linker formals by symbol); tests asserting on unreported in-place writes now report them (guard test added); nvc issue494 no longer falsely rejected at elaboration (VHFILE-005), it fails at run time as expected (5.5.2); vests tc1899 adds VHNAME-015; fixtures t35-t47 (t36/t38 rewritten: 'POS needs a type prefix; t42 = FSIM-FE-VHSTD-003); scan-conversion edges (identity-checked find_unit, class parameters through the body scope, extended identifiers case-sensitive per 15.4.3, ordered nested-handle copies, a missing SV modport is an internal error instead of undefined behaviour).
+
+**Verification** (Release, frozen `e1b2`): ctest with `FSIM_VERIFY_LOOKUP_INDEXES=1` -LE uvm 2384/2384, -L uvm green; five corpora in verify mode, 0 aborts:
+
+| Suite | d8gg passed / total | e1b2v passed / total |
+|---|---:|---:|
+| ivtest | 2621 / 2911 | 2621 / 2911 |
+| nvc | 1253 / 1482 | 1253 / 1482 |
+| sv-tests | 1496 / 1497 | 1496 / 1497 |
+| vests | 3660 / 3665 | 3660 / 3665 |
+| vhdl-compliance | 63 / 72 | 63 / 72 |
+
+Diagnostic codes equal d8gg except the three accepted cases above.
+
+**V8 (compile instructions, Release, `ab.py`):** mixed_codec 16.37G (d8g) -> 8.31G (bbg3 3.80G), TOTAL 72.28G -> 59.26G (bbg3 48.20G). Profile of the rest: 20% the per-lookup currency check (compares every table's storage, also for VHDL-only lookups; owner: first item of E2), 17% VhdlResolution (deleted in E6), about 17% the analysis-rule Validator. REGRESSION vs d8g on the SystemVerilog-only cases: codex 6.11G -> 6.59G (+7.9%, wall 0.90 -> 1.00 s; bbg3 6.27G), original 1.28G -> 1.38G (+7.8%); profile: eager builds of every hub index (`build_lookup_indexes` + `build_extended_lookup_indexes`, about 4%) and the currency check (about 2%). E2 acceptance: every V8 case at or below d8g.
+
+**Next (owner 11-21):** E2 starts with the cheaper currency check and a verify-mode shadow of the old whole-table loop at every site converted in E1 (old answer vs new, abort with the site), proven by E2's verify ctest and corpora; then E2's own items (real fixed/float/VITAL/Synopsys sources).
+
 ### 2026-11-21: Gate BD closed: VHDL analysis at compile time (names, types, rules), precompiled standard libraries, SystemVerilog lookup through symbols, gate-run fixes (`0ae0b2ba` .. D8, sweeps `d8gg`, `d8gga`)
 
 Gate BD makes `fsim compile` analyze VHDL: names (12.1-12.4), expression types (9.3, 12.5) and the analysis rules are decided once at compile and stored; elaboration reads the stored results (strict: a missing stored result in an analyzed unit is an internal error) instead of resolving by spelling. The owner extended the plan's 8+1 builds to 11+1 (D2 split into D2, D2-sites-2, D2b; D4 into D4a/D4b) and granted the D8 gate-run builds 11 to 17 (d8a..d8g). Items the gate did not finish are in gate BD2 (owner 11-21: no item is cut to BE, every item lands in its scheduled build E1..E9).

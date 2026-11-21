@@ -26,6 +26,8 @@ struct SourceIdentity {
 
 struct SourceMappingIndex {
     std::vector<library::SourceNameMapping> ordered;
+    // The producer paths of `ordered` by position (BD2 E1 R2b), filled with it.
+    SourcePathIndex producer_paths;
     std::map<std::string, std::string, std::less<>> producers;
     std::set<std::string, std::less<>> logical_names;
     // Projections by input name: source spans repeat a few names, and an
@@ -86,6 +88,8 @@ std::optional<SourceMappingIndex> prepare_source_mappings(
                 support::path_from_utf8(mapping.logical_name)
                     .lexically_normal())
         });
+        result.producer_paths.add(
+            support::path_from_utf8(result.ordered.back().producer_name));
     }
     return result;
 }
@@ -533,16 +537,11 @@ bool relocate_equivalent_embedded_source_names(
         const auto encoded = support::path_to_utf8(embedded);
         auto known = mappings.equivalent_producers.find(encoded);
         if (known == mappings.equivalent_producers.end()) {
-            const auto found = std::ranges::find_if(
-                mappings.ordered, [&](const auto& candidate) {
-                    return same_source_path(embedded,
-                        support::path_from_utf8(candidate.producer_name));
-                });
+            const auto found = mappings.producer_paths.find(embedded);
             known = mappings.equivalent_producers.emplace(encoded,
-                found == mappings.ordered.end()
+                found == SourcePathIndex::npos
                     ? std::nullopt
-                    : std::optional { static_cast<std::size_t>(
-                          found - mappings.ordered.begin()) }).first;
+                    : std::optional { found }).first;
         }
         if (!known->second) {
             continue;
@@ -611,13 +610,9 @@ SourceNameProjection project_uncached_source_name(
         return { mapping->second, true };
     }
     const auto native_name = support::path_from_utf8(name);
-    const auto equivalent = std::ranges::find_if(
-        mappings.ordered, [&](const auto& mapping) {
-            return same_source_path(native_name,
-                support::path_from_utf8(mapping.producer_name));
-        });
-    if (equivalent != mappings.ordered.end()) {
-        return { equivalent->logical_name, true };
+    const auto equivalent = mappings.producer_paths.find(native_name);
+    if (equivalent != SourcePathIndex::npos) {
+        return { mappings.ordered[equivalent].logical_name, true };
     }
     std::string projected { name };
     (void)relocate_embedded_source_names(projected, mappings);

@@ -24,6 +24,17 @@ namespace fsim::semantic {
 [[nodiscard]] const VhdlNativeIntrinsic* vhdl_native_of(
     const vhdl::Declaration& declaration) noexcept;
 
+/// Every declaration of `design` (ids, table order) that is the native
+/// declaration `name` of `package` (indexed, gate BD2 E1).
+[[nodiscard]] inline std::span<const DeclarationId> vhdl_native_declarations(
+    const CompiledDesign& design, const VhdlNativePackage package,
+    const VhdlNativeName name) noexcept
+{
+    return design.vhdl_declarations_with_native_key(
+        (static_cast<std::uint64_t>(package) << 32U)
+        | static_cast<std::uint64_t>(name));
+}
+
 /// Whether `declaration` is the native declaration `name` of `package`
 /// (any kind).
 [[nodiscard]] bool vhdl_native_is(const vhdl::Declaration& declaration,

@@ -31,6 +31,10 @@ namespace systemverilog_hir_detail {
 class SystemVerilogModelSymbols;
 } // namespace systemverilog_hir_detail
 
+/// Lookup maps over the class specializations (gate BD2 E1; defined in the
+/// implementation file).
+struct ClassHirSpecializationMaps;
+
 /// Executes the parser-independent subset of specialized class bodies. The
 /// owning frontend specialization is deliberately absent from this type.
 class SystemVerilogClassHirExecution {
@@ -782,9 +786,20 @@ private:
         semantic::DeclarationId id) const;
     [[nodiscard]] bool is_package_constant(
         semantic::DeclarationId id) const;
-    // Lookup acceleration over hir_, rebuilt whenever its revision changes.
+    // Lookup acceleration over hir_, made current by structure generation and table storage/size.
     struct HirLookupIndex {
-        std::uint64_t revision { };
+        // Currency (gate BD2 E1): the Hir's structure generation and the
+        // storage and size of each table the maps read; a write of a keyed
+        // field reports note_structure_changed, an append changes a size.
+        std::uint64_t structure_generation { };
+        const void* units_data { };
+        const void* classes_data { };
+        const void* declarations_data { };
+        const void* types_data { };
+        std::size_t units_size { };
+        std::size_t classes_size { };
+        std::size_t declarations_size { };
+        std::size_t types_size { };
         // The package units listing each declaration, by declaration id.
         std::unordered_map<std::uint32_t,
             std::vector<const semantic::sv::Unit*>> packages_by_declaration;
@@ -809,6 +824,8 @@ private:
             types_by_enumeration_literal;
     };
     [[nodiscard]] const HirLookupIndex& hir_index() const;
+    // Maps over specializations_ (fixed after construction), made on first use.
+    [[nodiscard]] const ClassHirSpecializationMaps& specialization_index() const;
     // Whether a package in the declaration's own scope lists it.
     [[nodiscard]] bool is_package_member(
         const semantic::sv::Declaration& declaration) const;
@@ -909,6 +926,8 @@ private:
     const semantic::sv::Hir& hir_;
     const semantic::Model* semantics_ { };
     mutable std::optional<HirLookupIndex> hir_index_;
+    mutable std::shared_ptr<const ClassHirSpecializationMaps>
+        specialization_index_;
     // Type names of semantics_ by symbol (made on the first type lookup).
     mutable std::shared_ptr<systemverilog_hir_detail::SystemVerilogModelSymbols>
         model_symbols_;

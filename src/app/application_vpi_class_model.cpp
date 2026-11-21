@@ -167,12 +167,11 @@ std::optional<VpiClassModel::SelectShape> VpiClassModel::leaf_shape(
         if (binding == expression.bindings.end()) {
             return std::nullopt;
         }
-        for (const auto& declaration : hir_.classes()) {
-            const auto property = std::ranges::find(declaration.properties,
-                binding->canonical_identity, &sv::ClassProperty::canonical_identity);
-            if (property != declaration.properties.end()) {
-                return select_shape(property->type);
-            }
+        if (const auto found
+            = property_by_identity_.find(binding->canonical_identity);
+            found != property_by_identity_.end()) {
+            return select_shape(hir_.classes()[found->second.first]
+                                    .properties[found->second.second].type);
         }
         return std::nullopt;
     }
@@ -183,13 +182,12 @@ std::optional<VpiClassModel::SelectShape> VpiClassModel::leaf_shape(
         sv::ConstraintReferenceKind::method, &sv::ConstraintBinding::kind);
     if (expression.kind == Kind::call && method_binding != expression.bindings.end()) {
         const auto binding = method_binding;
-        for (const auto& declaration : hir_.classes()) {
-            const auto method = std::ranges::find(declaration.methods,
-                binding->canonical_identity, &sv::ClassMethod::canonical_identity);
-            if (method == declaration.methods.end()) {
-                continue;
-            }
-            const auto* const callable = hir_.find_declaration(method->declaration);
+        if (const auto found
+            = method_by_identity_.find(binding->canonical_identity);
+            found != method_by_identity_.end()) {
+            const auto& method
+                = hir_.classes()[found->second.first].methods[found->second.second];
+            const auto* const callable = hir_.find_declaration(method.declaration);
             if (callable == nullptr || !callable->callable) {
                 return std::nullopt;
             }
@@ -431,6 +429,25 @@ VpiClassModel::VpiClassModel(const sv::Hir& hir,
     const auto& classes = hir_.classes();
     for (std::size_t index = 0U; index < classes.size(); ++index) {
         identities_.emplace(sv::class_declaration_identity(classes[index]), index);
+        const auto& declaration = classes[index];
+        for (std::size_t member = 0U; member < declaration.properties.size();
+             ++member) {
+            property_by_identity_.try_emplace(
+                declaration.properties[member].canonical_identity,
+                std::pair { index, member });
+        }
+        for (std::size_t member = 0U; member < declaration.methods.size();
+             ++member) {
+            const auto& method = declaration.methods[member];
+            method_by_identity_.try_emplace(
+                method.canonical_identity, std::pair { index, member });
+            method_by_declaration_.try_emplace(
+                method.declaration.value(), std::pair { index, member });
+        }
+        if (declaration.base) {
+            derived_classes_[declaration.base->declaration_identity]
+                .push_back(index);
+        }
     }
     for (std::size_t index = 0U; index < specializations_.size(); ++index) {
         const auto& specialization = specializations_[index];
@@ -808,12 +825,11 @@ semantic::DeclarationId VpiClassModel::method_body_declaration(
     // An extern prototype's body is its out-of-block definition, the method
     // of the same class with the same canonical identity (IEEE 1800-2023
     // 8.24).
-    for (const auto& item : hir_.classes()) {
-        const auto prototype = std::ranges::find(
-            item.methods, declaration, &sv::ClassMethod::declaration);
-        if (prototype == item.methods.end()) {
-            continue;
-        }
+    if (const auto held = method_by_declaration_.find(declaration.value());
+        held != method_by_declaration_.end()) {
+        const auto& item = hir_.classes()[held->second.first];
+        const auto prototype = item.methods.begin()
+            + static_cast<std::ptrdiff_t>(held->second.second);
         if (!prototype->external) {
             return declaration;
         }
@@ -859,14 +875,12 @@ std::optional<sv::ClassMethodKind> VpiClassModel::method_kind(
 fsim_vpi_handle_v1 VpiClassModel::method_object(
     const semantic::DeclarationId declaration)
 {
-    const auto& classes = hir_.classes();
-    for (std::size_t index = 0U; index < classes.size(); ++index) {
-        const auto& methods = classes[index].methods;
-        const auto found = std::ranges::find(
-            methods, declaration, &sv::ClassMethod::declaration);
-        if (found == methods.end()) {
-            continue;
-        }
+    if (const auto held = method_by_declaration_.find(declaration.value());
+        held != method_by_declaration_.end()) {
+        const auto index = held->second.first;
+        const auto& methods = hir_.classes()[index].methods;
+        const auto found = methods.begin()
+            + static_cast<std::ptrdiff_t>(held->second.second);
         // An out-of-block definition is listed at its extern prototype.
         auto listed = found;
         if (found->out_of_block_definition) {
@@ -1548,10 +1562,9 @@ std::optional<std::vector<fsim_vpi_handle_v1>> VpiClassModel::defn_iterate(
     switch (type) {
     // The classes derived directly from this one (37.31 detail 5).
     case vpiDerivedClasses: {
-        const auto& classes = hir_.classes();
-        for (std::size_t index = 0U; index < classes.size(); ++index) {
-            if (classes[index].base
-                && classes[index].base->declaration_identity == identity) {
+        if (const auto listed = derived_classes_.find(identity);
+            listed != derived_classes_.end()) {
+            for (const auto index : listed->second) {
                 if (const auto derived = defn_of(index); derived != 0U) {
                     objects.push_back(derived);
                 }

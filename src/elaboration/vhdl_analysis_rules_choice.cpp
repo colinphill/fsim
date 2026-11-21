@@ -59,8 +59,7 @@ public:
     {
         const auto& table = specialization_.design().vhdl_hir;
         for (const auto position : unit_positions(
-                 &semantic::CompiledVhdlUnitItems::statements,
-                 table.statements().size())) {
+                 &semantic::CompiledVhdlUnitItems::statements)) {
             const auto effective
                 = specialization_.find_statement(table.statements()[position].id);
             if (!effective || effective->vhdl == nullptr) {
@@ -76,8 +75,7 @@ public:
             }
         }
         for (const auto position : unit_positions(
-                 &semantic::CompiledVhdlUnitItems::expressions,
-                 table.expressions().size())) {
+                 &semantic::CompiledVhdlUnitItems::expressions)) {
             const auto effective = specialization_.find_expression(
                 table.expressions()[position].id);
             if (!effective || effective->vhdl == nullptr) {
@@ -115,18 +113,14 @@ private:
     // design-wide HIR tables (the Validator's selection).
     [[nodiscard]] std::vector<std::uint32_t> unit_positions(
         const std::vector<std::uint32_t> semantic::CompiledVhdlUnitItems::*
-            member,
-        const std::size_t size) const
+            member) const
     {
         const auto& design = specialization_.design();
         const auto* entity_items = design.vhdl_unit_items(entity_.id);
         const auto* architecture_items
             = design.vhdl_unit_items(architecture_id_);
         std::vector<std::uint32_t> positions;
-        if (entity_items == nullptr || architecture_items == nullptr) {
-            positions.resize(size);
-            std::iota(positions.begin(), positions.end(), 0U);
-        } else if (entity_.id == architecture_id_) {
+        if (entity_.id == architecture_id_) {
             positions = entity_items->*member;
         } else {
             std::ranges::merge(entity_items->*member,

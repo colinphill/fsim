@@ -14,13 +14,17 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <deque>
 #include <iterator>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
+#include <map>
 #include <set>
 #include <string_view>
 #include <unordered_map>
@@ -526,9 +530,25 @@ struct Diagnostic {
 /// checked at compile time on the unit as analyzed: no generic actuals and
 /// nothing it instantiates is elaborated. A rule whose decision needs a
 /// generic value or an actual is left to elaboration.
+struct VhdlLoweringIndex;
+
+/// The facts about one compiled design that the analysis rules share across
+/// its architectures; one per design, passed to every architecture's check.
+class VhdlAnalysisFacts final {
+public:
+    VhdlAnalysisFacts();
+    ~VhdlAnalysisFacts();
+    VhdlAnalysisFacts(const VhdlAnalysisFacts&) = delete;
+    VhdlAnalysisFacts& operator=(const VhdlAnalysisFacts&) = delete;
+    [[nodiscard]] VhdlLoweringIndex* index() const noexcept;
+
+private:
+    std::unique_ptr<VhdlLoweringIndex> index_;
+};
+
 [[nodiscard]] std::vector<Diagnostic> validate_vhdl_architecture_analysis(
     const semantic::CompiledDesign& compiled,
-    semantic::UnitId architecture);
+    semantic::UnitId architecture, VhdlAnalysisFacts* facts = nullptr);
 
 struct VhdlModeViewElementBinding {
     std::string formal_path;
@@ -669,6 +689,16 @@ public:
     void push_back(SignalInfo&& signal);
     void pop_back();
 
+    /// BD2 E1 R2c: the positions (increasing) of the descriptions whose name
+    /// equals `name` ignoring ASCII case; null when there is none. The index
+    /// catches up on appended descriptions, drops the positions of popped
+    /// ones in O(removed) and starts again after the table is replaced or
+    /// moved. The pointer is valid until the next change of the table.
+    /// Descriptions' names must not change in place (verified when
+    /// FSIM_VERIFY_LOOKUP_INDEXES=1).
+    [[nodiscard]] const std::vector<std::uint32_t>*
+    positions_named_ignoring_case(std::string_view name) const;
+
     /// True once the descriptions are contiguous.
     [[nodiscard]] bool sealed() const noexcept { return sealed_flag_; }
     void seal();
@@ -746,6 +776,39 @@ private:
     std::vector<SignalInfo> sealed_;
     std::size_t size_ { };
     bool sealed_flag_ { };
+
+    // The folded-name index (positions_named_ignoring_case). A copy or move
+    // starts empty; pop_back lowers `floor` to the smallest size reached.
+    struct FoldedNameIndex {
+        FoldedNameIndex() = default;
+        FoldedNameIndex(const FoldedNameIndex&) noexcept { }
+        FoldedNameIndex(FoldedNameIndex&&) noexcept { }
+        FoldedNameIndex& operator=(const FoldedNameIndex&) noexcept
+        {
+            reset();
+            return *this;
+        }
+        FoldedNameIndex& operator=(FoldedNameIndex&&) noexcept
+        {
+            reset();
+            return *this;
+        }
+        ~FoldedNameIndex() = default;
+        void reset() noexcept
+        {
+            std::lock_guard lock { mutex };
+            indexed = 0U;
+            floor = std::numeric_limits<std::size_t>::max();
+            keys.clear();
+            positions.clear();
+        }
+        mutable std::mutex mutex;
+        std::size_t indexed { };
+        std::size_t floor { std::numeric_limits<std::size_t>::max() };
+        std::vector<std::string> keys;
+        std::unordered_map<std::string, std::vector<std::uint32_t>> positions;
+    };
+    mutable FoldedNameIndex folded_names_;
 };
 
 /// Read access to signal descriptions in a table or a contiguous range.
@@ -890,6 +953,314 @@ struct VhdlProtectedObjectInfo {
     std::string nominal_type;
     std::vector<VhdlProtectedMemberInfo> members;
     frontend::SourceSpan declaration_span;
+};
+
+/// The interface-handle table of the hierarchy builder (instance path ->
+/// handle) with a reverse index handle -> paths (gate BD2 E1 R2c). Writers
+/// that go through insert_or_assign / try_emplace of this type are logged;
+/// the index catches up on the log at the next query (values are read then,
+/// so a value written through the returned iterator right after the insert
+/// is seen), rebuilds fully when the table's size disagrees with the index,
+/// holds key pointers and resets on copy/move. The logged key pointers point
+/// at the keys stored inside unordered_map nodes: a node (and so its key
+/// address) stays valid across rehashing and further inserts and dies only
+/// when its entry is erased or the table is destroyed/assigned; erase, clear,
+/// extract, merge and swap are deleted below, and assignment resets the log,
+/// so a logged pointer always names a live entry. Readers keep using the
+/// unordered_map base.
+class SystemVerilogInterfaceHandleMap
+    : public std::unordered_map<std::string, std::uint64_t> {
+public:
+    using Base = std::unordered_map<std::string, std::uint64_t>;
+
+    SystemVerilogInterfaceHandleMap() = default;
+    SystemVerilogInterfaceHandleMap(const SystemVerilogInterfaceHandleMap& other)
+        : Base(other)
+    {
+    }
+    SystemVerilogInterfaceHandleMap(SystemVerilogInterfaceHandleMap&& other)
+        noexcept
+        : Base(std::move(static_cast<Base&>(other)))
+    {
+    }
+    SystemVerilogInterfaceHandleMap& operator=(
+        const SystemVerilogInterfaceHandleMap& other)
+    {
+        Base::operator=(static_cast<const Base&>(other));
+        reset();
+        return *this;
+    }
+    SystemVerilogInterfaceHandleMap& operator=(
+        SystemVerilogInterfaceHandleMap&& other) noexcept
+    {
+        Base::operator=(std::move(static_cast<Base&>(other)));
+        reset();
+        return *this;
+    }
+    ~SystemVerilogInterfaceHandleMap() = default;
+
+    template <typename Key, typename Value>
+    std::pair<iterator, bool> insert_or_assign(Key&& key, Value&& value)
+    {
+        auto result = Base::insert_or_assign(
+            std::forward<Key>(key), std::forward<Value>(value));
+        std::lock_guard lock { mutex_ };
+        log_.push_back(&result.first->first);
+        return result;
+    }
+    template <typename Key, typename... Args>
+    std::pair<iterator, bool> try_emplace(Key&& key, Args&&... args)
+    {
+        auto result = Base::try_emplace(
+            std::forward<Key>(key), std::forward<Args>(args)...);
+        if (result.second) {
+            std::lock_guard lock { mutex_ };
+            log_.push_back(&result.first->first);
+        }
+        return result;
+    }
+
+    // Every other modifier of the base is deleted, so a writer cannot bypass
+    // the log (a value written through an iterator of an inserted entry is
+    // still allowed: the index reads values when it is queried).
+    template <typename... Args>
+    void emplace(Args&&...) = delete;
+    template <typename... Args>
+    void emplace_hint(Args&&...) = delete;
+    template <typename... Args>
+    void insert(Args&&...) = delete;
+    template <typename... Args>
+    void insert_range(Args&&...) = delete;
+    template <typename... Args>
+    void erase(Args&&...) = delete;
+    template <typename... Args>
+    void extract(Args&&...) = delete;
+    template <typename... Args>
+    void merge(Args&&...) = delete;
+    template <typename... Args>
+    void swap(Args&&...) = delete;
+    void clear() = delete;
+    template <typename Key>
+    mapped_type& operator[](Key&&) = delete;
+    template <typename Key>
+    mapped_type& at(Key&&) = delete;
+    template <typename Key>
+    const mapped_type& at(const Key& key) const
+    {
+        return Base::at(key);
+    }
+
+    /// The keys (pointers into this table) whose handle is `handle`.
+    [[nodiscard]] std::vector<const std::string*> paths_with_handle(
+        std::uint64_t handle) const;
+    /// BD2 E1 R2c: the keys (pointers into this table, ascending) that start
+    /// with `prefix`, from an ordered key index kept by the logged writers.
+    [[nodiscard]] std::vector<const std::string*> paths_with_prefix(
+        std::string_view prefix) const;
+
+private:
+    void catch_up_locked() const;
+    struct KeyLess {
+        using is_transparent = void;
+        bool operator()(const std::string* left, const std::string* right) const
+        {
+            return *left < *right;
+        }
+        bool operator()(const std::string* left, std::string_view right) const
+        {
+            return std::string_view { *left } < right;
+        }
+        bool operator()(std::string_view left, const std::string* right) const
+        {
+            return left < std::string_view { *right };
+        }
+    };
+    void reset() noexcept
+    {
+        std::lock_guard lock { mutex_ };
+        log_.clear();
+        indexed_ = 0U;
+        by_handle_.clear();
+        indexed_value_.clear();
+        ordered_keys_.clear();
+    }
+    mutable std::set<const std::string*, KeyLess> ordered_keys_;
+    mutable std::mutex mutex_;
+    mutable std::vector<const std::string*> log_;
+    mutable std::size_t indexed_ { };
+    mutable std::unordered_map<std::uint64_t, std::vector<const std::string*>>
+        by_handle_;
+    mutable std::unordered_map<const std::string*, std::uint64_t>
+        indexed_value_;
+};
+
+/// A name -> object map of the elaborated design with an ordered key index
+/// for prefix queries (gate BD2 E1 R2c). Every writer that adds a key
+/// (emplace, insert_or_assign, try_emplace) is logged; the index catches up
+/// on the log at the next query and rebuilds when its size disagrees with the
+/// table (a copy, a move). The logged pointers address entries inside
+/// unordered_map nodes, which stay valid across rehashing and die only on
+/// erase or clear: erase, extract, merge, swap, insert, operator[] are
+/// deleted, and clear() and assignment reset the index. Values are read at
+/// query time. Readers keep using the unordered_map base.
+template <typename Mapped>
+class PrefixIndexedNameMap
+    : public std::unordered_map<std::string, Mapped> {
+public:
+    using Base = std::unordered_map<std::string, Mapped>;
+    using Entry = typename Base::value_type;
+
+    PrefixIndexedNameMap() = default;
+    PrefixIndexedNameMap(const PrefixIndexedNameMap& other) : Base(other) { }
+    PrefixIndexedNameMap(PrefixIndexedNameMap&& other) noexcept
+        : Base(std::move(static_cast<Base&>(other)))
+    {
+    }
+    PrefixIndexedNameMap& operator=(const PrefixIndexedNameMap& other)
+    {
+        Base::operator=(static_cast<const Base&>(other));
+        reset();
+        return *this;
+    }
+    PrefixIndexedNameMap& operator=(PrefixIndexedNameMap&& other) noexcept
+    {
+        Base::operator=(std::move(static_cast<Base&>(other)));
+        reset();
+        return *this;
+    }
+    ~PrefixIndexedNameMap() = default;
+
+    template <typename... Args>
+    std::pair<typename Base::iterator, bool> emplace(Args&&... args)
+    {
+        auto result = Base::emplace(std::forward<Args>(args)...);
+        if (result.second) {
+            log(&*result.first);
+        }
+        return result;
+    }
+    template <typename Key, typename Value>
+    std::pair<typename Base::iterator, bool> insert_or_assign(
+        Key&& key, Value&& value)
+    {
+        auto result = Base::insert_or_assign(
+            std::forward<Key>(key), std::forward<Value>(value));
+        if (result.second) {
+            log(&*result.first);
+        }
+        return result;
+    }
+    template <typename Key, typename... Args>
+    std::pair<typename Base::iterator, bool> try_emplace(
+        Key&& key, Args&&... args)
+    {
+        auto result = Base::try_emplace(
+            std::forward<Key>(key), std::forward<Args>(args)...);
+        if (result.second) {
+            log(&*result.first);
+        }
+        return result;
+    }
+    void clear() noexcept
+    {
+        Base::clear();
+        reset();
+    }
+    template <typename... Args>
+    void emplace_hint(Args&&...) = delete;
+    template <typename... Args>
+    void insert(Args&&...) = delete;
+    template <typename... Args>
+    void insert_range(Args&&...) = delete;
+    template <typename... Args>
+    void erase(Args&&...) = delete;
+    template <typename... Args>
+    void extract(Args&&...) = delete;
+    template <typename... Args>
+    void merge(Args&&...) = delete;
+    template <typename... Args>
+    void swap(Args&&...) = delete;
+    template <typename Key>
+    Mapped& operator[](Key&&) = delete;
+
+    /// Calls `visit(name, value)` for every entry whose name starts with
+    /// `prefix`, in ascending name order.
+    template <typename Visitor>
+    void for_each_with_prefix(std::string_view prefix, Visitor&& visit) const
+    {
+        std::lock_guard lock { mutex_ };
+        catch_up();
+        std::size_t visited { };
+        for (auto at = ordered_.lower_bound(prefix);
+            at != ordered_.end()
+            && std::string_view { (*at)->first }.starts_with(prefix);
+            ++at) {
+            visit((*at)->first, (*at)->second);
+            ++visited;
+        }
+        static const bool verify = [] {
+            const char* value = std::getenv("FSIM_VERIFY_LOOKUP_INDEXES");
+            return value != nullptr && value[0] == '1';
+        }();
+        if (verify) {
+            std::size_t scanned { };
+            for (const auto& entry : static_cast<const Base&>(*this)) {
+                scanned += std::string_view { entry.first }.starts_with(prefix)
+                    ? 1U : 0U;
+            }
+            if (scanned != visited) {
+                std::fprintf(stderr,
+                    "FSIM_VERIFY_LOOKUP_INDEXES: name prefix index disagrees "
+                    "with the scan\n");
+                std::abort();
+            }
+        }
+    }
+
+private:
+    struct EntryLess {
+        using is_transparent = void;
+        bool operator()(const Entry* left, const Entry* right) const
+        {
+            return left->first < right->first;
+        }
+        bool operator()(const Entry* left, std::string_view right) const
+        {
+            return std::string_view { left->first } < right;
+        }
+        bool operator()(std::string_view left, const Entry* right) const
+        {
+            return left < std::string_view { right->first };
+        }
+    };
+    void log(const Entry* entry)
+    {
+        std::lock_guard lock { mutex_ };
+        log_.push_back(entry);
+    }
+    void reset() noexcept
+    {
+        std::lock_guard lock { mutex_ };
+        log_.clear();
+        ordered_.clear();
+    }
+    // The caller holds mutex_.
+    void catch_up() const
+    {
+        for (const auto* entry : log_) {
+            ordered_.insert(entry);
+        }
+        log_.clear();
+        if (ordered_.size() != Base::size()) {
+            ordered_.clear();
+            for (const auto& entry : static_cast<const Base&>(*this)) {
+                ordered_.insert(&entry);
+            }
+        }
+    }
+    mutable std::mutex mutex_;
+    mutable std::vector<const Entry*> log_;
+    mutable std::set<const Entry*, EntryLess> ordered_;
 };
 
 using SpecializationId = std::uint32_t;
@@ -1952,6 +2323,22 @@ private:
     [[nodiscard]] const SpecializationInfo* find_specialization(
         std::string_view instance) const;
 
+    /// BD2 E1 R2c: positions in `vhdl_protected_object_info_` (table order)
+    /// of the objects with members whose name starts with `prefix` (the
+    /// first), has exactly `name` (the first), or whose first member is the
+    /// container object `storage` (the first); and a superset (table order)
+    /// of the objects whose declaration_span equals `span` (callers keep the
+    /// span comparison). Every answer is cross-checked against the scan when
+    /// FSIM_VERIFY_LOOKUP_INDEXES=1.
+    [[nodiscard]] std::optional<std::uint32_t>
+    protected_object_first_with_prefix(std::string_view prefix) const;
+    [[nodiscard]] std::optional<std::uint32_t> protected_object_first_named(
+        std::string_view name) const;
+    [[nodiscard]] std::optional<std::uint32_t> protected_object_first_anchored(
+        runtime::simir::ContainerObjectId storage) const;
+    [[nodiscard]] std::vector<std::uint32_t> protected_objects_at_span(
+        const frontend::SourceSpan& span) const;
+
     [[nodiscard]] static std::optional<ElaboratedDesign>
     from_state_with_process_rows(
         ElaboratedDesignState state,
@@ -2069,6 +2456,92 @@ private:
         std::size_t lowercase_indexed { };
     };
     mutable SpecializationPathIndex specialization_path_index_;
+    // BD2 E1 R2c: lookups over vhdl_protected_object_info_ (positions, table
+    // order; only objects with members are indexed by name / anchor). It
+    // catches up on entries appended since the last query, rebuilds when the
+    // vector shrank, and is empty after a copy or move. The registry is
+    // written only by push_back of an object whose members are already set
+    // and by appending members to an existing object (members.front() is
+    // fixed), so the keys never change in place.
+    struct VhdlProtectedObjectIndex {
+        VhdlProtectedObjectIndex() = default;
+        VhdlProtectedObjectIndex(const VhdlProtectedObjectIndex&) noexcept { }
+        VhdlProtectedObjectIndex(VhdlProtectedObjectIndex&&) noexcept { }
+        VhdlProtectedObjectIndex& operator=(
+            const VhdlProtectedObjectIndex&) noexcept
+        {
+            clear();
+            return *this;
+        }
+        VhdlProtectedObjectIndex& operator=(VhdlProtectedObjectIndex&&) noexcept
+        {
+            clear();
+            return *this;
+        }
+        ~VhdlProtectedObjectIndex() = default;
+        void clear() noexcept
+        {
+            std::lock_guard lock { mutex };
+            indexed = 0U;
+            first_named.clear();
+            first_anchored.clear();
+            by_span.clear();
+        }
+        mutable std::mutex mutex;
+        std::size_t indexed { };
+        std::map<std::string, std::uint32_t, std::less<>> first_named;
+        std::unordered_map<std::uint64_t, std::uint32_t> first_anchored;
+        std::unordered_map<std::uint64_t, std::vector<std::uint32_t>> by_span;
+    };
+    mutable VhdlProtectedObjectIndex vhdl_protected_object_index_;
+    // BD2 E1 R2d: the largest change_signal over container_objects_. It
+    // catches up on objects appended since the last query, is recomputed when
+    // the vector shrank (a move out of it) and starts empty after a copy or
+    // move of the design. The only in-place writer of a container object's
+    // change_signal goes through set_container_change_signal, which raises
+    // the maximum; verified against the scan when
+    // FSIM_VERIFY_LOOKUP_INDEXES=1.
+    struct ContainerChangeSignalIndex {
+        ContainerChangeSignalIndex() = default;
+        ContainerChangeSignalIndex(const ContainerChangeSignalIndex&) noexcept
+        {
+        }
+        ContainerChangeSignalIndex(ContainerChangeSignalIndex&&) noexcept { }
+        ContainerChangeSignalIndex& operator=(
+            const ContainerChangeSignalIndex&) noexcept
+        {
+            reset();
+            return *this;
+        }
+        ContainerChangeSignalIndex& operator=(
+            ContainerChangeSignalIndex&&) noexcept
+        {
+            reset();
+            return *this;
+        }
+        ~ContainerChangeSignalIndex() = default;
+        void reset() noexcept
+        {
+            std::lock_guard lock { mutex };
+            indexed = 0U;
+            largest.reset();
+            data = nullptr;
+        }
+        mutable std::mutex mutex;
+        std::size_t indexed { };
+        std::optional<runtime::simir::SignalId> largest;
+        // The vector's storage when last indexed: a move-assigned vector of
+        // the same size is indexed again.
+        const void* data { };
+    };
+    mutable ContainerChangeSignalIndex container_change_signal_index_;
+    /// Whether every container object's change_signal (when set) is below
+    /// `limit`.
+    [[nodiscard]] bool container_change_signals_below(std::size_t limit) const;
+    void set_container_change_signal(
+        std::size_t object, runtime::simir::SignalId signal);
+    void protected_object_index_catch_up(
+        VhdlProtectedObjectIndex& index) const;
     std::vector<UdpTableInfo> udp_tables_;
     std::vector<VerilogSpecifyPathInfo> verilog_specify_paths_;
     std::vector<runtime::simir::ModuleTimingCheck> verilog_timing_checks_;
@@ -2078,6 +2551,10 @@ private:
     std::vector<SystemCInstanceInfo> systemc_instances_;
     std::vector<SystemCProcessInfo> systemc_processes_;
     std::vector<SystemCNamedObjectInfo> systemc_objects_;
+    // BD2 E1 R1b: name -> index of the first SystemC object of that name
+    // with a signal (find_signal's fallback); rebuilt by
+    // freeze_hierarchy_paths from systemc_objects_, which is final by then.
+    std::map<std::string, std::size_t, std::less<>> systemc_signal_by_name_;
     std::optional<CodeCoverageInventory> code_coverage_inventory_;
     std::optional<runtime::simir::SignalDriverInventory>
         signal_driver_inventory_;
@@ -2096,13 +2573,9 @@ private:
     // root_relative_alias_path); construction record, not saved.
     std::set<std::string, std::less<>> root_relative_alias_paths_;
     // Construction drafts. Cleared before the design is published.
-    std::unordered_map<std::string, runtime::simir::SignalId> signal_by_name_;
-    std::unordered_map<
-        std::string, runtime::simir::StringObjectId>
-        string_by_name_;
-    std::unordered_map<
-        std::string, runtime::simir::ContainerObjectId>
-        container_by_name_;
+    PrefixIndexedNameMap<runtime::simir::SignalId> signal_by_name_;
+    PrefixIndexedNameMap<runtime::simir::StringObjectId> string_by_name_;
+    PrefixIndexedNameMap<runtime::simir::ContainerObjectId> container_by_name_;
     // Construction drafts: the storage of the static variables of callables
     // by instance path and declaration (StorageKey::callable_static), kept
     // apart from the name maps because no user name finds them.

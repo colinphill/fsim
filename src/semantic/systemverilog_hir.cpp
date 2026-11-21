@@ -2,9 +2,12 @@
 #include "fsim/semantic/systemverilog_hir.hpp"
 #include "fsim/support/stack_growth.hpp"
 
+#include <cstdlib>
+#include <cstdio>
 #include <boost/pfr/core.hpp>
 
 #include <algorithm>
+#include <functional>
 #include <concepts>
 #include <ranges>
 #include <type_traits>
@@ -409,7 +412,7 @@ bool class_parameter_has_default(const ClassParameter& parameter) noexcept
 }
 
 bool class_has_default_specialization(
-    const std::span<const ClassDeclaration> classes,
+    const std::function<const ClassDeclaration*(std::string_view)>& class_for,
     const ClassDeclaration& declaration)
 {
     const auto defaulted = [](const ClassDeclaration& owner) {
@@ -422,40 +425,110 @@ bool class_has_default_specialization(
         return false;
     }
     // A nested class takes the parameters of its enclosing classes (8.23).
+    // BD2 E1 R2: `class_for` answers the first class (table order) whose
+    // class_declaration_identity is the enclosing identity.
     const auto* current = &declaration;
     for (std::size_t depth = 0U;
         !current->enclosing_identity.empty() && depth < 32U; ++depth) {
-        const auto enclosing = std::ranges::find_if(classes,
-            [&](const ClassDeclaration& candidate) {
-                return class_declaration_identity(candidate)
-                    == current->enclosing_identity;
-            });
-        if (enclosing == classes.end()) {
+        const auto* const enclosing = class_for(current->enclosing_identity);
+        if (enclosing == nullptr) {
             break;
         }
         if (!defaulted(*enclosing)) {
             return false;
         }
-        current = &*enclosing;
+        current = enclosing;
     }
     return true;
 }
 
 namespace {
 
+// The record with an id in a span of records (gate BD2 E1 R1): the dense
+// position is checked first, any other layout answers from a map of the
+// first position of each id, built once per validation call on the first
+// lookup that is not dense. Same answers as find_by_id's search.
+template <typename Record>
+class SpanIdIndex {
+public:
+    explicit SpanIdIndex(const std::span<const Record> records) noexcept
+        : records_(records)
+    {
+    }
+
+    template <typename Tag>
+    [[nodiscard]] const Record* find(const Id<Tag> id) const
+    {
+        if (!id.valid()) {
+            return nullptr;
+        }
+        if (id.value() < records_.size()
+            && records_[id.value()].id == id) {
+            return &records_[id.value()];
+        }
+        if (!built_) {
+            positions_.reserve(records_.size());
+            for (std::size_t position = 0U; position < records_.size();
+                ++position) {
+                positions_.emplace(
+                    records_[position].id.value(), position);
+            }
+            built_ = true;
+        }
+        const auto found = positions_.find(id.value());
+        return found == positions_.end() ? nullptr
+                                         : &records_[found->second];
+    }
+
+private:
+    std::span<const Record> records_;
+    mutable bool built_ { };
+    mutable std::unordered_map<std::uint32_t, std::size_t> positions_;
+};
+
 const Declaration* declaration_for(
-    const std::span<const Declaration> declarations,
-    const DeclarationId id)
+    const SpanIdIndex<Declaration>& declarations, const DeclarationId id)
 {
-    return find_by_id(declarations, id);
+    return declarations.find(id);
 }
 
 const Statement* statement_for(
-    const std::span<const Statement> statements,
-    const StatementId id)
+    const SpanIdIndex<Statement>& statements, const StatementId id)
 {
-    return find_by_id(statements, id);
+    return statements.find(id);
 }
+
+// The first class of a span with each identity / enclosing scope (gate BD2
+// E1 R1), built once per validation call.
+struct ClassIndex {
+    explicit ClassIndex(const std::span<const ClassDeclaration> classes)
+    {
+        by_identity.reserve(classes.size());
+        by_scope.reserve(classes.size());
+        for (const auto& declaration : classes) {
+            by_identity.emplace(
+                class_declaration_identity(declaration), &declaration);
+            by_scope.emplace(declaration.scope.value(), &declaration);
+        }
+    }
+
+    [[nodiscard]] const ClassDeclaration* find(
+        const std::string_view identity) const
+    {
+        const auto found = by_identity.find(std::string { identity });
+        return found == by_identity.end() ? nullptr : found->second;
+    }
+
+    [[nodiscard]] const ClassDeclaration* find_by_scope(
+        const ScopeId scope) const
+    {
+        const auto found = by_scope.find(scope.value());
+        return found == by_scope.end() ? nullptr : found->second;
+    }
+
+    std::unordered_map<std::string, const ClassDeclaration*> by_identity;
+    std::unordered_map<std::uint32_t, const ClassDeclaration*> by_scope;
+};
 
 bool valid_source_origin(const Model& semantics, const SourceSpanId source,
     const OriginId origin)
@@ -486,8 +559,8 @@ bool valid_actual_association(
 
 struct ClassClosure {
     const Model& semantics;
-    std::span<const Declaration> declarations;
-    std::span<const Statement> statements;
+    SpanIdIndex<Declaration> declarations;
+    SpanIdIndex<Statement> statements;
     std::set<DeclarationId> active_declarations;
     std::set<DeclarationId> claimed_declarations;
     std::set<StatementId> active_statements;
@@ -685,17 +758,14 @@ bool valid_declaration_closure(ClassClosure& closure,
 
 std::string generate_class_ownership_error(const Model& semantics,
     const std::span<const Unit> units,
-    const std::span<const Declaration> declarations,
+    const SpanIdIndex<Declaration>& declarations,
+    const ClassIndex& class_index,
     const std::span<const ClassDeclaration> classes)
 {
     std::set<std::string> owned;
     std::set<std::string> alternative_discriminators;
     const auto class_for = [&](const std::string_view identity) {
-        const auto found = std::ranges::find_if(
-            classes, [&](const ClassDeclaration& declaration) {
-                return class_declaration_identity(declaration) == identity;
-            });
-        return found == classes.end() ? nullptr : &*found;
+        return class_index.find(identity);
     };
     const auto validate = [&](const auto& self,
                               const GenerateRegion& region) -> std::string {
@@ -841,16 +911,16 @@ std::string class_hir_error(const Model& semantics,
     std::set<std::string> class_identities;
     std::set<std::string> constraint_identities;
     std::set<ScopeId> class_scopes;
-    ClassClosure closure {
-        semantics, declarations, statements, { }, { }, { }, { }, { }, { }
-    };
+    ClassClosure closure { semantics, SpanIdIndex<Declaration> { declarations },
+        SpanIdIndex<Statement> { statements }, { }, { }, { }, { }, { }, { } };
+    const ClassIndex class_index { classes };
     const auto class_for = [&](const std::string_view identity) {
-        const auto found = std::ranges::find_if(
-            classes, [&](const ClassDeclaration& declaration) {
-                return class_declaration_identity(declaration) == identity;
-            });
-        return found == classes.end() ? nullptr : &*found;
+        return class_index.find(identity);
     };
+    // The identities each class lists as nested, built on first use.
+    std::unordered_map<const ClassDeclaration*,
+        std::unordered_set<std::string_view>>
+        nested_identity_sets;
     for (const auto& declaration : classes) {
         const auto identity = class_declaration_identity(declaration);
         if (declaration.name.empty() || declaration.canonical_identity.empty()
@@ -890,7 +960,7 @@ std::string class_hir_error(const Model& semantics,
 
         std::set<DeclarationId> members;
         for (const auto member : declaration.member_declarations) {
-            const auto* record = declaration_for(declarations, member);
+            const auto* record = declaration_for(closure.declarations, member);
             if (record == nullptr || record->scope != declaration.scope
                 || !valid_source_origin(
                     semantics, record->source, record->origin)
@@ -905,7 +975,7 @@ std::string class_hir_error(const Model& semantics,
         const auto member_matches = [&](const DeclarationId id,
                                         const SourceSpanId source,
                                         const OriginId member_origin) {
-            const auto* record = declaration_for(declarations, id);
+            const auto* record = declaration_for(closure.declarations, id);
             return record != nullptr && members.contains(id)
                 && record->scope == declaration.scope
                 && record->source == source
@@ -915,8 +985,7 @@ std::string class_hir_error(const Model& semantics,
                     == std::optional<OriginId> { declaration.origin };
         };
         for (const auto& parameter : declaration.parameters) {
-            const auto* member = declaration_for(
-                declarations, parameter.declaration);
+            const auto* member = declaration_for(closure.declarations, parameter.declaration);
             const auto expected = parameter.type_parameter
                 ? DeclarationForm::type_parameter
                 : DeclarationForm::parameter;
@@ -930,7 +999,7 @@ std::string class_hir_error(const Model& semantics,
             }
         }
         for (const auto alias : declaration.type_aliases) {
-            const auto* member = declaration_for(declarations, alias);
+            const auto* member = declaration_for(closure.declarations, alias);
             if (member == nullptr
                 || member->form != DeclarationForm::typedef_declaration
                 || !members.contains(alias)) {
@@ -939,8 +1008,7 @@ std::string class_hir_error(const Model& semantics,
         }
         std::set<std::string> property_identities;
         for (const auto& property : declaration.properties) {
-            const auto* member = declaration_for(
-                declarations, property.declaration);
+            const auto* member = declaration_for(closure.declarations, property.declaration);
             if (member == nullptr || member->form != DeclarationForm::variable
                 || property.name.empty() || member->name != property.name
                 || property.owner_identity != identity
@@ -954,8 +1022,7 @@ std::string class_hir_error(const Model& semantics,
         std::set<DeclarationId> method_declarations;
         std::set<std::pair<std::string, std::string>> method_profiles;
         for (const auto& method : declaration.methods) {
-            const auto* member = declaration_for(
-                declarations, method.declaration);
+            const auto* member = declaration_for(closure.declarations, method.declaration);
             const bool function = method.kind != ClassMethodKind::task;
             if (member == nullptr || method.name.empty()
                 || member->name != method.name
@@ -1039,14 +1106,19 @@ std::string class_hir_error(const Model& semantics,
     for (const auto& declaration : classes) {
         const auto identity = class_declaration_identity(declaration);
         const auto& scope = semantics.scopes()[declaration.scope.value()];
-        const auto enclosing = std::ranges::find(
-            classes, *scope.parent, &ClassDeclaration::scope);
-        if (enclosing != classes.end()) {
+        const auto* enclosing = class_index.find_by_scope(*scope.parent);
+        if (enclosing != nullptr) {
+            auto nested_set = nested_identity_sets.find(enclosing);
+            if (nested_set == nested_identity_sets.end()) {
+                nested_set = nested_identity_sets.emplace(enclosing,
+                    std::unordered_set<std::string_view> { }).first;
+                nested_set->second.insert(
+                    enclosing->nested_class_identities.begin(),
+                    enclosing->nested_class_identities.end());
+            }
             if (declaration.enclosing_identity
                     != class_declaration_identity(*enclosing)
-                || std::ranges::find(
-                       enclosing->nested_class_identities, identity)
-                    == enclosing->nested_class_identities.end()) {
+                || !nested_set->second.contains(identity)) {
                 return "SystemVerilog nested class parent is inconsistent";
             }
         } else {
@@ -1096,7 +1168,7 @@ std::string class_hir_error(const Model& semantics,
         }
     }
     if (auto error = generate_class_ownership_error(
-            semantics, units, declarations, classes);
+            semantics, units, closure.declarations, class_index, classes);
         !error.empty()) {
         return "SystemVerilog generated-class ownership is invalid: "
             + error;
@@ -1133,6 +1205,19 @@ std::string class_hir_error(const Model& semantics,
     const auto class_owned_scope = [&](const ScopeId scope) {
         return closure.class_scopes.contains(scope) || within_callable(scope);
     };
+    // The typedefs by (scope, origin), in table order.
+    std::unordered_map<std::uint64_t, std::vector<const Declaration*>>
+        typedefs_by_scope_origin;
+    const auto typedef_key = [](const ScopeId scope, const OriginId origin) {
+        return (static_cast<std::uint64_t>(scope.value()) << 32U)
+            | origin.value();
+    };
+    for (const auto& candidate : declarations) {
+        if (candidate.form == DeclarationForm::typedef_declaration) {
+            typedefs_by_scope_origin[typedef_key(
+                candidate.scope, candidate.origin)].push_back(&candidate);
+        }
+    }
     for (const auto& declaration : declarations) {
         if (declaration.form != DeclarationForm::enumeration_literal
             || !class_owned_scope(declaration.scope)
@@ -1142,16 +1227,23 @@ std::string class_hir_error(const Model& semantics,
         }
         const auto parent = semantics.origins()[declaration.origin.value()]
                                 .parent;
-        const auto owner = std::ranges::find_if(
-            declarations, [&](const Declaration& candidate) {
-                return parent
-                    && candidate.scope == declaration.scope
-                    && candidate.form
-                        == DeclarationForm::typedef_declaration
-                    && candidate.origin == *parent
-                    && closure.claimed_declarations.contains(candidate.id);
-            });
-        if (owner == declarations.end()
+        const Declaration* owner = nullptr;
+        if (parent) {
+            // The first claimed typedef of this scope and origin, in
+            // table order (claims grow while the loop runs).
+            const auto candidates = typedefs_by_scope_origin.find(
+                typedef_key(declaration.scope, *parent));
+            if (candidates != typedefs_by_scope_origin.end()) {
+                for (const auto* candidate : candidates->second) {
+                    if (closure.claimed_declarations.contains(
+                            candidate->id)) {
+                        owner = candidate;
+                        break;
+                    }
+                }
+            }
+        }
+        if (owner == nullptr
             || !valid_declaration_closure(closure, declaration.id,
                 declaration.scope, owner->origin)) {
             return "SystemVerilog class enumeration closure is invalid";
@@ -1194,20 +1286,125 @@ const std::vector<TypeDefinition>& Hir::types() const noexcept { return types_; 
 
 const Declaration* Hir::find_declaration(const DeclarationId id) const noexcept
 {
-    return find_by_id(declarations_, id);
+    return declaration_ids_.find(declarations_, id, structure_generation_);
+}
+
+const Unit* Hir::find_unit(const UnitId id) const noexcept
+{
+    return unit_ids_.find(units_, id, structure_generation_);
 }
 
 const TypeDefinition* Hir::find_type(const TypeId id) const noexcept
 {
-    return find_by_id(types_, id);
+    return type_ids_.find(types_, id, structure_generation_);
+}
+
+const TypeDefinition* Hir::unique_type_named(const std::string_view name) const noexcept
+{
+    return type_names_.unique(types_, name, structure_generation_);
+}
+
+void TypeNameIndex::reset() noexcept
+{
+    std::unique_lock lock { mutex_ };
+    names_.clear();
+    data_ = nullptr;
+    size_ = 0U;
+    generation_ = 0U;
+    built_ = false;
+}
+
+const TypeDefinition* TypeNameIndex::unique(
+    const std::vector<TypeDefinition>& types, const std::string_view name,
+    const std::uint64_t structure_generation) const noexcept
+{
+    const auto answer = [&]() -> const TypeDefinition* {
+        const auto found = names_.find(std::string { name });
+        if (found == names_.end() || found->second.second != 1U) {
+            return nullptr;
+        }
+        return &types[found->second.first];
+    };
+    const auto current = [&] {
+        return built_ && data_ == types.data() && size_ == types.size()
+            && generation_ == structure_generation;
+    };
+    const TypeDefinition* result = nullptr;
+    bool decided = false;
+    try {
+        {
+            std::shared_lock lock { mutex_ };
+            if (current()) {
+                result = answer();
+                decided = true;
+            }
+        }
+        if (!decided) {
+            std::unique_lock lock { mutex_ };
+            if (!current()) {
+                names_.clear();
+                for (std::uint32_t position { }; position < types.size(); ++position) {
+                    auto& entry = names_.try_emplace(types[position].name,
+                        position, 0U).first->second;
+                    ++entry.second;
+                }
+                data_ = types.data();
+                size_ = types.size();
+                generation_ = structure_generation;
+                built_ = true;
+            }
+            result = answer();
+        }
+    } catch (...) {
+        std::fprintf(stderr, "TypeNameIndex: out of memory building the index\n");
+        std::abort();
+    }
+    static const bool verify = [] {
+        const char* value = std::getenv("FSIM_VERIFY_LOOKUP_INDEXES");
+        return value != nullptr && value[0] == '1';
+    }();
+    if (verify) {
+        const TypeDefinition* searched = nullptr;
+        bool several = false;
+        for (const auto& candidate : types) {
+            if (candidate.name == name) {
+                several = searched != nullptr;
+                if (several) {
+                    break;
+                }
+                searched = &candidate;
+            }
+        }
+        if ((several ? nullptr : searched) != result) {
+            std::fprintf(stderr,
+                "FSIM_VERIFY_LOOKUP_INDEXES: type name index disagrees with the search\n");
+            std::abort();
+        }
+    }
+    return result;
 }
 
 const Expression* Hir::find_expression(const ExpressionId id) const noexcept
 {
-    if (const auto* record = find_by_id(expressions_, id)) {
+    if (const auto* record = expression_ids_.find(expressions_, id, structure_generation_)) {
         return record;
     }
     return find_interned_constant(id);
+}
+
+const Statement* Hir::find_statement(const StatementId id) const noexcept
+{
+    return statement_ids_.find(statements_, id, structure_generation_);
+}
+
+const Process* Hir::find_process(const ProcessId id) const noexcept
+{
+    return process_ids_.find(processes_, id, structure_generation_);
+}
+
+const Instance* Hir::find_instance(const InstanceId id) const noexcept
+{
+    return instance_ids_.find(instances_, id, structure_generation_);
 }
 
 struct Hir::InternedConstants {

@@ -1180,10 +1180,12 @@ bool HierarchyBuilder::lower_compiled_vhdl_binding_formal_conversions(
             found != design_.signal_by_name_.end()) {
             return found->second;
         }
-        for (const auto& info : design_.signal_info_) {
-            if (support::equal_ignoring_ascii_case(info.name, path)) {
-                return info.id;
-            }
+        // BD2 E1 R2c: the first description (table order) whose name equals
+        // `path` ignoring ASCII case, from the table's folded-name index.
+        if (const auto* const positions
+            = design_.signal_info_.positions_named_ignoring_case(path);
+            positions != nullptr) {
+            return design_.signal_info_[positions->front()].id;
         }
         return std::nullopt;
     };

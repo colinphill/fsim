@@ -90,7 +90,11 @@ const semantic::CompiledReference* find_instance_reference(
     bool ambiguous_source = false;
     bool ambiguous_name = false;
     const auto target = unqualified_target(instance.target);
-    for (const auto& reference : design.references()) {
+    // BD2 E1 R1: the references of this owner (the design's index, in
+    // table order), not every reference.
+    const auto references = design.references();
+    for (const auto position : design.references_of(owner)) {
+        const auto& reference = references[position];
         if (reference.owner != owner
             || reference.kind != instance.reference_kind
             || reference.source != instance.source) {

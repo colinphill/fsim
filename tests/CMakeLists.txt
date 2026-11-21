@@ -66,6 +66,14 @@ fsim_register_simple_test(
   fsim_semantic_tests
   "fast;semantic;hir;designir;source"
 )
+add_test(
+  NAME fsim.semantic.verify-lookup-guard
+  COMMAND "${CMAKE_COMMAND}"
+    "-DFSIM_SEMANTIC_TESTS=$<TARGET_FILE:fsim_semantic_tests>"
+    -P "${PROJECT_SOURCE_DIR}/tests/cmake/CheckVerifyLookupGuard.cmake"
+)
+set_tests_properties(fsim.semantic.verify-lookup-guard
+  PROPERTIES LABELS "fast;semantic;designir")
 
 add_executable(
   fsim_intrinsic_signature_tests

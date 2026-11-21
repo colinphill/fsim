@@ -414,12 +414,14 @@ private:
     // type, with no subtype of its own: the type whose definition lists it.
     [[nodiscard]] Type of_physical_unit(const vhdl::Declaration& unit) const
     {
-        for (const auto& definition : regions_.design().vhdl_hir.types()) {
-            for (const auto& listed : definition.physical_units) {
-                if (listed.declaration == unit.id) {
-                    return Types::declared(definition.id);
-                }
-            }
+        // BD2 E1 R1: the design's declaration -> listing-type index; its
+        // entries are in table order, so the front is the first type.
+        const auto& design = regions_.design();
+        const auto entries = design.vhdl_physical_units_declared_by(unit.id);
+        if (entries && !entries->empty()
+            && entries->front().type_position < design.vhdl_hir.types().size()) {
+            return Types::declared(
+                design.vhdl_hir.types()[entries->front().type_position].id);
         }
         return { };
     }

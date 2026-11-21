@@ -19,6 +19,8 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #include <optional>
 #include <span>
@@ -980,24 +982,120 @@ std::uint64_t dpi_c_type_stream_bits(const DpiCType& type)
     return bits;
 }
 
-DpiTypeContext dpi_hir_type_context(
-    const semantic::sv::Hir& hir, const semantic::ScopeId scope)
+namespace {
+
+// BD2 E1 R1: the SystemVerilog HIR's typedefs by name and by type, class
+// names and units by scope, each built once on first use and shared by the
+// contexts of one header, so no query walks a table.
+struct DpiHirIndex {
+    explicit DpiHirIndex(const semantic::sv::Hir& source) noexcept
+        : hir { source }
+    {
+    }
+
+    const semantic::sv::Hir& hir;
+
+    // Typedef declarations with a type, by name, in table order.
+    [[nodiscard]] const std::vector<const semantic::sv::Declaration*>&
+    typedefs_named(const std::string_view name)
+    {
+        build_typedefs();
+        const auto found = by_name_.find(name);
+        return found == by_name_.end() ? none_ : found->second;
+    }
+
+    // Typedef declarations declaring `type` or whose type names it, in
+    // table order.
+    [[nodiscard]] const std::vector<const semantic::sv::Declaration*>&
+    typedefs_of(const semantic::TypeId type)
+    {
+        build_typedefs();
+        const auto found = by_type_.find(type.value());
+        return found == by_type_.end() ? none_ : found->second;
+    }
+
+    [[nodiscard]] bool class_named(const std::string_view name)
+    {
+        if (!classes_built_) {
+            classes_built_ = true;
+            for (const auto& declaration : hir.classes()) {
+                class_names_.insert(declaration.name);
+            }
+        }
+        return class_names_.contains(name);
+    }
+
+    // The name of the first unit whose scope is `scope`, or null.
+    [[nodiscard]] const std::string* unit_name_of(
+        const semantic::ScopeId scope)
+    {
+        if (!units_built_) {
+            units_built_ = true;
+            for (const auto& unit : hir.units()) {
+                unit_by_scope_.emplace(unit.scope.value(), &unit.name);
+            }
+        }
+        const auto found = unit_by_scope_.find(scope.value());
+        return found == unit_by_scope_.end() ? nullptr : found->second;
+    }
+
+private:
+    void build_typedefs()
+    {
+        if (typedefs_built_) {
+            return;
+        }
+        typedefs_built_ = true;
+        for (const auto& declaration : hir.declarations()) {
+            if (declaration.form
+                != semantic::sv::DeclarationForm::typedef_declaration) {
+                continue;
+            }
+            if (declaration.type) {
+                by_name_[declaration.name].push_back(&declaration);
+            }
+            if (declaration.declared_type) {
+                by_type_[declaration.declared_type->value()].push_back(
+                    &declaration);
+            }
+            if (declaration.type
+                && (!declaration.declared_type
+                    || declaration.type->target.target
+                        != *declaration.declared_type)) {
+                by_type_[declaration.type->target.target.value()].push_back(
+                    &declaration);
+            }
+        }
+    }
+
+    bool typedefs_built_ { };
+    bool classes_built_ { };
+    bool units_built_ { };
+    std::unordered_map<std::string_view,
+        std::vector<const semantic::sv::Declaration*>>
+        by_name_;
+    std::unordered_map<std::uint32_t,
+        std::vector<const semantic::sv::Declaration*>>
+        by_type_;
+    std::unordered_set<std::string_view> class_names_;
+    std::unordered_map<std::uint32_t, const std::string*> unit_by_scope_;
+    const std::vector<const semantic::sv::Declaration*> none_;
+};
+
+DpiTypeContext dpi_hir_type_context_indexed(const semantic::sv::Hir& hir,
+    const semantic::ScopeId scope,
+    const std::shared_ptr<DpiHirIndex>& index)
 {
     DpiTypeContext context;
-    context.named_type = [&hir, scope](const std::string_view name)
+    context.named_type = [index, scope](const std::string_view name)
         -> std::optional<semantic::sv::TypeReference> {
         const semantic::sv::Declaration* found { };
         std::size_t matches { };
-        for (const auto& declaration : hir.declarations()) {
-            if (declaration.form
-                    != semantic::sv::DeclarationForm::typedef_declaration
-                || declaration.name != name || !declaration.type) {
-                continue;
+        for (const auto* const declaration : index->typedefs_named(name)) {
+            if (declaration->scope == scope) {
+                return declaration->type;
             }
-            if (declaration.scope == scope) {
-                return declaration.type;
-            }
-            found = &declaration;
+            found = declaration;
             ++matches;
         }
         return matches == 1U ? found->type : std::nullopt;
@@ -1005,11 +1103,8 @@ DpiTypeContext dpi_hir_type_context(
     context.definition = [&hir](const semantic::TypeId type) {
         return hir.find_type(type);
     };
-    context.class_named = [&hir](const std::string_view name) {
-        return std::ranges::any_of(hir.classes(),
-            [name](const semantic::sv::ClassDeclaration& declaration) {
-                return declaration.name == name;
-            });
+    context.class_named = [index](const std::string_view name) {
+        return index->class_named(name);
     };
     // A structure's C name is its typedef name qualified by the unit that
     // declares it (a package or module), so equal names of different
@@ -1021,7 +1116,7 @@ DpiTypeContext dpi_hir_type_context(
         std::set<std::string, std::less<>> used;
     };
     const auto tags = std::make_shared<Tags>();
-    context.struct_tag = [&hir, tags](const semantic::TypeId type,
+    context.struct_tag = [&hir, tags, index](const semantic::TypeId type,
                              const std::string_view spelling) {
         // A structure body is anonymous and shared by equal layouts: the
         // typedef the reference names gives its name, else the first
@@ -1045,18 +1140,12 @@ DpiTypeContext dpi_hir_type_context(
             || (!name.empty() && declaration->name != name)) {
             const semantic::sv::Declaration* first { };
             const semantic::sv::Declaration* named { };
-            for (const auto& candidate : hir.declarations()) {
-                if (candidate.form != Form::typedef_declaration
-                    || (candidate.declared_type != type
-                        && (!candidate.type
-                            || candidate.type->target.target != type))) {
-                    continue;
-                }
+            for (const auto* const candidate : index->typedefs_of(type)) {
                 if (first == nullptr) {
-                    first = &candidate;
+                    first = candidate;
                 }
-                if (candidate.name == name) {
-                    named = &candidate;
+                if (candidate->name == name) {
+                    named = candidate;
                     break;
                 }
             }
@@ -1075,11 +1164,9 @@ DpiTypeContext dpi_hir_type_context(
         }
         std::string base = "fsim_dpi_";
         if (declaration != nullptr) {
-            for (const auto& unit : hir.units()) {
-                if (unit.scope == declaration->scope) {
-                    base += unit.name + '_';
-                    break;
-                }
+            if (const auto* const unit = index->unit_name_of(declaration->scope);
+                unit != nullptr) {
+                base += *unit + '_';
             }
         }
         base += by_typedef
@@ -1100,6 +1187,15 @@ DpiTypeContext dpi_hir_type_context(
         return base;
     };
     return context;
+}
+
+} // namespace
+
+DpiTypeContext dpi_hir_type_context(
+    const semantic::sv::Hir& hir, const semantic::ScopeId scope)
+{
+    return dpi_hir_type_context_indexed(
+        hir, scope, std::make_shared<DpiHirIndex>(hir));
 }
 
 namespace {
@@ -1439,6 +1535,8 @@ std::string systemverilog_dpi_header(const semantic::sv::Hir& hir)
     std::set<std::string, std::less<>> typedefs;
     std::string stubs;
     std::set<std::string, std::less<>> declared;
+    // BD2 E1 R1: one index for the contexts of every declaration.
+    const auto hir_index = std::make_shared<DpiHirIndex>(hir);
     for (const auto* const entry : declarations) {
         const auto& declaration = *entry;
         // The hidden imports of a unit's export service are not C code.
@@ -1450,7 +1548,8 @@ std::string systemverilog_dpi_header(const semantic::sv::Hir& hir)
         const bool import
             = declaration.direction == semantic::sv::DpiDirection::import;
         const auto signature = dpi_c_signature(declaration,
-            dpi_hir_type_context(hir, declaration.owner_scope));
+            dpi_hir_type_context_indexed(
+                hir, declaration.owner_scope, hir_index));
         const auto prototype = signature
             ? std::optional { dpi_c_declarator(
                   *signature, declaration.linkage_name) }

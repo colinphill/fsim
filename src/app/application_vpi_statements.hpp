@@ -806,6 +806,29 @@ private:
     std::deque<semantic::sv::Statement> declaration_assignments_;
     std::unordered_map<std::uint32_t, const semantic::sv::Process*>
         processes_;
+    // Gate BD2 E1: the first HIR unit of each id; the first unit holding each
+    // scope as its own or as one of its generate regions, with that scope's
+    // assertion declarations; the call statements and call expressions that
+    // begin at each (line, column), in table order (made on first use).
+    std::unordered_map<std::uint32_t, const semantic::sv::Unit*> units_by_id_;
+    struct AssertionRegion {
+        const semantic::sv::Unit* unit { };
+        const std::vector<semantic::sv::AssertionDeclaration>* declarations { };
+    };
+    std::unordered_map<std::uint32_t, AssertionRegion> assertion_regions_;
+    struct CallSites {
+        std::unordered_map<std::uint64_t,
+            std::vector<const semantic::sv::Statement*>> statements;
+        std::unordered_map<std::uint64_t,
+            std::vector<const semantic::sv::Expression*>> expressions;
+    };
+    std::optional<CallSites> call_sites_;
+    [[nodiscard]] const semantic::sv::Unit* unit_by_id(
+        std::uint32_t id) const noexcept
+    {
+        const auto found = units_by_id_.find(id);
+        return found == units_by_id_.end() ? nullptr : found->second;
+    }
     std::vector<Node> nodes_;
     // The operands of each instance array's connection list.
     std::deque<std::vector<fsim_vpi_handle_v1>> connection_lists_;

@@ -78,20 +78,141 @@ std::optional<std::int64_t> VhdlHirBuilder::static_integer(
     const frontend::SourceSpan& span,
     const semantic::ScopeId scope)
 {
-    vh::Name result { std::string { spelling },
-        support::canonical_vhdl_spelling(std::string { spelling }),
-        source(span), std::nullopt, { } };
-    for (const auto& declaration : hir_.declarations()) {
-        if (declaration.scope == scope
-            && support::canonical_vhdl_spelling(declaration.name)
-                == result.canonical) {
-            result.overloads.push_back(declaration.id);
-        }
+    vh::Name result;
+    result.spelling = std::string { spelling };
+    result.canonical = support::canonical_vhdl_spelling(std::string { spelling });
+    result.source = source(span);
+    // BD2 E1 R2: the declarations of this scope with this canonical name,
+    // in table order, from the local (scope, name) map.
+    catch_up_hir_declarations();
+    for (const auto position : positions_or_empty(
+             lookups_.hir_declarations_by_scope_name,
+             LookupKey { scope.value(), 0U, result.canonical })) {
+        result.overloads.push_back(hir_.declarations()[position].id);
     }
     if (result.overloads.size() == 1) {
         result.selected = result.overloads.front();
     }
     return result;
+}
+
+void VhdlHirBuilder::catch_up_model_types() const
+{
+    const auto& types = model_.types();
+    if (lookups_.model_types > types.size()) {
+        lookups_.model_types = 0U;
+        lookups_.model_types_by_name.clear();
+        lookups_.model_types_by_scope_name.clear();
+        lookups_.model_types_by_source_name.clear();
+    }
+    for (auto position = lookups_.model_types; position < types.size();
+        ++position) {
+        const auto& type = types[position];
+        const auto canonical = support::canonical_vhdl_spelling(type.name);
+        const auto index = static_cast<std::uint32_t>(position);
+        lookups_.model_types_by_name[canonical].push_back(index);
+        lookups_.model_types_by_scope_name[LookupKey {
+                                               type.scope.value(), 0U, canonical }]
+            .push_back(index);
+        lookups_.model_types_by_source_name[LookupKey {
+                                                type.source.value(), 0U, canonical }]
+            .push_back(index);
+    }
+    lookups_.model_types = types.size();
+}
+
+void VhdlHirBuilder::catch_up_model_units() const
+{
+    const auto& units = model_.units();
+    if (lookups_.model_units > units.size()) {
+        lookups_.model_units = 0U;
+        lookups_.model_units_by_name.clear();
+    }
+    for (auto position = lookups_.model_units; position < units.size();
+        ++position) {
+        lookups_.model_units_by_name[support::canonical_vhdl_spelling(
+                                         units[position].name)]
+            .push_back(static_cast<std::uint32_t>(position));
+    }
+    lookups_.model_units = units.size();
+}
+
+void VhdlHirBuilder::catch_up_model_instances() const
+{
+    const auto& instances = model_.instances();
+    if (lookups_.model_instances > instances.size()) {
+        lookups_.model_instances = 0U;
+        lookups_.model_instance_by_key.clear();
+    }
+    for (auto position = lookups_.model_instances;
+        position < instances.size(); ++position) {
+        const auto& instance = instances[position];
+        lookups_.model_instance_by_key.try_emplace(
+            LookupKey { instance.scope.value(), instance.source.value(),
+                instance.name },
+            instance.id);
+    }
+    lookups_.model_instances = instances.size();
+}
+
+void VhdlHirBuilder::catch_up_hir_units() const
+{
+    const auto& units = hir_.units();
+    if (lookups_.hir_units > units.size()) {
+        lookups_.hir_units = 0U;
+        lookups_.hir_units_by_name.clear();
+        lookups_.hir_units_by_lower_name.clear();
+    }
+    for (auto position = lookups_.hir_units; position < units.size();
+        ++position) {
+        const auto index = static_cast<std::uint32_t>(position);
+        lookups_.hir_units_by_name[support::canonical_vhdl_spelling(
+                                       units[position].name)]
+            .push_back(index);
+        lookups_.hir_units_by_lower_name[support::ascii_lower(
+                                             units[position].name)]
+            .push_back(index);
+    }
+    lookups_.hir_units = units.size();
+}
+
+void VhdlHirBuilder::catch_up_hir_declarations() const
+{
+    const auto& declarations = hir_.declarations();
+    if (lookups_.hir_declarations > declarations.size()) {
+        lookups_.hir_declarations = 0U;
+        lookups_.hir_declarations_by_name.clear();
+        lookups_.hir_declarations_by_scope_name.clear();
+    }
+    for (auto position = lookups_.hir_declarations;
+        position < declarations.size(); ++position) {
+        const auto& declaration = declarations[position];
+        const auto canonical
+            = support::canonical_vhdl_spelling(declaration.name);
+        const auto index = static_cast<std::uint32_t>(position);
+        lookups_.hir_declarations_by_name[canonical].push_back(index);
+        lookups_.hir_declarations_by_scope_name[LookupKey {
+                                                    declaration.scope.value(),
+                                                    0U, canonical }]
+            .push_back(index);
+    }
+    lookups_.hir_declarations = declarations.size();
+}
+
+void VhdlHirBuilder::catch_up_hir_types() const
+{
+    const auto& types = hir_.types();
+    if (lookups_.hir_types > types.size()) {
+        lookups_.hir_types = 0U;
+        lookups_.hir_types_by_name.clear();
+    }
+    for (auto position = lookups_.hir_types; position < types.size();
+        ++position) {
+        lookups_.hir_types_by_name[support::canonical_vhdl_spelling(
+                                       types[position].name)]
+            .push_back(static_cast<std::uint32_t>(position));
+    }
+    lookups_.hir_types = types.size();
 }
 
 [[nodiscard]] std::optional<semantic::ExpressionId> VhdlHirBuilder::expression(
@@ -360,14 +481,13 @@ void VhdlHirBuilder::add_disconnection_specifications(
     // identity. Resolve that identity before ordinary visible-name fallbacks:
     // a same-named package type is visible in a package body, but must not
     // steal the ID for a nested declaration that shadows it.
+    catch_up_model_types();
     if (exact_source) {
         semantic::TypeId selected;
-        for (const auto& type : model_.types()) {
-            if (type.source != *exact_source
-                || support::canonical_vhdl_spelling(type.name)
-                    != simple_canonical) {
-                continue;
-            }
+        for (const auto position : positions_or_empty(
+                 lookups_.model_types_by_source_name,
+                 LookupKey { exact_source->value(), 0U, simple_canonical })) {
+            const auto& type = model_.types()[position];
             if (selected.valid() && selected != type.id) {
                 if (ambiguous != nullptr) {
                     *ambiguous = true;
@@ -381,11 +501,12 @@ void VhdlHirBuilder::add_disconnection_specifications(
 
     auto visible_scope = std::optional<semantic::ScopeId> { scope };
     while (visible_scope) {
-        for (const auto& type : model_.types()) {
-            if (type.scope == *visible_scope
-                && support::canonical_vhdl_spelling(type.name) == canonical) {
-                return type.id;
-            }
+        // First type of the scope with this name, in table order.
+        if (const auto& scoped = positions_or_empty(
+                lookups_.model_types_by_scope_name,
+                LookupKey { visible_scope->value(), 0U, canonical });
+            !scoped.empty()) {
+            return model_.types()[scoped.front()].id;
         }
         if (!visible_scope->valid()
             || visible_scope->value() >= model_.scopes().size()) {
@@ -409,7 +530,10 @@ void VhdlHirBuilder::add_disconnection_specifications(
         semantic::TypeId selected;
         const auto primary_name = support::canonical_vhdl_spelling(
             current_unit_->primary_name);
-        for (const auto& unit : model_.units()) {
+        catch_up_model_units();
+        for (const auto unit_position : positions_or_empty(
+                 lookups_.model_units_by_name, primary_name)) {
+            const auto& unit = model_.units()[unit_position];
             const auto unit_library = support::canonical_vhdl_spelling(
                 unit.library.empty()
                     ? std::string { "work" }
@@ -426,12 +550,10 @@ void VhdlHirBuilder::add_disconnection_specifications(
                     != primary_name) {
                 continue;
             }
-            for (const auto& type : model_.types()) {
-                if (type.scope != unit.scope
-                    || support::canonical_vhdl_spelling(type.name)
-                        != canonical) {
-                    continue;
-                }
+            for (const auto type_position : positions_or_empty(
+                     lookups_.model_types_by_scope_name,
+                     LookupKey { unit.scope.value(), 0U, canonical })) {
+                const auto& type = model_.types()[type_position];
                 if (selected.valid() && selected != type.id) {
                     if (ambiguous != nullptr) {
                         *ambiguous = true;
@@ -450,7 +572,10 @@ void VhdlHirBuilder::add_disconnection_specifications(
                                   const std::string_view package_name,
                                   bool* const package_ambiguous = nullptr) {
         semantic::TypeId selected;
-        for (const auto& unit : model_.units()) {
+        catch_up_model_units();
+        for (const auto unit_position : positions_or_empty(
+                 lookups_.model_units_by_name, std::string { package_name })) {
+            const auto& unit = model_.units()[unit_position];
             const auto unit_library = support::canonical_vhdl_spelling(
                 unit.library.empty()
                     ? std::string { "work" }
@@ -462,12 +587,10 @@ void VhdlHirBuilder::add_disconnection_specifications(
                     != package_name) {
                 continue;
             }
-            for (const auto& type : model_.types()) {
-                if (type.scope != unit.scope
-                    || support::canonical_vhdl_spelling(type.name)
-                        != simple_canonical) {
-                    continue;
-                }
+            for (const auto type_position : positions_or_empty(
+                     lookups_.model_types_by_scope_name,
+                     LookupKey { unit.scope.value(), 0U, simple_canonical })) {
+                const auto& type = model_.types()[type_position];
                 if (selected.valid() && selected != type.id) {
                     if (package_ambiguous != nullptr) {
                         *package_ambiguous = true;
@@ -510,12 +633,12 @@ void VhdlHirBuilder::add_disconnection_specifications(
                 return { };
             }
             semantic::TypeId selected;
-            for (const auto& type : model_.types()) {
+            for (const auto type_position : positions_or_empty(
+                     lookups_.model_types_by_name, simple_canonical)) {
+                const auto& type = model_.types()[type_position];
                 if (!type.source.valid()
                     || type.source.value()
-                        >= model_.source_spans().size()
-                    || support::canonical_vhdl_spelling(type.name)
-                        != simple_canonical) {
+                        >= model_.source_spans().size()) {
                     continue;
                 }
                 const auto& span
@@ -648,7 +771,17 @@ void VhdlHirBuilder::add_disconnection_specifications(
                         ? owner_library
                         : std::string { library };
                     const vh::Unit* referenced_context { };
-                    for (const auto& candidate : hir_.units()) {
+                    // BD2 E1 R2: the units whose name equals the written
+                    // name ignoring ASCII case (a superset of
+                    // unit_name_matches), then the old predicate.
+                    catch_up_hir_units();
+                    for (const auto candidate_position : positions_or_empty(
+                             lookups_.hir_units_by_lower_name,
+                             support::ascii_lower(
+                                 support::decode_vhdl_identifier(
+                                     simple_name)))) {
+                        const auto& candidate
+                            = hir_.units()[candidate_position];
                         const auto candidate_library
                             = support::canonical_vhdl_spelling(
                                 candidate.library.empty()
@@ -704,7 +837,10 @@ void VhdlHirBuilder::add_disconnection_specifications(
                         ? std::string { "work" }
                         : current_unit_->library);
                 const vh::Unit* primary_unit { };
-                for (const auto& candidate : hir_.units()) {
+                catch_up_hir_units();
+                for (const auto candidate_position : positions_or_empty(
+                         lookups_.hir_units_by_name, primary_name)) {
+                    const auto& candidate = hir_.units()[candidate_position];
                     const auto candidate_library
                         = support::canonical_vhdl_spelling(
                             candidate.library.empty() ? std::string { "work" }
@@ -781,7 +917,14 @@ void VhdlHirBuilder::add_disconnection_specifications(
         visible_scope = scope;
         while (visible_scope) {
             semantic::TypeId selected;
-            for (const auto& declaration : hir_.declarations()) {
+            // BD2 E1 R2: the declarations named like the qualifier (table
+            // order), then the old predicate unchanged.
+            catch_up_hir_declarations();
+            catch_up_model_units();
+            for (const auto declaration_position : positions_or_empty(
+                     lookups_.hir_declarations_by_name, qualifier_canonical)) {
+                const auto& declaration
+                    = hir_.declarations()[declaration_position];
                 const auto declaration_scope_valid
                     = declaration.scope.valid()
                     && declaration.scope.value()
@@ -796,33 +939,35 @@ void VhdlHirBuilder::add_disconnection_specifications(
                     && current_unit_->scope.valid()
                     && current_unit_->scope.value() < model_.scopes().size()
                     && declaration_unit.valid()
-                    && std::ranges::any_of(
-                        model_.units(),
-                        [&](const semantic::Unit& unit) {
-                            const auto library
-                                = support::canonical_vhdl_spelling(
-                                    unit.library.empty()
-                                        ? std::string { "work" }
-                                        : unit.library);
-                            return unit.id == declaration_unit
-                                && unit.language
-                                    == semantic::Language::vhdl
-                                && library == current_library
-                                && support::canonical_vhdl_spelling(unit.name)
-                                    == support::canonical_vhdl_spelling(
-                                        current_unit_->primary_name)
-                                && ((current_unit_->kind
-                                            == vh::UnitKind::architecture
-                                        && unit.kind
-                                            == semantic::UnitKind::
-                                                vhdl_entity)
-                                    || (current_unit_->kind
-                                            == vh::UnitKind::package
-                                        && unit.kind
-                                            == semantic::UnitKind::
-                                                vhdl_package
-                                        && unit.secondary_name.empty()));
-                        });
+                    && [&] {
+                        // The unit table is dense: the unit with the id.
+                        const auto* found = semantic::find_by_id(
+                            model_.units(), declaration_unit);
+                        if (found == nullptr) {
+                            return false;
+                        }
+                        const auto& unit = *found;
+                        const auto library
+                            = support::canonical_vhdl_spelling(
+                                unit.library.empty()
+                                    ? std::string { "work" }
+                                    : unit.library);
+                        return unit.id == declaration_unit
+                            && unit.language == semantic::Language::vhdl
+                            && library == current_library
+                            && support::canonical_vhdl_spelling(unit.name)
+                                == support::canonical_vhdl_spelling(
+                                    current_unit_->primary_name)
+                            && ((current_unit_->kind
+                                        == vh::UnitKind::architecture
+                                    && unit.kind
+                                        == semantic::UnitKind::vhdl_entity)
+                                || (current_unit_->kind
+                                        == vh::UnitKind::package
+                                    && unit.kind
+                                        == semantic::UnitKind::vhdl_package
+                                    && unit.secondary_name.empty()));
+                    }();
                 if ((declaration.scope != *visible_scope
                         && !visible_from_associated_primary)
                     || (declaration.form
@@ -877,7 +1022,10 @@ void VhdlHirBuilder::add_disconnection_specifications(
         }
 
         semantic::TypeId selected;
-        for (const auto& unit : model_.units()) {
+        catch_up_model_units();
+        for (const auto unit_position : positions_or_empty(
+                 lookups_.model_units_by_name, qualifier_canonical)) {
+            const auto& unit = model_.units()[unit_position];
             if (unit.language != semantic::Language::vhdl
                 || unit.kind != semantic::UnitKind::vhdl_package
                 || !unit.secondary_name.empty()
@@ -885,12 +1033,10 @@ void VhdlHirBuilder::add_disconnection_specifications(
                 != qualifier_canonical) {
                 continue;
             }
-            for (const auto& type : model_.types()) {
-                if (type.scope != unit.scope
-                    || support::canonical_vhdl_spelling(type.name)
-                        != simple_canonical) {
-                    continue;
-                }
+            for (const auto type_position : positions_or_empty(
+                     lookups_.model_types_by_scope_name,
+                     LookupKey { unit.scope.value(), 0U, simple_canonical })) {
+                const auto& type = model_.types()[type_position];
                 if (selected.valid() && selected != type.id) {
                     if (ambiguous != nullptr) {
                         *ambiguous = true;
@@ -1026,9 +1172,12 @@ predefined_subtype_attribute(
 {
     auto result = subtype_indication(type, fallback, scope, parent);
     if (!type.vhdl_written_type_mark.empty()) {
-        result.written_type_mark = vh::Name { type.vhdl_written_type_mark,
-            support::canonical_vhdl_spelling(type.vhdl_written_type_mark),
-            source(type.vhdl_written_type_mark_span), std::nullopt, { } };
+        vh::Name written;
+        written.spelling = type.vhdl_written_type_mark;
+        written.canonical
+            = support::canonical_vhdl_spelling(type.vhdl_written_type_mark);
+        written.source = source(type.vhdl_written_type_mark_span);
+        result.written_type_mark = std::move(written);
     }
     return result;
 }
@@ -1049,15 +1198,19 @@ predefined_subtype_attribute(
             -> const vh::Declaration* {
             const vh::Declaration* found = nullptr;
             auto visible_scope = std::optional<semantic::ScopeId> { scope };
+            // BD2 E1 R2: the (scope, name) declarations, last first.
+            catch_up_hir_declarations();
             while (visible_scope && found == nullptr) {
                 const auto& declarations = hir_.declarations();
-                for (auto candidate = declarations.rbegin();
-                    candidate != declarations.rend(); ++candidate) {
-                    if (candidate->scope == *visible_scope
-                        && candidate->subtype
-                        && support::canonical_vhdl_spelling(candidate->name)
-                            == name) {
-                        found = &*candidate;
+                const auto& scoped = positions_or_empty(
+                    lookups_.hir_declarations_by_scope_name,
+                    LookupKey { visible_scope->value(), 0U,
+                        std::string { name } });
+                for (auto position = scoped.rbegin();
+                    position != scoped.rend(); ++position) {
+                    const auto& candidate = declarations[*position];
+                    if (candidate.subtype) {
+                        found = &candidate;
                         break;
                     }
                 }
@@ -1070,13 +1223,14 @@ predefined_subtype_attribute(
             if (found == nullptr) {
                 // An architecture sees its entity's ports and generics,
                 // which live in the entity's scope.
-                for (const auto& candidate : hir_.declarations()) {
+                for (const auto position : positions_or_empty(
+                         lookups_.hir_declarations_by_name,
+                         std::string { name })) {
+                    const auto& candidate = hir_.declarations()[position];
                     if ((candidate.form == vh::DeclarationForm::port
                             || candidate.form
                                 == vh::DeclarationForm::generic_constant)
-                        && candidate.subtype
-                        && support::canonical_vhdl_spelling(candidate.name)
-                            == name) {
+                        && candidate.subtype) {
                         if (found != nullptr) {
                             return nullptr;
                         }
@@ -1113,12 +1267,8 @@ predefined_subtype_attribute(
                     std::unordered_set<std::uint32_t> visited;
                     while (type_id.valid()
                         && visited.insert(type_id.value()).second) {
-                        const auto definition = std::ranges::find_if(
-                            hir_.types(),
-                            [&](const vh::TypeDefinition& candidate) {
-                                return candidate.id == type_id;
-                            });
-                        if (definition == hir_.types().end()) {
+                        const auto* definition = hir_.find_type(type_id);
+                        if (definition == nullptr) {
                             break;
                         }
                         if (definition->form != vh::TypeForm::record) {
@@ -1189,15 +1339,12 @@ predefined_subtype_attribute(
             auto type_id = result.type_mark.target;
             std::unordered_set<std::uint32_t> visited;
             while (type_id.valid() && visited.insert(type_id.value()).second) {
-                const auto definition = std::ranges::find_if(hir_.types(),
-                    [&](const vh::TypeDefinition& candidate) {
-                        return candidate.id == type_id;
-                    });
-                if (definition == hir_.types().end()) {
+                const auto* definition = hir_.find_type(type_id);
+                if (definition == nullptr) {
                     break;
                 }
                 if (definition->form == vh::TypeForm::array) {
-                    object_array = &*definition;
+                    object_array = definition;
                     if (std::ranges::all_of(definition->array_dimensions,
                             [](const vh::ArrayDimension& dimension) {
                                 return !dimension.constraint;
@@ -1237,18 +1384,35 @@ predefined_subtype_attribute(
             // the type and these ranges then follow the actual.
             if (dimensions == 0U && object_array == nullptr
                 && result.type_mark.target.valid()) {
-                for (const auto& candidate : hir_.declarations()) {
-                    if (candidate.form == vh::DeclarationForm::generic_type
-                        && candidate.declared_type
-                        && *candidate.declared_type
-                            == result.type_mark.target
-                        && candidate.subtype
-                        && candidate.subtype->unspecified_class
-                            == vh::UnspecifiedTypeClass::array) {
-                        dimensions
-                            = candidate.subtype->unspecified_array_index_count;
-                        break;
+                // BD2 E1 R2: the generic type declarations of this model type
+                // (registered where declared_type is set); the first in
+                // table order that satisfies the old predicate.
+                const vh::Declaration* first_match { };
+                if (const auto registered
+                    = lookups_.generic_types_by_declared_type.find(
+                        result.type_mark.target.value());
+                    registered != lookups_.generic_types_by_declared_type.end()) {
+                    for (const auto registered_id : registered->second) {
+                        const auto* candidate
+                            = hir_.find_declaration(registered_id);
+                        if (candidate != nullptr
+                            && candidate->form
+                                == vh::DeclarationForm::generic_type
+                            && candidate->declared_type
+                            && *candidate->declared_type
+                                == result.type_mark.target
+                            && candidate->subtype
+                            && candidate->subtype->unspecified_class
+                                == vh::UnspecifiedTypeClass::array
+                            && (first_match == nullptr
+                                || candidate < first_match)) {
+                            first_match = candidate;
+                        }
                     }
+                }
+                if (first_match != nullptr) {
+                    dimensions
+                        = first_match->subtype->unspecified_array_index_count;
                 }
             }
             if (!has_index_constraint && dimensions != 0U) {
@@ -1285,11 +1449,7 @@ predefined_subtype_attribute(
             // index ranges from the object's elements (`obj.e'range`).
             const auto find_definition = [&](const semantic::TypeId id)
                 -> const vh::TypeDefinition* {
-                const auto found = std::ranges::find_if(hir_.types(),
-                    [&](const vh::TypeDefinition& candidate) {
-                        return candidate.id == id;
-                    });
-                return found == hir_.types().end() ? nullptr : &*found;
+                return hir_.find_type(id);
             };
             // The index ranges an unconstrained array subtype leaves open
             // (none for a constrained or non-array subtype).
@@ -1465,16 +1625,14 @@ predefined_subtype_attribute(
                         result.type_mark.spelling.find_last_of('.') + 1U));
                 const vh::TypeDefinition* named { };
                 bool unique = true;
-                for (const auto& candidate : hir_.types()) {
-                    if (support::canonical_vhdl_spelling(candidate.name)
-                        != mark) {
-                        continue;
-                    }
-                    unique = named == nullptr;
-                    named = &candidate;
-                    if (!unique) {
-                        break;
-                    }
+                // BD2 E1 R2: the types with this name (local name map); a
+                // second one makes the name ambiguous.
+                catch_up_hir_types();
+                const auto& named_types = positions_or_empty(
+                    lookups_.hir_types_by_name, mark);
+                unique = named_types.size() <= 1U;
+                if (!named_types.empty()) {
+                    named = &hir_.types()[named_types.back()];
                 }
                 if (unique && named != nullptr
                     && named->form == vh::TypeForm::record) {
@@ -1799,16 +1957,15 @@ predefined_subtype_attribute(
 [[nodiscard]] vh::Declaration& VhdlHirBuilder::declaration(
     const semantic::DeclarationId id)
 {
-    auto& declarations = hir_.mutable_declarations();
-    const auto found = std::find_if(
-        declarations.begin(), declarations.end(),
-        [&](const vh::Declaration& candidate) {
-            return candidate.id == id;
-        });
-    if (found == declarations.end()) {
+    // BD2 E1 R2: the indexed find (first record with the id), then the
+    // same record through the mutable table.
+    const auto* found = hir_.find_declaration(id);
+    if (found == nullptr) {
         throw std::logic_error { "missing VHDL HIR declaration" };
     }
-    return *found;
+    const auto position = static_cast<std::size_t>(
+        found - hir_.declarations().data());
+    return hir_.mutable_declarations()[position];
 }
 
 [[nodiscard]] semantic::TypeId VhdlHirBuilder::ensure_type(

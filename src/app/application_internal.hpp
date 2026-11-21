@@ -268,6 +268,16 @@ struct SystemVerilogVpiPublishedDesign {
     const SystemVerilogVpiDeferredMemory& memory, fsim_vpi_handle_v1 parent,
     std::size_t ordinal);
 
+// The first Verilog or SystemVerilog semantic unit of each `library::name`
+// (gate BD2 E1: made once per VPI design or simulation, passed to the
+// provenance helpers).
+struct VpiUnitIdentityIndex {
+    std::unordered_map<std::string, const semantic::Unit*> by_identity;
+};
+
+[[nodiscard]] VpiUnitIdentityIndex make_vpi_unit_identity_index(
+    const semantic::Model& semantics);
+
 // Create the deferred children of `parent` with their current values: the
 // words first, then the processes, then the drivers, the order the design
 // publication would have created them in, then the generate scopes.
@@ -275,6 +285,7 @@ struct SystemVerilogVpiPublishedDesign {
 materialize_systemverilog_vpi_children(
     runtime::SystemVerilogVpiObjectRegistry& registry,
     const BuiltProject& project,
+    const VpiUnitIdentityIndex& unit_identities,
     const runtime::simir::Interpreter& interpreter,
     fsim_vpi_handle_v1 parent,
     const SystemVerilogVpiDeferredChildren& deferred);
@@ -393,24 +404,9 @@ find_systemverilog_covergroup_declaration(
     const SystemVerilogCoverageHirInventory& inventory,
     std::string_view canonical_identity) noexcept;
 
-[[nodiscard]] const semantic::sv::CovergroupDeclaration*
-find_systemverilog_covergroup_declaration(
-    const semantic::sv::Hir& hir,
-    std::string_view canonical_identity) noexcept;
-
 [[nodiscard]] const semantic::sv::CovergroupInstance*
 find_systemverilog_covergroup_instance(
     const SystemVerilogCoverageHirInventory& inventory,
-    std::string_view runtime_identity) noexcept;
-
-[[nodiscard]] const semantic::sv::CovergroupInstance*
-find_systemverilog_covergroup_instance(
-    const semantic::sv::Hir& hir,
-    std::string_view runtime_identity) noexcept;
-
-[[nodiscard]] semantic::sv::CovergroupInstance*
-find_systemverilog_covergroup_instance(
-    semantic::sv::Hir& hir,
     std::string_view runtime_identity) noexcept;
 
 /// Copy mutable sampling results from the temporary frontend execution
@@ -828,6 +824,30 @@ bool same_source_path(
 
 [[nodiscard]] std::string source_path_key(
     const std::filesystem::path& path);
+
+/// An ordered list of paths answering "the first entry for which
+/// same_source_path(entry, query) holds" without comparing the query with
+/// every entry (gate BD2 E1). same_source_path is true iff the source path
+/// keys are equal, or both paths exist and name one file, or their weakly
+/// canonical forms are equal; the three keys are computed once per entry and
+/// a lookup applies same_source_path itself to the entries sharing one of
+/// the query's keys, in list order. Entries are only appended.
+class SourcePathIndex {
+public:
+    static constexpr std::size_t npos = static_cast<std::size_t>(-1);
+
+    /// Appends `path` as the next position.
+    void add(const std::filesystem::path& path);
+    [[nodiscard]] std::size_t size() const noexcept { return paths_.size(); }
+    /// The first position equivalent to `query`, or npos.
+    [[nodiscard]] std::size_t find(const std::filesystem::path& query) const;
+
+private:
+    std::vector<std::filesystem::path> paths_;
+    std::unordered_map<std::string, std::vector<std::size_t>> by_key_;
+    std::unordered_map<std::string, std::vector<std::size_t>> by_file_;
+    std::unordered_map<std::string, std::vector<std::size_t>> by_canonical_;
+};
 
 // The coverage facts of one HDL source's text: its size and the exclusion
 // pragmas it declares. Artifacts store them so coverage never rereads it.

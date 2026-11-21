@@ -1974,3 +1974,37 @@ foreign.vpi_live	system_value_sites_	D	VPI handle tables and model caches, rebui
 foreign.vpi_live	word_span_index_	D	VPI handle tables and model caches, rebuilt on demand; not saved
 foreign.vpi_live	word_spans_	D	VPI handle tables and model caches, rebuilt on demand; not saved
 foreign.vpi_live	word_writer_set_	D	VPI handle tables and model caches, rebuilt on demand; not saved
+sim.impl	coverage_maps	D	lookup map built on first use from the design tables (re-checked against table storage); derived, not saved
+sim.impl	run_lookup_maps	D	lookup map built on first use from the design tables (re-checked against table storage); derived, not saved
+foreign.vpi_live	process_by_runtime_index_	D	VPI handle tables and model caches, rebuilt on demand; not saved
+foreign.vpi_live	process_by_runtime_index_built_	D	VPI handle tables and model caches, rebuilt on demand; not saved
+foreign.vpi_live	sv_unit_by_name_	D	VPI handle tables and model caches, rebuilt on demand; not saved
+foreign.vpi_live	sv_unit_by_name_built_	D	VPI handle tables and model caches, rebuilt on demand; not saved
+foreign.vpi_live	nettype_by_unit_name_	D	VPI handle tables and model caches, rebuilt on demand; not saved
+foreign.vpi_live	nettype_by_unit_name_built_	D	VPI handle tables and model caches, rebuilt on demand; not saved
+foreign.vpi_live	vpi_callee_by_site_	D	VPI handle tables and model caches, rebuilt on demand; not saved
+foreign.vpi_live	vpi_callee_sites_built_	D	VPI handle tables and model caches, rebuilt on demand; not saved
+foreign.vpi_live	assertion_processes_by_name_	D	VPI handle tables and model caches, rebuilt on demand; not saved
+foreign.vpi_live	expressions_by_begin_	D	VPI handle tables and model caches, rebuilt on demand; not saved
+foreign.vpi_live	fail_expression_maps_built_	D	VPI handle tables and model caches, rebuilt on demand; not saved
+foreign.vpi_live	dpi_by_origin_	D	VPI handle tables and model caches, rebuilt on demand; not saved
+foreign.vpi_live	dpi_by_origin_built_	D	VPI handle tables and model caches, rebuilt on demand; not saved
+foreign.vhpi_live	hir_indexes_built_	D	VHPI model lookup maps built on first use from the HIR and design; derived, not saved
+foreign.vhpi_live	units_by_id_	D	VHPI model lookup maps built on first use from the HIR and design; derived, not saved
+foreign.vhpi_live	units_by_name_	D	VHPI model lookup maps built on first use from the HIR and design; derived, not saved
+foreign.vhpi_live	units_by_library_	D	VHPI model lookup maps built on first use from the HIR and design; derived, not saved
+foreign.vhpi_live	units_by_primary_name_	D	VHPI model lookup maps built on first use from the HIR and design; derived, not saved
+foreign.vhpi_live	declarations_by_name_	D	VHPI model lookup maps built on first use from the HIR and design; derived, not saved
+foreign.vhpi_live	package_types_by_name_	D	VHPI model lookup maps built on first use from the HIR and design; derived, not saved
+foreign.vhpi_live	package_declaration_units_	D	VHPI model lookup maps built on first use from the HIR and design; derived, not saved
+foreign.vhpi_live	catalog_by_name_	D	VHPI model lookup maps built on first use from the HIR and design; derived, not saved
+foreign.vhpi_live	catalog_addresses_	D	VHPI model lookup maps built on first use from the HIR and design; derived, not saved
+foreign.vhpi_live	catalog_indexed_	D	VHPI model lookup maps built on first use from the HIR and design; derived, not saved
+foreign.vhpi_live	design_indexes_built_	D	VHPI model lookup maps built on first use from the HIR and design; derived, not saved
+foreign.vhpi_live	process_by_runtime_index_	D	VHPI model lookup maps built on first use from the HIR and design; derived, not saved
+foreign.vhpi_live	processes_by_source_process_	D	VHPI model lookup maps built on first use from the HIR and design; derived, not saved
+foreign.vhpi_live	processes_by_source_span_	D	VHPI model lookup maps built on first use from the HIR and design; derived, not saved
+foreign.vhpi_live	instances_by_parent_path_	D	VHPI model lookup maps built on first use from the HIR and design; derived, not saved
+foreign.vhpi_live	design_roots_by_name_	D	VHPI model lookup maps built on first use from the HIR and design; derived, not saved
+foreign.vhpi_live	standard_revision_	D	VHPI model lookup maps built on first use from the HIR and design; derived, not saved
+foreign.vhpi_live	long_integers_	D	VHPI model lookup maps built on first use from the HIR and design; derived, not saved

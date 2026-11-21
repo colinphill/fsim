@@ -29,6 +29,7 @@
 #include <limits>
 #include <optional>
 #include <stdexcept>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -163,11 +164,16 @@ public:
                 }
             }
         }
+        // BD2 E1 R1: the records of the units analyzed here, from the
+        // design's per-unit item index, in table order (the order the
+        // whole-table walks visited them).
+        const auto& statement_table = design_.vhdl_hir.statements();
+        const auto statement_items = owned_positions(&CompiledVhdlUnitItems::statements);
         std::vector<std::pair<std::size_t, const vhdl::Statement*>> loops;
-        for (const auto& statement : design_.vhdl_hir.statements()) {
+        for (const auto position : statement_items) {
+            const auto& statement = statement_table[position];
             if (statement.kind == vhdl::StatementKind::loop && statement.loop_initial
-                && statement.nested_scope && !statement.loop_variable.empty()
-                && owned(statement.scope)) {
+                && statement.nested_scope && !statement.loop_variable.empty()) {
                 loops.emplace_back(depth_of(*statement.nested_scope), &statement);
             }
         }
@@ -190,33 +196,29 @@ public:
                 }
             }
         }
-        for (const auto& declaration : design_.vhdl_hir.declarations()) {
-            if (owned(declaration.scope)) {
-                type_declaration(declaration);
-            }
+        for (const auto position : owned_positions(&CompiledVhdlUnitItems::declarations)) {
+            type_declaration(design_.vhdl_hir.declarations()[position]);
         }
-        for (const auto& type : design_.vhdl_hir.types()) {
+        for (const auto position : owned_positions(&CompiledVhdlUnitItems::types)) {
+            const auto& type = design_.vhdl_hir.types()[position];
             const auto* owner = design_.vhdl_hir.find_declaration(type.declaration);
-            if (owner != nullptr && owned(owner->scope)) {
+            if (owner != nullptr) {
                 type_definition(type, owner->scope);
             }
         }
-        for (const auto& statement : design_.vhdl_hir.statements()) {
-            if (owned(statement.scope)) {
-                type_statement(statement);
-            }
+        for (const auto position : statement_items) {
+            type_statement(statement_table[position]);
         }
-        for (const auto& instance : design_.vhdl_hir.instances()) {
-            if (owned(instance.scope)) {
-                type_instance(instance);
-            }
+        for (const auto position : owned_positions(&CompiledVhdlUnitItems::instances)) {
+            type_instance(design_.vhdl_hir.instances()[position]);
         }
         // A physical literal has the type of its unit whatever its context
         // (5.2.4.1, 9.3.2): one left untyped under an unmodeled parent (a
         // projected package's aggregate, BD2) is typed alone.
         std::vector<ExpressionId> physical;
-        for (const auto& e : design_.vhdl_hir.expressions()) {
-            if (owned(e.scope) && e.marker == support::ExpressionMarker::vhdl_physical
+        for (const auto position : owned_positions(&CompiledVhdlUnitItems::expressions)) {
+            const auto& e = design_.vhdl_hir.expressions()[position];
+            if (e.marker == support::ExpressionMarker::vhdl_physical
                 && !typed_.contains(e.id.value())) {
                 physical.push_back(e.id);
             }
@@ -233,6 +235,25 @@ public:
 
 private:
     // ---- access ----------------------------------------------------------
+
+    /// The positions, in table order, of the records of one HIR table that
+    /// belong to the units this run analyzes (BD2 E1 R1: from the design's
+    /// per-unit item index; the same records `owned(scope)` accepted).
+    [[nodiscard]] std::vector<std::uint32_t> owned_positions(
+        std::vector<std::uint32_t> CompiledVhdlUnitItems::* table) const
+    {
+        std::vector<std::uint32_t> positions;
+        for (const auto unit : units_) {
+            const auto* items = design_.vhdl_unit_items(UnitId::from_index(unit));
+            if (items == nullptr) {
+                continue;
+            }
+            const auto& listed = items->*table;
+            positions.insert(positions.end(), listed.begin(), listed.end());
+        }
+        std::ranges::sort(positions);
+        return positions;
+    }
 
     [[nodiscard]] bool owned(const ScopeId scope) const
     {
@@ -486,23 +507,6 @@ private:
                 if (found->alias_target->selected
                     && std::ranges::find(targets, *found->alias_target->selected) == targets.end()) {
                     targets.push_back(*found->alias_target->selected);
-                }
-                // An alias of a library unit read from its object: the
-                // target's selection into another unit is not anchored
-                // (BD2), so it is resolved again here, by the alias's own
-                // visibility at its declaration (6.6.3, 12.3); the signature
-                // selects among the overloads (admitted below).
-                if (targets.empty() && found->alias_signature) {
-                    const auto target_parts = selected_parts(*found->alias_target);
-                    if (!target_parts.empty()) {
-                        const auto at = regions_.begin(found->alias_target->source);
-                        const auto resolution = target_parts.size() > 1U
-                            ? expanded(*found->alias_target, found->scope, found->alias_target->source)
-                            : std::optional<Resolution> { lookup_.visible(target_parts.back(), found->scope, at) };
-                        if (resolution) {
-                            targets = resolution->candidates;
-                        }
-                    }
                 }
                 for (const auto target_id : targets) {
                     const auto* target = declaration(target_id);
@@ -803,124 +807,12 @@ private:
         std::optional<vhdl::Name> conversion;
     };
 
-    [[nodiscard]] static std::string_view trimmed(std::string_view text)
-    {
-        const auto blank = [](const char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; };
-        while (!text.empty() && blank(text.front())) {
-            text.remove_prefix(1U);
-        }
-        while (!text.empty() && blank(text.back())) {
-            text.remove_suffix(1U);
-        }
-        return text;
-    }
-
-    /// The leading simple name of a written name (a basic or extended
-    /// identifier, 15.4) and the rest of it; false when it starts with none.
-    [[nodiscard]] static bool split_name(std::string_view text, std::string_view& head,
-        std::string_view& rest)
-    {
-        text = trimmed(text);
-        std::size_t end { };
-        if (!text.empty() && text.front() == '\\') {
-            end = text.find('\\', 1U);
-            if (end == std::string_view::npos) {
-                return false;
-            }
-            ++end;
-        } else {
-            while (end < text.size()
-                && (std::isalnum(static_cast<unsigned char>(text[end])) != 0 || text[end] == '_')) {
-                ++end;
-            }
-        }
-        if (end == 0U) {
-            return false;
-        }
-        head = text.substr(0U, end);
-        rest = trimmed(text.substr(end));
-        return true;
-    }
-
-    /// The type of the part of an object of type `type` that the suffixes
-    /// `suffix` of a formal designator select (4.3.2.2: indexed and sliced
-    /// names, selected names, 8.3-8.5); none when not decided here.
-    [[nodiscard]] Type designated_part(Type type, std::string_view suffix) const
-    {
-        suffix = trimmed(suffix);
-        while (type && !suffix.empty()) {
-            if (types_.class_of(type) == TypeClass::access) {
-                type = types_.designated(type); // implicit dereference (8.3)
-            }
-            if (suffix.front() == '(') {
-                std::size_t depth { };
-                std::size_t close = std::string_view::npos;
-                std::size_t commas { };
-                bool slice = false;
-                for (std::size_t at { }; at < suffix.size(); ++at) {
-                    const char c = suffix[at];
-                    if (c == '"') {
-                        at = suffix.find('"', at + 1U);
-                        if (at == std::string_view::npos) {
-                            return { };
-                        }
-                    } else if (c == '\'' && at + 2U < suffix.size() && suffix[at + 2U] == '\'') {
-                        at += 2U; // a character literal
-                    } else if (c == '(') {
-                        ++depth;
-                    } else if (c == ')') {
-                        if (--depth == 0U) {
-                            close = at;
-                            break;
-                        }
-                    } else if (depth == 1U && c == ',') {
-                        ++commas;
-                    } else if (depth == 1U && std::isalpha(static_cast<unsigned char>(c)) != 0) {
-                        std::size_t end = at;
-                        std::string word;
-                        while (end < suffix.size()
-                            && (std::isalnum(static_cast<unsigned char>(suffix[end])) != 0
-                                || suffix[end] == '_')) {
-                            word += static_cast<char>(std::tolower(static_cast<unsigned char>(suffix[end])));
-                            ++end;
-                        }
-                        const bool tick = at > 0U && suffix[at - 1U] == '\'';
-                        slice = slice || word == "to" || word == "downto"
-                            || (tick && (word == "range" || word == "reverse_range"));
-                        at = end - 1U;
-                    }
-                }
-                if (close == std::string_view::npos || types_.class_of(type) != TypeClass::array) {
-                    return { };
-                }
-                if (!slice) {
-                    if (types_.dimensions(type) != commas + 1U) {
-                        return { };
-                    }
-                    type = types_.element(type);
-                }
-                suffix = trimmed(suffix.substr(close + 1U));
-            } else if (suffix.front() == '.') {
-                std::string_view head;
-                std::string_view rest;
-                if (!split_name(suffix.substr(1U), head, rest)) {
-                    return { };
-                }
-                type = types_.record_element(type, support::vhdl_symbol(head));
-                suffix = rest;
-            } else {
-                return { };
-            }
-        }
-        return type;
-    }
-
     /// The formal of `profile` the written formal part `written` of a named
     /// association names (4.3.2.2): a formal designator `f`, `f(i)`, `f.x`,
     /// or `F(designator)` with a conversion function or type mark F, and
     /// the type its actual `actual` has; nullopt when it names no formal.
     [[nodiscard]] std::optional<Association> associate(const Profile& profile,
-        const std::string_view written, const Expression* actual)
+        const support::SymbolId symbol, const Expression* actual)
     {
         const auto formal_named = [&](const support::SymbolId symbol) {
             std::optional<std::size_t> match;
@@ -931,64 +823,56 @@ private:
             }
             return match;
         };
-        std::string_view head;
-        std::string_view rest;
-        if (!split_name(written, head, rest)) {
-            return std::nullopt;
-        }
-        const auto symbol = support::vhdl_symbol(head);
+        // The stored formal text is the base name of the formal part alone
+        // (the parser keeps the structure of `f(i)`, `f.x` and `F(f)` in
+        // the group aggregate of the actual, 6.5.7.1): no parsing of text.
+        const auto group = actual != nullptr && actual->kind == ExpressionKind::aggregate
+            && actual->marker == Marker::vhdl_formal_subelements;
         if (const auto formal = formal_named(symbol)) {
+            // `f`, or a partial formal `f(i)`, `f.x`, `f(a to b)`: the
+            // group's choices select the parts (aggregate_fits walks them
+            // against the formal's type, 4.3.2.2), so the actual is typed
+            // against the whole formal here.
             Association result;
             result.formal = *formal;
-            if (!rest.empty()) {
-                result.whole = false;
-                result.plain = false;
-                result.actual = designated_part(profile.parameters[*formal], rest);
-                result.unknown = !result.actual;
-            }
             return result;
         }
-        // function_name ( formal_designator ) or type_mark ( formal_designator ).
-        std::string_view inner_head;
-        std::string_view inner_rest;
-        ExpressionId folded;
-        if (rest.size() >= 2U && rest.front() == '(' && rest.back() == ')') {
-            if (!split_name(rest.substr(1U, rest.size() - 2U), inner_head, inner_rest)) {
-                return std::nullopt;
-            }
-        } else if (rest.empty() && actual != nullptr && actual->kind == ExpressionKind::aggregate
-            && actual->associations.size() == 1U && actual->associations.front().choices.size() == 1U) {
-            // The parser reads `F(f) => actual` as an individual association
-            // of the formal F: an aggregate whose one choice is f (4.3.2.2).
-            const auto* choice = node(actual->associations.front().choices.front());
-            if (choice == nullptr || !split_name(choice->text, inner_head, inner_rest)
-                || !inner_rest.empty()) {
-                return std::nullopt;
-            }
-            folded = actual->associations.front().value;
-            // `F(f, g) => a`: the parser nests one aggregate per further
-            // selector, built over the group's own span (a written aggregate
-            // actual has its own). 4.3.2.2: `F(formal_designator)` holds one
-            // designator, so this names no formal.
-            if (const auto* value = node(folded); value != nullptr
-                && value->kind == ExpressionKind::aggregate && value->source == actual->source) {
-                return std::nullopt;
-            }
-        } else {
+        // function_name ( formal_designator ) or type_mark ( formal_designator ):
+        // the parser reads `F(f) => actual` as an individual association of
+        // the formal F, a group whose one choice is the designator f (4.3.2.2).
+        if (!group || actual->associations.size() != 1U
+            || actual->associations.front().choices.size() != 1U) {
             return std::nullopt;
         }
-        const auto formal = formal_named(support::vhdl_symbol(inner_head));
+        const auto* choice = node(actual->associations.front().choices.front());
+        if (choice == nullptr || choice->kind != ExpressionKind::name || !choice->referenced_name) {
+            return std::nullopt;
+        }
+        const auto designator = selected_parts(*choice->referenced_name);
+        if (designator.size() != 1U) {
+            return std::nullopt; // `F(r.f)`, `F(f(i))`: no simple designator
+        }
+        const ExpressionId folded = actual->associations.front().value;
+        // `F(f, g) => a`: the parser nests one group per further selector,
+        // marked vhdl_formal_subelements_nested (a written aggregate actual
+        // is not). 4.3.2.2: `F(formal_designator)` holds one designator, so
+        // this names no formal.
+        if (const auto* value = node(folded); value != nullptr
+            && value->kind == ExpressionKind::aggregate
+            && value->marker == Marker::vhdl_formal_subelements_nested) {
+            return std::nullopt;
+        }
+        const auto formal = formal_named(designator.front());
         if (!formal) {
             return std::nullopt;
         }
         Association result;
         result.formal = *formal;
-        result.whole = inner_rest.empty();
+        result.whole = true;
         result.plain = false;
         result.unknown = true;
         result.inner = folded;
-        const auto designated = inner_rest.empty() ? profile.parameters[*formal]
-                                                   : designated_part(profile.parameters[*formal], inner_rest);
+        const auto designated = profile.parameters[*formal];
         if (designated && actual != nullptr) {
             // The conversion function's result (the formal converts to the
             // actual's type), else the type mark.
@@ -1028,8 +912,8 @@ private:
         // 4.3.2.2, 6.5.7.1: the stored result of the conversion's name, which
         // elaboration reads instead of looking F up again.
         vhdl::Name conversion;
-        conversion.spelling = std::string { head };
-        conversion.canonical = support::canonical_vhdl_spelling(head);
+        conversion.spelling = std::string { support::SymbolTable::global().text(symbol) };
+        conversion.canonical = conversion.spelling;
         conversion.symbol = symbol;
         conversion.analyzed = true;
         if (actual != nullptr) {
@@ -1085,7 +969,7 @@ private:
     /// designators `names` (empty: positional; 6.5.7.1, 4.2.2.1); the
     /// interpretation, or nullopt when the actuals do not fit.
     [[nodiscard]] std::optional<Meaning> apply(const Profile& profile,
-        const std::vector<ExpressionId>& operands, const std::vector<std::string>& names,
+        const std::vector<ExpressionId>& operands, const std::span<const support::SymbolId> names,
         const std::size_t first)
     {
         if (profile.source == Profile::Source::declaration) {
@@ -1112,7 +996,7 @@ private:
         bool named = false;
         for (std::size_t index { }; index < count; ++index) {
             const auto position = index + first;
-            const bool is_named = position < names.size() && !names[position].empty();
+            const bool is_named = position < names.size() && names[position].valid();
             if (is_named) {
                 named = true;
                 const auto written = associate(profile, names[position], node(operands[position]));
@@ -1200,9 +1084,10 @@ private:
                     meaning.conversions[index + first] = associations[index]->conversion;
                 }
             }
-            if (profile.source != Profile::Source::implicit) {
-                meaning.formals[index + first] = static_cast<std::uint32_t>(formal);
-            }
+            // For an implicit operation the position is in its 5.x profile
+            // (FILE_OPEN(STATUS, F, ...) = 0, 1, ...); only procedure calls
+            // store those (the lowerer reads them for file operations).
+            meaning.formals[index + first] = static_cast<std::uint32_t>(formal);
         }
         switch (profile.source) {
         case Profile::Source::declaration: {
@@ -1751,12 +1636,16 @@ private:
     /// own: it is modeled when its actuals are, which then decide (12.5).
     [[nodiscard]] bool actual_unmodeled(const ExpressionId id)
     {
+        // A group of subelement associations (6.5.7.1), and the group the
+        // parser nests in it for a further selector, is unmodeled when one
+        // of its actuals is.
         const auto* group = node(id);
         if (group != nullptr && group->kind == ExpressionKind::aggregate
-            && group->marker == Marker::vhdl_formal_subelements) {
+            && (group->marker == Marker::vhdl_formal_subelements
+                || group->marker == Marker::vhdl_formal_subelements_nested)) {
             const auto associations = group->associations;
             return std::ranges::any_of(associations, [&](const auto& association) {
-                return !association.value.valid() || interpret(association.value).unmodeled;
+                return !association.value.valid() || actual_unmodeled(association.value);
             });
         }
         return interpret(id).unmodeled;
@@ -1957,7 +1846,7 @@ private:
             if (!function_profile(profile)) {
                 continue;
             }
-            if (auto meaning = apply(profile, e.operands, e.argument_names, 0U)) {
+            if (auto meaning = apply(profile, e.operands, e.argument_symbols, 0U)) {
                 result.list.push_back(std::move(*meaning));
             }
         }
@@ -3075,7 +2964,8 @@ private:
         e.predefined_operation = meaning.operation;
         e.predefined_attribute = meaning.attribute;
         e.resolved_formals.clear();
-        if (std::ranges::any_of(meaning.formals, [](const std::uint32_t formal) { return formal != vhdl::no_formal; })) {
+        if (meaning.kind != Interpretation::operation
+            && std::ranges::any_of(meaning.formals, [](const std::uint32_t formal) { return formal != vhdl::no_formal; })) {
             e.resolved_formals = meaning.formals;
         }
         if ((meaning.kind == Interpretation::function_call
@@ -3431,6 +3321,12 @@ private:
 
     void type_procedure(const vhdl::Statement& s)
     {
+        if (s.predefined_operation != vhdl::PredefinedOperation::none) {
+            // Retyping starts clean (idempotent): the pick below stores it.
+            auto& stale = design_.vhdl_hir.mutable_statements()[statement_position(s)];
+            stale.predefined_operation = vhdl::PredefinedOperation::none;
+            stale.predefined_operation_type = { };
+        }
         const auto parts = selected_parts(s.procedure);
         if (parts.empty()) {
             return;
@@ -3445,10 +3341,10 @@ private:
             return;
         }
         std::vector<ExpressionId> actuals;
-        std::vector<std::string> names;
+        std::vector<support::SymbolId> names;
         for (const auto& argument : s.procedure_arguments) {
             actuals.push_back(argument.actual);
-            names.push_back(argument.formal ? std::string { argument.formal->text() } : std::string { });
+            names.push_back(argument.formal ? argument.formal->symbol : support::SymbolId { });
         }
         std::vector<Meaning> fitting;
         unsigned best = std::numeric_limits<unsigned>::max();
@@ -3501,9 +3397,39 @@ private:
         if (chosen.declaration.valid() && chosen.operation == vhdl::PredefinedOperation::none) {
             statement.resolved_procedure = chosen.declaration;
         }
+        // 5.4.3, 5.5.2: an implicit operation (DEALLOCATE, a file operation)
+        // has no declaration; the operation and the type of its first
+        // operand (the file or access type) are stored instead.
+        if (chosen.operation != vhdl::PredefinedOperation::none) {
+            statement.predefined_operation = chosen.operation;
+            // The FILE (or access) operand: FILE_OPEN with a STATUS result
+            // has the status first, the file second.
+            const std::size_t at = chosen.operation == vhdl::PredefinedOperation::file_open_status ? 1U : 0U;
+            if (at < chosen.operands.size()) {
+                statement.predefined_operation_type = chosen.operands[at];
+            }
+        }
         statement.resolved_formals.clear();
         if (std::ranges::any_of(chosen.formals, [](const std::uint32_t formal) { return formal != vhdl::no_formal; })) {
             statement.resolved_formals = chosen.formals;
+        }
+        // 6.5.7.1: the conversion F of a formal part `F(f) => actual`, as
+        // the analyzed Name the typing decided (anchored by the stamp).
+        for (std::size_t index { }; index < statement.procedure_arguments.size(); ++index) {
+            auto& argument = statement.procedure_arguments[index];
+            argument.conversion.reset();
+            if (index < chosen.conversions.size() && chosen.conversions[index]) {
+                auto conversion = *chosen.conversions[index];
+                if (argument.formal) {
+                    conversion.spelling = argument.formal->spelling;
+                    conversion.canonical = argument.formal->canonical;
+                    if (argument.formal->symbol.valid()) {
+                        conversion.symbol = argument.formal->symbol;
+                    }
+                    conversion.source = argument.formal->source;
+                }
+                argument.conversion = std::move(conversion);
+            }
         }
         for (std::size_t index { }; index < actuals.size(); ++index) {
             if (select_inner(chosen, index, actuals[index], chosen.operands[index])) {
@@ -3535,14 +3461,11 @@ private:
                 }
                 const auto id = *association.expression;
                 Type type;
-                std::string_view head;
-                std::string_view rest;
                 if (association.kind == vhdl::AssociationKind::expression
                     && association.formal && association.formal->analyzed
                     && association.formal->selected
                     && !association.formal_conversion
-                    && split_name(association.formal->text(), head, rest)
-                    && rest.empty()) {
+                    && selected_parts(*association.formal).size() == 1U) {
                     if (const auto* formal = declaration(*association.formal->selected);
                         formal != nullptr && formal->subtype
                         && (formal->form == vhdl::DeclarationForm::port
@@ -3633,10 +3556,8 @@ private:
         std::size_t typed { };
         std::size_t unmodeled { };
         std::size_t unreached { };
-        for (const auto& e : design_.vhdl_hir.expressions()) {
-            if (!owned(e.scope)) {
-                continue;
-            }
+        for (const auto position : owned_positions(&CompiledVhdlUnitItems::expressions)) {
+            const auto& e = design_.vhdl_hir.expressions()[position];
             if (typed_.contains(e.id.value())) {
                 ++typed;
                 continue;

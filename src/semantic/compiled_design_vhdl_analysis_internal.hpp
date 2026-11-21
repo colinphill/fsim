@@ -399,6 +399,13 @@ struct NameSite {
 void visit_names(vhdl::Hir& hir, const vhdl::Unit& unit,
     const std::function<void(const NameSite&)>& visit);
 
+/// As above, also setting Statement::loop_target of every exit and next
+/// statement of `unit` (10.11, 10.12); the statements whose label names no
+/// enclosing loop are appended to `unresolved_loop_controls`.
+void visit_names(vhdl::Hir& hir, const vhdl::Unit& unit,
+    const std::function<void(const NameSite&)>& visit,
+    std::vector<StatementId>& unresolved_loop_controls);
+
 /// The simple names of a selected name's text (`a.b.c`, `P."+"`,
 /// `\ext.id\.x`), each interned with support::vhdl_symbol; empty for a
 /// malformed text. A simple name is one part.

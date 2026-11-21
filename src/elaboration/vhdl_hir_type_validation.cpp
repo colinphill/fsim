@@ -219,7 +219,7 @@ private:
     // The whole-HIR sets that do not depend on the specialization's actuals,
     // derived on first use and kept on the shared lowering index when there
     // is one.
-    const VhdlLoweringIndex::ValidationFacts& validation_facts()
+    const VhdlLoweringIndex::ValidationFacts& validation_facts() const
     {
         const auto& hir = specialization_.design().vhdl_hir;
         auto& slot = lowering_index_ != nullptr
@@ -229,6 +229,21 @@ private:
             return *slot;
         }
         auto& facts = slot.emplace();
+        {
+            // BD2 E1 R1b: the entities by lowercase name (first in HIR
+            // order wins), built once per design.
+            std::size_t position { };
+            for (const auto& unit : hir.units()) {
+                if (unit.kind == semantic::vhdl::UnitKind::entity) {
+                    std::string lowered { unit.name };
+                    lowercase_ascii(lowered);
+                    facts.entity_name_lengths.insert(lowered.size());
+                    facts.entities_by_name.try_emplace(std::move(lowered),
+                        std::pair { position, &unit });
+                }
+                ++position;
+            }
+        }
         for (const auto& unit : hir.units()) {
             std::string lowered { unit.name };
             lowercase_ascii(lowered);
@@ -410,8 +425,8 @@ private:
                 return std::nullopt;
             }
             std::optional<semantic::TypeId> selected;
-            for (const auto& package :
-                specialization_.design().vhdl_units()) {
+            for (const auto position : units_named(package_name)) {
+                const auto& package = unit_at(position);
                 if (package.kind != semantic::vhdl::UnitKind::package
                     || !package.primary_name.empty()
                     || !equal_ignoring_ascii_case(
@@ -464,12 +479,10 @@ private:
                 if (stored->type) {
                     return stored->type;
                 }
-                if (stored->standard_scalar_type
-                        != semantic::CompiledVhdlStandardScalarIdentity::none
-                    || stored->builtin_type
-                        != semantic::vhdl::BuiltinTypeIdentity::none) {
-                    return std::nullopt;
-                }
+                // Any other stored result is a STANDARD row (scalar,
+                // builtin, or an enumeration such as FILE_OPEN_STATE /
+                // FILE_ORIGIN_KIND, 16.3): no declared type.
+                return std::nullopt;
             } else if (subtype.written_type_mark->analyzed
                 && semantic::CompiledDesignResolver { specialization_ }
                        .vhdl_scope_analyzed(mark_scope())) {
@@ -605,35 +618,174 @@ private:
         return result;
     }
 
+    // Whether `candidate` is a callable declaration whose return identifier
+    // or formal list holds `id`. BD2 E1 R1: reached through the child's owner
+    // and the callable of the child's own scope, never a table walk.
+    // Positions in the design's VHDL HIR of the items of the validated
+    // entity and architecture, in HIR order; every position when the lookup
+    // indexes are stale. Loops over them still check selected_scope.
+    struct SelectedItems {
+        std::vector<std::uint32_t> declarations;
+        std::vector<std::uint32_t> types;
+        std::vector<std::uint32_t> expressions;
+        std::vector<std::uint32_t> statements;
+        std::vector<std::uint32_t> processes;
+        std::vector<std::uint32_t> instances;
+    };
+
+    [[nodiscard]] const SelectedItems& selected_items() const
+    {
+        if (selected_items_) {
+            return *selected_items_;
+        }
+        const auto& design = specialization_.design();
+        const auto* entity = design.vhdl_unit_items(entity_.id);
+        const auto* architecture = design.vhdl_unit_items(architecture_.id);
+        auto& items = selected_items_.emplace();
+        const auto select = [&](std::vector<std::uint32_t> SelectedItems::*
+                                    result,
+                                const std::vector<std::uint32_t>
+                                    semantic::CompiledVhdlUnitItems::*member) {
+            auto& positions = items.*result;
+            if (entity_.id == architecture_.id) {
+                positions = entity->*member;
+            } else {
+                std::ranges::merge(entity->*member, architecture->*member,
+                    std::back_inserter(positions));
+            }
+        };
+        using Items = semantic::CompiledVhdlUnitItems;
+        select(&SelectedItems::declarations, &Items::declarations);
+        select(&SelectedItems::types, &Items::types);
+        select(&SelectedItems::expressions, &Items::expressions);
+        select(&SelectedItems::statements, &Items::statements);
+        select(&SelectedItems::processes, &Items::processes);
+        select(&SelectedItems::instances, &Items::instances);
+        return items;
+    }
+
+    // The items of `collection` at `positions`.
+    template <typename Item>
+    [[nodiscard]] static auto selected(const std::vector<Item>& collection,
+        const std::vector<std::uint32_t>& positions)
+    {
+        return positions
+            | std::views::transform(
+                [&collection](const std::uint32_t position) -> const Item& {
+                    return collection[position];
+                });
+    }
+    [[nodiscard]] auto unit_declarations() const
+    {
+        return selected(specialization_.design().vhdl_hir.declarations(),
+            selected_items().declarations);
+    }
+    [[nodiscard]] auto unit_types() const
+    {
+        return selected(specialization_.design().vhdl_hir.types(),
+            selected_items().types);
+    }
+    [[nodiscard]] auto unit_expressions() const
+    {
+        return selected(specialization_.design().vhdl_hir.expressions(),
+            selected_items().expressions);
+    }
+    [[nodiscard]] auto unit_statements() const
+    {
+        return selected(specialization_.design().vhdl_hir.statements(),
+            selected_items().statements);
+    }
+    [[nodiscard]] auto unit_processes() const
+    {
+        return selected(specialization_.design().vhdl_hir.processes(),
+            selected_items().processes);
+    }
+    [[nodiscard]] auto unit_instances() const
+    {
+        return selected(specialization_.design().vhdl_hir.instances(),
+            selected_items().instances);
+    }
+
+    // BD2 E1 R1b: the positions (HIR order) of the design's VHDL units whose
+    // name equals `name` ignoring ASCII case, from the hub index: a superset
+    // of every VHDL name rule; a caller applies the exact rule (library,
+    // extended identifiers) itself.
+    [[nodiscard]] std::span<const std::uint32_t> units_named(
+        const std::string_view name) const
+    {
+        return specialization_.design().vhdl_units_named_ignoring_case(name);
+    }
+    [[nodiscard]] const semantic::vhdl::Unit& unit_at(
+        const std::uint32_t position) const
+    {
+        return specialization_.design().vhdl_hir.units()[position];
+    }
+
+    // The first entity (HIR order) whose lowercase name occurs in
+    // `spelling` (already lowercase), or null; probes the substrings of the
+    // spelling whose length some entity name has.
+    [[nodiscard]] const semantic::vhdl::Unit* first_entity_within(
+        const std::string_view spelling) const
+    {
+        const auto& facts = validation_facts();
+        const std::pair<std::size_t, const semantic::vhdl::Unit*>* best
+            = nullptr;
+        for (const auto length : facts.entity_name_lengths) {
+            if (length > spelling.size()) {
+                break;
+            }
+            for (std::size_t start { }; start + length <= spelling.size();
+                 ++start) {
+                std::string probe { spelling.substr(start, length) };
+                const auto found = facts.entities_by_name.find(probe);
+                if (found != facts.entities_by_name.end()
+                    && (best == nullptr || found->second.first < best->first)) {
+                    best = &found->second;
+                }
+            }
+        }
+        return best == nullptr ? nullptr : best->second;
+    }
+
+    bool callable_lists(const std::optional<semantic::DeclarationId> candidate,
+        const semantic::DeclarationId id, const bool return_identifier) const
+    {
+        if (!candidate) {
+            return false;
+        }
+        const auto declaration = specialization_.find_declaration(*candidate);
+        if (!declaration || declaration->vhdl == nullptr
+            || !declaration->vhdl->callable) {
+            return false;
+        }
+        const auto& callable = *declaration->vhdl->callable;
+        return return_identifier
+            ? callable.return_identifier && *callable.return_identifier == id
+            : std::ranges::find(callable.formals, id) != callable.formals.end();
+    }
+
+    bool callable_lists_child(
+        const semantic::DeclarationId id, const bool return_identifier) const
+    {
+        const auto& design = specialization_.design();
+        if (callable_lists(design.declaration_owner(id), id, return_identifier)) {
+            return true;
+        }
+        const auto child = specialization_.find_declaration(id);
+        return child && child->vhdl != nullptr && child->vhdl->scope.valid()
+            && callable_lists(design.callable_of_scope(child->vhdl->scope), id,
+                return_identifier);
+    }
+
     bool contextual_result_declaration(
         const semantic::DeclarationId id) const
     {
-        return std::ranges::any_of(
-            specialization_.design().vhdl_hir.declarations(),
-            [&](const auto& stored) {
-                const auto declaration
-                    = specialization_.find_declaration(stored.id);
-                return declaration && declaration->vhdl != nullptr
-                    && declaration->vhdl->callable
-                    && declaration->vhdl->callable->return_identifier
-                    && *declaration->vhdl->callable->return_identifier
-                        == id;
-            });
+        return callable_lists_child(id, true);
     }
 
     bool subprogram_formal(const semantic::DeclarationId id) const
     {
-        return std::ranges::any_of(
-            specialization_.design().vhdl_hir.declarations(),
-            [&](const auto& stored) {
-                const auto declaration
-                    = specialization_.find_declaration(stored.id);
-                return declaration && declaration->vhdl != nullptr
-                    && declaration->vhdl->callable
-                    && std::ranges::find(
-                           declaration->vhdl->callable->formals, id)
-                        != declaration->vhdl->callable->formals.end();
-            });
+        return callable_lists_child(id, false);
     }
 
     bool contextual_result_prefix(
@@ -3415,8 +3567,7 @@ private:
     {
         using Form = semantic::vhdl::DeclarationForm;
         const auto& scopes = specialization_.design().semantics.scopes();
-        const auto& declarations
-            = specialization_.design().vhdl_hir.declarations();
+        const auto& vhdl_hir = specialization_.design().vhdl_hir;
         const auto visible_in = [&](const semantic::ScopeId inner,
                                     const semantic::ScopeId outer) {
             return semantic::scope_distance(
@@ -3447,7 +3598,9 @@ private:
                 && (scopes[scope.value()].unit == entity_.id
                     || scopes[scope.value()].unit == architecture_.id);
         };
-        for (const auto& declaration : declarations) {
+        // BD2 E1 R1: the entity's and architecture's declarations, in HIR
+        // order, not every declaration of the design.
+        for (const auto& declaration : unit_declarations()) {
             if (declaration.form != Form::attribute_specification
                 || !declaration.attribute || !local_scope(declaration.scope)) {
                 continue;
@@ -3502,10 +3655,16 @@ private:
                     const auto& b = spans[earlier.value()].begin;
                     return a.line > b.line || (a.line == b.line && a.column > b.column);
                 };
-                for (const auto& candidate : declarations) {
-                    if (!equal_ignoring_ascii_case(candidate.name, spelling)) {
+                for (const auto candidate_id :
+                    specialization_.design().vhdl_declarations_named_ignoring_case(spelling)) {
+                    const auto* candidate_record
+                        = vhdl_hir.find_declaration(candidate_id);
+                    if (candidate_record == nullptr
+                        || !equal_ignoring_ascii_case(
+                            candidate_record->name, spelling)) {
                         continue;
                     }
+                    const auto& candidate = *candidate_record;
                     if (candidate.scope == declaration.scope
                         && candidate.form != Form::attribute_specification
                         && follows(candidate.source, declaration.source)) {
@@ -4021,11 +4180,14 @@ private:
             // components as record elements. Prefer an explicit package
             // prefix when it names a compiled package; otherwise use the
             // first component as the selected object.
-            const auto& units = specialization_.design().vhdl_units();
             std::optional<std::size_t> prefix_size;
             if (parts.size() >= 3U) {
-                const auto package = std::ranges::find_if(
-                    units, [&](const semantic::vhdl::Unit& unit) {
+                // BD2 E1 R1b: packages by name (units_named), then the exact
+                // identifier rule.
+                const auto package = std::ranges::any_of(
+                    units_named(parts[1].spelling),
+                    [&](const std::uint32_t position) {
+                        const auto& unit = unit_at(position);
                         return unit.kind
                                 == semantic::vhdl::UnitKind::package
                             && unit.primary_name.empty()
@@ -4034,20 +4196,22 @@ private:
                             && same_identifier(unit.name,
                                 parts[1].spelling);
                     });
-                if (package != units.end()) {
+                if (package) {
                     prefix_size = 3U;
                 }
             }
             if (!prefix_size && parts.size() >= 2U) {
-                const auto package = std::ranges::find_if(
-                    units, [&](const semantic::vhdl::Unit& unit) {
+                const auto package = std::ranges::any_of(
+                    units_named(parts[0].spelling),
+                    [&](const std::uint32_t position) {
+                        const auto& unit = unit_at(position);
                         return unit.kind
                                 == semantic::vhdl::UnitKind::package
                             && unit.primary_name.empty()
                             && same_identifier(unit.name,
                                 parts[0].spelling);
                     });
-                if (package != units.end()) {
+                if (package) {
                     prefix_size = 2U;
                 }
             }
@@ -5128,18 +5292,11 @@ private:
     // Whether a scope lies within a subprogram body or declaration.
     bool within_subprogram(semantic::ScopeId scope)
     {
-        if (!callable_scopes_) {
-            callable_scopes_.emplace();
-            for (const auto& candidate : specialization_.design().vhdl_hir.declarations()) {
-                if (candidate.callable && candidate.nested_scope) {
-                    callable_scopes_->insert(candidate.nested_scope->value());
-                }
-            }
-        }
         const auto& scopes = specialization_.design().semantics.scopes();
         // Each step moves to the parent scope, so the walk ends.
         while (scope.valid() && scope.value() < scopes.size()) {
-            if (callable_scopes_->contains(scope.value())) {
+            // BD2 E1 R1: the callable whose nested scope this is, by index.
+            if (specialization_.design().callable_of_scope(scope)) {
                 return true;
             }
             const auto parent = scopes[scope.value()].parent;
@@ -5147,6 +5304,57 @@ private:
                 break;
             }
             scope = *parent;
+        }
+        return false;
+    }
+
+    // The design-wide names a use may rely on without a resolver
+    // declaration: physical unit names, enumeration literals (also visible
+    // through an alias of their type, 6.6.3), and any declaration made
+    // visible in ways the resolver does not model (compiler-supplied VITAL
+    // and STD.ENV declarations, selected visibility); labels, design units
+    // and record elements are not declarations.
+    bool design_exempt_name(const std::string_view name)
+    {
+        const auto& design = specialization_.design();
+        const auto physical = design.vhdl_physical_units_named(name);
+        if (physical && !physical->empty()) {
+            return true;
+        }
+        const auto literals = design.vhdl_enumeration_literals_spelled(name);
+        if (literals && !literals->empty()) {
+            return true;
+        }
+        const auto& scopes = design.semantics.scopes();
+        for (const auto id : design.vhdl_declarations_named_ignoring_case(name)) {
+            const auto* declaration = design.vhdl_hir.find_declaration(id);
+            if (declaration == nullptr
+                || !equal_ignoring_ascii_case(declaration->name, name)) {
+                continue;
+            }
+            // Formals and locals of the STD and IEEE packages (`l`, `r`)
+            // are never visible by their simple names.
+            const auto unit = declaration->scope.valid()
+                    && declaration->scope.value() < scopes.size()
+                ? design.find_unit(scopes[declaration->scope.value()].unit)
+                : std::nullopt;
+            if (unit && unit->vhdl != nullptr
+                && (equal_ignoring_ascii_case(unit->vhdl->library, "ieee")
+                    || equal_ignoring_ascii_case(unit->vhdl->library, "std"))) {
+                continue;
+            }
+            // Block and generate labels are not values.
+            if (declaration->form == semantic::vhdl::DeclarationForm::generated) {
+                continue;
+            }
+            // A formal or local of a subprogram in another design unit
+            // is visible only within that subprogram.
+            if (unit && unit->vhdl != nullptr && unit->vhdl->id != entity_.id
+                && unit->vhdl->id != architecture_.id
+                && within_subprogram(declaration->scope)) {
+                continue;
+            }
+            return true;
         }
         return false;
     }
@@ -5181,45 +5389,8 @@ private:
                     }
                 }
             }
-            for (const auto& type : specialization_.design().vhdl_hir.types()) {
-                for (const auto& unit : type.physical_units) {
-                    add(unit.name);
-                }
-            }
             for (const auto& unit : elaboration_detail::vhdl_time_units) {
                 add(unit.first);
-            }
-            // A name declared anywhere in the design may be made visible in
-            // ways the resolver does not model (compiler-supplied VITAL and
-            // STD.ENV declarations, selected visibility); labels, design
-            // units and record elements are not declarations.
-            const auto& scopes = specialization_.design().semantics.scopes();
-            for (const auto& declaration :
-                specialization_.design().vhdl_hir.declarations()) {
-                // Formals and locals of the STD and IEEE packages (`l`, `r`)
-                // are never visible by their simple names.
-                const auto unit = declaration.scope.valid()
-                        && declaration.scope.value() < scopes.size()
-                    ? specialization_.design().find_unit(
-                          scopes[declaration.scope.value()].unit)
-                    : std::nullopt;
-                if (unit && unit->vhdl != nullptr
-                    && (equal_ignoring_ascii_case(unit->vhdl->library, "ieee")
-                        || equal_ignoring_ascii_case(unit->vhdl->library, "std"))) {
-                    continue;
-                }
-                // Block and generate labels are not values.
-                if (declaration.form == semantic::vhdl::DeclarationForm::generated) {
-                    continue;
-                }
-                // A formal or local of a subprogram in another design unit
-                // is visible only within that subprogram.
-                if (unit && unit->vhdl != nullptr && unit->vhdl->id != entity_.id
-                    && unit->vhdl->id != architecture_.id
-                    && within_subprogram(declaration.scope)) {
-                    continue;
-                }
-                add(declaration.name);
             }
             // STD.ENV directory and file status literals, provided by the
             // compiler without retained declarations (VHDL-2019 16.5).
@@ -5229,17 +5400,22 @@ private:
                      "status_access_denied", "status_error" }) {
                 add(literal);
             }
-            // Enumeration literals also become visible through an alias of
-            // their type (6.6.3).
-            for (const auto& type : specialization_.design().vhdl_hir.types()) {
-                for (const auto& literal : type.enumeration_literals) {
-                    add(literal.spelling);
-                }
-            }
         }
         std::string lowered { name };
         lowercase_ascii(lowered);
-        return exempt_names_->contains(lowered);
+        if (exempt_names_->contains(lowered)) {
+            return true;
+        }
+        // BD2 E1 R1: the design-wide part of the set (physical unit names,
+        // enumeration literals, declarations visible from other units) is
+        // asked per name through the design's name indexes and memoized.
+        const auto memo = design_exempt_names_.find(lowered);
+        if (memo != design_exempt_names_.end()) {
+            return memo->second;
+        }
+        const bool exempt = design_exempt_name(name);
+        design_exempt_names_.emplace(std::move(lowered), exempt);
+        return exempt;
     }
 
     static bool vhdl_character_control_literal(const std::string_view name)
@@ -6645,23 +6821,6 @@ private:
                 || equal_ignoring_ascii_case(expression.text, "'delayed"))) {
             return;
         }
-        if (!signal_formals_) {
-            signal_formals_.emplace();
-            for (const auto& declaration :
-                specialization_.design().vhdl_hir.declarations()) {
-                if (!declaration.callable) {
-                    continue;
-                }
-                for (const auto formal : declaration.callable->formals) {
-                    const auto record = specialization_.find_declaration(formal);
-                    if (record && record->vhdl != nullptr
-                        && record->vhdl->object_class
-                            == semantic::vhdl::ObjectClass::signal) {
-                        signal_formals_->insert(formal.value());
-                    }
-                }
-            }
-        }
         const auto prefix = specialization_.find_expression(expression.operands.front());
         if (!prefix || prefix->vhdl == nullptr || !prefix->vhdl->referenced_name) {
             return;
@@ -6671,7 +6830,15 @@ private:
             : semantic::CompiledDesignResolver { specialization_ }
                   .resolve_vhdl(*prefix->vhdl->referenced_name, prefix->vhdl->scope)
                   .unique();
-        if (selected && signal_formals_->contains(selected->value())) {
+        // BD2 E1 R1: a signal formal of some callable, asked of the one
+        // candidate through the owner indexes.
+        const auto selected_record = selected
+            ? specialization_.find_declaration(*selected)
+            : std::nullopt;
+        if (selected_record && selected_record->vhdl != nullptr
+            && selected_record->vhdl->object_class
+                == semantic::vhdl::ObjectClass::signal
+            && subprogram_formal(*selected)) {
             report("FSIM-ELAB-VHATTR-012",
                 "the attribute " + expression.text
                     + " of a formal signal parameter cannot be read",
@@ -7175,7 +7342,14 @@ private:
         }
         const auto prefix = std::string_view { expression.text }.substr(0U, dot);
         const auto& scopes = specialization_.design().semantics.scopes();
-        for (const auto& declaration : specialization_.design().vhdl_hir.declarations()) {
+        for (const auto candidate_id :
+            specialization_.design().vhdl_declarations_named_ignoring_case(prefix)) {
+            const auto* candidate_record
+                = specialization_.design().vhdl_hir.find_declaration(candidate_id);
+            if (candidate_record == nullptr) {
+                continue;
+            }
+            const auto& declaration = *candidate_record;
             if (declaration.direction != semantic::vhdl::Direction::output
                 || !declaration.subtype
                 || (declaration.form != semantic::vhdl::DeclarationForm::variable
@@ -7421,11 +7595,13 @@ private:
     void validate_subprogram_bodies(
         const std::function<bool(semantic::ScopeId)>& selected_scope)
     {
-        const auto& declarations = specialization_.design().vhdl_hir.declarations();
+        // BD2 E1 R1: the unit's own declarations (selected_scope still
+        // decides); the bodies are looked up by name.
+        const auto& hir = specialization_.design().vhdl_hir;
         // A protected type's methods have their bodies in the protected type
         // body, which may be in a package body.
         const auto& protected_methods = validation_facts().protected_methods;
-        for (const auto& declaration : declarations) {
+        for (const auto& declaration : unit_declarations()) {
             if (protected_methods.contains(declaration.id.value())) {
                 continue;
             }
@@ -7458,7 +7634,10 @@ private:
                 }
                 return false;
             };
-            const auto has_body = std::ranges::any_of(declarations, [&](const auto& other) {
+            const auto has_body = std::ranges::any_of(
+                specialization_.design().vhdl_declarations_named_ignoring_case(declaration.name),
+                [&](const semantic::DeclarationId other_id) {
+                const auto& other = *hir.find_declaration(other_id);
                 return other.callable && other.callable->defined
                     && equal_ignoring_ascii_case(other.name, declaration.name)
                     && (other.scope == declaration.scope
@@ -7481,11 +7660,11 @@ private:
         if (!scope.valid() || scope.value() >= scopes.size()) {
             return architecture_.standard;
         }
-        const auto unit = scopes[scope.value()].unit;
-        for (const auto& candidate : specialization_.design().vhdl_hir.units()) {
-            if (candidate.id == unit) {
-                return candidate.standard;
-            }
+        // BD2 E1 R1: the unit by identity.
+        const auto unit
+            = specialization_.design().find_unit(scopes[scope.value()].unit);
+        if (unit && unit->vhdl != nullptr) {
+            return unit->vhdl->standard;
         }
         return architecture_.standard;
     }
@@ -7501,28 +7680,44 @@ private:
         }
         const auto name = simple_name_of(target);
         std::vector<semantic::ScopeId> scopes;
-        for (const auto& unit : hir.units()) {
+        // BD2 E1 R1: the named entities' and components' scopes by name, then
+        // the generics declared in those scopes by scope.
+        for (const auto position : units_named(name)) {
+            const auto& unit = unit_at(position);
             if (unit.kind == semantic::vhdl::UnitKind::entity
                 && equal_ignoring_ascii_case(unit.name, name)) {
                 scopes.push_back(unit.scope);
             }
         }
-        for (const auto& declaration : hir.declarations()) {
-            if (declaration.form == semantic::vhdl::DeclarationForm::component
-                && equal_ignoring_ascii_case(declaration.name, name)
-                && declaration.nested_scope) {
-                scopes.push_back(*declaration.nested_scope);
+        for (const auto id :
+            specialization_.design().vhdl_declarations_named_ignoring_case(name)) {
+            const auto* declaration = hir.find_declaration(id);
+            if (declaration != nullptr
+                && declaration->form == semantic::vhdl::DeclarationForm::component
+                && equal_ignoring_ascii_case(declaration->name, name)
+                && declaration->nested_scope) {
+                scopes.push_back(*declaration->nested_scope);
             }
         }
-        return std::ranges::any_of(hir.declarations(),
-            [&](const semantic::vhdl::Declaration& declaration) {
+        for (const auto scope : scopes) {
+            const auto members
+                = specialization_.design().vhdl_declarations_in_scope(scope);
+            if (!members) {
+                continue;
+            }
+            for (const auto id : *members) {
+                const auto* declaration = hir.find_declaration(id);
                 using Form = semantic::vhdl::DeclarationForm;
-                return (declaration.form == Form::generic_type
-                           || declaration.form == Form::generic_package
-                           || declaration.form == Form::generic_function
-                           || declaration.form == Form::generic_procedure)
-                    && std::ranges::find(scopes, declaration.scope) != scopes.end();
-            });
+                if (declaration != nullptr
+                    && (declaration->form == Form::generic_type
+                        || declaration->form == Form::generic_package
+                        || declaration->form == Form::generic_function
+                        || declaration->form == Form::generic_procedure)) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     // IEEE 1076-2008 12.3: a simple name in an expression denotes a visible
@@ -7566,29 +7761,14 @@ private:
         return true;
     }
 
-    // Whether `label` is the label of a process or of a labeled sequential
-    // or concurrent statement of this unit (IEEE 1076-2019 11.3, 10.1).
-    bool construct_label_prefix(const std::string_view label) const
+    // Whether name analysis stored that the prefix of the name denotes a
+    // labeled or enclosing named construct (IEEE 1076-2019 8.3, 11.3, 10.1;
+    // Name::construct, gate BD2 E1).
+    static bool construct_label_prefix(
+        const std::optional<semantic::vhdl::Name>& name) noexcept
     {
-        const auto& design = specialization_.design();
-        const auto& scopes = design.semantics.scopes();
-        const auto in_design_unit = [&](const semantic::ScopeId scope) {
-            return scope.valid() && scope.value() < scopes.size()
-                && (scopes[scope.value()].unit == entity_.id
-                    || scopes[scope.value()].unit == architecture_.id);
-        };
-        const auto symbol = support::vhdl_symbol(label);
-        return std::ranges::any_of(design.vhdl_hir.processes(),
-                   [&](const semantic::vhdl::Process& process) {
-                       return in_design_unit(process.scope)
-                           && support::vhdl_symbol(process.name) == symbol;
-                   })
-            || std::ranges::any_of(design.vhdl_hir.statements(),
-                [&](const semantic::vhdl::Statement& statement) {
-                    return !statement.label.empty()
-                        && in_design_unit(statement.scope)
-                        && support::vhdl_symbol(statement.label) == symbol;
-                });
+        return name && name->construct_parts != 0U
+            && name->construct.kind != semantic::vhdl::ConstructKind::none;
     }
 
     // IEEE 1076-2008 8.3: a selected name whose prefix is an object denotes
@@ -7613,7 +7793,7 @@ private:
             // `P.x` denotes that construct (8.3), not an object. Whether
             // the name is allowed there is the construct rule's decision
             // (FSIM-ELAB-VHNAME-014), not an element selection.
-            if (construct_label_prefix(text.substr(0U, separator))) {
+            if (construct_label_prefix(expression.referenced_name)) {
                 return;
             }
             // Analysis resolved the name to an entity with no declaration
@@ -7699,64 +7879,32 @@ private:
             || expression->vhdl->kind != semantic::vhdl::ExpressionKind::name
             || expression->vhdl->text.empty()
             || expression->vhdl->text.find_first_of(".'@") != std::string::npos
-            || (expression->vhdl->referenced_name
-                && expression->vhdl->referenced_name->selected)) {
+            || !expression->vhdl->referenced_name) {
             return;
         }
-        const auto& text = expression->vhdl->text;
-        const auto& design = specialization_.design();
-        const auto& scopes = design.semantics.scopes();
-        const auto in_design_unit = [&](const semantic::ScopeId scope) {
-            return scope.valid() && scope.value() < scopes.size()
-                && (scopes[scope.value()].unit == entity_.id
-                    || scopes[scope.value()].unit == architecture_.id);
-        };
-        bool label = equal_ignoring_ascii_case(text, architecture_.name)
-            || equal_ignoring_ascii_case(text, entity_.name);
-        for (const auto& statement : design.vhdl_hir.statements()) {
-            if (label) {
-                break;
-            }
-            label = !statement.label.empty() && in_design_unit(statement.scope)
-                && equal_ignoring_ascii_case(statement.label, text);
-        }
-        for (const auto& process : design.vhdl_hir.processes()) {
-            if (label) {
-                break;
-            }
-            label = in_design_unit(process.scope)
-                && equal_ignoring_ascii_case(process.name, text);
-        }
-        for (const auto& candidate : design.vhdl_hir.instances()) {
-            if (label) {
-                break;
-            }
-            label = in_design_unit(candidate.scope)
-                && equal_ignoring_ascii_case(candidate.name, text);
-        }
-        const auto generate_label = [&](const auto& self,
-                                        const std::vector<semantic::vhdl::GenerateRegion>& regions)
-            -> bool {
-            return std::ranges::any_of(regions, [&](const auto& region) {
-                return equal_ignoring_ascii_case(region.label, text)
-                    || self(self, region.nested);
-            });
-        };
-        label = label || generate_label(generate_label, architecture_.generates);
-        if (!label) {
+        // Name analysis stored the construct the whole name denotes
+        // (Name::construct, gate BD2 E1); labels and objects share one
+        // declarative region, so a stored construct is the visible meaning.
+        const auto& name = *expression->vhdl->referenced_name;
+        if (name.construct_parts != 1U) {
             return;
         }
-        // An object of that name declared where the actual appears hides
-        // nothing here: labels and objects share one declarative region.
-        if (expression->vhdl->referenced_name
-            && !semantic::CompiledDesignResolver { specialization_ }
-                    .resolve_vhdl(*expression->vhdl->referenced_name,
-                        expression->vhdl->scope)
-                    .candidates.empty()) {
+        using Kind = semantic::vhdl::ConstructKind;
+        switch (name.construct.kind) {
+        case Kind::entity:
+        case Kind::architecture:
+        case Kind::process:
+        case Kind::block:
+        case Kind::generate:
+        case Kind::loop:
+        case Kind::statement:
+        case Kind::instance:
+            break;
+        default:
             return;
         }
         report("FSIM-ELAB-VHNAME-015",
-            "VHDL label or design unit name '" + text
+            "VHDL label or design unit name '" + expression->vhdl->text
                 + "' is not a value and cannot be an actual",
             expression->vhdl->source);
     }
@@ -7773,7 +7921,39 @@ private:
             || !expression.source.valid()) {
             return false;
         }
-        for (const auto& statement : specialization_.design().vhdl_hir.statements()) {
+        // BD2 E1 R1: a loop parameter is declared inside its loop, so the
+        // loop is a statement of the unit holding the parameter. That
+        // unit's loops come from a map by parameter name, built once per
+        // unit and validator.
+        const auto& all_scopes = specialization_.design().semantics.scopes();
+        if (!declaration->vhdl->scope.valid()
+            || declaration->vhdl->scope.value() >= all_scopes.size()) {
+            return false;
+        }
+        const auto holder = all_scopes[declaration->vhdl->scope.value()].unit;
+        auto& loops_by_variable = loops_by_variable_[holder.value()];
+        if (!loops_by_variable) {
+            auto& map = loops_by_variable.emplace();
+            const auto& all = specialization_.design().vhdl_hir.statements();
+            const auto* items = specialization_.design().vhdl_unit_items(holder);
+            for (const auto position : items->statements) {
+                const auto& stored = all[position];
+                if (stored.kind == semantic::vhdl::StatementKind::loop) {
+                    std::string lowered { stored.loop_variable };
+                    lowercase_ascii(lowered);
+                    map[std::move(lowered)].push_back(position);
+                }
+            }
+        }
+        std::string wanted { declaration->vhdl->name };
+        lowercase_ascii(wanted);
+        const auto loops = loops_by_variable->find(wanted);
+        if (loops == loops_by_variable->end()) {
+            return false;
+        }
+        for (const auto position : loops->second) {
+            const auto& statement
+                = specialization_.design().vhdl_hir.statements()[position];
             if (statement.kind == semantic::vhdl::StatementKind::loop
                 && equal_ignoring_ascii_case(statement.loop_variable, declaration->vhdl->name)
                 && statement.source.valid()
@@ -7849,10 +8029,17 @@ private:
         // declaration).
         if (!generate_iterator(expression.text)) {
             bool loop_parameters_only { };
-            for (const auto& declaration : specialization_.design().vhdl_hir.declarations()) {
-                if (!equal_ignoring_ascii_case(declaration.name, expression.text)) {
+            // BD2 E1 R1: the declarations of this name, by the design's name
+            // index (table order).
+            for (const auto candidate_id :
+                specialization_.design().vhdl_declarations_named_ignoring_case(expression.text)) {
+                const auto* candidate_record
+                    = specialization_.design().vhdl_hir.find_declaration(candidate_id);
+                if (candidate_record == nullptr
+                    || !equal_ignoring_ascii_case(candidate_record->name, expression.text)) {
                     continue;
                 }
+                const auto& declaration = *candidate_record;
                 if (!loop_parameter_outside_loop(declaration.id, expression)) {
                     loop_parameters_only = false;
                     break;
@@ -9322,45 +9509,33 @@ private:
     void validate_return_value(const semantic::vhdl::Statement& statement)
     {
         const auto& scopes = specialization_.design().semantics.scopes();
-        std::unordered_set<std::uint32_t> enclosing;
-        for (auto scope = statement.scope; scope.valid() && scope.value() < scopes.size();) {
-            enclosing.insert(scope.value());
-            if (!scopes[scope.value()].parent) {
-                break;
-            }
-            scope = *scopes[scope.value()].parent;
-        }
+        // BD2 E1 R1: the nearest enclosing function body, walking the scope
+        // chain once (the callable of each scope by index; the statement's
+        // own scope first, then each parent).
         const semantic::vhdl::Declaration* function = nullptr;
-        for (const auto& declaration : specialization_.design().vhdl_hir.declarations()) {
-            if (declaration.callable && declaration.callable->function
-                && declaration.callable->return_type && declaration.nested_scope
-                && declaration.nested_scope == statement.scope) {
-                function = &declaration;
-                break;
-            }
-        }
-        if (function == nullptr) {
-            // The nearest enclosing function body.
-            std::size_t best = std::numeric_limits<std::size_t>::max();
-            for (const auto& declaration : specialization_.design().vhdl_hir.declarations()) {
-                if (!declaration.callable || !declaration.callable->function
-                    || !declaration.callable->return_type || !declaration.nested_scope
-                    || !enclosing.contains(declaration.nested_scope->value())) {
-                    continue;
-                }
-                std::size_t depth { };
-                for (auto scope = statement.scope; scope.valid() && scope.value() < scopes.size()
-                     && scope != *declaration.nested_scope;
-                     ++depth) {
-                    if (!scopes[scope.value()].parent) {
+        {
+            auto scope = statement.scope;
+            for (std::size_t depth { };
+                 scope.valid() && scope.value() < scopes.size()
+                 && depth <= scopes.size();
+                 ++depth) {
+                if (const auto callable
+                    = specialization_.design().callable_of_scope(scope)) {
+                    const auto* declaration
+                        = specialization_.design().vhdl_hir.find_declaration(
+                            *callable);
+                    if (declaration != nullptr && declaration->callable
+                        && declaration->callable->function
+                        && declaration->callable->return_type
+                        && declaration->nested_scope) {
+                        function = declaration;
                         break;
                     }
-                    scope = *scopes[scope.value()].parent;
                 }
-                if (depth < best) {
-                    best = depth;
-                    function = &declaration;
+                if (!scopes[scope.value()].parent) {
+                    break;
                 }
+                scope = *scopes[scope.value()].parent;
             }
         }
         if (function == nullptr) {
@@ -13466,18 +13641,10 @@ private:
             }
             const auto target_spelling = canonical_name(
                 instance->vhdl->target.spelling);
-            const semantic::vhdl::Unit* target_entity = nullptr;
-            for (const auto& candidate :
-                specialization_.design().vhdl_hir.units()) {
-                if (candidate.kind
-                        != semantic::vhdl::UnitKind::entity
-                    || target_spelling.find(canonical_name(candidate.name))
-                        == std::string::npos) {
-                    continue;
-                }
-                target_entity = &candidate;
-                break;
-            }
+            // BD2 E1 R1: the first entity whose name occurs in the target
+            // spelling, from the entity name index.
+            const semantic::vhdl::Unit* target_entity
+                = first_entity_within(target_spelling);
             if (target_entity == nullptr) {
                 continue;
             }
@@ -13574,101 +13741,6 @@ private:
                     association.source);
             }
         }
-    }
-
-    // Positions in the design's VHDL HIR of the items of the validated
-    // entity and architecture, in HIR order; every position when the lookup
-    // indexes are stale. Loops over them still check selected_scope.
-    struct SelectedItems {
-        std::vector<std::uint32_t> declarations;
-        std::vector<std::uint32_t> types;
-        std::vector<std::uint32_t> expressions;
-        std::vector<std::uint32_t> statements;
-        std::vector<std::uint32_t> processes;
-        std::vector<std::uint32_t> instances;
-    };
-
-    [[nodiscard]] const SelectedItems& selected_items() const
-    {
-        if (selected_items_) {
-            return *selected_items_;
-        }
-        const auto& design = specialization_.design();
-        const auto& hir = design.vhdl_hir;
-        const auto* entity = design.vhdl_unit_items(entity_.id);
-        const auto* architecture = design.vhdl_unit_items(architecture_.id);
-        auto& items = selected_items_.emplace();
-        const auto select = [&](std::vector<std::uint32_t> SelectedItems::*
-                                    result,
-                                const std::vector<std::uint32_t>
-                                    semantic::CompiledVhdlUnitItems::*member,
-                                const std::size_t size) {
-            auto& positions = items.*result;
-            if (entity == nullptr || architecture == nullptr) {
-                positions.resize(size);
-                std::iota(positions.begin(), positions.end(), 0U);
-            } else if (entity_.id == architecture_.id) {
-                positions = entity->*member;
-            } else {
-                std::ranges::merge(entity->*member, architecture->*member,
-                    std::back_inserter(positions));
-            }
-        };
-        using Items = semantic::CompiledVhdlUnitItems;
-        select(&SelectedItems::declarations, &Items::declarations,
-            hir.declarations().size());
-        select(&SelectedItems::types, &Items::types, hir.types().size());
-        select(&SelectedItems::expressions, &Items::expressions,
-            hir.expressions().size());
-        select(&SelectedItems::statements, &Items::statements,
-            hir.statements().size());
-        select(&SelectedItems::processes, &Items::processes,
-            hir.processes().size());
-        select(&SelectedItems::instances, &Items::instances,
-            hir.instances().size());
-        return items;
-    }
-
-    // The items of `collection` at `positions`.
-    template <typename Item>
-    [[nodiscard]] static auto selected(const std::vector<Item>& collection,
-        const std::vector<std::uint32_t>& positions)
-    {
-        return positions
-            | std::views::transform(
-                [&collection](const std::uint32_t position) -> const Item& {
-                    return collection[position];
-                });
-    }
-    [[nodiscard]] auto unit_declarations() const
-    {
-        return selected(specialization_.design().vhdl_hir.declarations(),
-            selected_items().declarations);
-    }
-    [[nodiscard]] auto unit_types() const
-    {
-        return selected(specialization_.design().vhdl_hir.types(),
-            selected_items().types);
-    }
-    [[nodiscard]] auto unit_expressions() const
-    {
-        return selected(specialization_.design().vhdl_hir.expressions(),
-            selected_items().expressions);
-    }
-    [[nodiscard]] auto unit_statements() const
-    {
-        return selected(specialization_.design().vhdl_hir.statements(),
-            selected_items().statements);
-    }
-    [[nodiscard]] auto unit_processes() const
-    {
-        return selected(specialization_.design().vhdl_hir.processes(),
-            selected_items().processes);
-    }
-    [[nodiscard]] auto unit_instances() const
-    {
-        return selected(specialization_.design().vhdl_hir.instances(),
-            selected_items().instances);
     }
 
     void validate_operations()
@@ -13914,15 +13986,9 @@ private:
                                 collect_expression_tree, *region.condition);
                         }
                         auto else_scope = semantic::ScopeId { };
-                        const auto else_label
-                            = region.alternative_label.empty()
-                            ? region.label + ".else"
-                            : region.alternative_label;
-                        const auto alternative = std::ranges::find_if(
-                            region.nested,
-                            [&](const semantic::vhdl::GenerateRegion& child) {
-                                return equal_ignoring_ascii_case(child.label, else_label);
-                            });
+                        const auto alternative = std::ranges::find(
+                            region.nested, true,
+                            &semantic::vhdl::GenerateRegion::else_branch);
                         if (alternative != region.nested.end()) {
                             else_scope = alternative->scope;
                         }
@@ -14594,7 +14660,9 @@ private:
         // subtype; their indices are not evaluated (IEEE 1076-2008 16.2.3),
         // so an index outside the range there is no error.
         std::unordered_set<std::uint32_t> attribute_prefix_selections;
-        for (const auto& stored : specialization_.design().vhdl_hir.expressions()) {
+        // BD2 E1 R1: the validated unit's expressions (an attribute name and
+        // its prefix selections are expressions of one unit).
+        for (const auto& stored : unit_expressions()) {
             if (stored.kind != semantic::vhdl::ExpressionKind::call
                 || stored.operands.empty()
                 || !(semantic::vhdl::is_scalar_bound_attribute(stored.text)
@@ -14997,10 +15065,18 @@ private:
             }
             if (instance.component && !instance.configuration
                 && instance.target.spelling.find('.') == std::string::npos
-                && std::ranges::none_of(specialization_.design().vhdl_hir.declarations(),
-                    [&](const semantic::vhdl::Declaration& candidate) {
-                        return candidate.form == semantic::vhdl::DeclarationForm::component
-                            && equal_ignoring_ascii_case(candidate.name, simple_name_of(instance.target.spelling));
+                // BD2 E1 R1: the components of this name, by the design's
+                // name index.
+                && std::ranges::none_of(
+                    specialization_.design().vhdl_declarations_named_ignoring_case(
+                        simple_name_of(instance.target.spelling)),
+                    [&](const semantic::DeclarationId candidate_id) {
+                        const auto* candidate
+                            = specialization_.design().vhdl_hir.find_declaration(
+                                candidate_id);
+                        return candidate != nullptr
+                            && candidate->form == semantic::vhdl::DeclarationForm::component
+                            && equal_ignoring_ascii_case(candidate->name, simple_name_of(instance.target.spelling));
                     })) {
                 report("FSIM-ELAB-VHCOMP-016",
                     "VHDL component '" + instance.target.spelling + "' is not declared",
@@ -15009,20 +15085,35 @@ private:
             // IEEE 1076-2008 6.5.7.1: a positional port actual has the type
             // of its component formal.
             if (instance.component && !instance.configuration) {
-                const auto& declarations = specialization_.design().vhdl_hir.declarations();
-                const auto component = std::ranges::find_if(declarations,
-                    [&](const semantic::vhdl::Declaration& candidate) {
-                        return candidate.form == semantic::vhdl::DeclarationForm::component
-                            && candidate.nested_scope
-                            && equal_ignoring_ascii_case(candidate.name,
-                                simple_name_of(instance.target.spelling));
-                    });
-                if (component != declarations.end()) {
+                // BD2 E1 R1: the first component of this name by the name
+                // index, its ports by the declarations of its scope.
+                const auto& hir = specialization_.design().vhdl_hir;
+                const semantic::vhdl::Declaration* component = nullptr;
+                for (const auto candidate_id :
+                    specialization_.design().vhdl_declarations_named_ignoring_case(
+                        simple_name_of(instance.target.spelling))) {
+                    const auto* candidate = hir.find_declaration(candidate_id);
+                    if (candidate != nullptr
+                        && candidate->form == semantic::vhdl::DeclarationForm::component
+                        && candidate->nested_scope
+                        && equal_ignoring_ascii_case(candidate->name,
+                            simple_name_of(instance.target.spelling))) {
+                        component = candidate;
+                        break;
+                    }
+                }
+                if (component != nullptr) {
                     std::vector<const semantic::vhdl::Declaration*> formals;
-                    for (const auto& candidate : declarations) {
-                        if (candidate.form == semantic::vhdl::DeclarationForm::port
-                            && candidate.scope == *component->nested_scope && candidate.subtype) {
-                            formals.push_back(&candidate);
+                    const auto members = specialization_.design()
+                        .vhdl_declarations_in_scope(*component->nested_scope);
+                    for (const auto candidate_id : members
+                            ? *members
+                            : std::span<const semantic::DeclarationId> { }) {
+                        const auto* candidate = hir.find_declaration(candidate_id);
+                        if (candidate != nullptr
+                            && candidate->form == semantic::vhdl::DeclarationForm::port
+                            && candidate->subtype) {
+                            formals.push_back(candidate);
                         }
                     }
                     for (std::size_t index { };
@@ -15163,10 +15254,14 @@ private:
     bool operator_check_ { true };
     bool analysis_ { };
     VhdlLoweringIndex* lowering_index_ { };
-    std::optional<VhdlLoweringIndex::ValidationFacts> local_validation_facts_;
-    std::optional<std::unordered_set<std::uint32_t>> callable_scopes_;
-    std::optional<std::unordered_set<std::uint32_t>> signal_formals_;
+    mutable std::optional<VhdlLoweringIndex::ValidationFacts>
+        local_validation_facts_;
     std::optional<std::unordered_set<std::string>> exempt_names_;
+    mutable std::unordered_map<std::uint32_t,
+        std::optional<std::unordered_map<std::string,
+            std::vector<std::uint32_t>>>>
+        loops_by_variable_;
+    std::unordered_map<std::string, bool> design_exempt_names_;
     std::unordered_set<std::string> reported_;
     struct SpecializedSubtype {
         SubtypeIndication subtype;
@@ -15204,8 +15299,6 @@ resolve_vhdl_user_attribute_subtype(
 
     const auto& scopes = specialization.design().semantics.scopes();
     const auto& units = specialization.design().semantics.units();
-    const auto& declarations
-        = specialization.design().vhdl_hir.declarations();
     // Declarations of an entity are visible in its architectures (IEEE
     // 1076-2008 12.1).
     const auto entity_of_architecture = [&](const semantic::ScopeId inner,
@@ -15273,7 +15366,16 @@ resolve_vhdl_user_attribute_subtype(
         std::numeric_limits<std::size_t>::max()
     };
     bool ambiguous_specification { };
-    for (const auto& candidate : declarations) {
+    // BD2 E1 R1: the specifications of this attribute, by the design's
+    // name index (table order).
+    for (const auto candidate_id :
+        specialization.design().vhdl_declarations_named_ignoring_case(attribute_name)) {
+        const auto* candidate_record
+            = specialization.design().vhdl_hir.find_declaration(candidate_id);
+        if (candidate_record == nullptr) {
+            continue;
+        }
+        const auto& candidate = *candidate_record;
         using Form = semantic::vhdl::DeclarationForm;
         if (candidate.form != Form::attribute_specification
             || !candidate.attribute
@@ -15373,20 +15475,35 @@ std::vector<VhdlHirTypeValidationIssue> validate_vhdl_hir_types(
     return validator.run();
 }
 
+VhdlAnalysisFacts::VhdlAnalysisFacts()
+    : index_ { std::make_unique<VhdlLoweringIndex>() }
+{
+}
+
+VhdlAnalysisFacts::~VhdlAnalysisFacts() = default;
+
+VhdlLoweringIndex* VhdlAnalysisFacts::index() const noexcept
+{
+    return index_.get();
+}
+
 std::vector<Diagnostic> validate_vhdl_architecture_analysis(
     const semantic::CompiledDesign& compiled,
-    const semantic::UnitId architecture_id)
+    const semantic::UnitId architecture_id, VhdlAnalysisFacts* const facts)
 {
     std::vector<Diagnostic> result;
-    const auto& units = compiled.vhdl_units();
-    const auto architecture = std::ranges::find(
-        units, architecture_id, &semantic::vhdl::Unit::id);
-    if (architecture == units.end()
-        || architecture->kind != semantic::vhdl::UnitKind::architecture) {
+    const auto architecture_view = compiled.find_unit(architecture_id);
+    if (!architecture_view || architecture_view->vhdl == nullptr
+        || architecture_view->vhdl->kind
+            != semantic::vhdl::UnitKind::architecture) {
         return result;
     }
+    const auto* const architecture = architecture_view->vhdl;
     // The entity of the architecture (12.1 c): of its library, named by its
-    // entity name; unit names compared as symbols (15.4).
+    // entity name; unit names compared as symbols (15.4). BD2 E1 R1b: the
+    // units whose name equals the entity name ignoring case are a superset
+    // of the symbol-equal ones; the old predicate picks the first in table
+    // order.
     const auto unit_symbol = [](const std::string_view name, const bool extended) {
         return support::vhdl_symbol(support::encode_vhdl_identifier(name, extended));
     };
@@ -15397,13 +15514,18 @@ std::vector<Diagnostic> validate_vhdl_architecture_analysis(
     };
     const auto wanted = unit_symbol(
         architecture->primary_name, architecture->extended_primary_name);
-    const auto entity = std::ranges::find_if(units,
-        [&](const semantic::vhdl::Unit& candidate) {
-            return candidate.kind == semantic::vhdl::UnitKind::entity
-                && library_symbol(candidate) == library_symbol(*architecture)
-                && unit_symbol(candidate.name, candidate.extended_name) == wanted;
-        });
-    if (entity == units.end()) {
+    const semantic::vhdl::Unit* entity = nullptr;
+    for (const auto position :
+        compiled.vhdl_units_named_ignoring_case(architecture->primary_name)) {
+        const auto& candidate = compiled.vhdl_hir.units()[position];
+        if (candidate.kind == semantic::vhdl::UnitKind::entity
+            && library_symbol(candidate) == library_symbol(*architecture)
+            && unit_symbol(candidate.name, candidate.extended_name) == wanted) {
+            entity = &candidate;
+            break;
+        }
+    }
+    if (entity == nullptr) {
         return result;
     }
     const auto specialization = semantic::make_specialized_hir_unit(
@@ -15413,6 +15535,7 @@ std::vector<Diagnostic> validate_vhdl_architecture_analysis(
         return result;
     }
     Validator validator { *specialization, *entity, *architecture };
+    validator.set_lowering_index(facts != nullptr ? facts->index() : nullptr);
     validator.set_analysis_mode(true);
     auto issues = validator.run();
     for (auto* const group : { &check_vhdl_choice_rules,

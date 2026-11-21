@@ -2,6 +2,7 @@
 #include "elaboration_targets.hpp"
 #include "hierarchy_builder_internal.hpp"
 
+#include <algorithm>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -39,7 +40,26 @@ HierarchyBuilder::collect_compiled_systemverilog_bound_instances(
                 active_compiled_systemverilog_configuration_root_.size());
         }
     }
-    for (const auto& active_bind : active_compiled_systemverilog_binds_) {
+    // BD2 E1 R2c: a bind can match only if its target spelling is `path`,
+    // `logical_path` or the unit's name (see the checks below), so only
+    // those binds are visited, in stack order, with the old tests.
+    std::vector<std::size_t> bind_positions;
+    for (const auto spelling : { std::string_view { path },
+             std::string_view { logical_path }, std::string_view { unit.name } }) {
+        if (const auto* const positions
+            = active_compiled_systemverilog_binds_.positions_with_spelling(
+                spelling);
+            positions != nullptr) {
+            bind_positions.insert(
+                bind_positions.end(), positions->begin(), positions->end());
+        }
+    }
+    std::ranges::sort(bind_positions);
+    bind_positions.erase(
+        std::unique(bind_positions.begin(), bind_positions.end()),
+        bind_positions.end());
+    for (const auto bind_position : bind_positions) {
+        const auto& active_bind = active_compiled_systemverilog_binds_[bind_position];
         if (active_bind.directive == nullptr) {
             continue;
         }

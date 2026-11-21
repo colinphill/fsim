@@ -16,12 +16,16 @@
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <optional>
 #include <span>
 #include <string>
+#include <shared_mutex>
 #include <string_view>
+#include <utility>
+#include <unordered_map>
 #include <vector>
 
 namespace fsim::semantic::sv {
@@ -2958,6 +2962,45 @@ template <typename Predicate>
 inline constexpr std::uint32_t interned_constant_base { 0x40000000U };
 
 /// Owning SystemVerilog semantic HIR, including opaque class-handle operations.
+/// Type definitions by exact name (IEEE 1800 5.6: case-sensitive): the
+/// first position and the count of each name, built once per table storage,
+/// size and structure generation (gate BD2 E1: no lookup scans). Copying or
+/// moving the owner starts empty; FSIM_VERIFY_LOOKUP_INDEXES=1 cross-checks
+/// every answer against a walk.
+class TypeNameIndex {
+public:
+    TypeNameIndex() = default;
+    TypeNameIndex(const TypeNameIndex&) noexcept { }
+    TypeNameIndex(TypeNameIndex&&) noexcept { }
+    TypeNameIndex& operator=(const TypeNameIndex&) noexcept
+    {
+        reset();
+        return *this;
+    }
+    TypeNameIndex& operator=(TypeNameIndex&&) noexcept
+    {
+        reset();
+        return *this;
+    }
+    ~TypeNameIndex() = default;
+
+    /// The only type named `name`, or nullptr when none or several are.
+    [[nodiscard]] const TypeDefinition* unique(
+        const std::vector<TypeDefinition>& types, std::string_view name,
+        std::uint64_t structure_generation) const noexcept;
+
+private:
+    void reset() noexcept;
+
+    mutable std::shared_mutex mutex_;
+    mutable std::unordered_map<std::string, std::pair<std::uint32_t, std::uint32_t>>
+        names_;
+    mutable const void* data_ { };
+    mutable std::size_t size_ { };
+    mutable std::uint64_t generation_ { };
+    mutable bool built_ { };
+};
+
 class Hir final {
 public:
     /// A literal expression holding a constant a class value parameter was
@@ -2979,6 +3022,29 @@ public:
         return revision_;
     }
 
+    /// Advanced by a writer that changes, in place, a field the lookup
+    /// indexes are keyed by: a record id, name, scope, form/kind, a unit's
+    /// library/context/generate regions, or the order of a table
+    /// (relocation, a test forging a duplicate id). The indexes are then
+    /// built again (gate BD2 E1: they stay current across other in-place
+    /// writes and never search). Appending records, replacing a table, or
+    /// writing other fields (analysis results) needs no call. Also keyed
+    /// (CompiledDesign H1-H10, Hir::unique_type_named): a type's name and
+    /// declaration; a declaration's declared_type, type/default_type
+    /// targets, callable/nested_scope; a class's canonical identity, base,
+    /// interfaces, parameters, member declarations, methods/properties
+    /// (declaration, name, canonical/profile identity), generate_owner, UVM
+    /// role; a unit's compilation-unit identity and exports; enumeration
+    /// literal declarations; deferred-assertion action statements;
+    /// statement/declaration origins of copied task bodies; an instance's
+    /// source.
+    /// FSIM_VERIFY_LOOKUP_INDEXES=1 aborts on a missing call.
+    [[nodiscard]] std::uint64_t structure_generation() const noexcept
+    {
+        return structure_generation_;
+    }
+    void note_structure_changed() noexcept { ++structure_generation_; }
+
     [[nodiscard]] const std::vector<Unit>& units() const noexcept;
     [[nodiscard]] const std::vector<Declaration>& declarations() const noexcept;
     [[nodiscard]] const std::vector<TypeDefinition>& types() const noexcept;
@@ -2986,8 +3052,19 @@ public:
     [[nodiscard]] const Declaration* find_declaration(
         DeclarationId id) const noexcept;
     [[nodiscard]] const TypeDefinition* find_type(TypeId id) const noexcept;
+    /// The first unit with `id`, or nullptr (indexed, gate BD2 E1).
+    [[nodiscard]] const Unit* find_unit(UnitId id) const noexcept;
+    /// The only type definition named `name` (exact), or nullptr (indexed).
+    [[nodiscard]] const TypeDefinition* unique_type_named(
+        std::string_view name) const noexcept;
     [[nodiscard]] const Expression* find_expression(
         ExpressionId id) const noexcept;
+    /// The statement, process or instance with `id`, or nullptr (indexed;
+    /// gate BD2 E1 H8).
+    [[nodiscard]] const Statement* find_statement(
+        StatementId id) const noexcept;
+    [[nodiscard]] const Process* find_process(ProcessId id) const noexcept;
+    [[nodiscard]] const Instance* find_instance(InstanceId id) const noexcept;
     [[nodiscard]] const std::vector<Expression>& expressions() const noexcept;
     [[nodiscard]] const std::vector<Statement>& statements() const noexcept;
     [[nodiscard]] const std::vector<Process>& processes() const noexcept;
@@ -3018,6 +3095,16 @@ private:
     std::vector<Declaration> declarations_;
     std::vector<TypeDefinition> types_;
     std::vector<Expression> expressions_;
+    // Id positions of the declaration, type and expression tables (no
+    // lookup scans).
+    RecordIdIndex<Declaration> declaration_ids_;
+    RecordIdIndex<Unit> unit_ids_;
+    RecordIdIndex<TypeDefinition> type_ids_;
+    RecordIdIndex<Expression> expression_ids_;
+    RecordIdIndex<Statement> statement_ids_;
+    RecordIdIndex<Process> process_ids_;
+    RecordIdIndex<Instance> instance_ids_;
+    TypeNameIndex type_names_;
     std::vector<Statement> statements_;
     std::vector<Process> processes_;
     std::vector<ClassDeclaration> classes_;
@@ -3026,6 +3113,7 @@ private:
     std::vector<DpiDeclaration> dpi_declarations_;
     std::vector<CovergroupInstance> covergroup_instances_;
     std::uint64_t revision_ { };
+    std::uint64_t structure_generation_ { };
     struct InternedConstants;
     mutable std::shared_ptr<InternedConstants> interned_;
 };
@@ -3078,8 +3166,10 @@ struct TopLevelHirView {
 /// Whether the unadorned name of `declaration` is its default specialization
 /// (IEEE 1800-2023 8.25): every parameter of the class and of the classes
 /// enclosing it has a default. A class without parameters qualifies.
+/// `class_for` answers the first class (table order) whose
+/// class_declaration_identity is the given enclosing identity, or null.
 [[nodiscard]] bool class_has_default_specialization(
-    std::span<const ClassDeclaration> classes,
+    const std::function<const ClassDeclaration*(std::string_view)>& class_for,
     const ClassDeclaration& declaration);
 
 /// Returns an empty string for a structurally consistent class graph. This is

@@ -11,6 +11,8 @@
 #include <algorithm>
 #include <cctype>
 #include <set>
+#include <unordered_map>
+#include <unordered_set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -57,13 +59,16 @@ public:
     Analysis(CompiledDesign& design, diagnostic::Engine& diagnostics,
         const std::span<const VhdlAvailablePrimary> available,
         const std::span<const support::SymbolId> bound_labels)
-        : bound_labels_(bound_labels.begin(), bound_labels.end())
-        , design_(design)
+        : design_(design)
         , diagnostics_(diagnostics)
         , regions_(design, available)
         , lookup_(regions_)
         , all_(support::vhdl_symbol("all"))
     {
+        // BD2 E1 R1: a set, asked per instance name.
+        for (const auto label : bound_labels) {
+            bound_labels_.insert(label.index());
+        }
     }
 
     [[nodiscard]] bool run(std::span<const UnitId> units)
@@ -93,8 +98,30 @@ public:
                 || regions_.primary_missing(unit.id)) {
                 continue;
             }
+            check_homographs(unit);
+            std::vector<StatementId> unresolved_loops;
             visit_names(design_.vhdl_hir, unit,
-                [&](const NameSite& site) { resolve(site); });
+                [&](const NameSite& site) { resolve(site); }, unresolved_loops);
+            // 10.11, 10.12: the label of an exit or next statement denotes
+            // an enclosing loop.
+            for (const auto id : unresolved_loops) {
+                const auto statement = design_.find_statement(id);
+                if (statement && statement->vhdl != nullptr
+                    && statement->vhdl->loop_control_label.empty()) {
+                    error("FSIM-VHDL-LOOP-001",
+                        std::string { statement->vhdl->kind
+                                    == vhdl::StatementKind::next_loop
+                                ? "a next"
+                                : "an exit" }
+                            + " statement is not within a loop statement",
+                        statement->vhdl->source);
+                } else if (statement && statement->vhdl != nullptr) {
+                    error("FSIM-VHDL-NAME-001",
+                        "loop label '" + statement->vhdl->loop_control_label
+                            + "' of an exit or next statement denotes no enclosing loop",
+                        statement->vhdl->source);
+                }
+            }
             analyzed.push_back(unit.id);
         }
         if (failed_) {
@@ -120,8 +147,371 @@ public:
     }
 
 private:
+    // 12.3: two declarations immediately within the same declarative region
+    // shall not be homographs; with at least one of them not overloadable
+    // they are homographs whatever their profiles. An architecture or a
+    // package body extends its primary unit's region (12.1 c, d). A
+    // declaration and its completion (deferred constant, 4.8) and a
+    // protected type and its body (5.6.3) are one entity. Overloadable
+    // homographs (same parameter and result type profile) are left to the
+    // typing (BD2).
+    void check_homographs(const vhdl::Unit& unit)
+    {
+        const auto* const items = design_.vhdl_unit_items(unit.id);
+        if (items == nullptr) {
+            return;
+        }
+        const auto& declarations = design_.vhdl_hir.declarations();
+        const auto symbol_of = [](const vhdl::Declaration& d) -> support::SymbolId {
+            if (d.name.empty()) {
+                return { };
+            }
+            if (!d.spelling.empty() && support::is_extended_vhdl_identifier(d.spelling)) {
+                return support::vhdl_symbol(d.spelling);
+            }
+            return support::vhdl_symbol(d.name);
+        };
+        const auto protected_body = [&](const vhdl::Declaration& d) {
+            if (d.form != vhdl::DeclarationForm::type || !d.declared_type) {
+                return false;
+            }
+            const auto* const type = design_.vhdl_hir.find_type(*d.declared_type);
+            return type != nullptr && type->form == vhdl::TypeForm::protected_body;
+        };
+        const auto excluded = [&](const vhdl::Declaration& d) {
+            return d.form == vhdl::DeclarationForm::attribute_specification
+                || d.formal_conversion_signal || protected_body(d);
+        };
+        // The alternatives and else part of one conditional or selection
+        // generate (11.8) are HIR regions of its scope; an alternative
+        // without a label carries the generate's label: not homographs.
+        // (Two explicit alternative labels alike are not told apart here;
+        // E1 residue.)
+        std::unordered_set<std::uint32_t> branch_regions;
+        {
+            std::vector<const vhdl::GenerateRegion*> pending;
+            for (const auto& region : unit.generates) {
+                pending.push_back(&region);
+            }
+            while (!pending.empty()) {
+                const auto* const region = pending.back();
+                pending.pop_back();
+                if (region->kind == vhdl::GenerateKind::conditional
+                    || region->kind == vhdl::GenerateKind::selection) {
+                    // Its alternatives and else part: an alternative
+                    // without a label is named by the generate's label.
+                    for (const auto& nested : region->nested) {
+                        branch_regions.insert(nested.declaration.value());
+                    }
+                }
+                for (const auto& nested : region->nested) {
+                    pending.push_back(&nested);
+                }
+            }
+        }
+        const auto branches = [&](const vhdl::Declaration& a, const vhdl::Declaration& b) {
+            return a.form == vhdl::DeclarationForm::generated
+                && b.form == vhdl::DeclarationForm::generated
+                && branch_regions.contains(a.id.value())
+                && branch_regions.contains(b.id.value());
+        };
+        // The primary unit's scope when `scope` is this secondary unit's own.
+        std::optional<ScopeId> primary_scope;
+        if (unit.kind == vhdl::UnitKind::architecture
+            || (unit.kind == vhdl::UnitKind::package && !unit.primary_name.empty())) {
+            if (const auto* const region = regions_.find(unit.scope)) {
+                primary_scope = region->enclosing;
+            }
+        }
+        const auto conflict = [&](const vhdl::Declaration& later,
+                                  const ScopeId region_scope,
+                                  const support::SymbolId symbol,
+                                  const bool same_scope_order) -> const vhdl::Declaration* {
+            const auto* const region = regions_.find(region_scope);
+            if (region == nullptr) {
+                return nullptr;
+            }
+            const auto found = region->declared.find(symbol.index());
+            if (found == region->declared.end()) {
+                return nullptr;
+            }
+            for (const auto id : found->second) {
+                if (id == later.id) {
+                    if (same_scope_order) {
+                        break; // report each pair once, at the later one
+                    }
+                    continue;
+                }
+                const auto view = design_.find_declaration(id);
+                if (!view || view->vhdl == nullptr) {
+                    continue;
+                }
+                const auto& earlier = *view->vhdl;
+                if (earlier.scope != region_scope || excluded(earlier)
+                    || branches(earlier, later)
+                    || (overloadable(earlier) && overloadable(later))
+                    || earlier.completion == later.id
+                    || later.completion == earlier.id
+                    // A deferred constant and its full declaration in a
+                    // body compiled on its own (no completion link, 4.8).
+                    || (earlier.form == vhdl::DeclarationForm::constant
+                        && later.form == vhdl::DeclarationForm::constant
+                        && (earlier.deferred || later.deferred))) {
+                    continue;
+                }
+                return &earlier;
+            }
+            return nullptr;
+        };
+        for (const auto position : items->declarations) {
+            const auto& declaration = declarations[position];
+            if (excluded(declaration) || !declaration.scope.valid()) {
+                continue;
+            }
+            const auto symbol = symbol_of(declaration);
+            if (!symbol.valid()) {
+                continue;
+            }
+            const auto* earlier = conflict(declaration, declaration.scope, symbol, true);
+            if (earlier == nullptr && primary_scope && declaration.scope == unit.scope) {
+                earlier = conflict(declaration, *primary_scope, symbol, false);
+            }
+            if (earlier != nullptr) {
+                error("FSIM-VHDL-NAME-004",
+                    "'" + declaration.name
+                        + "' is a homograph of a declaration immediately within the same "
+                          "declarative region (IEEE 1076-2019 12.3)",
+                    declaration.source, { earlier->source }, "earlier declaration");
+            }
+        }
+    }
+
+    // The named constructs of the design (8.3, 10.11, 16.2.5), built once:
+    // by the scope a construct owns, and by (region declaring the label,
+    // label symbol) for the label of a construct (11.1, 10.10).
+    struct ConstructIndex {
+        std::unordered_map<std::uint32_t, vhdl::ConstructDenotation> by_scope;
+        std::unordered_map<std::uint64_t, vhdl::ConstructDenotation> by_label;
+    };
+
+    static std::uint64_t label_key(const ScopeId region, const support::SymbolId label)
+    {
+        return (static_cast<std::uint64_t>(region.value()) << 32U) | label.index();
+    }
+
+    void build_constructs()
+    {
+        constructs_.emplace();
+        auto& index = *constructs_;
+        const auto& hir = design_.vhdl_hir;
+        const auto add_scope = [&](const ScopeId scope, vhdl::ConstructDenotation entry) {
+            entry.scope = scope;
+            index.by_scope.emplace(scope.value(), std::move(entry));
+        };
+        for (const auto& unit : hir.units()) {
+            if (!unit.id.valid() || !unit.scope.valid()) {
+                continue;
+            }
+            vhdl::ConstructDenotation entry;
+            switch (unit.kind) {
+            case vhdl::UnitKind::entity:
+                entry.kind = vhdl::ConstructKind::entity;
+                break;
+            case vhdl::UnitKind::architecture:
+                entry.kind = vhdl::ConstructKind::architecture;
+                break;
+            case vhdl::UnitKind::package:
+                entry.kind = vhdl::ConstructKind::package;
+                break;
+            default:
+                continue;
+            }
+            add_scope(unit.scope, std::move(entry));
+        }
+        for (const auto& process : hir.processes()) {
+            if (process.id.valid() && process.scope.valid()) {
+                vhdl::ConstructDenotation entry;
+                entry.kind = vhdl::ConstructKind::process;
+                entry.process = process.id;
+                add_scope(process.scope, std::move(entry));
+            }
+        }
+        // Generate regions, with the alternatives of an if or case generate
+        // (11.8), nested ones by an explicit stack.
+        const auto add_generates = [&](const std::vector<vhdl::GenerateRegion>& roots) {
+            std::vector<const vhdl::GenerateRegion*> pending;
+            for (const auto& root : roots) {
+                pending.push_back(&root);
+            }
+            while (!pending.empty()) {
+                const auto* const region = pending.back();
+                pending.pop_back();
+                vhdl::ConstructDenotation entry;
+                entry.kind = vhdl::ConstructKind::generate;
+                if (region->scope.valid()) {
+                    add_scope(region->scope, entry);
+                }
+                for (const auto& alternative : region->alternatives) {
+                    if (alternative.scope.valid()) {
+                        add_scope(alternative.scope, entry);
+                    }
+                }
+                for (const auto& nested : region->nested) {
+                    pending.push_back(&nested);
+                }
+            }
+        };
+        for (const auto& unit : hir.units()) {
+            add_generates(unit.generates);
+        }
+        for (const auto& statement : hir.statements()) {
+            if (!statement.id.valid()) {
+                continue;
+            }
+            vhdl::ConstructDenotation entry;
+            entry.statement = statement.id;
+            switch (statement.kind) {
+            case vhdl::StatementKind::loop:
+                entry.kind = vhdl::ConstructKind::loop;
+                break;
+            case vhdl::StatementKind::block:
+                entry.kind = vhdl::ConstructKind::block;
+                break;
+            default:
+                entry.kind = vhdl::ConstructKind::statement;
+                break;
+            }
+            // The label of a loop names its region (10.10); the label of
+            // another statement is declared in the statement's own region
+            // (11.1).
+            if (statement.nested_scope) {
+                add_scope(*statement.nested_scope, entry);
+                if (!statement.loop_label.empty()) {
+                    if (const auto* const region = regions_.find(*statement.nested_scope);
+                        region != nullptr && region->enclosing) {
+                        auto labeled = entry;
+                        labeled.scope = *statement.nested_scope;
+                        index.by_label.emplace(
+                            label_key(*region->enclosing,
+                                support::vhdl_symbol(statement.loop_label)),
+                            std::move(labeled));
+                    }
+                }
+            }
+            if (!statement.label.empty() && statement.scope.valid()) {
+                auto labeled = entry;
+                if (statement.nested_scope) {
+                    labeled.scope = *statement.nested_scope;
+                }
+                index.by_label.emplace(
+                    label_key(statement.scope, support::vhdl_symbol(statement.label)),
+                    std::move(labeled));
+            }
+        }
+        for (const auto& instance : hir.instances()) {
+            if (instance.id.valid() && instance.scope.valid() && !instance.name.empty()) {
+                vhdl::ConstructDenotation entry;
+                entry.kind = vhdl::ConstructKind::instance;
+                entry.instance = instance.id;
+                index.by_label.emplace(
+                    label_key(instance.scope, support::vhdl_symbol(instance.name)),
+                    std::move(entry));
+            }
+        }
+        for (const auto& declaration : hir.declarations()) {
+            if (declaration.nested_scope
+                && (declaration.form == vhdl::DeclarationForm::function
+                    || declaration.form == vhdl::DeclarationForm::procedure)) {
+                vhdl::ConstructDenotation entry;
+                entry.kind = vhdl::ConstructKind::subprogram;
+                add_scope(*declaration.nested_scope, std::move(entry));
+            }
+        }
+        // The name of a named scope is declared in its parent region (11.1),
+        // as the regions declare it.
+        for (const auto& scope : design_.semantics.scopes()) {
+            if (scope.role != ScopeRole::named || !scope.parent || scope.name.empty()) {
+                continue;
+            }
+            const auto owner = index.by_scope.find(scope.id.value());
+            if (owner != index.by_scope.end()) {
+                index.by_label.emplace(
+                    label_key(*scope.parent, support::vhdl_symbol(scope.name)),
+                    owner->second);
+            }
+        }
+    }
+
+    // The construct the leading part `designator` of a name written in
+    // `site_scope` denotes: the enclosing construct `first` names (a region
+    // denotation), or a label declared in an enclosing region (11.1, 12.3).
+    void store_construct(vhdl::Name& name, const Denotation& first,
+        const bool first_undeclared, const support::SymbolId designator,
+        const ScopeId site_scope, const bool expanded)
+    {
+        name.construct = { };
+        name.construct_parts = 0;
+        if (!constructs_) {
+            build_constructs();
+        }
+        const vhdl::ConstructDenotation* found = nullptr;
+        const auto generated_scope = [&]() -> std::optional<ScopeId> {
+            // A block or generate label the HIR declares (form generated):
+            // outside its construct it denotes no region (classify), but
+            // the name still names that construct (8.3: only allowed
+            // within it; vests tc1025). Only as the prefix of an expanded
+            // name: the label alone (`gen'SIMPLE_NAME`) denotes the
+            // statement as before (nvc issue1125).
+            if (!expanded || first.kind != Denotation::Kind::object
+                || !first.declaration) {
+                return std::nullopt;
+            }
+            const auto view = design_.find_declaration(*first.declaration);
+            if (!view || view->vhdl == nullptr
+                || view->vhdl->form != vhdl::DeclarationForm::generated) {
+                return std::nullopt;
+            }
+            return view->vhdl->nested_scope;
+        };
+        if (first.kind == Denotation::Kind::region && first.scope) {
+            const auto entry = constructs_->by_scope.find(first.scope->value());
+            if (entry != constructs_->by_scope.end()) {
+                found = &entry->second;
+            }
+        } else if (const auto scope = generated_scope()) {
+            const auto entry = constructs_->by_scope.find(scope->value());
+            if (entry != constructs_->by_scope.end()) {
+                found = &entry->second;
+            }
+        } else if (first_undeclared) {
+            // The innermost region of the enclosing chain that declares the
+            // label (12.3: it hides outer ones).
+            std::optional<ScopeId> current = site_scope;
+            for (std::size_t steps = 0; current && steps < 4096U; ++steps) {
+                const auto* const region = regions_.find(*current);
+                if (region == nullptr) {
+                    break;
+                }
+                if (region->undeclared.contains(designator.index())) {
+                    const auto entry
+                        = constructs_->by_label.find(label_key(*current, designator));
+                    if (entry != constructs_->by_label.end()) {
+                        found = &entry->second;
+                    }
+                    break;
+                }
+                current = region->enclosing;
+            }
+        }
+        if (found != nullptr) {
+            name.construct = *found;
+            name.construct_parts = 1;
+        }
+    }
+
     void error(const char* code, std::string message, const SourceSpanId source,
-        const std::vector<SourceSpanId>& notes = {})
+        const std::vector<SourceSpanId>& notes = {},
+        const char* note_label = "conflicting use clause")
     {
         if (quiet_) {
             return;
@@ -134,7 +524,7 @@ private:
         report.span = to_span(design_.semantics, source);
         for (const auto note : notes) {
             report.notes.push_back(
-                { "conflicting use clause", to_span(design_.semantics, note) });
+                { note_label, to_span(design_.semantics, note) });
         }
         diagnostics_.report(std::move(report));
     }
@@ -322,22 +712,42 @@ private:
         // component: its generic map actuals belong to the enclosing region,
         // 11.2).
         const auto component_region = [&](const ScopeId candidate) {
-            const auto* const nested = design_.find_scope(candidate);
-            if (nested == nullptr || !nested->parent) {
-                return false;
+            if (const auto memo = component_regions_.find(candidate.value());
+                memo != component_regions_.end()) {
+                return memo->second;
             }
-            const auto* const parent = regions_.find(*nested->parent);
-            if (parent == nullptr) {
-                return false;
-            }
-            return std::ranges::any_of(parent->declared, [&](const auto& entry) {
-                return std::ranges::any_of(entry.second, [&](const DeclarationId id) {
-                    const auto view = design_.find_declaration(id);
-                    return view && view->vhdl != nullptr
-                        && view->vhdl->form == vhdl::DeclarationForm::component
-                        && view->vhdl->source == nested->source;
-                });
-            });
+            const auto answer = [&] {
+                const auto* const nested = design_.find_scope(candidate);
+                if (nested == nullptr || !nested->parent) {
+                    return false;
+                }
+                const auto* const parent = regions_.find(*nested->parent);
+                if (parent == nullptr) {
+                    return false;
+                }
+                // The source spans of the parent region's components, once
+                // per parent.
+                auto sources = component_sources_.find(nested->parent->value());
+                if (sources == component_sources_.end()) {
+                    std::unordered_set<std::uint32_t> spans;
+                    for (const auto& entry : parent->declared) {
+                        for (const DeclarationId id : entry.second) {
+                            const auto view = design_.find_declaration(id);
+                            if (view && view->vhdl != nullptr
+                                && view->vhdl->form
+                                    == vhdl::DeclarationForm::component) {
+                                spans.insert(view->vhdl->source.value());
+                            }
+                        }
+                    }
+                    sources = component_sources_
+                                  .emplace(nested->parent->value(), std::move(spans))
+                                  .first;
+                }
+                return sources->second.contains(nested->source.value());
+            }();
+            component_regions_.emplace(candidate.value(), answer);
+            return answer;
         };
         if (component_region(site.scope)) {
             return site.scope;
@@ -361,16 +771,58 @@ private:
         if (!within(owner->source)) {
             // Another design unit: the smallest one holding the position.
             const vhdl::Unit* best = nullptr;
-            std::uint64_t best_width = 0;
-            for (const auto& unit : design_.vhdl_hir.units()) {
-                if (!unit.id.valid() || !within(unit.source)) {
-                    continue;
+            if (!unit_spans_) {
+                auto& by_file = unit_spans_.emplace();
+                const auto& units = design_.vhdl_hir.units();
+                for (std::size_t position { }; position < units.size(); ++position) {
+                    const auto& unit = units[position];
+                    if (!unit.id.valid()) {
+                        continue;
+                    }
+                    const auto from = regions_.begin(unit.source);
+                    if (!from.ordered) {
+                        continue;
+                    }
+                    const auto to = regions_.end(unit.source);
+                    by_file[from.file.value()].spans.push_back(
+                        { from.offset, to.offset, to.offset - from.offset,
+                            position });
                 }
-                const auto width = regions_.end(unit.source).offset
-                    - regions_.begin(unit.source).offset;
-                if (best == nullptr || width < best_width) {
-                    best = &unit;
-                    best_width = width;
+                for (auto& [file, spans] : by_file) {
+                    std::ranges::sort(spans.spans, [](const auto& l, const auto& r) {
+                        return l.begin != r.begin ? l.begin < r.begin
+                                                  : l.position < r.position;
+                    });
+                    std::uint64_t running { };
+                    for (const auto& span : spans.spans) {
+                        running = std::max(running, span.end);
+                        spans.running_end.push_back(running);
+                    }
+                }
+            }
+            if (const auto file = unit_spans_->find(begin.file.value());
+                file != unit_spans_->end()) {
+                const auto& spans = file->second;
+                // The units beginning at or before the position, nearest
+                // first, while some earlier one still reaches it. The
+                // narrowest holder wins, the first in table order on a tie.
+                std::size_t at = static_cast<std::size_t>(std::ranges::upper_bound(
+                    spans.spans, begin.offset, {}, &UnitSpan::begin)
+                    - spans.spans.begin());
+                const UnitSpan* chosen = nullptr;
+                for (; at-- > 0U && spans.running_end[at] >= begin.offset;) {
+                    const auto& span = spans.spans[at];
+                    if (span.end < begin.offset) {
+                        continue;
+                    }
+                    if (chosen == nullptr || span.width < chosen->width
+                        || (span.width == chosen->width
+                            && span.position < chosen->position)) {
+                        chosen = &span;
+                    }
+                }
+                if (chosen != nullptr) {
+                    best = &design_.vhdl_hir.units()[chosen->position];
                 }
             }
             if (best == nullptr) {
@@ -403,9 +855,8 @@ private:
         vhdl::Name& name = *site.name;
         if (site.instance != nullptr && !site.instance->component
             && !site.instance->configuration
-            && std::ranges::find(bound_labels_,
-                   support::vhdl_symbol(site.instance->name))
-                != bound_labels_.end()) {
+            && bound_labels_.contains(
+                support::vhdl_symbol(site.instance->name).index())) {
             // A project binding names this instance's target (resolved and
             // checked at elaboration, validate_bindings).
             return;
@@ -649,6 +1100,9 @@ private:
         Resolution resolution;
         Denotation denotation
             = lookup_.denote(parts[0], site.scope, at, resolution);
+        const Denotation first = denotation;
+        const bool first_undeclared = resolution.status == Visibility::found
+            && resolution.undeclared && resolution.candidates.empty();
         if (denotation.kind == Denotation::Kind::none
             && resolution.status != Visibility::found) {
             if (resolution.status == Visibility::not_found && parts.size() == 1U) {
@@ -712,6 +1166,8 @@ private:
         }
         store(name, resolution);
         target_ = resolution;
+        store_construct(
+            name, first, first_undeclared, parts[0], site.scope, parts.size() > 1U);
         if (denoted_parts < parts.size()) {
             name.selected_parts = static_cast<std::uint8_t>(
                 std::min<std::size_t>(denoted_parts, 255U));
@@ -787,7 +1243,28 @@ private:
         }
     }
 
-    std::vector<support::SymbolId> bound_labels_;
+    std::unordered_set<std::uint32_t> bound_labels_;
+    // BD2 E1 R1: scope_of_source memos, built once per run.
+    // Per parent region: the source spans of its component declarations.
+    mutable std::unordered_map<std::uint32_t, std::unordered_set<std::uint32_t>>
+        component_sources_;
+    // Per scope: whether it is a component declaration's region.
+    mutable std::unordered_map<std::uint32_t, bool> component_regions_;
+    // The design units with an ordered beginning, by file, sorted by
+    // beginning (offset, table position) with the running maximum of the
+    // ends, for the smallest unit holding a position.
+    struct UnitSpan {
+        std::uint64_t begin { };
+        std::uint64_t end { };
+        std::uint64_t width { };
+        std::size_t position { };
+    };
+    struct UnitSpans {
+        std::vector<UnitSpan> spans;
+        std::vector<std::uint64_t> running_end;
+    };
+    mutable std::optional<std::unordered_map<std::uint32_t, UnitSpans>> unit_spans_;
+    std::optional<ConstructIndex> constructs_;
     // The final resolution of the last ordinary name (an instance target).
     std::optional<Resolution> target_;
     // Set while a name whose absence is no error is resolved.

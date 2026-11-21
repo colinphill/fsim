@@ -2,6 +2,12 @@
 #include "application_internal.hpp"
 #include "fsim/support/vhdl_identifier.hpp"
 
+#include <map>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
 namespace fsim::app::application_detail {
 namespace {
 
@@ -13,6 +19,33 @@ public:
         : hir_(hir)
         , states_(hir.declarations().size(), 0)
     {
+        // BD2 E1 R2: the lookup maps, once. This pass writes the mode-view
+        // fields of declarations in place and appends nothing, so ids,
+        // names, scopes and nested scopes are fixed.
+        const auto& units = hir_.units();
+        for (std::size_t position = 0; position < units.size(); ++position) {
+            unit_by_scope_.try_emplace(units[position].scope.value(), position);
+            units_by_name_[support::canonical_vhdl_spelling(
+                               units[position].name)]
+                .push_back(position);
+        }
+        const auto& declarations = hir_.declarations();
+        for (std::size_t position = 0; position < declarations.size();
+            ++position) {
+            const auto& declaration = declarations[position];
+            if (declaration.nested_scope) {
+                scope_owner_.try_emplace(
+                    declaration.nested_scope->value(), position);
+            }
+            declarations_by_scope_name_[std::pair<std::uint32_t, std::string> {
+                declaration.scope.value(),
+                support::canonical_vhdl_spelling(declaration.name) }]
+                .push_back(position);
+        }
+        const auto& types = hir_.types();
+        for (std::size_t position = 0; position < types.size(); ++position) {
+            types_by_name_[types[position].name].push_back(position);
+        }
     }
 
     void compose_all()
@@ -30,12 +63,7 @@ private:
     [[nodiscard]] const vh::TypeDefinition* type_definition(
         const semantic::TypeId id) const
     {
-        const auto found = std::ranges::find_if(
-            hir_.types(),
-            [&](const vh::TypeDefinition& type) {
-                return type.id == id;
-            });
-        return found == hir_.types().end() ? nullptr : &*found;
+        return hir_.find_type(id);
     }
 
     [[nodiscard]] const vh::TypeDefinition* terminal_type(
@@ -99,39 +127,29 @@ private:
     [[nodiscard]] std::optional<std::size_t> declaration_index(
         const semantic::DeclarationId id) const
     {
-        const auto found = std::ranges::find_if(
-            hir_.declarations(),
-            [&](const vh::Declaration& declaration) {
-                return declaration.id == id;
-            });
-        if (found == hir_.declarations().end()) {
+        const auto* found = hir_.find_declaration(id);
+        if (found == nullptr) {
             return std::nullopt;
         }
-        return static_cast<std::size_t>(found - hir_.declarations().begin());
+        return static_cast<std::size_t>(found - hir_.declarations().data());
     }
 
     [[nodiscard]] const vh::Unit* unit_for_scope(
         const semantic::ScopeId scope) const
     {
-        const auto found = std::ranges::find_if(
-            hir_.units(),
-            [&](const vh::Unit& unit) { return unit.scope == scope; });
-        return found == hir_.units().end() ? nullptr : &*found;
+        const auto found = unit_by_scope_.find(scope.value());
+        return found == unit_by_scope_.end() ? nullptr
+                                             : &hir_.units()[found->second];
     }
 
     [[nodiscard]] std::optional<semantic::ScopeId> parent_scope(
         const semantic::ScopeId scope) const
     {
-        const auto found = std::ranges::find_if(
-            hir_.declarations(),
-            [&](const vh::Declaration& declaration) {
-                return declaration.nested_scope
-                    && *declaration.nested_scope == scope;
-            });
-        if (found == hir_.declarations().end()) {
+        const auto found = scope_owner_.find(scope.value());
+        if (found == scope_owner_.end()) {
             return std::nullopt;
         }
-        return found->scope;
+        return hir_.declarations()[found->second].scope;
     }
 
     [[nodiscard]] const vh::Unit* owning_unit(
@@ -164,17 +182,23 @@ private:
         if (owner.primary_name.empty()) {
             return items;
         }
-        const auto primary = std::ranges::find_if(
-            hir_.units(),
-            [&](const vh::Unit& unit) {
-                return (unit.kind == vh::UnitKind::entity
-                           || unit.kind == vh::UnitKind::package)
+        // The first unit named like the primary name, then the old filter.
+        const vh::Unit* primary = nullptr;
+        if (const auto named = units_by_name_.find(
+                support::canonical_vhdl_spelling(owner.primary_name));
+            named != units_by_name_.end()) {
+            for (const auto position : named->second) {
+                const auto& unit = hir_.units()[position];
+                if ((unit.kind == vh::UnitKind::entity
+                        || unit.kind == vh::UnitKind::package)
                     && unit.primary_name.empty()
-                    && unit.library == owner.library
-                    && support::canonical_vhdl_spelling(unit.name)
-                    == support::canonical_vhdl_spelling(owner.primary_name);
-            });
-        if (primary != hir_.units().end()) {
+                    && unit.library == owner.library) {
+                    primary = &unit;
+                    break;
+                }
+            }
+        }
+        if (primary != nullptr) {
             for (const auto& item : primary->context) {
                 items.push_back(&item);
             }
@@ -186,19 +210,22 @@ private:
         std::string_view library,
         std::string_view name) const
     {
-        const auto found = std::ranges::find_if(
-            hir_.units(),
-            [&](const vh::Unit& unit) {
-                const auto unit_library = unit.library.empty()
-                    ? std::string_view { "work" }
-                    : std::string_view { unit.library };
-                return unit.kind == vh::UnitKind::package
-                    && unit.primary_name.empty()
-                    && unit_library == library
-                    && support::canonical_vhdl_spelling(unit.name)
-                    == support::canonical_vhdl_spelling(std::string { name });
-            });
-        return found == hir_.units().end() ? nullptr : &*found;
+        const auto named = units_by_name_.find(
+            support::canonical_vhdl_spelling(std::string { name }));
+        if (named == units_by_name_.end()) {
+            return nullptr;
+        }
+        for (const auto position : named->second) {
+            const auto& unit = hir_.units()[position];
+            const auto unit_library = unit.library.empty()
+                ? std::string_view { "work" }
+                : std::string_view { unit.library };
+            if (unit.kind == vh::UnitKind::package
+                && unit.primary_name.empty() && unit_library == library) {
+                return &unit;
+            }
+        }
+        return nullptr;
     }
 
     [[nodiscard]] const vh::Declaration* view_in_scope(
@@ -207,15 +234,17 @@ private:
     {
         const auto canonical = support::canonical_vhdl_spelling(
             std::string { name });
-        const auto found = std::ranges::find_if(
-            hir_.declarations(),
-            [&](const vh::Declaration& declaration) {
-                return declaration.scope == scope
-                    && declaration.mode_view
-                    && support::canonical_vhdl_spelling(declaration.name)
-                        == canonical;
-            });
-        return found == hir_.declarations().end() ? nullptr : &*found;
+        const auto named = declarations_by_scope_name_.find(
+            std::pair<std::uint32_t, std::string> { scope.value(), canonical });
+        if (named == declarations_by_scope_name_.end()) {
+            return nullptr;
+        }
+        for (const auto position : named->second) {
+            if (hir_.declarations()[position].mode_view) {
+                return &hir_.declarations()[position];
+            }
+        }
+        return nullptr;
     }
 
     [[nodiscard]] const vh::TypeDefinition* type_in_scope(
@@ -224,17 +253,21 @@ private:
     {
         const auto canonical = support::canonical_vhdl_spelling(
             std::string { name });
-        const auto found = std::ranges::find_if(
-            hir_.types(),
-            [&](const vh::TypeDefinition& type) {
-                return type.name == canonical && [&] {
-                    const auto declaration = declaration_index(
-                        type.declaration);
-                    return declaration
-                        && hir_.declarations()[*declaration].scope == scope;
-                }();
-            });
-        return found == hir_.types().end() ? nullptr : &*found;
+        // The types named exactly `canonical`, in table order, then the
+        // old declaration-scope filter.
+        const auto named = types_by_name_.find(canonical);
+        if (named == types_by_name_.end()) {
+            return nullptr;
+        }
+        for (const auto position : named->second) {
+            const auto& type = hir_.types()[position];
+            const auto declaration = declaration_index(type.declaration);
+            if (declaration
+                && hir_.declarations()[*declaration].scope == scope) {
+                return &type;
+            }
+        }
+        return nullptr;
     }
 
     [[nodiscard]] const vh::TypeDefinition* visible_type(
@@ -630,6 +663,15 @@ private:
 
     vh::Hir& hir_;
     std::vector<unsigned char> states_;
+    // BD2 E1 R2 (W5): the first unit of each scope, units by canonical name,
+    // the first declaration owning each nested scope, declarations by
+    // (scope, canonical name) and types by exact name, in table order.
+    std::unordered_map<std::uint32_t, std::size_t> unit_by_scope_;
+    std::unordered_map<std::string, std::vector<std::size_t>> units_by_name_;
+    std::unordered_map<std::uint32_t, std::size_t> scope_owner_;
+    std::map<std::pair<std::uint32_t, std::string>, std::vector<std::size_t>>
+        declarations_by_scope_name_;
+    std::unordered_map<std::string, std::vector<std::size_t>> types_by_name_;
 };
 
 } // namespace

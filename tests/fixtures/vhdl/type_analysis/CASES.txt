@@ -33,3 +33,16 @@ t31_new_integer_type_to_integer	t31_new_integer_type_to_integer.vhd	2008	FSIM-VH
 t32_new_integer_type_plus_integer	t32_new_integer_type_plus_integer.vhd	2008	FSIM-VHDL-TYPE-001
 t33_new_floating_type_to_real	t33_new_floating_type_to_real.vhd	2008	FSIM-VHDL-TYPE-001
 t34_new_integer_type_universal_legal	t34_new_integer_type_universal_legal.vhd	2008	OK
+t35_file_state_origin_2019_legal	t35_file_state_origin_2019_legal.vhd	2019	OK
+t36_state_open_2008	t36_state_open_2008.vhd	2008	FSIM-VHDL-NAME-001
+t37_state_type_2008	t37_state_type_2008.vhd	2008	FSIM-VHDL-NAME-001
+t38_file_origin_2008	t38_file_origin_2008.vhd	2008	FSIM-VHDL-NAME-001
+t39_read_write_mode_legal	t39_read_write_mode_legal.vhd	2019	OK
+t40_read_write_mode_2008	t40_read_write_mode_2008.vhd	2008	FSIM-VHDL-NAME-001
+t41_range_direction_2019_legal	t41_range_direction_2019_legal.vhd	2019	OK
+t42_range_direction_2008	t42_range_direction_2008.vhd	2008	FSIM-FE-VHSTD-003
+t43_direction_type_2019	t43_direction_type_2019.vhd	2019	FSIM-VHDL-NAME-001
+t44_to_bstring_aliases_2008_legal	t44_to_bstring_aliases_2008_legal.vhd	2008	OK
+t45_to_bstring_aliases_2019_legal	t45_to_bstring_aliases_2019_legal.vhd	2019	OK
+t46_to_bstring_1993	t46_to_bstring_1993.vhd	1993	FSIM-VHDL-NAME-001
+t47_to_hex_string_2002	t47_to_hex_string_2002.vhd	2002	FSIM-VHDL-NAME-001

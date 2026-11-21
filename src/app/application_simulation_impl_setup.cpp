@@ -1024,17 +1024,16 @@ Simulation::Impl::Impl(
             if (owner->second.owner_design_process) {
                 const semantic::design::ProcessOccurrence*
                     owner_occurrence = nullptr;
-                for (const auto& process : built.design_ir.processes()) {
-                    if (process.runtime_index
-                        != *owner->second.owner_design_process) {
-                        continue;
-                    }
-                    if (owner_occurrence != nullptr) {
+                if (const auto listed
+                    = run_lookup().processes_by_runtime_index.find(
+                        *owner->second.owner_design_process);
+                    listed != run_lookup().processes_by_runtime_index.end()) {
+                    if (listed->second.size() > 1U) {
                         throw std::logic_error {
                             "class owner process context is ambiguous"
                         };
                     }
-                    owner_occurrence = &process;
+                    owner_occurrence = listed->second.front();
                 }
                 if (owner_occurrence == nullptr) {
                     throw std::logic_error {
@@ -1055,16 +1054,15 @@ Simulation::Impl::Impl(
                     && owner_specialization.instance.valid()) {
                     const semantic::design::InstanceOccurrence*
                         owner_instance = nullptr;
-                    for (const auto& instance : built.design_ir.instances()) {
-                        if (instance.id != owner_specialization.instance) {
-                            continue;
-                        }
-                        if (owner_instance != nullptr) {
+                    if (const auto listed = run_lookup().instances_by_id.find(
+                            owner_specialization.instance.value());
+                        listed != run_lookup().instances_by_id.end()) {
+                        if (listed->second.size() > 1U) {
                             throw std::logic_error {
                                 "class owner instance context is ambiguous"
                             };
                         }
-                        owner_instance = &instance;
+                        owner_instance = listed->second.front();
                     }
                     if (owner_instance != nullptr && owner_instance->path.valid()) {
                         result.owner_unit = owner_specialization.unit;
@@ -1395,13 +1393,9 @@ Simulation::Impl::Impl(
                 && found->form != semantic::sv::DeclarationForm::net)) {
             return nullptr;
         }
-        const bool package_member = std::ranges::any_of(
-            built.systemverilog_hir.units(), [&](const auto& unit) {
-                return unit.kind == semantic::sv::UnitKind::package
-                    && unit.scope == found->scope
-                    && std::ranges::find(unit.declarations, declaration_id)
-                        != unit.declarations.end();
-            });
+        const bool package_member = run_lookup().package_declarations.contains(
+            (static_cast<std::uint64_t>(found->scope.value()) << 32U)
+            | declaration_id.value());
         return package_member ? &*found : nullptr;
     };
     const auto package_runtime_object = [this, package_variable](
@@ -1616,9 +1610,9 @@ Simulation::Impl::Impl(
         }
     }
     register_systemverilog_uvm_object_types(
-        built.compiled_systemverilog_class_specializations, uvm_objects);
+        run_lookup().uvm, uvm_objects);
     register_systemverilog_uvm_registry_types(
-        built.compiled_systemverilog_class_specializations, uvm_registry);
+        run_lookup().uvm, uvm_registry);
     interpreter->set_class_allocate_context_hook(
         [this](const runtime::simir::ProcessId report_process,
             const runtime::simir::ProcessId owner_design_process,
@@ -1911,9 +1905,7 @@ Simulation::Impl::Impl(
             const runtime::simir::CoverageSampleTrigger trigger,
             const runtime::SimulationTick time, const std::uint64_t delta) {
             auto& coverage = built.systemverilog_coverage;
-            auto* const hir_instance
-                = find_systemverilog_covergroup_instance(
-                    built.systemverilog_hir, identity);
+            auto* const hir_instance = hir_covergroup_instance(identity);
             if (hir_instance == nullptr) {
                 throw std::out_of_range {
                     "SystemVerilog covergroup instance '"
@@ -1924,8 +1916,7 @@ Simulation::Impl::Impl(
                 return;
             }
             const auto* const hir_declaration
-                = find_systemverilog_covergroup_declaration(
-                    built.systemverilog_hir,
+                = hir_covergroup_declaration(
                     hir_instance->declaration_identity);
             if (hir_declaration == nullptr) {
                 throw std::out_of_range {
@@ -2035,10 +2026,8 @@ Simulation::Impl::Impl(
                     static_cast<std::size_t>(item.declaration_index),
                     std::move(sample) });
             }
-            auto instance = std::ranges::find(
-                coverage.instances, identity,
-                &semantic::sv::CovergroupInstance::runtime_identity);
-            if (instance == coverage.instances.end()) {
+            auto* const instance = coverage_instance(identity);
+            if (instance == nullptr) {
                 throw std::logic_error {
                     "SystemVerilog coverage runtime adapter is inconsistent "
                     "with compiled HIR"
@@ -2047,8 +2036,7 @@ Simulation::Impl::Impl(
             auto instance_adapter
                 = project_systemverilog_covergroup_instance(
                     *instance, built.semantics);
-            if (const auto* options = systemverilog_covergroup_option_state(
-                    coverage, identity)) {
+            if (const auto* options = coverage_options(identity)) {
                 instance_adapter.options = *options;
             }
             const auto declaration_adapter
@@ -2156,15 +2144,11 @@ Simulation::Impl::Impl(
                     coverage, built.systemverilog_hir, built.semantics);
                 return;
             }
-            auto* const options = systemverilog_covergroup_option_state(
-                coverage, operation.identity);
-            auto instance = std::ranges::find(coverage.instances,
-                operation.identity,
-                &semantic::sv::CovergroupInstance::runtime_identity);
-            const auto* const declaration = instance == coverage.instances.end()
+            auto* const options = coverage_options(operation.identity);
+            auto* const instance = coverage_instance(operation.identity);
+            const auto* const declaration = instance == nullptr
                 ? nullptr
-                : find_systemverilog_covergroup_declaration(
-                      built.systemverilog_hir, instance->declaration_identity);
+                : hir_covergroup_declaration(instance->declaration_identity);
             if (options == nullptr || declaration == nullptr
                 || operation.item > options->items.size()) {
                 throw std::runtime_error {
@@ -3251,15 +3235,15 @@ void Simulation::Impl::refresh_observation_hooks()
     coverage.slot = slot;
     coverage.kind = kind;
     coverage.name = name;
-    const auto occurrence = std::ranges::find_if(
-        built.design_ir.processes(),
-        [&](const auto& item) {
-            return item.runtime_index == process;
-        });
-    coverage.process = occurrence != built.design_ir.processes().end()
+    const semantic::design::ProcessOccurrence* occurrence { };
+    if (const auto listed = run_lookup().processes_by_runtime_index.find(process);
+        listed != run_lookup().processes_by_runtime_index.end()) {
+        occurrence = listed->second.front();
+    }
+    coverage.process = occurrence != nullptr
         ? occurrence->name
         : coverage.name;
-    if (occurrence != built.design_ir.processes().end()) {
+    if (occurrence != nullptr) {
         coverage.source_span
             = occurrence->source ? occurrence->source->value() : 0U;
         const auto specialization_index
@@ -3332,9 +3316,7 @@ void Simulation::Impl::run_host_request(
             event.arguments, event.time, event.delta);
     } else if (const auto* const coverage_control
         = std::get_if<CoverageControlRequest>(&request)) {
-        if (find_systemverilog_covergroup_instance(
-                built.systemverilog_hir, coverage_control->identity)
-            == nullptr) {
+        if (hir_covergroup_instance(coverage_control->identity) == nullptr) {
             throw std::runtime_error {
                 "covergroup control references unavailable instance '"
                 + coverage_control->identity + "'"
@@ -3511,11 +3493,13 @@ void Simulation::Impl::run_print_timescale(
     const SimulationTick time, const std::uint64_t delta)
 {
     const auto runtime_process = interpreter->design_process(process);
-    const auto process_occurrence = std::ranges::find(
-        built.design_ir.processes(),
-        runtime_process,
-        &semantic::design::ProcessOccurrence::runtime_index);
-    if (process_occurrence == built.design_ir.processes().end()) {
+    const semantic::design::ProcessOccurrence* process_occurrence { };
+    if (const auto listed
+        = run_lookup().processes_by_runtime_index.find(runtime_process);
+        listed != run_lookup().processes_by_runtime_index.end()) {
+        process_occurrence = listed->second.front();
+    }
+    if (process_occurrence == nullptr) {
         throw std::runtime_error {
             "$printtimescale process has no DesignIR occurrence"
         };
@@ -3525,17 +3509,17 @@ void Simulation::Impl::run_print_timescale(
             process_occurrence->specialization.value());
     const auto& current_instance = built.design_ir.instances().at(
         current_specialization.instance.value());
-    const auto find_instance = [&](const std::string_view path) {
-        return std::ranges::find_if(
-            built.design_ir.instances(), [&](const auto& instance) {
-                return built.design_ir.path(instance.path) == path;
-            });
+    const auto find_instance
+        = [&](const std::string_view path)
+        -> const semantic::design::InstanceOccurrence* {
+        const auto& by_path = run_lookup().instances_by_path;
+        const auto listed = by_path.find(path);
+        return listed == by_path.end() ? nullptr : listed->second.front();
     };
-    auto selected = built.design_ir.instances().end();
+    const semantic::design::InstanceOccurrence* selected = nullptr;
     if (requested.empty()) {
-        selected = built.design_ir.instances().begin()
-            + static_cast<std::ptrdiff_t>(
-                current_specialization.instance.value());
+        selected = &built.design_ir.instances().at(
+            current_specialization.instance.value());
     } else {
         auto target = requested;
         constexpr std::string_view root_prefix { "$root." };
@@ -3545,8 +3529,7 @@ void Simulation::Impl::run_print_timescale(
         selected = find_instance(target);
         auto prefix = std::string {
             built.design_ir.path(current_instance.path) };
-        while (selected == built.design_ir.instances().end()
-            && !prefix.empty()) {
+        while (selected == nullptr && !prefix.empty()) {
             selected = find_instance(prefix + "." + std::string { target });
             const auto separator = prefix.rfind('.');
             if (separator == std::string::npos) {
@@ -3556,7 +3539,7 @@ void Simulation::Impl::run_print_timescale(
             }
         }
     }
-    if (selected == built.design_ir.instances().end()) {
+    if (selected == nullptr) {
         throw std::runtime_error {
             "$printtimescale references unavailable instance '"
             + std::string { requested } + "'"
@@ -3572,16 +3555,16 @@ void Simulation::Impl::run_print_timescale(
     }
     const auto& semantic_unit
         = built.semantics.units().at(specialization.unit.value());
-    const auto unit = std::ranges::find_if(built.systemverilog_hir.units(),
-        [&](const semantic::sv::Unit& candidate) {
-            return candidate.library == semantic_unit.library
-                && candidate.name == semantic_unit.name;
-        });
-    if (unit == built.systemverilog_hir.units().end()) {
+    const auto& units_by_name = run_lookup().units_by_library_name;
+    const auto unit_found = units_by_name.find(
+        std::pair<std::string_view, std::string_view> {
+            semantic_unit.library, semantic_unit.name });
+    if (unit_found == units_by_name.end()) {
         throw std::runtime_error {
             "$printtimescale instance has no SystemVerilog HIR unit"
         };
     }
+    const auto* const unit = unit_found->second;
     const auto time_unit = unit->compilation.time_unit.empty()
         ? std::string_view { "1s" }
         : std::string_view { unit->compilation.time_unit };

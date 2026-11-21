@@ -19,7 +19,20 @@
 #include <string_view>
 #include <system_error>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <sys/stat.h>
+#endif
 
 namespace fsim::app::application_detail {
 
@@ -406,7 +419,93 @@ private:
         equivalent_;
 };
 
+// The identity of the file a path names (what std::filesystem::equivalent
+// compares: POSIX device and inode, Windows volume serial and file index),
+// or nothing when the file cannot be opened.
+std::optional<std::string> source_file_identity(
+    const std::filesystem::path& path)
+{
+#if defined(_WIN32)
+    const HANDLE handle = CreateFileW(
+        support::path_for_native_io(path).c_str(), 0,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+        OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) {
+        return std::nullopt;
+    }
+    BY_HANDLE_FILE_INFORMATION information { };
+    const bool ok = GetFileInformationByHandle(handle, &information) != 0;
+    CloseHandle(handle);
+    if (!ok) {
+        return std::nullopt;
+    }
+    return std::to_string(information.dwVolumeSerialNumber) + ':'
+        + std::to_string(information.nFileIndexHigh) + ':'
+        + std::to_string(information.nFileIndexLow);
+#else
+    const auto native = support::path_for_native_io(path);
+    struct stat information { };
+    if (::stat(native.c_str(), &information) != 0) {
+        return std::nullopt;
+    }
+    return std::to_string(static_cast<std::uintmax_t>(information.st_dev)) + ':'
+        + std::to_string(static_cast<std::uintmax_t>(information.st_ino));
+#endif
+}
+
+// The weakly canonical spelling the identity cache compares, if it resolves.
+std::optional<std::string> source_canonical_key(
+    const std::filesystem::path& path)
+{
+    std::error_code error;
+    const auto resolved = support::native_fs::weakly_canonical(path, error);
+    if (error) {
+        return std::nullopt;
+    }
+    return source_path_key(resolved);
+}
+
 } // namespace
+
+void SourcePathIndex::add(const std::filesystem::path& path)
+{
+    const auto position = paths_.size();
+    paths_.push_back(path);
+    by_key_[source_path_key(path)].push_back(position);
+    if (const auto file = source_file_identity(path)) {
+        by_file_[*file].push_back(position);
+    }
+    if (const auto canonical = source_canonical_key(path)) {
+        by_canonical_[*canonical].push_back(position);
+    }
+}
+
+std::size_t SourcePathIndex::find(const std::filesystem::path& query) const
+{
+    std::vector<std::size_t> candidates;
+    const auto gather = [&](const auto& table, const std::string& key) {
+        if (const auto found = table.find(key); found != table.end()) {
+            candidates.insert(
+                candidates.end(), found->second.begin(), found->second.end());
+        }
+    };
+    gather(by_key_, source_path_key(query));
+    if (const auto file = source_file_identity(query)) {
+        gather(by_file_, *file);
+    }
+    if (const auto canonical = source_canonical_key(query)) {
+        gather(by_canonical_, *canonical);
+    }
+    std::ranges::sort(candidates);
+    candidates.erase(
+        std::unique(candidates.begin(), candidates.end()), candidates.end());
+    for (const auto position : candidates) {
+        if (same_source_path(paths_[position], query)) {
+            return position;
+        }
+    }
+    return npos;
+}
 
 bool same_source_path(
     const std::filesystem::path& left,
@@ -1248,25 +1347,35 @@ bool compiled_udp_metadata_matches(
         && entry.compatibility_profile == declaration.compatibility_profile;
 }
 
+namespace {
+
+// BD2 E1 R2: the classes (positions, table order) whose
+// class_declaration_identity equals `identity` (hub index, exact).
+std::vector<std::uint32_t> compiled_classes_with_declaration_identity(
+    const semantic::CompiledDesign& design, const std::string_view identity)
+{
+    const auto positions
+        = design.systemverilog_classes_with_declaration_identity(identity);
+    return { positions.begin(), positions.end() };
+}
+
+} // namespace
+
 const semantic::sv::UdpDeclaration* find_compiled_udp(
     const semantic::CompiledDesign& design,
     const std::string_view library,
     const std::string_view name)
 {
-    const semantic::sv::UdpDeclaration* result = nullptr;
-    for (const auto& declaration : design.systemverilog_hir.udps()) {
-        const auto declaration_library = declaration.library.empty()
-            ? std::string_view { "work" }
-            : std::string_view { declaration.library };
-        if (declaration_library != library || declaration.name != name) {
-            continue;
-        }
-        if (result != nullptr) {
-            return nullptr;
-        }
-        result = &declaration;
+    // BD2 E1 R2: the UDPs of this library and name (a declaration's library
+    // is never empty once normalized, so an empty query matches none); one
+    // match answers, two are ambiguous.
+    if (library.empty()) {
+        return nullptr;
     }
-    return result;
+    const auto positions = design.systemverilog_udps_named(library, name);
+    return positions.size() == 1U
+        ? &design.systemverilog_hir.udps()[positions.front()]
+        : nullptr;
 }
 
 const semantic::sv::Unit* compiled_class_owner(
@@ -1290,11 +1399,9 @@ const semantic::sv::ClassDeclaration* find_compiled_class(
     const std::string_view canonical_identity)
 {
     const semantic::sv::ClassDeclaration* result { };
-    for (const auto& declaration : design.systemverilog_hir.classes()) {
-        if (semantic::sv::class_declaration_identity(declaration)
-            != canonical_identity) {
-            continue;
-        }
+    for (const auto position : compiled_classes_with_declaration_identity(
+             design, canonical_identity)) {
+        const auto& declaration = design.systemverilog_hir.classes()[position];
         const auto* owner = compiled_class_owner(design, declaration);
         const auto owner_library = owner == nullptr || owner->library.empty()
             ? std::string_view { "work" }
@@ -1358,6 +1465,13 @@ void install_compiled_class_specializations(
     // Always on for a complete design (task #188, owner Q17); the specializer
     // stays strict.
     if (report_dropped) {
+        // BD2 E1 R2: the specialized declaration identities, built once
+        // (the specialization table is not written below).
+        std::unordered_set<std::string_view> specialized_identities;
+        for (const auto& specialization :
+            checked.compiled_systemverilog_class_specializations) {
+            specialized_identities.insert(specialization.declaration_identity);
+        }
         for (const auto& declaration : checked.systemverilog_hir.classes()) {
             const auto identity
                 = semantic::sv::class_declaration_identity(declaration);
@@ -1371,12 +1485,7 @@ void install_compiled_class_specializations(
                 || !declaration.alternative_discriminator.empty()) {
                 continue;
             }
-            const auto found = std::ranges::find_if(
-                checked.compiled_systemverilog_class_specializations,
-                [&](const auto& specialization) {
-                    return specialization.declaration_identity == identity;
-                });
-            if (found != checked.compiled_systemverilog_class_specializations.end()) {
+            if (specialized_identities.contains(identity)) {
                 continue;
             }
             std::string reason = "the class or one of its bases has a member "
@@ -1413,6 +1522,16 @@ void install_compiled_class_specializations(
             }
             return false;
         };
+        // The first class (forward or not) of an enclosing identity.
+        const std::function<const semantic::sv::ClassDeclaration*(
+            std::string_view)>
+            class_for_identity = [&](const std::string_view identity)
+            -> const semantic::sv::ClassDeclaration* {
+            const auto positions
+                = compiled_classes_with_declaration_identity(checked, identity);
+            return positions.empty() ? nullptr
+                                     : &hir.classes()[positions.front()];
+        };
         for (const auto& variable : hir.declarations()) {
             if (variable.form != semantic::sv::DeclarationForm::variable
                 || !variable.type || variable.synthesized
@@ -1425,15 +1544,17 @@ void install_compiled_class_specializations(
                 continue;
             }
             const auto& identity = variable.type->class_identity;
-            const auto named = std::ranges::find_if(hir.classes(),
-                [&](const semantic::sv::ClassDeclaration& candidate) {
-                    return !candidate.forward_declaration
-                        && semantic::sv::class_declaration_identity(candidate)
-                            == identity;
-                });
-            if (named == hir.classes().end()
+            const semantic::sv::ClassDeclaration* named = nullptr;
+            for (const auto position :
+                compiled_classes_with_declaration_identity(checked, identity)) {
+                if (!hir.classes()[position].forward_declaration) {
+                    named = &hir.classes()[position];
+                    break;
+                }
+            }
+            if (named == nullptr
                 || semantic::sv::class_has_default_specialization(
-                    hir.classes(), *named)) {
+                    class_for_identity, *named)) {
                 continue;
             }
             diagnostics.error("FSIM-SV-CLASS-033",
@@ -1909,16 +2030,19 @@ void validate_bindings(
     }
     bool found = false;
     if (target->language == "sv" || target->language == "verilog") {
+      // BD2 E1 R2: units of this exact name, then the old predicate.
       found = std::ranges::any_of(
-          compiled.systemverilog_hir.units(),
-          [&](const semantic::sv::Unit& unit) {
+          compiled.systemverilog_units_named(target->unit),
+          [&](const std::uint32_t position) {
+            const auto& unit = compiled.systemverilog_hir.units()[position];
             return unit.kind == semantic::sv::UnitKind::module
                 && !unit.external && unit.name == target->unit;
           });
     } else if (target->language == "vhdl") {
       found = std::ranges::any_of(
-          compiled.vhdl_hir.units(),
-          [&](const semantic::vhdl::Unit& unit) {
+          compiled.vhdl_units_with_primary_name_ignoring_case(target->unit),
+          [&](const std::uint32_t position) {
+            const auto& unit = compiled.vhdl_hir.units()[position];
             return unit.kind == semantic::vhdl::UnitKind::architecture
                 && unit.primary_name == target->unit
                 && unit.extended_primary_name == target->unit_extended;

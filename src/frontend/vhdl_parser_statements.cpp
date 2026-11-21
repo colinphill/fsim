@@ -720,6 +720,11 @@ Expression VhdlParser::build_vhdl_individual_aggregate(
                          const std::size_t depth,
                          const SourceSpan& span) -> Expression {
     Expression aggregate { ExpressionKind::Aggregate, "", { }, span };
+    // The outer level is the formal's group; a level built for a further
+    // selector is nested in it (6.5.7.1).
+    aggregate.marker = depth == 0U
+        ? support::ExpressionMarker::vhdl_formal_subelements
+        : support::ExpressionMarker::vhdl_formal_subelements_nested;
     std::vector<std::string> keys;
     std::vector<std::vector<const VhdlIndividualPart*>> groups;
     for (const auto* part : parts) {

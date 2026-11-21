@@ -56,6 +56,8 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <tuple>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -119,6 +121,12 @@ namespace {
             checked, root, diagnostics);
         if (!mappings) {
             return std::nullopt;
+        }
+        // BD2 E1 R2b: the producer paths of the mappings, indexed once
+        // (the list is not written below).
+        SourcePathIndex producer_index;
+        for (const auto& candidate : *mappings) {
+            producer_index.add(support::path_from_utf8(candidate.producer_name));
         }
         const auto& files = checked.semantics.source_files();
         // Objects compiled from one file each carry its source entry; their
@@ -211,18 +219,15 @@ namespace {
                             return component == "..";
                         });
                 if (outside) {
-                    const auto mapping = std::ranges::find_if(*mappings,
-                        [&](const library::SourceNameMapping& candidate) {
-                            return same_source_path(
-                                support::path_from_utf8(candidate.producer_name),
-                                logical);
-                        });
-                    if (mapping == mappings->end()) {
+                    const auto mapping_position = producer_index.find(logical);
+                    if (mapping_position == SourcePathIndex::npos) {
                         diagnostics.error("FSIM-COV-008",
                             "cannot map external code-coverage source '"
                                 + file.physical_name + "'");
                         return std::nullopt;
                     }
+                    const auto mapping = mappings->begin()
+                        + static_cast<std::ptrdiff_t>(mapping_position);
                     identity_path = root
                         / support::path_from_utf8(mapping->logical_name);
                 }
@@ -1013,28 +1018,38 @@ std::optional<BuiltProject> build_checked_project(
             return std::nullopt;
         }
     }
+    // BD2 E1 R2: the selected generated classes by (declaration identity,
+    // generate owner, declaration scope, origin), built once.
+    std::set<std::tuple<std::string_view, std::uint32_t, std::uint32_t,
+        std::uint32_t>>
+        selected_classes;
+    for (const auto& selection : elaborated.selected_systemverilog_classes) {
+        selected_classes.emplace(selection.declaration_identity,
+            selection.generate_owner.value(),
+            selection.declaration_scope.value(), selection.origin.value());
+    }
+    // The first class (table order) whose class_declaration_identity is
+    // `identity` (hub index, exact).
+    const auto class_with_declaration_identity
+        = [&](const std::string_view identity)
+        -> const semantic::sv::ClassDeclaration* {
+        const auto positions
+            = checked->systemverilog_classes_with_declaration_identity(identity);
+        return positions.empty()
+            ? nullptr
+            : &checked->systemverilog_hir.classes()[positions.front()];
+    };
     const auto generated_class_is_selected =
         [&](const semantic::sv::ClassSpecialization& specialization) {
-          const auto declaration = std::ranges::find_if(
-              checked->systemverilog_hir.classes(),
-              [&](const auto& candidate) {
-                return semantic::sv::class_declaration_identity(candidate)
-                    == specialization.declaration_identity;
-              });
-          if (declaration == checked->systemverilog_hir.classes().end()
-              || !declaration->generate_owner) {
+          const auto* const declaration = class_with_declaration_identity(
+              specialization.declaration_identity);
+          if (declaration == nullptr || !declaration->generate_owner) {
               return true;
           }
-          return std::ranges::any_of(
-              elaborated.selected_systemverilog_classes,
-              [&](const auto& selection) {
-                return selection.declaration_identity
-                        == specialization.declaration_identity
-                    && selection.generate_owner
-                        == *declaration->generate_owner
-                    && selection.declaration_scope == declaration->scope
-                    && selection.origin == declaration->origin;
-              });
+          return selected_classes.contains(
+              { specialization.declaration_identity,
+                  declaration->generate_owner->value(),
+                  declaration->scope.value(), declaration->origin.value() });
         };
     std::erase_if(
         checked->compiled_systemverilog_class_specializations,
@@ -1044,27 +1059,30 @@ std::optional<BuiltProject> build_checked_project(
     // The specializations of types whose actuals read the parameters of
     // their instance (IEEE 1800-2023 8.25, 23.2.2) join the design's.
     if (elaborated.instance_class_specializations) {
+        // BD2 E1 R2: known specialization identities, kept current as
+        // specializations are appended.
+        std::unordered_set<std::string> known_identities;
+        for (const auto& known :
+            checked->compiled_systemverilog_class_specializations) {
+            known_identities.insert(known.specialization_identity);
+        }
         for (const auto& specialization :
             *elaborated.instance_class_specializations) {
-            if (std::ranges::none_of(
-                    checked->compiled_systemverilog_class_specializations,
-                    [&](const auto& known) {
-                        return known.specialization_identity
-                            == specialization.specialization_identity;
-                    })) {
+            if (known_identities.insert(specialization.specialization_identity)
+                    .second) {
                 checked->compiled_systemverilog_class_specializations
                     .push_back(specialization);
             }
         }
     }
+    std::unordered_set<std::string_view> declared_identities;
+    for (const auto& specialization :
+        checked->compiled_systemverilog_class_specializations) {
+        declared_identities.insert(specialization.declaration_identity);
+    }
     for (const auto& selection :
         elaborated.selected_systemverilog_classes) {
-        if (std::ranges::none_of(
-                checked->compiled_systemverilog_class_specializations,
-                [&](const auto& specialization) {
-                  return specialization.declaration_identity
-                      == selection.declaration_identity;
-                })) {
+        if (!declared_identities.contains(selection.declaration_identity)) {
             diagnostics.error(
                 "FSIM-ELAB-GEN-015",
                 "selected generated class '"

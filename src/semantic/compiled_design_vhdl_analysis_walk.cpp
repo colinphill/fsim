@@ -22,12 +22,18 @@ namespace fsim::semantic::vhdl_names {
 namespace {
 
 // Records of one HIR table by id. Ids are usually dense (record n has id n),
-// which is checked first; any other layout is indexed once, on first need.
+// which is checked first; any other layout answers from the HIR's own
+// indexed find (BD2 E1 R1: no per-walker index, no scan).
 template <typename Record, typename IdType>
 class Table {
 public:
-    explicit Table(std::vector<Record>& records) noexcept
+    using Finder = const Record* (vhdl::Hir::*)(IdType) const noexcept;
+
+    Table(std::vector<Record>& records, const vhdl::Hir& hir,
+        const Finder finder) noexcept
         : records_(records)
+        , hir_(hir)
+        , finder_(finder)
     {
     }
 
@@ -39,39 +45,50 @@ public:
         if (id.value() < records_.size() && records_[id.value()].id == id) {
             return &records_[id.value()];
         }
-        if (!indexed_) {
-            indexed_ = true;
-            for (std::size_t index { }; index < records_.size(); ++index) {
-                index_.emplace(records_[index].id.value(), index);
-            }
-        }
-        const auto found = index_.find(id.value());
-        return found == index_.end() ? nullptr : &records_[found->second];
+        // The record lives in `records_` (the HIR's own table, held
+        // mutably by the walker); the indexed find returns its address.
+        // A table without a find (the units) answers from the caller.
+        return finder_ == nullptr ? nullptr
+                                  : const_cast<Record*>((hir_.*finder_)(id));
     }
+
+    [[nodiscard]] std::vector<Record>& table() const noexcept { return records_; }
 
 private:
     std::vector<Record>& records_;
-    std::unordered_map<std::uint32_t, std::size_t> index_;
-    bool indexed_ { };
+    const vhdl::Hir& hir_;
+    Finder finder_;
 };
 
 class Walker {
 public:
-    Walker(vhdl::Hir& hir, const std::function<void(const NameSite&)>& visit)
+    Walker(vhdl::Hir& hir, const std::function<void(const NameSite&)>& visit,
+        std::vector<StatementId>* unresolved_loop_controls = nullptr)
         : visit_(visit)
-        , units_(hir.mutable_units())
-        , declarations_(hir.mutable_declarations())
-        , types_(hir.mutable_types())
-        , expressions_(hir.mutable_expressions())
-        , statements_(hir.mutable_statements())
-        , processes_(hir.mutable_processes())
-        , instances_(hir.mutable_instances())
+        , unresolved_loop_controls_(unresolved_loop_controls)
+        , units_(hir.mutable_units(), hir, nullptr)
+        , declarations_(hir.mutable_declarations(), hir, &vhdl::Hir::find_declaration)
+        , types_(hir.mutable_types(), hir, &vhdl::Hir::find_type)
+        , expressions_(hir.mutable_expressions(), hir, &vhdl::Hir::find_expression)
+        , statements_(hir.mutable_statements(), hir, &vhdl::Hir::find_statement)
+        , processes_(hir.mutable_processes(), hir, &vhdl::Hir::find_process)
+        , instances_(hir.mutable_instances(), hir, &vhdl::Hir::find_instance)
     {
     }
 
     void walk(const vhdl::Unit& unit)
     {
-        auto* const owner = units_.find(unit.id);
+        // BD2 E1 R1: `unit` is the HIR table's own record; a record of
+        // another layout is found by id when the ids are dense.
+        auto* owner = units_.find(unit.id);
+        if (owner == nullptr && !units_.table().empty()
+            && !std::less<const vhdl::Unit*> { }(
+                &unit, units_.table().data())
+            && std::less<const vhdl::Unit*> { }(
+                &unit, units_.table().data() + units_.table().size())
+            && unit.id == (&unit)->id) {
+            owner = const_cast<vhdl::Unit*>(&unit);
+        }
         if (owner == nullptr) {
             return;
         }
@@ -116,6 +133,43 @@ public:
 
 private:
     bool legacy_file_modes_ { };
+
+    // An enclosing loop statement of the statement being walked (10.10):
+    // its label (invalid when it has none) and id. Only the loops of the
+    // innermost sequential body are kept (an exit or next statement never
+    // leaves a process or subprogram, 10.11, 10.12).
+    struct LoopEntry {
+        support::SymbolId label;
+        StatementId id;
+    };
+
+    // 10.11, 10.12: the loop an exit or next statement names, else the
+    // innermost enclosing one. A label that names no enclosing loop leaves
+    // the target unset and is listed for the driver's diagnostic, as is an
+    // unlabeled statement outside any loop.
+    void assign_loop_target(vhdl::Statement& node)
+    {
+        node.loop_target.reset();
+        if (node.loop_control_label.empty()) {
+            if (!loops_.empty()) {
+                node.loop_target = loops_.back().id;
+            } else if (unresolved_loop_controls_ != nullptr) {
+                // 10.11, 10.12: not within a loop statement.
+                unresolved_loop_controls_->push_back(node.id);
+            }
+            return;
+        }
+        const auto label = support::vhdl_symbol(node.loop_control_label);
+        for (auto entry = loops_.rbegin(); entry != loops_.rend(); ++entry) {
+            if (entry->label.valid() && entry->label == label) {
+                node.loop_target = entry->id;
+                return;
+            }
+        }
+        if (unresolved_loop_controls_ != nullptr) {
+            unresolved_loop_controls_->push_back(node.id);
+        }
+    }
 
     void emit(vhdl::Name& name, const ScopeId scope, const NameRole role)
     {
@@ -487,9 +541,14 @@ private:
         for (const auto child : node->children) {
             declaration(child);
         }
+        // A subprogram body starts a new sequential body: no loop outside it
+        // is a target.
+        std::vector<LoopEntry> outer;
+        outer.swap(loops_);
         for (const auto child : node->statements) {
             statement(child);
         }
+        loops_.swap(outer);
     }
 
     // ---- statements, processes, instances ----
@@ -501,6 +560,17 @@ private:
             return;
         }
         const auto scope = node->scope;
+        if (node->kind == vhdl::StatementKind::exit_loop
+            || node->kind == vhdl::StatementKind::next_loop) {
+            assign_loop_target(*node);
+        }
+        const bool is_loop = node->kind == vhdl::StatementKind::loop;
+        if (is_loop) {
+            loops_.push_back({ node->loop_label.empty()
+                    ? support::SymbolId { }
+                    : support::vhdl_symbol(node->loop_label),
+                node->id });
+        }
         expression(node->target);
         expression(node->value);
         expression(node->condition);
@@ -545,6 +615,9 @@ private:
         for (const auto child : node->declarations) {
             declaration(child);
         }
+        if (is_loop) {
+            loops_.pop_back();
+        }
     }
 
     void process(const ProcessId id)
@@ -560,9 +633,12 @@ private:
             expression(sensitivity.expression);
             emit(sensitivity.name, node->scope, NameRole::ordinary);
         }
+        std::vector<LoopEntry> outer;
+        outer.swap(loops_);
         for (const auto child : node->statements) {
             statement(child);
         }
+        loops_.swap(outer);
     }
 
     void instance(const InstanceId id)
@@ -739,6 +815,8 @@ private:
     }
 
     const std::function<void(const NameSite&)>& visit_;
+    std::vector<StatementId>* unresolved_loop_controls_ { };
+    std::vector<LoopEntry> loops_;
     // The region a configuration specification's binding actuals are read
     // in (the component's, 7.3.2.2).
     std::optional<ScopeId> scope_override_;
@@ -774,7 +852,15 @@ support::SymbolId part_symbol(const std::string_view part)
 void visit_names(vhdl::Hir& hir, const vhdl::Unit& unit,
     const std::function<void(const NameSite&)>& visit)
 {
-    Walker walker { hir, visit };
+    std::vector<StatementId> unresolved;
+    visit_names(hir, unit, visit, unresolved);
+}
+
+void visit_names(vhdl::Hir& hir, const vhdl::Unit& unit,
+    const std::function<void(const NameSite&)>& visit,
+    std::vector<StatementId>& unresolved_loop_controls)
+{
+    Walker walker { hir, visit, &unresolved_loop_controls };
     walker.walk(unit);
 }
 

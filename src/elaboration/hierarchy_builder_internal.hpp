@@ -2533,8 +2533,69 @@ private:
     };
     std::vector<ActiveCompiledSystemVerilogDefparam>
         active_compiled_systemverilog_defparams_;
-    std::vector<ActiveCompiledSystemVerilogBind>
-        active_compiled_systemverilog_binds_;
+    // The binds in effect (BD2 E1 R2c): a stack the elaboration of each unit
+    // pushes onto and truncates back (CompiledHierarchyContainerGuard), with
+    // the positions of the binds by target spelling kept current by both
+    // operations. The spelling views point into the bind directives, which
+    // live in the compiled design.
+    class ActiveBindStack final {
+    public:
+        using const_iterator
+            = std::vector<ActiveCompiledSystemVerilogBind>::const_iterator;
+        void push_back(const ActiveCompiledSystemVerilogBind& bind)
+        {
+            const auto position = items_.size();
+            items_.push_back(bind);
+            if (bind.directive != nullptr) {
+                const std::string_view spelling {
+                    bind.directive->target.spelling
+                };
+                by_spelling_[spelling].push_back(position);
+                keys_.push_back(spelling);
+            } else {
+                keys_.push_back(std::nullopt);
+            }
+        }
+        // Truncates only: the guard restores the size it saw.
+        void resize(const std::size_t size)
+        {
+            while (items_.size() > size) {
+                if (keys_.back()) {
+                    const auto found = by_spelling_.find(*keys_.back());
+                    found->second.pop_back();
+                    if (found->second.empty()) {
+                        by_spelling_.erase(found);
+                    }
+                }
+                keys_.pop_back();
+                items_.pop_back();
+            }
+        }
+        [[nodiscard]] std::size_t size() const noexcept
+        {
+            return items_.size();
+        }
+        [[nodiscard]] const ActiveCompiledSystemVerilogBind& operator[](
+            const std::size_t position) const noexcept
+        {
+            return items_[position];
+        }
+        /// The positions (increasing) of the binds whose target spelling is
+        /// `spelling`; null when none.
+        [[nodiscard]] const std::vector<std::size_t>* positions_with_spelling(
+            const std::string_view spelling) const
+        {
+            const auto found = by_spelling_.find(spelling);
+            return found == by_spelling_.end() ? nullptr : &found->second;
+        }
+
+    private:
+        std::vector<ActiveCompiledSystemVerilogBind> items_;
+        std::vector<std::optional<std::string_view>> keys_;
+        std::unordered_map<std::string_view, std::vector<std::size_t>>
+            by_spelling_;
+    };
+    ActiveBindStack active_compiled_systemverilog_binds_;
 
     const semantic::vhdl::Unit* active_compiled_vhdl_configuration_ { };
     const semantic::vhdl::BlockConfiguration*
@@ -2568,8 +2629,7 @@ private:
     std::unordered_set<std::string> instance_paths_;
     std::unordered_map<std::string, UdpTableId> udp_table_by_identity_;
 
-    std::unordered_map<std::string, std::uint64_t>
-        systemverilog_interface_handles_;
+    SystemVerilogInterfaceHandleMap systemverilog_interface_handles_;
     // The instance that defines each subroutine a modport exports, keyed
     // "<interface handle>:<name>" (IEEE 1800-2017 25.7.3).
     std::unordered_map<std::string, std::string>
@@ -2802,7 +2862,8 @@ private:
     std::string systemverilog_resolver_specialization_path_;
     std::shared_ptr<const semantic::SpecializedHirUnit>
         systemverilog_resolver_specialization_;
-    std::vector<semantic::UnitId>
+    // The units whose nettype functions are registered (BD2 E1 R2: a set).
+    std::unordered_set<std::uint32_t>
         systemverilog_resolution_unit_registrations_;
 
     struct ContainerBoundaryDriver {
@@ -2931,6 +2992,31 @@ private:
     std::size_t systemverilog_concurrent_template_rejections_ { };
     std::size_t systemverilog_concurrent_templates_lowered_ { };
     std::size_t systemverilog_concurrent_templates_replayed_ { };
+
+    // BD2 E1 R2 (worker W3). A UDP-holder unit by (primitive, normalized
+    // library, source), built once from the unit table.
+    std::map<std::tuple<std::string, std::string, std::uint32_t>,
+        semantic::UnitId>
+        udp_holder_unit_by_key_;
+    bool udp_holder_units_built_ { };
+    // The first external defparam by (source, owner path); rebuilt by
+    // set_external_defparams, the only writer of external_defparams_.
+    std::map<std::pair<std::uint32_t, std::string>, std::size_t>
+        external_defparam_first_by_key_;
+    // The elaborated info record of a container object. Object ids are
+    // positions of the info table (each writer pushes an info record whose
+    // id is container_objects_.size(), next to the object itself, and the
+    // direct readers of container_object_info_ index by id); null when the
+    // id is outside the table or the record there has another id.
+    [[nodiscard]] const ContainerObjectInfo* container_object_info_for(
+        const ContainerObjectId id) const noexcept
+    {
+        const auto position = static_cast<std::size_t>(id);
+        return position < design_.container_object_info_.size()
+                && design_.container_object_info_[position].id == id
+            ? &design_.container_object_info_[position]
+            : nullptr;
+    }
 };
 
 } // namespace fsim::elaboration

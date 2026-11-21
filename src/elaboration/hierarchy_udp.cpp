@@ -1146,15 +1146,28 @@ bool HierarchyBuilder::instantiate_compiled_udp(
     profile.unit = "sv:" + library + "." + declaration.name;
     profile.instance = path;
     profile.source_instance = instance.id;
-    for (const auto& holder : compiled_->semantics.units()) {
-        if (holder.udp_holder && holder.udp_primitive == declaration.name
-            && holder.kind
-                == semantic::UnitKind::systemverilog_compilation_unit
-            && support::normalized_library(holder.library) == library
-            && holder.source == declaration.source) {
-            profile.source_unit = holder.id;
-            break;
+    // BD2 E1 R2: the first UDP-holder unit by (primitive, normalized library,
+    // source), built once per builder from the unit table.
+    if (!udp_holder_units_built_) {
+        for (const auto& holder : compiled_->semantics.units()) {
+            if (holder.udp_holder
+                && holder.kind
+                    == semantic::UnitKind::systemverilog_compilation_unit) {
+                udp_holder_unit_by_key_.try_emplace(
+                    std::make_tuple(holder.udp_primitive,
+                        std::string { support::normalized_library(
+                            holder.library) },
+                        holder.source.value()),
+                    holder.id);
+            }
         }
+        udp_holder_units_built_ = true;
+    }
+    if (const auto holder = udp_holder_unit_by_key_.find(
+            std::make_tuple(declaration.name, library,
+                declaration.source.value()));
+        holder != udp_holder_unit_by_key_.end()) {
+        profile.source_unit = holder->second;
     }
     profile.source_span = declaration.source;
     profile.origin = declaration.origin;

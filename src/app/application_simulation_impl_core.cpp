@@ -196,6 +196,7 @@ void Simulation::Impl::load_coverage_database(const std::filesystem::path& path)
             built.systemverilog_hir, built.semantics, merge_error)) {
         throw std::runtime_error { std::move(merge_error) };
     }
+    coverage_maps.reset();
 }
 
 void Simulation::Impl::save_coverage_database()
@@ -524,34 +525,178 @@ std::optional<std::string> Simulation::Impl::make_class_type_specialization(
     return index.at(*made).specialization_identity;
 }
 
+const Simulation::Impl::RunLookupMaps& Simulation::Impl::run_lookup() const
+{
+    if (run_lookup_maps)
+        return *run_lookup_maps;
+    auto maps = std::make_shared<RunLookupMaps>();
+    for (const auto& process : built.design_ir.processes()) {
+        maps->processes_by_runtime_index[process.runtime_index]
+            .push_back(&process);
+    }
+    for (const auto& instance : built.design_ir.instances()) {
+        maps->instances_by_id[instance.id.value()].push_back(&instance);
+        if (instance.path.valid()) {
+            maps->instances_by_path[built.design_ir.path(instance.path)]
+                .push_back(&instance);
+        }
+    }
+    for (const auto& unit : built.systemverilog_hir.units()) {
+        maps->units_by_id[unit.id.value()].push_back(&unit);
+        maps->units_by_library_name.try_emplace(
+            std::pair<std::string_view, std::string_view> {
+                unit.library, unit.name },
+            &unit);
+        for (const auto& declaration : unit.coverage) {
+            maps->covergroup_declarations.try_emplace(
+                declaration.canonical_identity, &declaration);
+        }
+        if (support::uvm_library(unit.uvm_role)) {
+            for (const auto id : unit.declarations) {
+                const auto* declaration = built.systemverilog_hir.find_declaration(id);
+                if (declaration != nullptr) {
+                    maps->uvm_package_variable_paths.try_emplace(
+                        declaration->uvm_role,
+                        unit.name + "." + declaration->name);
+                }
+            }
+        }
+        if (unit.kind == semantic::sv::UnitKind::package) {
+            for (const auto declaration : unit.declarations) {
+                maps->package_declarations.insert(
+                    (static_cast<std::uint64_t>(unit.scope.value()) << 32U)
+                    | declaration.value());
+            }
+        }
+    }
+    for (const auto& candidate : built.systemverilog_hir.classes()) {
+        maps->classes_by_identity.try_emplace(
+            candidate.canonical_identity, &candidate);
+        for (const auto& constraint : candidate.constraints) {
+            maps->constraints_by_identity.try_emplace(
+                constraint.canonical_identity, &constraint);
+        }
+    }
+    for (const auto& candidate : built.systemverilog_hir.classes()) {
+        for (const auto& declaration : candidate.covergroups) {
+            maps->covergroup_declarations.try_emplace(
+                declaration.canonical_identity, &declaration);
+        }
+    }
+    {
+        std::size_t position { };
+        for (const auto& instance :
+            built.systemverilog_hir.covergroup_instances()) {
+            maps->covergroup_instance_positions.try_emplace(
+                instance.runtime_identity, position++);
+        }
+    }
+    for (const auto& type : built.systemverilog_hir.types())
+        maps->types_by_name[type.name].push_back(&type);
+    for (const auto& specialization :
+        built.compiled_systemverilog_class_specializations) {
+        maps->specialization_by_identity.try_emplace(
+            specialization.specialization_identity, &specialization);
+        maps->specializations_by_declaration[specialization.declaration_identity]
+            .push_back(&specialization);
+        if (specialization.default_specialization) {
+            maps->default_specialization_by_declaration.try_emplace(
+                specialization.declaration_identity, &specialization);
+        }
+        maps->specialization_by_role.try_emplace(
+            specialization.uvm_role, &specialization);
+    }
+    maps->vpi_units = make_vpi_unit_identity_index(built.semantics);
+    maps->uvm = make_uvm_specialization_index(
+        built.compiled_systemverilog_class_specializations);
+    run_lookup_maps = std::move(maps);
+    return *run_lookup_maps;
+}
+
+semantic::sv::CovergroupInstance* Simulation::Impl::coverage_instance(
+    const std::string_view runtime_identity)
+{
+    auto& state = built.systemverilog_coverage;
+    if (!coverage_maps || coverage_maps->instances_data != state.instances.data()
+        || coverage_maps->instances_size != state.instances.size()
+        || coverage_maps->options_data != state.options.data()
+        || coverage_maps->options_size != state.options.size()) {
+        auto& maps = coverage_maps.emplace();
+        maps.instances_data = state.instances.data();
+        maps.instances_size = state.instances.size();
+        maps.options_data = state.options.data();
+        maps.options_size = state.options.size();
+        for (std::size_t index { }; index < state.instances.size(); ++index) {
+            maps.instances.try_emplace(
+                state.instances[index].runtime_identity, index);
+        }
+        for (std::size_t index { }; index < state.options.size(); ++index) {
+            maps.options.try_emplace(
+                state.options[index].runtime_identity, index);
+        }
+    }
+    const auto found = coverage_maps->instances.find(runtime_identity);
+    return found == coverage_maps->instances.end()
+        ? nullptr
+        : &state.instances[found->second];
+}
+
+frontend::SystemVerilogCovergroupInstanceOptions*
+Simulation::Impl::coverage_options(const std::string_view runtime_identity)
+{
+    // Make the maps current through the instance lookup.
+    (void)coverage_instance({ });
+    const auto found = coverage_maps->options.find(runtime_identity);
+    return found == coverage_maps->options.end()
+        ? nullptr
+        : &built.systemverilog_coverage.options[found->second].options;
+}
+
+const semantic::sv::CovergroupDeclaration*
+Simulation::Impl::hir_covergroup_declaration(
+    const std::string_view identity) const
+{
+    const auto& declarations = run_lookup().covergroup_declarations;
+    const auto found = declarations.find(identity);
+    return found == declarations.end() ? nullptr : found->second;
+}
+
+semantic::sv::CovergroupInstance* Simulation::Impl::hir_covergroup_instance(
+    const std::string_view identity)
+{
+    const auto& positions = run_lookup().covergroup_instance_positions;
+    const auto found = positions.find(identity);
+    if (found == positions.end())
+        return nullptr;
+    return &built.systemverilog_hir.mutable_covergroup_instances()[found->second];
+}
+
 [[nodiscard]] const semantic::sv::ClassSpecialization&
 Simulation::Impl::class_specialization(const std::string_view identity) const
 {
-    auto found = std::ranges::find(
-        built.compiled_systemverilog_class_specializations, identity,
-        &semantic::sv::ClassSpecialization::specialization_identity);
-    if (found == built.compiled_systemverilog_class_specializations.end()) {
+    const auto& maps = run_lookup();
+    const semantic::sv::ClassSpecialization* found { };
+    if (const auto same = maps.specialization_by_identity.find(identity);
+        same != maps.specialization_by_identity.end()) {
+        found = same->second;
+    } else {
         if (const auto* generated = generated_class_specialization(identity)) {
             return *generated;
         }
-        const auto matches = std::ranges::count(
-            built.compiled_systemverilog_class_specializations, identity,
-            &semantic::sv::ClassSpecialization::declaration_identity);
-        if (matches == 1) {
-            found = std::ranges::find(
-                built.compiled_systemverilog_class_specializations, identity,
-                &semantic::sv::ClassSpecialization::declaration_identity);
-        } else if (matches > 1) {
-            // A bare class name denotes its default specialization.
-            found = std::ranges::find_if(
-                built.compiled_systemverilog_class_specializations,
-                [&](const semantic::sv::ClassSpecialization& candidate) {
-                    return candidate.declaration_identity == identity
-                        && candidate.default_specialization;
-                });
+        if (const auto listed = maps.specializations_by_declaration.find(identity);
+            listed != maps.specializations_by_declaration.end()) {
+            if (listed->second.size() == 1U) {
+                found = listed->second.front();
+            } else {
+                // A bare class name denotes its default specialization.
+                const auto standard
+                    = maps.default_specialization_by_declaration.find(identity);
+                if (standard != maps.default_specialization_by_declaration.end())
+                    found = standard->second;
+            }
         }
     }
-    if (found == built.compiled_systemverilog_class_specializations.end()) {
+    if (found == nullptr) {
         throw std::out_of_range {
             "SystemVerilog class specialization '" + std::string { identity }
             + "' is not available in this simulation"
@@ -576,12 +721,11 @@ Simulation::Impl::class_instance_parameters(
         &std::pair<std::string, std::string>::first);
     if (instance != specialization.generate_environment.end()) {
         const semantic::design::InstanceOccurrence* occurrence = nullptr;
-        for (const auto& candidate : built.design_ir.instances()) {
-            if (candidate.path.valid()
-                && built.design_ir.path(candidate.path) == instance->second) {
-                occurrence = &candidate;
-                break;
-            }
+        {
+            const auto& by_path = run_lookup().instances_by_path;
+            const auto listed = by_path.find(std::string_view { instance->second });
+            if (listed != by_path.end())
+                occurrence = listed->second.front();
         }
         const auto* owner = occurrence == nullptr
             ? nullptr
@@ -589,12 +733,10 @@ Simulation::Impl::class_instance_parameters(
                 built.design_ir, occurrence->specialization);
         const semantic::sv::Unit* unit = nullptr;
         if (owner != nullptr) {
-            for (const auto& candidate : built.systemverilog_hir.units()) {
-                if (candidate.id == owner->unit) {
-                    unit = &candidate;
-                    break;
-                }
-            }
+            const auto& by_id = run_lookup().units_by_id;
+            const auto listed = by_id.find(owner->unit.value());
+            if (listed != by_id.end())
+                unit = listed->second.front();
         }
         if (unit == nullptr) {
             throw std::logic_error {
@@ -670,13 +812,13 @@ Simulation::Impl::constraint_state_variables(
         return cached->second;
     }
     auto& states = cached->second;
-    const auto& classes = built.systemverilog_hir.classes();
-    const auto declaration = std::ranges::find(
-        classes, specialization.declaration_identity,
-        &semantic::sv::ClassDeclaration::canonical_identity);
-    if (declaration == classes.end()) {
+    const auto& class_map = run_lookup().classes_by_identity;
+    const auto declaration_found
+        = class_map.find(specialization.declaration_identity);
+    if (declaration_found == class_map.end()) {
         return states;
     }
+    const auto* const declaration = declaration_found->second;
     const auto collect = [&](auto&& self,
                              const semantic::sv::ConstraintExpression&
                                  expression) -> void {
@@ -697,17 +839,13 @@ Simulation::Impl::constraint_state_variables(
         }
     };
     for (const auto& composed : declaration->composed_constraints) {
-        for (const auto& owner : classes) {
-            const auto constraint = std::ranges::find(
-                owner.constraints, composed.selected_identity,
-                &semantic::sv::ClassConstraint::canonical_identity);
-            if (constraint == owner.constraints.end()) {
-                continue;
-            }
-            for (const auto& expression : constraint->expressions) {
-                collect(collect, expression);
-            }
-            break;
+        const auto& constraints = run_lookup().constraints_by_identity;
+        const auto constraint = constraints.find(composed.selected_identity);
+        if (constraint == constraints.end()) {
+            continue;
+        }
+        for (const auto& expression : constraint->second->expressions) {
+            collect(collect, expression);
         }
     }
     return states;
@@ -1712,16 +1850,11 @@ void Simulation::Impl::add_constraint_state_variables(
                 // A typedef from another scope keeps only its spelling; it
                 // resolves when the spelling names one typedef.
                 if (definition == nullptr && element.names_type()) {
-                    for (const auto& candidate :
-                        built.systemverilog_hir.types()) {
-                        if (candidate.name != element.target.spelling) {
-                            continue;
-                        }
-                        if (definition != nullptr) {
-                            definition = nullptr;
-                            break;
-                        }
-                        definition = &candidate;
+                    const auto& by_name = run_lookup().types_by_name;
+                    if (const auto listed = by_name.find(
+                            std::string_view { element.target.spelling });
+                        listed != by_name.end() && listed->second.size() == 1U) {
+                        definition = listed->second.front();
                     }
                 }
                 if (definition == nullptr || !definition->members.empty()) {
@@ -2484,14 +2617,14 @@ std::string Simulation::Impl::static_property_specialization(
         }
         descriptor.assignable_declared_types.push_back(
             implemented.declaration_identity);
-        const auto interface_class = std::ranges::find(
-            built.compiled_systemverilog_class_specializations,
-            implemented.specialization_identity,
-            &semantic::sv::ClassSpecialization::specialization_identity);
-        if (interface_class
-            == built.compiled_systemverilog_class_specializations.end()) {
+        const auto interface_found
+            = run_lookup().specialization_by_identity.find(
+                implemented.specialization_identity);
+        if (interface_found
+            == run_lookup().specialization_by_identity.end()) {
             continue;
         }
+        const auto* const interface_class = interface_found->second;
         if (interface_class->base) {
             interfaces.push_back(&*interface_class->base);
         }
@@ -2506,11 +2639,10 @@ std::string Simulation::Impl::static_property_specialization(
                     true, &built.design.class_container_types()));
         }
     }
-    const auto declaration = std::ranges::find(
-        built.systemverilog_hir.classes(),
-        specialization.declaration_identity,
-        &semantic::sv::ClassDeclaration::canonical_identity);
-    if (declaration != built.systemverilog_hir.classes().end()) {
+    const auto declaration_found = run_lookup().classes_by_identity.find(
+        specialization.declaration_identity);
+    if (declaration_found != run_lookup().classes_by_identity.end()) {
+        const auto* const declaration = declaration_found->second;
         for (const auto& constraint : declaration->composed_constraints) {
             if (constraint.override_legal) {
                 descriptor.constraint_modes.emplace_back(
@@ -2533,7 +2665,7 @@ runtime::simir::ClassConstruction Simulation::Impl::service_construction(
     const auto& selected = class_specialization(specialization);
     if (support::uvm_library(selected.uvm_role)
         || !is_systemverilog_uvm_type(
-            built.compiled_systemverilog_class_specializations, selected,
+            run_lookup().uvm, selected,
             support::UvmRole::object)) {
         return runtime::simir::ClassConstruction::run_constructor;
     }
@@ -2573,7 +2705,7 @@ runtime::simir::ClassConstruction Simulation::Impl::service_construction(
     if (run_constructor && interpreter && !interpreter->scheduler().running()
         && !support::uvm_library(specialization.uvm_role)
         && is_systemverilog_uvm_type(
-            built.compiled_systemverilog_class_specializations,
+            run_lookup().uvm,
             specialization, support::UvmRole::object)) {
         api_chain = true;
         run_constructor = false;
@@ -2593,16 +2725,15 @@ runtime::simir::ClassConstruction Simulation::Impl::service_construction(
     if (owner_design_process) {
         owner_process_context = owner_design_process;
         const semantic::design::ProcessOccurrence* owner_occurrence = nullptr;
-        for (const auto& process : built.design_ir.processes()) {
-            if (process.runtime_index != *owner_design_process) {
-                continue;
-            }
-            if (owner_occurrence != nullptr) {
+        if (const auto listed = run_lookup().processes_by_runtime_index.find(
+                *owner_design_process);
+            listed != run_lookup().processes_by_runtime_index.end()) {
+            if (listed->second.size() > 1U) {
                 throw std::logic_error {
                     "class allocation owner process is ambiguous"
                 };
             }
-            owner_occurrence = &process;
+            owner_occurrence = listed->second.front();
         }
         if (owner_occurrence == nullptr) {
             throw std::logic_error {
@@ -2627,16 +2758,15 @@ runtime::simir::ClassConstruction Simulation::Impl::service_construction(
             };
         }
         const semantic::sv::Unit* owner_unit = nullptr;
-        for (const auto& unit : built.systemverilog_hir.units()) {
-            if (unit.id != owner_specialization.unit) {
-                continue;
-            }
-            if (owner_unit != nullptr) {
+        if (const auto listed = run_lookup().units_by_id.find(
+                owner_specialization.unit.value());
+            listed != run_lookup().units_by_id.end()) {
+            if (listed->second.size() > 1U) {
                 throw std::logic_error {
                     "class allocation owner has ambiguous HIR unit identity"
                 };
             }
-            owner_unit = &unit;
+            owner_unit = listed->second.front();
         }
         if (owner_unit == nullptr
             || owner_unit->scope != owner_specialization.scope) {
@@ -2795,11 +2925,11 @@ runtime::simir::ClassConstruction Simulation::Impl::service_construction(
     // not a top component of it (IEEE 1800.2-2020 13.2): the native
     // hierarchy answers its methods and never lists it among the children.
     const auto component_specialization = is_systemverilog_uvm_type(
-            built.compiled_systemverilog_class_specializations,
+            run_lookup().uvm,
             specialization,
             support::UvmRole::component)
         && !is_systemverilog_uvm_type(
-            built.compiled_systemverilog_class_specializations,
+            run_lookup().uvm,
             specialization,
             support::UvmRole::root);
     UvmBaseConstruction uvm_base;
@@ -2816,7 +2946,7 @@ runtime::simir::ClassConstruction Simulation::Impl::service_construction(
     const bool deferred_uvm_base = (!run_constructor || api_chain)
         && !support::uvm_library(specialization.uvm_role)
         && is_systemverilog_uvm_type(
-            built.compiled_systemverilog_class_specializations,
+            run_lookup().uvm,
             specialization, support::UvmRole::object);
     try {
         if (deferred_uvm_base) {
@@ -2940,13 +3070,13 @@ void Simulation::Impl::construct_uvm_base(
     UvmBaseConstruction& state)
 {
     if (is_systemverilog_uvm_type(
-            built.compiled_systemverilog_class_specializations,
+            run_lookup().uvm,
             specialization,
             support::UvmRole::object)) {
         // The class of a generated scope or design element instance is
         // registered when its first object is made.
         ensure_systemverilog_uvm_object_type(
-            built.compiled_systemverilog_class_specializations,
+            run_lookup().uvm,
             specialization, uvm_objects);
         uvm_objects.initialize(handle);
         state.object_initialized = true;
@@ -2966,7 +3096,7 @@ void Simulation::Impl::construct_uvm_base(
     // A TLM port's second constructor argument is its parent, and an
     // imp's is the object implementing it.
     if (is_systemverilog_uvm_type(
-            built.compiled_systemverilog_class_specializations,
+            run_lookup().uvm,
             specialization, support::UvmRole::port_base)
         && actuals.size() > 1U && actuals[1].low_word().bval == 0U) {
         uvm_tlm_owners[handle] = actuals[1].low_word().aval;
@@ -3828,7 +3958,8 @@ void Simulation::Impl::materialize_vpi_children(
     const auto children = std::move(deferred->second);
     vpi_deferred_children.erase(deferred);
     auto made = materialize_systemverilog_vpi_children(
-        *vpi_registry, built, *interpreter, parent, children);
+        *vpi_registry, built, run_lookup().vpi_units, *interpreter, parent,
+        children);
     if (children.memory) {
         auto& published = vpi_container_words[children.memory->container];
         for (const auto& [handle, ordinal] : made.words) {
@@ -4384,11 +4515,12 @@ void Simulation::Impl::publish_assertion_disabled(
         || !vpi_callbacks->has_registrations()) {
         return;
     }
-    const auto occurrence = std::ranges::find_if(built.design_ir.processes(),
-        [&](const auto& item) { return item.runtime_index == design_process; });
-    if (occurrence == built.design_ir.processes().end()) {
+    const auto& by_runtime = run_lookup().processes_by_runtime_index;
+    const auto listed = by_runtime.find(design_process);
+    if (listed == by_runtime.end()) {
         return;
     }
+    const auto* const occurrence = listed->second.front();
     ConcurrentAssertionEvent event;
     event.name = std::string { name };
     event.process = occurrence->name;

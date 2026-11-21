@@ -16,6 +16,8 @@
 #include <cstdint>
 #include <map>
 #include <optional>
+#include <unordered_map>
+#include <unordered_set>
 #include <set>
 
 namespace fsim::app::application_detail {
@@ -152,8 +154,43 @@ std::optional<ObjectSelection> resolve_selection(
             result.units.push_back(unit.id);
         }
     }
+    // BD2 E1 R2: positions of the metadata and compiled entries by
+    // (language, kind, name), a superset of entry equality (the full ==
+    // is applied below), built once.
+    const auto entry_key = [](const library::UnitIndexEntry& unit) {
+        std::string key { unit.language };
+        key.push_back('\0');
+        key.append(unit.kind);
+        key.push_back('\0');
+        key.append(unit.name);
+        return key;
+    };
+    std::unordered_map<std::string, std::vector<std::size_t>> metadata_by_key;
+    for (std::size_t position = 0; position < metadata.units.size(); ++position) {
+        metadata_by_key[entry_key(metadata.units[position])].push_back(position);
+    }
+    std::unordered_map<std::string, std::vector<std::size_t>> entries_by_key;
+    for (std::size_t position = 0; position < entries.size(); ++position) {
+        entries_by_key[entry_key(entries[position])].push_back(position);
+    }
+    const auto first_equal = [](const auto& table, const std::string& key,
+                                 const auto& records,
+                                 const library::UnitIndexEntry& wanted)
+        -> std::optional<std::size_t> {
+        const auto found = table.find(key);
+        if (found == table.end()) {
+            return std::nullopt;
+        }
+        for (const auto position : found->second) {
+            if (records[position] == wanted) {
+                return position;
+            }
+        }
+        return std::nullopt;
+    };
     for (const auto& entry : selection.active_units) {
-        if (std::ranges::find(metadata.units, entry) == metadata.units.end()) {
+        const auto lookup_key = entry_key(entry);
+        if (!first_equal(metadata_by_key, lookup_key, metadata.units, entry)) {
             diagnostics.error(std::string { workspace_object_diagnostic },
                 "library catalog selects an absent or changed object '"
                     + metadata.library + '.' + entry.name + "' in "
@@ -178,15 +215,15 @@ std::optional<ObjectSelection> resolve_selection(
         } else if (entry.kind == "primitive") {
             result.udps.push_back({ metadata.library, entry.name });
         } else {
-            const auto found = std::ranges::find(entries, entry);
-            if (found == entries.end()) {
+            const auto found = first_equal(
+                entries_by_key, lookup_key, entries, entry);
+            if (!found) {
                 diagnostics.error(std::string { workspace_object_diagnostic },
                     "library catalog object has no compiled identity: '"
                         + metadata.library + '.' + entry.name + "'");
                 return std::nullopt;
             }
-            result.units.push_back(ids[static_cast<std::size_t>(
-                std::distance(entries.begin(), found))]);
+            result.units.push_back(ids[*found]);
         }
     }
     return result;
@@ -656,6 +693,9 @@ std::optional<CompilationWorkspace> load_workspace_objects(
         const auto& spans = design.semantics.source_spans();
         const auto& files = design.semantics.source_files();
         auto& digests = vhdl_files[entry];
+        // BD2 E1 R2: the digests already recorded, kept current here.
+        std::unordered_set<std::string> known_digests(
+            digests.begin(), digests.end());
         for (const auto& unit : design.vhdl_units()) {
             if (!unit.source.valid() || unit.source.value() >= spans.size()) {
                 continue;
@@ -663,8 +703,8 @@ std::optional<CompilationWorkspace> load_workspace_objects(
             const auto file = spans[unit.source.value()].file;
             if (file.valid() && file.value() < files.size()
                 && !files[file.value()].content_digest.empty()
-                && std::ranges::find(digests, files[file.value()].content_digest)
-                    == digests.end()) {
+                && known_digests.insert(files[file.value()].content_digest)
+                       .second) {
                 digests.push_back(files[file.value()].content_digest);
             }
         }

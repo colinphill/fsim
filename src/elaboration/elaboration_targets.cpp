@@ -101,7 +101,11 @@ systemverilog_unit_candidates(
     const std::string_view library = { })
 {
     std::vector<semantic::CompiledUnitView> result;
-    for (const auto& unit : compiled.systemverilog_units()) {
+    // BD2 E1 R1: the units of this exact name (the design's name index, in
+    // table order), not every unit.
+    const auto units = compiled.systemverilog_units();
+    for (const auto position : compiled.systemverilog_units_named(name)) {
+        const auto& unit = units[position];
         if (unit.name != name
             || (!include_external && unit.external)
             || std::ranges::find(kinds, unit.kind) == kinds.end()) {
@@ -376,7 +380,12 @@ std::optional<semantic::CompiledUnitView> choose_unit(
     const auto target = parse_target("vhdl:" + requested);
     if (!target)
         return std::nullopt;
-    for (const auto& unit : compiled.vhdl_units()) {
+// BD2 E1 R1b: the units whose name equals this ignoring ASCII case (the
+// design's table-order superset of every VHDL name compare), then the old
+// predicate unchanged.
+    for (const auto position : compiled.vhdl_units_named_ignoring_case(
+             target->unit)) {
+        const auto& unit = compiled.vhdl_units()[position];
         if (unit.kind == semantic::vhdl::UnitKind::configuration
             && support::same_vhdl_identifier(unit.name, unit.extended_name,
                 target->unit, target->unit_extended)
@@ -519,7 +528,11 @@ std::optional<std::vector<CompiledPortView>> unit_ports(
         return result;
     }
 
-    for (const auto& entity : compiled.vhdl_units()) {
+    // BD2 E1 R1b: the entities of this name ignoring ASCII case (table
+    // order), then the old predicate and first match unchanged.
+    for (const auto position : compiled.vhdl_units_named_ignoring_case(
+             unit.vhdl->primary_name)) {
+        const auto& entity = compiled.vhdl_units()[position];
         if (entity.kind != semantic::vhdl::UnitKind::entity
             || !equal_ignoring_ascii_case(entity.name, unit.vhdl->primary_name)
             || !vhdl_library_equal(entity.library, unit.vhdl->library)) {
@@ -572,8 +585,13 @@ std::optional<semantic::CompiledUnitView> choose_bound_unit(
         return std::nullopt;
     }
     if (target.language == "vhdl") {
+// BD2 E1 R1b: the units whose primary_name equals this ignoring ASCII case (the
+// design's table-order superset of every VHDL name compare), then the old
+// predicate unchanged.
         const semantic::vhdl::Unit* latest { };
-        for (const auto& unit : compiled.vhdl_units()) {
+        for (const auto position :
+            compiled.vhdl_units_with_primary_name_ignoring_case(target.unit)) {
+            const auto& unit = compiled.vhdl_units()[position];
             if (unit.kind == semantic::vhdl::UnitKind::architecture
                 && support::same_vhdl_identifier(unit.primary_name,
                     unit.extended_primary_name, target.unit,
@@ -604,8 +622,13 @@ bool has_vhdl_entity(
     const semantic::CompiledDesign& compiled,
     const TargetSpec& target)
 {
-    return std::ranges::any_of(compiled.vhdl_units(),
-        [&](const semantic::vhdl::Unit& unit) {
+// BD2 E1 R1b: the units whose name equals this ignoring ASCII case (the
+// design's table-order superset of every VHDL name compare), then the old
+// predicate unchanged.
+    return std::ranges::any_of(
+        compiled.vhdl_units_named_ignoring_case(target.unit),
+        [&](const std::uint32_t position) {
+            const auto& unit = compiled.vhdl_units()[position];
             return unit.kind == semantic::vhdl::UnitKind::entity
                 && support::same_vhdl_identifier(unit.name,
                     unit.extended_name, target.unit, target.unit_extended)
@@ -680,7 +703,11 @@ std::optional<semantic::CompiledUnitView> choose_top_unit(
             return std::nullopt;
         }
         if (target->language == "vhdl" && !target->architecture) {
-            for (const auto& unit : compiled.vhdl_units()) {
+            // BD2 E1 R1b: the units named so ignoring ASCII case (table
+            // order), then the old predicate unchanged.
+            for (const auto position : compiled.vhdl_units_named_ignoring_case(
+                     target->unit)) {
+                const auto& unit = compiled.vhdl_units()[position];
                 if (unit.kind == semantic::vhdl::UnitKind::configuration
                     && support::same_vhdl_identifier(unit.name,
                         unit.extended_name, target->unit, target->unit_extended)
@@ -760,7 +787,23 @@ std::vector<UnitResolutionCandidate> resolve_unit_candidates(
         };
         append_systemverilog(configuration_kinds, true);
     }
-    for (const auto& unit : compiled.vhdl_units()) {
+    // BD2 E1 R1b: architectures are named by primary_name, configurations
+    // by name; merge the two supersets into table order (each unit once),
+    // then the old predicate unchanged.
+    std::vector<std::uint32_t> vhdl_positions(
+        compiled.vhdl_units_with_primary_name_ignoring_case(name).begin(),
+        compiled.vhdl_units_with_primary_name_ignoring_case(name).end());
+    if (include_vhdl_configurations) {
+        const auto named = compiled.vhdl_units_named_ignoring_case(name);
+        vhdl_positions.insert(
+            vhdl_positions.end(), named.begin(), named.end());
+    }
+    std::ranges::sort(vhdl_positions);
+    vhdl_positions.erase(
+        std::unique(vhdl_positions.begin(), vhdl_positions.end()),
+        vhdl_positions.end());
+    for (const auto position : vhdl_positions) {
+        const auto& unit = compiled.vhdl_units()[position];
         if (!vhdl_library_equal(unit.library, requested_library)) {
             continue;
         }
@@ -781,7 +824,12 @@ std::vector<UnitResolutionCandidate> resolve_unit_candidates(
         result.push_back(std::move(candidate));
     }
     if (include_udp_declarations) {
-        for (const auto& udp : compiled.systemverilog_hir.udps()) {
+        // BD2 E1 R1: the UDPs of this library and name (the design's
+        // index, in table order).
+        const auto& udps = compiled.systemverilog_hir.udps();
+        for (const auto position :
+            compiled.systemverilog_udps_named(requested_library, name)) {
+            const auto& udp = udps[position];
             if (normalized_library(udp) != requested_library
                 || udp.name != name) {
                 continue;
@@ -825,21 +873,10 @@ bool has_logical_library(
     const std::span<const SystemCFactoryCandidate> systemc_candidates,
     const std::span<const std::string> systemc_libraries,
     const std::string_view library) {
-    return std::ranges::any_of(
-               compiled.systemverilog_units(),
-               [&](const semantic::sv::Unit& unit) {
-                   return normalized_library(unit) == library;
-               })
-        || std::ranges::any_of(
-               compiled.vhdl_units(),
-               [&](const semantic::vhdl::Unit& unit) {
-                   return vhdl_library_equal(unit.library, library);
-               })
-        || std::ranges::any_of(
-               compiled.systemverilog_hir.udps(),
-               [&](const semantic::sv::UdpDeclaration& udp) {
-                   return normalized_library(udp) == library;
-               })
+    // BD2 E1 R1: whether any unit of either language or any UDP is in the
+    // library, from the design's library sets (same comparisons as the
+    // former table walks: SV normalized == query, VHDL ignoring case).
+    return compiled.has_logical_library(library)
         || std::ranges::any_of(
                systemc_candidates,
                [&](const SystemCFactoryCandidate& candidate) {
@@ -884,7 +921,11 @@ std::optional<semantic::CompiledUnitView> choose_same_language_instance(
         }
         const auto desired_library = selected_library.value_or(
             std::string_view{parent.vhdl->library});
-        for (const auto& unit : compiled.vhdl_units()) {
+        // BD2 E1 R1b: the units of this primary name ignoring ASCII case
+        // (table order), then the old predicate unchanged.
+        for (const auto position :
+            compiled.vhdl_units_with_primary_name_ignoring_case(primary)) {
+            const auto& unit = compiled.vhdl_units()[position];
             if (unit.kind == semantic::vhdl::UnitKind::architecture
                 && equal_ignoring_ascii_case(unit.primary_name, primary)
                 && (desired_library.empty() || unit.library.empty()

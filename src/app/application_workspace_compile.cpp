@@ -42,6 +42,8 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -74,32 +76,40 @@ namespace {
         // it is recompiled (FSIM-WS-002). A unit several objects own (copies
         // of one header's unit) is current while one owner it was compiled
         // against keeps it.
+        // BD2 E1 R2: the replaced source keys as a set, and the (library,
+        // fingerprint, unit identity) of every unit that keeps an
+        // environment current, built once over the whole catalogs.
+        const std::unordered_set<std::string_view> replaced_keys {
+            replaced_sources.begin(), replaced_sources.end() };
+        const auto provider_key = [](const std::string_view library,
+                                      const std::string_view fingerprint,
+                                      const std::string_view identity) {
+            std::string key { library };
+            key.push_back('\0');
+            key.append(fingerprint);
+            key.push_back('\0');
+            key.append(identity);
+            return key;
+        };
+        std::unordered_set<std::string> current_providers;
+        for (const auto& catalog : catalogs) {
+            for (const auto& provider : catalog.artifacts) {
+                for (const auto& owned : provider.units) {
+                    if (catalog.location.name != sources.library
+                        || !replaced_keys.contains(owned.source_key)) {
+                        current_providers.insert(provider_key(
+                            catalog.location.name, provider.fingerprint,
+                            workspace::unit_identity(owned.unit)));
+                    }
+                }
+            }
+        }
         const auto stale = [&](const workspace::ArtifactRecord& artifact) {
             return std::ranges::any_of(artifact.dependencies,
                 [&](const workspace::UnitDependency& dependency) {
-                    const auto identity = workspace::unit_identity(dependency.unit);
-                    for (const auto& catalog : catalogs) {
-                        if (catalog.location.name != dependency.library) {
-                            continue;
-                        }
-                        for (const auto& provider : catalog.artifacts) {
-                            if (provider.fingerprint != dependency.fingerprint) {
-                                continue;
-                            }
-                            if (std::ranges::any_of(provider.units,
-                                    [&](const auto& owned) {
-                                        return workspace::unit_identity(owned.unit)
-                                            == identity
-                                            && (catalog.location.name != sources.library
-                                                || std::ranges::find(replaced_sources,
-                                                       owned.source_key)
-                                                    == replaced_sources.end());
-                                    })) {
-                                return false;
-                            }
-                        }
-                    }
-                    return true;
+                    return !current_providers.contains(provider_key(
+                        dependency.library, dependency.fingerprint,
+                        workspace::unit_identity(dependency.unit)));
                 });
         };
         // Judged on the whole catalogs, before any unit is left out.
@@ -120,8 +130,7 @@ namespace {
                     = outdated_artifacts.contains({ catalog.location.name, artifact.id });
                 std::erase_if(artifact.units, [&](const auto& owned) {
                     if (catalog.location.name == sources.library
-                        && std::ranges::find(replaced_sources, owned.source_key)
-                            != replaced_sources.end()) {
+                        && replaced_keys.contains(owned.source_key)) {
                         return true;
                     }
                     if (compatible_compile_unit(owned.unit, sources)) {
@@ -152,31 +161,67 @@ namespace {
         return result;
     }
 
-    bool has_shared_compilation_state(const semantic::CompiledDesign& design,
-        const semantic::UnitId container)
+    // BD2 E1 R2: the per-compile tables has_shared_compilation_state reads,
+    // built once over the design (the design is not written meanwhile).
+    struct SharedCompilationFacts {
+        // Units owning a DPI export.
+        std::unordered_set<std::uint32_t> export_units;
+        // Scopes that are a class's own scope.
+        std::unordered_set<std::uint32_t> class_scopes;
+        // The candidate variable/net declarations of each unit, table order.
+        std::unordered_map<std::uint32_t,
+            std::vector<const semantic::sv::Declaration*>>
+            declarations_by_unit;
+    };
+
+    SharedCompilationFacts shared_compilation_facts(
+        const semantic::CompiledDesign& design)
     {
-        const auto scopes = design.semantics.scopes();
-        // A DPI export is one C-linkage definition (IEEE 1800-2017 35.5.4):
-        // its compilation unit stays in a single object.
-        if (std::ranges::any_of(design.systemverilog_hir.dpi_declarations(),
-                [&](const auto& dpi) {
-                    return dpi.direction
-                            == semantic::sv::DpiDirection::export_declaration
-                        && dpi.owner_scope.valid()
-                        && dpi.owner_scope.value() < scopes.size()
-                        && scopes[dpi.owner_scope.value()].unit == container;
-                })) {
-            return true;
+        SharedCompilationFacts facts;
+        const auto& scopes = design.semantics.scopes();
+        for (const auto& dpi : design.systemverilog_hir.dpi_declarations()) {
+            if (dpi.direction == semantic::sv::DpiDirection::export_declaration
+                && dpi.owner_scope.valid()
+                && dpi.owner_scope.value() < scopes.size()) {
+                facts.export_units.insert(
+                    scopes[dpi.owner_scope.value()].unit.value());
+            }
+        }
+        for (const auto& type : design.systemverilog_hir.classes()) {
+            if (type.scope.valid()) {
+                facts.class_scopes.insert(type.scope.value());
+            }
         }
         for (const auto& declaration : design.systemverilog_hir.declarations()) {
             if (!declaration.scope.valid()
                 || declaration.scope.value() >= scopes.size()
-                || scopes[declaration.scope.value()].unit != container
                 || (declaration.form != semantic::sv::DeclarationForm::variable
                     && declaration.form != semantic::sv::DeclarationForm::net)
                 || declaration.direction != semantic::sv::Direction::unknown) {
                 continue;
             }
+            facts.declarations_by_unit[
+                scopes[declaration.scope.value()].unit.value()]
+                .push_back(&declaration);
+        }
+        return facts;
+    }
+
+    bool has_shared_compilation_state(const semantic::CompiledDesign& design,
+        const SharedCompilationFacts& facts, const semantic::UnitId container)
+    {
+        const auto& scopes = design.semantics.scopes();
+        // A DPI export is one C-linkage definition (IEEE 1800-2017 35.5.4):
+        // its compilation unit stays in a single object.
+        if (facts.export_units.contains(container.value())) {
+            return true;
+        }
+        const auto candidates = facts.declarations_by_unit.find(container.value());
+        if (candidates == facts.declarations_by_unit.end()) {
+            return false;
+        }
+        for (const auto* const declaration_record : candidates->second) {
+            const auto& declaration = *declaration_record;
             bool shared = declaration.lifetime != semantic::sv::Lifetime::automatic;
             auto scope = std::optional<semantic::ScopeId> { declaration.scope };
             bool class_owned { false };
@@ -184,8 +229,7 @@ namespace {
                 if (!scope->valid() || scope->value() >= scopes.size()) {
                     break;
                 }
-                if (std::ranges::any_of(design.systemverilog_hir.classes(),
-                        [&](const auto& type) { return type.scope == *scope; })) {
+                if (facts.class_scopes.contains(scope->value())) {
                     class_owned = true;
                     break;
                 }
@@ -199,11 +243,13 @@ namespace {
                 if (!scope->valid() || scope->value() >= scopes.size()) {
                     break;
                 }
-                const auto callable = std::ranges::find_if(
-                    design.systemverilog_hir.declarations(), [&](const auto& candidate) {
-                        return candidate.callable && candidate.nested_scope == scope;
-                    });
-                if (callable != design.systemverilog_hir.declarations().end()) {
+                // The first callable (table order) whose nested scope this is.
+                const auto callables
+                    = design.systemverilog_callables_with_nested_scope(*scope);
+                if (!callables.empty()) {
+                    const auto* const callable
+                        = design.systemverilog_hir.find_declaration(
+                            callables.front());
                     // The return slot and formal arguments are invocation state.
                     // Retained static locals can carry state across invocations.
                     if (declaration.name == callable->name
@@ -234,12 +280,13 @@ namespace {
     void merge_shared_compilation_objects(std::vector<CompiledObject>& groups)
     {
         CompiledObject combined;
+        std::unordered_set<std::uint32_t> combined_units;
         for (auto& group : groups) {
             if (combined.source.empty()) {
                 combined.source = group.source;
             }
             for (const auto id : group.units) {
-                if (std::ranges::find(combined.units, id) == combined.units.end()) {
+                if (combined_units.insert(id.value()).second) {
                     combined.units.push_back(id);
                 }
             }
@@ -266,6 +313,11 @@ namespace {
         std::vector<std::pair<semantic::UnitId, std::string>> containers;
         const auto& target_library = config.source_sets.front().library;
         const auto unit_entries = compiled_object_unit_entries(checked, target_library);
+        // BD2 E1 R2: the first catalog entry of each unit id, built once.
+        std::unordered_map<std::uint32_t, std::size_t> entry_of_unit;
+        for (std::size_t position = 0; position < unit_entries.size(); ++position) {
+            entry_of_unit.emplace(unit_entries[position].first.value(), position);
+        }
         for (std::size_t index = 0; index < checked.source_units.size(); ++index) {
             const auto id = checked.source_units[index];
             auto source = source_key(checked.source_unit_paths[index], config, diagnostics);
@@ -277,16 +329,35 @@ namespace {
                 containers.emplace_back(id, std::move(*source));
                 continue;
             }
-            const auto entry = std::ranges::find_if(unit_entries,
-                [&](const auto& candidate) { return candidate.first == id; });
-            if (entry == unit_entries.end()) {
+            const auto found_entry = entry_of_unit.find(id.value());
+            if (found_entry == entry_of_unit.end()) {
                 workspace_error(diagnostics, "compiled unit has no catalog identity: " + unit.name);
                 return std::nullopt;
             }
+            const auto entry = unit_entries.begin()
+                + static_cast<std::ptrdiff_t>(found_entry->second);
             result.push_back({ *source, { id }, { }, { } });
             auto& group = result.back();
             append_source(group, *source);
             group.unit_sources.emplace(workspace::unit_identity(entry->second), *source);
+        }
+        // BD2 E1 R2: the first group holding each unit / each class identity,
+        // kept current as groups are created and classes added below.
+        std::unordered_map<std::uint32_t, std::size_t> group_of_unit;
+        std::unordered_map<std::string, std::size_t> group_of_class;
+        const auto note_first = [](auto& map, auto&& key, const std::size_t group) {
+            const auto slot = map.emplace(std::forward<decltype(key)>(key), group);
+            if (!slot.second && group < slot.first->second) {
+                slot.first->second = group;
+            }
+        };
+        for (std::size_t position = 0; position < result.size(); ++position) {
+            for (const auto unit : result[position].units) {
+                note_first(group_of_unit, unit.value(), position);
+            }
+            for (const auto& held : result[position].classes) {
+                note_first(group_of_class, held, position);
+            }
         }
         for (std::size_t index = 0; index < checked.source_class_identities.size(); ++index) {
             const auto& identity = checked.source_class_identities[index];
@@ -300,23 +371,30 @@ namespace {
                 }
                 return std::nullopt;
             }
-            auto group = std::ranges::find_if(result, [&](const auto& candidate) {
-                if (owner->kind == semantic::sv::UnitKind::compilation_unit) {
-                    return std::ranges::find(candidate.classes, declaration->enclosing_identity)
-                        != candidate.classes.end();
+            std::optional<std::size_t> found_group;
+            if (owner->kind == semantic::sv::UnitKind::compilation_unit) {
+                if (const auto held = group_of_class.find(declaration->enclosing_identity);
+                    held != group_of_class.end()) {
+                    found_group = held->second;
                 }
-                return std::ranges::find(candidate.units, owner->id) != candidate.units.end();
-            });
-            if (group == result.end()) {
-                result.push_back({ *source, { owner->id }, { }, { } });
-                group = std::prev(result.end());
+            } else if (const auto held = group_of_unit.find(owner->id.value());
+                held != group_of_unit.end()) {
+                found_group = held->second;
             }
+            if (!found_group) {
+                result.push_back({ *source, { owner->id }, { }, { } });
+                found_group = result.size() - 1U;
+                note_first(group_of_unit, owner->id.value(), *found_group);
+            }
+            const auto group = result.begin()
+                + static_cast<std::ptrdiff_t>(*found_group);
             const auto entry = compiled_class_metadata_entry(checked, *declaration, target_library);
             if (!entry) {
                 workspace_error(diagnostics, "compiled class has no catalog identity: " + identity);
                 return std::nullopt;
             }
             group->classes.push_back(identity);
+            note_first(group_of_class, identity, *found_group);
             append_source(*group, *source);
             group->unit_sources.emplace(workspace::unit_identity(*entry), *source);
         }
@@ -344,43 +422,73 @@ namespace {
         // A source-set compilation unit's $unit declarations belong to
         // every object of that unit; a root compiled as a unit of its own
         // has a compilation-unit identity of its own.
+        // BD2 E1 R2: the compilation-unit identity of each SystemVerilog unit
+        // (the first HIR record with the id), and per group the unit ids
+        // and the non-empty identities of its units, kept current as units
+        // are added.
+        std::unordered_map<std::uint32_t, std::string_view> identity_of_unit;
+        for (const auto& unit : checked.systemverilog_hir.units()) {
+            identity_of_unit.emplace(
+                unit.id.value(), std::string_view { unit.compilation_unit_identity });
+        }
         const auto unit_identity = [&](const semantic::UnitId id) -> std::string_view {
-            const auto found = std::ranges::find(
-                checked.systemverilog_hir.units(), id, &semantic::sv::Unit::id);
-            return found == checked.systemverilog_hir.units().end()
-                ? std::string_view { }
-                : std::string_view { found->compilation_unit_identity };
+            const auto found = identity_of_unit.find(id.value());
+            return found == identity_of_unit.end() ? std::string_view { }
+                                                    : found->second;
         };
-        for (auto& group : result) {
+        std::vector<std::unordered_set<std::uint32_t>> group_units(result.size());
+        std::vector<std::unordered_set<std::string_view>> group_identities(
+            result.size());
+        const auto note_unit = [&](const std::size_t position,
+                                   const semantic::UnitId unit) {
+            group_units[position].insert(unit.value());
+            if (const auto identity = unit_identity(unit); !identity.empty()) {
+                group_identities[position].insert(identity);
+            }
+        };
+        for (std::size_t position = 0; position < result.size(); ++position) {
+            for (const auto unit : result[position].units) {
+                note_unit(position, unit);
+            }
+        }
+        for (std::size_t position = 0; position < result.size(); ++position) {
+            auto& group = result[position];
             for (const auto& [id, source] : containers) {
                 const auto same_unit = [&] {
                     const auto identity = unit_identity(id);
                     return !identity.empty()
-                        && std::ranges::any_of(group.units, [&](const semantic::UnitId unit) {
-                               return unit_identity(unit) == identity;
-                           });
+                        && group_identities[position].contains(identity);
                 };
                 if ((source == group.source
                         || (config.source_sets.front().compilation_unit == "source-set"
                             && same_unit()))
-                    && std::ranges::find(group.units, id) == group.units.end()) {
+                    && !group_units[position].contains(id.value())) {
                     group.units.push_back(id);
+                    note_unit(position, id);
                     append_source(group, source);
                 }
             }
         }
-        if (result.size() > 1U && std::ranges::any_of(containers, [&](const auto& container) {
-                return has_shared_compilation_state(checked, container.first);
-            })) {
-            // Shared compilation-unit state must retain one owning declaration
-            // set even when several named objects refer to it. The catalog still
-            // records each object's source owner for transactional replacement.
-            merge_shared_compilation_objects(result);
-            for (const auto& [id, source] : containers) {
-                if (std::ranges::find(result.front().units, id) == result.front().units.end()) {
-                    result.front().units.push_back(id);
+        if (result.size() > 1U) {
+            const auto facts = shared_compilation_facts(checked);
+            if (std::ranges::any_of(containers, [&](const auto& container) {
+                    return has_shared_compilation_state(
+                        checked, facts, container.first);
+                })) {
+                // Shared compilation-unit state must retain one owning declaration
+                // set even when several named objects refer to it. The catalog still
+                // records each object's source owner for transactional replacement.
+                merge_shared_compilation_objects(result);
+                std::unordered_set<std::uint32_t> front_units;
+                for (const auto unit : result.front().units) {
+                    front_units.insert(unit.value());
                 }
-                append_source(result.front(), source);
+                for (const auto& [id, source] : containers) {
+                    if (front_units.insert(id.value()).second) {
+                        result.front().units.push_back(id);
+                    }
+                    append_source(result.front(), source);
+                }
             }
         }
         return result;
@@ -399,6 +507,9 @@ namespace {
         };
         std::set<std::string> replaced_units;
         std::set<std::string> replaced_primaries;
+        // BD2 E1 R2: the replaced source keys as a set.
+        const std::unordered_set<std::string_view> replaced_source_keys {
+            sources.begin(), sources.end() };
         const auto primary_identity = [](const library::UnitIndexEntry& unit) {
             auto primary = unit;
             primary.kind = "primary";
@@ -431,7 +542,7 @@ namespace {
                 continue;
             }
             std::erase_if(artifact.units, [&](const auto& unit) {
-                return std::ranges::find(sources, unit.source_key) != sources.end()
+                return replaced_source_keys.contains(unit.source_key)
                     || (unit.unit.language == "vhdl"
                         && (replaced_units.contains(workspace::unit_identity(unit.unit))
                             || (secondary(unit.unit)
@@ -463,13 +574,15 @@ namespace {
             files.insert(support::path_to_utf8(file.filename()));
         }
         bool clean = true;
+        elaboration::VhdlAnalysisFacts analysis_facts;
         for (const auto& unit : checked.vhdl_hir.units()) {
             if (unit.kind != semantic::vhdl::UnitKind::architecture
                 || !analyzed.contains(unit.id.value())) {
                 continue;
             }
             for (const auto& input :
-                elaboration::validate_vhdl_architecture_analysis(checked, unit.id)) {
+                elaboration::validate_vhdl_architecture_analysis(
+                    checked, unit.id, &analysis_facts)) {
                 const auto file = support::path_to_utf8(
                     std::filesystem::path { input.span.source_name.str() }.filename());
                 if (!files.contains(file)) {
@@ -790,9 +903,12 @@ static int workspace_compile(const cli::Invocation& invocation, const project::C
         // what it records when compiled alone.
         std::set<std::string> units;
         std::vector<std::filesystem::path> roots;
+        // BD2 E1 R2: the group's sources as a set (once per object).
+        const std::unordered_set<std::string_view> group_sources {
+            group.sources.begin(), group.sources.end() };
         for (std::size_t index = 0; index < checked.hdl_sources.size(); ++index) {
             if (std::ranges::any_of(source_keys[index], [&](const auto& key) {
-                    return std::ranges::find(group.sources, key) != group.sources.end();
+                    return group_sources.contains(key);
                 })) {
                 units.insert(checked.hdl_sources[index].compilation_unit_digest);
             }
@@ -841,12 +957,15 @@ static int workspace_compile(const cli::Invocation& invocation, const project::C
     for (std::size_t index = 0; index < records.size(); ++index) {
         records[index].dependencies = workspace_dependencies(checked,
             (*groups)[index].units, *catalogs);
+        // BD2 E1 R2: the record's own unit identities, built once per record.
+        std::unordered_set<std::string> own_identities;
+        for (const auto& unit : records[index].units) {
+            own_identities.insert(workspace::unit_identity(unit.unit));
+        }
         std::erase_if(records[index].dependencies, [&](const auto& dependency) {
             return dependency.library == sources.library
-                && std::ranges::any_of(records[index].units, [&](const auto& unit) {
-                       return workspace::unit_identity(unit.unit)
-                           == workspace::unit_identity(dependency.unit);
-                   });
+                && own_identities.contains(
+                    workspace::unit_identity(dependency.unit));
         });
     }
     const auto count = records.size();

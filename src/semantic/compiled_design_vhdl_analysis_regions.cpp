@@ -230,6 +230,41 @@ struct Regions::State {
     /// By vhdl::Unit::id value: the unit's scopes (other than its own) with
     /// the text they span.
     std::unordered_map<std::uint32_t, std::vector<ScopePosition>> scope_positions;
+    /// BD2 E1 R1: innermost_scope's lookup, by unit id value then file id
+    /// value: the unit's scope spans sorted by (beginning, table order),
+    /// with a max-end segment tree over them.
+    struct SpanIndex {
+        struct Entry {
+            std::uint64_t begin { };
+            std::uint64_t end { };
+            std::uint32_t order { };
+            ScopeId scope;
+        };
+        std::vector<Entry> entries;
+        std::size_t width { 1U };
+        std::vector<std::uint64_t> tree;
+        // The rightmost entry below `limit` ending at or after `end`.
+        [[nodiscard]] std::optional<std::size_t> rightmost(
+            const std::size_t node, const std::size_t low,
+            const std::size_t high, const std::size_t limit,
+            const std::uint64_t wanted_end) const
+        {
+            if (low >= limit || tree[node] < wanted_end) {
+                return std::nullopt;
+            }
+            if (high - low == 1U) {
+                return low;
+            }
+            const auto middle = (low + high) / 2U;
+            if (const auto right
+                = rightmost(node * 2U + 1U, middle, high, limit, wanted_end)) {
+                return right;
+            }
+            return rightmost(node * 2U, low, middle, limit, wanted_end);
+        }
+    };
+    std::unordered_map<std::uint32_t,
+        std::unordered_map<std::uint32_t, SpanIndex>> scope_span_index;
     /// By scope id value: the text spans of its child scopes (the ones in
     /// scope_positions), ordered by their beginning.
     std::unordered_map<std::uint32_t, std::vector<ScopePosition>> child_positions;
@@ -313,11 +348,12 @@ struct Regions::State {
             }
             table[designator_symbol(name).index()].push_back(entry);
         }
-        // 1076-2008 5.3.2.4: STANDARD declares aliases of BIT_VECTOR's
+        // 1076-2008 16.3 (p. 265; 5.3.2.4, p. 51) and 1076-2019 16.3 (p. 300;
+        // 5.3.2.4, p. 65): STANDARD declares aliases of BIT_VECTOR's
         // TO_STRING, TO_OSTRING and TO_HSTRING (`alias TO_BSTRING is
         // TO_STRING [BIT_VECTOR return STRING]`): the alias designates that
         // function, so its entry is the function's row under another
-        // designator.
+        // designator. No earlier edition has them.
         using Row = support::StandardDeclaration;
         for (const auto& [alias, target] :
             std::initializer_list<std::pair<std::string_view, Row>> {
@@ -343,8 +379,8 @@ struct Regions::State {
                 { found->second, kind });
         };
         // The identifier literals of BOOLEAN, CHARACTER, SEVERITY_LEVEL,
-        // FILE_OPEN_KIND, FILE_OPEN_STATUS, RANGE_DIRECTION and
-        // FILE_ORIGIN_KIND (character literals are not names).
+        // FILE_OPEN_KIND, FILE_OPEN_STATUS, RANGE_DIRECTION, FILE_OPEN_STATE
+        // and FILE_ORIGIN_KIND (character literals are not names).
         add("boolean", "false", StandardEntry::Kind::literal);
         add("boolean", "true", StandardEntry::Kind::literal);
         for (const auto control :
@@ -368,8 +404,9 @@ struct Regions::State {
             add("file_origin_kind", literal, StandardEntry::Kind::literal);
         }
         if (year >= 2019U) {
-            // 1076-2019 16.3: FILE_OPEN_KIND gains READ_WRITE_MODE (position
-            // 3) and FILE_OPEN_STATE is (STATE_OPEN, STATE_CLOSED).
+            // 1076-2019 16.3 (p. 302-303): FILE_OPEN_KIND gains READ_WRITE_MODE
+            // (position 3) and FILE_OPEN_STATE is (STATE_OPEN, STATE_CLOSED);
+            // 1076-2008 16.3 (p. 267) has neither.
             add("file_open_kind", "read_write_mode",
                 StandardEntry::Kind::literal);
             for (const auto literal : { "state_open", "state_closed" }) {
@@ -724,6 +761,32 @@ struct Regions::State {
             }
         }
         scope_positions[unit.id.value()] = candidates;
+        {
+            auto& by_file = scope_span_index[unit.id.value()];
+            by_file.clear();
+            for (std::size_t order { }; order < candidates.size(); ++order) {
+                const auto& candidate = candidates[order];
+                by_file[candidate.begin.file.value()].entries.push_back(
+                    { candidate.begin.offset, candidate.end.offset,
+                        static_cast<std::uint32_t>(order), candidate.scope });
+            }
+            for (auto& [file, index] : by_file) {
+                std::ranges::sort(index.entries, [](const auto& l, const auto& r) {
+                    return l.begin != r.begin ? l.begin < r.begin : l.order < r.order;
+                });
+                while (index.width < index.entries.size()) {
+                    index.width *= 2U;
+                }
+                index.tree.assign(index.width * 2U, 0U);
+                for (std::size_t i { }; i < index.entries.size(); ++i) {
+                    index.tree[index.width + i] = index.entries[i].end;
+                }
+                for (std::size_t node = index.width; node-- > 1U;) {
+                    index.tree[node] = std::max(
+                        index.tree[node * 2U], index.tree[node * 2U + 1U]);
+                }
+            }
+        }
         if (positioned.empty()) {
             return;
         }
@@ -1465,17 +1528,37 @@ ScopeId Regions::innermost_scope(
     if (found == state_->scope_positions.end() || !begin.ordered) {
         return result;
     }
-    const State::ScopePosition* best = nullptr;
-    for (const auto& candidate : found->second) {
-        if (candidate.begin.file != begin.file
-            || candidate.begin.offset > begin.offset
-            || end.offset > candidate.end.offset) {
+    // BD2 E1 R1: the candidate holding the span with the latest beginning;
+    // of those beginning together, the earliest ending, the last in table
+    // order on a tie (what the table walk this replaces selected).
+    const auto by_file = state_->scope_span_index.find(unit.id.value());
+    if (by_file == state_->scope_span_index.end()) {
+        return result;
+    }
+    const auto index = by_file->second.find(begin.file.value());
+    if (index == by_file->second.end()) {
+        return result;
+    }
+    const auto& spans = index->second;
+    const auto limit = static_cast<std::size_t>(std::ranges::upper_bound(
+        spans.entries, begin.offset, {},
+        &State::SpanIndex::Entry::begin) - spans.entries.begin());
+    const auto last = spans.rightmost(1U, 0U, spans.width, limit, end.offset);
+    if (!last) {
+        return result;
+    }
+    const auto group_begin = spans.entries[*last].begin;
+    const State::SpanIndex::Entry* best = nullptr;
+    for (std::size_t at = *last + 1U; at-- > 0U
+         && spans.entries[at].begin == group_begin;) {
+        const auto& entry = spans.entries[at];
+        if (entry.end < end.offset) {
             continue;
         }
-        if (best == nullptr || candidate.begin.offset > best->begin.offset
-            || (candidate.begin.offset == best->begin.offset
-                && candidate.end.offset <= best->end.offset)) {
-            best = &candidate;
+        // Walking backwards: a strictly earlier end wins; on a tie the
+        // later table position (found first) stays.
+        if (best == nullptr || entry.end < best->end) {
+            best = &entry;
         }
     }
     return best != nullptr ? best->scope : result;

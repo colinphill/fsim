@@ -23,6 +23,8 @@
 #include <string_view>
 #include <tuple>
 #include <utility>
+#include <unordered_set>
+#include <unordered_map>
 #include <vector>
 
 namespace fsim::app::tcl_detail {
@@ -1077,25 +1079,6 @@ namespace {
         std::vector<DefinitionMember> members;
     };
 
-    bool owns_unit(
-        const std::span<const library::UnitIndexEntry> owned_units,
-        const library::UnitIndexEntry& candidate)
-    {
-        const auto identity = workspace::unit_identity(candidate);
-        return std::ranges::any_of(owned_units, [&](const auto& owned) {
-            return workspace::unit_identity(owned) == identity;
-        });
-    }
-
-    bool owns_class(
-        const std::span<const library::UnitIndexEntry> owned_units,
-        const std::string_view identity)
-    {
-        return std::ranges::any_of(owned_units, [&](const auto& owned) {
-            return owned.kind == "class" && owned.name == identity;
-        });
-    }
-
     std::vector<DefinitionRecord> definition_catalog(
         const semantic::CompiledDesign& compiled,
         const std::span<const semantic::sv::ClassSpecialization> specializations,
@@ -1108,30 +1091,87 @@ namespace {
         const auto& model = compiled.semantics;
         const auto& units = model.units();
         const auto& scopes = model.scopes();
+        // One call per artifact (its own deserialized design), so the
+        // metadata entries are one pass (BD2 E1 R2b).
         const auto compiled_units = application_detail::compiled_unit_metadata_entries(
             compiled, source_library);
+        // BD2 E1 R2b: the first package entry by (language, name), the
+        // owned unit identities and class names, and the model records and
+        // specializations grouped by owning unit, each built once.
+        std::unordered_map<std::string, const library::UnitIndexEntry*> first_packages;
+        for (const auto& entry : compiled_units) {
+            if (entry.kind == "package") {
+                first_packages.emplace(entry.language + '\0' + entry.name, &entry);
+            }
+        }
+        std::unordered_set<std::string> owned_identities;
+        std::unordered_set<std::string> owned_classes;
+        for (const auto& owned : owned_units) {
+            owned_identities.insert(workspace::unit_identity(owned));
+            if (owned.kind == "class") {
+                owned_classes.insert(owned.name);
+            }
+        }
         const auto package_entry = [&](const semantic::Unit& unit)
             -> const library::UnitIndexEntry* {
-            const auto found = std::ranges::find_if(
-                compiled_units, [&](const auto& entry) {
-                    return entry.kind == "package" && entry.name == unit.name
-                        && entry.language == language_name(unit.language);
-                });
-            return found == compiled_units.end() ? nullptr : &*found;
+            const auto found = first_packages.find(
+                std::string { language_name(unit.language) } + '\0' + unit.name);
+            return found == first_packages.end() ? nullptr : found->second;
         };
-        const auto scope_belongs_to_package = [&](
-                                                  const semantic::ScopeId scope, const semantic::UnitId unit) {
-            return scope.valid() && scope.value() < scopes.size()
-                && scopes[scope.value()].unit == unit;
+        const auto owns_class_name = [&](const std::string_view identity) {
+            return owned_classes.contains(std::string { identity });
         };
-
+        std::unordered_map<std::uint32_t, std::vector<const semantic::Value*>>
+            values_by_unit;
+        std::unordered_map<std::uint32_t, std::vector<const semantic::Type*>>
+            types_by_unit;
+        std::unordered_map<std::uint32_t,
+            std::vector<const semantic::Declaration*>>
+            declarations_by_unit;
+        const std::vector<const semantic::Value*> no_values;
+        const std::vector<const semantic::Type*> no_types;
+        const std::vector<const semantic::Declaration*> no_declarations;
+        const std::vector<const semantic::sv::ClassSpecialization*> no_specializations;
+        const auto records_of = [](const auto& table, const std::uint32_t unit,
+                                    const auto& none) -> const auto& {
+            const auto found = table.find(unit);
+            return found == table.end() ? none : found->second;
+        };
+        const auto owning_unit = [&](const semantic::ScopeId scope)
+            -> std::optional<std::uint32_t> {
+            if (!scope.valid() || scope.value() >= scopes.size()) {
+                return std::nullopt;
+            }
+            return scopes[scope.value()].unit.value();
+        };
+        for (const auto& value : model.values()) {
+            if (const auto unit = owning_unit(value.scope))
+                values_by_unit[*unit].push_back(&value);
+        }
+        for (const auto& type : model.types()) {
+            if (const auto unit = owning_unit(type.scope))
+                types_by_unit[*unit].push_back(&type);
+        }
+        for (const auto& declaration : model.declarations()) {
+            if (const auto unit = owning_unit(declaration.scope))
+                declarations_by_unit[*unit].push_back(&declaration);
+        }
+        std::unordered_map<std::uint32_t,
+            std::vector<const semantic::sv::ClassSpecialization*>>
+            specializations_by_unit;
+        for (const auto& specialization : specializations) {
+            if (const auto unit = owning_unit(specialization.declaration_scope))
+                specializations_by_unit[*unit].push_back(&specialization);
+        }
         for (const auto& unit : units) {
             if (unit.kind != semantic::UnitKind::systemverilog_package
                 && unit.kind != semantic::UnitKind::vhdl_package) {
                 continue;
             }
             const auto* indexed_unit = package_entry(unit);
-            if (indexed_unit == nullptr || !owns_unit(owned_units, *indexed_unit)) {
+            if (indexed_unit == nullptr
+                || !owned_identities.contains(
+                    workspace::unit_identity(*indexed_unit))) {
                 continue;
             }
             DefinitionRecord package;
@@ -1141,10 +1181,9 @@ namespace {
             package.identity = "package:" + std::string { artifact_id } + ":"
                 + std::to_string(unit.id.value());
             package.type = language_name(unit.language);
-            for (const auto& value : model.values()) {
-                if (!scope_belongs_to_package(value.scope, unit.id)) {
-                    continue;
-                }
+            for (const auto* value_record :
+                records_of(values_by_unit, unit.id.value(), no_values)) {
+                const auto& value = *value_record;
                 package.members.push_back({ value.name,
                     "value",
                     "package-member:" + std::string { artifact_id } + ":"
@@ -1156,10 +1195,9 @@ namespace {
                     false,
                     false });
             }
-            for (const auto& type : model.types()) {
-                if (!scope_belongs_to_package(type.scope, unit.id)) {
-                    continue;
-                }
+            for (const auto* type_record :
+                records_of(types_by_unit, unit.id.value(), no_types)) {
+                const auto& type = *type_record;
                 package.members.push_back({ type.name,
                     "type",
                     "package-member:" + std::string { artifact_id } + ":"
@@ -1171,15 +1209,15 @@ namespace {
                     false,
                     false });
             }
-            for (const auto& declaration : model.declarations()) {
-                if (!scope_belongs_to_package(declaration.scope, unit.id)) {
-                    continue;
-                }
-                const bool already_listed = std::ranges::any_of(
-                    package.members, [&](const DefinitionMember& member) {
-                        return member.name == declaration.name;
-                    });
-                if (!already_listed) {
+            // The names listed so far, kept current as members are added.
+            std::unordered_set<std::string> listed;
+            for (const auto& member : package.members) {
+                listed.insert(member.name);
+            }
+            for (const auto* declaration_record : records_of(
+                     declarations_by_unit, unit.id.value(), no_declarations)) {
+                const auto& declaration = *declaration_record;
+                if (listed.insert(declaration.name).second) {
                     package.members.push_back({ declaration.name,
                         "declaration",
                         "package-member:" + std::string { artifact_id } + ":"
@@ -1192,11 +1230,10 @@ namespace {
                         false });
                 }
             }
-            for (const auto& specialization : specializations) {
-                if (!owns_class(owned_units, specialization.declaration_identity)
-                    || !specialization.declaration_scope.valid()
-                    || specialization.declaration_scope.value() >= scopes.size()
-                    || scopes[specialization.declaration_scope.value()].unit != unit.id) {
+            for (const auto* specialization_record : records_of(
+                     specializations_by_unit, unit.id.value(), no_specializations)) {
+                const auto& specialization = *specialization_record;
+                if (!owns_class_name(specialization.declaration_identity)) {
                     continue;
                 }
                 const auto separator = specialization.declaration_identity.rfind("::");
@@ -1216,7 +1253,7 @@ namespace {
         }
 
         for (const auto& specialization : specializations) {
-            if (!owns_class(owned_units, specialization.declaration_identity)) {
+            if (!owns_class_name(specialization.declaration_identity)) {
                 continue;
             }
             std::string source_unit_library;

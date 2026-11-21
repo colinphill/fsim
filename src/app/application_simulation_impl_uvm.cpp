@@ -52,42 +52,37 @@ namespace {
 
 // The library class with role `role` (support::UvmRole): its declaration
 // identity, empty when the design does not declare it.
+template <class Maps>
 [[nodiscard]] std::string uvm_role_class(
-    const std::span<const semantic::sv::ClassSpecialization> specializations,
-    const support::UvmRole role)
+    const Maps& maps, const support::UvmRole role)
 {
-    const auto found = std::ranges::find(specializations, role,
-        &semantic::sv::ClassSpecialization::uvm_role);
-    return found == specializations.end() ? std::string { }
-                                          : found->declaration_identity;
+    const auto found = maps.specialization_by_role.find(role);
+    return found == maps.specialization_by_role.end()
+        ? std::string { }
+        : found->second->declaration_identity;
 }
 
 // The recorded role of the class declared as `identity`.
+template <class Maps>
 [[nodiscard]] support::UvmRole uvm_declared_role(
-    const std::span<const semantic::sv::ClassSpecialization> specializations,
+    const Maps& maps,
     const std::string_view identity)
 {
-    const auto found = std::ranges::find(specializations, identity,
-        &semantic::sv::ClassSpecialization::declaration_identity);
-    return found == specializations.end() ? support::UvmRole::none
-                                          : found->uvm_role;
+    const auto found = maps.specializations_by_declaration.find(identity);
+    return found == maps.specializations_by_declaration.end()
+        ? support::UvmRole::none
+        : found->second.front()->uvm_role;
 }
 
 // The hierarchical path (`package.variable`) of the library package
 // variable with role `role`; empty when the design does not declare it.
+template <class Maps>
 [[nodiscard]] std::string uvm_package_variable_path(
-    const semantic::sv::Hir& hir, const support::UvmRole role)
+    const Maps& maps, const support::UvmRole role)
 {
-    for (const auto& unit : hir.units()) {
-        if (!support::uvm_library(unit.uvm_role))
-            continue;
-        for (const auto id : unit.declarations) {
-            const auto* declaration = hir.find_declaration(id);
-            if (declaration != nullptr && declaration->uvm_role == role)
-                return unit.name + "." + declaration->name;
-        }
-    }
-    return { };
+    const auto found = maps.uvm_package_variable_paths.find(role);
+    return found == maps.uvm_package_variable_paths.end() ? std::string { }
+                                                          : found->second;
 }
 
 } // namespace
@@ -364,8 +359,7 @@ std::optional<runtime::PackedLogic4> Simulation::Impl::invoke_uvm_run_test(
     // run_test makes the root with uvm_root::get() (IEEE 1800.2-2020 F.3.1.4),
     // which sets uvm_top.
     {
-        const auto& specializations
-            = built.compiled_systemverilog_class_specializations;
+        const auto& specializations = run_lookup();
         if (const auto root_identity
             = uvm_role_class(specializations, support::UvmRole::root);
             !root_identity.empty())
@@ -583,8 +577,7 @@ runtime::SystemVerilogClassHandle Simulation::Impl::uvm_root_report_handle()
     // name, "reporter", as the library's uvm_root constructor names it.
     if (uvm_root_report_object == 0) {
         const auto report_object = uvm_role_class(
-            built.compiled_systemverilog_class_specializations,
-            support::UvmRole::report_object);
+            run_lookup(), support::UvmRole::report_object);
         uvm_root_report_object = construct_class(
             report_object,
             runtime::simir::ClassConstruction::lowered_constructor,
@@ -615,8 +608,7 @@ runtime::SystemVerilogClassHandle Simulation::Impl::uvm_singleton(
     // (1800.2-2020.3.1 uvm_root.svh, uvm_cmdline_processor.svh); UVM 1.2
     // initializes the variables with the getters, which store the same
     // handles.
-    const auto class_role = uvm_declared_role(
-        built.compiled_systemverilog_class_specializations, identity);
+    const auto class_role = uvm_declared_role(run_lookup(), identity);
     const auto variable = class_role == support::UvmRole::root
         ? support::UvmRole::top
         : class_role == support::UvmRole::cmdline_processor
@@ -624,7 +616,7 @@ runtime::SystemVerilogClassHandle Simulation::Impl::uvm_singleton(
         : support::UvmRole::none;
     const auto path = variable == support::UvmRole::none
         ? std::string { }
-        : uvm_package_variable_path(built.systemverilog_hir, variable);
+        : uvm_package_variable_path(run_lookup(), variable);
     if (!path.empty()) {
         auto signal = uvm_singleton_variable_signals.find(path);
         if (signal == uvm_singleton_variable_signals.end()) {
@@ -657,13 +649,12 @@ void Simulation::Impl::seed_uvm_coreservice(
     // The static `inst` of the library's core service class holds its
     // default when nothing set one (IEEE 1800.2-2020 F.4.1, F.4.2): the
     // property and the classes by their recorded roles.
-    const auto& specializations
-        = built.compiled_systemverilog_class_specializations;
-    const auto owner_class = std::ranges::find(specializations, owner,
-        &semantic::sv::ClassSpecialization::declaration_identity);
-    if (owner_class == specializations.end()
-        || owner_class->uvm_role != support::UvmRole::coreservice
-        || std::ranges::none_of(owner_class->properties,
+    const auto& specializations = run_lookup();
+    const auto owner_found
+        = specializations.specializations_by_declaration.find(owner);
+    if (owner_found == specializations.specializations_by_declaration.end()
+        || owner_found->second.front()->uvm_role != support::UvmRole::coreservice
+        || std::ranges::none_of(owner_found->second.front()->properties,
             [&](const semantic::sv::SpecializedClassProperty& property) {
                 return property.name == name && property.static_storage
                     && property.uvm_role == support::UvmRole::coreservice_inst;
@@ -692,9 +683,7 @@ bool Simulation::Impl::is_uvm_root_handle(
     return handle != 0
         && std::ranges::any_of(uvm_singletons, [&](const auto& entry) {
                return entry.second == handle
-                   && uvm_declared_role(
-                          built.compiled_systemverilog_class_specializations,
-                          entry.first)
+                   && uvm_declared_role(run_lookup(), entry.first)
                        == support::UvmRole::root;
            });
 }
@@ -732,8 +721,7 @@ Simulation::Impl::uvm_root_top_components() const
 runtime::SystemVerilogClassHandle Simulation::Impl::uvm_root_object() const
 {
     for (const auto& [identity, handle] : uvm_singletons) {
-        if (uvm_declared_role(built.compiled_systemverilog_class_specializations,
-                identity)
+        if (uvm_declared_role(run_lookup(), identity)
             == support::UvmRole::root) {
             return handle;
         }
@@ -980,7 +968,7 @@ void Simulation::Impl::print_uvm_topology(
         if (!uvm_default_printer_signal) {
             uvm_default_printer_signal.emplace();
             const auto printer_path = uvm_package_variable_path(
-                built.systemverilog_hir, support::UvmRole::default_printer);
+                run_lookup(), support::UvmRole::default_printer);
             for (const auto& [path, id] : built.design.signal_paths()) {
                 if (!printer_path.empty() && path == printer_path) {
                     *uvm_default_printer_signal = id;

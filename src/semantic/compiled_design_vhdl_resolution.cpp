@@ -341,6 +341,9 @@ public:
         }
         stamp_denoted_names();
         for (const auto& type : design_.vhdl_hir.types()) {
+            if (type.form == vhdl::TypeForm::protected_body) {
+                protected_bodies_by_name_[lowered(type.name)].push_back(&type);
+            }
             for (const auto& literal : type.enumeration_literals) {
                 literal_types_.emplace(literal.declaration.value(), type.id);
             }
@@ -506,11 +509,10 @@ public:
         for (const auto& instance : design_.vhdl_hir.instances()) {
             std::optional<ScopeId> formal_scope;
             if (instance.linked_entity) {
-                for (const auto& unit : design_.vhdl_hir.units()) {
-                    if (unit.id == *instance.linked_entity) {
-                        formal_scope = unit.scope;
-                        break;
-                    }
+                if (const auto unit
+                    = design_.find_unit(*instance.linked_entity);
+                    unit && unit->vhdl != nullptr) {
+                    formal_scope = unit->vhdl->scope;
                 }
             } else if (instance.component && !instance.configuration) {
                 if (const auto* lookup = resolver(instance.scope)) {
@@ -661,7 +663,9 @@ private:
         const auto& typed_statements = *statements_;
         frozen_statements_.assign(typed_statements.size(), 0U);
         for (std::size_t index { }; typing_authority && index < typed_statements.size(); ++index) {
-            if (typed_statements[index].resolved_procedure) {
+            if (typed_statements[index].resolved_procedure
+                || typed_statements[index].predefined_operation
+                    != vhdl::PredefinedOperation::none) {
                 frozen_statements_[index] = 1U;
             }
         }
@@ -684,11 +688,6 @@ private:
                 continue;
             }
             const auto* items = design_.vhdl_unit_items(unit.id);
-            if (items == nullptr) {
-                throw std::logic_error {
-                    "VHDL resolution: stale lookup indexes for a stamped unit"
-                };
-            }
             for (const auto& reference : unit.recomputed) {
                 using Slot = vhdl::AnchoredSlot;
                 // A name whose selection is served by the compiler keeps
@@ -702,7 +701,14 @@ private:
                     || reference.slot
                         == Slot::declaration_attribute_designator_selected
                     || reference.slot == Slot::instance_generic_formal_selected
-                    || reference.slot == Slot::instance_port_formal_selected) {
+                    || reference.slot == Slot::instance_port_formal_selected
+                    || reference.slot == Slot::declaration_alias_target_selected
+                    || reference.slot == Slot::declaration_alias_target_overload
+                    || reference.slot
+                        == Slot::statement_procedure_conversion_selected
+                    || reference.slot
+                        == Slot::instance_generic_conversion_selected
+                    || reference.slot == Slot::instance_port_conversion_selected) {
                     continue;
                 }
                 if (reference.slot == Slot::statement_resolved_procedure) {
@@ -1523,15 +1529,17 @@ private:
         if (public_type->form == vhdl::TypeForm::protected_body) {
             body = public_type;
         } else {
-            for (const auto& stored : design_.vhdl_hir.types()) {
-                if (stored.form != vhdl::TypeForm::protected_body
-                    || lowered(stored.name) != lowered(public_type->name)) {
-                    continue;
+            // The protected bodies of this name, in table order (built once
+            // in run; the name folds as the scan it replaces did).
+            if (const auto named
+                = protected_bodies_by_name_.find(lowered(public_type->name));
+                named != protected_bodies_by_name_.end()) {
+                for (const auto* stored : named->second) {
+                    if (body != nullptr && body->id != stored->id) {
+                        return result;
+                    }
+                    body = stored;
                 }
-                if (body != nullptr && body->id != stored.id) {
-                    return result;
-                }
-                body = &stored;
             }
         }
         if (body == nullptr) {
@@ -3124,6 +3132,9 @@ private:
     std::unordered_map<std::uint32_t, const vhdl::Statement*>
         loop_parameters_;
     std::unordered_map<std::string, TypeId> physical_units_;
+    // Protected type bodies by lowered name, in table order (gate BD2 E1).
+    std::unordered_map<std::string, std::vector<const vhdl::TypeDefinition*>>
+        protected_bodies_by_name_;
     std::map<std::uint32_t, CompiledDesignResolver> resolvers_;
     std::unordered_map<std::string, vhdl::ProvidedType> provided_types_;
     std::unordered_map<std::string, vhdl::ProvidedType> denoted_types_;

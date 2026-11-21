@@ -971,6 +971,93 @@ struct Simulation::Impl {
 
     BuiltProject built;
 
+    // Lookup maps over the finished tables of `built` (gate BD2 E1): `built`
+    // does not change once the simulation owns it, so the maps are made on
+    // first use. Every list is in table order, the order the replaced scans
+    // visited, so first-match / unique-match / visit-all keep their meaning.
+    struct RunLookupMaps {
+        // Design processes by runtime_index.
+        std::unordered_map<std::uint32_t,
+            std::vector<const semantic::design::ProcessOccurrence*>>
+            processes_by_runtime_index;
+        // Instance occurrences by id and by hierarchical path text.
+        std::unordered_map<std::uint32_t,
+            std::vector<const semantic::design::InstanceOccurrence*>>
+            instances_by_id;
+        std::unordered_map<std::string_view,
+            std::vector<const semantic::design::InstanceOccurrence*>>
+            instances_by_path;
+        // SystemVerilog HIR units by id.
+        std::unordered_map<std::uint32_t,
+            std::vector<const semantic::sv::Unit*>> units_by_id;
+        // (scope, declaration) pairs of the declarations package units list.
+        std::unordered_set<std::uint64_t> package_declarations;
+        // The first class of each canonical identity.
+        std::unordered_map<std::string_view,
+            const semantic::sv::ClassDeclaration*> classes_by_identity;
+        // `unit.declaration` of the first library-package declaration with
+        // each UVM role.
+        std::map<support::UvmRole, std::string> uvm_package_variable_paths;
+        // The first SystemVerilog HIR unit of each (library, name).
+        std::map<std::pair<std::string_view, std::string_view>,
+            const semantic::sv::Unit*> units_by_library_name;
+        // The first covergroup declaration of each canonical identity (unit
+        // declarations, then class declarations) and the table position of
+        // the first covergroup instance of each runtime identity.
+        std::unordered_map<std::string_view,
+            const semantic::sv::CovergroupDeclaration*> covergroup_declarations;
+        std::unordered_map<std::string_view, std::size_t>
+            covergroup_instance_positions;
+        // The UVM helpers' view of the class specializations.
+        UvmSpecializationIndex uvm;
+        VpiUnitIdentityIndex vpi_units;
+        // The first class constraint of each canonical identity.
+        std::unordered_map<std::string_view,
+            const semantic::sv::ClassConstraint*> constraints_by_identity;
+        // The HIR types of each name.
+        std::unordered_map<std::string_view,
+            std::vector<const semantic::sv::TypeDefinition*>> types_by_name;
+        // Class specializations: the first of each specialization identity,
+        // all of each declaration identity, the first default one of each
+        // declaration identity, and the first with each UVM role.
+        std::unordered_map<std::string_view,
+            const semantic::sv::ClassSpecialization*> specialization_by_identity;
+        std::unordered_map<std::string_view,
+            std::vector<const semantic::sv::ClassSpecialization*>>
+            specializations_by_declaration;
+        std::unordered_map<std::string_view,
+            const semantic::sv::ClassSpecialization*>
+            default_specialization_by_declaration;
+        std::map<support::UvmRole, const semantic::sv::ClassSpecialization*>
+            specialization_by_role;
+    };
+    [[nodiscard]] const RunLookupMaps& run_lookup() const;
+    // The runtime coverage state's covergroup instances and option records by
+    // runtime identity (first of each), as positions. Current while the
+    // vectors keep their storage and size; reset by the writers that replace
+    // or merge into built.systemverilog_coverage (core merge, run-state
+    // restore).
+    struct CoverageRuntimeMaps {
+        const void* instances_data { };
+        std::size_t instances_size { };
+        const void* options_data { };
+        std::size_t options_size { };
+        std::unordered_map<std::string_view, std::size_t> instances;
+        std::unordered_map<std::string_view, std::size_t> options;
+    };
+    mutable std::optional<CoverageRuntimeMaps> coverage_maps;
+    [[nodiscard]] semantic::sv::CovergroupInstance* coverage_instance(
+        std::string_view runtime_identity);
+    [[nodiscard]] frontend::SystemVerilogCovergroupInstanceOptions*
+    coverage_options(std::string_view runtime_identity);
+    // The HIR covergroup declaration / instance with this identity, or null
+    // (the instance for writing: its table is mutated through the Hir).
+    [[nodiscard]] const semantic::sv::CovergroupDeclaration*
+    hir_covergroup_declaration(std::string_view identity) const;
+    [[nodiscard]] semantic::sv::CovergroupInstance*
+    hir_covergroup_instance(std::string_view identity);
+    mutable std::shared_ptr<const RunLookupMaps> run_lookup_maps;
+
     // The classes of loop-generate iterations a loaded design names: rebuilt
     // from their identities on first use (IEEE 1800-2017 27.4).
     mutable std::deque<semantic::sv::ClassSpecialization>

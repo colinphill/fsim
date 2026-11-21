@@ -853,6 +853,7 @@ void Simulation::Impl::register_save_sections()
                 return;
             }
             built.systemverilog_coverage = std::move(*loaded);
+            coverage_maps.reset();
         },
         .present = [this] {
             return !built.systemverilog_coverage.instances.empty();

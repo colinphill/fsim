@@ -63,12 +63,9 @@ public:
     std::vector<Issue> run()
     {
         const auto& hir = spec_.design().vhdl_hir;
-        const auto declarations = positions(
-            &UnitItems::declarations, hir.declarations().size());
-        const auto statements = positions(
-            &UnitItems::statements, hir.statements().size());
-        const auto expressions = positions(
-            &UnitItems::expressions, hir.expressions().size());
+        const auto declarations = positions(&UnitItems::declarations);
+        const auto statements = positions(&UnitItems::statements);
+        const auto expressions = positions(&UnitItems::expressions);
         for (const auto position : declarations) {
             const auto& declaration = hir.declarations()[position];
             if (declaration.callable && declaration.nested_scope
@@ -108,21 +105,16 @@ private:
     std::unordered_set<std::uint32_t> callable_scopes_;
     std::unordered_map<std::uint32_t, std::unordered_set<std::string>> declared_;
 
-    // The positions of the entity's and architecture's items, in HIR order;
-    // every position when the lookup indexes are stale (callers still
-    // check selected_scope).
+    // The positions of the entity's and architecture's items, in HIR order
+    // (callers still check selected_scope).
     [[nodiscard]] std::vector<std::uint32_t> positions(
-        std::vector<std::uint32_t> UnitItems::*member,
-        const std::size_t size) const
+        std::vector<std::uint32_t> UnitItems::*member) const
     {
         const auto& design = spec_.design();
         const auto* entity = design.vhdl_unit_items(entity_.id);
         const auto* architecture = design.vhdl_unit_items(architecture_.id);
         std::vector<std::uint32_t> result;
-        if (entity == nullptr || architecture == nullptr) {
-            result.resize(size);
-            std::iota(result.begin(), result.end(), 0U);
-        } else if (entity_.id == architecture_.id) {
+        if (entity_.id == architecture_.id) {
             result = entity->*member;
         } else {
             std::ranges::merge(entity->*member, architecture->*member,

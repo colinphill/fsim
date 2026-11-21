@@ -19,6 +19,52 @@
 namespace fsim::elaboration {
 namespace {
 
+    // Whether the formal part of an association denotes `declaration`
+    // (IEEE 1076-2019 6.5.7.1): the declaration stored by name analysis
+    // (Name::selected); an analyzed formal without one denotes no
+    // declaration. Only a formal of a unit without analysis is compared by
+    // its spelling.
+    bool compiled_vhdl_formal_denotes(
+        const semantic::vhdl::Name& formal,
+        const semantic::DeclarationId declaration,
+        const std::string_view declared_name)
+    {
+        if (formal.selected) {
+            return *formal.selected == declaration;
+        }
+        if (formal.analyzed
+            && formal.exemption == semantic::vhdl::AnalysisExemption::none) {
+            return false;
+        }
+        // BD2 E3/E6: non-analyzed units
+        return vhdl_configuration_detail::configuration_name_equal(
+            formal.spelling, declared_name);
+    }
+
+    // The declaration the actual of an association names, when it is a name
+    // analysis resolved.
+    std::optional<semantic::DeclarationId>
+    compiled_vhdl_association_actual_declaration(
+        const semantic::CompiledDesign& compiled,
+        const semantic::vhdl::Association& association)
+    {
+        if (association.kind != semantic::vhdl::AssociationKind::expression
+            || !association.expression) {
+            return std::nullopt;
+        }
+        const auto expression = compiled.find_expression(*association.expression);
+        if (!expression || expression->vhdl == nullptr
+            || expression->vhdl->kind
+                != semantic::vhdl::ExpressionKind::name
+            || !expression->vhdl->referenced_name
+            || !expression->vhdl->referenced_name->analyzed) {
+            // Not analyzed: a link-time selection is not authoritative;
+            // callers fall back to the actual's spelling (BD2 E3/E6).
+            return std::nullopt;
+        }
+        return expression->vhdl->referenced_name->selected;
+    }
+
     std::optional<std::string> compiled_vhdl_association_actual_name(
         const semantic::CompiledDesign& compiled,
         const semantic::vhdl::Association& association)
@@ -80,13 +126,21 @@ namespace {
             auto composed = mapped;
             const auto component_formal = compiled_vhdl_association_actual_name(
                 compiled, mapped);
+            const auto component_formal_id
+                = compiled_vhdl_association_actual_declaration(compiled, mapped);
             if (component_formal) {
                 bool substituted { };
                 for (std::size_t index = 0U; index < instance.size(); ++index) {
                     if (!instance[index].formal
-                        || !vhdl_configuration_detail::configuration_name_equal(
-                            instance[index].formal->spelling,
-                            *component_formal)) {
+                        || !(component_formal_id
+                                ? compiled_vhdl_formal_denotes(
+                                      *instance[index].formal,
+                                      *component_formal_id, *component_formal)
+                                : vhdl_configuration_detail::
+                                      configuration_name_equal(
+                                          // BD2 E3/E6: non-analyzed units
+                                          instance[index].formal->spelling,
+                                          *component_formal))) {
                         continue;
                     }
                     composed.kind = instance[index].kind;
@@ -104,10 +158,13 @@ namespace {
                                 = compiled.find_declaration(declaration_id);
                             return declaration
                                 && declaration->vhdl != nullptr
-                                && vhdl_configuration_detail::
-                                    configuration_name_equal(
-                                        declaration->vhdl->name,
-                                        *component_formal);
+                                && (component_formal_id
+                                    ? declaration_id == *component_formal_id
+                                    // BD2 E3/E6: non-analyzed units
+                                    : vhdl_configuration_detail::
+                                          configuration_name_equal(
+                                              declaration->vhdl->name,
+                                              *component_formal));
                         });
                     const auto index = formal == component_formals.end()
                         ? component_formals.size()
@@ -484,10 +541,9 @@ HierarchyBuilder::materialize_compiled_vhdl_component_port_defaults(
             record.port_map,
             [&](const semantic::vhdl::Association& association) {
                 return association.formal
-                    && vhdl_configuration_detail::
-                        configuration_name_equal(
-                            association.formal->spelling,
-                            component_formal->vhdl->name);
+                    && compiled_vhdl_formal_denotes(*association.formal,
+                        component->component->ports[index],
+                        component_formal->vhdl->name);
             });
         const auto* explicit_actual
             = named_actual != record.port_map.end()
@@ -641,7 +697,14 @@ HierarchyBuilder::collect_visible_compiled_vhdl_components(
                         ? effective_library(
                               parts[parts.size() - 2U], owner.library)
                         : std::string_view { owner.library };
-                    for (const auto& candidate : compiled_->vhdl_units()) {
+                    // BD2 E1 R2: superset by name ignoring case, old
+                    // predicate unchanged, table order.
+                    const auto candidate_units = compiled_->vhdl_units();
+                    for (const auto candidate_position :
+                        compiled_->vhdl_units_named_ignoring_case(
+                            parts.back())) {
+                        const auto& candidate
+                            = candidate_units[candidate_position];
                         if (candidate.kind
                                 != semantic::vhdl::UnitKind::context
                             || !library_equal(
@@ -675,7 +738,16 @@ HierarchyBuilder::collect_visible_compiled_vhdl_components(
     // regions, and a directly visible one hides use-visible package
     // components (IEEE 1076-2008 12.3, 12.4). Lower ranks are nearer.
     std::vector<std::size_t> ranks;
-    for (const auto& declaration : compiled_->vhdl_hir.declarations()) {
+    // BD2 E1 R2: the declarations that can match `simple_target` (a superset
+    // under 15.4), in table order; the old predicate is applied unchanged.
+    for (const auto declaration_id :
+        compiled_->vhdl_declarations_named(simple_target)) {
+        const auto* declaration_record
+            = compiled_->vhdl_hir.find_declaration(declaration_id);
+        if (declaration_record == nullptr) {
+            continue;
+        }
+        const auto& declaration = *declaration_record;
         if (!declaration.component
             || !name_equal(declaration.name, simple_target)) {
             continue;
@@ -684,9 +756,8 @@ HierarchyBuilder::collect_visible_compiled_vhdl_components(
         if (scope == nullptr) {
             continue;
         }
-        const auto unit
-            = std::ranges::find(units, scope->unit, &semantic::Unit::id);
-        if (unit == units.end()) {
+        const auto* unit = semantic::find_by_id(units, scope->unit);
+        if (unit == nullptr) {
             continue;
         }
         const auto owner_unit = compiled_->find_unit(unit->id);
@@ -809,9 +880,8 @@ HierarchyBuilder::prepare_compiled_vhdl_component_associations(
                 target_formals, [&](const auto formal_id) {
                     const auto formal = compiled_->find_declaration(formal_id);
                     return formal && formal->vhdl != nullptr
-                        && vhdl_configuration_detail::
-                            configuration_name_equal(
-                                formal->vhdl->name, name.spelling);
+                        && compiled_vhdl_formal_denotes(
+                            name, formal_id, formal->vhdl->name);
                 });
         };
         // Default binding pairs each local with the entity formal of the
@@ -860,10 +930,9 @@ HierarchyBuilder::prepare_compiled_vhdl_component_associations(
                         const auto formal
                             = compiled_->find_declaration(formal_id);
                         return formal && formal->vhdl != nullptr
-                            && vhdl_configuration_detail::
-                                configuration_name_equal(
-                                    formal->vhdl->name,
-                                    association.formal->spelling);
+                            && compiled_vhdl_formal_denotes(
+                                *association.formal, formal_id,
+                                formal->vhdl->name);
                     });
                 if (found != component_formals.end()) {
                     index = static_cast<std::size_t>(
@@ -996,8 +1065,8 @@ HierarchyBuilder::compiled_vhdl_component_port_signals(
         const auto named = std::ranges::find_if(record.port_map,
             [&](const semantic::vhdl::Association& association) {
                 return association.formal
-                    && vhdl_configuration_detail::configuration_name_equal(
-                        association.formal->spelling, port->vhdl->name);
+                    && compiled_vhdl_formal_denotes(*association.formal,
+                        ports[index], port->vhdl->name);
             });
         const auto* const association = named != record.port_map.end()
             ? &*named
@@ -1078,7 +1147,17 @@ bool HierarchyBuilder::check_compiled_vhdl_instance_formals(
             // conversion of one (`f(x)`): one of its identifiers names it.
             const std::string_view spelling = association.formal->spelling;
             bool local { };
-            for (std::size_t begin { }; begin < spelling.size() && !local;) {
+            if (association.formal->analyzed && association.formal->selected) {
+                // The declaration name analysis stored for the formal.
+                const auto stored = *association.formal->selected;
+                local = std::ranges::find(locals, stored) != locals.end();
+            }
+            // BD2 E3/E6: non-analyzed units (a formal without an analysis
+            // result is read by its spelling; a selection the link-time
+            // resolution left there is not the formal's).
+            for (std::size_t begin { };
+                 !association.formal->analyzed && begin < spelling.size()
+                 && !local;) {
                 const auto is_part = [&](const char c) {
                     return std::isalnum(static_cast<unsigned char>(c)) != 0
                         || c == '_' || c == '\\';

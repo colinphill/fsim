@@ -131,9 +131,11 @@ using vhdl::AnchorSpace;
     return describe(unit_identity(unit));
 }
 
-void ensure_lookup_indexes(CompiledDesign& design, const UnitId probe)
+// The design's own lookup indexes are made current before a stamp reads
+// them, so the stamp does not work on a retired stale copy.
+void ensure_lookup_indexes(CompiledDesign& design)
 {
-    if (design.vhdl_unit_items(probe) == nullptr) {
+    if (!design.lookup_indexes_current()) {
         design.refresh_lookup_indexes();
     }
 }
@@ -141,14 +143,7 @@ void ensure_lookup_indexes(CompiledDesign& design, const UnitId probe)
 [[nodiscard]] const CompiledVhdlUnitItems& unit_items(
     const CompiledDesign& design, const vhdl::Unit& unit)
 {
-    const auto* items = design.vhdl_unit_items(unit.id);
-    if (items == nullptr) {
-        throw std::logic_error {
-            "VHDL analysis anchors: stale lookup indexes for unit "
-            + describe(unit)
-        };
-    }
-    return *items;
+    return *design.vhdl_unit_items(unit.id);
 }
 
 // The digest of the items an anchor indexes: the number and order of the
@@ -327,7 +322,12 @@ struct UnitStamp {
         || slot == AnchoredSlot::process_sensitivity_selected
         || slot == AnchoredSlot::declaration_attribute_designator_selected
         || slot == AnchoredSlot::instance_generic_formal_selected
-        || slot == AnchoredSlot::instance_port_formal_selected;
+        || slot == AnchoredSlot::instance_port_formal_selected
+        || slot == AnchoredSlot::declaration_alias_target_selected
+        || slot == AnchoredSlot::declaration_alias_target_overload
+        || slot == AnchoredSlot::statement_procedure_conversion_selected
+        || slot == AnchoredSlot::instance_generic_conversion_selected
+        || slot == AnchoredSlot::instance_port_conversion_selected;
 }
 
 // The unit items (by ordinal) an anchored slot's item indexes.
@@ -339,14 +339,19 @@ struct UnitStamp {
     case AnchoredSlot::statement_procedure_selected:
     case AnchoredSlot::statement_procedure_overload:
     case AnchoredSlot::statement_sensitivity_selected:
+    case AnchoredSlot::statement_procedure_conversion_selected:
         return items.statements;
     case AnchoredSlot::process_sensitivity_selected:
         return items.processes;
     case AnchoredSlot::instance_generic_formal_selected:
     case AnchoredSlot::instance_port_formal_selected:
+    case AnchoredSlot::instance_generic_conversion_selected:
+    case AnchoredSlot::instance_port_conversion_selected:
         return items.instances;
     case AnchoredSlot::declaration_subtype_mark_selected:
     case AnchoredSlot::declaration_attribute_designator_selected:
+    case AnchoredSlot::declaration_alias_target_selected:
+    case AnchoredSlot::declaration_alias_target_overload:
         return items.declarations;
     case AnchoredSlot::type_subtype_mark_selected:
     case AnchoredSlot::type_index_subtype_selected:
@@ -383,6 +388,15 @@ using NameKey = std::tuple<std::uint8_t, std::uint32_t, std::uint32_t>;
         return { 5U, position, part };
     case AnchoredSlot::instance_port_formal_selected:
         return { 6U, position, part };
+    case AnchoredSlot::declaration_alias_target_selected:
+    case AnchoredSlot::declaration_alias_target_overload:
+        return { 7U, position, 0U };
+    case AnchoredSlot::statement_procedure_conversion_selected:
+        return { 8U, position, part };
+    case AnchoredSlot::instance_generic_conversion_selected:
+        return { 9U, position, part };
+    case AnchoredSlot::instance_port_conversion_selected:
+        return { 10U, position, part };
     default:
         return { 4U, position, 0U };
     }
@@ -552,6 +566,14 @@ using NameKey = std::tuple<std::uint8_t, std::uint32_t, std::uint32_t>;
         names(statement.procedure, item,
             AnchoredSlot::statement_procedure_selected,
             AnchoredSlot::statement_procedure_overload);
+        for (std::uint32_t entry { }; entry < statement.procedure_arguments.size();
+            ++entry) {
+            const auto& conversion = statement.procedure_arguments[entry].conversion;
+            if (conversion && conversion->analyzed && conversion->selected) {
+                add(AnchoredSlot::statement_procedure_conversion_selected, item,
+                    targets.declaration(*conversion->selected, unit.id), entry);
+            }
+        }
         for (std::uint32_t entry { }; entry < statement.sensitivities.size();
             ++entry) {
             const auto& name = statement.sensitivities[entry].name;
@@ -588,6 +610,18 @@ using NameKey = std::tuple<std::uint8_t, std::uint32_t, std::uint32_t>;
         };
         formals(instance.generic_map, AnchoredSlot::instance_generic_formal_selected);
         formals(instance.port_map, AnchoredSlot::instance_port_formal_selected);
+        const auto conversions = [&](const std::vector<vhdl::Association>& map,
+                                     const AnchoredSlot slot) {
+            for (std::uint32_t entry { }; entry < map.size(); ++entry) {
+                const auto& conversion = map[entry].conversion;
+                if (conversion && conversion->analyzed && conversion->selected) {
+                    add(slot, item,
+                        targets.declaration(*conversion->selected, unit.id), entry);
+                }
+            }
+        };
+        conversions(instance.generic_map, AnchoredSlot::instance_generic_conversion_selected);
+        conversions(instance.port_map, AnchoredSlot::instance_port_conversion_selected);
     }
     for (std::uint32_t item { }; item < items.declarations.size(); ++item) {
         const auto& declaration = declarations.at(items.declarations[item]);
@@ -597,6 +631,12 @@ using NameKey = std::tuple<std::uint8_t, std::uint32_t, std::uint32_t>;
             add(AnchoredSlot::declaration_attribute_designator_selected, item,
                 targets.declaration(
                     *declaration.attribute->designator->selected, unit.id));
+        }
+        // An alias's target (6.6): object and subprogram aliases alike.
+        if (declaration.alias_target) {
+            names(*declaration.alias_target, item,
+                AnchoredSlot::declaration_alias_target_selected,
+                AnchoredSlot::declaration_alias_target_overload);
         }
     }
     return stamp;
@@ -729,7 +769,8 @@ void rebind_name(vhdl::Name& name, const AnchorWrite& write)
 {
     const auto id = DeclarationId::from_index(write.target);
     if (write.slot == AnchoredSlot::expression_name_selected
-        || write.slot == AnchoredSlot::statement_procedure_selected) {
+        || write.slot == AnchoredSlot::statement_procedure_selected
+        || write.slot == AnchoredSlot::declaration_alias_target_selected) {
         name.selected = id;
         return;
     }
@@ -777,6 +818,16 @@ void rebind_name(vhdl::Name& name, const AnchorWrite& write)
         return "generic map formal.selected";
     case AnchoredSlot::instance_port_formal_selected:
         return "port map formal.selected";
+    case AnchoredSlot::declaration_alias_target_selected:
+        return "alias_target.selected";
+    case AnchoredSlot::declaration_alias_target_overload:
+        return "alias_target.overloads";
+    case AnchoredSlot::statement_procedure_conversion_selected:
+        return "procedure association conversion.selected";
+    case AnchoredSlot::instance_generic_conversion_selected:
+        return "generic map conversion.selected";
+    case AnchoredSlot::instance_port_conversion_selected:
+        return "port map conversion.selected";
     }
     return "?";
 }
@@ -1056,6 +1107,12 @@ void stamp_vhdl_analysis(
     const auto& units = design.vhdl_hir.units();
     // A unit compiled without its primary unit or a unit it uses is not
     // analyzed completely: it stays unstamped, and links resolve it.
+    // BD2 E1 R1: analysis_context_present asks the design's primary-unit
+    // index; it is made current once, before the loop, not retired per call.
+    ensure_lookup_indexes(design);
+    // BD2 E1 R1: one pass over the units per stamp (the source filter needs
+    // find_unit's identity check to agree with this table, which it does not
+    // always do), not a lookup per unit.
     const auto primary_units = primary_unit_keys(design);
     for (std::size_t position { }; position < units.size(); ++position) {
         const auto& unit = units[position];
@@ -1072,7 +1129,7 @@ void stamp_vhdl_analysis(
     if (positions.empty()) {
         return;
     }
-    ensure_lookup_indexes(design, units[positions.front()].id);
+    ensure_lookup_indexes(design);
     std::vector<UnitStamp> stamps;
     stamps.reserve(positions.size());
     {
@@ -1165,7 +1222,7 @@ std::string rebind_vhdl_declaration_anchors(
     if (anchored == units.end()) {
         return { };
     }
-    ensure_lookup_indexes(design, anchored->id);
+    ensure_lookup_indexes(design);
     const UnitDirectory directory { design };
     std::unordered_map<std::uint32_t, std::string> digests;
     std::vector<AnchorWrite> writes;
@@ -1344,6 +1401,22 @@ std::string rebind_vhdl_declaration_anchors(
             if (write.part < map.size()) {
                 name = &map[write.part].formal;
             }
+        } else if (write.slot == AnchoredSlot::instance_generic_conversion_selected
+            || write.slot == AnchoredSlot::instance_port_conversion_selected) {
+            auto& map = write.slot == AnchoredSlot::instance_port_conversion_selected
+                ? instances.at(write.position).port_map
+                : instances.at(write.position).generic_map;
+            if (write.part < map.size()) {
+                name = &map[write.part].conversion;
+            }
+        } else if (write.slot == AnchoredSlot::statement_procedure_conversion_selected) {
+            auto& arguments = statements.at(write.position).procedure_arguments;
+            if (write.part < arguments.size()) {
+                name = &arguments[write.part].conversion;
+            }
+        } else if (write.slot == AnchoredSlot::declaration_alias_target_selected
+            || write.slot == AnchoredSlot::declaration_alias_target_overload) {
+            name = &declarations.at(write.position).alias_target;
         } else if (auto& attribute = declarations.at(write.position).attribute) {
             name = &attribute->designator;
         }
@@ -1420,8 +1493,16 @@ std::string rebind_vhdl_declaration_anchors(
         case AnchoredSlot::declaration_attribute_designator_selected:
         case AnchoredSlot::instance_generic_formal_selected:
         case AnchoredSlot::instance_port_formal_selected:
+        case AnchoredSlot::statement_procedure_conversion_selected:
+        case AnchoredSlot::instance_generic_conversion_selected:
+        case AnchoredSlot::instance_port_conversion_selected:
             anchored_name(write).selected
                 = DeclarationId::from_index(write.target);
+            named.insert(name_key(write.slot, write.position, write.part));
+            break;
+        case AnchoredSlot::declaration_alias_target_selected:
+        case AnchoredSlot::declaration_alias_target_overload:
+            rebind_name(anchored_name(write), write);
             named.insert(name_key(write.slot, write.position, write.part));
             break;
         }
@@ -1443,6 +1524,10 @@ std::string rebind_vhdl_declaration_anchors(
                 : kind == 3U ? AnchoredSlot::process_sensitivity_selected
                 : kind == 5U ? AnchoredSlot::instance_generic_formal_selected
                 : kind == 6U ? AnchoredSlot::instance_port_formal_selected
+                : kind == 7U ? AnchoredSlot::declaration_alias_target_selected
+                : kind == 8U ? AnchoredSlot::statement_procedure_conversion_selected
+                : kind == 9U ? AnchoredSlot::instance_generic_conversion_selected
+                : kind == 10U ? AnchoredSlot::instance_port_conversion_selected
                              : AnchoredSlot::declaration_attribute_designator_selected;
             anchored_name({ slot, position, 0U, part }).analyzed = true;
         }

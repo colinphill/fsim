@@ -23,6 +23,34 @@
 #include <utility>
 
 namespace fsim::app::application_detail {
+
+// Lookup maps over the class specializations (gate BD2 E1). The specializations
+// are fixed once the executor is made; every list is in table order (the order
+// the replaced scans visited), so first-match and visit-all keep their meaning.
+struct ClassHirSpecializationMaps {
+    // First specialization of each specialization identity.
+    std::unordered_map<std::string_view,
+        const semantic::sv::ClassSpecialization*> by_identity;
+    // The specializations of each declaration identity, table order.
+    std::unordered_map<std::string_view,
+        std::vector<const semantic::sv::ClassSpecialization*>>
+        by_declaration_identity;
+    // The first default specialization of each declaration identity.
+    std::unordered_map<std::string_view,
+        const semantic::sv::ClassSpecialization*> default_by_declaration;
+    // Every property / method of each canonical identity, table order
+    // (specialization, then member).
+    std::unordered_map<std::string_view,
+        std::vector<const semantic::sv::SpecializedClassProperty*>>
+        properties_by_identity;
+    std::unordered_map<std::uint32_t,
+        std::vector<const semantic::sv::SpecializedClassProperty*>>
+        properties_by_declaration;
+    std::unordered_map<std::string_view,
+        std::vector<const semantic::sv::SpecializedClassMethod*>>
+        methods_by_identity;
+};
+
 namespace {
 
 constexpr std::size_t maximum_literal_width = 16U * 1024U * 1024U;
@@ -207,32 +235,48 @@ constexpr std::size_t maximum_literal_width = 16U * 1024U * 1024U;
 
 [[nodiscard]] const semantic::sv::SpecializedClassProperty*
 static_class_property(
-    const std::span<const semantic::sv::ClassSpecialization> specializations,
+    const ClassHirSpecializationMaps& index,
     const std::string_view identity,
     const std::optional<semantic::DeclarationId> declaration_id)
 {
     if (identity.empty() && !declaration_id)
         return nullptr;
 
+    // The candidates are the properties of the identity (or, without one, of
+    // the declaration), in table order; the old filters apply unchanged.
+    const std::vector<const semantic::sv::SpecializedClassProperty*>* pool {
+        nullptr
+    };
+    if (!identity.empty()) {
+        const auto found = index.properties_by_identity.find(identity);
+        if (found != index.properties_by_identity.end())
+            pool = &found->second;
+    } else {
+        const auto found
+            = index.properties_by_declaration.find(declaration_id->value());
+        if (found != index.properties_by_declaration.end())
+            pool = &found->second;
+    }
+    if (pool == nullptr)
+        return nullptr;
     const semantic::sv::SpecializedClassProperty* selected { };
-    for (const auto& specialization : specializations) {
-        for (const auto& candidate : specialization.properties) {
-            if (!candidate.static_storage
-                || (declaration_id
-                    && candidate.declaration != *declaration_id)
-                || (!identity.empty()
-                    && candidate.canonical_identity != identity)) {
-                continue;
-            }
-            if (selected != nullptr
-                && (selected->declaration != candidate.declaration
-                    || selected->canonical_identity
-                        != candidate.canonical_identity
-                    || selected->type != candidate.type)) {
-                return nullptr;
-            }
-            selected = &candidate;
+    for (const auto* candidate_pointer : *pool) {
+        const auto& candidate = *candidate_pointer;
+        if (!candidate.static_storage
+            || (declaration_id
+                && candidate.declaration != *declaration_id)
+            || (!identity.empty()
+                && candidate.canonical_identity != identity)) {
+            continue;
         }
+        if (selected != nullptr
+            && (selected->declaration != candidate.declaration
+                || selected->canonical_identity
+                    != candidate.canonical_identity
+                || selected->type != candidate.type)) {
+            return nullptr;
+        }
+        selected = &candidate;
     }
     return selected;
 }
@@ -241,7 +285,7 @@ static_class_property(
 // or null.
 [[nodiscard]] const semantic::sv::SpecializedClassProperty*
 static_string_property(
-    const std::span<const semantic::sv::ClassSpecialization> specializations,
+    const ClassHirSpecializationMaps& specializations,
     const semantic::sv::Expression& expression)
 {
     constexpr auto marker = support::ExpressionMarker::sv_static_property;
@@ -625,22 +669,50 @@ void SystemVerilogClassHirExecution::set_runtime_services(
     write_static_property_ = std::move(static_property_write);
 }
 
+const ClassHirSpecializationMaps&
+SystemVerilogClassHirExecution::specialization_index() const
+{
+    if (specialization_index_)
+        return *specialization_index_;
+    auto index = std::make_shared<ClassHirSpecializationMaps>();
+    for (const auto& specialization : specializations_) {
+        index->by_identity.try_emplace(
+            specialization.specialization_identity, &specialization);
+        index->by_declaration_identity[specialization.declaration_identity]
+            .push_back(&specialization);
+        if (specialization.default_specialization) {
+            index->default_by_declaration.try_emplace(
+                specialization.declaration_identity, &specialization);
+        }
+        for (const auto& property : specialization.properties) {
+            index->properties_by_identity[property.canonical_identity]
+                .push_back(&property);
+            index->properties_by_declaration[property.declaration.value()]
+                .push_back(&property);
+        }
+        for (const auto& method : specialization.methods) {
+            index->methods_by_identity[method.canonical_identity]
+                .push_back(&method);
+        }
+    }
+    specialization_index_ = std::move(index);
+    return *specialization_index_;
+}
+
 const semantic::sv::ClassSpecialization*
 SystemVerilogClassHirExecution::specialization(
     const std::string_view identity) const noexcept
 {
-    const auto found = std::ranges::find(
-        specializations_, identity,
-        &semantic::sv::ClassSpecialization::specialization_identity);
-    if (found != specializations_.end())
-        return &*found;
+    const auto& index = specialization_index();
+    const auto found = index.by_identity.find(identity);
+    if (found != index.by_identity.end())
+        return found->second;
     const semantic::sv::ClassSpecialization* selected { };
-    for (const auto& candidate : specializations_) {
-        if (candidate.declaration_identity != identity)
-            continue;
-        if (selected != nullptr)
+    if (const auto same = index.by_declaration_identity.find(identity);
+        same != index.by_declaration_identity.end()) {
+        if (same->second.size() > 1U)
             return nullptr;
-        selected = &candidate;
+        selected = same->second.front();
     }
     if (selected == nullptr && generated_specialization_) {
         // Making the class may fail; a lookup that cannot make it finds
@@ -723,7 +795,7 @@ SystemVerilogClassHirExecution::static_property_selection(
         ? selection.referenced_name->selected
         : std::nullopt;
     const auto* shared = static_class_property(
-        specializations_, identity, declaration_id);
+        specialization_index(), identity, declaration_id);
     // A property whose type reads the class's parameters differs between
     // specializations; the class that declares it owns its identity.
     std::string_view owner;
@@ -1284,14 +1356,14 @@ SystemVerilogClassHirExecution::handle_container_target(
     const auto identity = marker_payload(container, marker);
     // Only a property some class declares as an array of handles is one;
     // a receiver is read only then.
-    const bool declared = std::ranges::any_of(specializations_,
-        [&](const semantic::sv::ClassSpecialization& candidate) {
-            return std::ranges::any_of(candidate.properties,
-                [&](const semantic::sv::SpecializedClassProperty& property) {
-                    return property.canonical_identity == identity
-                        && handle_container_type(property.type);
-                });
-        });
+    const auto& declared_properties
+        = specialization_index().properties_by_identity;
+    const auto declared_found = declared_properties.find(identity);
+    const bool declared = declared_found != declared_properties.end()
+        && std::ranges::any_of(declared_found->second,
+            [&](const semantic::sv::SpecializedClassProperty* property) {
+                return handle_container_type(property->type);
+            });
     if (identity.empty() || !declared)
         return std::nullopt;
     HandleContainerTarget result;
@@ -2245,18 +2317,18 @@ const semantic::sv::Expression*
 SystemVerilogClassHirExecution::expression(
     const semantic::ExpressionId id) const noexcept
 {
-    const auto found = std::ranges::find(
-        hir_.expressions(), id, &semantic::sv::Expression::id);
-    return found == hir_.expressions().end() ? nullptr : &*found;
+    // The table's own records only; the Hir also answers interned constants,
+    // which this lookup never found.
+    if (id.value() >= semantic::sv::interned_constant_base)
+        return nullptr;
+    return hir_.find_expression(id);
 }
 
 const semantic::sv::Statement*
 SystemVerilogClassHirExecution::statement(
     const semantic::StatementId id) const noexcept
 {
-    const auto found = std::ranges::find(
-        hir_.statements(), id, &semantic::sv::Statement::id);
-    return found == hir_.statements().end() ? nullptr : &*found;
+    return hir_.find_statement(id);
 }
 
 const semantic::sv::SpecializedClassProperty*
@@ -2304,11 +2376,32 @@ SystemVerilogClassHirExecution::instance_property(
 const SystemVerilogClassHirExecution::HirLookupIndex&
 SystemVerilogClassHirExecution::hir_index() const
 {
-    if (hir_index_ && hir_index_->revision == hir_.revision()) {
+    const auto& unit_records = hir_.units();
+    const auto& class_records = hir_.classes();
+    const auto& declaration_records = hir_.declarations();
+    const auto& type_records = hir_.types();
+    if (hir_index_ && hir_index_->structure_generation
+            == hir_.structure_generation()
+        && hir_index_->units_data == unit_records.data()
+        && hir_index_->classes_data == class_records.data()
+        && hir_index_->declarations_data == declaration_records.data()
+        && hir_index_->types_data == type_records.data()
+        && hir_index_->units_size == unit_records.size()
+        && hir_index_->classes_size == class_records.size()
+        && hir_index_->declarations_size == declaration_records.size()
+        && hir_index_->types_size == type_records.size()) {
         return *hir_index_;
     }
     auto& index = hir_index_.emplace();
-    index.revision = hir_.revision();
+    index.structure_generation = hir_.structure_generation();
+    index.units_data = unit_records.data();
+    index.classes_data = class_records.data();
+    index.declarations_data = declaration_records.data();
+    index.types_data = type_records.data();
+    index.units_size = unit_records.size();
+    index.classes_size = class_records.size();
+    index.declarations_size = declaration_records.size();
+    index.types_size = type_records.size();
     for (const auto& unit : hir_.units()) {
         if (unit.kind == semantic::sv::UnitKind::package) {
             index.package_scopes.insert(unit.scope.value());
@@ -2934,14 +3027,11 @@ SystemVerilogClassHirExecution::static_call(
 {
     // The class declaring the method, the same in every specialization.
     std::string_view owner;
-    for (const auto& specialization : specializations_) {
-        const auto found = std::ranges::find(specialization.methods,
-            canonical_identity,
-            &semantic::sv::SpecializedClassMethod::canonical_identity);
-        if (found != specialization.methods.end()) {
-            owner = found->owner_identity;
-            break;
-        }
+    {
+        const auto& methods = specialization_index().methods_by_identity;
+        const auto found = methods.find(canonical_identity);
+        if (found != methods.end())
+            owner = found->second.front()->owner_identity;
     }
     StaticCall result;
     if (owner.empty())
@@ -2957,13 +3047,10 @@ SystemVerilogClassHirExecution::static_call(
         result.specialization = ancestor_specialization(
             running_specialization(handle), owner);
         if (result.specialization.empty()) {
-            const auto found = std::ranges::find_if(specializations_,
-                [&](const semantic::sv::ClassSpecialization& candidate) {
-                    return candidate.default_specialization
-                        && candidate.declaration_identity == owner;
-                });
-            if (found != specializations_.end())
-                result.specialization = found->specialization_identity;
+            const auto& defaults = specialization_index().default_by_declaration;
+            const auto found = defaults.find(owner);
+            if (found != defaults.end())
+                result.specialization = found->second->specialization_identity;
         }
     }
     const auto* method = result.specialization.empty()
@@ -3142,7 +3229,7 @@ SystemVerilogClassHirExecution::evaluate_string(
     // running method names (IEEE 1800-2023 8.25.1).
     if (value != nullptr && read_static_property_value_) {
         if (const auto* property
-            = static_string_property(specializations_, *value)) {
+            = static_string_property(specialization_index(), *value)) {
             const auto stored = read_static_property_value_(
                 property->canonical_identity,
                 static_member_specialization(
@@ -3974,7 +4061,7 @@ SystemVerilogClassHirExecution::evaluate_class_array_query(
                     ? static_container_property_marker
                     : static_property_marker);
             const auto* property = static_class_property(
-                specializations_, identity,
+                specialization_index(), identity,
                 source->referenced_name
                     ? source->referenced_name->selected
                     : std::nullopt);
@@ -7191,7 +7278,7 @@ SystemVerilogClassHirExecution::evaluate_packed(
             || selected_expression->marker
                 == support::ExpressionMarker::sv_static_property) {
             const auto* property = static_class_property(
-                specializations_, marker_payload(*selected_expression,
+                specialization_index(), marker_payload(*selected_expression,
                     support::ExpressionMarker::sv_static_property),
                 selected_expression->referenced_name
                     ? selected_expression->referenced_name->selected
@@ -7203,7 +7290,7 @@ SystemVerilogClassHirExecution::evaluate_packed(
             = support::ExpressionMarker::sv_static_container_property;
         if (selected_expression->marker == static_container_marker) {
             const auto* property = static_class_property(
-                specializations_, marker_payload(
+                specialization_index(), marker_payload(
                     *selected_expression, static_container_marker),
                 selected_expression->referenced_name
                     ? selected_expression->referenced_name->selected
@@ -7248,10 +7335,12 @@ SystemVerilogClassHirExecution::evaluate_packed(
             } else {
                 std::optional<semantic::sv::TypeReference> result_type;
                 std::size_t result_width { };
-                for (const auto& specialization : specializations_) {
-                    for (const auto& method : specialization.methods) {
-                        if (method.canonical_identity != identity
-                            || method.static_method
+                const auto& methods = specialization_index().methods_by_identity;
+                if (const auto listed = methods.find(identity);
+                    listed != methods.end()) {
+                    for (const auto* method_pointer : listed->second) {
+                        const auto& method = *method_pointer;
+                        if (method.static_method
                             || method.kind
                                 != semantic::sv::ClassMethodKind::function
                             || !method.return_type) {
@@ -7649,7 +7738,7 @@ SystemVerilogClassHirExecution::evaluate_packed(
             return property != nullptr && is_string(property->type)
                 && static_cast<bool>(read_string_property_);
         }
-        if (static_string_property(specializations_, *operand) != nullptr)
+        if (static_string_property(specialization_index(), *operand) != nullptr)
             return static_cast<bool>(read_static_property_value_);
         if (operand->kind == ExpressionKind::call
             && operand->referenced_name
@@ -7683,10 +7772,11 @@ SystemVerilogClassHirExecution::evaluate_packed(
                 : operand->marker == base_method_marker
                 ? base_method_marker : method_marker);
         bool found { };
-        for (const auto& specialization : specializations_) {
-            for (const auto& method : specialization.methods) {
-                if (method.canonical_identity != identity)
-                    continue;
+        const auto& methods = specialization_index().methods_by_identity;
+        if (const auto listed = methods.find(identity);
+            listed != methods.end()) {
+            for (const auto* method_pointer : listed->second) {
+                const auto& method = *method_pointer;
                 if (method.kind != semantic::sv::ClassMethodKind::function
                     || method.static_method != static_call
                     || !method.defined
@@ -8876,7 +8966,7 @@ SystemVerilogClassHirExecution::execute(
                     == semantic::sv::ExpressionKind::class_static_property
                 || value->marker == static_property_marker) {
                 const auto* property = static_class_property(
-                    specializations_,
+                    specialization_index(),
                     marker_payload(*value, static_property_marker),
                     value->referenced_name
                         ? value->referenced_name->selected
@@ -8888,7 +8978,7 @@ SystemVerilogClassHirExecution::execute(
                 = support::ExpressionMarker::sv_static_container_property;
             if (value->marker == static_container_marker) {
                 const auto* property = static_class_property(
-                    specializations_,
+                    specialization_index(),
                     marker_payload(*value, static_container_marker),
                     value->referenced_name
                         ? value->referenced_name->selected
@@ -9114,7 +9204,7 @@ SystemVerilogClassHirExecution::execute(
             // A static string property of the specialization the selection
             // or the running method names (IEEE 1800-2023 8.25.1).
             if (const auto* property
-                = static_string_property(specializations_, *target);
+                = static_string_property(specialization_index(), *target);
                 property != nullptr && write_static_string_property_) {
                 const auto text = evaluate_string(
                     *item->value, string_environment, handle);
@@ -10559,13 +10649,12 @@ bool SystemVerilogClassHirExecution::is_string_expression(
     if (value->kind == ExpressionKind::class_static_property
         || value->marker == static_property_marker) {
         const auto identity = marker_payload(*value, static_property_marker);
-        for (const auto& specialization : specializations_) {
-            const auto found = std::ranges::find(
-                specialization.properties, identity,
-                &semantic::sv::SpecializedClassProperty::canonical_identity);
-            if (found != specialization.properties.end()) {
-                return found->static_storage && is_string(found->type);
-            }
+        const auto& properties
+            = specialization_index().properties_by_identity;
+        if (const auto listed = properties.find(identity);
+            listed != properties.end()) {
+            const auto& first = *listed->second.front();
+            return first.static_storage && is_string(first.type);
         }
         return false;
     }
@@ -10589,14 +10678,13 @@ bool SystemVerilogClassHirExecution::is_string_expression(
                 ? base_method_marker
                 : method_marker);
         bool found { };
-        for (const auto& specialization : specializations_) {
-            for (const auto& candidate : specialization.methods) {
-                if (candidate.canonical_identity != identity) {
-                    continue;
-                }
+        const auto& methods = specialization_index().methods_by_identity;
+        if (const auto listed = methods.find(identity);
+            listed != methods.end()) {
+            for (const auto* candidate : listed->second) {
                 found = true;
-                if (!candidate.return_type
-                    || !is_string(*candidate.return_type)) {
+                if (!candidate->return_type
+                    || !is_string(*candidate->return_type)) {
                     return false;
                 }
             }

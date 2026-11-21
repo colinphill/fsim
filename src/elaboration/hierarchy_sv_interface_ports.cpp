@@ -247,12 +247,13 @@ bool HierarchyBuilder::forward_compiled_systemverilog_interface_port(
         // handle and may be mistaken for a modport of `root`.
         const auto source_prefix = source_path + ".";
         std::vector<std::string> nested_interfaces;
-        for (const auto& [nested_path, nested_handle]
-            : systemverilog_interface_handles_) {
-            (void)nested_handle;
-            if (nested_path.starts_with(source_prefix)) {
-                nested_interfaces.push_back(nested_path);
-            }
+        // BD2 E1 R2c: the handle keys under `source_prefix` from the map's
+        // ordered key index (ascending; the old walk was in hash order, and
+        // the copies below do not depend on the order, see the report).
+        for (const auto* const nested_path :
+            systemverilog_interface_handles_.paths_with_prefix(
+                source_prefix)) {
+            nested_interfaces.push_back(*nested_path);
         }
         record_forwarded_interface();
         const auto target_prefix
@@ -293,11 +294,10 @@ bool HierarchyBuilder::forward_compiled_systemverilog_interface_port(
         }
         std::vector<std::pair<std::string, SignalId>> members;
         const auto& prefix = source_prefix;
-        for (const auto& [name, signal_id] : design_.signal_by_name_) {
-            if (name.starts_with(prefix)) {
+        design_.signal_by_name_.for_each_with_prefix(prefix,
+            [&](const std::string& name, const SignalId signal_id) {
                 members.emplace_back(name.substr(prefix.size()), signal_id);
-            }
-        }
+            });
         for (const auto& [member, signal_id] : members) {
             const auto local_name = formal.name + "." + member;
             const auto qualified_name = child_path + "." + local_name;
@@ -312,13 +312,12 @@ bool HierarchyBuilder::forward_compiled_systemverilog_interface_port(
             std::vector<std::pair<std::string,
                 typename std::decay_t<decltype(objects)>::mapped_type>>
                 forwarded;
-            for (const auto& [name, object] : objects) {
-                if (name.starts_with(prefix)) {
+            objects.for_each_with_prefix(prefix,
+                [&](const std::string& name, const auto& object) {
                     forwarded.emplace_back(child_path + "." + formal.name
                             + "." + name.substr(prefix.size()),
                         object);
-                }
-            }
+                });
             for (auto& [name, object] : forwarded) {
                 objects.insert_or_assign(std::move(name), object);
             }

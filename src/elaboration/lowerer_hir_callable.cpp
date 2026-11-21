@@ -2670,25 +2670,131 @@ bool Lowerer::lower_hir_container_copy_out(
 
 namespace {
 
+// BD2 E1 R1: the first class (table order) whose canonical identity is
+// `canonical_identity`, from the design's class index.
+const semantic::sv::ClassDeclaration* hir_class_with_canonical_identity(
+    const semantic::CompiledDesign& design,
+    const std::string_view canonical_identity)
+{
+    const auto positions
+        = design.systemverilog_classes_with_identity(canonical_identity);
+    return positions.empty()
+        ? nullptr
+        : &design.systemverilog_hir.classes()[positions.front()];
+}
+
+// BD2 E1 R1: the first class (table order) whose
+// class_declaration_identity is `identity`; `forward_too` false skips forward
+// declarations. `canonical_too` also accepts a class whose canonical
+// identity is `identity` whatever its alternative.
+const semantic::sv::ClassDeclaration* hir_class_with_declaration_identity(
+    const semantic::CompiledDesign& design, const std::string_view identity,
+    const bool forward_too, const bool canonical_too = false)
+{
+    // Hub indexes (exact): classes by declaration identity, and with
+    // canonical_too also by canonical identity; the first in table order
+    // that passes the forward filter.
+    const auto& classes = design.systemverilog_hir.classes();
+    std::optional<std::uint32_t> best;
+    const auto consider = [&](const std::span<const std::uint32_t> positions) {
+        for (const auto position : positions) {
+            if (best && position >= *best) {
+                return;
+            }
+            if (forward_too || !classes[position].forward_declaration) {
+                best = position;
+                return;
+            }
+        }
+    };
+    consider(design.systemverilog_classes_with_declaration_identity(identity));
+    if (canonical_too) {
+        consider(design.systemverilog_classes_with_identity(identity));
+    }
+    return best ? &classes[*best] : nullptr;
+}
+
+// BD2 E1 R1b: whether `predicate` holds for some class (table order, each
+// class once) that lists the member `declaration` among its methods or
+// properties, from the hub's holder index (exact: no identity assumption).
+template <typename Predicate>
+bool hir_any_class_holding_member(const semantic::CompiledDesign& design,
+    const semantic::DeclarationId declaration, Predicate&& predicate)
+{
+    const auto& classes = design.systemverilog_hir.classes();
+    std::optional<std::uint32_t> previous;
+    for (const auto& holder :
+        design.systemverilog_classes_holding_member(declaration)) {
+        if (previous && *previous == holder.class_position) {
+            continue;
+        }
+        previous = holder.class_position;
+        if (predicate(classes[holder.class_position])) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// BD2 E1 R1b: the first holder (table order) of `declaration` that is a method
+// (`method` true) or a property (false), or none.
+std::optional<semantic::CompiledSystemVerilogClassMember>
+hir_first_member_holder(const semantic::CompiledDesign& design,
+    const semantic::DeclarationId declaration, const bool method)
+{
+    for (const auto& holder :
+        design.systemverilog_classes_holding_member(declaration)) {
+        if (holder.method == method) {
+            return holder;
+        }
+    }
+    return std::nullopt;
+}
+
+// BD2 E1 R1: the SystemVerilog unit with id `id`, from the design's unit
+// index, or null.
+const semantic::sv::Unit* hir_unit_by_id(
+    const semantic::CompiledDesign& design, const semantic::UnitId id)
+{
+    const auto view = design.find_unit(id);
+    return view ? view->systemverilog : nullptr;
+}
+
+// BD2 E1 R1: the SystemVerilog declarations of `scope`, in table order.
+std::span<const semantic::DeclarationId> hir_declarations_in_scope(
+    const semantic::CompiledDesign& design, const semantic::ScopeId scope)
+{
+    const auto found = design.systemverilog_declarations_in_scope(scope);
+    return found ? *found : std::span<const semantic::DeclarationId> { };
+}
+
+// BD2 E1 R1: the first class (table order) with UVM role `role`, from the
+// design's role index; forward declarations are skipped unless `forward_too`.
+const semantic::sv::ClassDeclaration* hir_class_with_role(
+    const semantic::CompiledDesign& design, const support::UvmRole role,
+    const bool forward_too)
+{
+    const auto& classes = design.systemverilog_hir.classes();
+    for (const auto position : design.systemverilog_classes_with_role(role)) {
+        if (forward_too || !classes[position].forward_declaration) {
+            return &classes[position];
+        }
+    }
+    return nullptr;
+}
+
 // The identity of the class that declares method or property
 // `declaration`.
 std::optional<std::string> hir_method_owner_identity(
     const semantic::CompiledDesign& design,
     const semantic::DeclarationId declaration)
 {
-    for (const auto& candidate : design.systemverilog_hir.classes()) {
-        if (std::ranges::any_of(candidate.methods,
-                [&](const semantic::sv::ClassMethod& method) {
-                    return method.declaration == declaration;
-                })
-            || std::ranges::any_of(candidate.properties,
-                [&](const semantic::sv::ClassProperty& property) {
-                    return property.declaration == declaration;
-                })) {
-            return semantic::sv::class_declaration_identity(candidate);
-        }
+    const auto member = design.systemverilog_class_member(declaration);
+    if (!member) {
+        return std::nullopt;
     }
-    return std::nullopt;
+    return semantic::sv::class_declaration_identity(
+        design.systemverilog_hir.classes()[member->class_position]);
 }
 
 } // namespace
@@ -2724,8 +2830,9 @@ Lowerer::hir_class_property_profile(
         }
         const auto frame
             = hir_callable_frames_[*active_hir_callable_].declaration;
-        return std::ranges::any_of(
-            specialized_hir_unit_->design().systemverilog_hir.classes(),
+        // BD2 E1 R1b: the classes holding `frame`, from the holder index.
+        return hir_any_class_holding_member(
+            specialized_hir_unit_->design(), frame,
             [&](const semantic::sv::ClassDeclaration& owner) {
                 return std::ranges::any_of(owner.methods,
                     [&](const semantic::sv::ClassMethod& method) {
@@ -3086,21 +3193,22 @@ Lowerer::hir_class_property_profile(
         if (!selected->type.names_type()) {
             return false;
         }
-        for (const auto& candidate :
-            specialized_hir_unit_->design().systemverilog_hir.classes()) {
-            if (std::ranges::find(candidate.properties,
-                    selected->canonical_identity,
-                    &semantic::sv::ClassProperty::canonical_identity)
-                == candidate.properties.end()) {
-                continue;
-            }
-            return std::ranges::any_of(candidate.parameters,
-                [&](const semantic::sv::ClassParameter& parameter) {
-                    return parameter.type_parameter
-                        && parameter.name == selected->type.target.spelling;
-                });
+        // BD2 E1 R1b: the first class (table order) with a property of the
+        // selected canonical identity, from the identity index.
+        const auto& property_design = specialized_hir_unit_->design();
+        const auto holders
+            = property_design.systemverilog_class_properties_with_identity(
+                selected->canonical_identity);
+        if (holders.empty()) {
+            return false;
         }
-        return false;
+        const auto& candidate = property_design.systemverilog_hir
+                                    .classes()[holders.front().class_position];
+        return std::ranges::any_of(candidate.parameters,
+            [&](const semantic::sv::ClassParameter& parameter) {
+                return parameter.type_parameter
+                    && parameter.name == selected->type.target.spelling;
+            });
     };
     // Inside a method frame that binds the property's type parameter to a
     // class handle, the shared body reads the handle.
@@ -3159,11 +3267,9 @@ std::optional<std::size_t> Lowerer::hir_class_property_specialized_width(
             handle.class_identity + "::")) {
         return std::nullopt;
     }
-    const auto& classes
-        = specialized_hir_unit_->design().systemverilog_hir.classes();
-    const auto owner = std::ranges::find(classes, handle.class_identity,
-        &semantic::sv::ClassDeclaration::canonical_identity);
-    if (owner == classes.end()) {
+    const auto owner = hir_class_with_canonical_identity(
+        specialized_hir_unit_->design(), handle.class_identity);
+    if (owner == nullptr) {
         return std::nullopt;
     }
     // Associate the actuals with the class parameters by name or position.
@@ -3778,10 +3884,11 @@ std::optional<SignalId> Lowerer::hir_named_signal(
     if (const auto dot = name.find('.');
         language_ == frontend::Language::Vhdl2008 && dot != std::string::npos
         && specialized_hir_unit_ != nullptr) {
-        const auto& units = specialized_hir_unit_->design().vhdl_hir.units();
-        const auto unit = std::ranges::find(units,
-            specialized_hir_unit_->unit(), &semantic::vhdl::Unit::id);
-        if (unit != units.end()
+        // BD2 E1 R1: the unit by id, from the design's unit index.
+        const auto unit_view = specialized_hir_unit_->design().find_unit(
+            specialized_hir_unit_->unit());
+        const auto* const unit = unit_view ? unit_view->vhdl : nullptr;
+        if (unit != nullptr
             && unit->kind == semantic::vhdl::UnitKind::architecture
             && equal_ignoring_ascii_case(
                 std::string_view { name }.substr(0U, dot), unit->name)) {
@@ -4123,13 +4230,14 @@ Lowerer::hir_inline_constraints(
             }
             const auto method
                 = hir_callable_frames_[*active_hir_callable_].declaration;
-            for (const auto& declaration :
-                specialized_hir_unit_->design().systemverilog_hir.classes()) {
-                if (std::ranges::find(declaration.methods, method,
-                        &semantic::sv::ClassMethod::declaration)
-                    != declaration.methods.end()) {
-                    return declaration.canonical_identity;
-                }
+            // BD2 E1 R1b: the first class holding the method, from the holder
+            // index.
+            const auto& method_design = specialized_hir_unit_->design();
+            const auto member
+                = hir_first_member_holder(method_design, method, true);
+            if (member) {
+                return method_design.systemverilog_hir
+                    .classes()[member->class_position].canonical_identity;
             }
             return { };
         }
@@ -4160,13 +4268,13 @@ Lowerer::hir_inline_constraints(
     const auto class_member = [&](std::string_view owner,
                                   const std::string_view name)
         -> const semantic::sv::ClassProperty* {
-        const auto& classes
-            = specialized_hir_unit_->design().systemverilog_hir.classes();
+        const auto& member_design = specialized_hir_unit_->design();
+        const auto& classes = member_design.systemverilog_hir.classes();
         for (std::size_t steps = 0; !owner.empty() && steps <= classes.size();
              ++steps) {
-            const auto declaration = std::ranges::find(classes, owner,
-                &semantic::sv::ClassDeclaration::canonical_identity);
-            if (declaration == classes.end()) {
+            const auto* const declaration
+                = hir_class_with_canonical_identity(member_design, owner);
+            if (declaration == nullptr) {
                 return nullptr;
             }
             const auto property = std::ranges::find(declaration->properties,
@@ -5227,8 +5335,8 @@ Lowerer::hir_hierarchical_handle_declaration(
         }
         return std::nullopt;
     };
-    const auto& hir = specialized_hir_unit_->design().systemverilog_hir;
-    const auto& scopes = specialized_hir_unit_->design().semantics.scopes();
+    const auto& hir_design = specialized_hir_unit_->design();
+    const auto& scopes = hir_design.semantics.scopes();
     const auto base_name = [](const std::string_view name) {
         return name.substr(0U, name.find('['));
     };
@@ -5251,14 +5359,25 @@ Lowerer::hir_hierarchical_handle_declaration(
         if (!owner_unit) {
             continue;
         }
-        const auto unit = std::ranges::find(
-            hir.units(), *owner_unit, &semantic::sv::Unit::id);
-        if (unit == hir.units().end()) {
+        // BD2 E1 R1: the unit by id, from the design's unit index.
+        const auto unit_view = hir_design.find_unit(*owner_unit);
+        const auto* const unit
+            = unit_view ? unit_view->systemverilog : nullptr;
+        if (unit == nullptr) {
             continue;
         }
         const auto between = std::span { components }.subspan(
             length, components.size() - 1U - length);
-        for (const auto& candidate : hir.declarations()) {
+        // BD2 E1 R1: the declarations named `leaf`, in table order, from the
+        // design's name index.
+        for (const auto candidate_id :
+            hir_design.systemverilog_declarations_named(leaf)) {
+            const auto* const candidate_record
+                = hir_design.systemverilog_hir.find_declaration(candidate_id);
+            if (candidate_record == nullptr) {
+                continue;
+            }
+            const auto& candidate = *candidate_record;
             if (candidate.name != leaf || !candidate.type
                 || !candidate.scope.valid()
                 || candidate.scope.value() >= scopes.size()) {
@@ -5512,14 +5631,7 @@ std::optional<std::uint32_t> Lowerer::hir_scoped_class_owner(
     const auto class_declaration = [&](const std::uint32_t specialization)
         -> const semantic::sv::ClassDeclaration* {
         const auto identity = index.at(specialization).declaration_identity;
-        for (const auto& candidate : design.systemverilog_hir.classes()) {
-            if (!candidate.forward_declaration
-                && semantic::sv::class_declaration_identity(candidate)
-                    == identity) {
-                return &candidate;
-            }
-        }
-        return nullptr;
+        return hir_class_with_declaration_identity(design, identity, false);
     };
     // Each middle name is a typedef or nested class of the class so far,
     // seen in that class's specialization.
@@ -6228,8 +6340,6 @@ Lowerer::hir_class_task_profile(
                            .class_specialization));
         if (!selected_declaration && !class_method
             && identity.find_first_of(".:$") == std::string_view::npos) {
-            const auto& units
-                = specialized_hir_unit_->design().systemverilog_hir.units();
             for (auto ancestor = hierarchy_; !selected_declaration;) {
                 const auto dot = ancestor.rfind('.');
                 if (dot == std::string::npos) {
@@ -6240,9 +6350,9 @@ Lowerer::hir_class_task_profile(
                 if (found == nullptr || !found->source_unit) {
                     continue;
                 }
-                const auto unit = std::ranges::find(units,
-                    *found->source_unit, &semantic::sv::Unit::id);
-                if (unit == units.end()) {
+                const auto* const unit = hir_unit_by_id(
+                    specialized_hir_unit_->design(), *found->source_unit);
+                if (unit == nullptr) {
                     continue;
                 }
                 for (const bool function : { false, true }) {
@@ -6575,22 +6685,22 @@ Lowerer::bind_hir_class_actuals(
         // handle holds a handle (IEEE 1800-2017 8.25); the method body is
         // shared by every specialization.
         const auto class_type_parameter = [&] {
-            for (const auto& candidate :
-                specialized_hir_unit_->design().systemverilog_hir.classes()) {
-                if (!std::ranges::any_of(candidate.methods,
-                        [&](const semantic::sv::ClassMethod& method) {
-                            return method.declaration == callable_declaration;
-                        })) {
-                    continue;
-                }
-                return std::ranges::any_of(candidate.parameters,
-                    [&](const semantic::sv::ClassParameter& parameter) {
-                        return parameter.type_parameter
-                            && parameter.name
-                                == formal_record.type->target.spelling;
-                    });
+            // BD2 E1 R1b: the first class holding the method, from the holder
+            // index.
+            const auto& parameter_design = specialized_hir_unit_->design();
+            const auto member = hir_first_member_holder(
+                parameter_design, callable_declaration, true);
+            if (!member) {
+                return false;
             }
-            return false;
+            return std::ranges::any_of(
+                parameter_design.systemverilog_hir
+                    .classes()[member->class_position].parameters,
+                [&](const semantic::sv::ClassParameter& parameter) {
+                    return parameter.type_parameter
+                        && parameter.name
+                            == formal_record.type->target.spelling;
+                });
         };
         if (formal_record.type->class_identity.empty()
             && formal_record.type->names_type()
@@ -6788,16 +6898,18 @@ void Lowerer::rollback_hir_lowering(
 bool Lowerer::hir_class_function_declaration(
     const semantic::DeclarationId declaration) const
 {
-    for (const auto& candidate :
-        specialized_hir_unit_->design().systemverilog_hir.classes()) {
-        for (const auto& method : candidate.methods) {
-            if (method.declaration == declaration) {
-                return method.kind == semantic::sv::ClassMethodKind::function
-                    && method.name != "new";
-            }
-        }
+    // BD2 E1 R1b: the first method declared by `declaration`, from the holder
+    // index.
+    const auto& design = specialized_hir_unit_->design();
+    const auto member = hir_first_member_holder(design, declaration, true);
+    if (!member) {
+        return false;
     }
-    return false;
+    const auto& method = design.systemverilog_hir
+                             .classes()[member->class_position]
+                             .methods[member->member_position];
+    return method.kind == semantic::sv::ClassMethodKind::function
+        && method.name != "new";
 }
 
 bool Lowerer::hir_class_function_interpreted(
@@ -6846,15 +6958,13 @@ bool Lowerer::hir_uvm_method_runs_in_host(
     // B.2.1) are answered from the run's registry, as the library's own
     // are: the class's type wrapper, whatever the body.
     {
-        const auto& classes = design.systemverilog_hir.classes();
-        const auto library = std::ranges::find_if(classes,
-            [](const semantic::sv::ClassDeclaration& candidate) {
-                return !candidate.forward_declaration
-                    && candidate.uvm_role == support::UvmRole::object;
-            });
+        // BD2 E1 R1: the library class and the declaring class come from the
+        // role and member indexes.
+        const auto* const library
+            = hir_class_with_role(design, support::UvmRole::object, false);
         const auto library_method = [&](const support::UvmRole role)
             -> const semantic::sv::ClassMethod* {
-            if (library == classes.end()) {
+            if (library == nullptr) {
                 return nullptr;
             }
             const auto found = std::ranges::find(library->methods, role,
@@ -6873,31 +6983,54 @@ bool Lowerer::hir_uvm_method_runs_in_host(
                 })) {
             host = true;
         }
-        for (const auto& candidate : classes) {
-            for (const auto& method : candidate.methods) {
-                if (method.declaration == declaration && method.static_method
-                    && library_get_type != nullptr
-                    && method.name == library_get_type->name) {
-                    host = true;
-                }
-            }
+        if (library_get_type != nullptr
+            && hir_any_class_holding_member(design, declaration,
+                [&](const semantic::sv::ClassDeclaration& candidate) {
+                    return std::ranges::any_of(candidate.methods,
+                        [&](const semantic::sv::ClassMethod& method) {
+                            return method.declaration == declaration
+                                && method.static_method
+                                && method.name == library_get_type->name;
+                        });
+                })) {
+            host = true;
         }
     }
     if (!host && record && record->systemverilog != nullptr
         && record->systemverilog->nested_scope) {
         const auto callable_scope = *record->systemverilog->nested_scope;
-        for (const auto& source_expression :
-            design.systemverilog_hir.expressions()) {
-            const auto expression = specialized_hir_unit_->find_expression(
-                source_expression.id);
+        // BD2 E1 R1c: the expressions of the callable's scope and the scopes
+        // nested in it, from the per-scope expression index, collected and
+        // sorted into table order so the profile memos and the early exit
+        // run in the old order.
+        std::vector<std::uint32_t> positions;
+        std::vector<semantic::ScopeId> pending { callable_scope };
+        while (!pending.empty()) {
+            const auto scope = pending.back();
+            pending.pop_back();
+            for (const auto position :
+                design.systemverilog_expressions_in_scope(scope)) {
+                positions.push_back(position);
+            }
+            for (const auto child : design.scope_children(scope)) {
+                pending.push_back(child);
+            }
+        }
+        std::ranges::sort(positions);
+        for (const auto position : positions) {
+            const auto source_id
+                = design.systemverilog_hir.expressions()[position].id;
+            const auto expression
+                = specialized_hir_unit_->find_expression(source_id);
             if (!expression || expression->systemverilog == nullptr
                 || !semantic::scope_within(design.semantics,
                     expression->systemverilog->scope, callable_scope)) {
                 continue;
             }
-            const auto called = hir_class_method_profile(
-                source_expression.id, callable_scope);
-            if (called && called->static_method && called->receiver == std::nullopt
+            const auto called
+                = hir_class_method_profile(source_id, callable_scope);
+            if (called && called->static_method
+                && called->receiver == std::nullopt
                 && hir_uvm_library_identity(called->identity)
                 && !called->identity.starts_with('@')) {
                 host = true;
@@ -6913,12 +7046,10 @@ bool Lowerer::hir_uvm_library_identity(const std::string_view identity) const
 {
     if (identity.starts_with("@uvm-")) {
         if (!hir_uvm_library_declared_) {
-            const auto& classes
-                = specialized_hir_unit_->design().systemverilog_hir.classes();
-            hir_uvm_library_declared_ = std::ranges::any_of(classes,
-                [](const semantic::sv::ClassDeclaration& item) {
-                    return item.uvm_role == support::UvmRole::object;
-                });
+            hir_uvm_library_declared_
+                = hir_class_with_role(specialized_hir_unit_->design(),
+                      support::UvmRole::object, true)
+                != nullptr;
         }
         return *hir_uvm_library_declared_;
     }
@@ -6928,18 +7059,10 @@ bool Lowerer::hir_uvm_library_identity(const std::string_view identity) const
 const semantic::sv::ClassDeclaration* Lowerer::hir_uvm_role_class(
     const std::string_view identity) const
 {
-    const auto& classes
-        = specialized_hir_unit_->design().systemverilog_hir.classes();
     const auto find = [&](const std::string_view name)
         -> const semantic::sv::ClassDeclaration* {
-        const auto found = std::ranges::find_if(classes,
-            [&](const semantic::sv::ClassDeclaration& candidate) {
-                return !candidate.forward_declaration
-                    && (candidate.canonical_identity == name
-                        || semantic::sv::class_declaration_identity(candidate)
-                            == name);
-            });
-        return found == classes.end() ? nullptr : &*found;
+        return hir_class_with_declaration_identity(
+            specialized_hir_unit_->design(), name, false, true);
     };
     if (const auto* found = find(identity)) {
         return found;
@@ -7048,8 +7171,6 @@ bool Lowerer::hir_class_derives_from_uvm(
 {
     // A class extending the UVM library relies on the runtime's UVM
     // services (factory, phases, reporting) for its methods.
-    const auto& classes
-        = specialized_hir_unit_->design().systemverilog_hir.classes();
     std::set<std::string_view> visited;
     for (auto current = identity; !current.empty();) {
         if (hir_uvm_library_identity(current)) {
@@ -7058,9 +7179,9 @@ bool Lowerer::hir_class_derives_from_uvm(
         if (!visited.insert(current).second) {
             return false;
         }
-        const auto found = std::ranges::find(classes, current,
-            &semantic::sv::ClassDeclaration::canonical_identity);
-        if (found == classes.end()) {
+        const auto* const found = hir_class_with_canonical_identity(
+            specialized_hir_unit_->design(), current);
+        if (found == nullptr) {
             return false;
         }
         current = found->base_declaration_identity;
@@ -7072,18 +7193,10 @@ const semantic::sv::ClassDeclaration*
 Lowerer::hir_lowerable_constructor_class(const std::string_view identity,
     const std::optional<std::uint32_t> specialization) const
 {
-    const auto& classes
-        = specialized_hir_unit_->design().systemverilog_hir.classes();
     const auto find_class = [&](const std::string_view name)
         -> const semantic::sv::ClassDeclaration* {
-        const auto found = std::ranges::find_if(classes,
-            [&](const semantic::sv::ClassDeclaration& candidate) {
-                return !candidate.forward_declaration
-                    && (candidate.canonical_identity == name
-                        || semantic::sv::class_declaration_identity(candidate)
-                            == name);
-            });
-        return found == classes.end() ? nullptr : &*found;
+        return hir_class_with_declaration_identity(
+            specialized_hir_unit_->design(), name, false, true);
     };
     const auto* const selected = find_class(identity);
     // The simulation's UVM services build an object of a UVM library object
@@ -7159,16 +7272,8 @@ Lowerer::hir_construction_step_class(const std::string_view identity,
     if (!hir_uvm_native_class(identity)) {
         return hir_lowerable_constructor_class(identity, specialization);
     }
-    const auto& classes
-        = specialized_hir_unit_->design().systemverilog_hir.classes();
-    const auto found = std::ranges::find_if(classes,
-        [&](const semantic::sv::ClassDeclaration& candidate) {
-            return !candidate.forward_declaration
-                && (candidate.canonical_identity == identity
-                    || semantic::sv::class_declaration_identity(candidate)
-                        == identity);
-        });
-    return found == classes.end() ? nullptr : &*found;
+    return hir_class_with_declaration_identity(
+        specialized_hir_unit_->design(), identity, false, true);
 }
 
 bool Lowerer::hir_uvm_native_class(const std::string_view identity) const
@@ -7342,8 +7447,7 @@ std::optional<RegisterId> Lowerer::lower_hir_uvm_lowered_create(
     // Every class the create may make whose constructor chain lowers: the
     // specializations of the named class and of the classes extending it,
     // or for the run's test every component class.
-    const auto& classes
-        = specialized_hir_unit_->design().systemverilog_hir.classes();
+    const auto& create_design = specialized_hir_unit_->design();
     // A factory override makes the create return an object of a class
     // derived from the named one (IEEE 1800.2-2020 8.3.1.4.1): the named
     // class and every class extending it.
@@ -7351,15 +7455,10 @@ std::optional<RegisterId> Lowerer::lower_hir_uvm_lowered_create(
         std::set<std::string_view> visited;
         for (auto current = identity; !current.empty()
              && visited.insert(current).second;) {
-            const auto found = std::ranges::find_if(classes,
-                [&](const semantic::sv::ClassDeclaration& candidate) {
-                    return !candidate.forward_declaration
-                        && (candidate.canonical_identity == current
-                            || semantic::sv::class_declaration_identity(
-                                   candidate)
-                                == current);
-                });
-            if (found == classes.end()) {
+            // BD2 E1 R1: from the class index.
+            const auto* const found = hir_class_with_declaration_identity(
+                create_design, current, false, true);
+            if (found == nullptr) {
                 return false;
             }
             if (semantic::sv::class_declaration_identity(*found)
@@ -7385,13 +7484,9 @@ std::optional<RegisterId> Lowerer::lower_hir_uvm_lowered_create(
         const std::string identity {
             class_specializations().at(id).declaration_identity
         };
-        const auto declaration = std::ranges::find_if(classes,
-            [&](const semantic::sv::ClassDeclaration& candidate) {
-                return !candidate.forward_declaration
-                    && semantic::sv::class_declaration_identity(candidate)
-                        == identity;
-            });
-        if (declaration == classes.end() || declaration->virtual_class
+        const auto* const declaration = hir_class_with_declaration_identity(
+            create_design, identity, false);
+        if (declaration == nullptr || declaration->virtual_class
             || !hir_class_derives_from_uvm(declaration->canonical_identity)) {
             continue;
         }
@@ -7634,13 +7729,32 @@ bool Lowerer::hir_design_uses_uvm_library() const
     if (specialized_hir_unit_ == nullptr) {
         return false;
     }
-    const auto& classes
-        = specialized_hir_unit_->design().systemverilog_hir.classes();
-    return std::ranges::any_of(classes,
-        [&](const semantic::sv::ClassDeclaration& candidate) {
-            return !candidate.forward_declaration
-                && hir_uvm_library_identity(candidate.canonical_identity);
-        });
+    // BD2 E1 R1b: the old rule is "some non-forward class whose canonical
+    // identity has a library role", the role being that of the first
+    // non-forward class matching the identity (hir_uvm_role_class). A class
+    // identity is an identifier path (never empty, never `@`-prefixed), so
+    // that first class is the class itself exactly when the identity index
+    // names it first; the candidates are the non-forward classes of the
+    // library roles (role index), checked with that rule.
+    const auto& design = specialized_hir_unit_->design();
+    const auto& classes = design.systemverilog_hir.classes();
+    for (unsigned role = 1U; role <= 255U; ++role) {
+        for (const auto position : design.systemverilog_classes_with_role(
+                 static_cast<support::UvmRole>(role))) {
+            const auto& candidate = classes[position];
+            if (candidate.forward_declaration
+                || candidate.canonical_identity.empty()
+                || candidate.canonical_identity.starts_with('@')) {
+                continue;
+            }
+            if (hir_class_with_declaration_identity(design,
+                    candidate.canonical_identity, false, true)
+                == &candidate) {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 std::optional<Process> Lowerer::lower_uvm_api_process(
@@ -7649,10 +7763,9 @@ std::optional<Process> Lowerer::lower_uvm_api_process(
     if (specialized_hir_unit_ == nullptr) {
         return std::nullopt;
     }
-    const auto& units = specialized_hir_unit_->design().systemverilog_hir.units();
-    const auto unit = std::ranges::find(units, specialized_hir_unit_->unit(),
-        &semantic::sv::Unit::id);
-    if (unit == units.end()) {
+    const auto* const unit = hir_unit_by_id(
+        specialized_hir_unit_->design(), specialized_hir_unit_->unit());
+    if (unit == nullptr) {
         return std::nullopt;
     }
     HirProcessDescription description;
@@ -7764,13 +7877,9 @@ bool Lowerer::lower_uvm_api_dispatch()
         return false;
     }
     const auto& design = specialized_hir_unit_->design();
-    const auto& classes = design.systemverilog_hir.classes();
     // A design with no uvm_component has no phase to dispatch.
-    const auto library = std::ranges::find_if(classes,
-        [&](const semantic::sv::ClassDeclaration& candidate) {
-            return !candidate.forward_declaration
-                && candidate.uvm_role == support::UvmRole::component;
-        });
+    const auto* const library
+        = hir_class_with_role(design, support::UvmRole::component, false);
     class_functions_lowered_ = true;
     const auto host_query = [&](const std::string& identity,
                                 const std::size_t width) {
@@ -7797,7 +7906,7 @@ bool Lowerer::lower_uvm_api_dispatch()
     const auto receiver = host_query("@uvm-api-receiver", 64U);
     const auto phase = host_query("@uvm-api-phase", 64U);
     bool lowered { true };
-    for (std::size_t index {}; library != classes.end() && lowered
+    for (std::size_t index {}; library != nullptr && lowered
          && index < support::uvm_api_function_methods.size(); ++index) {
         const auto method = std::ranges::find(library->methods,
             support::uvm_api_function_methods[index],
@@ -7890,7 +7999,6 @@ bool Lowerer::lower_uvm_pending_chains(
 {
     using namespace runtime::simir;
     const auto& design = specialized_hir_unit_->design();
-    const auto& classes = design.systemverilog_hir.classes();
     struct Candidate {
         std::uint32_t id { };
         const semantic::sv::ClassDeclaration* lowerable { };
@@ -7907,13 +8015,9 @@ bool Lowerer::lower_uvm_pending_chains(
             || hir_uvm_library_identity(item.declaration_identity)) {
             continue;
         }
-        const auto declaration = std::ranges::find_if(classes,
-            [&](const semantic::sv::ClassDeclaration& candidate) {
-                return !candidate.forward_declaration
-                    && semantic::sv::class_declaration_identity(candidate)
-                        == item.declaration_identity;
-            });
-        if (declaration == classes.end() || declaration->virtual_class
+        const auto* const declaration = hir_class_with_declaration_identity(
+            design, item.declaration_identity, false);
+        if (declaration == nullptr || declaration->virtual_class
             || !hir_class_derives_from_uvm(declaration->canonical_identity)) {
             continue;
         }
@@ -8052,14 +8156,9 @@ std::optional<RegisterId> Lowerer::lower_uvm_clone(const RegisterId receiver)
         { 0U, 0U }, { } });
     // copy() calls do_copy of the copy with the original as its argument
     // (IEEE 1800.2-2020 5.3.7).
-    const auto& classes
-        = specialized_hir_unit_->design().systemverilog_hir.classes();
-    const auto library = std::ranges::find_if(classes,
-        [&](const semantic::sv::ClassDeclaration& candidate) {
-            return !candidate.forward_declaration
-                && candidate.uvm_role == support::UvmRole::object;
-        });
-    if (library != classes.end()) {
+    const auto* const library = hir_class_with_role(
+        specialized_hir_unit_->design(), support::UvmRole::object, false);
+    if (library != nullptr) {
         const auto method = std::ranges::find(library->methods,
             support::UvmRole::object_do_copy, &semantic::sv::ClassMethod::uvm_role);
         if (method != library->methods.end() && method->virtual_method
@@ -8618,23 +8717,32 @@ bool class_method_reads_enclosing_unit_parameter(
     }
     const auto& design = specialization.design();
     const semantic::sv::ClassDeclaration* owner = nullptr;
-    for (const auto& candidate : design.systemverilog_hir.classes()) {
-        const bool exact_owner = std::ranges::any_of(
-            candidate.methods, [&](const auto& candidate_method) {
-                return candidate_method.declaration == method_declaration
-                    && candidate_method.owner_identity
-                        == semantic::sv::class_declaration_identity(
-                            candidate);
-            });
-        if (!exact_owner) {
-            continue;
-        }
-        if (owner != nullptr
-            && semantic::sv::class_declaration_identity(*owner)
-                != semantic::sv::class_declaration_identity(candidate)) {
-            return true;
-        }
-        owner = &candidate;
+    // BD2 E1 R1b: the classes holding the method, in table order, from the
+    // holder index.
+    bool ambiguous_owner { };
+    hir_any_class_holding_member(design, method_declaration,
+        [&](const semantic::sv::ClassDeclaration& candidate) {
+            const bool exact_owner = std::ranges::any_of(
+                candidate.methods, [&](const auto& candidate_method) {
+                    return candidate_method.declaration == method_declaration
+                        && candidate_method.owner_identity
+                            == semantic::sv::class_declaration_identity(
+                                candidate);
+                });
+            if (!exact_owner) {
+                return false;
+            }
+            if (owner != nullptr
+                && semantic::sv::class_declaration_identity(*owner)
+                    != semantic::sv::class_declaration_identity(candidate)) {
+                ambiguous_owner = true;
+                return true;
+            }
+            owner = &candidate;
+            return false;
+        });
+    if (ambiguous_owner) {
+        return true;
     }
     if (owner == nullptr || !owner->scope.valid()) {
         return false;
@@ -8642,86 +8750,104 @@ bool class_method_reads_enclosing_unit_parameter(
 
     const auto& scopes = design.semantics.scopes();
     const auto find_scope = [&](const semantic::ScopeId id) {
-        return std::ranges::find(scopes, id, &semantic::Scope::id);
+        return design.find_scope(id);
     };
-    const auto class_scope = find_scope(owner->scope);
-    if (class_scope == scopes.end()) {
+    const auto* const class_scope = find_scope(owner->scope);
+    if (class_scope == nullptr) {
         return false;
     }
     std::vector<semantic::ScopeId> owner_ancestor_scopes;
     auto current = class_scope->parent;
     for (std::size_t depth { }; current && depth < scopes.size(); ++depth) {
-        const auto ancestor = find_scope(*current);
-        if (ancestor == scopes.end()) {
+        const auto* const ancestor = find_scope(*current);
+        if (ancestor == nullptr) {
             return false;
         }
         owner_ancestor_scopes.push_back(ancestor->id);
         current = ancestor->parent;
     }
-    const auto unit = std::ranges::find_if(
-        design.systemverilog_hir.units(), [&](const auto& candidate) {
-            return candidate.scope.valid()
-                && std::ranges::find(owner_ancestor_scopes, candidate.scope)
-                    != owner_ancestor_scopes.end()
-                && (candidate.kind == semantic::sv::UnitKind::module
-                    || candidate.kind == semantic::sv::UnitKind::interface
-                    || candidate.kind == semantic::sv::UnitKind::program);
-        });
-    if (unit == design.systemverilog_hir.units().end()) {
+    // BD2 E1 R1: the first unit (table order) whose scope is one of the
+    // ancestors: each ancestor scope names its owning unit, whose own scope
+    // is the ancestor when it is that unit's scope.
+    const auto& units = design.systemverilog_hir.units();
+    const semantic::sv::Unit* unit = nullptr;
+    for (const auto ancestor : owner_ancestor_scopes) {
+        const auto* const ancestor_scope = find_scope(ancestor);
+        const auto view = ancestor_scope == nullptr
+            ? std::optional<semantic::CompiledUnitView> { }
+            : design.find_unit(ancestor_scope->unit);
+        const auto* const candidate
+            = view ? view->systemverilog : nullptr;
+        if (candidate == nullptr || !candidate->scope.valid()
+            || std::ranges::find(owner_ancestor_scopes, candidate->scope)
+                == owner_ancestor_scopes.end()
+            || !(candidate->kind == semantic::sv::UnitKind::module
+                || candidate->kind == semantic::sv::UnitKind::interface
+                || candidate->kind == semantic::sv::UnitKind::program)) {
+            continue;
+        }
+        if (unit == nullptr || candidate < unit) {
+            unit = candidate;
+        }
+    }
+    if (unit == nullptr || unit < units.data()
+        || unit >= units.data() + units.size()) {
         return false;
     }
 
     std::vector<semantic::DeclarationId> owner_parameters;
-    for (const auto& declaration : design.systemverilog_hir.declarations()) {
-        if (declaration.form
-                != semantic::sv::DeclarationForm::parameter
-            && declaration.form
-                != semantic::sv::DeclarationForm::local_parameter) {
+    for (const auto ancestor : owner_ancestor_scopes) {
+        const auto* const declaration_scope = find_scope(ancestor);
+        if (declaration_scope == nullptr || declaration_scope->unit != unit->id
+            || !design.systemverilog_classes_in_scope(ancestor).empty()) {
             continue;
         }
-        if (std::ranges::find(
-                owner_ancestor_scopes, declaration.scope)
-                == owner_ancestor_scopes.end()) {
-            continue;
+        for (const auto id : hir_declarations_in_scope(design, ancestor)) {
+            const auto* const declaration
+                = design.systemverilog_hir.find_declaration(id);
+            if (declaration != nullptr
+                && (declaration->form
+                        == semantic::sv::DeclarationForm::parameter
+                    || declaration->form
+                        == semantic::sv::DeclarationForm::local_parameter)) {
+                owner_parameters.push_back(declaration->id);
+            }
         }
-        const auto declaration_scope = find_scope(declaration.scope);
-        if (declaration_scope == scopes.end()
-            || declaration_scope->unit != unit->id
-            || std::ranges::any_of(
-                design.systemverilog_hir.classes(),
-                [&](const auto& candidate) {
-                    return candidate.scope == declaration.scope;
-                })) {
-            continue;
-        }
-        owner_parameters.push_back(declaration.id);
     }
     if (owner_parameters.empty()) {
         return false;
     }
 
     const auto callable_scope = *method_record->systemverilog->nested_scope;
-    const auto is_method_scope = [&](const semantic::ScopeId scope) {
-        return semantic::scope_within(design.semantics, scope, callable_scope);
-    };
-    for (const auto& source_expression :
-        design.systemverilog_hir.expressions()) {
-        const auto expression_record
-            = specialization.find_expression(source_expression.id);
-        if (!expression_record
-            || expression_record->systemverilog == nullptr) {
-            continue;
+    // BD2 E1 R1: the expressions of the method's scope and the scopes nested
+    // in it, from the per-scope expression index (any match answers).
+    std::vector<semantic::ScopeId> pending { callable_scope };
+    while (!pending.empty()) {
+        const auto scope = pending.back();
+        pending.pop_back();
+        for (const auto position :
+            design.systemverilog_expressions_in_scope(scope)) {
+            const auto expression_record = specialization.find_expression(
+                design.systemverilog_hir.expressions()[position].id);
+            if (!expression_record
+                || expression_record->systemverilog == nullptr) {
+                continue;
+            }
+            const auto& expression = *expression_record->systemverilog;
+            if (!semantic::scope_within(
+                    design.semantics, expression.scope, callable_scope)
+                || !expression.referenced_name
+                || !expression.referenced_name->selected) {
+                continue;
+            }
+            if (std::ranges::find(owner_parameters,
+                    *expression.referenced_name->selected)
+                != owner_parameters.end()) {
+                return true;
+            }
         }
-        const auto& expression = *expression_record->systemverilog;
-        if (!is_method_scope(expression.scope)
-            || !expression.referenced_name
-            || !expression.referenced_name->selected) {
-            continue;
-        }
-        if (std::ranges::find(owner_parameters,
-                *expression.referenced_name->selected)
-            != owner_parameters.end()) {
-            return true;
+        for (const auto child : design.scope_children(scope)) {
+            pending.push_back(child);
         }
     }
     return false;
@@ -8742,35 +8868,44 @@ bool class_method_reads_class_value_parameter(
         return false;
     }
     const auto& design = specialization.design();
-    std::vector<semantic::DeclarationId> parameters;
-    for (const auto& candidate : design.systemverilog_hir.classes()) {
-        for (const auto& parameter : candidate.parameters) {
-            if (!parameter.type_parameter) {
-                parameters.push_back(parameter.declaration);
+    // BD2 E1 R1b: a selected declaration is a class value parameter when the
+    // class-parameter index names it and that parameter is not a type
+    // parameter (a declaration is one parameter of the classes sharing it).
+    const auto is_class_value_parameter
+        = [&](const semantic::DeclarationId selected) {
+              const auto found = design.systemverilog_class_parameter(selected);
+              return found
+                  && !design.systemverilog_hir.classes()[found->first]
+                          .parameters[found->second]
+                          .type_parameter;
+          };
+    const auto callable_scope = *method_record->systemverilog->nested_scope;
+    // BD2 E1 R1: the expressions of the method's scope and the scopes nested
+    // in it, from the per-scope expression index (any match answers).
+    std::vector<semantic::ScopeId> pending { callable_scope };
+    while (!pending.empty()) {
+        const auto scope = pending.back();
+        pending.pop_back();
+        for (const auto position :
+            design.systemverilog_expressions_in_scope(scope)) {
+            const auto expression_record = specialization.find_expression(
+                design.systemverilog_hir.expressions()[position].id);
+            if (!expression_record
+                || expression_record->systemverilog == nullptr) {
+                continue;
+            }
+            const auto& expression = *expression_record->systemverilog;
+            if (expression.referenced_name
+                && expression.referenced_name->selected
+                && is_class_value_parameter(
+                    *expression.referenced_name->selected)
+                && semantic::scope_within(
+                    design.semantics, expression.scope, callable_scope)) {
+                return true;
             }
         }
-    }
-    if (parameters.empty()) {
-        return false;
-    }
-    const auto callable_scope = *method_record->systemverilog->nested_scope;
-    for (const auto& source_expression :
-        design.systemverilog_hir.expressions()) {
-        const auto expression_record
-            = specialization.find_expression(source_expression.id);
-        if (!expression_record
-            || expression_record->systemverilog == nullptr) {
-            continue;
-        }
-        const auto& expression = *expression_record->systemverilog;
-        if (expression.referenced_name
-            && expression.referenced_name->selected
-            && std::ranges::find(parameters,
-                   *expression.referenced_name->selected)
-                != parameters.end()
-            && semantic::scope_within(
-                design.semantics, expression.scope, callable_scope)) {
-            return true;
+        for (const auto child : design.scope_children(scope)) {
+            pending.push_back(child);
         }
     }
     return false;
@@ -8782,16 +8917,21 @@ bool Lowerer::lower_hir_constructor_prologue(
     const semantic::DeclarationId callable,
     const std::span<const semantic::StatementId> statements)
 {
+    // BD2 E1 R1: the last class (table order) holding the constructor, from
+    // the class index (the classes holding one declaration share a canonical
+    // identity).
     const semantic::sv::ClassDeclaration* owner = nullptr;
-    for (const auto& candidate :
-        specialized_hir_unit_->design().systemverilog_hir.classes()) {
-        for (const auto& method : candidate.methods) {
-            if (method.declaration == callable
-                && method.kind == semantic::sv::ClassMethodKind::constructor) {
-                owner = &candidate;
+    hir_any_class_holding_member(specialized_hir_unit_->design(), callable,
+        [&](const semantic::sv::ClassDeclaration& candidate) {
+            for (const auto& method : candidate.methods) {
+                if (method.declaration == callable
+                    && method.kind
+                        == semantic::sv::ClassMethodKind::constructor) {
+                    owner = &candidate;
+                }
             }
-        }
-    }
+            return false;
+        });
     if (owner == nullptr) {
         return true;
     }
@@ -8837,16 +8977,21 @@ bool Lowerer::lower_hir_base_constructor_call(
     }
     const auto callable
         = hir_callable_frames_[*active_hir_callable_].declaration;
+    // BD2 E1 R1: the last class (table order) holding the constructor, from
+    // the class index (the classes holding one declaration share a canonical
+    // identity).
     const semantic::sv::ClassDeclaration* owner = nullptr;
-    for (const auto& candidate :
-        specialized_hir_unit_->design().systemverilog_hir.classes()) {
-        for (const auto& method : candidate.methods) {
-            if (method.declaration == callable
-                && method.kind == semantic::sv::ClassMethodKind::constructor) {
-                owner = &candidate;
+    hir_any_class_holding_member(specialized_hir_unit_->design(), callable,
+        [&](const semantic::sv::ClassDeclaration& candidate) {
+            for (const auto& method : candidate.methods) {
+                if (method.declaration == callable
+                    && method.kind
+                        == semantic::sv::ClassMethodKind::constructor) {
+                    owner = &candidate;
+                }
             }
-        }
-    }
+            return false;
+        });
     const auto base_specialization = hir_constructor_base_specialization();
     const auto base_identity = owner == nullptr ? std::string { }
         : base_specialization
@@ -8882,16 +9027,18 @@ bool Lowerer::lower_hir_base_constructor_call(
 void Lowerer::cache_hir_class_container_properties(
     const semantic::DeclarationId callable, const RegisterId receiver)
 {
-    const auto& classes
-        = specialized_hir_unit_->design().systemverilog_hir.classes();
+    // BD2 E1 R1: the last class (table order) holding the method, from the
+    // class index.
     const semantic::sv::ClassDeclaration* owner = nullptr;
-    for (const auto& candidate : classes) {
-        for (const auto& method : candidate.methods) {
-            if (method.declaration == callable) {
-                owner = &candidate;
+    hir_any_class_holding_member(specialized_hir_unit_->design(), callable,
+        [&](const semantic::sv::ClassDeclaration& candidate) {
+            for (const auto& method : candidate.methods) {
+                if (method.declaration == callable) {
+                    owner = &candidate;
+                }
             }
-        }
-    }
+            return false;
+        });
     std::set<std::string> visited;
     for (const auto* current = owner; current != nullptr
          && visited.insert(current->canonical_identity).second;) {
@@ -8917,10 +9064,9 @@ void Lowerer::cache_hir_class_container_properties(
             hir_class_container_caches_.push_back(
                 { value, property.canonical_identity, property.declaration });
         }
-        const auto base = std::ranges::find(classes,
-            current->base_declaration_identity,
-            &semantic::sv::ClassDeclaration::canonical_identity);
-        current = base == classes.end() ? nullptr : &*base;
+        current = hir_class_with_canonical_identity(
+            specialized_hir_unit_->design(),
+            current->base_declaration_identity);
     }
 }
 
@@ -8982,23 +9128,28 @@ Lowerer::hir_class_this_value_property(
     if (!declaration) {
         return std::nullopt;
     }
-    for (const auto& candidate :
-        specialized_hir_unit_->design().systemverilog_hir.classes()) {
-        for (const auto& property : candidate.properties) {
-            if (property.declaration != *declaration
-                || property.static_storage) {
-                continue;
+    // BD2 E1 R1: the first class holding the property, from the class index.
+    std::optional<HirClassThisValueProperty> found;
+    hir_any_class_holding_member(specialized_hir_unit_->design(), *declaration,
+        [&](const semantic::sv::ClassDeclaration& candidate) {
+            for (const auto& property : candidate.properties) {
+                if (property.declaration != *declaration
+                    || property.static_storage) {
+                    continue;
+                }
+                auto type = hir_class_value_container_type(
+                    property.canonical_identity);
+                if (type) {
+                    found = HirClassThisValueProperty {
+                        property.canonical_identity, property.declaration,
+                        std::move(*type)
+                    };
+                }
+                return true;
             }
-            auto type = hir_class_value_container_type(
-                property.canonical_identity);
-            if (!type) {
-                return std::nullopt;
-            }
-            return HirClassThisValueProperty { property.canonical_identity,
-                property.declaration, std::move(*type) };
-        }
-    }
-    return std::nullopt;
+            return false;
+        });
+    return found;
 }
 
 std::optional<ContainerType> Lowerer::hir_class_value_container_type(
@@ -9181,11 +9332,20 @@ Lowerer::hir_class_static_container_binding(
         = std::string { class_static_container_prefix } + identity;
     const auto existing = design_.container_by_name_.find(name);
     if (existing != design_.container_by_name_.end()) {
-        const auto info = std::ranges::find(design_.container_object_info_,
-            existing->second, &ContainerObjectInfo::id);
-        if (info == design_.container_object_info_.end()) {
+        // BD2 E1 R1b: object ids are positions of the info table: every
+        // writer pushes info with id == container_objects_.size() in lockstep
+        // with the object, and the state loader rejects info[index].id !=
+        // index (elaborated_design.cpp, container_object_info check); the id
+        // is still checked.
+        const auto info_position
+            = static_cast<std::size_t>(existing->second);
+        if (info_position >= design_.container_object_info_.size()
+            || design_.container_object_info_[info_position].id
+                != existing->second) {
             return std::nullopt;
         }
+        const auto info = design_.container_object_info_.begin()
+            + static_cast<std::ptrdiff_t>(info_position);
         return HirContainerObjectBinding { property->declaration, name,
             existing->second, std::nullopt, &info->type, false };
     }
@@ -9341,15 +9501,19 @@ Lowerer::lower_hir_class_function_call(
             std::string_view { profile.identity }.substr(0U, separator))) {
         return std::nullopt;
     }
+    // BD2 E1 R1: the last method (table order) declared by the profile's
+    // declaration, from the class index.
     const semantic::sv::ClassMethod* method = nullptr;
-    for (const auto& candidate :
-        specialized_hir_unit_->design().systemverilog_hir.classes()) {
-        for (const auto& item : candidate.methods) {
-            if (item.declaration == profile.declaration) {
-                method = &item;
+    hir_any_class_holding_member(specialized_hir_unit_->design(),
+        profile.declaration,
+        [&](const semantic::sv::ClassDeclaration& candidate) {
+            for (const auto& item : candidate.methods) {
+                if (item.declaration == profile.declaration) {
+                    method = &item;
+                }
             }
-        }
-    }
+            return false;
+        });
     static constexpr std::array runtime_methods {
         std::string_view { "randomize" },
         std::string_view { "pre_randomize" },
@@ -9536,17 +9700,11 @@ Lowerer::lower_hir_class_function_call(
                           property_id = hir_referenced_declaration(
                               query.operands.front());
                       }
+                      // BD2 E1 R1b: from the class holder index.
                       const bool bare_class_property = property_id
-                          && std::ranges::any_of(
-                              design.systemverilog_hir.classes(),
-                              [&](const auto& class_declaration) {
-                                  return std::ranges::any_of(
-                                      class_declaration.properties,
-                                      [&](const auto& member) {
-                                          return member.declaration
-                                              == *property_id;
-                                      });
-                              });
+                          && hir_first_member_holder(
+                                 design, *property_id, false)
+                                 .has_value();
                       const bool class_property = bare_class_property
                           || property.kind
                               == semantic::sv::ExpressionKind::class_property
@@ -10230,9 +10388,7 @@ Lowerer::hir_randomize_callback_classes(const std::string_view name) const
     const auto& classes = design.systemverilog_hir.classes();
     const auto find_class = [&](const std::string& identity)
         -> const semantic::sv::ClassDeclaration* {
-        const auto found = std::ranges::find(classes, identity,
-            &semantic::sv::ClassDeclaration::canonical_identity);
-        return found == classes.end() ? nullptr : &*found;
+        return hir_class_with_canonical_identity(design, identity);
     };
     struct Ranked {
         HirClassOverride item;
@@ -10240,7 +10396,14 @@ Lowerer::hir_randomize_callback_classes(const std::string_view name) const
     };
     std::vector<Ranked> ranked;
     auto& index = class_specializations();
-    for (const auto& candidate : classes) {
+    // BD2 E1 R1b: the classes declaring a method called `name` (table order),
+    // from the method-name index (copied: the loop calls other accessors).
+    const std::vector<std::uint32_t> named_positions {
+        design.systemverilog_classes_with_method_named(name).begin(),
+        design.systemverilog_classes_with_method_named(name).end()
+    };
+    for (const auto named_position : named_positions) {
+        const auto& candidate = classes[named_position];
         const auto method = std::ranges::find_if(candidate.methods,
             [&](const semantic::sv::ClassMethod& item) {
                 return item.name == name && item.defined;
@@ -10623,15 +10786,14 @@ std::string Lowerer::hir_class_static_scope(
     if (specialized_hir_unit_ == nullptr) {
         return { };
     }
-    for (const auto& candidate :
-        specialized_hir_unit_->design().systemverilog_hir.classes()) {
-        const auto method = std::ranges::find_if(candidate.methods,
-            [&](const semantic::sv::ClassMethod& entry) {
-                return entry.declaration == frame.declaration;
-            });
-        if (method == candidate.methods.end()) {
-            continue;
-        }
+    // BD2 E1 R1b: the first class holding the method, from the holder index.
+    const auto& static_design = specialized_hir_unit_->design();
+    if (const auto member = hir_first_member_holder(
+            static_design, frame.declaration, true)) {
+        const auto& candidate
+            = static_design.systemverilog_hir.classes()[member->class_position];
+        const auto method
+            = candidate.methods.begin() + member->member_position;
         auto identity = candidate.canonical_identity;
         if (frame.class_specialization) {
             auto& index = class_specializations();
@@ -11226,14 +11388,10 @@ bool Lowerer::lower_hir_class_task_call(
         }
     } else if (!profile->static_method && hir_class_receiver_register_
         && profile->interface_receiver.empty()
-        && std::ranges::any_of(
-            specialized_hir_unit_->design().systemverilog_hir.classes(),
-            [&](const semantic::sv::ClassDeclaration& owner) {
-                return std::ranges::any_of(owner.methods,
-                    [&](const semantic::sv::ClassMethod& method) {
-                        return method.declaration == profile->declaration;
-                    });
-            })) {
+        // BD2 E1 R1b: from the class holder index.
+        && hir_first_member_holder(specialized_hir_unit_->design(),
+               profile->declaration, true)
+               .has_value()) {
         // A method called by its simple name inside another method of the
         // object runs on `this` (8.11); a compilation-unit or package task
         // has no object.
@@ -11379,15 +11537,24 @@ bool Lowerer::lower_hir_class_task_call(
             std::set<std::string> visited;
             for (auto base = item.base_declaration_identity;
                  !base.empty() && visited.insert(base).second; ++result) {
-                const auto found = std::ranges::find(classes, base,
-                    &semantic::sv::ClassDeclaration::canonical_identity);
-                base = found == classes.end()
+                const auto* const found = hir_class_with_canonical_identity(
+                    specialized_hir_unit_->design(), base);
+                base = found == nullptr
                     ? std::string { } : found->base_declaration_identity;
             }
             return result;
         };
+        // BD2 E1 R1b: the classes declaring a `write` method (table order),
+        // from the method-name index (copied: the loop calls accessors).
+        const auto& write_design = specialized_hir_unit_->design();
+        const std::vector<std::uint32_t> write_positions {
+            write_design.systemverilog_classes_with_method_named("write")
+                .begin(),
+            write_design.systemverilog_classes_with_method_named("write").end()
+        };
         std::vector<std::pair<std::size_t, HirClassOverride>> writers;
-        for (const auto& candidate : classes) {
+        for (const auto write_position : write_positions) {
+            const auto& candidate = classes[write_position];
             if (hir_uvm_library_identity(
                     candidate.canonical_identity)) {
                 continue;
@@ -11931,22 +12098,25 @@ std::vector<Lowerer::HirClassOverride> Lowerer::hir_class_method_overrides(
         = specialized_hir_unit_->design().systemverilog_hir.classes();
     const semantic::sv::ClassDeclaration* owner = nullptr;
     const semantic::sv::ClassMethod* called = nullptr;
-    for (const auto& candidate : classes) {
-        for (const auto& method : candidate.methods) {
-            if (method.declaration == declaration) {
-                owner = &candidate;
-                called = &method;
+    // BD2 E1 R1: the last class (table order) holding the method, from the
+    // class index.
+    hir_any_class_holding_member(specialized_hir_unit_->design(), declaration,
+        [&](const semantic::sv::ClassDeclaration& candidate) {
+            for (const auto& method : candidate.methods) {
+                if (method.declaration == declaration) {
+                    owner = &candidate;
+                    called = &method;
+                }
             }
-        }
-    }
+            return false;
+        });
     if (owner == nullptr || called == nullptr || called->static_method) {
         return { };
     }
     const auto find_class = [&](const std::string& identity)
         -> const semantic::sv::ClassDeclaration* {
-        const auto found = std::ranges::find(classes, identity,
-            &semantic::sv::ClassDeclaration::canonical_identity);
-        return found == classes.end() ? nullptr : &*found;
+        return hir_class_with_canonical_identity(
+            specialized_hir_unit_->design(), identity);
     };
     const auto same_method = [&](const semantic::sv::ClassMethod& item) {
         return item.name == called->name && item.kind == called->kind
@@ -12006,7 +12176,54 @@ std::vector<Lowerer::HirClassOverride> Lowerer::hir_class_method_overrides(
             }
         }
     }
-    for (const auto& candidate : classes) {
+    // BD2 E1 R1b: the old loop visited every class and kept those reaching
+    // the owner (base chain, implemented / extended interfaces, or a
+    // specialization base). The candidates are a superset of those, in table
+    // order: the reverse closure of the owner's canonical identity over the
+    // base / implemented / extended-interface indexes (every edge the forward
+    // walks follow, from a record to the identity it names; a class has a
+    // base record exactly when base_declaration_identity is set, so the
+    // base index equals the edge), plus the classes whose declaration
+    // identity a specialization base names. The old per-class ranking then
+    // runs unchanged on each candidate, so a class that does not reach the
+    // owner is skipped exactly as before.
+    std::set<std::uint32_t> candidate_positions;
+    {
+        const auto& candidate_design = specialized_hir_unit_->design();
+        std::set<std::string> reached_identities { owner->canonical_identity };
+        std::vector<std::string> pending { owner->canonical_identity };
+        while (!pending.empty()) {
+            const auto identity = std::move(pending.back());
+            pending.pop_back();
+            const auto collect
+                = [&](const std::span<const std::uint32_t> positions) {
+                      for (const auto position : positions) {
+                          candidate_positions.insert(position);
+                          const auto& reaching = classes[position];
+                          if (reached_identities
+                                  .insert(reaching.canonical_identity)
+                                  .second) {
+                              pending.push_back(reaching.canonical_identity);
+                          }
+                      }
+                  };
+            collect(candidate_design.systemverilog_classes_derived_from(
+                identity));
+            collect(candidate_design.systemverilog_classes_implementing(
+                identity));
+            collect(candidate_design.systemverilog_classes_extending_interface(
+                identity));
+        }
+        for (const auto& entry : specialization_derived) {
+            for (const auto position :
+                candidate_design.systemverilog_classes_with_declaration_identity(
+                    entry.first)) {
+                candidate_positions.insert(position);
+            }
+        }
+    }
+    for (const auto candidate_position : candidate_positions) {
+        const auto& candidate = classes[candidate_position];
         if (&candidate == owner) {
             continue;
         }
@@ -12191,15 +12408,10 @@ Lowerer::hir_class_receiver_instance_specialization(
         return std::nullopt;
     }
     const auto& design = specialized_hir_unit_->design();
-    const auto& classes = design.systemverilog_hir.classes();
-    const auto declared = std::ranges::find_if(classes,
-        [&](const semantic::sv::ClassDeclaration& candidate) {
-            return !candidate.forward_declaration
-                && semantic::sv::class_declaration_identity(candidate)
-                == *owner;
-        });
+    const auto* const declared
+        = hir_class_with_declaration_identity(design, *owner, false);
     const auto& scopes = design.semantics.scopes();
-    if (declared == classes.end() || !declared->scope.valid()
+    if (declared == nullptr || !declared->scope.valid()
         || declared->scope.value() >= scopes.size()) {
         return std::nullopt;
     }
@@ -12251,14 +12463,17 @@ Lowerer::hir_class_instance_candidates(
         return { };
     }
     // A pure prototype has no body; only its overrides run.
-    for (const auto& candidate :
-        specialized_hir_unit_->design().systemverilog_hir.classes()) {
-        for (const auto& method : candidate.methods) {
-            if (method.declaration == declaration
-                && (method.pure || method.static_method)) {
-                return { };
-            }
-        }
+    // BD2 E1 R1: the classes holding the method, from the class index.
+    if (hir_any_class_holding_member(specialized_hir_unit_->design(),
+            declaration,
+            [&](const semantic::sv::ClassDeclaration& candidate) {
+                return std::ranges::any_of(candidate.methods,
+                    [&](const semantic::sv::ClassMethod& method) {
+                        return method.declaration == declaration
+                            && (method.pure || method.static_method);
+                    });
+            })) {
+        return { };
     }
     const auto owner = hir_method_owner_identity(
         specialized_hir_unit_->design(), declaration);
@@ -12314,16 +12529,20 @@ bool Lowerer::lower_hir_class_task_invocation(
         class_functions_lowered_ = true;
     }
     bool virtual_dispatch { };
-    for (const auto& candidate :
-        specialized_hir_unit_->design().systemverilog_hir.classes()) {
-        for (const auto& method : candidate.methods) {
-            if (method.declaration == profile.declaration
-                && method.owner_identity
-                    == semantic::sv::class_declaration_identity(candidate)) {
-                virtual_dispatch = method.virtual_method;
+    // BD2 E1 R1: the classes holding the method, from the class index.
+    hir_any_class_holding_member(specialized_hir_unit_->design(),
+        profile.declaration,
+        [&](const semantic::sv::ClassDeclaration& candidate) {
+            for (const auto& method : candidate.methods) {
+                if (method.declaration == profile.declaration
+                    && method.owner_identity
+                        == semantic::sv::class_declaration_identity(
+                            candidate)) {
+                    virtual_dispatch = method.virtual_method;
+                }
             }
-        }
-    }
+            return false;
+        });
     bool owner_parameter_read = function && receiver
         && class_method_reads_enclosing_unit_parameter(
             *specialized_hir_unit_, profile.declaration)
@@ -12474,19 +12693,22 @@ Lowerer::lower_hir_class_callable_invocation(
 
     // The class type parameters of the method's class, by name.
     std::vector<std::string_view> class_type_parameters;
-    for (const auto& candidate :
-        specialized_hir_unit_->design().systemverilog_hir.classes()) {
-        if (std::ranges::any_of(candidate.methods,
-                [&](const semantic::sv::ClassMethod& method) {
-                    return method.declaration == profile.declaration;
-                })) {
-            for (const auto& parameter : candidate.parameters) {
-                if (parameter.type_parameter) {
-                    class_type_parameters.push_back(parameter.name);
+    // BD2 E1 R1: the classes holding the method, from the class index.
+    hir_any_class_holding_member(specialized_hir_unit_->design(),
+        profile.declaration,
+        [&](const semantic::sv::ClassDeclaration& candidate) {
+            if (std::ranges::any_of(candidate.methods,
+                    [&](const semantic::sv::ClassMethod& method) {
+                        return method.declaration == profile.declaration;
+                    })) {
+                for (const auto& parameter : candidate.parameters) {
+                    if (parameter.type_parameter) {
+                        class_type_parameters.push_back(parameter.name);
+                    }
                 }
             }
-        }
-    }
+            return false;
+        });
     const auto type_parameter_handle_formal
         = [&](const semantic::DeclarationId formal,
               const HirClassMethodActual& actual) {
@@ -14262,10 +14484,9 @@ std::vector<semantic::DeclarationId> inactive_generate_declarations(
             self(self, nested);
         }
     };
-    const auto& units = owner.design().systemverilog_hir.units();
-    const auto owning_unit = std::ranges::find(
-        units, owner.unit(), &semantic::sv::Unit::id);
-    if (owning_unit != units.end()) {
+    const auto* const owning_unit
+        = hir_unit_by_id(owner.design(), owner.unit());
+    if (owning_unit != nullptr) {
         for (const auto& region : owning_unit->generates) {
             collect_inactive_conditionals(
                 collect_inactive_conditionals, region);
@@ -14533,12 +14754,24 @@ Lowerer::hir_instance_callable(const std::string_view receiver,
         const std::vector<semantic::DeclarationId>& inactive_declarations,
         const auto& scope_matches) {
         std::optional<semantic::DeclarationId> selected;
-        const auto& scopes = owner.design().semantics.scopes();
-        for (const auto& source_declaration :
-            owner.design().systemverilog_hir.declarations()) {
-            if (std::ranges::find(inactive_declarations,
-                    source_declaration.id)
-                != inactive_declarations.end()) {
+        // BD2 E1 R1: the declarations named `member`, in table order, from
+        // the design's name index; the inactive ones in a set.
+        const std::unordered_set<std::uint32_t> inactive_set = [&] {
+            std::unordered_set<std::uint32_t> set;
+            for (const auto id : inactive_declarations) {
+                set.insert(id.value());
+            }
+            return set;
+        }();
+        for (const auto source_id :
+            owner.design().systemverilog_declarations_named(member)) {
+            const auto* const source_record
+                = owner.design().systemverilog_hir.find_declaration(source_id);
+            if (source_record == nullptr) {
+                continue;
+            }
+            const auto& source_declaration = *source_record;
+            if (inactive_set.contains(source_declaration.id.value())) {
                 continue;
             }
             const auto effective = owner.find_declaration(
@@ -14555,10 +14788,11 @@ Lowerer::hir_instance_callable(const std::string_view receiver,
                         != semantic::sv::DeclarationForm::function)) {
                 continue;
             }
-            const auto scope = std::ranges::find(
-                scopes, declaration.scope, &semantic::Scope::id);
-            if (!declaration.scope.valid() || scope == scopes.end()
-                || !scope_matches(*scope)) {
+            const auto* const scope
+                = declaration.scope.valid()
+                ? owner.design().find_scope(declaration.scope)
+                : nullptr;
+            if (scope == nullptr || !scope_matches(*scope)) {
                 continue;
             }
             if (selected) {
@@ -14623,16 +14857,23 @@ Lowerer::hir_instance_callable(const std::string_view receiver,
                 }
                 const SpecializationInfo* owner_occurrence { };
                 std::size_t owner_occurrence_count { };
-                for (const auto& specialization : design_.specializations_) {
-                    if (!specialization.source_unit
-                        || *specialization.source_unit != owner->unit()
-                        || hierarchy_.size() <= specialization.instance.size()
-                        || !hierarchy_.starts_with(specialization.instance)
-                        || hierarchy_[specialization.instance.size()] != '.') {
-                        continue;
+                // BD2 E1 R1: the specializations whose instance path is a
+                // proper dotted prefix of the hierarchy, from the instance
+                // path index (one probe per prefix).
+                for (auto dot = hierarchy_.find('.');
+                     dot != std::string::npos;
+                     dot = hierarchy_.find('.', dot + 1U)) {
+                    for (const auto position : design_.specialization_positions(
+                             std::string_view { hierarchy_ }.substr(0U, dot))) {
+                        const auto& specialization
+                            = design_.specializations_[position];
+                        if (!specialization.source_unit
+                            || *specialization.source_unit != owner->unit()) {
+                            continue;
+                        }
+                        owner_occurrence = &specialization;
+                        ++owner_occurrence_count;
                     }
-                    owner_occurrence = &specialization;
-                    ++owner_occurrence_count;
                 }
                 if (owner_occurrence_count != 1U
                     || owner_occurrence == nullptr) {
@@ -14678,10 +14919,9 @@ Lowerer::hir_instance_callable(const std::string_view receiver,
                 if (!specialization.source_unit) {
                     continue;
                 }
-                const auto& units = design.systemverilog_hir.units();
-                const auto unit = std::ranges::find(units,
-                    *specialization.source_unit, &semantic::sv::Unit::id);
-                if (unit != units.end() && unit->name == receiver) {
+                const auto* const unit
+                    = hir_unit_by_id(design, *specialization.source_unit);
+                if (unit != nullptr && unit->name == receiver) {
                     found = &specialization;
                     break;
                 }
@@ -14703,12 +14943,13 @@ Lowerer::hir_instance_callable(const std::string_view receiver,
         target_path = target->instance;
     } else if (std::ranges::find(design_.roots_, receiver) != design_.roots_.end()) {
         // Another top-level module, elaborated as its own root.
-        for (const auto& unit : design.systemverilog_hir.units()) {
-            if (unit.name == receiver) {
-                target_unit = unit.id;
-                target_path = std::string { receiver };
-                break;
-            }
+        // BD2 E1 R1: the first unit (table order) named `receiver`.
+        const auto named_units
+            = design.systemverilog_units_named(receiver);
+        if (!named_units.empty()) {
+            target_unit
+                = design.systemverilog_hir.units()[named_units.front()].id;
+            target_path = std::string { receiver };
         }
     }
     // `inst.blk.f()` names a function of a generate block of an instance
@@ -14775,7 +15016,16 @@ Lowerer::hir_instance_callable(const std::string_view receiver,
             && std::ranges::equal(names, generate_chain);
     };
     std::optional<semantic::DeclarationId> selected;
-    for (const auto& declaration : design.systemverilog_hir.declarations()) {
+    // BD2 E1 R1: the declarations named `member`, in table order, from the
+    // design's name index.
+    for (const auto declaration_id :
+        design.systemverilog_declarations_named(member)) {
+        const auto* const declaration_record
+            = design.systemverilog_hir.find_declaration(declaration_id);
+        if (declaration_record == nullptr) {
+            continue;
+        }
+        const auto& declaration = *declaration_record;
         if (declaration.name != member || !declaration.callable
             || declaration.callable->function != function
             || !declaration.nested_scope
@@ -24963,12 +25213,9 @@ const semantic::sv::Declaration* Lowerer::hir_dpi_export_hook(
         if (foreign == nullptr) {
             return nullptr;
         }
-        const auto& units = design.systemverilog_hir.units();
-        return hir_dpi_block_hooks_exist()
-                || std::ranges::any_of(units,
-                    [&](const semantic::sv::Unit& unit) {
-                        return hir_dpi_export_step_hook(unit.id) != nullptr;
-                    })
+        // BD2 E1: whether the design declares a step hook is decided once
+        // per lowerer (one pass over the units), not per call.
+        return hir_dpi_block_hooks_exist() || hir_dpi_step_hooks_exist()
             ? foreign
             : nullptr;
     };
@@ -24980,6 +25227,19 @@ const semantic::sv::Declaration* Lowerer::hir_dpi_export_hook(
     return own != specialized_hir_unit_->unit()
         ? find_hook(specialized_hir_unit_->unit())
         : nullptr;
+}
+
+bool Lowerer::hir_dpi_step_hooks_exist() const
+{
+    if (!dpi_step_hooks_exist_) {
+        dpi_step_hooks_exist_ = specialized_hir_unit_ != nullptr
+            && std::ranges::any_of(
+                specialized_hir_unit_->design().systemverilog_hir.units(),
+                [&](const semantic::sv::Unit& unit) {
+                    return hir_dpi_export_step_hook(unit.id) != nullptr;
+                });
+    }
+    return *dpi_step_hooks_exist_;
 }
 
 bool Lowerer::hir_dpi_block_hooks_exist() const
@@ -25008,6 +25268,21 @@ bool Lowerer::lower_hir_dpi_export_foreign()
     const auto& design = specialized_hir_unit_->design();
     const auto home = hir_instance_path();
     std::set<std::string> served;
+    // BD2 E1 R1: the instance paths of the specializations by source unit
+    // and the roots by name, each built once for the whole pass (the
+    // specialization table is not appended to while this loop lowers).
+    std::unordered_map<std::uint32_t, std::vector<std::string>>
+        instance_paths_of_unit;
+    for (const auto& specialization : design_.specializations_) {
+        if (specialization.source_unit) {
+            instance_paths_of_unit[specialization.source_unit->value()]
+                .push_back(specialization.instance);
+        }
+    }
+    std::unordered_map<std::string_view, std::size_t> root_counts;
+    for (const auto& root : design_.roots_) {
+        ++root_counts[root];
+    }
     for (const auto& unit : design.systemverilog_hir.units()) {
         const auto* const step = hir_dpi_export_step_hook(unit.id);
         if (step == nullptr) {
@@ -25024,17 +25299,14 @@ bool Lowerer::lower_hir_dpi_export_foreign()
         // systemverilog_defers_process_lowering), so the table of a unit's
         // instances is complete here and no retry is needed.
         std::vector<std::string> paths;
-        for (const auto& specialization : design_.specializations_) {
-            if (specialization.source_unit
-                && *specialization.source_unit == unit.id) {
-                paths.push_back(specialization.instance);
-            }
+        if (const auto found = instance_paths_of_unit.find(unit.id.value());
+            found != instance_paths_of_unit.end()) {
+            paths = found->second;
         }
         // A top-level module is a root, named by its module name.
-        for (const auto& root : design_.roots_) {
-            if (root == unit.name) {
-                paths.push_back(root);
-            }
+        if (const auto found = root_counts.find(unit.name);
+            found != root_counts.end()) {
+            paths.insert(paths.end(), found->second, unit.name);
         }
         for (const auto& path : paths) {
             if (path == home || !served.insert(path).second) {
@@ -25069,6 +25341,18 @@ bool Lowerer::lower_hir_dpi_block_exports_foreign()
     const auto& design = specialized_hir_unit_->design();
     const auto& scopes = design.semantics.scopes();
     std::set<std::pair<std::string, std::string>> served;
+    // BD2 E1 R1: the specializations by source unit, built once for the
+    // whole pass (the specialization table is not appended to here).
+    std::unordered_map<std::uint32_t, std::vector<std::uint32_t>>
+        specializations_of_unit;
+    for (std::uint32_t position { };
+         position < design_.specializations_.size(); ++position) {
+        if (design_.specializations_[position].source_unit) {
+            specializations_of_unit[design_.specializations_[position]
+                                        .source_unit->value()]
+                .push_back(position);
+        }
+    }
     for (const auto& hook : design.systemverilog_hir.declarations()) {
         if (!hook.callable
             || hook.callable->dpi_export_role
@@ -25090,11 +25374,13 @@ bool Lowerer::lower_hir_dpi_block_exports_foreign()
             }
             current = &scopes[current->parent->value()];
         }
-        for (const auto& specialization : design_.specializations_) {
-            if (!specialization.source_unit
-                || *specialization.source_unit != unit) {
-                continue;
-            }
+        const auto of_unit = specializations_of_unit.find(unit.value());
+        if (of_unit == specializations_of_unit.end()) {
+            continue;
+        }
+        for (const auto specialization_position : of_unit->second) {
+            const auto& specialization
+                = design_.specializations_[specialization_position];
             for (const auto& block : specialization.vpi_generate_scopes) {
                 // An iteration of a loop generate shares the block's
                 // declarations (IEEE 1800-2023 27.4): its path names the
@@ -28709,7 +28995,19 @@ std::optional<std::string> Lowerer::hir_vhdl_foreign_model(
     auto scope = callable.scope;
     // Each step moves to the parent scope, so the walk ends.
     while (scope.valid()) {
-        for (const auto& candidate : design.vhdl_hir.declarations()) {
+        // BD2 E1 R1: the declarations of `scope`, in table order, from the
+        // design's per-scope index.
+        const auto scope_declarations
+            = design.vhdl_declarations_in_scope(scope);
+        for (const auto candidate_id : scope_declarations
+                 ? *scope_declarations
+                 : std::span<const semantic::DeclarationId> { }) {
+            const auto* const candidate_record
+                = design.vhdl_hir.find_declaration(candidate_id);
+            if (candidate_record == nullptr) {
+                continue;
+            }
+            const auto& candidate = *candidate_record;
             if (candidate.form != Form::attribute_specification
                 || candidate.scope != scope || !candidate.attribute
                 || !candidate.attribute->value
@@ -30008,12 +30306,11 @@ void Lowerer::bind_hir_instance_parameters(HirCallableFrame& frame) const
                 && hierarchy_.starts_with(parent_instance)
                 && hierarchy_[parent_instance.size()] == '.';
             if (is_descendant_path) {
-                const auto& scopes = specialized_hir_unit_->design()
-                                         .semantics.scopes();
-                const auto declaration_scope = std::ranges::find(
-                    scopes, callable->systemverilog->scope,
-                    &semantic::Scope::id);
-                if (declaration_scope != scopes.end()
+                // BD2 E1 R1: the scope by id, from the scope index.
+                const auto* const declaration_scope
+                    = specialized_hir_unit_->design().find_scope(
+                        callable->systemverilog->scope);
+                if (declaration_scope != nullptr
                     && declaration_scope->parent
                     && declaration_scope->name == generated_scope_name
                     && callable->systemverilog->nested_scope
@@ -30061,12 +30358,10 @@ void Lowerer::bind_hir_instance_parameters(HirCallableFrame& frame) const
                             != inactive.end()) {
                             continue;
                         }
-                        const auto& owner_scopes
-                            = owner->design().semantics.scopes();
-                        const auto owner_scope = std::ranges::find(
-                            owner_scopes, effective->systemverilog->scope,
-                            &semantic::Scope::id);
-                        if (owner_scope == owner_scopes.end()
+                        const auto* const owner_scope
+                            = owner->design().find_scope(
+                                effective->systemverilog->scope);
+                        if (owner_scope == nullptr
                             || owner_scope->unit != owner->unit()
                             || !owner_scope->parent
                             || owner_scope->name != generated_scope_name) {
@@ -30140,19 +30435,35 @@ void Lowerer::bind_hir_instance_parameters(HirCallableFrame& frame) const
     };
     const auto scope = callable->systemverilog->scope;
     const auto& semantic_design = callable_owner->design();
-    const auto scope_record = std::ranges::find(
-        semantic_design.semantics.scopes(), scope, &semantic::Scope::id);
-    if (scope_record == semantic_design.semantics.scopes().end()) {
+    const auto* const scope_record = semantic_design.find_scope(scope);
+    if (scope_record == nullptr) {
         return;
     }
-    const auto unit = std::ranges::find(
-        semantic_design.systemverilog_hir.units(), scope_record->unit,
-        &semantic::sv::Unit::id);
-    if (unit == semantic_design.systemverilog_hir.units().end()) {
+    const auto* const unit
+        = hir_unit_by_id(semantic_design, scope_record->unit);
+    if (unit == nullptr) {
         return;
     }
-    for (const auto& declaration :
-        semantic_design.systemverilog_hir.declarations()) {
+    // BD2 E1 R1: the declarations of the callable's scope and (when the
+    // owner is proven) of the unit's scope, from the per-scope declaration
+    // index, in table order (positions from the record addresses).
+    std::vector<const semantic::sv::Declaration*> scoped_declarations;
+    const auto collect_scope = [&](const semantic::ScopeId collected) {
+        for (const auto id : hir_declarations_in_scope(semantic_design,
+                 collected)) {
+            if (const auto* const found
+                = semantic_design.systemverilog_hir.find_declaration(id)) {
+                scoped_declarations.push_back(found);
+            }
+        }
+    };
+    collect_scope(scope);
+    if (parent_generated_owner_proven && unit->scope != scope) {
+        collect_scope(unit->scope);
+    }
+    std::ranges::sort(scoped_declarations);
+    for (const auto* const declaration_record : scoped_declarations) {
+        const auto& declaration = *declaration_record;
         const bool callable_scope_parameter
             = declaration.scope == scope
             && (declaration.form

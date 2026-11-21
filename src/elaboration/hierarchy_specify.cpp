@@ -542,12 +542,16 @@ void HierarchyBuilder::activate_compiled_systemverilog_defparams(
         // A defparam that a pass before resolved to another target: its
         // name, resolved before the hierarchy was complete, resolves
         // differently in the elaborated hierarchy (23.10.4.2).
-        if (const auto earlier = std::ranges::find_if(external_defparams_,
-                [&](const ExternalSystemVerilogDefparam& external) {
-                    return external.source == defparam.source
-                        && external.owner_path == hierarchy_prefix;
-                });
-            earlier != external_defparams_.end()
+        // BD2 E1 R2: the first external defparam by (source, owner path),
+        // from the map set_external_defparams builds.
+        const auto earlier_found = external_defparam_first_by_key_.find(
+            std::make_pair(defparam.source.value(),
+                std::string { hierarchy_prefix }));
+        const auto* const earlier
+            = earlier_found == external_defparam_first_by_key_.end()
+            ? nullptr
+            : &external_defparams_[earlier_found->second];
+        if (earlier != nullptr
             && earlier->target_path != *target_path) {
             report("FSIM-ELAB-DEFPARAM-007",
                 "defparam '" + written + "' resolved to '"
@@ -706,6 +710,13 @@ void HierarchyBuilder::set_external_defparams(
     std::vector<ExternalSystemVerilogDefparam> externals)
 {
     external_defparams_ = std::move(externals);
+    external_defparam_first_by_key_.clear();
+    for (std::size_t index = 0U; index < external_defparams_.size(); ++index) {
+        external_defparam_first_by_key_.try_emplace(
+            std::make_pair(external_defparams_[index].source.value(),
+                external_defparams_[index].owner_path),
+            index);
+    }
     for (const auto& external : external_defparams_) {
         active_compiled_systemverilog_defparams_.push_back({
             external.target_path,

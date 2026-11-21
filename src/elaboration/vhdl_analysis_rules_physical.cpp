@@ -46,19 +46,14 @@ struct UnitItems {
 UnitItems unit_items(const semantic::CompiledDesign& design,
     const vh::Unit& entity, const vh::Unit& architecture)
 {
-    const auto& hir = design.vhdl_hir;
     const auto* entity_items = design.vhdl_unit_items(entity.id);
     const auto* architecture_items = design.vhdl_unit_items(architecture.id);
     UnitItems items;
     const auto select = [&](std::vector<std::uint32_t> UnitItems::*result,
                             const std::vector<std::uint32_t>
-                                semantic::CompiledVhdlUnitItems::*member,
-                            const std::size_t size) {
+                                semantic::CompiledVhdlUnitItems::*member) {
         auto& positions = items.*result;
-        if (entity_items == nullptr || architecture_items == nullptr) {
-            positions.resize(size);
-            std::iota(positions.begin(), positions.end(), 0U);
-        } else if (entity.id == architecture.id) {
+        if (entity.id == architecture.id) {
             positions = entity_items->*member;
         } else {
             std::ranges::merge(entity_items->*member,
@@ -66,17 +61,12 @@ UnitItems unit_items(const semantic::CompiledDesign& design,
         }
     };
     using Stored = semantic::CompiledVhdlUnitItems;
-    select(&UnitItems::declarations, &Stored::declarations,
-        hir.declarations().size());
-    select(&UnitItems::types, &Stored::types, hir.types().size());
-    select(&UnitItems::expressions, &Stored::expressions,
-        hir.expressions().size());
-    select(&UnitItems::statements, &Stored::statements,
-        hir.statements().size());
-    select(&UnitItems::processes, &Stored::processes,
-        hir.processes().size());
-    select(&UnitItems::instances, &Stored::instances,
-        hir.instances().size());
+    select(&UnitItems::declarations, &Stored::declarations);
+    select(&UnitItems::types, &Stored::types);
+    select(&UnitItems::expressions, &Stored::expressions);
+    select(&UnitItems::statements, &Stored::statements);
+    select(&UnitItems::processes, &Stored::processes);
+    select(&UnitItems::instances, &Stored::instances);
     return items;
 }
 
@@ -234,51 +224,6 @@ void check_physical_types(const semantic::SpecializedHirUnit& specialization,
 
 // ---- selected names (8.3) -------------------------------------------------
 
-/// The scopes of the named constructs an expanded name's prefix may denote:
-/// processes, block, generate and loop statements, and subprograms (8.3).
-std::vector<semantic::ScopeId> construct_scopes(
-    const semantic::CompiledDesign& design, const UnitItems& items,
-    const vh::Unit& entity, const vh::Unit& architecture)
-{
-    std::vector<semantic::ScopeId> result;
-    const auto& hir = design.vhdl_hir;
-    // Block and generate statements (8.3): each region's scope, and the
-    // scope of each of its alternatives.
-    const auto add_regions = [&](const auto& self,
-                                 const std::vector<vh::GenerateRegion>& regions)
-        -> void {
-        for (const auto& region : regions) {
-            result.push_back(region.scope);
-            for (const auto& alternative : region.alternatives) {
-                if (alternative.scope.valid()) {
-                    result.push_back(alternative.scope);
-                }
-            }
-            self(self, region.nested);
-        }
-    };
-    add_regions(add_regions, architecture.generates);
-    if (entity.id != architecture.id) {
-        add_regions(add_regions, entity.generates);
-    }
-    for (const auto position : items.processes) {
-        result.push_back(hir.processes()[position].scope);
-    }
-    for (const auto position : items.statements) {
-        const auto& statement = hir.statements()[position];
-        if (statement.nested_scope) {
-            result.push_back(*statement.nested_scope);
-        }
-    }
-    for (const auto position : items.declarations) {
-        const auto& declaration = hir.declarations()[position];
-        if (declaration.callable && declaration.nested_scope) {
-            result.push_back(*declaration.nested_scope);
-        }
-    }
-    return result;
-}
-
 /// `F.e` where F is a function (8.3: a selected name denoting a record
 /// element needs a record result with that element, and the prefix of an
 /// expanded name shall not be a function call). The parser reads `F.e` as a
@@ -363,109 +308,43 @@ void check_function_result_selection(
 }
 
 /// An expanded name whose prefix denotes a process, block, generate, loop or
-/// subprogram is only allowed within that construct (8.3).
+/// subprogram is only allowed within that construct (8.3). Name analysis
+/// stores the construct the prefix denotes (Name::construct, gate BD2 E1).
 void check_construct_expanded_name(
     const semantic::SpecializedHirUnit& specialization,
-    const UnitItems& items, const std::vector<semantic::ScopeId>& constructs,
     const std::unordered_set<std::uint32_t>& excluded,
     const vh::Expression& expression, std::vector<Issue>& issues)
 {
     if (expression.kind != vh::ExpressionKind::name
         || expression.marker != support::ExpressionMarker::none
-        || excluded.contains(expression.id.value())) {
+        || excluded.contains(expression.id.value())
+        || !expression.referenced_name) {
         return;
     }
-    const auto& design = specialization.design();
-    const auto& model = design.semantics;
-    const auto spelling = expression.referenced_name
-            && !expression.referenced_name->canonical.empty()
-        ? std::string_view { expression.referenced_name->canonical }
-        : std::string_view { expression.text };
-    const auto parts = support::split_vhdl_selected_name(spelling);
-    if (parts.size() != 2U) {
+    const auto& name = *expression.referenced_name;
+    if (name.construct_parts != 1U || !name.construct.scope) {
         return;
     }
-    const auto report = [&] {
-        issues.push_back({ "FSIM-ELAB-VHNAME-014",
-            "expanded name '" + std::string { spelling }
-                + "' does not denote a declaration of the construct named "
-                  "by its prefix",
-            expression.source });
-    };
-    const auto& name = expression.referenced_name;
-    const auto prefix = support::vhdl_symbol(parts.front());
-    // A block or generate label is the declaration of the statement
-    // (DeclarationForm::generated): when the stored result is that label,
-    // the prefix denotes the construct whose scope the label names.
-    bool label_declared { };
-    semantic::ScopeId label_declaration_scope;
-    if (name && name->selected) {
-        const auto label = specialization.find_declaration(*name->selected);
-        if (label && label->vhdl != nullptr
-            && label->vhdl->form == vh::DeclarationForm::generated
-            && support::vhdl_symbol(label->vhdl->name) == prefix) {
-            label_declared = true;
-            label_declaration_scope = label->vhdl->scope;
-        }
+    switch (name.construct.kind) {
+    case vh::ConstructKind::process:
+    case vh::ConstructKind::block:
+    case vh::ConstructKind::generate:
+    case vh::ConstructKind::loop:
+    case vh::ConstructKind::statement:
+    case vh::ConstructKind::subprogram:
+        break;
+    default:
+        return; // entity, architecture, package: named from anywhere
     }
-    if (!label_declared && name && name->analyzed && name->selected
-        && name->selected_parts == 0U) {
-        // The suffix was selected: a declaration immediately within a
-        // construct is named only within that construct.
-        const auto declaration
-            = specialization.find_declaration(*name->selected);
-        if (declaration && declaration->vhdl != nullptr
-            && std::ranges::find(constructs, declaration->vhdl->scope)
-                != constructs.end()
-            && !semantic::scope_within(
-                model, expression.scope, declaration->vhdl->scope)) {
-            report();
-        }
+    if (semantic::scope_within(specialization.design().semantics,
+            expression.scope, *name.construct.scope)) {
         return;
     }
-    if (!label_declared && name
-        && (name->selected || !name->overloads.empty()
-            || name->standard != support::StandardDeclaration::none)) {
-        return;
-    }
-    // No stored result: the prefix may be the label of a construct of the
-    // unit. It denotes that construct when the label is declared in a region
-    // enclosing the name and no declaration of the unit in a region enclosing
-    // the name hides it (12.3).
-    const semantic::Scope* label_scope { };
-    for (const auto id : constructs) {
-        const auto* scope = design.find_scope(id);
-        if (scope == nullptr || scope->role != semantic::ScopeRole::named
-            || !scope->parent || scope->name.empty()
-            || support::vhdl_symbol(scope->name) != prefix
-            || (label_declared && *scope->parent != label_declaration_scope)) {
-            continue;
-        }
-        if (label_scope != nullptr && label_scope->id != scope->id) {
-            return; // ambiguous
-        }
-        label_scope = scope;
-    }
-    if (label_scope == nullptr
-        || !semantic::scope_within(
-            model, expression.scope, *label_scope->parent)
-        || semantic::scope_within(model, expression.scope, label_scope->id)) {
-        return;
-    }
-    const auto& hir = design.vhdl_hir;
-    // The label's own declaration (form generated) is no other declaration
-    // that hides it.
-    const bool hidden = !label_declared && std::ranges::any_of(
-        items.declarations, [&](const std::uint32_t position) {
-            const auto& declaration = hir.declarations()[position];
-            return declaration.form != vh::DeclarationForm::generated
-                && support::vhdl_symbol(declaration.name) == prefix
-                && semantic::scope_within(
-                    model, expression.scope, declaration.scope);
-        });
-    if (!hidden) {
-        report();
-    }
+    issues.push_back({ "FSIM-ELAB-VHNAME-014",
+        "expanded name '" + std::string { name.text() }
+            + "' does not denote a declaration of the construct named "
+              "by its prefix",
+        expression.source });
 }
 
 void check_selected_names(const semantic::SpecializedHirUnit& specialization,
@@ -493,8 +372,6 @@ void check_selected_names(const semantic::SpecializedHirUnit& specialization,
             excluded.insert(expression.operands.front().value());
         }
     }
-    const auto constructs
-        = construct_scopes(design, items, entity, architecture);
     for (const auto position : items.expressions) {
         const auto& expression = hir.expressions()[position];
         if (!owned_by_unit(design, expression.scope, entity, architecture)) {
@@ -502,7 +379,7 @@ void check_selected_names(const semantic::SpecializedHirUnit& specialization,
         }
         check_function_result_selection(specialization, expression, issues);
         check_construct_expanded_name(
-            specialization, items, constructs, excluded, expression, issues);
+            specialization, excluded, expression, issues);
     }
 }
 

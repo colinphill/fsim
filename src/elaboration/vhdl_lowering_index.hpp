@@ -12,6 +12,8 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
+#include <utility>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -135,6 +137,12 @@ struct VhdlLoweringIndex {
         std::unordered_set<std::uint32_t> protected_methods;
         /// Whether the design has a unit of the IEEE VITAL packages.
         bool vital_unit { };
+        /// The entities by lowercase name (the first in HIR order wins) with
+        /// the position of each, and the lengths of those names (BD2 E1 R1b).
+        std::unordered_map<std::string,
+            std::pair<std::size_t, const semantic::vhdl::Unit*>>
+            entities_by_name;
+        std::set<std::size_t> entity_name_lengths;
     };
     std::optional<ValidationFacts> validation_facts;
 

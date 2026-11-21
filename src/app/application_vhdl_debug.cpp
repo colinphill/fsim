@@ -72,16 +72,26 @@ namespace {
         };
     }
 
-    [[nodiscard]] const VhdlUnitProvenance* unit_provenance(
-        const std::span<const VhdlUnitProvenance> provenance,
-        const semantic::UnitId unit)
+    // The first provenance record of each unit (gate BD2 E1: built once per
+    // pass over the specializations).
+    using ProvenanceIndex
+        = std::unordered_map<std::uint32_t, const VhdlUnitProvenance*>;
+
+    [[nodiscard]] ProvenanceIndex provenance_index(
+        const std::span<const VhdlUnitProvenance> provenance)
     {
-        const auto found = std::ranges::find(
-            provenance, unit,
-            &VhdlUnitProvenance::unit);
-        return found == provenance.end()
-            ? nullptr
-            : &*found;
+        ProvenanceIndex result;
+        for (const auto& record : provenance) {
+            result.try_emplace(record.unit.value(), &record);
+        }
+        return result;
+    }
+
+    [[nodiscard]] const VhdlUnitProvenance* unit_provenance(
+        const ProvenanceIndex& provenance, const semantic::UnitId unit)
+    {
+        const auto found = provenance.find(unit.value());
+        return found == provenance.end() ? nullptr : found->second;
     }
 
     [[nodiscard]] std::vector<runtime::VhdlVhpiPackageProvenance>
@@ -380,12 +390,39 @@ namespace {
         return { };
     }
 
-    [[nodiscard]] const semantic::vhdl::Unit* unit_for(
-        const semantic::vhdl::Hir& hir, const semantic::UnitId id)
+    // The first unit of each id.
+    using UnitIndex
+        = std::unordered_map<std::uint32_t, const semantic::vhdl::Unit*>;
+
+    [[nodiscard]] UnitIndex unit_index(const semantic::vhdl::Hir& hir)
     {
-        const auto found = std::ranges::find(hir.units(), id,
-            &semantic::vhdl::Unit::id);
-        return found == hir.units().end() ? nullptr : &*found;
+        UnitIndex result;
+        for (const auto& unit : hir.units())
+            result.try_emplace(unit.id.value(), &unit);
+        return result;
+    }
+
+    [[nodiscard]] const semantic::vhdl::Unit* unit_for(
+        const UnitIndex& units, const semantic::UnitId id)
+    {
+        const auto found = units.find(id.value());
+        return found == units.end() ? nullptr : found->second;
+    }
+
+    // The HIR processes by name: the first, and how many there are.
+    using ProcessNameIndex = std::unordered_map<std::string_view,
+        std::pair<const semantic::vhdl::Process*, std::size_t>>;
+
+    [[nodiscard]] ProcessNameIndex process_name_index(
+        const semantic::vhdl::Hir& hir)
+    {
+        ProcessNameIndex result;
+        for (const auto& process : hir.processes()) {
+            auto& entry = result[process.name];
+            if (entry.second++ == 0U)
+                entry.first = &process;
+        }
+        return result;
     }
 
     [[nodiscard]] const semantic::vhdl::Declaration* declaration_for(
@@ -405,29 +442,21 @@ namespace {
     }
 
     [[nodiscard]] const semantic::vhdl::Process* vhdl_process_for(
-        const semantic::vhdl::Hir& hir,
+        const semantic::vhdl::Hir& hir, const ProcessNameIndex& names,
         const semantic::design::ProcessOccurrence& process)
     {
         const auto expected_name = leaf_path_name(process.name);
         if (process.source_process) {
-            const auto identified = std::ranges::find(hir.processes(),
-                *process.source_process, &semantic::vhdl::Process::id);
-            if (identified != hir.processes().end()
-                && identified->name == expected_name) {
-                return &*identified;
+            const auto* const identified
+                = hir.find_process(*process.source_process);
+            if (identified != nullptr && identified->name == expected_name) {
+                return identified;
             }
         }
-        const semantic::vhdl::Process* result { };
-        for (const auto& candidate : hir.processes()) {
-            if (candidate.name != expected_name) {
-                continue;
-            }
-            if (result) {
-                return nullptr;
-            }
-            result = &candidate;
-        }
-        return result;
+        const auto found = names.find(std::string_view { expected_name });
+        return found == names.end() || found->second.second != 1U
+            ? nullptr
+            : found->second.first;
     }
 
     void add_payload(std::size_t& payload, const std::string_view value,
@@ -464,12 +493,26 @@ namespace application_detail {
             std::vector<runtime::VhdlVhpiPackageProvenance> packages;
         };
         std::map<std::string, ScopeProvenance, std::less<>> provenance_by_path;
+        const auto provenance_ids
+            = provenance_index(project.vhdl_unit_provenance);
+        const auto unit_ids = unit_index(project.vhdl_hir);
+        std::map<std::pair<std::string_view, std::string_view>,
+            const semantic::vhdl::Unit*>
+            entities;
+        for (const auto& candidate : project.vhdl_hir.units()) {
+            if (candidate.kind == semantic::vhdl::UnitKind::entity) {
+                entities.try_emplace(
+                    std::pair<std::string_view, std::string_view> {
+                        candidate.library, candidate.name },
+                    &candidate);
+            }
+        }
         for (const auto& specialization : project.design_ir.specializations()) {
             if (specialization.language != semantic::Language::vhdl) {
                 continue;
             }
             const auto* provenance = unit_provenance(
-                project.vhdl_unit_provenance, specialization.unit);
+                provenance_ids, specialization.unit);
             if (!provenance) {
                 continue;
             }
@@ -572,7 +615,7 @@ namespace application_detail {
                 specialization.instance.value());
             const auto instance_path = project.design_ir.path(instance.path);
             const auto parent = ensure_scope(instance_path);
-            const auto* unit = unit_for(project.vhdl_hir, specialization.unit);
+            const auto* unit = unit_for(unit_ids, specialization.unit);
             if (!unit) {
                 continue;
             }
@@ -617,15 +660,11 @@ namespace application_detail {
                 }
             };
             if (unit->kind == semantic::vhdl::UnitKind::architecture) {
-                const auto entity = std::ranges::find_if(
-                    project.vhdl_hir.units(), [&](const auto& candidate) {
-                        return candidate.kind
-                                == semantic::vhdl::UnitKind::entity
-                            && candidate.library == unit->library
-                            && candidate.name == unit->primary_name;
-                    });
-                if (entity != project.vhdl_hir.units().end()) {
-                    publish_declarations(*entity);
+                const auto entity = entities.find(
+                    std::pair<std::string_view, std::string_view> {
+                        unit->library, unit->primary_name });
+                if (entity != entities.end()) {
+                    publish_declarations(*entity->second);
                 }
             }
             publish_declarations(*unit);
@@ -694,6 +733,7 @@ namespace application_detail {
             }
             handles.emplace(path, created.value);
         }
+        const auto process_names = process_name_index(project.vhdl_hir);
         for (const auto& process : project.design_ir.processes()) {
             if (!vhdl_specializations.contains(process.specialization.value())) {
                 continue;
@@ -715,7 +755,7 @@ namespace application_detail {
             const auto name = vhpi_name(leaf_path_name(path));
             descriptor.name = name;
             const auto* source_process
-                = vhdl_process_for(project.vhdl_hir, process);
+                = vhdl_process_for(project.vhdl_hir, process_names, process);
             descriptor.source = source_location(project.semantics,
                 source_process
                     ? std::optional { source_process->source }
@@ -736,12 +776,13 @@ namespace application_detail {
 std::vector<std::string> Simulation::vhdl_provenance_comments() const
 {
     std::vector<std::string> result;
+    const auto provenance_ids = provenance_index(vhdl_unit_provenance());
     for (const auto& specialization : design_ir().specializations()) {
         if (specialization.language != semantic::Language::vhdl) {
             continue;
         }
         const auto* provenance = unit_provenance(
-            vhdl_unit_provenance(), specialization.unit);
+            provenance_ids, specialization.unit);
         if (!provenance) {
             continue;
         }
@@ -790,6 +831,26 @@ VhdlDebugSnapshot Simulation::vhdl_debug_snapshot(
     const auto& hir = vhdl_hir();
     const auto& design = design_ir();
     std::set<std::string, std::less<>> declaration_paths;
+    const auto provenance_ids = provenance_index(vhdl_unit_provenance());
+    const auto unit_ids = unit_index(hir);
+    const auto process_names = process_name_index(hir);
+    // The objects of each specialization (table order), and the drivers of
+    // each object.
+    std::unordered_map<std::uint32_t,
+        std::vector<const semantic::design::Object*>>
+        objects_of_specialization;
+    for (const auto& candidate : design.objects()) {
+        objects_of_specialization[candidate.specialization.value()]
+            .push_back(&candidate);
+    }
+    std::unordered_map<std::uint32_t, std::size_t> driver_counts;
+    for (const auto& driver : design.drivers())
+        ++driver_counts[driver.object.value()];
+    const auto driver_count_of = [&](const semantic::design::ObjectId object) {
+        const auto found = driver_counts.find(object.value());
+        return static_cast<std::uint32_t>(
+            found == driver_counts.end() ? 0U : found->second);
+    };
     for (const auto& specialization : design_ir().specializations()) {
         if (specialization.language != semantic::Language::vhdl) {
             continue;
@@ -803,7 +864,7 @@ VhdlDebugSnapshot Simulation::vhdl_debug_snapshot(
         scope.library = specialization.library;
         scope.unit = specialization.name;
         if (const auto* provenance = unit_provenance(
-                vhdl_unit_provenance(), specialization.unit)) {
+                provenance_ids, specialization.unit)) {
             scope.standard = provenance->standard;
             scope.predefined_environment
                 = provenance->predefined_environment;
@@ -833,9 +894,21 @@ VhdlDebugSnapshot Simulation::vhdl_debug_snapshot(
         }
         result.scopes.push_back(std::move(scope));
 
-        const auto* unit = unit_for(hir, specialization.unit);
+        const auto* unit = unit_for(unit_ids, specialization.unit);
         if (!unit) {
             continue;
+        }
+        // This specialization's objects by occurrence path, first of each.
+        std::unordered_map<std::string, const semantic::design::Object*>
+            objects_by_path;
+        if (const auto listed
+            = objects_of_specialization.find(specialization.id.value());
+            listed != objects_of_specialization.end()) {
+            for (const auto* const candidate : listed->second) {
+                objects_by_path.try_emplace(
+                    occurrence_path(instance_path, design.path(candidate->path)),
+                    candidate);
+            }
         }
         for (const auto declaration_id : unit->declarations) {
             const auto* declaration = declaration_for(hir, declaration_id);
@@ -857,19 +930,10 @@ VhdlDebugSnapshot Simulation::vhdl_debug_snapshot(
             if (const auto handle = vhdl_vhpi_objects().find(item.path)) {
                 item.vhpi_handle = handle.value.handle;
             }
-            const auto object = std::ranges::find_if(
-                design_ir().objects(), [&](const auto& candidate) {
-                    if (candidate.specialization != specialization.id) {
-                        return false;
-                    }
-                    return occurrence_path(
-                               instance_path, design.path(candidate.path))
-                        == item.path;
-                });
-            if (object != design_ir().objects().end()) {
-                item.driver_count = static_cast<std::uint32_t>(
-                    std::ranges::count(design_ir().drivers(), object->id,
-                        &semantic::design::Driver::object));
+            const auto object_found = objects_by_path.find(item.path);
+            if (object_found != objects_by_path.end()) {
+                const auto* const object = object_found->second;
+                item.driver_count = driver_count_of(object->id);
                 if (object->kind == semantic::design::ObjectKind::signal) {
                     item.value = read_signal(static_cast<runtime::simir::SignalId>(
                                                  object->runtime_index))
@@ -889,7 +953,8 @@ VhdlDebugSnapshot Simulation::vhdl_debug_snapshot(
             reserve(1U);
             VhdlDebugProcess item;
             item.path = occurrence_path(instance_path, process.name);
-            const auto* source_process = vhdl_process_for(hir, process);
+            const auto* source_process
+                = vhdl_process_for(hir, process_names, process);
             const auto source = source_process
                 ? std::optional { source_process->source }
                 : process.source;
@@ -929,9 +994,7 @@ VhdlDebugSnapshot Simulation::vhdl_debug_snapshot(
             : VhdlDebugDeclarationKind::other;
         item.source_span = stable_source_identity(
             semantics(), object.source);
-        item.driver_count = static_cast<std::uint32_t>(
-            std::ranges::count(design_ir().drivers(), object.id,
-                &semantic::design::Driver::object));
+        item.driver_count = driver_count_of(object.id);
         item.external_alias = object.parent_object.has_value();
         if (object.kind == semantic::design::ObjectKind::signal) {
             item.value = read_signal(static_cast<runtime::simir::SignalId>(

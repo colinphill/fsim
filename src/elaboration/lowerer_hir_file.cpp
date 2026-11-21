@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <stdexcept>
 
 namespace fsim::elaboration {
 namespace {
@@ -127,10 +128,11 @@ enum class FileProcedure : std::uint8_t {
 // have no declaration of their own, so a call is recognized by its
 // spelling and its operands. Every STD.TEXTIO and IEEE.STD_LOGIC_1164
 // procedure is a native declaration instead (file_native_procedure).
-// Remaining spellings: READ, WRITE and FLUSH of a file type (5.5.2) have no
-// stored identity on a procedure-call Statement (needs a Statement
-// predefined-operation field, hub header); HREAD, HWRITE, OREAD and OWRITE
-// here are IEEE.STD_LOGIC_TEXTIO only, a projected package (BD2 V4).
+// An analyzed unit stores the predefined operation of a procedure call on the
+// Statement (Statement::predefined_operation, gate BD2 E1), so the spelling
+// is read only for HREAD, HWRITE, OREAD and OWRITE of the projected
+// IEEE.STD_LOGIC_TEXTIO (removed in BD2 E2) and for a unit analysis did not
+// type (BD2 E6).
 [[nodiscard]] FileProcedure vhdl_file_procedure_name(
     const std::string_view name) noexcept
 {
@@ -148,6 +150,26 @@ enum class FileProcedure : std::uint8_t {
         : simple == "file_seek" ? FileProcedure::file_seek
         : simple == "file_truncate" ? FileProcedure::file_truncate
         : FileProcedure::none;
+}
+
+// The file procedure an implicitly declared operation of a procedure call is
+// (IEEE 1076-2019 5.5.2); none for any other operation.
+[[nodiscard]] FileProcedure file_predefined_procedure(
+    const semantic::vhdl::PredefinedOperation operation) noexcept
+{
+    using Operation = semantic::vhdl::PredefinedOperation;
+    switch (operation) {
+    case Operation::file_open:
+    case Operation::file_open_status: return FileProcedure::file_open;
+    case Operation::file_close: return FileProcedure::file_close;
+    case Operation::read: return FileProcedure::read;
+    case Operation::write: return FileProcedure::write;
+    case Operation::flush: return FileProcedure::flush;
+    case Operation::file_rewind: return FileProcedure::file_rewind;
+    case Operation::file_seek: return FileProcedure::file_seek;
+    case Operation::file_truncate: return FileProcedure::file_truncate;
+    default: return FileProcedure::none;
+    }
 }
 
 // The native entry `declaration` denotes when it is a declaration of
@@ -247,6 +269,52 @@ file_native_declaration(const semantic::SpecializedHirUnit& unit,
         : simple == "file_canseek"
         ? std::optional { FilePositionKind::canseek }
         : std::nullopt;
+}
+
+// The predefined file function an expression applies (IEEE 1076-2019 5.5.2):
+// ENDFILE, the impure FILE_OPEN function, or one of the VHDL-2019 state and
+// position functions. An analyzed unit stores the operation on the
+// expression (Expression::predefined_operation, gate BD2 E1); the spelling
+// is read only for a unit analysis did not type (BD2 E6).
+struct VhdlFileFunction {
+    bool endfile { };
+    bool file_open { };
+    std::optional<FilePositionKind> position;
+};
+
+[[nodiscard]] VhdlFileFunction vhdl_file_function(
+    const semantic::vhdl::Expression& expression,
+    [[maybe_unused]] const bool analyzed,
+    const std::string_view simple) noexcept
+{
+    using Operation = semantic::vhdl::PredefinedOperation;
+    switch (expression.predefined_operation) {
+    case Operation::endfile:
+        return { true, false, std::nullopt };
+    case Operation::file_open:
+        return { false, true, std::nullopt };
+    case Operation::file_state:
+        return { false, false, FilePositionKind::state };
+    case Operation::file_mode:
+        return { false, false, FilePositionKind::mode };
+    case Operation::file_position:
+        return { false, false, FilePositionKind::position };
+    case Operation::file_size:
+        return { false, false, FilePositionKind::size };
+    case Operation::file_canseek:
+        return { false, false, FilePositionKind::canseek };
+    default:
+        break;
+    }
+    // Another stored operation, or a declared function, is no file
+    // operation. A call the typing did not decide (generic file types,
+    // BD2 E4) and a unit analysis did not type (BD2 E6) read the spelling.
+    if (expression.predefined_operation != Operation::none
+        || expression.resolved_declaration) {
+        return { };
+    }
+    return { simple == "endfile", simple == "file_open",
+        vhdl_file_function_kind(simple) };
 }
 
 // The mode string a FILE_OPEN_KIND literal opens with (IEEE 1076-2019
@@ -464,11 +532,13 @@ bool Lowerer::is_hir_vhdl_file_call(
             && native->kind == semantic::VhdlNativeKind::function
             && native->name == semantic::VhdlNativeName::endline;
     }
-    if (vhdl_simple_name(name) == "endfile") {
+    const auto function = vhdl_file_function(*expression->vhdl,
+        hir_resolver().vhdl_scope_analyzed(expression->vhdl->scope),
+        vhdl_simple_name(name));
+    if (function.endfile) {
         return true;
     }
-    if ((vhdl_file_function_kind(vhdl_simple_name(name))
-            || vhdl_simple_name(name) == "file_open")
+    if ((function.position || function.file_open)
         && !expression->vhdl->operands.empty()) {
         const auto file = hir_referenced_declaration(
             expression->vhdl->operands.front());
@@ -510,13 +580,17 @@ Lowerer::hir_vhdl_file_call_type(
         : expression && expression->vhdl != nullptr
         ? std::string_view { expression->vhdl->text }
         : std::string_view { };
-    const auto simple = vhdl_simple_name(name);
-    const auto kind = vhdl_file_function_kind(simple);
+    const auto function = expression && expression->vhdl != nullptr
+        ? vhdl_file_function(*expression->vhdl,
+              hir_resolver().vhdl_scope_analyzed(expression->vhdl->scope),
+              vhdl_simple_name(name))
+        : VhdlFileFunction { };
+    const auto kind = function.position;
     if (hir_vhdl_native_callee(expression_id) != nullptr) {
         // ENDLINE: BOOLEAN.
         return { 1U, frontend::ValueDomain::Boolean };
     }
-    if (simple == "file_open" || kind == FilePositionKind::state
+    if (function.file_open || kind == FilePositionKind::state
         || kind == FilePositionKind::mode) {
         return { 2U, frontend::ValueDomain::Bit2 };
     }
@@ -716,10 +790,14 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_file_call(
             Binary { BinaryOperator::equal, empty, length, zero });
         return empty;
     }
+    const auto function = expression && expression->vhdl != nullptr
+        ? vhdl_file_function(*expression->vhdl,
+              hir_resolver().vhdl_scope_analyzed(expression->vhdl->scope),
+              vhdl_simple_name(name))
+        : VhdlFileFunction { };
     if (expression && expression->vhdl != nullptr
         && !expression->vhdl->operands.empty()
-        && (vhdl_file_function_kind(vhdl_simple_name(name))
-            || vhdl_simple_name(name) == "file_open")) {
+        && (function.position || function.file_open)) {
         const auto simple = vhdl_simple_name(name);
         const auto& operands = expression->vhdl->operands;
         const auto span = hir_source_span(expression->vhdl->source);
@@ -733,7 +811,7 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_file_call(
                 "VHDL file operation requires a whole file object", span);
             return std::nullopt;
         }
-        if (simple == "file_open") {
+        if (function.file_open) {
             // The impure function form returns the FILE_OPEN_STATUS.
             const auto mode_text = vhdl_file_open_mode(
                 operands.size() > 2U
@@ -762,7 +840,7 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_file_call(
                 *binding->local, *path, mode, status, true });
             return status;
         }
-        const auto kind = *vhdl_file_function_kind(simple);
+        const auto kind = *function.position;
         if (operands.size()
             > (kind == FilePositionKind::position ? 2U : 1U)) {
             report("FSIM-ELAB-VHFILE-009",
@@ -814,7 +892,7 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_file_call(
                 == semantic::vhdl::DeclarationForm::file
             || declaration->vhdl->object_class
                 == semantic::vhdl::ObjectClass::file);
-    if (vhdl_simple_name(name) != "endfile" && !unnamed_file_call) {
+    if (!function.endfile && !unnamed_file_call) {
         return std::nullopt;
     }
     const auto binding = file
@@ -918,26 +996,35 @@ bool Lowerer::is_hir_vhdl_file_statement(
                    *statement->vhdl->resolved_procedure))
             != FileProcedure::none;
     }
-    if (vhdl_file_procedure_name(
-            statement->vhdl->procedure.canonical.empty()
-                ? statement->vhdl->procedure.spelling
-                : statement->vhdl->procedure.canonical)
-        == FileProcedure::none) {
-        return false;
+    // A call of an analyzed unit names the implicit operation it applies
+    // (5.5.2) on the Statement.
+    if (statement->vhdl->predefined_operation
+        != semantic::vhdl::PredefinedOperation::none) {
+        return file_predefined_procedure(
+                   statement->vhdl->predefined_operation)
+            != FileProcedure::none;
     }
     const auto name = vhdl_file_procedure_name(
-        statement->vhdl->procedure.text());
-    // Predefined READ, WRITE and FLUSH take a file object (IEEE 1076-2019
-    // 5.5.2); the STD_LOGIC_TEXTIO procedures take a line.
+        statement->vhdl->procedure.canonical.empty()
+            ? statement->vhdl->procedure.spelling
+            : statement->vhdl->procedure.canonical);
     // The STD_LOGIC_TEXTIO procedures (projected) are file operations only
     // when a declaration of that name is visible; otherwise the name
     // denotes nothing (e.g. STD.TEXTIO HREAD before VHDL-2008, IEEE
-    // 1076-2019 16.4). FILE_OPEN, FILE_CLOSE, ... are implicit (5.5.2).
+    // 1076-2019 16.4). Spelling kept until BD2 E2 (real STD_LOGIC_TEXTIO
+    // sources).
     if (name == FileProcedure::hread || name == FileProcedure::hwrite
         || name == FileProcedure::oread || name == FileProcedure::owrite) {
         return !hir_vhdl_callable_candidates(
             statement->vhdl->procedure, statement->vhdl->scope)
                     .empty();
+    }
+    // A call the typing did not decide (generic file types, BD2 E4) and a
+    // unit analysis did not type (BD2 E6) have no stored identity: the
+    // spelling decides, and predefined READ, WRITE and FLUSH take a file
+    // object (IEEE 1076-2019 5.5.2) where the TEXTIO ones take a line.
+    if (name == FileProcedure::none) {
+        return false;
     }
     if (name != FileProcedure::read && name != FileProcedure::write
         && name != FileProcedure::flush) {
@@ -3553,16 +3640,30 @@ bool Lowerer::lower_hir_vhdl_file_statement(
     // ordinary procedure; the predefined file operations (IEEE 1076-2019
     // 5.5.2) and the STD_LOGIC_TEXTIO procedures have no declaration.
     FileProcedure name;
+    bool predefined { };
     const semantic::VhdlNativeIntrinsic* native { };
     if (call.resolved_procedure) {
         native = file_native_declaration(
             *specialized_hir_unit_, *call.resolved_procedure);
         name = file_native_procedure(native);
+    } else if (call.predefined_operation
+        != semantic::vhdl::PredefinedOperation::none) {
+        name = file_predefined_procedure(call.predefined_operation);
+        predefined = true;
     } else {
+        // Spelling: HREAD, HWRITE, OREAD, OWRITE of the projected
+        // STD_LOGIC_TEXTIO (BD2 E2), a call the typing did not decide (BD2
+        // E4) and a unit analysis did not type (BD2 E6); the caller decided
+        // is_hir_vhdl_file_statement first.
         name = vhdl_file_procedure_name(call.procedure.text());
     }
     if (name == FileProcedure::none) {
         return false;
+    }
+    if (predefined
+        && call.resolved_formals.size() != call.procedure_arguments.size()) {
+        throw std::logic_error(
+            "predefined file operation call has no stored formals");
     }
     // The procedure for diagnostics: a native one's designator (an alias
     // names its target), else the call's spelling (canonical form).
@@ -3579,6 +3680,18 @@ bool Lowerer::lower_hir_vhdl_file_statement(
     const auto actual = [&](const std::string_view formal,
                             const std::size_t position)
         -> std::optional<semantic::ExpressionId> {
+        if (predefined) {
+            // The implicit profile's formal order (file_operations of the
+            // typing, IEEE 1076-2019 5.5.2): `position` is the stored
+            // position of the formal, whatever the association's form.
+            for (std::size_t index { };
+                index < call.procedure_arguments.size(); ++index) {
+                if (call.resolved_formals[index] == position) {
+                    return call.procedure_arguments[index].actual;
+                }
+            }
+            return std::nullopt;
+        }
         std::size_t positional { };
         for (const auto& association : call.procedure_arguments) {
             if (association.formal) {
@@ -3639,6 +3752,20 @@ bool Lowerer::lower_hir_vhdl_file_statement(
     };
     const auto file_element_subtype = [&](const semantic::ExpressionId value)
         -> std::optional<semantic::vhdl::SubtypeIndication> {
+        // The file type of a predefined operation is stored on the call
+        // (Statement::predefined_operation_type, the base type of operand 0).
+        if (predefined
+            && call.predefined_operation_type.kind
+                == semantic::vhdl::TypeIdentity::Kind::declared) {
+            const auto stored = specialized_hir_unit_->find_type(
+                call.predefined_operation_type.declared);
+            if (stored && stored->vhdl != nullptr
+                && stored->vhdl->form == semantic::vhdl::TypeForm::file
+                && stored->vhdl->element_subtype) {
+                return hir_effective_vhdl_subtype(
+                    *stored->vhdl->element_subtype);
+            }
+        }
         const auto declaration_id = hir_target_declaration(value);
         const auto declaration = declaration_id
             ? specialized_hir_unit_->find_declaration(*declaration_id)
@@ -3928,19 +4055,29 @@ bool Lowerer::lower_hir_vhdl_file_statement(
         return true;
     }
 
+    // FILE_OPEN has two implicit procedures (5.5.2): (F, EXTERNAL_NAME,
+    // OPEN_KIND) and (STATUS, F, EXTERNAL_NAME, OPEN_KIND), told apart by
+    // PredefinedOperation::file_open and file_open_status; the stored formal
+    // positions are those of the picked profile.
     bool status_form { };
     if (name == FileProcedure::file_open) {
-        status_form = call.procedure_arguments.size() == 4U
-            || std::ranges::any_of(
-                call.procedure_arguments,
-                [](const semantic::vhdl::ProcedureAssociation& association) {
-                    return association.formal
-                        && vhdl_simple_name(
-                            association.formal->canonical.empty()
-                                ? association.formal->spelling
-                                : association.formal->canonical)
-                            == "status";
-                });
+        if (predefined) {
+            status_form = call.predefined_operation
+                == semantic::vhdl::PredefinedOperation::file_open_status;
+        } else {
+            // BD2 E6: a unit analysis did not type.
+            status_form = call.procedure_arguments.size() == 4U
+                || std::ranges::any_of(
+                    call.procedure_arguments,
+                    [](const semantic::vhdl::ProcedureAssociation& association) {
+                        return association.formal
+                            && vhdl_simple_name(
+                                association.formal->canonical.empty()
+                                    ? association.formal->spelling
+                                    : association.formal->canonical)
+                                == "status";
+                    });
+        }
     }
     const auto file = file_actual(status_form ? 1U : 0U);
     const bool positioning = name == FileProcedure::file_rewind || name == FileProcedure::file_seek

@@ -135,10 +135,8 @@ using ScalarKind = frontend::SystemVerilogScalarKind;
         if (record == nullptr) {
             return false;
         }
-        if (std::ranges::any_of(design.systemverilog_hir.classes(),
-                [&](const semantic::sv::ClassDeclaration& candidate) {
-                    return candidate.scope == record->id;
-                })) {
+        // BD2 E1 R2: any class declared in this scope.
+        if (!design.systemverilog_classes_in_scope(record->id).empty()) {
             return true;
         }
         const auto unit = design.find_unit(record->unit);
@@ -150,6 +148,31 @@ using ScalarKind = frontend::SystemVerilogScalarKind;
         current = record->parent;
     }
     return false;
+}
+
+/// BD2 E1 R2: the positions (ascending, unique) of the classes that can match
+/// a class constant `identity` (`C::name`): a class with a property of that
+/// canonical identity, or the class whose canonical identity is the part
+/// before the last "::". The old walk visited every class in table order;
+/// callers apply the old per-class test to these in the same order.
+[[nodiscard]] std::vector<std::uint32_t> class_constant_candidates(
+    const semantic::CompiledDesign& design, const std::string_view identity,
+    const std::size_t cut)
+{
+    std::vector<std::uint32_t> positions;
+    for (const auto& holder :
+        design.systemverilog_class_properties_with_identity(identity)) {
+        positions.push_back(holder.class_position);
+    }
+    if (cut != std::string_view::npos) {
+        const auto owners
+            = design.systemverilog_classes_with_identity(identity.substr(0U, cut));
+        positions.insert(positions.end(), owners.begin(), owners.end());
+    }
+    std::ranges::sort(positions);
+    positions.erase(
+        std::unique(positions.begin(), positions.end()), positions.end());
+    return positions;
 }
 
 [[nodiscard]] std::optional<semantic::DeclarationId>
@@ -5109,12 +5132,19 @@ private:
         // with the selection's parameters (IEEE 1800-2017 8.25.1, 13.4.3).
         if (record.marker == support::ExpressionMarker::sv_static_method) {
             const std::string_view identity { record.marker_argument };
-            for (const auto& candidate :
-                specialization_.design().systemverilog_hir.classes()) {
+            // BD2 E1 R2: the methods of this canonical identity (class order,
+            // then member order); the first one of a non-forward class is the
+            // old first match.
+            const auto& static_design = specialization_.design();
+            for (const auto& holder :
+                static_design.systemverilog_class_methods_with_identity(
+                    identity)) {
+                const auto& candidate
+                    = static_design.systemverilog_hir.classes()[
+                        holder.class_position];
                 if (candidate.forward_declaration) continue;
-                const auto method = std::ranges::find(candidate.methods,
-                    identity, &semantic::sv::ClassMethod::canonical_identity);
-                if (method == candidate.methods.end()) continue;
+                const auto method
+                    = candidate.methods.begin() + holder.member_position;
                 const auto declaration
                     = specialization_.find_declaration(method->declaration);
                 if (!method->static_method || !declaration
@@ -10121,8 +10151,11 @@ private:
         const semantic::sv::ClassDeclaration* owner { };
         const semantic::sv::ClassProperty* property { };
         const semantic::sv::ClassParameter* formal { };
-        for (const auto& candidate :
-            specialization_.design().systemverilog_hir.classes()) {
+        for (const auto candidate_position : class_constant_candidates(
+                 specialization_.design(), identity, cut)) {
+            const auto& candidate
+                = specialization_.design().systemverilog_hir.classes()[
+                    candidate_position];
             if (candidate.forward_declaration) continue;
             if (const auto found = std::ranges::find(candidate.properties,
                     identity,
@@ -10496,8 +10529,11 @@ bool hir_systemverilog_constant_expression(
                     ? std::string_view { source.marker_argument }
                     : std::string_view { };
                 const auto cut = identity.rfind("::");
-                for (const auto& owner :
-                    specialization.design().systemverilog_hir.classes()) {
+                for (const auto owner_position : class_constant_candidates(
+                         specialization.design(), identity, cut)) {
+                    const auto& owner
+                        = specialization.design().systemverilog_hir.classes()[
+                            owner_position];
                     if (owner.forward_declaration) continue;
                     if (std::ranges::any_of(owner.properties,
                             [&](const semantic::sv::ClassProperty& property) {

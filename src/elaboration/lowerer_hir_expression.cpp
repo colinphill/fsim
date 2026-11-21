@@ -41,6 +41,7 @@
 
 #include <charconv>
 #include <cctype>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
@@ -72,6 +73,17 @@
 namespace fsim::elaboration {
 
 namespace {
+
+// BD2 E1 R2c: FSIM_VERIFY_LOOKUP_INDEXES=1 cross-checks the interface-handle
+// reverse index against the scans it replaces.
+[[nodiscard]] bool hir_verify_lookup_indexes() noexcept
+{
+    static const bool verify = [] {
+        const char* value = std::getenv("FSIM_VERIFY_LOOKUP_INDEXES");
+        return value != nullptr && value[0] == '1';
+    }();
+    return verify;
+}
 
 // String methods that read a string and are lowered as a runtime string
 // method (IEEE 1800-2023 6.16.3, 6.16.7 to 6.16.9).
@@ -3916,11 +3928,12 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_signal_attribute(
         };
         const std::vector<std::size_t> no_callable_ancestry;
         if (declaration && process_scope) {
-            for (const auto& process : specialized_hir_unit_->design()
-                                           .vhdl_hir.processes()) {
-                if (process.scope != *process_scope) {
-                    continue;
-                }
+            // BD2 E1 R2: processes of this scope from the hub (table order).
+            const auto& process_design = specialized_hir_unit_->design();
+            for (const auto process_position :
+                process_design.vhdl_processes_in_scope(*process_scope)) {
+                const auto& process
+                    = process_design.vhdl_hir.processes()[process_position];
                 for (const auto statement : process.statements) {
                     statement_drives(
                         statement_drives, statement,
@@ -13671,14 +13684,57 @@ Lowerer::hir_hierarchical_parameter(
                     if (prefix == systemverilog_interface_handles_->end()) {
                         continue;
                     }
-                    for (const auto& candidate : design_.specializations_) {
-                        const auto owner = systemverilog_interface_handles_->find(
-                            candidate.instance);
-                        if (candidate.instance != path.substr(0U, dot)
-                            && owner != systemverilog_interface_handles_->end()
-                            && owner->second == prefix->second) {
-                            through_port = candidate.instance + path.substr(dot);
-                            break;
+                    // BD2 E1 R2c: the first specialization (table order)
+                    // whose instance shares the prefix's handle, other than
+                    // the prefix itself (reverse handle index + the
+                    // specialization path index); the old scan only
+                    // cross-checks in verify mode.
+                    const auto prefix_path = path.substr(0U, dot);
+                    const auto scanned_through_port = [&]() {
+                        for (const auto& candidate : design_.specializations_) {
+                            const auto owner
+                                = systemverilog_interface_handles_->find(
+                                    candidate.instance);
+                            if (candidate.instance != prefix_path
+                                && owner
+                                    != systemverilog_interface_handles_->end()
+                                && owner->second == prefix->second) {
+                                return std::optional<std::string> {
+                                    candidate.instance + path.substr(dot) };
+                            }
+                        }
+                        return std::optional<std::string> { };
+                    };
+                    {
+                        std::size_t best = design_.specializations_.size();
+                        for (const auto* shared_path :
+                            hir_interface_handle_index()
+                                .paths_with_handle(prefix->second)) {
+                            if (*shared_path == prefix_path) {
+                                continue;
+                            }
+                            const auto positions
+                                = design_.specialization_positions(*shared_path);
+                            if (!positions.empty()) {
+                                best = std::min<std::size_t>(
+                                    best, positions.front());
+                            }
+                        }
+                        std::optional<std::string> indexed;
+                        if (best < design_.specializations_.size()) {
+                            indexed = design_.specializations_[best].instance
+                                + path.substr(dot);
+                        }
+                        if (hir_verify_lookup_indexes()
+                            && indexed != scanned_through_port()) {
+                            std::fprintf(stderr,
+                                "FSIM_VERIFY_LOOKUP_INDEXES: interface handle "
+                                "index (through port) disagrees with the "
+                                "scan\n");
+                            std::abort();
+                        }
+                        if (indexed) {
+                            through_port = std::move(*indexed);
                         }
                     }
                     if (dot == 0U) {
@@ -13687,19 +13743,74 @@ Lowerer::hir_hierarchical_parameter(
                 }
             }
         }
-        for (const auto& specialization : design_.specializations_) {
-            if (specialization.instance != path
-                && (through_port.empty()
-                    || specialization.instance != through_port)
-                && !(handle
-                    && [&] {
-                           const auto found
-                               = systemverilog_interface_handles_->find(
-                                   specialization.instance);
-                           return found
-                                   != systemverilog_interface_handles_->end()
-                               && found->second == *handle;
-                       }())) {
+        // BD2 E1 R2c: the first matching specialization decides (every path
+        // below returns). Candidates are the specializations whose instance
+        // is `path`, is `through_port`, or shares the interface handle; the
+        // first one comes from the specialization path index and the
+        // handle's reverse index (the scan only cross-checks in verify
+        // mode).
+        const auto specialization_matches
+            = [&](const auto& specialization) {
+                  return specialization.instance == path
+                      || (!through_port.empty()
+                          && specialization.instance == through_port)
+                      || (handle
+                          && [&] {
+                                 const auto found
+                                     = systemverilog_interface_handles_->find(
+                                         specialization.instance);
+                                 return found
+                                         != systemverilog_interface_handles_
+                                                ->end()
+                                     && found->second == *handle;
+                             }());
+              };
+        std::size_t first_specialization = 0U;
+        {
+            std::size_t indexed_first = design_.specializations_.size();
+            const auto consider = [&](const std::string& instance_path) {
+                const auto positions
+                    = design_.specialization_positions(instance_path);
+                if (!positions.empty()) {
+                    indexed_first = std::min<std::size_t>(
+                        indexed_first, positions.front());
+                }
+            };
+            consider(path);
+            if (!through_port.empty()) {
+                consider(through_port);
+            }
+            if (handle) {
+                for (const auto* shared_path :
+                    hir_interface_handle_index().paths_with_handle(*handle)) {
+                    consider(*shared_path);
+                }
+            }
+            if (hir_verify_lookup_indexes()) {
+                std::size_t scanned_first = design_.specializations_.size();
+                for (std::size_t position { };
+                     position < design_.specializations_.size(); ++position) {
+                    if (specialization_matches(
+                            design_.specializations_[position])) {
+                        scanned_first = position;
+                        break;
+                    }
+                }
+                if (scanned_first != indexed_first) {
+                    std::fprintf(stderr,
+                        "FSIM_VERIFY_LOOKUP_INDEXES: specialization path / "
+                        "interface handle index disagrees with the scan\n");
+                    std::abort();
+                }
+            }
+            first_specialization = indexed_first;
+        }
+        for (std::size_t specialization_position = first_specialization;
+             specialization_position < design_.specializations_.size();
+             ++specialization_position) {
+            const auto& specialization
+                = design_.specializations_[specialization_position];
+            if (!specialization_matches(specialization)) {
                 continue;
             }
             // The parameter's value, else an unpacked array parameter's bit
@@ -14278,8 +14389,14 @@ std::optional<RegisterId> Lowerer::lower_hir_virtual_interface_member_handle(
     if (!object || specialized_hir_unit_ == nullptr) {
         return std::nullopt;
     }
-    for (const auto& declaration :
-        specialized_hir_unit_->design().systemverilog_hir.classes()) {
+    // BD2 E1 R2: the classes listing the receiver, table order; the old
+    // property predicate runs unchanged inside each.
+    for (const auto& holder : specialized_hir_unit_->design()
+                                  .systemverilog_classes_holding_member(
+                                      member.receiver)) {
+        const auto& declaration = specialized_hir_unit_->design()
+                                      .systemverilog_hir.classes()
+                                          [holder.class_position];
         for (const auto& property : declaration.properties) {
             if (property.declaration != member.receiver) {
                 continue;
@@ -14308,8 +14425,13 @@ std::optional<RegisterId> Lowerer::lower_hir_virtual_interface_handle(
         // A virtual interface held by a class property (`vif.clk` in a
         // method): read the handle through the object (IEEE 1800-2017
         // 25.9, 8.4).
-        for (const auto& declaration :
-            specialized_hir_unit_->design().systemverilog_hir.classes()) {
+        // BD2 E1 R2: the classes listing the receiver, table order.
+        for (const auto& holder : specialized_hir_unit_->design()
+                                      .systemverilog_classes_holding_member(
+                                          receiver)) {
+            const auto& declaration = specialized_hir_unit_->design()
+                                          .systemverilog_hir.classes()
+                                              [holder.class_position];
             for (const auto& property : declaration.properties) {
                 if (property.declaration != receiver) {
                     continue;
@@ -16582,10 +16704,18 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
             return std::nullopt;
         }
         std::optional<VhdlConstantTargetShape> result;
+        // BD2 E1 R2c: every declaration (table order) with this initializer
+        // (hub); the old per-declaration rule runs unchanged.
         // The initializer's owning constant may be in a linked unit rather
         // than the currently specialized unit.
-        for (const auto& declaration :
-            specialized_hir_unit_->design().vhdl_hir.declarations()) {
+        for (const auto owner_id : specialized_hir_unit_->design()
+                 .vhdl_declarations_initialized_by(expression_id)) {
+            const auto* owner_record = specialized_hir_unit_->design()
+                                           .vhdl_hir.find_declaration(owner_id);
+            if (owner_record == nullptr) {
+                continue;
+            }
+            const auto& declaration = *owner_record;
             if (declaration.form
                     != semantic::vhdl::DeclarationForm::constant
                 || !declaration.initializer
@@ -29403,9 +29533,13 @@ std::optional<std::string> Lowerer::hir_vhdl_path_text(
     };
     const auto subprogram_of_scope = [&](const semantic::ScopeId scope)
         -> const semantic::vhdl::Declaration* {
-        for (const auto& candidate : design.vhdl_hir.declarations()) {
-            if (candidate.nested_scope == scope && candidate.callable) {
-                return &candidate;
+        // BD2 E1: the first VHDL callable declaring `scope` as its nested
+        // scope (hub callables_by_scope keeps the first, VHDL before SV).
+        if (const auto callable = design.callable_of_scope(scope)) {
+            const auto* found = design.vhdl_hir.find_declaration(*callable);
+            if (found != nullptr && found->nested_scope == scope
+                && found->callable) {
+                return found;
             }
         }
         return nullptr;
@@ -29589,7 +29723,10 @@ std::optional<std::string> Lowerer::hir_vhdl_path_text(
         if (library == "work") {
             library = lower(current_unit->vhdl->library);
         }
-        for (const auto& unit : design.vhdl_hir.units()) {
+        // BD2 E1: units whose name equals `name` ignoring ASCII case (a
+        // superset of the lower() comparison), table order; old predicate.
+        for (const auto position : design.vhdl_units_named_ignoring_case(name)) {
+            const auto& unit = design.vhdl_hir.units()[position];
             if (unit.kind == semantic::vhdl::UnitKind::package
                 && lower(unit.name) == name
                 && lower(unit.library) == library) {
@@ -29603,10 +29740,15 @@ std::optional<std::string> Lowerer::hir_vhdl_path_text(
         return text({ }) + ":";
     }
     // A process or block label: the scope with that name.
-    for (std::size_t index { }; index < scopes.size(); ++index) {
-        if (scopes[index].unit == specialized_hir_unit_->unit()
-            && lower(scopes[index].name) == name) {
-            return text(scope_labels(scopes[index].id)) + ":";
+    // BD2 E1 R2c: the unit's scopes whose name equals `name` ignoring ASCII
+    // case (hub, scope order); the old predicate runs unchanged.
+    for (const auto candidate_scope : design.scopes_of_unit_named_ignoring_case(
+             specialized_hir_unit_->unit(), name)) {
+        const auto* record = design.find_scope(candidate_scope);
+        if (record != nullptr
+            && record->unit == specialized_hir_unit_->unit()
+            && lower(record->name) == name) {
+            return text(scope_labels(record->id)) + ":";
         }
     }
     // A generic actual naming its own instance's label (`u : entity e

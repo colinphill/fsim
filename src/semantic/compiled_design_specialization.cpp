@@ -761,16 +761,23 @@ const vhdl::Unit* primary_entity(
     if (architecture.kind != vhdl::UnitKind::architecture) {
         return nullptr;
     }
-    const auto found = std::ranges::find_if(
-        design.vhdl_units(), [&](const vhdl::Unit& candidate) {
-            return candidate.kind == vhdl::UnitKind::entity
-                && support::equal_ignoring_ascii_case(
-                    normalized_library(candidate.library),
-                    normalized_library(architecture.library))
-                && support::equal_ignoring_ascii_case(
-                    candidate.name, architecture.primary_name);
-        });
-    return found == design.vhdl_units().end() ? nullptr : &*found;
+    // BD2 E1 R1b: the first entity (table order) among the units whose name
+    // equals the architecture's primary name ignoring case (hub index), by
+    // the former predicate.
+    const auto units = design.vhdl_units();
+    for (const auto position : design.vhdl_units_named_ignoring_case(
+             architecture.primary_name)) {
+        const auto& candidate = units[position];
+        if (candidate.kind == vhdl::UnitKind::entity
+            && support::equal_ignoring_ascii_case(
+                normalized_library(candidate.library),
+                normalized_library(architecture.library))
+            && support::equal_ignoring_ascii_case(
+                candidate.name, architecture.primary_name)) {
+            return &candidate;
+        }
+    }
+    return nullptr;
 }
 
 void add_systemverilog_actuals(const CompiledDesign& design,
@@ -916,16 +923,11 @@ bool intersects(const ResidualDependencies& dependencies,
             });
 }
 
-bool expression_is_in_units(const CompiledDesign& design,
-    const ScopeId scope, const std::set<UnitId>& units)
-{
-    return scope.valid() && scope.value() < design.semantics.scopes().size()
-        && units.contains(design.semantics.scopes()[scope.value()].unit);
-}
-
-template <typename Expression>
+// BD2 E1 R1: reads the design's per-unit SystemVerilog expression index
+// (the expressions whose scope belongs to the unit) instead of testing every
+// expression of the linked design; callers canonicalize the output, so the
+// per-unit order is immaterial.
 void collect_expressions(const CompiledDesign& design,
-    const std::vector<Expression>& expressions,
     const std::set<UnitId>& units, const ActualDependencies& actuals,
     std::vector<ExpressionId>& output)
 {
@@ -933,11 +935,15 @@ void collect_expressions(const CompiledDesign& design,
         // intersects() cannot hold without an actual.
         return;
     }
-    for (const auto& expression : expressions) {
-        if (!expression.folded
-            && expression_is_in_units(design, expression.scope, units)
-            && intersects(expression.dependencies, actuals)) {
-            output.push_back(expression.id);
+    const auto& expressions = design.systemverilog_hir.expressions();
+    for (const auto unit : units) {
+        const auto& items = design.systemverilog_unit_items(unit);
+        for (const auto position : items.expressions) {
+            const auto& expression = expressions[position];
+            if (!expression.folded
+                && intersects(expression.dependencies, actuals)) {
+                output.push_back(expression.id);
+            }
         }
     }
 }
@@ -945,7 +951,7 @@ void collect_expressions(const CompiledDesign& design,
 // The VHDL variant reads the design's per-unit expression index instead of
 // testing every expression of the linked design. The index lists the
 // expressions whose scope belongs to the unit, which is exactly what
-// expression_is_in_units tests; callers canonicalize the output, so the
+// the scope test of the former SystemVerilog scan; callers canonicalize the output, so the
 // per-unit order is immaterial.
 void collect_vhdl_expressions(const CompiledDesign& design,
     const std::set<UnitId>& units, const ActualDependencies& actuals,
@@ -958,11 +964,6 @@ void collect_vhdl_expressions(const CompiledDesign& design,
     const auto& expressions = design.vhdl_hir.expressions();
     for (const auto unit : units) {
         const auto* items = design.vhdl_unit_items(unit);
-        if (items == nullptr) {
-            // The lookup indexes are not current: scan the whole design.
-            collect_expressions(design, expressions, units, actuals, output);
-            return;
-        }
         for (const auto position : items->expressions) {
             const auto& expression = expressions[position];
             if (!expression.folded
@@ -5551,11 +5552,8 @@ private:
             if (candidate == owner) {
                 return true;
             }
-            const auto scope = std::ranges::find_if(
-                scopes, [&](const auto& record) {
-                    return record.id == candidate;
-                });
-            if (scope == scopes.end()) {
+            const auto* scope = unit_.design().find_scope(candidate);
+            if (scope == nullptr) {
                 return false;
             }
             candidate = scope->parent.value_or(ScopeId { });
@@ -16592,11 +16590,8 @@ void select_systemverilog_generate(const sv::GenerateRegion& generate,
 const vhdl::GenerateRegion* vhdl_else_generate(
     const vhdl::GenerateRegion& generate)
 {
-    const auto label = generate.alternative_label.empty()
-        ? generate.label + ".else"
-        : generate.alternative_label;
     const auto found = std::ranges::find(
-        generate.nested, label, &vhdl::GenerateRegion::label);
+        generate.nested, true, &vhdl::GenerateRegion::else_branch);
     return found == generate.nested.end() ? nullptr : &*found;
 }
 
@@ -17453,15 +17448,25 @@ std::string vhdl_declaration_identity(
         const auto owner = design.find_unit(owner_id);
         if (owner && owner->vhdl != nullptr
             && owner->vhdl->kind == vhdl::UnitKind::package) {
-            for (const auto& unit : design.vhdl_units()) {
-                if (unit.kind != vhdl::UnitKind::package
-                    || unit.primary_name.empty()
-                    || !support::equal_ignoring_ascii_case(
+            // BD2 E1 R1b: the package bodies (unit order) among the units of
+            // the package's name (hub index, ignoring case), by the former
+            // predicate.
+            std::vector<const vhdl::Unit*> bodies;
+            const auto vhdl_units = design.vhdl_units();
+            for (const auto position :
+                design.vhdl_units_named_ignoring_case(owner->vhdl->name)) {
+                const auto& unit = vhdl_units[position];
+                if (unit.kind == vhdl::UnitKind::package
+                    && !unit.primary_name.empty()
+                    && support::equal_ignoring_ascii_case(
                         unit.library, owner->vhdl->library)
-                    || !support::equal_ignoring_ascii_case(
+                    && support::equal_ignoring_ascii_case(
                         unit.name, owner->vhdl->name)) {
-                    continue;
+                    bodies.push_back(&unit);
                 }
+            }
+            for (const auto* unit_pointer : bodies) {
+                const auto& unit = *unit_pointer;
                 for (const auto candidate_id : unit.declarations) {
                     const auto candidate
                         = design.find_declaration(candidate_id);
@@ -18171,29 +18176,31 @@ std::optional<InferredVhdlTypeActual> vhdl_type_mark_actual(
     if (!declaration && !standard_mark) {
         auto scope = std::optional<ScopeId> { expression.scope };
         while (scope && !declaration) {
+            // BD2 E1 R1c: the scope's declarations (one scope's list) with the
+            // former predicate.
             std::optional<DeclarationId> candidate;
-            for (const auto& record : design.vhdl_hir.declarations()) {
-                if (record.scope != *scope
-                    || !vhdl_type_declaration_form(record.form)
+            const auto in_scope = design.vhdl_declarations_in_scope(*scope);
+            for (const auto record_id :
+                in_scope ? *in_scope : std::span<const DeclarationId> { }) {
+                const auto* record = design.vhdl_hir.find_declaration(record_id);
+                if (record == nullptr
+                    || !vhdl_type_declaration_form(record->form)
                     || !support::equal_ignoring_ascii_case(
-                        record.name, type_name)) {
+                        record->name, type_name)) {
                     continue;
                 }
                 if (candidate) {
                     candidate.reset();
                     break;
                 }
-                candidate = record.id;
+                candidate = record->id;
             }
             if (candidate) {
                 declaration = candidate;
                 break;
             }
-            const auto found = std::ranges::find(
-                design.semantics.scopes(), *scope, &Scope::id);
-            scope = found != design.semantics.scopes().end()
-                ? found->parent
-                : std::nullopt;
+            const auto* found = design.find_scope(*scope);
+            scope = found != nullptr ? found->parent : std::nullopt;
         }
     }
     if (!declaration && !standard_mark) {
@@ -18202,18 +18209,24 @@ std::optional<InferredVhdlTypeActual> vhdl_type_mark_actual(
             separator != std::string_view::npos) {
             simple_type_name.remove_prefix(separator + 1U);
         }
+        // BD2 E1 R1c: the declarations of that name ignoring case (hub
+        // index) with the former type-form filter; exactly one is the answer.
         std::optional<DeclarationId> candidate;
-        for (const auto& record : design.vhdl_hir.declarations()) {
-            if (!vhdl_type_declaration_form(record.form)
+        std::size_t matches { };
+        for (const auto record_id :
+            design.vhdl_declarations_named_ignoring_case(simple_type_name)) {
+            const auto* record = design.vhdl_hir.find_declaration(record_id);
+            if (record == nullptr
+                || !vhdl_type_declaration_form(record->form)
                 || !support::equal_ignoring_ascii_case(
-                    record.name, simple_type_name)) {
+                    record->name, simple_type_name)) {
                 continue;
             }
-            if (candidate) {
-                candidate.reset();
-                break;
-            }
-            candidate = record.id;
+            ++matches;
+            candidate = record->id;
+        }
+        if (matches != 1U) {
+            candidate.reset();
         }
         declaration = candidate;
     }
@@ -18898,8 +18911,7 @@ make_specialized_hir_overlay_from_validated_design(
     std::ranges::sort(result.actual_identities, {},
         &SpecializedHirActualIdentity::declaration);
     if (selected->systemverilog != nullptr) {
-        collect_expressions(design,
-            design.systemverilog_hir.expressions(), dependency_units,
+        collect_expressions(design, dependency_units,
             *dependencies, result.residual_expressions);
         collect_generates(*selected->systemverilog,
             *dependencies, result.dependent_generates);
@@ -20499,18 +20511,11 @@ namespace {
             consider(type, std::nullopt);
         }
         const auto& types = unit.design().vhdl_hir.types();
-        if (indexed) {
-            for (const auto& entry : *indexed) {
-                if (entry.type_position < types.size()
-                    && !is_replaced(types[entry.type_position].id)) {
-                    consider(types[entry.type_position], entry.member_position);
-                }
-            }
-        } else {
-            for (const auto& type : types) {
-                if (!is_replaced(type.id)) {
-                    consider(type, std::nullopt);
-                }
+        for (const auto& entry : indexed.value_or(
+                 std::span<const CompiledVhdlTypeMemberIndexEntry> { })) {
+            if (entry.type_position < types.size()
+                && !is_replaced(types[entry.type_position].id)) {
+                consider(types[entry.type_position], entry.member_position);
             }
         }
         if (!replaced.empty()) {
@@ -20554,15 +20559,10 @@ SpecializedHirUnit::vhdl_types_named(const std::string_view name) const
             result.push_back(&type);
         }
     };
-    if (const auto positions = design_->vhdl_type_positions_named(name)) {
-        for (const auto position : *positions) {
-            if (position < types.size()) {
-                consider(types[position]);
-            }
-        }
-    } else {
-        for (const auto& type : types) {
-            consider(type);
+    for (const auto position : design_->vhdl_type_positions_named(name)
+             .value_or(std::span<const std::uint32_t> { })) {
+        if (position < types.size()) {
+            consider(types[position]);
         }
     }
     if (!vhdl_types_.get().empty()) {
@@ -20969,7 +20969,11 @@ SpecializedHirUnit::vhdl_declaration_dependency_units(
     const auto add_matching_package_units = [&](
                                                 const std::string_view library,
                                                 const std::string_view name) {
-        for (const auto& candidate : design_->vhdl_units()) {
+        // BD2 E1 R1b: the units of that name (hub index, ignoring case).
+        const auto package_units = design_->vhdl_units();
+        for (const auto position :
+            design_->vhdl_units_named_ignoring_case(name)) {
+            const auto& candidate = package_units[position];
             if (candidate.kind == vhdl::UnitKind::package
                 && support::equal_ignoring_ascii_case(
                     normalized_library(candidate.library),
@@ -20978,23 +20982,6 @@ SpecializedHirUnit::vhdl_declaration_dependency_units(
                 units.insert(candidate.id);
             }
         }
-    };
-    const auto scope_within = [&](ScopeId scope, const ScopeId owner) {
-        std::set<ScopeId> visited_scopes;
-        while (scope.valid()
-            && scope.value() < design_->semantics.scopes().size()
-            && visited_scopes.insert(scope).second) {
-            if (scope == owner) {
-                return true;
-            }
-            const auto parent
-                = design_->semantics.scopes()[scope.value()].parent;
-            if (!parent) {
-                break;
-            }
-            scope = *parent;
-        }
-        return false;
     };
     std::function<void(DeclarationId)> visit;
     std::function<void(const vhdl::SubtypeIndication&)> visit_subtype;
@@ -21085,10 +21072,34 @@ SpecializedHirUnit::vhdl_declaration_dependency_units(
         if (!record.nested_scope) {
             return;
         }
-        for (const auto& expression : design_->vhdl_hir.expressions()) {
-            if (!scope_within(expression.scope, *record.nested_scope)) {
-                continue;
+        // BD2 E1 R1: the expressions whose scope is the nested scope or one
+        // of its descendants, from the per-scope expression index and the
+        // scope children (the order does not matter: the visit is a
+        // closure over sets).
+        std::vector<const vhdl::Expression*> nested_expressions;
+        {
+            std::set<ScopeId> seen_scopes;
+            std::vector<ScopeId> pending { *record.nested_scope };
+            while (!pending.empty()) {
+                const auto scope_now = pending.back();
+                pending.pop_back();
+                if (!scope_now.valid()
+                    || scope_now.value() >= design_->semantics.scopes().size()
+                    || !seen_scopes.insert(scope_now).second) {
+                    continue;
+                }
+                for (const auto position :
+                    design_->vhdl_expressions_in_scope(scope_now)) {
+                    nested_expressions.push_back(
+                        &design_->vhdl_hir.expressions()[position]);
+                }
+                for (const auto child : design_->scope_children(scope_now)) {
+                    pending.push_back(child);
+                }
             }
+        }
+        for (const auto* expression_pointer : nested_expressions) {
+            const auto& expression = *expression_pointer;
             for (const auto package : expression.dependencies.packages) {
                 units.insert(package);
             }

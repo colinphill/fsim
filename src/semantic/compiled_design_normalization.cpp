@@ -4,6 +4,7 @@
 #include "fsim/semantic/compiled_design_resolver.hpp"
 #include "fsim/semantic/compiled_design_vhdl_resolution.hpp"
 
+#include <stdexcept>
 #include <algorithm>
 #include <map>
 #include <charconv>
@@ -192,25 +193,17 @@ std::string specparam_local_key(const ScopeId scope, const std::string& name)
 // the typical value here would make every use ignore --delay-mode and hide
 // the minimum and maximum alternatives from the elaborated paths.
 bool specparam_local_parameter(
-    const CompiledDesign& design, const sv::Declaration& declaration)
+    const CompiledDesign& /*design*/, const sv::Declaration& declaration)
 {
     if (normalization_indexes != nullptr) {
         return normalization_indexes->specparam_locals.contains(
             specparam_local_key(declaration.scope, declaration.name));
     }
-    for (const auto& unit : design.systemverilog_hir.units()) {
-        if (unit.scope != declaration.scope) {
-            continue;
-        }
-        for (const auto& timing : unit.timing) {
-            for (const auto& specparam : timing.specparams) {
-                if (!specparam.path_pulse && specparam.name == declaration.name) {
-                    return true;
-                }
-            }
-        }
-    }
-    return false;
+    // BD2 E1 R1c: normalize_compiled_design builds the pass indexes before
+    // any pass (and fails when it cannot), and this is called only from its
+    // passes.
+    throw std::logic_error(
+        "specparam_local_parameter: pass index missing");
 }
 
 template <typename Record, typename Id>
@@ -222,13 +215,17 @@ const Record* find_record(const std::vector<Record>& records, const Id id,
             return *found;
         }
     }
-    const auto found = std::ranges::find(records, id, &Record::id);
-    return found == records.end() ? nullptr : &*found;
+    // BD2 E1 R1c: every caller runs inside normalize_compiled_design, which
+    // builds the indexes first and never adds, removes or reorders records.
+    throw std::logic_error("find_record: pass index missing or stale");
 }
 
 const sv::Declaration* find_declaration(
     const sv::Hir& hir, const DeclarationId id)
 {
+    if (normalization_indexes == nullptr) {
+        return hir.find_declaration(id);
+    }
     return find_record(hir.declarations(), id,
         normalization_indexes == nullptr
             ? nullptr : &normalization_indexes->systemverilog_declarations);
@@ -237,6 +234,9 @@ const sv::Declaration* find_declaration(
 const vhdl::Declaration* find_declaration(
     const vhdl::Hir& hir, const DeclarationId id)
 {
+    if (normalization_indexes == nullptr) {
+        return hir.find_declaration(id);
+    }
     return find_record(hir.declarations(), id,
         normalization_indexes == nullptr
             ? nullptr : &normalization_indexes->vhdl_declarations);
@@ -669,23 +669,20 @@ const ConstantValue* bound_value(
 const vhdl::Statement* find_statement(
     const vhdl::Hir& hir, const StatementId id)
 {
-    return find_by_id(hir.statements(), id);
+    return hir.find_statement(id);
 }
 
 bool vhdl_callable_formal(
-    const CompiledDesign& design, const DeclarationId id,
+    const CompiledDesign& /*design*/, const DeclarationId id,
     const std::vector<DeclarationId>* cached_formals = nullptr)
 {
     if (cached_formals != nullptr) {
         return std::ranges::binary_search(*cached_formals, id);
     }
-    return std::ranges::any_of(
-        design.vhdl_hir.declarations(), [&](const auto& declaration) {
-            return declaration.callable
-                && std::ranges::find(
-                    declaration.callable->formals, id)
-                    != declaration.callable->formals.end();
-        });
+    // BD2 E1 R1c: every VHDL fold passes the guard cache (its only callers,
+    // fold_expression via annotate_expressions and add_initializer_dependencies,
+    // are given the cache built once per VHDL annotation pass).
+    throw std::logic_error("vhdl_callable_formal: pass index missing");
 }
 
 std::optional<ConstantValue> evaluate_vhdl_constant(
@@ -2612,11 +2609,16 @@ bool annotate_classes(CompiledDesign& design)
             return false;
         }
         for (const auto alias : declaration.type_aliases) {
-            const auto type = std::ranges::find(
-                design.systemverilog_hir.types(), alias,
-                &sv::TypeDefinition::declaration);
-            if (type == design.systemverilog_hir.types().end()
-                || !add_type_dependencies(
+            // BD2 E1 R1: the type declared by the alias (first match).
+            const auto type_position
+                = design.systemverilog_type_of(alias);
+            if (!type_position
+                || *type_position >= design.systemverilog_hir.types().size()) {
+                return false;
+            }
+            const auto* type
+                = &design.systemverilog_hir.types()[*type_position];
+            if (!add_type_dependencies(
                     expressions, type->base, declaration.dependencies)) {
                 return false;
             }
@@ -2710,7 +2712,7 @@ bool normalize_compiled_design(CompiledDesign& design) noexcept
             }
         }
     } catch (...) {
-        indexes.reset();
+        return false;
     }
     struct ActiveIndexes {
         explicit ActiveIndexes(const NormalizationIndexes* active) noexcept
@@ -2720,7 +2722,7 @@ bool normalize_compiled_design(CompiledDesign& design) noexcept
         ~ActiveIndexes() { normalization_indexes = nullptr; }
         ActiveIndexes(const ActiveIndexes&) = delete;
         ActiveIndexes& operator=(const ActiveIndexes&) = delete;
-    } active { indexes ? &*indexes : nullptr };
+    } active { &*indexes };
     if (!design.valid()) {
         return false;
     }

@@ -11,8 +11,11 @@
 
 #include <algorithm>
 #include <cctype>
+#include <map>
 #include <set>
 #include <tuple>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace fsim::app::application_detail {
 namespace {
@@ -22,61 +25,96 @@ std::string_view library_name(const std::string_view library)
     return library.empty() ? std::string_view { "work" } : library;
 }
 
-bool same_unit_identity(
-    const semantic::Unit& left, const semantic::Unit& right,
-    const VhdlUnitIdentifierForms& left_vhdl_forms,
-    const VhdlUnitIdentifierForms& right_vhdl_forms)
-{
-    const bool common_identity_matches
-        = left.language == right.language && left.kind == right.kind
-        && library_name(left.library) == library_name(right.library)
-        && left.name == right.name
-        && left.secondary_name == right.secondary_name;
-    if (!common_identity_matches) {
-        return false;
+// BD2 E1 R2: the VHDL identifier forms and the external flag of every unit,
+// built once per pass (the first HIR record with an id answers, as the
+// former linear searches did); never kept across a change of the design.
+class UnitFacts {
+public:
+    explicit UnitFacts(const semantic::CompiledDesign& design)
+    {
+        vhdl_.reserve(design.vhdl_hir.units().size());
+        for (const auto& unit : design.vhdl_hir.units()) {
+            vhdl_.emplace(unit.id.value(),
+                VhdlUnitIdentifierForms { true, unit.extended_name,
+                    unit.extended_primary_name });
+        }
+        external_.reserve(design.systemverilog_hir.units().size());
+        for (const auto& unit : design.systemverilog_hir.units()) {
+            external_.emplace(unit.id.value(), unit.external);
+        }
     }
-    return left.language != semantic::Language::vhdl
-        || (left_vhdl_forms.available && right_vhdl_forms.available
-            && left_vhdl_forms.name_extended
-                == right_vhdl_forms.name_extended
-            && left_vhdl_forms.primary_name_extended
-                == right_vhdl_forms.primary_name_extended);
-}
 
-VhdlUnitIdentifierForms vhdl_unit_identifier_forms(
-    const semantic::CompiledDesign& design, const semantic::UnitId id)
-{
-    const auto unit = std::ranges::find(
-        design.vhdl_hir.units(), id, &semantic::vhdl::Unit::id);
-    if (unit == design.vhdl_hir.units().end()) {
-        return { };
+    [[nodiscard]] VhdlUnitIdentifierForms forms(
+        const semantic::UnitId id) const
+    {
+        const auto found = vhdl_.find(id.value());
+        return found == vhdl_.end() ? VhdlUnitIdentifierForms { }
+                                    : found->second;
     }
-    return { true, unit->extended_name, unit->extended_primary_name };
+
+    [[nodiscard]] bool external(const semantic::UnitId id) const
+    {
+        const auto found = external_.find(id.value());
+        return found != external_.end() && found->second;
+    }
+
+private:
+    std::unordered_map<std::uint32_t, VhdlUnitIdentifierForms> vhdl_;
+    std::unordered_map<std::uint32_t, bool> external_;
+};
+
+using UnitIdentityKey = std::tuple<semantic::Language, semantic::UnitKind,
+    std::string, std::string, std::string, bool, bool, bool>;
+
+// The key under which same_unit_identity (plus, when `with_external`, the
+// external flag) holds; disengaged for a VHDL unit without forms, which
+// same_unit_identity never matches.
+std::optional<UnitIdentityKey> unit_identity_key(const semantic::Unit& unit,
+    const VhdlUnitIdentifierForms& forms, const bool external)
+{
+    const bool vhdl = unit.language == semantic::Language::vhdl;
+    if (vhdl && !forms.available) {
+        return std::nullopt;
+    }
+    return UnitIdentityKey { unit.language, unit.kind,
+        std::string { library_name(unit.library) }, unit.name,
+        unit.secondary_name, vhdl && forms.name_extended,
+        vhdl && forms.primary_name_extended, external };
 }
 
-bool shared_compiler_package(const semantic::vhdl::Unit& left,
-    const semantic::vhdl::Unit& right)
+// The first unit (table order) of each identity key.
+std::map<UnitIdentityKey, const semantic::Unit*> unit_identity_map(
+    const semantic::CompiledDesign& design, const UnitFacts& facts,
+    const bool with_external)
 {
-    return !left.standard_package_revision.empty()
-        && !right.standard_package_revision.empty()
-        && left.kind == right.kind && left.library == right.library
-        && left.name == right.name
-        && left.primary_name == right.primary_name
-        && left.extended_name == right.extended_name
-        && left.extended_primary_name == right.extended_primary_name;
+    std::map<UnitIdentityKey, const semantic::Unit*> result;
+    for (const auto& unit : design.semantics.units()) {
+        if (const auto key = unit_identity_key(unit, facts.forms(unit.id),
+                with_external && facts.external(unit.id))) {
+            result.emplace(*key, &unit);
+        }
+    }
+    return result;
 }
 
-bool external_unit(
-    const semantic::CompiledDesign& design, const semantic::UnitId id)
+// BD2 E1 R2: the parsed source-unit owners by offset (table order; a
+// superset of the owners same_source_path can match), built once per pass.
+using OwnersByOffset = std::unordered_map<std::size_t,
+    std::vector<const ParsedSourceUnitOwner*>>;
+
+OwnersByOffset owners_by_offset(
+    const std::span<const ParsedSourceUnitOwner> owners)
 {
-    const auto unit = std::ranges::find(
-        design.systemverilog_hir.units(), id, &semantic::sv::Unit::id);
-    return unit != design.systemverilog_hir.units().end() && unit->external;
+    OwnersByOffset result;
+    result.reserve(owners.size());
+    for (const auto& owner : owners) {
+        result[owner.offset].push_back(&owner);
+    }
+    return result;
 }
 
 std::filesystem::path unit_source_owner(const semantic::CompiledDesign& design,
-    const semantic::SourceSpanId source_span,
-    const std::span<const ParsedSourceUnitOwner> owners,
+    const semantic::SourceSpanId source_span, const OwnersByOffset& owners,
     const std::filesystem::path& base_directory)
 {
     if (!source_span.valid()
@@ -90,11 +128,18 @@ std::filesystem::path unit_source_owner(const semantic::CompiledDesign& design,
     }
     const auto& file = design.semantics.source_files()[span.file.value()];
     const auto path = support::path_from_utf8(file.physical_name);
-    const auto owner = std::ranges::find_if(owners, [&](const auto& candidate) {
-        return candidate.offset == span.begin.offset
-            && same_source_path(support::path_from_utf8(candidate.physical_name), path);
-    });
-    const auto source = owner == owners.end() ? path : owner->source;
+    const ParsedSourceUnitOwner* owner = nullptr;
+    if (const auto candidates = owners.find(span.begin.offset);
+        candidates != owners.end()) {
+        for (const auto* candidate : candidates->second) {
+            if (same_source_path(
+                    support::path_from_utf8(candidate->physical_name), path)) {
+                owner = candidate;
+                break;
+            }
+        }
+    }
+    const auto source = owner == nullptr ? path : owner->source;
     return (source.is_absolute() ? source : base_directory / source)
         .lexically_normal();
 }
@@ -154,9 +199,9 @@ frontend::SystemVerilogPackageMember compiled_package_member(
     }
     // Provider ambiguity is diagnosed during analysis. Avoid manufacturing a
     // local net that would hide the imported name before that check can run.
-    for (const auto& provider : design.systemverilog_units()) {
-        if (provider.kind == semantic::sv::UnitKind::package
-            && provider.name == package) {
+    for (const auto position : design.systemverilog_units_named(package)) {
+        const auto& provider = design.systemverilog_units()[position];
+        if (provider.kind == semantic::sv::UnitKind::package) {
             if (const auto found = kind(provider); found != Member::none) {
                 return found;
             }
@@ -170,6 +215,11 @@ compiled_package_assertions(const semantic::CompiledDesign& design,
     const std::string_view library, const std::string_view package,
     std::vector<semantic::SourceFile>& files)
 {
+    // BD2 E1 R2: the physical names already in `files`, kept current here.
+    std::unordered_set<std::string> known_files;
+    for (const auto& known : files) {
+        known_files.insert(known.physical_name);
+    }
     const auto record_file = [&](const semantic::SourceSpanId id) {
         const auto& spans = design.semantics.source_spans();
         const auto& sources = design.semantics.source_files();
@@ -178,10 +228,8 @@ compiled_package_assertions(const semantic::CompiledDesign& design,
         }
         const auto file = spans[id.value()].file;
         if (!file.valid() || file.value() >= sources.size()
-            || std::ranges::any_of(files, [&](const semantic::SourceFile& known) {
-                   return known.physical_name
-                       == sources[file.value()].physical_name;
-               })) {
+            || !known_files.insert(sources[file.value()].physical_name)
+                    .second) {
             return;
         }
         files.push_back(sources[file.value()]);
@@ -242,9 +290,9 @@ compiled_package_assertions(const semantic::CompiledDesign& design,
         return std::nullopt;
     }
     // Provider ambiguity is diagnosed during analysis, as for the members.
-    for (const auto& provider : design.systemverilog_units()) {
-        if (provider.kind == semantic::sv::UnitKind::package
-            && provider.name == package) {
+    for (const auto position : design.systemverilog_units_named(package)) {
+        const auto& provider = design.systemverilog_units()[position];
+        if (provider.kind == semantic::sv::UnitKind::package) {
             return tokens(provider);
         }
     }
@@ -314,13 +362,15 @@ std::vector<CompiledSourceUnitIdentity> compiled_source_unit_identities(
         if (source_set.language != project::Language::systemc)
             libraries.emplace(library_name(source_set.library));
     }
+    const UnitFacts facts { checked };
+    const auto owner_index = owners_by_offset(owners);
     std::vector<CompiledSourceUnitIdentity> result;
     for (const auto& unit : checked.semantics.units()) {
         if (libraries.contains(std::string { library_name(unit.library) })) {
-            result.push_back({ unit, external_unit(checked, unit.id),
-                unit_source_owner(checked, unit.source, owners,
+            result.push_back({ unit, facts.external(unit.id),
+                unit_source_owner(checked, unit.source, owner_index,
                     config.base_directory),
-                vhdl_unit_identifier_forms(checked, unit.id) });
+                facts.forms(unit.id) });
         }
     }
     checked.source_class_identities.clear();
@@ -334,7 +384,7 @@ std::vector<CompiledSourceUnitIdentity> compiled_source_unit_identities(
         checked.source_class_identities.push_back(
             semantic::sv::class_declaration_identity(declaration));
         checked.source_class_paths.push_back(unit_source_owner(checked,
-            declaration.source, owners, config.base_directory));
+            declaration.source, owner_index, config.base_directory));
     }
     checked.source_udp_identities.clear();
     checked.source_udp_paths.clear();
@@ -344,7 +394,7 @@ std::vector<CompiledSourceUnitIdentity> compiled_source_unit_identities(
             continue;
         checked.source_udp_identities.push_back({ library, declaration.name });
         checked.source_udp_paths.push_back(unit_source_owner(checked,
-            declaration.source, owners, config.base_directory));
+            declaration.source, owner_index, config.base_directory));
     }
     return result;
 }
@@ -362,15 +412,31 @@ bool install_compiled_environment(CompilationWorkspace& checked,
     // this request did not need remain available to its existing consumers.
     // `dropped` names the imported packages whose copy the request's replaces.
     std::vector<std::string> dropped;
+    // BD2 E1 R2: the first request unit of each compiler package identity
+    // (both with a standard package revision), built once.
+    std::map<std::tuple<semantic::vhdl::UnitKind, std::string, std::string,
+                 std::string, bool, bool>,
+        const semantic::vhdl::Unit*>
+        compiler_packages;
+    for (const auto& candidate : checked.vhdl_hir.units()) {
+        if (!candidate.standard_package_revision.empty()) {
+            compiler_packages.emplace(
+                std::tuple { candidate.kind, candidate.library, candidate.name,
+                    candidate.primary_name, candidate.extended_name,
+                    candidate.extended_primary_name },
+                &candidate);
+        }
+    }
     for (const auto& unit : imported.vhdl_hir.units()) {
         if (unit.standard_package_revision.empty())
             continue;
-        const auto local = std::ranges::find_if(checked.vhdl_hir.units(),
-            [&](const auto& candidate) {
-                return shared_compiler_package(unit, candidate);
-            });
-        if (local == checked.vhdl_hir.units().end())
+        const auto shared = compiler_packages.find(
+            std::tuple { unit.kind, unit.library, unit.name,
+                unit.primary_name, unit.extended_name,
+                unit.extended_primary_name });
+        if (shared == compiler_packages.end())
             continue;
+        const auto* const local = shared->second;
         // Units of standards in one package family mix: the package copies
         // differ only by the standard stamp, and the design keeps one set
         // (the newest standard's) when it is elaborated. The predefined
@@ -500,15 +566,18 @@ bool identify_compiled_source_units(CompilationWorkspace& checked,
     checked.source_units.reserve(identities.size());
     checked.source_unit_paths.clear();
     checked.source_unit_paths.reserve(identities.size());
+    // BD2 E1 R2: one key map for the whole pass (`checked` units do not
+    // change while the identities are matched).
+    const UnitFacts facts { checked };
+    const auto by_identity = unit_identity_map(checked, facts, true);
     for (const auto& identity : identities) {
-        const auto found = std::ranges::find_if(checked.semantics.units(),
-            [&](const auto& unit) {
-                return same_unit_identity(unit, identity.unit,
-                    vhdl_unit_identifier_forms(checked, unit.id),
-                    identity.vhdl_forms)
-                    && external_unit(checked, unit.id) == identity.external;
-            });
-        if (found == checked.semantics.units().end()) {
+        const auto key = unit_identity_key(
+            identity.unit, identity.vhdl_forms, identity.external);
+        const auto match
+            = key ? by_identity.find(*key) : by_identity.end();
+        const auto* const found
+            = match == by_identity.end() ? nullptr : match->second;
+        if (found == nullptr) {
             diagnostics.error("FSIM-SEM-0003",
                 "source definition disappeared while linking compiled libraries: '"
                     + std::string { library_name(identity.unit.library) } + "."
@@ -524,6 +593,7 @@ bool identify_compiled_source_units(CompilationWorkspace& checked,
 void remember_compiled_references(const semantic::CompiledDesign& design,
     std::vector<CompiledReferenceIdentity>& identities)
 {
+    const UnitFacts facts { design };
     for (const auto& reference : design.references()) {
         if (!reference.owner.valid() || !reference.target
             || !reference.target->valid()
@@ -534,8 +604,7 @@ void remember_compiled_references(const semantic::CompiledDesign& design,
         identities.push_back({
             design.semantics.units()[reference.owner.value()],
             design.semantics.units()[reference.target->value()], reference,
-            vhdl_unit_identifier_forms(design, reference.owner),
-            vhdl_unit_identifier_forms(design, *reference.target) });
+            facts.forms(reference.owner), facts.forms(*reference.target) });
     }
 }
 
@@ -549,20 +618,23 @@ void restore_compiled_references(semantic::CompiledDesign& design,
     std::set<decltype(key(semantic::CompiledReference { }))> present;
     for (const auto& reference : design.references())
         present.insert(key(reference));
+    // BD2 E1 R2: one key map per call (the units table is not written here;
+    // only references are).
+    const UnitFacts facts { design };
+    const auto by_identity = unit_identity_map(design, facts, false);
     const auto find = [&](const semantic::Unit& identity,
-                          const VhdlUnitIdentifierForms& identity_forms) {
-        return std::ranges::find_if(design.semantics.units(),
-            [&](const auto& unit) {
-                return same_unit_identity(unit, identity,
-                    vhdl_unit_identifier_forms(design, unit.id),
-                    identity_forms);
-            });
+                          const VhdlUnitIdentifierForms& identity_forms)
+        -> const semantic::Unit* {
+        const auto key = unit_identity_key(identity, identity_forms, false);
+        const auto found = key ? by_identity.find(*key) : by_identity.end();
+        return found == by_identity.end() ? nullptr : found->second;
     };
     for (const auto& identity : identities) {
-        const auto owner = find(identity.owner, identity.owner_vhdl_forms);
-        const auto target = find(identity.target, identity.target_vhdl_forms);
-        if (owner == design.semantics.units().end()
-            || target == design.semantics.units().end()) {
+        const auto* const owner
+            = find(identity.owner, identity.owner_vhdl_forms);
+        const auto* const target
+            = find(identity.target, identity.target_vhdl_forms);
+        if (owner == nullptr || target == nullptr) {
             continue;
         }
         auto reference = identity.reference;

@@ -6,8 +6,11 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdint>
 #include <ranges>
 #include <set>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace fsim::app::application_detail {
@@ -84,6 +87,23 @@ namespace {
         std::size_t artifact;
     };
 
+    // A unit of the catalogs: the record and the position among its units.
+    struct UnitRef {
+        std::size_t record;
+        std::size_t unit;
+    };
+
+    // The (owner unit, source) of every instance of a design, whether
+    // `instance_reference` asks about a reference of that owner and source.
+    using InstanceSources = std::unordered_set<std::uint64_t>;
+
+    std::uint64_t instance_source_key(
+        const semantic::UnitId owner, const semantic::SourceSpanId source)
+    {
+        return (static_cast<std::uint64_t>(owner.value()) << 32U)
+            | static_cast<std::uint64_t>(source.value());
+    }
+
     class Selector {
     public:
         Selector(const project::Config& config, const workspace::Store& store,
@@ -99,6 +119,7 @@ namespace {
                 }
             }
             selected_.resize(records_.size());
+            build_indexes();
         }
 
         std::optional<WorkspaceDesignSelection> run()
@@ -183,6 +204,70 @@ namespace {
             return catalogs_[records_[index].library].location;
         }
 
+        // BD2 E1 R2: the catalogs never change while a design is selected, so
+        // every record scan is answered from tables built once here. Name
+        // tables are keyed by the ASCII-lowercased name, a superset of every
+        // name comparison used below (callers apply the old predicate);
+        // records and units stay in (record, unit) table order.
+        void build_indexes()
+        {
+            const auto push_record = [](std::vector<std::size_t>& records,
+                                         const std::size_t index) {
+                if (records.empty() || records.back() != index) {
+                    records.push_back(index);
+                }
+            };
+            for (std::size_t index = 0; index < records_.size(); ++index) {
+                const auto& library = location(index).name;
+                const auto& units = artifact(index).units;
+                for (std::size_t position = 0; position < units.size(); ++position) {
+                    const auto& unit = units[position].unit;
+                    units_by_name_[support::ascii_lower(unit.name)].push_back(
+                        { index, position });
+                    units_by_primary_name_[support::ascii_lower(unit.primary_name)]
+                        .push_back({ index, position });
+                    if (unit.kind == "bind") {
+                        push_record(bind_records_[library], index);
+                    }
+                    if (hierarchy_unit(unit)) {
+                        push_record(hierarchy_records_[library], index);
+                    }
+                    if (compilation_unit_class(unit)) {
+                        push_record(compilation_unit_class_records_[
+                                        library + '\0' + unit.primary_name],
+                            index);
+                    }
+                    if (unit.language == "systemverilog" && unit.kind == "class") {
+                        // Every "::" in the name begins a suffix a class
+                        // reference may name (`unit.name.ends_with("::" + n)`).
+                        for (auto at = unit.name.find("::");
+                            at != std::string::npos;
+                            at = unit.name.find("::", at + 1U)) {
+                            class_name_suffixes_[unit.name.substr(at)].push_back(
+                                { index, position });
+                        }
+                    }
+                    push_record(dependency_providers_[
+                                    library + '\0' + workspace::unit_identity(unit)],
+                        index);
+                }
+            }
+        }
+
+        const std::vector<UnitRef>& units_named(const std::string_view name) const
+        {
+            const auto found = units_by_name_.find(support::ascii_lower(name));
+            return found == units_by_name_.end() ? no_units_ : found->second;
+        }
+
+        const std::vector<std::size_t>& records_of(
+            const std::unordered_map<std::string, std::vector<std::size_t>>& table,
+            const std::string& key) const
+        {
+            const auto found = table.find(key);
+            return found == table.end() ? no_records_ : found->second;
+        }
+
         void select_record(std::size_t index)
         {
             if (selected_[index]) {
@@ -192,13 +277,8 @@ namespace {
             pending_.push_back(index);
             const auto& library = location(index).name;
             if (involved_libraries_.insert(library).second) {
-                for (std::size_t candidate = 0; candidate < records_.size(); ++candidate) {
-                    if (location(candidate).name == library
-                        && std::ranges::any_of(artifact(candidate).units, [](const auto& owned) {
-                            return owned.unit.kind == "bind";
-                        })) {
-                        select_record(candidate);
-                    }
+                for (const auto candidate : records_of(bind_records_, library)) {
+                    select_record(candidate);
                 }
             }
         }
@@ -216,15 +296,9 @@ namespace {
         void select_compilation_unit_classes(
             std::string_view library, std::string_view compilation_unit)
         {
-            for (std::size_t index = 0; index < records_.size(); ++index) {
-                if (selected_[index] || location(index).name != library) {
-                    continue;
-                }
-                if (std::ranges::any_of(artifact(index).units,
-                        [&](const auto& owned) {
-                            return owned.unit.primary_name == compilation_unit
-                                && compilation_unit_class(owned.unit);
-                        })) {
+            for (const auto index : records_of(compilation_unit_class_records_,
+                     std::string { library } + '\0' + std::string { compilation_unit })) {
+                if (!selected_[index]) {
                     select_record(index);
                 }
             }
@@ -257,12 +331,13 @@ namespace {
                 }
             }
             bool found { false };
-            for (std::size_t index = 0; index < records_.size(); ++index) {
+            for (const auto& reference : units_named(target.name)) {
+                const auto index = reference.record;
                 if (!in_scope(location(index).name, target, owner_library)) {
                     continue;
                 }
-                for (const auto& owned : artifact(index).units) {
-                    const auto& unit = owned.unit;
+                {
+                    const auto& unit = artifact(index).units[reference.unit].unit;
                     if ((!target.language.empty() && target.language != unit.language)
                         || (!required_kind.empty() ? unit.kind != required_kind : !hierarchy_unit(unit))
                         || (unit.language == "vhdl"
@@ -289,13 +364,19 @@ namespace {
             const library::VhdlIdentifierForm entity_form,
             const library::VhdlIdentifierForm architecture_form)
         {
-            for (std::size_t index = 0; index < records_.size(); ++index) {
+            const auto candidates = units_by_primary_name_.find(
+                support::ascii_lower(entity));
+            if (candidates == units_by_primary_name_.end()) {
+                return;
+            }
+            for (const auto& reference : candidates->second) {
+                const auto index = reference.record;
                 if (!workspace_name_equal(
                         location(index).name, library, "vhdl")) {
                     continue;
                 }
-                for (const auto& owned : artifact(index).units) {
-                    const auto& unit = owned.unit;
+                {
+                    const auto& unit = artifact(index).units[reference.unit].unit;
                     if (unit.language == "vhdl" && unit.kind == "architecture"
                         && entity_form != library::VhdlIdentifierForm::unknown
                         && unit.primary_name_form == entity_form
@@ -322,13 +403,14 @@ namespace {
                     == library::VhdlIdentifierForm::unknown) {
                 return;
             }
-            for (std::size_t index = 0; index < records_.size(); ++index) {
+            for (const auto& reference : units_named(specification.name)) {
+                const auto index = reference.record;
                 if (!workspace_name_equal(
                         location(index).name, expected_library, "vhdl")) {
                     continue;
                 }
-                for (const auto& owned : artifact(index).units) {
-                    const auto& unit = owned.unit;
+                {
+                    const auto& unit = artifact(index).units[reference.unit].unit;
                     if (unit.language == "vhdl" && (unit.kind == "package" || unit.kind == "package_body")
                         && unit.name_form == specification.name_form
                         && unit.primary_name_form == specification.name_form
@@ -364,15 +446,9 @@ namespace {
                 // several, which link as one unit); the dependency is current
                 // while one of them is the object it was compiled against.
                 bool current { false };
-                for (std::size_t candidate = 0; candidate < records_.size(); ++candidate) {
-                    if (location(candidate).name != dependency.library) {
-                        continue;
-                    }
-                    if (std::ranges::none_of(artifact(candidate).units, [&](const auto& owned) {
-                            return workspace::unit_identity(owned.unit) == workspace::unit_identity(dependency.unit);
-                        })) {
-                        continue;
-                    }
+                for (const auto candidate : records_of(dependency_providers_,
+                         dependency.library + '\0'
+                             + workspace::unit_identity(dependency.unit))) {
                     select_record(candidate);
                     if (artifact(candidate).fingerprint == dependency.fingerprint) {
                         current = true;
@@ -387,13 +463,9 @@ namespace {
         void select_hierarchy_scope(std::string_view library)
         {
             use_exported(library);
-            for (std::size_t index = 0; index < records_.size(); ++index) {
-                if (location(index).name == library
-                    && std::ranges::any_of(artifact(index).units, [](const auto& owned) {
-                        return hierarchy_unit(owned.unit);
-                    })) {
-                    select_record(index);
-                }
+            for (const auto index :
+                records_of(hierarchy_records_, std::string { library })) {
+                select_record(index);
             }
         }
 
@@ -423,16 +495,32 @@ namespace {
             return owner ? normalized_library(owner->identity->library) : "work";
         }
 
-        bool instance_reference(const semantic::CompiledDesign& design,
-            const semantic::CompiledReference& reference) const
+        // BD2 E1 R2: the (owner unit, source) of every instance, built once
+        // per loaded design.
+        static InstanceSources instance_sources(
+            const semantic::CompiledDesign& design)
         {
-            const auto matches = [&](const auto& instance) {
-                return instance.source == reference.source && instance.scope.valid()
-                    && instance.scope.value() < design.semantics.scopes().size()
-                    && design.semantics.scopes()[instance.scope.value()].unit == reference.owner;
+            InstanceSources result;
+            const auto add = [&](const auto& instances) {
+                for (const auto& instance : instances) {
+                    if (instance.scope.valid()
+                        && instance.scope.value() < design.semantics.scopes().size()) {
+                        result.insert(instance_source_key(
+                            design.semantics.scopes()[instance.scope.value()].unit,
+                            instance.source));
+                    }
+                }
             };
-            return std::ranges::any_of(design.systemverilog_hir.instances(), matches)
-                || std::ranges::any_of(design.vhdl_hir.instances(), matches);
+            add(design.systemverilog_hir.instances());
+            add(design.vhdl_hir.instances());
+            return result;
+        }
+
+        static bool instance_reference(const InstanceSources& instances,
+            const semantic::CompiledReference& reference)
+        {
+            return instances.contains(
+                instance_source_key(reference.owner, reference.source));
         }
 
         void select_instances(const semantic::CompiledDesign& design)
@@ -449,8 +537,20 @@ namespace {
                     && instance.scope.value() < design.semantics.scopes().size()
                     ? design.semantics.scopes()[instance.scope.value()].unit
                     : semantic::UnitId { };
-                const auto unit_reference = std::ranges::find_if(
-                    design.references(), [&](const auto& reference) {
+                // BD2 E1 R2: the references owned by `owner`, table order.
+                const auto owned_references = design.references_of(owner);
+                const auto find_owned = [&](const auto& predicate)
+                    -> const semantic::CompiledReference* {
+                    for (const auto position : owned_references) {
+                        const auto& candidate = design.references()[position];
+                        if (predicate(candidate)) {
+                            return &candidate;
+                        }
+                    }
+                    return nullptr;
+                };
+                const auto* const unit_reference = find_owned(
+                    [&](const auto& reference) {
                         return reference.owner == owner
                             && reference.source == instance.source
                             && (reference.kind
@@ -460,7 +560,7 @@ namespace {
                             && reference.target.has_value();
                     });
                 if (!instance.component
-                    && unit_reference != design.references().end()) {
+                    && unit_reference != nullptr) {
                     const auto target_unit
                         = design.find_unit(*unit_reference->target);
                     if (target_unit && target_unit->vhdl
@@ -474,9 +574,8 @@ namespace {
                                 target.library, "work", "vhdl")) {
                             target.library = target_unit->identity->library;
                         }
-                        const auto architecture_reference
-                            = std::ranges::find_if(
-                                design.references(), [&](const auto& reference) {
+                        const auto* const architecture_reference
+                            = find_owned([&](const auto& reference) {
                                     if (reference.owner != owner
                                         || reference.source != instance.source
                                         || reference.kind
@@ -494,7 +593,7 @@ namespace {
                                         && architecture->vhdl->extended_primary_name
                                             == target_unit->vhdl->extended_name;
                                 });
-                        if (architecture_reference != design.references().end()) {
+                        if (architecture_reference != nullptr) {
                             const auto architecture = design.find_unit(
                                 *architecture_reference->target);
                             if (architecture && architecture->vhdl) {
@@ -551,13 +650,15 @@ namespace {
                     if (anchor.kind != UnitKind::package) {
                         continue;
                     }
-                    for (std::size_t index = 0; index < records_.size(); ++index) {
+                    for (const auto& reference : units_named(anchor.primary)) {
+                        const auto index = reference.record;
                         if (!workspace_name_equal(
                                 location(index).name, anchor.library, "vhdl")) {
                             continue;
                         }
-                        for (const auto& owned : artifact(index).units) {
-                            const auto& candidate = owned.unit;
+                        {
+                            const auto& candidate
+                                = artifact(index).units[reference.unit].unit;
                             if (candidate.language == "vhdl"
                                 && candidate.kind == "package"
                                 && candidate.primary_name.empty()
@@ -573,6 +674,7 @@ namespace {
         }
 
         void select_reference(const semantic::CompiledDesign& design,
+            const InstanceSources& instances,
             const semantic::CompiledReference& reference)
         {
             using Kind = semantic::CompiledReferenceKind;
@@ -596,7 +698,7 @@ namespace {
             }
             if ((reference.kind == Kind::module || reference.kind == Kind::entity
                     || reference.kind == Kind::architecture || reference.kind == Kind::configuration)
-                && instance_reference(design, reference)) {
+                && instance_reference(instances, reference)) {
                 return;
             }
             // A class that extends or names a class of an exported library is
@@ -608,13 +710,35 @@ namespace {
             }
             if (reference.kind == Kind::package || reference.kind == Kind::import
                 || reference.kind == Kind::context || reference.kind == Kind::class_declaration) {
-                for (std::size_t index = 0; index < records_.size(); ++index) {
+                const std::string decoded_reference_name
+                    = language == "vhdl" ? support::decode_vhdl_identifier(reference.name)
+                                         : std::string { };
+                // BD2 E1 R2: candidate units by the name the reference
+                // names (a superset of the comparisons below, table order).
+                const std::vector<UnitRef>* candidates = &no_units_;
+                if (reference.kind == Kind::class_declaration) {
+                    if (!reference.secondary_name.empty()) {
+                        candidates = &units_named(reference.secondary_name);
+                    } else if (const auto suffixed = class_name_suffixes_.find(
+                                   "::" + reference.name);
+                        suffixed != class_name_suffixes_.end()) {
+                        candidates = &suffixed->second;
+                    }
+                } else if (language == "vhdl") {
+                    candidates = &units_named(target_unit && target_unit->vhdl
+                            ? std::string_view { target_unit->vhdl->name }
+                            : std::string_view { decoded_reference_name });
+                } else {
+                    candidates = &units_named(reference.name);
+                }
+                for (const auto& candidate : *candidates) {
+                    const auto index = candidate.record;
                     if (!workspace_name_equal(location(index).name,
                             referenced_library, language)) {
                         continue;
                     }
-                    for (const auto& owned : artifact(index).units) {
-                        const auto& unit = owned.unit;
+                    {
+                        const auto& unit = artifact(index).units[candidate.unit].unit;
                         if (unit.language != language) {
                             continue;
                         }
@@ -701,7 +825,18 @@ namespace {
                     target.name_form = vhdl_identifier_form(
                         support::is_extended_vhdl_identifier(reference.name));
                 }
-                const auto paired = std::ranges::find_if(design.references(), [&](const auto& candidate) {
+                const auto find_paired = [&](const auto& predicate)
+                    -> const semantic::CompiledReference* {
+                    for (const auto position :
+                        design.references_of(reference.owner)) {
+                        const auto& candidate = design.references()[position];
+                        if (predicate(candidate)) {
+                            return &candidate;
+                        }
+                    }
+                    return nullptr;
+                };
+                const auto* const paired = find_paired([&](const auto& candidate) {
                     if (candidate.kind != Kind::architecture
                         || candidate.owner != reference.owner
                         || candidate.library != reference.library
@@ -720,7 +855,7 @@ namespace {
                         && paired_unit->vhdl->extended_primary_name
                             == target_unit->vhdl->extended_name;
                 });
-                if (paired != design.references().end()) {
+                if (paired != nullptr) {
                     target.architecture = paired->secondary_name;
                     const auto paired_unit = paired->target
                         ? design.find_unit(*paired->target) : std::nullopt;
@@ -838,8 +973,9 @@ namespace {
                 diagnostics_.report(diagnostic);
             }
             select_instances(*design);
+            const auto instances = instance_sources(*design);
             for (const auto& reference : design->references()) {
-                select_reference(*design, reference);
+                select_reference(*design, instances, reference);
             }
             select_anchors(*design);
             // A compilation unit that holds part of the design brings every
@@ -933,6 +1069,18 @@ namespace {
         std::set<std::string> involved_libraries_;
         std::set<std::string> used_exported_;
         bool stale_dependency_ { false };
+        // BD2 E1 R2 indexes (build_indexes).
+        std::unordered_map<std::string, std::vector<UnitRef>> units_by_name_;
+        std::unordered_map<std::string, std::vector<UnitRef>> units_by_primary_name_;
+        std::unordered_map<std::string, std::vector<UnitRef>> class_name_suffixes_;
+        std::unordered_map<std::string, std::vector<std::size_t>> bind_records_;
+        std::unordered_map<std::string, std::vector<std::size_t>> hierarchy_records_;
+        std::unordered_map<std::string, std::vector<std::size_t>>
+            compilation_unit_class_records_;
+        std::unordered_map<std::string, std::vector<std::size_t>>
+            dependency_providers_;
+        std::vector<UnitRef> no_units_;
+        std::vector<std::size_t> no_records_;
     };
 
 } // namespace

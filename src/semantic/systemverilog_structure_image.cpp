@@ -39,17 +39,9 @@ namespace {
         if (spelling.empty()) {
             return nullptr;
         }
-        const TypeDefinition* found = nullptr;
-        for (const auto& candidate : hir.types()) {
-            if (candidate.name != spelling) {
-                continue;
-            }
-            if (found != nullptr) {
-                return nullptr;
-            }
-            found = &candidate;
-        }
-        return found;
+        // The only type of this name (none when 0 or 2+), indexed by the
+        // Hir (gate BD2 E1: no scan).
+        return hir.unique_type_named(spelling);
     }
 
     // The bits of a packed value of `type` outside any structure.
@@ -133,7 +125,7 @@ std::vector<std::uint64_t> systemverilog_enumeration_values(
         std::optional<std::uint64_t> value = next;
         if (literal.value) {
             const auto* expression
-                = find_by_id(hir.expressions(), *literal.value);
+                = hir.find_expression(*literal.value);
             value = std::nullopt;
             if (expression != nullptr
                 && expression->kind == ExpressionKind::logic_literal) {

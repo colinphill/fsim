@@ -2047,7 +2047,11 @@ bool compiled_vhdl_package_dependencies_match(
             continue;
         }
         std::size_t matches { };
-        for (const auto& unit : design.vhdl_hir.units()) {
+        // BD2 E1 R2: the VHDL units whose name equals the package name
+        // ignoring ASCII case (a superset of the exact compare below).
+        for (const auto position :
+            design.vhdl_units_named_ignoring_case(package_name)) {
+            const auto& unit = design.vhdl_hir.units()[position];
             if (unit.kind != semantic::vhdl::UnitKind::package
                 || !unit.primary_name.empty()
                 || unit.library != library_name

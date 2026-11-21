@@ -267,10 +267,9 @@ std::optional<ForeignArchitectureBinding> foreign_architecture_binding(
                     }))) {
             continue;
         }
-        const auto& expressions = hir.expressions();
-        const auto value = std::ranges::find(
-            expressions, *candidate->attribute->value, &Expression::id);
-        if (value == expressions.end() || !value->decoded_string) {
+        const auto* const value
+            = hir.find_expression(*candidate->attribute->value);
+        if (value == nullptr || !value->decoded_string) {
             return std::nullopt;
         }
         const auto& text = *value->decoded_string;
@@ -339,7 +338,10 @@ SubtypeIndication constrained_element_subtype(
     return element;
 }
 
-void Hir::note_mutation() noexcept { ++revision_; }
+void Hir::note_mutation(const HirTable table) noexcept
+{
+    table_revisions_[static_cast<std::size_t>(table)] = ++revision_;
+}
 
 const std::vector<Unit>& Hir::units() const noexcept { return units_; }
 const std::vector<Declaration>& Hir::declarations() const noexcept {
@@ -349,12 +351,32 @@ const std::vector<TypeDefinition>& Hir::types() const noexcept { return types_; 
 
 const Declaration* Hir::find_declaration(const DeclarationId id) const noexcept
 {
-    return find_by_id(declarations_, id);
+    return declaration_ids_.find(declarations_, id, structure_generation_);
 }
 
 const TypeDefinition* Hir::find_type(const TypeId id) const noexcept
 {
-    return find_by_id(types_, id);
+    return type_ids_.find(types_, id, structure_generation_);
+}
+
+const Expression* Hir::find_expression(const ExpressionId id) const noexcept
+{
+    return expression_ids_.find(expressions_, id, structure_generation_);
+}
+
+const Statement* Hir::find_statement(const StatementId id) const noexcept
+{
+    return statement_ids_.find(statements_, id, structure_generation_);
+}
+
+const Process* Hir::find_process(const ProcessId id) const noexcept
+{
+    return process_ids_.find(processes_, id, structure_generation_);
+}
+
+const Instance* Hir::find_instance(const InstanceId id) const noexcept
+{
+    return instance_ids_.find(instances_, id, structure_generation_);
 }
 const std::vector<OverloadSet>& Hir::overload_sets() const noexcept {
     return overload_sets_;
@@ -373,35 +395,35 @@ const std::vector<Instance>& Hir::instances() const noexcept {
 }
 
 std::vector<Unit>& Hir::mutable_units() noexcept {
-    note_mutation();
+    note_mutation(HirTable::units);
     return units_;
 }
 std::vector<Declaration>& Hir::mutable_declarations() noexcept {
-    note_mutation();
+    note_mutation(HirTable::declarations);
     return declarations_;
 }
 std::vector<TypeDefinition>& Hir::mutable_types() noexcept {
-    note_mutation();
+    note_mutation(HirTable::types);
     return types_;
 }
 std::vector<OverloadSet>& Hir::mutable_overload_sets() noexcept {
-    note_mutation();
+    note_mutation(HirTable::overload_sets);
     return overload_sets_;
 }
 std::vector<Expression>& Hir::mutable_expressions() noexcept {
-    note_mutation();
+    note_mutation(HirTable::expressions);
     return expressions_;
 }
 std::vector<Statement>& Hir::mutable_statements() noexcept {
-    note_mutation();
+    note_mutation(HirTable::statements);
     return statements_;
 }
 std::vector<Process>& Hir::mutable_processes() noexcept {
-    note_mutation();
+    note_mutation(HirTable::processes);
     return processes_;
 }
 std::vector<Instance>& Hir::mutable_instances() noexcept {
-    note_mutation();
+    note_mutation(HirTable::instances);
     return instances_;
 }
 
@@ -511,6 +533,17 @@ void intern_names_in(Value& value)
     } else if constexpr (std::is_aggregate_v<Type>) {
         boost::pfr::for_each_field(
             value, [](auto& field) { intern_names_in(field); });
+        if constexpr (std::same_as<Type, Expression>) {
+            if (value.argument_symbols.size() != value.argument_names.size()) {
+                value.argument_symbols.clear();
+                value.argument_symbols.reserve(value.argument_names.size());
+                for (const auto& name : value.argument_names) {
+                    value.argument_symbols.push_back(name.empty()
+                            ? support::SymbolId { }
+                            : support::vhdl_symbol(name));
+                }
+            }
+        }
     }
 }
 

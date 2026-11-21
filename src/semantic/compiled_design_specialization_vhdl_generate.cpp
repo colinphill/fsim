@@ -276,14 +276,8 @@ private:
     [[nodiscard]] const vhdl::GenerateRegion* else_region(
         const vhdl::GenerateRegion& region) const
     {
-        const auto label = region.alternative_label.empty()
-            ? region.label + ".else"
-            : region.alternative_label;
-        const auto found = std::ranges::find_if(
-            region.nested, [&](const vhdl::GenerateRegion& candidate) {
-                return support::equal_ignoring_ascii_case(
-                    candidate.label, label);
-            });
+        const auto found = std::ranges::find(
+            region.nested, true, &vhdl::GenerateRegion::else_branch);
         return found == region.nested.end() ? nullptr : &*found;
     }
 
@@ -352,10 +346,18 @@ private:
                     }
                     choice_declaration = value.id;
                 };
-                for (const auto& value :
-                    unit_.design().vhdl_hir.declarations()) {
-                    consider(value);
+                // BD2 E1 R1c: the design's declarations spelled like the
+                // choice ignoring case (hub index, table order).
+                for (const auto value_id :
+                    unit_.design().vhdl_declarations_named_ignoring_case(
+                        candidate->vhdl->text)) {
+                    if (const auto* value
+                        = unit_.design().vhdl_hir.find_declaration(value_id)) {
+                        consider(*value);
+                    }
                 }
+                // The specialization's own declarations (its overlay, one
+                // unit's worth, not design-sized).
                 for (const auto& value : unit_.vhdl_declarations()) {
                     consider(value);
                 }

@@ -23,6 +23,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <ranges>
 #include <set>
@@ -32,6 +33,7 @@
 #include <tuple>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -1338,6 +1340,7 @@ void append_hir(vhdl::Hir& destination, vhdl::Hir source)
 
 void relocate_hir(sv::Hir& hir, const Relocation& relocation)
 {
+    hir.note_structure_changed();
     relocate(hir.mutable_units(), relocation);
     relocate(hir.mutable_declarations(), relocation);
     relocate(hir.mutable_types(), relocation);
@@ -1353,6 +1356,7 @@ void relocate_hir(sv::Hir& hir, const Relocation& relocation)
 
 void relocate_hir(vhdl::Hir& hir, const Relocation& relocation)
 {
+    hir.note_structure_changed();
     relocate(hir.mutable_units(), relocation);
     relocate(hir.mutable_declarations(), relocation);
     relocate(hir.mutable_types(), relocation);
@@ -1657,7 +1661,41 @@ std::string vhdl_reference_name(
                     : support::ascii_lower(name);
 }
 
-UnitKey unit_key(const CompiledDesign& design, const Unit& unit)
+// The HIR record of each unit id in the SystemVerilog and VHDL HIRs (the
+// first with the id), built once per pass over a design that is not being
+// appended to (gate BD2 E1 R1; replaces a find over the HIR units per call).
+class HirUnitLookup {
+public:
+    explicit HirUnitLookup(const CompiledDesign& design)
+    {
+        systemverilog_.reserve(design.systemverilog_hir.units().size());
+        for (const auto& unit : design.systemverilog_hir.units()) {
+            systemverilog_.emplace(unit.id.value(), &unit);
+        }
+        vhdl_.reserve(design.vhdl_hir.units().size());
+        for (const auto& unit : design.vhdl_hir.units()) {
+            vhdl_.emplace(unit.id.value(), &unit);
+        }
+    }
+
+    [[nodiscard]] const sv::Unit* systemverilog(const UnitId id) const
+    {
+        const auto found = systemverilog_.find(id.value());
+        return found == systemverilog_.end() ? nullptr : found->second;
+    }
+
+    [[nodiscard]] const vhdl::Unit* vhdl(const UnitId id) const
+    {
+        const auto found = vhdl_.find(id.value());
+        return found == vhdl_.end() ? nullptr : found->second;
+    }
+
+private:
+    std::unordered_map<std::uint32_t, const sv::Unit*> systemverilog_;
+    std::unordered_map<std::uint32_t, const vhdl::Unit*> vhdl_;
+};
+
+UnitKey unit_key(const HirUnitLookup& hir, const Unit& unit)
 {
     const auto language = unit.language == Language::verilog
         ? Language::system_verilog
@@ -1668,21 +1706,17 @@ UnitKey unit_key(const CompiledDesign& design, const Unit& unit)
     // Decoded bundles are not required to have passed through the parser's
     // canonical spelling path. Normalize VHDL basic identifiers here while
     // preserving the case-sensitive payload of extended identifiers.
-    const auto vhdl_unit = unit.language == Language::vhdl
-        ? std::ranges::find(
-              design.vhdl_hir.units(), unit.id, &vhdl::Unit::id)
-        : design.vhdl_hir.units().end();
+    const auto* const vhdl_unit
+        = unit.language == Language::vhdl ? hir.vhdl(unit.id) : nullptr;
     // An extended identifier is distinct from every basic identifier
     // (IEEE 1076-2008 15.4.3): `\ctx\` and `ctx` are two library units.
     const auto name = unit.language == Language::vhdl
         ? vhdl_reference_name(unit.name,
-              vhdl_unit != design.vhdl_hir.units().end()
-                  && vhdl_unit->extended_name)
+              vhdl_unit != nullptr && vhdl_unit->extended_name)
         : unit.name;
     const auto secondary_name = unit.language == Language::vhdl
         ? vhdl_reference_name(unit.secondary_name,
-              vhdl_unit != design.vhdl_hir.units().end()
-                  && vhdl_unit->extended_primary_name)
+              vhdl_unit != nullptr && vhdl_unit->extended_primary_name)
         : unit.secondary_name;
     return {
         language,
@@ -1702,16 +1736,14 @@ UdpKey udp_key(const sv::UdpDeclaration& declaration)
         declaration.name };
 }
 
-bool is_external_unit(const CompiledDesign& design, const Unit& unit)
+bool is_external_unit(const HirUnitLookup& hir, const Unit& unit)
 {
     if (unit.language != Language::verilog
         && unit.language != Language::system_verilog) {
         return false;
     }
-    const auto hir_unit = std::ranges::find(
-        design.systemverilog_hir.units(), unit.id, &sv::Unit::id);
-    return hir_unit != design.systemverilog_hir.units().end()
-        && hir_unit->external;
+    const auto* const hir_unit = hir.systemverilog(unit.id);
+    return hir_unit != nullptr && hir_unit->external;
 }
 
 const Unit* reference_owner(
@@ -1753,7 +1785,7 @@ bool reference_kind_matches(
 }
 
 bool reference_name_matches(
-    const CompiledDesign& design,
+    const CompiledDesign& design, const HirUnitLookup& hir,
     const CompiledReference& reference, const Unit& unit)
 {
     if (!reference_kind_matches(reference.kind, unit)) {
@@ -1777,15 +1809,13 @@ bool reference_name_matches(
         return false;
     }
     if (unit.kind == UnitKind::vhdl_context) {
-        const auto context = std::ranges::find(
-            design.vhdl_hir.units(), unit.id, &vhdl::Unit::id);
-        return context != design.vhdl_hir.units().end()
+        const auto* const context = hir.vhdl(unit.id);
+        return context != nullptr
             && vhdl::unit_name_matches(*context, reference.name);
     }
     if (unit.kind == UnitKind::vhdl_package) {
-        const auto package = std::ranges::find(
-            design.vhdl_hir.units(), unit.id, &vhdl::Unit::id);
-        return package != design.vhdl_hir.units().end()
+        const auto* const package = hir.vhdl(unit.id);
+        return package != nullptr
             && vhdl::unit_name_matches(*package, reference.name)
             && (reference.secondary_name.empty()
                 || equals(unit.secondary_name, reference.secondary_name));
@@ -1798,28 +1828,6 @@ bool reference_name_matches(
     return equals(unit.name, reference.name)
         && (reference.secondary_name.empty()
             || equals(unit.secondary_name, reference.secondary_name));
-}
-
-std::optional<UnitId> resolve_class_reference(
-    const CompiledDesign& design, const CompiledReference& reference)
-{
-    const auto matches = [&](const sv::ClassDeclaration& declaration) {
-        return !reference.secondary_name.empty()
-            ? sv::class_declaration_identity(declaration)
-                    == reference.secondary_name
-                || declaration.canonical_identity
-                    == reference.secondary_name
-            : declaration.name == reference.name;
-    };
-    const auto found = std::ranges::find_if(
-        design.systemverilog_hir.classes(), matches);
-    if (found == design.systemverilog_hir.classes().end()
-        || std::find_if(std::next(found),
-               design.systemverilog_hir.classes().end(), matches)
-            != design.systemverilog_hir.classes().end()) {
-        return std::nullopt;
-    }
-    return compiled_class_owner(design, *found);
 }
 
 // Class declarations by declaration identity, canonical identity, and
@@ -1836,6 +1844,7 @@ public:
                 .push_back(&declaration);
             by_name_[declaration.name].push_back(&declaration);
         }
+        units_by_file_ = first_units_by_file(design);
     }
 
     [[nodiscard]] std::optional<UnitId> resolve(
@@ -1856,7 +1865,7 @@ public:
                 [&](const auto* candidate) { return candidate != selected; })) {
             return std::nullopt;
         }
-        return compiled_class_owner(design, *selected);
+        return compiled_class_owner(design, *selected, units_by_file_);
     }
 
 private:
@@ -1864,87 +1873,154 @@ private:
         std::vector<const sv::ClassDeclaration*>> by_identity_;
     std::unordered_map<std::string,
         std::vector<const sv::ClassDeclaration*>> by_name_;
+    FirstUnitByFile units_by_file_;
 };
 
-std::optional<UnitId> resolve_reference(
-    const CompiledDesign& design, const CompiledReference& reference)
-{
-    if (reference.kind == CompiledReferenceKind::class_declaration) {
-        return resolve_class_reference(design, reference);
-    }
-    const auto* owner = reference_owner(design, reference);
-    const auto matches = [&](const Unit& unit) {
-        if (!reference_name_matches(design, reference, unit)) {
-            return false;
-        }
-        if (owner == nullptr) {
-            return true;
-        }
-        if (owner->language == Language::vhdl) {
-            return unit.language == Language::vhdl;
-        }
-        return unit.language == Language::verilog
-            || unit.language == Language::system_verilog;
-    };
-    const Unit* selected = nullptr;
-    auto ambiguous = false;
-    auto matched_vhdl_package_declaration = false;
-    auto matched_vhdl_package_body = false;
-    const auto vhdl_package_declaration = [&](const Unit& unit) {
-        if (unit.kind != UnitKind::vhdl_package) {
-            return false;
-        }
-        const auto record = std::ranges::find(
-            design.vhdl_hir.units(), unit.id, &vhdl::Unit::id);
-        return record != design.vhdl_hir.units().end()
-            && record->primary_name.empty();
-    };
-    for (const auto& unit : design.semantics.units()) {
-        if (!matches(unit)) {
-            continue;
-        }
-        const auto definition = !is_external_unit(design, unit);
-        if (selected == nullptr) {
-            selected = &unit;
-            if (unit.kind == UnitKind::vhdl_package) {
-                const auto declaration = vhdl_package_declaration(unit);
-                matched_vhdl_package_declaration = declaration;
-                matched_vhdl_package_body = !declaration;
+// Resolves references to the units of one design (gate BD2 E1 R1: a lookup
+// by name instead of a scan of every unit per reference). Built once per
+// pass over a design whose units and HIR units are not changing. Units are
+// bucketed by the folded text a reference's name can match: the unit name
+// (the secondary name for an architecture; the HIR unit name too for a
+// VHDL package or context, which match through the HIR record). A
+// reference visits only the units of its buckets, in unit order, with the
+// predicate and selection of the scan it replaces.
+class UnitReferenceResolver {
+public:
+    explicit UnitReferenceResolver(const CompiledDesign& design)
+        : design_(design)
+        , hir_(design)
+    {
+        const auto& units = design.semantics.units();
+        for (std::uint32_t position = 0; position < units.size();
+            ++position) {
+            const auto& unit = units[position];
+            add(unit.kind == UnitKind::vhdl_architecture
+                    ? unit.secondary_name
+                    : unit.name,
+                position);
+            if (unit.kind == UnitKind::vhdl_package
+                || unit.kind == UnitKind::vhdl_context) {
+                if (const auto* const record = hir_.vhdl(unit.id)) {
+                    add(record->name, position);
+                }
             }
-            continue;
         }
-        const auto selected_definition
-            = !is_external_unit(design, *selected);
-        if (definition && !selected_definition) {
-            selected = &unit;
-            ambiguous = false;
-        } else if (definition == selected_definition) {
-            const auto package_pair
-                = reference.kind == CompiledReferenceKind::package
-                    || reference.kind == CompiledReferenceKind::import;
-            if (package_pair && unit.kind == UnitKind::vhdl_package
-                && selected->kind == UnitKind::vhdl_package) {
-                const auto declaration = vhdl_package_declaration(unit);
-                auto& matched = declaration
-                    ? matched_vhdl_package_declaration
-                    : matched_vhdl_package_body;
-                if (matched) {
-                    ambiguous = true;
+    }
+
+    [[nodiscard]] std::optional<UnitId> resolve(
+        const CompiledReference& reference) const
+    {
+        // Class references resolve through ClassReferenceIndex, the only
+        // route that passes them; a unit never matches one.
+        if (reference.kind == CompiledReferenceKind::class_declaration) {
+            return std::nullopt;
+        }
+        std::vector<std::uint32_t> candidates;
+        collect(support::ascii_lower(reference.name), candidates);
+        if (support::is_extended_vhdl_identifier(reference.name)) {
+            collect(support::ascii_lower(
+                        support::decode_vhdl_identifier(reference.name)),
+                candidates);
+        }
+        std::ranges::sort(candidates);
+        candidates.erase(std::unique(candidates.begin(), candidates.end()),
+            candidates.end());
+        const auto& units = design_.semantics.units();
+        const auto* owner = reference_owner(design_, reference);
+        const auto matches = [&](const Unit& unit) {
+            if (!reference_name_matches(design_, hir_, reference, unit)) {
+                return false;
+            }
+            if (owner == nullptr) {
+                return true;
+            }
+            if (owner->language == Language::vhdl) {
+                return unit.language == Language::vhdl;
+            }
+            return unit.language == Language::verilog
+                || unit.language == Language::system_verilog;
+        };
+        const Unit* selected = nullptr;
+        auto ambiguous = false;
+        auto matched_vhdl_package_declaration = false;
+        auto matched_vhdl_package_body = false;
+        const auto vhdl_package_declaration = [&](const Unit& unit) {
+            if (unit.kind != UnitKind::vhdl_package) {
+                return false;
+            }
+            const auto* const record = hir_.vhdl(unit.id);
+            return record != nullptr && record->primary_name.empty();
+        };
+        for (const auto position : candidates) {
+            const auto& unit = units[position];
+            if (!matches(unit)) {
+                continue;
+            }
+            const auto definition = !is_external_unit(hir_, unit);
+            if (selected == nullptr) {
+                selected = &unit;
+                if (unit.kind == UnitKind::vhdl_package) {
+                    const auto declaration = vhdl_package_declaration(unit);
+                    matched_vhdl_package_declaration = declaration;
+                    matched_vhdl_package_body = !declaration;
+                }
+                continue;
+            }
+            const auto selected_definition
+                = !is_external_unit(hir_, *selected);
+            if (definition && !selected_definition) {
+                selected = &unit;
+                ambiguous = false;
+            } else if (definition == selected_definition) {
+                const auto package_pair
+                    = reference.kind == CompiledReferenceKind::package
+                        || reference.kind == CompiledReferenceKind::import;
+                if (package_pair && unit.kind == UnitKind::vhdl_package
+                    && selected->kind == UnitKind::vhdl_package) {
+                    const auto declaration = vhdl_package_declaration(unit);
+                    auto& matched = declaration
+                        ? matched_vhdl_package_declaration
+                        : matched_vhdl_package_body;
+                    if (matched) {
+                        ambiguous = true;
+                    } else {
+                        matched = true;
+                    }
+                    if (declaration) {
+                        selected = &unit;
+                    }
                 } else {
-                    matched = true;
+                    ambiguous = true;
                 }
-                if (declaration) {
-                    selected = &unit;
-                }
-            } else {
-                ambiguous = true;
             }
         }
+        return selected != nullptr && !ambiguous
+            ? std::optional<UnitId> { selected->id }
+            : std::nullopt;
     }
-    return selected != nullptr && !ambiguous
-        ? std::optional<UnitId> { selected->id }
-        : std::nullopt;
-}
+
+private:
+    void add(const std::string_view name, const std::uint32_t position)
+    {
+        auto& bucket = by_name_[support::ascii_lower(name)];
+        if (bucket.empty() || bucket.back() != position) {
+            bucket.push_back(position);
+        }
+    }
+
+    void collect(const std::string& key,
+        std::vector<std::uint32_t>& candidates) const
+    {
+        if (const auto found = by_name_.find(key); found != by_name_.end()) {
+            candidates.insert(candidates.end(), found->second.begin(),
+                found->second.end());
+        }
+    }
+
+    const CompiledDesign& design_;
+    HirUnitLookup hir_;
+    std::unordered_map<std::string, std::vector<std::uint32_t>> by_name_;
+};
 
 std::string vhdl_architecture_primary_profile_error(
     const CompiledDesign& design)
@@ -1956,17 +2032,15 @@ std::string vhdl_architecture_primary_profile_error(
         "fsim-synopsys-ieee-compat-v2,"
         "legacy-unprotected-shared-variable"
     };
+    const HirUnitLookup hir { design };
     for (const auto& reference : design.references()) {
         if (reference.kind != CompiledReferenceKind::entity
             || !reference.target) {
             continue;
         }
-        const auto architecture = std::ranges::find(
-            design.vhdl_hir.units(), reference.owner, &vhdl::Unit::id);
-        const auto entity = std::ranges::find(
-            design.vhdl_hir.units(), *reference.target, &vhdl::Unit::id);
-        if (architecture == design.vhdl_hir.units().end()
-            || entity == design.vhdl_hir.units().end()
+        const auto* const architecture = hir.vhdl(reference.owner);
+        const auto* const entity = hir.vhdl(*reference.target);
+        if (architecture == nullptr || entity == nullptr
             || architecture->kind != vhdl::UnitKind::architecture
             || entity->kind != vhdl::UnitKind::entity) {
             continue;
@@ -2260,18 +2334,31 @@ void resolve_linked_vhdl_type_marks(CompiledDesign& design)
     }
     auto& mutable_types = design.vhdl_hir.mutable_types();
     auto& declarations = design.vhdl_hir.mutable_declarations();
+    // Declaration positions by id (BD2 E1 R1: a local map, built once; the
+    // loop writes no key field and appends nothing).
+    std::unordered_multimap<std::uint32_t, std::size_t> declarations_by_id;
+    declarations_by_id.reserve(declarations.size());
+    for (std::size_t position = 0; position < declarations.size();
+        ++position) {
+        declarations_by_id.emplace(declarations[position].id.value(), position);
+    }
     for (const auto& entry : rebound) {
         auto& type = mutable_types[entry.type];
         switch (entry.slot) {
         case Slot::base:
             type.base.type_mark.target = entry.target;
             // The subtype declaration carries the same indication.
-            for (auto& declaration : declarations) {
-                if (declaration.id == type.declaration && declaration.subtype
-                    && !declaration.subtype->type_mark.target.valid()
-                    && declaration.subtype->type_mark.spelling
-                        == type.base.type_mark.spelling) {
-                    declaration.subtype->type_mark.target = entry.target;
+            {
+                const auto [first, last]
+                    = declarations_by_id.equal_range(type.declaration.value());
+                for (auto at = first; at != last; ++at) {
+                    auto& declaration = declarations[at->second];
+                    if (declaration.subtype
+                        && !declaration.subtype->type_mark.target.valid()
+                        && declaration.subtype->type_mark.spelling
+                            == type.base.type_mark.spelling) {
+                        declaration.subtype->type_mark.target = entry.target;
+                    }
                 }
             }
             break;
@@ -2496,14 +2583,16 @@ void link_systemverilog_configurations(CompiledDesign& design)
     }
     auto& units = design.mutable_systemverilog().mutable_units();
     design.refresh_lookup_indexes();
+    // Built once: the loop writes only configuration targets (not keys).
+    const UnitReferenceResolver resolver { design };
     for (auto& unit : units) {
         if (!unit.configuration) {
             continue;
         }
         for (auto& configuration_design :
             unit.configuration->designs) {
-            configuration_design.target = resolve_reference(
-                design, systemverilog_configuration_reference(
+            configuration_design.target = resolver.resolve(
+                systemverilog_configuration_reference(
                             unit, CompiledReferenceKind::module,
                             configuration_design.library,
                             configuration_design.cell,
@@ -2515,8 +2604,8 @@ void link_systemverilog_configurations(CompiledDesign& design)
                 != sv::ConfigurationSelectionKind::use) {
                 continue;
             }
-            rule.target = resolve_reference(
-                design, systemverilog_configuration_reference(
+            rule.target = resolver.resolve(
+                systemverilog_configuration_reference(
                             unit,
                             rule.use_configuration
                                 ? CompiledReferenceKind::configuration
@@ -2616,7 +2705,120 @@ void add_vhdl_use_reference(std::vector<CompiledReference>& references,
     });
 }
 
-void add_vhdl_selected_package_reference(const CompiledDesign& design,
+// The VHDL units of one design by library and name (gate BD2 E1 R1), built
+// once per metadata pass: that pass appends references to the design, so
+// its lookups use this local index, never a design accessor. Buckets keep
+// table order. A key is the identifier's equivalence class: an extended
+// identifier exactly, a basic one folded (same_vhdl_identifier).
+class VhdlUnitIndex {
+public:
+    explicit VhdlUnitIndex(const CompiledDesign& design)
+        : design_(design)
+    {
+        for (const auto& unit : design.vhdl_hir.units()) {
+            const auto library = key(normalized_library(unit.library));
+            if (unit.kind == vhdl::UnitKind::entity) {
+                entities_[library + '\0' + key(unit.name)].push_back(&unit);
+            } else if (unit.kind == vhdl::UnitKind::architecture) {
+                architectures_[library + '\0' + key(unit.primary_name)]
+                    .push_back(&unit);
+            } else if (unit.kind == vhdl::UnitKind::package
+                && unit.primary_name.empty()) {
+                packages_[support::ascii_lower(unit.name)].push_back(&unit);
+            }
+        }
+    }
+
+    [[nodiscard]] const CompiledDesign& design() const noexcept
+    {
+        return design_;
+    }
+
+    // The entities of `library` (as normalized_library spells it) named
+    // `name`.
+    [[nodiscard]] std::span<const vhdl::Unit* const> entities(
+        const std::string_view library, const std::string_view name) const
+    {
+        return bucket(entities_, key(library) + '\0' + key(name));
+    }
+
+    // The architectures of the entity `primary_name`.
+    [[nodiscard]] std::span<const vhdl::Unit* const> architectures(
+        const std::string_view library,
+        const std::string_view primary_name) const
+    {
+        return bucket(architectures_, key(library) + '\0' + key(primary_name));
+    }
+
+    // The first package declaration (table order) of `library` that
+    // `package_name` spells and that declares `member_name`.
+    [[nodiscard]] const vhdl::Unit* package_declaring(
+        const std::string_view library, const std::string_view package_name,
+        const std::string_view member_name) const
+    {
+        const auto folded = support::ascii_lower(
+            support::is_extended_vhdl_identifier(package_name)
+                ? support::decode_vhdl_identifier(package_name)
+                : std::string { package_name });
+        for (const auto* const candidate : bucket(packages_, folded)) {
+            if (!vhdl::unit_name_matches(*candidate, package_name)
+                || !same_vhdl_identifier(
+                    normalized_library(candidate->library), library)) {
+                continue;
+            }
+            if (members(*candidate).contains(key(member_name))) {
+                return candidate;
+            }
+        }
+        return nullptr;
+    }
+
+private:
+    using Buckets
+        = std::unordered_map<std::string, std::vector<const vhdl::Unit*>>;
+
+    [[nodiscard]] static std::string key(const std::string_view name)
+    {
+        return support::is_extended_vhdl_identifier(name)
+            ? std::string { name }
+            : support::ascii_lower(name);
+    }
+
+    [[nodiscard]] static std::span<const vhdl::Unit* const> bucket(
+        const Buckets& buckets, const std::string& wanted)
+    {
+        const auto found = buckets.find(wanted);
+        return found == buckets.end()
+            ? std::span<const vhdl::Unit* const> { }
+            : std::span<const vhdl::Unit* const> { found->second };
+    }
+
+    // The keys of the names a unit declares directly.
+    [[nodiscard]] const std::unordered_set<std::string>& members(
+        const vhdl::Unit& unit) const
+    {
+        const auto [at, inserted] = members_.try_emplace(&unit);
+        if (inserted) {
+            for (const auto id : unit.declarations) {
+                const auto declaration = design_.find_declaration(id);
+                if (declaration && declaration->vhdl != nullptr) {
+                    at->second.insert(key(declaration->vhdl->name));
+                }
+            }
+        }
+        return at->second;
+    }
+
+    const CompiledDesign& design_;
+    Buckets entities_;
+    Buckets architectures_;
+    Buckets packages_;
+    mutable std::unordered_map<const vhdl::Unit*,
+        std::unordered_set<std::string>>
+        members_;
+};
+
+void add_vhdl_selected_package_reference(const VhdlUnitIndex& units,
     std::vector<CompiledReference>& references, const UnitId owner,
     const std::string_view owner_library,
     const vhdl::Expression& expression)
@@ -2653,25 +2855,8 @@ void add_vhdl_selected_package_reference(const CompiledDesign& design,
             : specified_library;
         const auto package_name = qualified ? parts[1] : parts[0];
         const auto member_name = qualified ? parts[2] : parts[1];
-        const auto package = std::ranges::find_if(
-            design.vhdl_units(), [&](const vhdl::Unit& candidate) {
-                if (candidate.kind != vhdl::UnitKind::package
-                    || !candidate.primary_name.empty()
-                    || !vhdl::unit_name_matches(candidate, package_name)
-                    || !same_vhdl_identifier(
-                        normalized_library(candidate.library), library)) {
-                    return false;
-                }
-                return std::ranges::any_of(candidate.declarations,
-                    [&](const DeclarationId declaration_id) {
-                        const auto declaration
-                            = design.find_declaration(declaration_id);
-                        return declaration && declaration->vhdl != nullptr
-                            && same_vhdl_identifier(
-                                declaration->vhdl->name, member_name);
-                    });
-            });
-        if (package == design.vhdl_units().end()) {
+        if (units.package_declaring(library, package_name, member_name)
+            == nullptr) {
             return false;
         }
         references.push_back(CompiledReference {
@@ -2763,7 +2948,7 @@ void add_class_reference(std::vector<CompiledReference>& references,
 }
 
 void add_vhdl_default_architecture_references(
-    const CompiledDesign& design,
+    const VhdlUnitIndex& units,
     std::vector<CompiledReference>& references, const UnitId owner,
     const std::string_view owner_library,
     const vhdl::BindingIndication& binding)
@@ -2789,17 +2974,11 @@ void add_vhdl_default_architecture_references(
     }
 
     const vhdl::Unit* primary { };
-    std::size_t matching_entities { };
-    for (const auto& candidate : design.vhdl_hir.units()) {
-        if (candidate.kind != vhdl::UnitKind::entity
-            || !same_vhdl_identifier(
-                normalized_library(candidate.library), library)
-            || !same_vhdl_identifier(candidate.name, entity_name)) {
-            continue;
-        }
-        ++matching_entities;
-        if (!candidate.extended_name) {
-            primary = &candidate;
+    const auto entities = units.entities(library, entity_name);
+    const auto matching_entities = entities.size();
+    for (const auto* const candidate : entities) {
+        if (!candidate->extended_name) {
+            primary = candidate;
         }
     }
     // The binding HIR stores the decoded name. Do not infer through a
@@ -2810,19 +2989,14 @@ void add_vhdl_default_architecture_references(
     }
 
     std::vector<const vhdl::Unit*> architectures;
-    for (const auto& candidate : design.vhdl_hir.units()) {
-        if (candidate.kind != vhdl::UnitKind::architecture
-            || !same_vhdl_identifier(
-                normalized_library(candidate.library), library)
-            || !same_vhdl_identifier(candidate.primary_name, primary->name)) {
-            continue;
-        }
+    for (const auto* const candidate :
+        units.architectures(library, primary->name)) {
         // Do not partially close the candidate set through the legacy
         // name-only architecture matcher.
-        if (candidate.extended_primary_name || candidate.extended_name) {
+        if (candidate->extended_primary_name || candidate->extended_name) {
             return;
         }
-        architectures.push_back(&candidate);
+        architectures.push_back(candidate);
     }
     for (const auto* architecture : architectures) {
         references.push_back(CompiledReference {
@@ -2837,7 +3011,7 @@ void add_vhdl_default_architecture_references(
     }
 }
 
-void add_vhdl_binding_references(const CompiledDesign& design,
+void add_vhdl_binding_references(const VhdlUnitIndex& units,
     std::vector<CompiledReference>& references, const UnitId owner,
     const std::string_view owner_library,
     const vhdl::BindingIndication& binding)
@@ -2851,7 +3025,7 @@ void add_vhdl_binding_references(const CompiledDesign& design,
                 binding.architecture);
         } else {
             add_vhdl_default_architecture_references(
-                design, references, owner, owner_library, binding);
+                units, references, owner, owner_library, binding);
         }
     } else if (binding.kind == vhdl::BindingKind::configuration) {
         add_reference(references, CompiledReferenceKind::configuration,
@@ -2859,37 +3033,37 @@ void add_vhdl_binding_references(const CompiledDesign& design,
     }
 }
 
-void add_vhdl_block_references(const CompiledDesign& design,
+void add_vhdl_block_references(const VhdlUnitIndex& units,
     std::vector<CompiledReference>& references, const UnitId owner,
     const std::string_view owner_library,
     const vhdl::BlockConfiguration& block);
 
-void add_vhdl_component_references(const CompiledDesign& design,
+void add_vhdl_component_references(const VhdlUnitIndex& units,
     std::vector<CompiledReference>& references, const UnitId owner,
     const std::string_view owner_library,
     const std::vector<vhdl::ComponentConfiguration>& components)
 {
     for (const auto& component : components) {
         add_vhdl_binding_references(
-            design, references, owner, owner_library, component.binding);
+            units, references, owner, owner_library, component.binding);
         if (component.block_configuration) {
             add_vhdl_block_references(
-                design, references, owner, owner_library,
+                units, references, owner, owner_library,
                 *component.block_configuration);
         }
     }
 }
 
-void add_vhdl_block_references(const CompiledDesign& design,
+void add_vhdl_block_references(const VhdlUnitIndex& units,
     std::vector<CompiledReference>& references, const UnitId owner,
     const std::string_view owner_library,
     const vhdl::BlockConfiguration& block)
 {
     add_vhdl_component_references(
-        design, references, owner, owner_library, block.components);
+        units, references, owner, owner_library, block.components);
     for (const auto& child : block.blocks) {
         add_vhdl_block_references(
-            design, references, owner, owner_library, child);
+            units, references, owner, owner_library, child);
     }
 }
 
@@ -2932,13 +3106,10 @@ bool relocation_fits(
 using UnitDigests = std::map<UnitKey, std::uint64_t>;
 
 // The frontend's content digest of a SystemVerilog unit; zero for any other.
-std::uint64_t unit_content_digest(const CompiledDesign& design, const Unit& unit)
+std::uint64_t unit_content_digest(const HirUnitLookup& hir, const Unit& unit)
 {
-    const auto hir_unit = std::ranges::find(
-        design.systemverilog_hir.units(), unit.id, &sv::Unit::id);
-    return hir_unit == design.systemverilog_hir.units().end()
-        ? std::uint64_t { }
-        : hir_unit->content_digest;
+    const auto* const hir_unit = hir.systemverilog(unit.id);
+    return hir_unit == nullptr ? std::uint64_t { } : hir_unit->content_digest;
 }
 
 // The units `design` defines that an earlier input already defined from the
@@ -2949,15 +3120,16 @@ std::vector<UnitId> identical_unit_copies(const CompiledDesign& design,
     const UnitDefinitions& units, const UnitDigests& digests)
 {
     std::vector<UnitId> copies;
+    const HirUnitLookup hir { design };
     for (const auto& unit : design.semantics.units()) {
         if (unit.kind == UnitKind::systemverilog_compilation_unit
-            || is_external_unit(design, unit)) {
+            || is_external_unit(hir, unit)) {
             continue;
         }
-        const auto key = unit_key(design, unit);
+        const auto key = unit_key(hir, unit);
         const auto registered = units.find(key);
         const auto digest = digests.find(key);
-        const auto content = unit_content_digest(design, unit);
+        const auto content = unit_content_digest(hir, unit);
         if (registered != units.end() && registered->second
             && digest != digests.end() && content != 0U
             && digest->second == content) {
@@ -2972,14 +3144,15 @@ bool register_definitions(const CompiledDesign& design,
     std::set<std::string>& classes,
     std::set<UdpKey>& udps, std::string& error)
 {
+    const HirUnitLookup hir { design };
     for (const auto& unit : design.semantics.units()) {
         if (unit.kind == UnitKind::systemverilog_compilation_unit) {
             continue;
         }
-        const auto definition = !is_external_unit(design, unit);
-        const auto key = unit_key(design, unit);
+        const auto definition = !is_external_unit(hir, unit);
+        const auto key = unit_key(hir, unit);
         if (definition) {
-            digests.try_emplace(key, unit_content_digest(design, unit));
+            digests.try_emplace(key, unit_content_digest(hir, unit));
         }
         const auto [registered, inserted]
             = units.try_emplace(key, definition);
@@ -2992,7 +3165,7 @@ bool register_definitions(const CompiledDesign& design,
             // since one of them was compiled.
             if (const auto known = digests.find(key); known != digests.end()
                 && known->second != 0U
-                && unit_content_digest(design, unit) != 0U) {
+                && unit_content_digest(hir, unit) != 0U) {
                 error += "; the copies differ (two files declare it, or an "
                          "included file changed since one source was "
                          "compiled): recompile together every source that "
@@ -3033,6 +3206,7 @@ CompiledInputOrderKey compiled_input_order_key(
 {
     std::vector<InputUnitKey> units;
     units.reserve(design.units().size());
+    const HirUnitLookup hir { design };
     for (const auto& unit : design.units()) {
         std::string logical_name;
         std::string content_digest;
@@ -3049,8 +3223,8 @@ CompiledInputOrderKey compiled_input_order_key(
                                          .content_digest;
             }
         }
-        units.emplace_back(unit_key(design, unit),
-            is_external_unit(design, unit),
+        units.emplace_back(unit_key(hir, unit),
+            is_external_unit(hir, unit),
             std::move(logical_name), std::move(content_digest));
     }
     std::ranges::sort(units);
@@ -3086,9 +3260,16 @@ void append_systemverilog_package_uses(const CompiledDesign& design,
 {
     const auto& model = design.semantics;
     std::map<UnitId, const sv::Unit*> packages;
+    // The packages by name, in unit id order (gate BD2 E1 R1).
+    std::unordered_map<std::string_view, std::vector<const sv::Unit*>>
+        packages_by_name;
     for (const auto& unit : design.systemverilog_units()) {
         if (unit.kind == sv::UnitKind::package)
             packages.emplace(unit.id, &unit);
+    }
+    for (const auto& [id, package] : packages) {
+        (void)id;
+        packages_by_name[package->name].push_back(package);
     }
     const auto append = [&](const ScopeId owner_scope,
                             const ScopeId provider_scope,
@@ -3126,21 +3307,19 @@ void append_systemverilog_package_uses(const CompiledDesign& design,
             ? spelling.substr(first + 2U, second - first - 2U)
             : spelling.substr(0U, first);
         const sv::Unit* selected { };
-        for (const auto& [id, package] : packages) {
-            (void)id;
-            if (package->name == name && package->library == library) {
-                selected = package;
-                break;
+        const auto named = packages_by_name.find(name);
+        if (named != packages_by_name.end()) {
+            for (const auto* package : named->second) {
+                if (package->library == library) {
+                    selected = package;
+                    break;
+                }
             }
-        }
-        if (selected == nullptr && !explicit_library) {
-            for (const auto& [id, package] : packages) {
-                (void)id;
-                if (package->name != name)
-                    continue;
-                if (selected != nullptr)
+            // Without an explicit library the one package of the name.
+            if (selected == nullptr && !explicit_library) {
+                if (named->second.size() != 1U)
                     return;
-                selected = package;
+                selected = named->second.front();
             }
         }
         if (selected != nullptr)
@@ -3291,7 +3470,8 @@ systemverilog_package_declaration_identity(
 std::optional<SystemVerilogPackageTarget>
 external_systemverilog_package_target(const CompiledDesign& design,
     const DeclarationId declaration_id, const UnitId owner,
-    const std::vector<const sv::Declaration*>& declarations)
+    const std::vector<const sv::Declaration*>& declarations,
+    const std::vector<const sv::Unit*>& hir_units)
 {
     if (!declaration_id.valid()
         || declaration_id.value() >= declarations.size()
@@ -3312,10 +3492,10 @@ external_systemverilog_package_target(const CompiledDesign& design,
             != UnitKind::systemverilog_package) {
         return std::nullopt;
     }
-    const auto package = std::ranges::find(
-        design.systemverilog_hir.units(), provider, &sv::Unit::id);
-    if (package == design.systemverilog_hir.units().end()
-        || package->kind != sv::UnitKind::package) {
+    const auto* const package = provider.value() < hir_units.size()
+        ? hir_units[provider.value()]
+        : nullptr;
+    if (package == nullptr || package->kind != sv::UnitKind::package) {
         return std::nullopt;
     }
     return SystemVerilogPackageTarget {
@@ -3380,6 +3560,15 @@ std::vector<CompiledReference> project_systemverilog_package_member_uses(
         }
     }
 
+    // The first HIR record of each unit id, built once.
+    std::vector<const sv::Unit*> hir_units(design.semantics.units().size());
+    for (const auto& unit : design.systemverilog_hir.units()) {
+        if (unit.id.valid() && unit.id.value() < hir_units.size()
+            && hir_units[unit.id.value()] == nullptr) {
+            hir_units[unit.id.value()] = &unit;
+        }
+    }
+
     const auto append_use = [&](const ScopeId scope,
                                 const SourceSpanId source,
                                 const sv::Name& name,
@@ -3399,7 +3588,7 @@ std::vector<CompiledReference> project_systemverilog_package_member_uses(
         std::optional<SystemVerilogPackageTarget> anchor;
         const auto package_target = [&](const DeclarationId id) {
             return external_systemverilog_package_target(
-                design, id, owner, declarations);
+                design, id, owner, declarations, hir_units);
         };
         const auto choose_anchor = [&](
                                     const std::optional<SystemVerilogPackageTarget>& target) {
@@ -3644,29 +3833,36 @@ void restore_systemverilog_package_member_uses(CompiledDesign& design)
         name.overloads = std::move(overloads);
     };
 
+    // Positions by id from the HIR's indexed finds (the first record with
+    // the id; the loop writes names only, never a key, and appends nothing).
+    // An interned constant answers from outside the table: no position.
     for (const auto& [callsite, use] : uses) {
         if (callsite.first) {
-            const auto statement = std::ranges::find(
-                design.systemverilog_hir.statements(),
-                StatementId::from_index(callsite.second), &sv::Statement::id);
-            if (statement == design.systemverilog_hir.statements().end()) {
+            const auto& statements = design.systemverilog_hir.statements();
+            const auto* const statement = design.systemverilog_hir.find_statement(
+                StatementId::from_index(callsite.second));
+            if (statement == nullptr || statements.empty()
+                || statement < statements.data()
+                || statement >= statements.data() + statements.size()) {
                 continue;
             }
-            const auto position = static_cast<std::size_t>(std::distance(
-                design.systemverilog_hir.statements().begin(), statement));
+            const auto position
+                = static_cast<std::size_t>(statement - statements.data());
             auto& task
                 = design.systemverilog_hir.mutable_statements()[position].task;
             restore_name(task, use, callsite);
         } else {
-            const auto expression = std::ranges::find(
-                design.systemverilog_hir.expressions(),
-                ExpressionId::from_index(callsite.second),
-                &sv::Expression::id);
-            if (expression == design.systemverilog_hir.expressions().end()) {
+            const auto& expressions = design.systemverilog_hir.expressions();
+            const auto* const expression
+                = design.systemverilog_hir.find_expression(
+                    ExpressionId::from_index(callsite.second));
+            if (expression == nullptr || expressions.empty()
+                || expression < expressions.data()
+                || expression >= expressions.data() + expressions.size()) {
                 continue;
             }
-            const auto position = static_cast<std::size_t>(std::distance(
-                design.systemverilog_hir.expressions().begin(), expression));
+            const auto position
+                = static_cast<std::size_t>(expression - expressions.data());
             auto& record
                 = design.systemverilog_hir.mutable_expressions()[position];
             if (record.referenced_name) {
@@ -3794,18 +3990,30 @@ void resolve_linked_vhdl_binding_maps(CompiledDesign& design)
         return found == expression_index.end() ? nullptr
                                                : &expressions[found->second];
     };
+    // The port or generic of a component or entity (a short interface
+    // list) whose designator is `symbol` (15.4: identifiers compared as
+    // interned symbols, gate BD2 E1).
     const auto declaration_named
         = [&](const std::span<const DeclarationId> candidates,
-              const std::string_view name)
+              const support::SymbolId symbol)
         -> std::optional<std::pair<DeclarationId, const vhdl::Declaration*>> {
+        if (!symbol.valid()) {
+            return std::nullopt;
+        }
         for (const auto id : candidates) {
             const auto declaration = design.find_declaration(id);
             if (declaration && declaration->vhdl != nullptr
-                && same_vhdl_identifier(declaration->vhdl->name, name)) {
+                && support::vhdl_symbol(declaration->vhdl->name) == symbol) {
                 return std::pair { id, declaration->vhdl };
             }
         }
         return std::nullopt;
+    };
+    // The interned designator of a simple-name expression.
+    const auto name_symbol = [](const vhdl::Expression& expression) {
+        return expression.referenced_name && expression.referenced_name->symbol.valid()
+            ? expression.referenced_name->symbol
+            : support::SymbolId { };
     };
     // The entity a binding indication names, through the linker's
     // reference of the binding (7.3.2.2).
@@ -3888,7 +4096,7 @@ void resolve_linked_vhdl_binding_maps(CompiledDesign& design)
             || expression.text.find('.') != std::string::npos) {
             return false;
         }
-        const auto local = declaration_named(locals, expression.text);
+        const auto local = declaration_named(locals, name_symbol(expression));
         if (!local) {
             return false;
         }
@@ -3965,8 +4173,9 @@ void resolve_linked_vhdl_binding_maps(CompiledDesign& design)
         for (auto& association : map) {
             association.formal_conversion = false;
             if (association.formal) {
+                association.conversion.reset();
                 if (const auto formal = declaration_named(
-                        formals, association.formal->text())) {
+                        formals, association.formal->symbol)) {
                     association.formal->selected = formal->first;
                     association.formal->overloads.clear();
                 } else if (ports && association.kind
@@ -3995,7 +4204,7 @@ void resolve_linked_vhdl_binding_maps(CompiledDesign& design)
                                     return false;
                                 }
                                 const auto port = declaration_named(
-                                    formals, choice->text);
+                                    formals, name_symbol(*choice));
                                 return port
                                     && (port->second->direction
                                             == vhdl::Direction::output
@@ -4006,6 +4215,30 @@ void resolve_linked_vhdl_binding_maps(CompiledDesign& design)
                             });
                     if (conversion) {
                         association.formal_conversion = true;
+                        // The conversion function F of `F(s) => d` (6.5.7.1):
+                        // the function the typing chose for the group's calls
+                        // (one function for every call, else undecided).
+                        std::optional<DeclarationId> function;
+                        bool agreed = true;
+                        for (const auto call_id :
+                            association.formal_conversion_calls) {
+                            const auto* const call = expression_at(call_id);
+                            const auto chosen = call != nullptr
+                                ? call->resolved_declaration
+                                : std::optional<DeclarationId> { };
+                            if (!chosen || (function && *function != *chosen)) {
+                                agreed = false;
+                                break;
+                            }
+                            function = chosen;
+                        }
+                        if (agreed && function) {
+                            auto name = *association.formal;
+                            name.selected = function;
+                            name.overloads.clear();
+                            name.analyzed = true;
+                            association.conversion = std::move(name);
+                        }
                         for (const auto call_id :
                             association.formal_conversion_calls) {
                             auto* const call = expression_at(call_id);
@@ -4055,6 +4288,38 @@ void resolve_linked_vhdl_binding_maps(CompiledDesign& design)
               resolve_map(item.binding.generic_map, false, *component, *entity);
               resolve_map(item.binding.port_map, true, *component, *entity);
           };
+    // The architectures by (library, entity, name) as same_vhdl_identifier
+    // equates them (BD2 E1 R1): the first of each key in unit order, built
+    // once; the pass writes no unit key.
+    const auto vhdl_key = [](const std::string_view text) {
+        return support::is_extended_vhdl_identifier(text)
+            ? std::string { text }
+            : support::ascii_lower(text);
+    };
+    const auto architecture_key = [&](const std::string_view library,
+                                      const std::string_view primary,
+                                      const std::string_view name) {
+        return vhdl_key(library) + '\0' + vhdl_key(primary) + '\0'
+            + vhdl_key(name);
+    };
+    std::unordered_map<std::string, std::size_t> architectures_by_key;
+    for (std::size_t position = 0; position < units.size(); ++position) {
+        const auto& unit = units[position];
+        if (unit.kind == vhdl::UnitKind::architecture) {
+            architectures_by_key.emplace(
+                architecture_key(unit.library, unit.primary_name, unit.name),
+                position);
+        }
+    }
+    const auto find_architecture = [&](const std::string_view library,
+                                       const std::string_view primary,
+                                       const std::string_view name) {
+        const auto found = architectures_by_key.find(
+            architecture_key(library, primary, name));
+        return found == architectures_by_key.end()
+            ? units.end()
+            : units.begin() + static_cast<std::ptrdiff_t>(found->second);
+    };
     const auto resolve_block = [&](const auto& self, const vhdl::Unit& owner,
                                    const vhdl::Unit& block,
                                    vhdl::BlockConfiguration& configuration) -> void {
@@ -4067,15 +4332,8 @@ void resolve_linked_vhdl_binding_maps(CompiledDesign& design)
                 const auto* const entity = bound_entity(owner, item.binding);
                 const auto architecture = entity == nullptr
                     ? units.end()
-                    : std::ranges::find_if(units, [&](const vhdl::Unit& unit) {
-                          return unit.kind == vhdl::UnitKind::architecture
-                              && same_vhdl_identifier(
-                                  unit.library, entity->library)
-                              && same_vhdl_identifier(
-                                  unit.primary_name, entity->name)
-                              && same_vhdl_identifier(unit.name,
-                                  item.block_configuration->block.text());
-                      });
+                    : find_architecture(entity->library, entity->name,
+                          item.block_configuration->block.text());
                 if (architecture != units.end()) {
                     support::with_stack([&] {
                         self(self, owner, *architecture,
@@ -4100,15 +4358,8 @@ void resolve_linked_vhdl_binding_maps(CompiledDesign& design)
         }
         // The block configuration of a configuration declaration configures
         // an architecture of the configured entity (3.4.1, 3.4.2).
-        const auto architecture = std::ranges::find_if(units,
-            [&](const vhdl::Unit& candidate) {
-                return candidate.kind == vhdl::UnitKind::architecture
-                    && same_vhdl_identifier(candidate.library, unit.library)
-                    && same_vhdl_identifier(
-                        candidate.primary_name, unit.primary_name)
-                    && same_vhdl_identifier(
-                        candidate.name, unit.configuration->block.text());
-            });
+        const auto architecture = find_architecture(unit.library,
+            unit.primary_name, unit.configuration->block.text());
         if (architecture == units.end()) {
             continue;
         }
@@ -4225,6 +4476,7 @@ void refresh_compiled_design_metadata(CompiledDesign& design)
                   owner, library, declaration.package->template_name,
                   declaration.source);
           };
+    const VhdlUnitIndex vhdl_units { design };
     for (const auto& unit : design.vhdl_hir.units()) {
         add_source_dependency(design, dependencies, unit.id, unit.source);
         if (unit.kind == vhdl::UnitKind::architecture
@@ -4270,10 +4522,10 @@ void refresh_compiled_design_metadata(CompiledDesign& design)
                     unit.id, unit.library, *declaration);
             }
         }
-        add_vhdl_component_references(design, references, unit.id,
+        add_vhdl_component_references(vhdl_units, references, unit.id,
             unit.library, unit.component_configurations);
         if (unit.configuration) {
-            add_vhdl_block_references(design, references, unit.id,
+            add_vhdl_block_references(vhdl_units, references, unit.id,
                 unit.library, *unit.configuration);
         }
     }
@@ -4305,7 +4557,7 @@ void refresh_compiled_design_metadata(CompiledDesign& design)
         if (owner == nullptr || owner->language != Language::vhdl) {
             continue;
         }
-        add_vhdl_selected_package_reference(design, references,
+        add_vhdl_selected_package_reference(vhdl_units, references,
             owner->id, owner->library, expression);
     }
     // A procedure call by expanded name (`work.pkg.proc(x)`, IEEE 1076-2008
@@ -4322,7 +4574,7 @@ void refresh_compiled_design_metadata(CompiledDesign& design)
         call.kind = vhdl::ExpressionKind::call;
         call.text = statement.procedure.spelling;
         call.referenced_name = statement.procedure;
-        add_vhdl_selected_package_reference(design, references,
+        add_vhdl_selected_package_reference(vhdl_units, references,
             owner->id, owner->library, call);
     }
     for (const auto& declaration : design.vhdl_hir.declarations()) {
@@ -4379,11 +4631,12 @@ void refresh_compiled_design_metadata(CompiledDesign& design)
     });
     design.refresh_lookup_indexes();
     const ClassReferenceIndex classes { design };
+    const UnitReferenceResolver resolver { design };
     for (auto& reference : references) {
         reference.target
             = reference.kind == CompiledReferenceKind::class_declaration
             ? classes.resolve(design, reference)
-            : resolve_reference(design, reference);
+            : resolver.resolve(reference);
     }
     link_systemverilog_configurations(design);
     link_vhdl_entity_instances(design);
@@ -4442,6 +4695,8 @@ CompiledLinkResult extract_compiled_without_vhdl_packages(
     const CompiledDesign& design,
     const std::span<const std::string> packages)
 {
+    const std::unordered_set<std::string_view> omitted_packages(
+        packages.begin(), packages.end());
     const auto omitted = [&](const Unit& unit) {
         if (unit.language != Language::vhdl
             || (unit.kind != UnitKind::vhdl_package
@@ -4451,7 +4706,7 @@ CompiledLinkResult extract_compiled_without_vhdl_packages(
         const auto key = support::ascii_lower(
             std::string { normalized_library(unit.library) } + "."
             + unit.name);
-        return std::ranges::find(packages, key) != packages.end();
+        return omitted_packages.contains(key);
     };
     return project_compiled_design(design,
         [&](const Unit& unit) { return !omitted(unit); },
@@ -4490,9 +4745,16 @@ CompiledLinkResult extract_compiled_units(
                     == normalized_library(selected);
             });
     };
+    const std::unordered_set<std::uint32_t> selected_units = [&] {
+        std::unordered_set<std::uint32_t> ids;
+        for (const auto id : units) {
+            ids.insert(id.value());
+        }
+        return ids;
+    }();
     return project_compiled_design(design,
         [&](const Unit& unit) {
-            return std::ranges::find(units, unit.id) != units.end()
+            return selected_units.contains(unit.id.value())
                 || select_supporting_library(unit.library);
         }, select_supporting_library,
         "compiled-HIR unit projection is structurally invalid");
@@ -4517,6 +4779,22 @@ CompiledLinkResult extract_compiled_objects_impl(
             });
     };
     const auto scopes = design.semantics.scopes();
+    // The selections as sets (gate BD2 E1 R1), built once per call.
+    const std::unordered_set<std::string_view> selected_class_identities(
+        class_identities.begin(), class_identities.end());
+    const std::unordered_set<std::uint32_t> selected_units = [&] {
+        std::unordered_set<std::uint32_t> ids;
+        for (const auto id : units) {
+            ids.insert(id.value());
+        }
+        return ids;
+    }();
+    std::set<std::pair<std::string_view, std::string_view>>
+        selected_udp_names;
+    for (const auto& selected : udp_identities) {
+        selected_udp_names.emplace(
+            normalized_library(selected.library), selected.name);
+    }
     const auto select_class = [&](const sv::ClassDeclaration& declaration) {
         if (declaration.scope.valid()
             && declaration.scope.value() < scopes.size()) {
@@ -4526,9 +4804,8 @@ CompiledLinkResult extract_compiled_objects_impl(
                 return true;
             }
         }
-        return std::ranges::find(class_identities,
-                   sv::class_declaration_identity(declaration))
-            != class_identities.end();
+        return selected_class_identities.contains(
+            sv::class_declaration_identity(declaration));
     };
     std::vector<bool> excluded_scopes(scopes.size());
     std::vector<UnitId> class_owners;
@@ -4562,25 +4839,37 @@ CompiledLinkResult extract_compiled_objects_impl(
     };
     const auto select_udp = [&](const sv::UdpDeclaration& declaration) {
         return supporting_library(declaration.library)
-            || std::ranges::any_of(udp_identities,
-                [&](const CompiledUdpIdentity& selected) {
-                    return normalized_library(declaration.library)
-                            == normalized_library(selected.library)
-                        && declaration.name == selected.name;
-                });
+            || selected_udp_names.contains(
+                { normalized_library(declaration.library),
+                    std::string_view { declaration.name } });
     };
+    // The UDP-holder units a unit may stand for: the (primitive name,
+    // source, library) of every UDP declaration the selection takes.
+    std::set<std::tuple<std::string_view, std::uint32_t, std::string_view>>
+        selected_udp_holders;
+    for (const auto& declaration : design.systemverilog_hir.udps()) {
+        if (select_udp(declaration)) {
+            selected_udp_holders.emplace(declaration.name,
+                declaration.source.value(),
+                normalized_library(declaration.library));
+        }
+    }
+    const HirUnitLookup hir_units { design };
+    const std::unordered_set<std::uint32_t> class_owner_ids = [&] {
+        std::unordered_set<std::uint32_t> ids;
+        for (const auto id : class_owners) {
+            ids.insert(id.value());
+        }
+        return ids;
+    }();
     auto result = project_compiled_design(design,
         [&](const Unit& unit) {
             if (unit.kind == UnitKind::systemverilog_compilation_unit
                 && unit.udp_holder) {
-                return std::ranges::any_of(design.systemverilog_hir.udps(),
-                    [&](const sv::UdpDeclaration& declaration) {
-                        return unit.udp_primitive == declaration.name
-                            && unit.source == declaration.source
-                            && normalized_library(unit.library)
-                                == normalized_library(declaration.library)
-                            && select_udp(declaration);
-                    });
+                return selected_udp_holders.contains(
+                    { std::string_view { unit.udp_primitive },
+                        unit.source.value(),
+                        normalized_library(unit.library) });
             }
             // A unit of a precompiled standard library is a mapped
             // library's unit, never carried by the objects that use it
@@ -4589,14 +4878,13 @@ CompiledLinkResult extract_compiled_objects_impl(
                 if (unit.language != Language::vhdl) {
                     return false;
                 }
-                const auto found = std::ranges::find(
-                    design.vhdl_hir.units(), unit.id, &vhdl::Unit::id);
-                return found != design.vhdl_hir.units().end()
+                const auto* const found = hir_units.vhdl(unit.id);
+                return found != nullptr
                     && found->standard_package_form
                         == support::VhdlStandardPackageForm::artifact;
             };
-            return std::ranges::find(units, unit.id) != units.end()
-                || std::ranges::find(class_owners, unit.id) != class_owners.end()
+            return selected_units.contains(unit.id.value())
+                || class_owner_ids.contains(unit.id.value())
                 || (supporting_library(unit.library)
                     && !precompiled_standard_unit());
         }, supporting_library, select_scope, select_class,
@@ -4606,19 +4894,24 @@ CompiledLinkResult extract_compiled_objects_impl(
         return result;
     }
     auto& output = *result.design;
+    // The UDP-holder compilation units of the output by (library, primitive,
+    // source), kept current as units are added below (BD2 E1 R1; the loop
+    // appends to the output, so no design accessor is used in it).
+    std::set<std::tuple<std::string, std::string, std::uint32_t>> udp_holders;
+    for (const auto& unit : output.systemverilog_hir.units()) {
+        if (unit.kind == sv::UnitKind::compilation_unit
+            && output.semantics.units()[unit.id.value()].udp_holder) {
+            udp_holders.emplace(
+                std::string { normalized_library(unit.library) },
+                output.semantics.units()[unit.id.value()].udp_primitive,
+                unit.source.value());
+        }
+    }
     for (const auto& declaration : output.systemverilog_hir.udps()) {
         const auto name = "$unit$udp$" + declaration.name;
         const auto& library = declaration.library;
-        if (std::ranges::any_of(output.systemverilog_hir.units(),
-                [&](const sv::Unit& unit) {
-                    return unit.kind == sv::UnitKind::compilation_unit
-                        && normalized_library(unit.library)
-                            == normalized_library(library)
-                        && output.semantics.units()[unit.id.value()].udp_holder
-                        && output.semantics.units()[unit.id.value()]
-                                .udp_primitive == declaration.name
-                        && unit.source == declaration.source;
-                })) {
+        if (udp_holders.contains({ std::string { normalized_library(library) },
+                declaration.name, declaration.source.value() })) {
             continue;
         }
         // UDP declarations have no language-unit record. Give each standalone
@@ -4644,6 +4937,8 @@ CompiledLinkResult extract_compiled_objects_impl(
             : declaration.standard;
         unit.compatibility_profile = declaration.compatibility_profile;
         output.mutable_systemverilog().mutable_units().push_back(std::move(unit));
+        udp_holders.emplace(std::string { normalized_library(library) },
+            declaration.name, declaration.source.value());
     }
     refresh_compiled_design_metadata(output);
     if (const auto error = checked_structural_hir_error(output); !error.empty()) {
@@ -4791,11 +5086,27 @@ CompiledLinkResult link_compiled_designs(
     if (inputs.size() == 1U) {
         return finalize_linked_design(std::move(inputs.front()));
     }
-    std::stable_sort(inputs.begin(), inputs.end(),
-        [](const CompiledDesign& left, const CompiledDesign& right) {
-            return compiled_input_order_key(left)
-                < compiled_input_order_key(right);
-        });
+    {
+        // One key per input (decorate, sort, undecorate), not two per
+        // comparison.
+        std::vector<CompiledInputOrderKey> keys;
+        keys.reserve(inputs.size());
+        for (const auto& input : inputs) {
+            keys.push_back(compiled_input_order_key(input));
+        }
+        std::vector<std::size_t> order(inputs.size());
+        std::iota(order.begin(), order.end(), std::size_t { });
+        std::stable_sort(order.begin(), order.end(),
+            [&](const std::size_t left, const std::size_t right) {
+                return keys[left] < keys[right];
+            });
+        std::vector<CompiledDesign> sorted;
+        sorted.reserve(inputs.size());
+        for (const auto index : order) {
+            sorted.push_back(std::move(inputs[index]));
+        }
+        inputs = std::move(sorted);
+    }
     CompiledDesign output = std::move(inputs.front());
     auto records = output.semantics.records();
     LinkedSourceIndex source_index;
@@ -4813,9 +5124,13 @@ CompiledLinkResult link_compiled_designs(
         auto input = std::move(inputs[index]);
         if (const auto copies = identical_unit_copies(input, units, digests);
             !copies.empty()) {
+            std::unordered_set<std::uint32_t> copy_ids;
+            for (const auto copy : copies) {
+                copy_ids.insert(copy.value());
+            }
             auto projected = project_compiled_design(input,
                 [&](const Unit& unit) {
-                    return std::ranges::find(copies, unit.id) == copies.end();
+                    return !copy_ids.contains(unit.id.value());
                 },
                 [](const std::string_view) { return true; },
                 "compiled-HIR projection without identical unit copies is "

@@ -227,8 +227,11 @@ HierarchyBuilder::validate_compiled_vhdl_subprograms(
     const auto* entity_items = compiled_->vhdl_unit_items(entity.id);
     const auto* architecture_items
         = compiled_->vhdl_unit_items(architecture.id);
-    if (entity_items != nullptr && architecture_items != nullptr
-        && entity.id != architecture.id) {
+    if (entity.id == architecture.id) {
+        for (const auto position : entity_items->expressions) {
+            check_template_call(all_expressions[position]);
+        }
+    } else {
         // The two units' expression positions, merged back into HIR order.
         const auto& left = entity_items->expressions;
         const auto& right = architecture_items->expressions;
@@ -241,21 +244,6 @@ HierarchyBuilder::validate_compiled_vhdl_subprograms(
             check_template_call(all_expressions[take_left
                     ? left[left_index++]
                     : right[right_index++]]);
-        }
-    } else {
-        for (const auto& expression : all_expressions) {
-            if (expression.kind != semantic::vhdl::ExpressionKind::call) {
-                continue;
-            }
-            const auto& scopes = compiled_->semantics.scopes();
-            const auto expression_scope = std::ranges::find(
-                scopes, expression.scope, &semantic::Scope::id);
-            if (expression_scope == scopes.end()
-                || (expression_scope->unit != entity.id
-                    && expression_scope->unit != architecture.id)) {
-                continue;
-            }
-            check_template_call(expression);
         }
     }
 
@@ -411,7 +399,13 @@ HierarchyBuilder::validate_compiled_vhdl_subprograms(
                 || !specification_unit.primary_name.empty()) {
                 continue;
             }
-            for (const auto& body_unit : compiled_->vhdl_units()) {
+            // BD2 E1 R2: units whose name equals the specification's ignoring
+            // case (a superset of name_equal), table order, old predicate.
+            const auto all_units = compiled_->vhdl_units();
+            for (const auto body_position :
+                compiled_->vhdl_units_named_ignoring_case(
+                    specification_unit.name)) {
+                const auto& body_unit = all_units[body_position];
                 if (body_unit.kind != semantic::vhdl::UnitKind::package
                     || body_unit.primary_name.empty()
                     || !library_equal(

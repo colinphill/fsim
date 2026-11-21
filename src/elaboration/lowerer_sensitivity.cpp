@@ -79,7 +79,7 @@ void Lowerer::record_container_object_dependency(
             value_kind(frontend::ValueDomain::Bit2),
         });
         design_.signal_by_name_.emplace(name, id);
-        container.change_signal = id;
+        design_.set_container_change_signal(object, id);
     }
     record_implicit_signal_dependency(*container.change_signal);
 }

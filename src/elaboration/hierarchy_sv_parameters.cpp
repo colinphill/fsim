@@ -219,7 +219,15 @@ HierarchyBuilder::compiled_systemverilog_scoped_parameter(
     const std::string_view name) const
 {
     std::optional<semantic::DeclarationId> found;
-    for (const auto& declaration : compiled_->systemverilog_hir.declarations()) {
+    // BD2 E1 R2: the declarations of this exact name, in table order.
+    for (const auto declaration_id :
+        compiled_->systemverilog_declarations_named(name)) {
+        const auto* declaration_record
+            = compiled_->systemverilog_hir.find_declaration(declaration_id);
+        if (declaration_record == nullptr) {
+            continue;
+        }
+        const auto& declaration = *declaration_record;
         if (declaration.form != semantic::sv::DeclarationForm::parameter
             || declaration.name != name
             || declaration.scope == child.systemverilog->scope) {

@@ -19,6 +19,7 @@
 #include <string>
 #include <string_view>
 #include <tuple>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -248,11 +249,14 @@ namespace systemverilog_hir_detail {
         if (semantic_owner == nullptr) {
             return { };
         }
-        const auto owner = std::ranges::find(
-            hir.units(), semantic_owner->id, &sv::Unit::id);
-        if (owner == hir.units().end()) {
+        // BD2 E1 R2: the first HIR unit with the owner's id, indexed.
+        const auto owner_position
+            = symbols.hir_unit_position(semantic_owner->id);
+        if (owner_position == SystemVerilogModelSymbols::npos) {
             return { };
         }
+        const auto owner = hir.units().begin()
+            + static_cast<std::ptrdiff_t>(owner_position);
         const auto library = symbols.library(*semantic_owner);
         std::vector<semantic::TypeId> candidates;
         const auto append_package = [&](const support::SymbolId package) {
@@ -431,20 +435,30 @@ namespace systemverilog_hir_detail {
                 "covergroup instance and syntax inventories disagree"
             };
         }
+        // BD2 E1 R2: the sidecar of each runtime identity -- its first
+        // record and how many there are -- from one pass over the inventory.
+        std::unordered_map<std::string_view,
+            std::pair<std::size_t, std::size_t>>
+            syntax_by_identity;
+        for (std::size_t position = 0;
+            position < parsed.systemverilog_covergroup_instance_syntax.size();
+            ++position) {
+            auto& entry = syntax_by_identity
+                [parsed.systemverilog_covergroup_instance_syntax[position]
+                        .runtime_identity];
+            if (entry.second++ == 0U) {
+                entry.first = position;
+            }
+        }
         for (const auto& input : parsed.systemverilog_covergroup_instances) {
-            const auto syntax = std::ranges::find(
-                parsed.systemverilog_covergroup_instance_syntax,
-                input.runtime_identity,
-                &frontend::SystemVerilogCovergroupInstanceSyntax::
-                    runtime_identity);
+            const auto indexed = syntax_by_identity.find(input.runtime_identity);
+            const auto syntax = indexed == syntax_by_identity.end()
+                ? parsed.systemverilog_covergroup_instance_syntax.end()
+                : parsed.systemverilog_covergroup_instance_syntax.begin()
+                    + static_cast<std::ptrdiff_t>(indexed->second.first);
             if (syntax
                     == parsed.systemverilog_covergroup_instance_syntax.end()
-                || std::ranges::count(
-                       parsed.systemverilog_covergroup_instance_syntax,
-                       input.runtime_identity,
-                       &frontend::SystemVerilogCovergroupInstanceSyntax::
-                           runtime_identity)
-                    != 1) {
+                || indexed->second.second != 1U) {
                 throw std::logic_error {
                     "covergroup instance has no unique compile-local syntax "
                     "sidecar"
@@ -533,10 +547,8 @@ namespace systemverilog_hir_detail {
         const auto span = source(input.span);
         if (const auto found = expressions_.find(&input);
             found != expressions_.end()) {
-            const auto retained = std::ranges::find(
-                hir_.expressions(), found->second,
-                &sv::Expression::id);
-            if (retained != hir_.expressions().end()
+            const auto* retained = hir_.find_expression(found->second);
+            if (retained != nullptr
                 && retained->scope == scope
                 && retained->source == span
                 && retained->origin.valid()
@@ -969,9 +981,7 @@ namespace systemverilog_hir_detail {
             id = model_.add_instance(scope, input.name, input.unit_name,
                 instance_source, instance_origin);
         }
-        const auto retained = std::ranges::find(
-            hir_.instances(), id, &sv::Instance::id);
-        if (retained != hir_.instances().end()) {
+        if (hir_.find_instance(id) != nullptr) {
             return id;
         }
         sv::Instance output;
@@ -1662,13 +1672,22 @@ namespace systemverilog_hir_detail {
         for (const auto& input_modport : input.systemverilog_modports) {
             const auto modport_symbol
                 = support::systemverilog_symbol(input_modport.name);
-            const auto declaration_id = std::ranges::find_if(
-                hir_.declarations(), [&](const sv::Declaration& declaration) {
-                    return declaration.scope == output.scope
-                        && declaration.form == sv::DeclarationForm::modport
-                        && declaration.symbol == modport_symbol
-                        && declaration.source == source(input_modport.span);
-                })->id;
+            // BD2 E1 R2: the declarations of this scope with this name, in
+            // table order, from the scope index; then the old form and
+            // source filter.
+            const auto modport_source = source(input_modport.span);
+            semantic::DeclarationId declaration_id;
+            for (const auto candidate_id :
+                scope_symbols_.named(output.scope, modport_symbol)) {
+                const auto* candidate = hir_.find_declaration(candidate_id);
+                if (candidate != nullptr && candidate->scope == output.scope
+                    && candidate->form == sv::DeclarationForm::modport
+                    && candidate->symbol == modport_symbol
+                    && candidate->source == modport_source) {
+                    declaration_id = candidate->id;
+                    break;
+                }
+            }
             sv::Modport modport;
             modport.declaration = declaration_id;
             modport.name = input_modport.name;
@@ -1822,14 +1841,21 @@ semantic::sv::Hir build_systemverilog_hir(
     sv::intern_names(result);
     complete_systemverilog_executable_hir(parsed, semantics, result, builder);
     sv::intern_names(result);
+    // BD2 E1 R2: the first class of each canonical identity, once.
+    std::unordered_map<std::string_view, std::size_t> class_by_identity;
+    for (std::size_t position = 0; position < result.classes().size();
+        ++position) {
+        class_by_identity.try_emplace(
+            result.classes()[position].canonical_identity, position);
+    }
     for (auto& specialization : class_specializations) {
         specialization.constraint_modes.clear();
-        const auto declaration = std::ranges::find(
-            result.classes(),
-            specialization.declaration_identity,
-            &sv::ClassDeclaration::canonical_identity);
-        if (declaration == result.classes().end())
+        const auto indexed
+            = class_by_identity.find(specialization.declaration_identity);
+        if (indexed == class_by_identity.end())
             continue;
+        const auto declaration = result.classes().begin()
+            + static_cast<std::ptrdiff_t>(indexed->second);
         for (const auto& constraint : declaration->composed_constraints) {
             if (constraint.override_legal) {
                 specialization.constraint_modes.emplace_back(

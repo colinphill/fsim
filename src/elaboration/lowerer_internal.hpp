@@ -17,6 +17,7 @@
 #include "fsim/semantic/vhdl_native_identity.hpp"
 #include "fsim/support/vhdl_standard_enumeration.hpp"
 
+#include <stdexcept>
 #include <array>
 #include <chrono>
 #include <cstddef>
@@ -660,14 +661,37 @@ public:
     }
     using HirInstanceUnits = std::unordered_map<std::string,
         std::shared_ptr<const semantic::SpecializedHirUnit>>;
+    // BD2 E1 R2d: the interface-handle table is always the builder's
+    // SystemVerilogInterfaceHandleMap, whose reverse index (handle -> paths)
+    // the lowering lookups use; no plain-map overload exists.
     void set_systemverilog_interface_handles(
-        const std::unordered_map<std::string, std::uint64_t>* handles,
+        const SystemVerilogInterfaceHandleMap* const handles,
         const std::unordered_map<std::string,
-            SystemVerilogInterfaceInstanceType>* types = nullptr,
-        const HirInstanceUnits* instance_units = nullptr,
-        const std::unordered_map<std::string, std::string>* exports = nullptr,
-        const std::unordered_set<std::string>* design_element_instances
-        = nullptr) noexcept;
+            SystemVerilogInterfaceInstanceType>* const types = nullptr,
+        const HirInstanceUnits* const instance_units = nullptr,
+        const std::unordered_map<std::string, std::string>* const exports
+        = nullptr,
+        const std::unordered_set<std::string>* const design_element_instances
+        = nullptr) noexcept
+    {
+        systemverilog_interface_handle_index_ = handles;
+        set_systemverilog_interface_tables(
+            static_cast<const std::unordered_map<std::string, std::uint64_t>*>(
+                handles),
+            types, instance_units, exports, design_element_instances);
+    }
+    // The reverse index of the interface-handle table: a table without its
+    // index is a setup error (every setter caller passes the builder's map).
+    [[nodiscard]] const SystemVerilogInterfaceHandleMap&
+    hir_interface_handle_index() const
+    {
+        if (systemverilog_interface_handle_index_ == nullptr) {
+            throw std::logic_error {
+                "interface handles without their reverse index"
+            };
+        }
+        return *systemverilog_interface_handle_index_;
+    }
     // The design's VHDL lowering index, which the caller owns and this
     // lowerer fills on first use.
     void set_vhdl_lowering_index(VhdlLoweringIndex* index) noexcept
@@ -2756,9 +2780,6 @@ private:
     // Whether a scope is a class body: its declarations are object or class
     // storage, never storage of the instance that names them (8.5, 8.9).
     [[nodiscard]] bool hir_class_body_scope(semantic::ScopeId scope) const;
-    mutable const semantic::sv::Hir* hir_class_body_scope_hir_ { };
-    mutable std::uint64_t hir_class_body_scope_revision_ { };
-    mutable std::unordered_set<std::uint32_t> hir_class_body_scopes_;
     // The classification so far, for one HIR revision: the evaluated items
     // (kind and position) and the literals they marked.
     struct HirVhdlCharacterContexts {
@@ -5505,6 +5526,10 @@ private:
     // that its service hook exists (IEEE 1800-2023 35.7).
     [[nodiscard]] bool hir_dpi_block_hooks_exist() const;
     mutable std::optional<bool> dpi_block_hooks_exist_;
+    // Whether some unit of the design declares a DPI export step hook
+    // (decided once per lowerer, like dpi_block_hooks_exist_).
+    [[nodiscard]] bool hir_dpi_step_hooks_exist() const;
+    mutable std::optional<bool> dpi_step_hooks_exist_;
     // The instance the first task-call statement lowered next runs in.
     InterfaceReceiver hir_task_receiver_override_;
     [[nodiscard]] std::optional<RegisterId> emit_hir_dpi_call(
@@ -6449,8 +6474,20 @@ private:
     // Set for one function call lowered as a call statement, whose result is
     // discarded and which may name a void function.
     bool discarding_call_result_ { };
+    void set_systemverilog_interface_tables(
+        const std::unordered_map<std::string, std::uint64_t>* handles,
+        const std::unordered_map<std::string,
+            SystemVerilogInterfaceInstanceType>* types,
+        const HirInstanceUnits* instance_units,
+        const std::unordered_map<std::string, std::string>* exports,
+        const std::unordered_set<std::string>* design_element_instances)
+        noexcept;
     const std::unordered_map<std::string, std::uint64_t>*
         systemverilog_interface_handles_ { };
+    // The reverse index of the same table when the builder's own table was
+    // given (null otherwise: lookups then scan).
+    const SystemVerilogInterfaceHandleMap* systemverilog_interface_handle_index_ {
+    };
     const std::unordered_map<std::string, SystemVerilogInterfaceInstanceType>*
         systemverilog_interface_types_ { };
     // Each interface instance's specialization, by instance path: a
@@ -7060,13 +7097,17 @@ private:
         std::vector<InstructionIndex> continue_jumps;
         std::vector<InstructionIndex> break_jumps;
         std::string label;
+        // The VHDL loop statement of this context, matched against
+        // Statement::loop_target by exit/next (10.11, 10.12; gate BD2 E1).
+        std::optional<semantic::StatementId> statement;
     };
     std::vector<LoopControlContext> loop_controls_;
     // Lowers a loop body in a new loop-control context; the caller patches
     // its continue and break jumps.
     [[nodiscard]] std::optional<LoopControlContext> lower_hir_loop_body(
         std::string_view label,
-        std::span<const semantic::StatementId> statements);
+        std::span<const semantic::StatementId> statements,
+        std::optional<semantic::StatementId> statement);
     // Points pending jump instructions at `target`.
     void patch_hir_jumps(
         std::span<const InstructionIndex> jumps, InstructionIndex target);

@@ -166,6 +166,12 @@ enum class ExpressionMarker : std::uint8_t {
     sv_default_choice,            // the `default:` key of an assignment pattern (10.9)
     vhdl_others_choice,           // the `others` choice of an aggregate (9.3.3)
     sv_new_array,                 // the `new` of a dynamic array new[size] (7.5.1)
+    // An inner level of a VHDL individual-association group of a
+    // SUBPROGRAM CALL (the aggregate build_vhdl_individual_aggregate nests
+    // in the vhdl_formal_subelements group for a further selector, 6.5.7.1;
+    // gate BD2 E1). Port-map groups keep vhdl_formal_subelements on their
+    // inner levels, which their readers rely on.
+    vhdl_formal_subelements_nested,
 
     // VHDL, configuration and design-unit forms.
     vhdl_unit_forms_begin_,

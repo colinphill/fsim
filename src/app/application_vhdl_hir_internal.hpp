@@ -542,6 +542,78 @@ private:
     std::unordered_map<std::string, std::string> unit_spellings_;
 
     bool profile_compatible_ { true };
+
+    // BD2 E1 R2 (W5): structure-local lookup maps over the tables this
+    // builder appends to (model_ and hir_ are being built, so no design
+    // accessor applies). Each table is indexed lazily from the first
+    // position not yet indexed (catch_up_*), which is exact because the
+    // keyed fields (name, scope, source, unit library/kind/names) are set
+    // before a record is appended and never rewritten while building.
+    using PositionList = std::vector<std::uint32_t>;
+    struct LookupKey {
+        std::uint32_t first { };
+        std::uint32_t second { };
+        std::string name;
+        [[nodiscard]] friend bool operator==(
+            const LookupKey&, const LookupKey&) = default;
+    };
+    struct LookupKeyHash {
+        [[nodiscard]] std::size_t operator()(const LookupKey& key) const noexcept
+        {
+            return std::hash<std::string> { }(key.name)
+                ^ (static_cast<std::size_t>(key.first) * 0x9e3779b97f4a7c15ULL)
+                ^ (static_cast<std::size_t>(key.second) << 17U);
+        }
+    };
+    struct LocalLookups {
+        std::size_t model_types { };
+        std::unordered_map<std::string, PositionList> model_types_by_name;
+        std::unordered_map<LookupKey, PositionList, LookupKeyHash>
+            model_types_by_scope_name;
+        std::unordered_map<LookupKey, PositionList, LookupKeyHash>
+            model_types_by_source_name;
+        std::size_t model_units { };
+        std::unordered_map<std::string, PositionList> model_units_by_name;
+        std::size_t model_instances { };
+        std::unordered_map<LookupKey, semantic::InstanceId, LookupKeyHash>
+            model_instance_by_key;
+        std::size_t hir_units { };
+        std::unordered_map<std::string, PositionList> hir_units_by_name;
+        std::unordered_map<std::string, PositionList> hir_units_by_lower_name;
+        std::size_t hir_declarations { };
+        std::unordered_map<std::string, PositionList> hir_declarations_by_name;
+        std::unordered_map<LookupKey, PositionList, LookupKeyHash>
+            hir_declarations_by_scope_name;
+        std::size_t hir_types { };
+        std::unordered_map<std::string, PositionList> hir_types_by_name;
+        // generic type declarations by the model type they declare, in
+        // registration order (see register_generic_type)
+        std::unordered_map<std::uint32_t, std::vector<semantic::DeclarationId>>
+            generic_types_by_declared_type;
+    };
+    mutable LocalLookups lookups_;
+    void catch_up_model_types() const;
+    void catch_up_model_units() const;
+    void catch_up_model_instances() const;
+    void catch_up_hir_units() const;
+    void catch_up_hir_declarations() const;
+    void catch_up_hir_types() const;
+        [[nodiscard]] const PositionList& positions_or_empty(
+        const std::unordered_map<std::string, PositionList>& map,
+        const std::string& key) const noexcept
+    {
+        static const PositionList none;
+        const auto found = map.find(key);
+        return found == map.end() ? none : found->second;
+    }
+    [[nodiscard]] const PositionList& positions_or_empty(
+        const std::unordered_map<LookupKey, PositionList, LookupKeyHash>& map,
+        const LookupKey& key) const noexcept
+    {
+        static const PositionList none;
+        const auto found = map.find(key);
+        return found == map.end() ? none : found->second;
+    }
 };
 
 } // namespace fsim::app::application_detail

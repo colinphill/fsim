@@ -368,11 +368,14 @@ std::optional<std::pair<int, int>>
 Simulation::systemverilog_instance_time_scale(const std::string_view path) const
 {
     const auto& built = impl_->built;
-    const auto instance = std::ranges::find_if(
-        built.design_ir.instances(), [&](const auto& candidate) {
-            return built.design_ir.path(candidate.path) == path;
-        });
-    if (instance == built.design_ir.instances().end()
+    const semantic::design::InstanceOccurrence* instance { };
+    {
+        const auto& by_path = impl_->run_lookup().instances_by_path;
+        const auto listed = by_path.find(path);
+        if (listed != by_path.end())
+            instance = listed->second.front();
+    }
+    if (instance == nullptr
         || !instance->specialization.valid()
         || instance->specialization.value()
             >= built.design_ir.specializations().size()) {
@@ -386,14 +389,14 @@ Simulation::systemverilog_instance_time_scale(const std::string_view path) const
     }
     const auto& semantic_unit
         = built.semantics.units().at(specialization.unit.value());
-    const auto unit = std::ranges::find_if(built.systemverilog_hir.units(),
-        [&](const semantic::sv::Unit& candidate) {
-            return candidate.library == semantic_unit.library
-                && candidate.name == semantic_unit.name;
-        });
-    if (unit == built.systemverilog_hir.units().end()) {
+    const auto& units_by_name = impl_->run_lookup().units_by_library_name;
+    const auto unit_found = units_by_name.find(
+        std::pair<std::string_view, std::string_view> {
+            semantic_unit.library, semantic_unit.name });
+    if (unit_found == units_by_name.end()) {
         return std::nullopt;
     }
+    const auto* const unit = unit_found->second;
     // `1us`, `10 ns` or `100ps`: the power of ten of a time literal.
     const auto exponent = [](std::string_view spelling) -> std::optional<int> {
         int digits { };
@@ -1077,7 +1080,7 @@ runtime::SystemVerilogClassHandle Simulation::allocate_uvm_object(
         throw std::logic_error { "simulation class heap is no longer mutable" };
     }
     application_detail::ensure_systemverilog_uvm_object_type(
-        impl_->built.compiled_systemverilog_class_specializations,
+        impl_->run_lookup().uvm,
         impl_->class_specialization(specialization_identity),
         impl_->uvm_objects);
     const auto handle = impl_->allocate_class(
@@ -1120,7 +1123,7 @@ runtime::SystemVerilogClassHandle Simulation::allocate_uvm_component(
         throw std::logic_error { "simulation class heap is no longer mutable" };
     }
     application_detail::ensure_systemverilog_uvm_object_type(
-        impl_->built.compiled_systemverilog_class_specializations,
+        impl_->run_lookup().uvm,
         impl_->class_specialization(specialization_identity),
         impl_->uvm_objects);
     const auto component_name = name;

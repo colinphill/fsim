@@ -9,40 +9,104 @@
 #include <set>
 #include <optional>
 #include <unordered_map>
+#include <unordered_set>
 #include <tuple>
 #include <vector>
 
 namespace fsim::app::application_detail {
 namespace {
 
-    // The object that provides a dependency's unit: of the objects that own
-    // it (copies of one header's unit have several), the one the dependency
-    // was compiled against, else the first.
-    const workspace::ArtifactRecord* provider(const WorkspaceCatalogs& catalogs,
-        const workspace::UnitDependency& dependency)
-    {
-        const auto identity = workspace::unit_identity(dependency.unit);
-        const workspace::ArtifactRecord* first { };
-        for (const auto& catalog : catalogs) {
-            if (catalog.location.name != dependency.library) {
-                continue;
-            }
-            for (const auto& artifact : catalog.artifacts) {
-                if (std::ranges::none_of(artifact.units, [&](const auto& owned) {
-                        return workspace::unit_identity(owned.unit) == identity;
-                    })) {
-                    continue;
-                }
-                if (artifact.fingerprint == dependency.fingerprint) {
-                    return &artifact;
-                }
-                if (first == nullptr) {
-                    first = &artifact;
+    // BD2 E1 R2: the objects owning each (library, unit identity), in
+    // catalog and artifact order, built once per walk over fixed catalogs.
+    // A unit of the catalogs with its position in catalog / artifact / unit
+    // order.
+    struct CatalogUnit {
+        const workspace::LibraryCatalog* catalog { };
+        const workspace::ArtifactRecord* artifact { };
+        const workspace::OwnedUnit* owned { };
+        std::size_t order { };
+    };
+
+    class ProviderIndex {
+    public:
+        explicit ProviderIndex(const WorkspaceCatalogs& catalogs)
+        {
+            std::size_t order { };
+            for (const auto& catalog : catalogs) {
+                for (const auto& artifact : catalog.artifacts) {
+                    for (const auto& owned : artifact.units) {
+                        // BD2 E1 R2b: units by (library, lowercased name), a
+                        // superset of every unit name comparison.
+                        by_name_[catalog.location.name + '\0'
+                            + support::ascii_lower(owned.unit.name)]
+                            .push_back({ &catalog, &artifact, &owned, order++ });
+                        auto& owners = owners_[key(catalog.location.name,
+                            workspace::unit_identity(owned.unit))];
+                        if (owners.empty() || owners.back() != &artifact) {
+                            owners.push_back(&artifact);
+                        }
+                    }
                 }
             }
         }
-        return first;
-    }
+
+        // The units of `library` whose lowercased name is one of `names`, in
+        // catalog / artifact / unit order.
+        std::vector<CatalogUnit> units_named(const std::string_view library,
+            const std::vector<std::string>& names) const
+        {
+            std::vector<CatalogUnit> result;
+            for (const auto& name : names) {
+                const auto found = by_name_.find(std::string { library } + '\0'
+                    + support::ascii_lower(name));
+                if (found != by_name_.end()) {
+                    result.insert(result.end(), found->second.begin(),
+                        found->second.end());
+                }
+            }
+            std::ranges::sort(result, {}, &CatalogUnit::order);
+            result.erase(std::unique(result.begin(), result.end(),
+                             [](const auto& left, const auto& right) {
+                                 return left.order == right.order;
+                             }),
+                result.end());
+            return result;
+        }
+
+        // The object that provides a dependency's unit: of the objects that
+        // own it (copies of one header's unit have several), the one the
+        // dependency was compiled against, else the first.
+        const workspace::ArtifactRecord* provider(
+            const workspace::UnitDependency& dependency) const
+        {
+            const auto found = owners_.find(key(
+                dependency.library, workspace::unit_identity(dependency.unit)));
+            if (found == owners_.end()) {
+                return nullptr;
+            }
+            for (const auto* artifact : found->second) {
+                if (artifact->fingerprint == dependency.fingerprint) {
+                    return artifact;
+                }
+            }
+            return found->second.front();
+        }
+
+    private:
+        static std::string key(
+            const std::string_view library, const std::string_view identity)
+        {
+            std::string result { library };
+            result.push_back('\0');
+            result.append(identity);
+            return result;
+        }
+
+        std::unordered_map<std::string,
+            std::vector<const workspace::ArtifactRecord*>>
+            owners_;
+        std::unordered_map<std::string, std::vector<CatalogUnit>> by_name_;
+    };
 
     bool dependency_reference(const semantic::CompiledReference& reference)
     {
@@ -342,6 +406,9 @@ std::vector<WorkspaceObjectSelection> workspace_object_selections(
     diagnostic::Engine& diagnostics)
 {
     std::vector<WorkspaceObjectSelection> result;
+    // BD2 E1 R2: the replaced source keys as a set.
+    const std::unordered_set<std::string_view> replaced_keys {
+        replaced_sources.begin(), replaced_sources.end() };
     for (std::size_t rank = 0; rank < catalogs.size(); ++rank) {
         const auto& catalog = catalogs[rank];
         for (const auto& artifact : catalog.artifacts) {
@@ -351,8 +418,7 @@ std::vector<WorkspaceObjectSelection> workspace_object_selections(
             WorkspaceObjectSelection selection;
             for (const auto& owned : artifact.units) {
                 if (catalog.location.name == replacement_library
-                    && std::ranges::find(replaced_sources, owned.source_key)
-                        != replaced_sources.end()) {
+                    && replaced_keys.contains(owned.source_key)) {
                     continue;
                 }
                 selection.active_units.push_back(owned.unit);
@@ -432,10 +498,11 @@ void report_outdated_object(diagnostic::Engine& diagnostics, const OutdatedObjec
 bool validate_workspace_dependencies(const WorkspaceCatalogs& catalogs,
     diagnostic::Engine& diagnostics)
 {
+    const ProviderIndex providers { catalogs };
     for (const auto& catalog : catalogs) {
         for (const auto& artifact : catalog.artifacts) {
             for (const auto& dependency : artifact.dependencies) {
-                const auto* current = provider(catalogs, dependency);
+                const auto* current = providers.provider(dependency);
                 if (current && current->fingerprint == dependency.fingerprint) {
                     continue;
                 }
@@ -455,6 +522,7 @@ std::vector<workspace::UnitDependency> workspace_dependencies(
     std::span<const semantic::UnitId> owners, const WorkspaceCatalogs& catalogs)
 {
     std::vector<workspace::UnitDependency> result;
+    const ProviderIndex providers { catalogs };
     std::set<std::tuple<std::string, std::string, std::string>> seen;
     std::vector<semantic::UnitId> pending_units(owners.begin(), owners.end());
     std::set<semantic::UnitId> visited_units;
@@ -510,23 +578,44 @@ std::vector<workspace::UnitDependency> workspace_dependencies(
             // (IEEE 1076-2019 13.5): nothing of the body is folded into it
             // (compiled_design_normalization defined_pure_function), so a
             // new body leaves it current.
-            for (const auto& catalog : catalogs) {
-                if (catalog.location.name != library) {
-                    continue;
-                }
-                for (const auto& artifact : catalog.artifacts) {
-                    for (const auto& owned : artifact.units) {
-                        if (!classes) {
-                            classes = class_identity_index(design);
-                        }
-                        if (!reference_matches(
-                                design, reference, owned.unit, *classes)) {
-                            continue;
-                        }
-                        append({ catalog.location.name, owned.unit, artifact.fingerprint });
-                        pending_artifacts.push_back(&artifact);
+            // BD2 E1 R2b: the candidate unit names reference_matches can
+            // accept (a superset), then the old predicate in the old order.
+            std::vector<std::string> names;
+            if (reference.kind == semantic::CompiledReferenceKind::class_declaration) {
+                names.push_back(reference.secondary_name);
+                for (const auto position :
+                    design.systemverilog_classes_with_identity(
+                        reference.secondary_name)) {
+                    const auto& declaration
+                        = design.systemverilog_hir.classes()[position];
+                    const auto* class_owner
+                        = compiled_class_owner(design, declaration);
+                    if (class_owner != nullptr
+                        && class_owner->id == target->identity->id) {
+                        names.push_back(
+                            semantic::sv::class_declaration_identity(declaration));
                     }
                 }
+            } else if (target->identity->language == semantic::Language::vhdl) {
+                if (target->vhdl != nullptr) {
+                    names.push_back(target->vhdl->name);
+                }
+            } else {
+                names.push_back(target->identity->name);
+            }
+            for (const auto& candidate : providers.units_named(library, names)) {
+                const auto& catalog = *candidate.catalog;
+                const auto& artifact = *candidate.artifact;
+                const auto& owned = *candidate.owned;
+                if (!classes) {
+                    classes = class_identity_index(design);
+                }
+                if (!reference_matches(
+                        design, reference, owned.unit, *classes)) {
+                    continue;
+                }
+                append({ catalog.location.name, owned.unit, artifact.fingerprint });
+                pending_artifacts.push_back(&artifact);
             }
         }
     }
@@ -540,7 +629,7 @@ std::vector<workspace::UnitDependency> workspace_dependencies(
             // dependency. Preserve that fingerprint instead of blessing the
             // current provider during a later consumer compilation.
             append(dependency);
-            const auto* current = provider(catalogs, dependency);
+            const auto* current = providers.provider(dependency);
             if (current && current->fingerprint == dependency.fingerprint) {
                 pending_artifacts.push_back(current);
             }

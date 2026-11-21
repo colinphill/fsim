@@ -1399,6 +1399,7 @@ src/semantic/compiled_design.cpp
 src/semantic/compiled_design_linker.cpp
 src/semantic/compiled_design_linker_classes.cpp
 src/semantic/compiled_design_linker_classes.hpp
+src/semantic/compiled_design_lookup_extended.cpp
 src/semantic/compiled_design_normalization.cpp
 src/semantic/compiled_design_resolver.cpp
 src/semantic/compiled_design_specialization.cpp
@@ -1740,6 +1741,7 @@ tests/cmake/CheckRequiredSetHelpersSelfTest.cmake
 tests/cmake/CheckTclPatchGovernance.cmake
 tests/cmake/CheckTranslationUnitStructureSelfTest.cmake
 tests/cmake/CheckV3InstalledArchiveRequiredSet.cmake
+tests/cmake/CheckVerifyLookupGuard.cmake
 tests/cmake/FsimTestWorkspace.cmake
 tests/cmake/RunForeignConformanceCase.cmake
 tests/cmake/RunMixedStandardCase.cmake
@@ -4412,6 +4414,19 @@ tests/fixtures/vhdl/type_analysis/t31_new_integer_type_to_integer.vhd
 tests/fixtures/vhdl/type_analysis/t32_new_integer_type_plus_integer.vhd
 tests/fixtures/vhdl/type_analysis/t33_new_floating_type_to_real.vhd
 tests/fixtures/vhdl/type_analysis/t34_new_integer_type_universal_legal.vhd
+tests/fixtures/vhdl/type_analysis/t35_file_state_origin_2019_legal.vhd
+tests/fixtures/vhdl/type_analysis/t36_state_open_2008.vhd
+tests/fixtures/vhdl/type_analysis/t37_state_type_2008.vhd
+tests/fixtures/vhdl/type_analysis/t38_file_origin_2008.vhd
+tests/fixtures/vhdl/type_analysis/t39_read_write_mode_legal.vhd
+tests/fixtures/vhdl/type_analysis/t40_read_write_mode_2008.vhd
+tests/fixtures/vhdl/type_analysis/t41_range_direction_2019_legal.vhd
+tests/fixtures/vhdl/type_analysis/t42_range_direction_2008.vhd
+tests/fixtures/vhdl/type_analysis/t43_direction_type_2019.vhd
+tests/fixtures/vhdl/type_analysis/t44_to_bstring_aliases_2008_legal.vhd
+tests/fixtures/vhdl/type_analysis/t45_to_bstring_aliases_2019_legal.vhd
+tests/fixtures/vhdl/type_analysis/t46_to_bstring_1993.vhd
+tests/fixtures/vhdl/type_analysis/t47_to_hex_string_2002.vhd
 tests/fixtures/vhdl/user_array_case/run_user_array_case.cmake
 tests/fixtures/vhdl/user_array_case/user_array_case.expected
 tests/fixtures/vhdl/user_array_case/user_array_case.expected.license

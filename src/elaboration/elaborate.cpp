@@ -510,19 +510,17 @@ ElaborationResult elaborate_impl(
             return false;
         }
         const auto prefix = dependency.alias + ".";
-        const auto& scopes = compiled.semantics.scopes();
-        return std::ranges::any_of(
-            compiled.systemverilog_hir.expressions(),
-            [&](const semantic::sv::Expression& expression) {
-                if (expression.kind
-                        != semantic::sv::ExpressionKind::name
-                    || !expression.text.starts_with(prefix)
-                    || !expression.scope.valid()
-                    || expression.scope.value() >= scopes.size()) {
-                    return false;
-                }
-                return scopes[expression.scope.value()].unit
-                    == consumer.compiled_unit->identity->id;
+        // BD2 E1 R1: only the consumer unit's own expressions (the design's
+        // per-unit item index) are asked, not every expression.
+        const auto& expressions = compiled.systemverilog_hir.expressions();
+        const auto& items = compiled.systemverilog_unit_items(
+            consumer.compiled_unit->identity->id);
+        return std::ranges::any_of(items.expressions,
+            [&](const std::uint32_t position) {
+                const auto& expression = expressions[position];
+                return expression.kind
+                        == semantic::sv::ExpressionKind::name
+                    && expression.text.starts_with(prefix);
             });
     };
     std::vector<const ResolvedRoot*> dependency_order;

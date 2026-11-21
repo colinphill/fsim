@@ -1153,16 +1153,30 @@ struct VhdlPslExecution::Impl {
             }
             models.push_back(std::move(model));
         }
+        // BD2 E1 R2: the VHDL specializations of each unit id, in order, once.
+        std::unordered_map<std::uint32_t, std::vector<std::size_t>>
+            specializations_by_unit;
+        for (std::size_t index = 0U; index < design_ir.specializations().size();
+            ++index) {
+            const auto& specialization = design_ir.specializations()[index];
+            if (specialization.language == semantic::Language::vhdl) {
+                specializations_by_unit[specialization.unit.value()]
+                    .push_back(index);
+            }
+        }
         for (std::size_t unit_index = 0U; unit_index < hir.units().size();
             ++unit_index) {
             const auto& unit = hir.units()[unit_index];
             auto& model = models[unit_index];
             std::vector<std::string> occurrences;
-            for (const auto& specialization : design_ir.specializations()) {
-                if (specialization.language != semantic::Language::vhdl
-                    || specialization.unit != unit.id) {
-                    continue;
-                }
+            const auto unit_specializations
+                = specializations_by_unit.find(unit.id.value());
+            for (const auto specialization_index :
+                unit_specializations == specializations_by_unit.end()
+                    ? std::vector<std::size_t> { }
+                    : unit_specializations->second) {
+                const auto& specialization
+                    = design_ir.specializations()[specialization_index];
                 const auto path = std::string { design_ir.path(
                     design_ir.instances()
                         .at(specialization.instance.value())

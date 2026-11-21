@@ -3526,9 +3526,11 @@ private:
             return found->second;
         }
         bool result = false;
-        const auto& processes = design_.processes();
-        const auto occurrence = std::ranges::find(processes, running,
-            &semantic::design::ProcessOccurrence::runtime_index);
+        build_design_indexes();
+        const auto occurrence_found = process_by_runtime_index_.find(running);
+        const auto* const occurrence
+            = occurrence_found == process_by_runtime_index_.end()
+            ? nullptr : occurrence_found->second;
         if (process.process == nullptr) {
             // A concurrent statement is run by the process made for it.
             if (process.is_stmt && !process.sequential
@@ -3536,7 +3538,7 @@ private:
                 const auto design = design_process_of(process);
                 result = design && *design == running;
             }
-        } else if (occurrence != processes.end() && occurrence->source_process
+        } else if (occurrence != nullptr && occurrence->source_process
             && process.parent != nullptr
             && occurrence->source_process->value()
                 == process.process->id.value()) {
@@ -4976,9 +4978,9 @@ private:
 
     [[nodiscard]] const vhdl::Unit* unit_for(const semantic::UnitId id) const
     {
-        const auto found
-            = std::ranges::find(hir_.units(), id, &vhdl::Unit::id);
-        return found == hir_.units().end() ? nullptr : &*found;
+        build_hir_indexes();
+        const auto found = units_by_id_.find(id.value());
+        return found == units_by_id_.end() ? nullptr : found->second;
     }
 
     [[nodiscard]] const vhdl::Unit* entity_of(const vhdl::Unit& unit) const
@@ -4986,20 +4988,19 @@ private:
         if (unit.kind != vhdl::UnitKind::architecture) {
             return nullptr;
         }
-        const auto found = std::ranges::find_if(hir_.units(), [&](const auto& c) {
-            return c.kind == vhdl::UnitKind::entity
-                && same_name(c.library, unit.library)
-                && same_name(c.name, unit.primary_name);
-        });
-        if (found != hir_.units().end()) {
-            return &*found;
+        for (const auto* const c : units_named(unit.primary_name)) {
+            if (c->kind == vhdl::UnitKind::entity
+                && same_name(c->library, unit.library)
+                && same_name(c->name, unit.primary_name)) {
+                return c;
+            }
         }
         // An entity declaration only the library catalog lists.
-        for (const auto& candidate : catalog_units_) {
-            if (candidate.kind == vhdl::UnitKind::entity
-                && same_name(candidate.library, unit.library)
-                && same_name(candidate.name, unit.primary_name)) {
-                return &candidate;
+        for (const auto* const candidate : catalog_units_named(unit.primary_name)) {
+            if (candidate->kind == vhdl::UnitKind::entity
+                && same_name(candidate->library, unit.library)
+                && same_name(candidate->name, unit.primary_name)) {
+                return candidate;
             }
         }
         return nullptr;
@@ -5107,15 +5108,11 @@ private:
     // design with several.
     [[nodiscard]] Object* other_root(const std::string_view name)
     {
-        for (const auto& instance : design_.instances()) {
-            if (!root_instance(instance) || !design_unit_instance(instance)) {
-                continue;
-            }
-            const auto path = design_.path(instance.path);
-            if (same_name(path, name)) {
-                auto* const object = instance_object(instance, nullptr);
-                return object != root() ? object : nullptr;
-            }
+        build_design_indexes();
+        if (const auto found = design_roots_by_name_.find(lower(name));
+            found != design_roots_by_name_.end()) {
+            auto* const object = instance_object(*found->second, nullptr);
+            return object != root() ? object : nullptr;
         }
         return nullptr;
     }
@@ -5160,10 +5157,14 @@ private:
         if (const auto found = packages_.find(key); found != packages_.end()) {
             return found->second;
         }
-        const auto unit = std::ranges::find_if(hir_.units(), [&](const auto& u) {
-            return u.kind == vhdl::UnitKind::package && same_name(u.name, name);
-        });
-        if (unit == hir_.units().end()) {
+        const vhdl::Unit* unit { };
+        for (const auto* const u : units_named(name)) {
+            if (u->kind == vhdl::UnitKind::package && same_name(u->name, name)) {
+                unit = u;
+                break;
+            }
+        }
+        if (unit == nullptr) {
             // STANDARD is part of every design (IEEE 1076-2019 16.3) though
             // its declarations are predefined rather than analyzed.
             if (key != "standard") {
@@ -5177,7 +5178,7 @@ private:
             return object;
         }
         auto* const object = make_object(vhpiPackInstK, unit->name, nullptr);
-        object->unit = &*unit;
+        object->unit = unit;
         object->path = lower(unit->library) + "." + lower(unit->name);
         object->full_name = ":" + object->name;
         object->full_case_name = ":" + object->case_name;
@@ -5192,18 +5193,17 @@ private:
         if (region.kind == vhpiPackInstK || side_) {
             return result;
         }
-        for (const auto& instance : design_.instances()) {
-            // An instance in a block or generate statement is in that
-            // statement's region (IEEE 1076-2019 19.4.2). Its occurrence
-            // has no parent instance there, since the statement is not an
-            // instance; a root has no enclosing path.
-            const auto path = design_.path(instance.path);
-            const auto dot = path.rfind('.');
-            if (dot == std::string_view::npos
-                || path.substr(0U, dot) != region.path) {
-                continue;
+        // An instance in a block or generate statement is in that
+        // statement's region (IEEE 1076-2019 19.4.2). Its occurrence has no
+        // parent instance there, since the statement is not an instance; a
+        // root has no enclosing path.
+        build_design_indexes();
+        if (const auto listed
+            = instances_by_parent_path_.find(std::string_view { region.path });
+            listed != instances_by_parent_path_.end()) {
+            for (const auto* const instance : listed->second) {
+                result.push_back(instance_object(*instance, &region));
             }
-            result.push_back(instance_object(instance, &region));
         }
         return result;
     }
@@ -5530,13 +5530,13 @@ private:
     [[nodiscard]] const vhdl::Statement* hir_statement(
         const semantic::StatementId id) const
     {
-        return semantic::find_by_id(hir_.statements(), id);
+        return hir_.find_statement(id);
     }
 
     [[nodiscard]] const vhdl::Process* hir_process(
         const semantic::ProcessId id) const
     {
-        return semantic::find_by_id(hir_.processes(), id);
+        return hir_.find_process(id);
     }
 
     // Where a statement begins, for the textual order of 19.4.2.3; what has
@@ -6195,7 +6195,7 @@ private:
         if (instances != nullptr) {
             for (const auto id : *instances) {
                 if (const auto* const instance
-                    = semantic::find_by_id(hir_.instances(), id)) {
+                    = hir_.find_instance(id)) {
                     result.push_back(uninstantiated_instance(scope, *instance));
                 }
             }
@@ -6247,9 +6247,10 @@ private:
                 && unit.primary_name.empty() && same_name(unit.library, "std")
                 && same_name(unit.name, "standard");
         };
-        if (const auto found = std::ranges::find_if(hir_.units(), matches);
-            found != hir_.units().end()) {
-            return *found;
+        for (const auto* const found : units_named("standard")) {
+            if (matches(*found)) {
+                return *found;
+            }
         }
         if (!standard_unit_) {
             vhdl::Unit unit;
@@ -6266,6 +6267,9 @@ private:
     // and 2000 added nothing to the package, so they count as 1993.
     [[nodiscard]] int standard_revision() const
     {
+        if (standard_revision_) {
+            return *standard_revision_;
+        }
         int newest { };
         for (const auto& unit : hir_.units()) {
             int value { };
@@ -6280,10 +6284,10 @@ private:
             }
             newest = std::max(newest, value);
         }
-        if (newest == 0 || newest >= 2019) {
-            return 2019;
-        }
-        return newest >= 2008 ? 2008 : newest >= 1993 ? 1993 : 1987;
+        standard_revision_
+            = newest == 0 || newest >= 2019 ? 2019
+            : newest >= 2008 ? 2008 : newest >= 1993 ? 1993 : 1987;
+        return *standard_revision_;
     }
 
     // Whether a design unit object is the package STD.STANDARD.
@@ -7484,8 +7488,7 @@ private:
             || !region.occurrence->source_instance || region.unit == nullptr) {
             return nullptr;
         }
-        const auto* const instance = semantic::find_by_id(
-            hir_.instances(), *region.occurrence->source_instance);
+        const auto* const instance = hir_.find_instance(*region.occurrence->source_instance);
         return instance != nullptr ? &instance->port_map : nullptr;
     }
 
@@ -7505,8 +7508,7 @@ private:
             || !region.occurrence->source_instance || region.unit == nullptr) {
             return nullptr;
         }
-        const auto* const instance = semantic::find_by_id(
-            hir_.instances(), *region.occurrence->source_instance);
+        const auto* const instance = hir_.find_instance(*region.occurrence->source_instance);
         return instance != nullptr ? &instance->generic_map : nullptr;
     }
 
@@ -7659,12 +7661,13 @@ private:
         const auto library_name = library_dot == std::string_view::npos
             ? library
             : library.substr(library_dot + 1U);
-        const auto found = std::ranges::find_if(hir_.units(), [&](const auto& c) {
-            return c.kind == vhdl::UnitKind::entity
-                && same_name(c.name, leaf)
-                && (library_name.empty() || same_name(c.library, library_name));
-        });
-        return found == hir_.units().end() ? nullptr : &*found;
+        for (const auto* const c : units_named(leaf)) {
+            if (c->kind == vhdl::UnitKind::entity && same_name(c->name, leaf)
+                && (library_name.empty() || same_name(c->library, library_name))) {
+                return c;
+            }
+        }
+        return nullptr;
     }
 
     // The component configuration object of a configuration specification of
@@ -8363,14 +8366,16 @@ private:
             return name.starts_with(prefix)
                 && name.find('.', prefix.size()) == std::string::npos;
         };
+        build_design_indexes();
         if (owner.process != nullptr) {
-            for (const auto& occurrence : design_.processes()) {
-                if (occurrence.source_process
-                    && occurrence.source_process->value()
-                        == owner.process->id.value()
-                    && direct_child(occurrence.name)) {
-                    return static_cast<runtime::simir::ProcessId>(
-                        occurrence.runtime_index);
+            if (const auto listed
+                = processes_by_source_process_.find(owner.process->id.value());
+                listed != processes_by_source_process_.end()) {
+                for (const auto* const occurrence : listed->second) {
+                    if (direct_child(occurrence->name)) {
+                        return static_cast<runtime::simir::ProcessId>(
+                            occurrence->runtime_index);
+                    }
                 }
             }
             return std::nullopt;
@@ -8382,12 +8387,14 @@ private:
         // it was lowered from (ProcessOccurrence::source, its extent); the
         // one of this region's occurrence is the region's child (IEEE
         // 1076-2019 11.1).
-        for (const auto& occurrence : design_.processes()) {
-            if (occurrence.source
-                && *occurrence.source == owner.statement->source
-                && direct_child(occurrence.name)) {
-                return static_cast<runtime::simir::ProcessId>(
-                    occurrence.runtime_index);
+        if (const auto listed
+            = processes_by_source_span_.find(owner.statement->source.value());
+            listed != processes_by_source_span_.end()) {
+            for (const auto* const occurrence : listed->second) {
+                if (direct_child(occurrence->name)) {
+                    return static_cast<runtime::simir::ProcessId>(
+                        occurrence->runtime_index);
+                }
             }
         }
         return std::nullopt;
@@ -9004,7 +9011,9 @@ private:
             if (scope.kind == vhpiBlockConfigK
                 && expression->kind == vhdl::ExpressionKind::name) {
                 const vhdl::Declaration* found = nullptr;
-                for (const auto& declaration : hir_.declarations()) {
+                for (const auto* const candidate :
+                    declarations_named(expression->text)) {
+                    const auto& declaration = *candidate;
                     if ((declaration.form != vhdl::DeclarationForm::constant
                             && declaration.form
                                 != vhdl::DeclarationForm::generic_constant)
@@ -10292,7 +10301,9 @@ private:
         }
         if (owner.unit != nullptr && owner.unit->kind == vhdl::UnitKind::package
             && owner.unit->primary_name.empty()) {
-            for (const auto& unit : hir_.units()) {
+            for (const auto* const body :
+                units_with_primary_name(owner.unit->name)) {
+                const auto& unit = *body;
                 if (unit.kind != vhdl::UnitKind::package
                     || unit.primary_name.empty()
                     || !same_name(unit.library, owner.unit->library)
@@ -10574,9 +10585,7 @@ private:
         }
         // Expression ids are shared across languages, so a VHDL
         // expression's position need not be its id.
-        const auto found
-            = std::ranges::find(expressions, id, &vhdl::Expression::id);
-        return found == expressions.end() ? nullptr : &*found;
+        return hir_.find_expression(id);
     }
 
     // An integer literal, optionally negated.
@@ -10711,7 +10720,9 @@ private:
         }
         if (expression->kind == vhdl::ExpressionKind::name) {
             const vhdl::Declaration* found = nullptr;
-            for (const auto& declaration : hir_.declarations()) {
+            for (const auto* const candidate :
+                declarations_named(expression->text)) {
+                const auto& declaration = *candidate;
                 if (declaration.form != vhdl::DeclarationForm::constant
                     || !declaration.initializer
                     || !same_name(declaration.name, expression->text)) {
@@ -11655,7 +11666,9 @@ private:
             if (origin == nullptr) {
                 return nullptr;
             }
-            for (const auto& other : hir_.declarations()) {
+            for (const auto* const other_declaration :
+                declarations_named(origin->name)) {
+                const auto& other = *other_declaration;
                 if (other.form != vhdl::DeclarationForm::type
                     || !other.declared_type || other.scope != origin->scope
                     || !same_name(other.name, origin->name)) {
@@ -12422,21 +12435,21 @@ private:
     [[nodiscard]] const vhdl::Unit* package_declaration_unit(
         const vhdl::Unit& body) const
     {
-        for (const auto& unit : hir_.units()) {
-            if (unit.kind == vhdl::UnitKind::package
-                && unit.primary_name.empty()
-                && same_name(unit.library, body.library)
-                && same_name(unit.name, body.primary_name)) {
-                return &unit;
+        for (const auto* const unit : units_named(body.primary_name)) {
+            if (unit->kind == vhdl::UnitKind::package
+                && unit->primary_name.empty()
+                && same_name(unit->library, body.library)
+                && same_name(unit->name, body.primary_name)) {
+                return unit;
             }
         }
         // A package declaration only the library catalog lists.
-        for (const auto& unit : catalog_units_) {
-            if (unit.kind == vhdl::UnitKind::package
-                && unit.primary_name.empty()
-                && same_name(unit.library, body.library)
-                && same_name(unit.name, body.primary_name)) {
-                return &unit;
+        for (const auto* const unit : catalog_units_named(body.primary_name)) {
+            if (unit->kind == vhdl::UnitKind::package
+                && unit->primary_name.empty()
+                && same_name(unit->library, body.library)
+                && same_name(unit->name, body.primary_name)) {
+                return unit;
             }
         }
         return nullptr;
@@ -12467,12 +12480,12 @@ private:
         const auto library = same_name(parts[0], "work") ? unit.library : parts[0];
         item = parts.size() > 2U && !same_name(parts[2], "all") ? parts[2]
                                                                : std::string {};
-        for (const auto& candidate : hir_.units()) {
-            if (candidate.kind == vhdl::UnitKind::package
-                && candidate.primary_name.empty()
-                && same_name(candidate.library, library)
-                && same_name(candidate.name, parts[1])) {
-                return &candidate;
+        for (const auto* const candidate : units_named(parts[1])) {
+            if (candidate->kind == vhdl::UnitKind::package
+                && candidate->primary_name.empty()
+                && same_name(candidate->library, library)
+                && same_name(candidate->name, parts[1])) {
+                return candidate;
             }
         }
         return nullptr;
@@ -13024,25 +13037,28 @@ private:
             return dot == std::string_view::npos ? text : text.substr(dot + 1U);
         };
         if (binding.kind == vhdl::BindingKind::configuration) {
-            const auto found = std::ranges::find_if(hir_.units(), [&](const auto& c) {
-                return c.kind == vhdl::UnitKind::configuration
-                    && same_name(c.name, leaf(binding.configuration.text()));
-            });
-            return found == hir_.units().end() ? nullptr : library_unit_object(*found);
+            const vhdl::Unit* found { };
+            for (const auto* const c : units_named(leaf(binding.configuration.text()))) {
+                if (c->kind == vhdl::UnitKind::configuration
+                    && same_name(c->name, leaf(binding.configuration.text()))) {
+                    found = c;
+                    break;
+                }
+            }
+            return found == nullptr ? nullptr : library_unit_object(*found);
         }
         const auto* const entity = binding_entity(binding);
         if (entity == nullptr) {
             return nullptr;
         }
         if (!binding.architecture.empty()) {
-            const auto found = std::ranges::find_if(hir_.units(), [&](const auto& c) {
-                return c.kind == vhdl::UnitKind::architecture
-                    && same_name(c.name, binding.architecture)
-                    && same_name(c.primary_name, entity->name)
-                    && same_name(c.library, entity->library);
-            });
-            if (found != hir_.units().end()) {
-                return library_unit_object(*found);
+            for (const auto* const c : units_named(binding.architecture)) {
+                if (c->kind == vhdl::UnitKind::architecture
+                    && same_name(c->name, binding.architecture)
+                    && same_name(c->primary_name, entity->name)
+                    && same_name(c->library, entity->library)) {
+                    return library_unit_object(*c);
+                }
             }
         }
         return library_unit_object(*entity);
@@ -13052,12 +13068,14 @@ private:
     [[nodiscard]] const vhdl::Unit* configured_entity(
         const vhdl::Unit& configuration) const
     {
-        const auto found = std::ranges::find_if(hir_.units(), [&](const auto& c) {
-            return c.kind == vhdl::UnitKind::entity
-                && same_name(c.name, configuration.primary_name)
-                && same_name(c.library, configuration.library);
-        });
-        return found == hir_.units().end() ? nullptr : &*found;
+        for (const auto* const c : units_named(configuration.primary_name)) {
+            if (c->kind == vhdl::UnitKind::entity
+                && same_name(c->name, configuration.primary_name)
+                && same_name(c->library, configuration.library)) {
+                return c;
+            }
+        }
+        return nullptr;
     }
 
     // The block configuration of a configuration declaration or of a
@@ -13179,11 +13197,8 @@ private:
     [[nodiscard]] std::vector<Object*> library_units(const Object& library)
     {
         std::vector<Object*> result;
-        for (const auto& unit : hir_.units()) {
-            if (!same_name(unit.library, library.case_name)) {
-                continue;
-            }
-            if (auto* const object = library_unit_object(unit)) {
+        for (const auto* const unit : units_in_library(library.case_name)) {
+            if (auto* const object = library_unit_object(*unit)) {
                 result.push_back(object);
             }
         }
@@ -13232,11 +13247,11 @@ private:
                 }
                 // A unit the artifact holds is listed once, from the HIR.
                 const bool held = std::ranges::any_of(
-                    hir_.units(), [&](const vhdl::Unit& known) {
-                        return known.kind == unit.kind
-                            && same_name(known.library, unit.library)
-                            && same_name(known.name, unit.name)
-                            && same_name(known.primary_name, unit.primary_name);
+                    units_named(unit.name), [&](const vhdl::Unit* known) {
+                        return known->kind == unit.kind
+                            && same_name(known->library, unit.library)
+                            && same_name(known->name, unit.name)
+                            && same_name(known->primary_name, unit.primary_name);
                     });
                 if (held) {
                     continue;
@@ -13289,8 +13304,7 @@ private:
             || !instance.occurrence->source_instance) {
             return nullptr;
         }
-        return semantic::find_by_id(
-            hir_.instances(), *instance.occurrence->source_instance);
+        return hir_.find_instance(*instance.occurrence->source_instance);
     }
 
     // The object of a declaration that a call names: the declaration in the
@@ -13328,9 +13342,8 @@ private:
     // has no HIR in the elaborated design.
     [[nodiscard]] bool is_catalog_unit(const vhdl::Unit& unit) const
     {
-        return std::ranges::any_of(catalog_units_, [&](const vhdl::Unit& item) {
-            return &item == &unit;
-        });
+        sync_catalog_index();
+        return catalog_addresses_.contains(&unit);
     }
 
     // The relations whose targets a unit's own HIR holds: its declarations,
@@ -13403,16 +13416,18 @@ private:
                     design->vhdl_hir, design->semantics, PrintSink { },
                     std::span<const std::string> { });
                 host->side_ = true;
-                const auto& units = host->hir_.units();
-                const auto found = std::ranges::find_if(
-                    units, [&](const vhdl::Unit& candidate) {
-                        return candidate.kind == source.kind
-                            && same_name(candidate.library, source.library)
-                            && same_name(candidate.name, source.name)
-                            && same_name(
-                                candidate.primary_name, source.primary_name);
-                    });
-                if (found != units.end()) {
+                const vhdl::Unit* found { };
+                for (const auto* const candidate : host->units_named(source.name)) {
+                    if (candidate->kind == source.kind
+                        && same_name(candidate->library, source.library)
+                        && same_name(candidate->name, source.name)
+                        && same_name(
+                            candidate->primary_name, source.primary_name)) {
+                        found = candidate;
+                        break;
+                    }
+                }
+                if (found != nullptr) {
                     result = host->library_unit_object(*found);
                 }
                 side_hosts_.push_back(std::move(host));
@@ -13442,13 +13457,15 @@ private:
             && source.kind == vhdl::UnitKind::package) {
             return library_unit_object(standard_package_unit());
         }
-        if (const auto found = std::ranges::find_if(hir_.units(), same);
-            found != hir_.units().end()) {
-            return library_unit_object(*found);
+        for (const auto* const found : units_named(source.name)) {
+            if (same(*found)) {
+                return library_unit_object(*found);
+            }
         }
-        if (const auto found = std::ranges::find_if(catalog_units_, same);
-            found != catalog_units_.end()) {
-            return library_unit_object(*found);
+        for (const auto* const found : catalog_units_named(source.name)) {
+            if (same(*found)) {
+                return library_unit_object(*found);
+            }
         }
         return object;
     }
@@ -14247,11 +14264,15 @@ private:
         // INTEGER is 64 bits for every unit, VHDL-2008 ones included (their
         // standard only sets a minimum range, 1076-2008 5.2.3.1). One
         // width therefore holds for the whole design.
-        const bool long_integers = std::ranges::any_of(hir_.units(),
-            [](const vhdl::Unit& unit) {
-                return unit.standard.ends_with("2019")
-                    || unit.standard.ends_with("-19") || unit.standard == "19";
-            });
+        if (!long_integers_) {
+            long_integers_ = std::ranges::any_of(hir_.units(),
+                [](const vhdl::Unit& unit) {
+                    return unit.standard.ends_with("2019")
+                        || unit.standard.ends_with("-19")
+                        || unit.standard == "19";
+                });
+        }
+        const bool long_integers = *long_integers_;
         const auto integer_low = long_integers
             ? std::numeric_limits<std::int64_t>::min()
             : std::int64_t { std::numeric_limits<std::int32_t>::min() };
@@ -14731,17 +14752,14 @@ private:
                 package.remove_prefix(inner + 1U);
             }
         }
-        for (const auto& unit : hir_.units()) {
-            if (unit.kind != vhdl::UnitKind::package
-                || (!package.empty() && !same_name(unit.name, package))) {
-                continue;
-            }
-            for (const auto id : unit.declarations) {
-                const auto* const declaration = hir_.find_declaration(id);
-                if (declaration != nullptr
-                    && (declaration->form == vhdl::DeclarationForm::type
-                        || declaration->form == vhdl::DeclarationForm::subtype)
-                    && same_name(declaration->name, spelling)) {
+        build_hir_indexes();
+        if (const auto listed = package_types_by_name_.find(lower(spelling));
+            listed != package_types_by_name_.end()) {
+            for (const auto& [unit, declaration] : listed->second) {
+                if (!package.empty() && !same_name(unit->name, package)) {
+                    continue;
+                }
+                if (same_name(declaration->name, spelling)) {
                     return type_of_declaration(*declaration);
                 }
             }
@@ -14759,9 +14777,8 @@ private:
         if (unit.scale_factor || !unit.scale) {
             return unit.scale_factor.value_or(1);
         }
-        const auto expression = std::ranges::find(
-            hir_.expressions(), *unit.scale, &vhdl::Expression::id);
-        if (expression == hir_.expressions().end()) {
+        const auto* const expression = hir_.find_expression(*unit.scale);
+        if (expression == nullptr) {
             return unit.scale_factor.value_or(1);
         }
         // A physical literal `N unit` is the unit name with the abstract
@@ -14773,9 +14790,9 @@ private:
             = std::string_view { expression->marker_argument };
         std::int64_t count { 1 };
         if (!expression->operands.empty()) {
-            const auto operand = std::ranges::find(hir_.expressions(),
-                expression->operands.front(), &vhdl::Expression::id);
-            if (operand != hir_.expressions().end()) {
+            const auto* const operand
+                = hir_.find_expression(expression->operands.front());
+            if (operand != nullptr) {
                 std::string digits;
                 for (const auto character : operand->text) {
                     if (character != '_') {
@@ -14799,16 +14816,11 @@ private:
     [[nodiscard]] bool is_standard_declaration(
         const vhdl::Declaration& declaration) const
     {
-        for (const auto& unit : hir_.units()) {
-            if (unit.kind != vhdl::UnitKind::package) {
-                continue;
-            }
-            if (std::ranges::find(unit.declarations, declaration.id)
-                == unit.declarations.end()) {
-                continue;
-            }
-            return same_name(unit.library, "std")
-                && same_name(unit.name, "standard");
+        build_hir_indexes();
+        if (const auto found = package_declaration_units_.find(declaration.id.value());
+            found != package_declaration_units_.end()) {
+            return same_name(found->second->library, "std")
+                && same_name(found->second->name, "standard");
         }
         return false;
     }
@@ -15164,8 +15176,7 @@ private:
         if (!instance.occurrence->source_instance) {
             return false;
         }
-        const auto* const source = semantic::find_by_id(
-            hir_.instances(), *instance.occurrence->source_instance);
+        const auto* const source = hir_.find_instance(*instance.occurrence->source_instance);
         if (source == nullptr || !source->component || source->configuration) {
             return false;
         }
@@ -19729,6 +19740,159 @@ private:
     VhpiLibraryUnits catalog_source_;
     std::set<std::string, std::less<>> catalog_read_;
     std::deque<vhdl::Unit> catalog_units_;
+    // Gate BD2 E1: lookup maps over the finished HIR and design tables (made
+    // on first use, first match in table order wins). A VHDL name compares
+    // by lower(): same_name(a, b) is lower(a) == lower(b) (a basic
+    // identifier folds, an extended one stays exact).
+    mutable bool hir_indexes_built_ { };
+    mutable std::unordered_map<std::uint32_t, const vhdl::Unit*> units_by_id_;
+    mutable std::unordered_map<std::string, std::vector<const vhdl::Unit*>>
+        units_by_name_;
+    mutable std::unordered_map<std::string, std::vector<const vhdl::Unit*>>
+        units_by_library_;
+    mutable std::unordered_map<std::string, std::vector<const vhdl::Unit*>>
+        units_by_primary_name_;
+    mutable std::unordered_map<std::string,
+        std::vector<const vhdl::Declaration*>> declarations_by_name_;
+    mutable std::unordered_map<std::string,
+        std::vector<std::pair<const vhdl::Unit*, const vhdl::Declaration*>>>
+        package_types_by_name_;
+    mutable std::unordered_map<std::uint32_t, const vhdl::Unit*>
+        package_declaration_units_;
+    mutable std::unordered_map<std::string, std::vector<const vhdl::Unit*>>
+        catalog_by_name_;
+    mutable std::unordered_set<const vhdl::Unit*> catalog_addresses_;
+    mutable std::size_t catalog_indexed_ { };
+    void build_hir_indexes() const
+    {
+        if (hir_indexes_built_) {
+            return;
+        }
+        hir_indexes_built_ = true;
+        for (const auto& unit : hir_.units()) {
+            units_by_id_.try_emplace(unit.id.value(), &unit);
+            units_by_name_[lower(unit.name)].push_back(&unit);
+            units_by_library_[lower(unit.library)].push_back(&unit);
+            if (!unit.primary_name.empty()) {
+                units_by_primary_name_[lower(unit.primary_name)]
+                    .push_back(&unit);
+            }
+            if (unit.kind == vhdl::UnitKind::package) {
+                for (const auto id : unit.declarations) {
+                    package_declaration_units_.try_emplace(id.value(), &unit);
+                    const auto* const declaration = hir_.find_declaration(id);
+                    if (declaration != nullptr
+                        && (declaration->form == vhdl::DeclarationForm::type
+                            || declaration->form
+                                == vhdl::DeclarationForm::subtype)) {
+                        package_types_by_name_[lower(declaration->name)]
+                            .emplace_back(&unit, declaration);
+                    }
+                }
+            }
+        }
+        for (const auto& declaration : hir_.declarations()) {
+            declarations_by_name_[lower(declaration.name)].push_back(&declaration);
+        }
+    }
+    void sync_catalog_index() const
+    {
+        while (catalog_indexed_ < catalog_units_.size()) {
+            const auto& unit = catalog_units_[catalog_indexed_++];
+            catalog_by_name_[lower(unit.name)].push_back(&unit);
+            catalog_addresses_.insert(&unit);
+        }
+    }
+    // The HIR / catalog units whose name equals `name` per same_name, table
+    // order; the caller applies the rest of its old predicate.
+    [[nodiscard]] const std::vector<const vhdl::Unit*>& units_named(
+        const std::string_view name) const
+    {
+        static const std::vector<const vhdl::Unit*> none;
+        build_hir_indexes();
+        const auto found = units_by_name_.find(lower(name));
+        return found == units_by_name_.end() ? none : found->second;
+    }
+    [[nodiscard]] const std::vector<const vhdl::Unit*>& units_in_library(
+        const std::string_view name) const
+    {
+        static const std::vector<const vhdl::Unit*> none;
+        build_hir_indexes();
+        const auto found = units_by_library_.find(lower(name));
+        return found == units_by_library_.end() ? none : found->second;
+    }
+    [[nodiscard]] const std::vector<const vhdl::Unit*>& units_with_primary_name(
+        const std::string_view name) const
+    {
+        static const std::vector<const vhdl::Unit*> none;
+        build_hir_indexes();
+        const auto found = units_by_primary_name_.find(lower(name));
+        return found == units_by_primary_name_.end() ? none : found->second;
+    }
+    [[nodiscard]] const std::vector<const vhdl::Unit*>& catalog_units_named(
+        const std::string_view name) const
+    {
+        static const std::vector<const vhdl::Unit*> none;
+        sync_catalog_index();
+        const auto found = catalog_by_name_.find(lower(name));
+        return found == catalog_by_name_.end() ? none : found->second;
+    }
+    [[nodiscard]] const std::vector<const vhdl::Declaration*>&
+    declarations_named(const std::string_view name) const
+    {
+        static const std::vector<const vhdl::Declaration*> none;
+        build_hir_indexes();
+        const auto found = declarations_by_name_.find(lower(name));
+        return found == declarations_by_name_.end() ? none : found->second;
+    }
+    // The design's process occurrences by runtime_index, by the HIR process
+    // and by the source extent they were lowered from; instances by parent
+    // path and the roots by name.
+    mutable bool design_indexes_built_ { };
+    mutable std::unordered_map<std::uint32_t,
+        const semantic::design::ProcessOccurrence*> process_by_runtime_index_;
+    mutable std::unordered_map<std::uint32_t,
+        std::vector<const semantic::design::ProcessOccurrence*>>
+        processes_by_source_process_;
+    mutable std::unordered_map<std::uint32_t,
+        std::vector<const semantic::design::ProcessOccurrence*>>
+        processes_by_source_span_;
+    mutable std::unordered_map<std::string_view,
+        std::vector<const semantic::design::InstanceOccurrence*>>
+        instances_by_parent_path_;
+    mutable std::unordered_map<std::string,
+        const semantic::design::InstanceOccurrence*> design_roots_by_name_;
+    void build_design_indexes() const
+    {
+        if (design_indexes_built_) {
+            return;
+        }
+        design_indexes_built_ = true;
+        for (const auto& occurrence : design_.processes()) {
+            process_by_runtime_index_.try_emplace(
+                occurrence.runtime_index, &occurrence);
+            if (occurrence.source_process) {
+                processes_by_source_process_[occurrence.source_process->value()]
+                    .push_back(&occurrence);
+            }
+            if (occurrence.source) {
+                processes_by_source_span_[occurrence.source->value()]
+                    .push_back(&occurrence);
+            }
+        }
+        for (const auto& instance : design_.instances()) {
+            const auto path = design_.path(instance.path);
+            if (const auto dot = path.rfind('.'); dot != std::string_view::npos) {
+                instances_by_parent_path_[path.substr(0U, dot)]
+                    .push_back(&instance);
+            }
+            if (root_instance(instance) && design_unit_instance(instance)) {
+                design_roots_by_name_.try_emplace(lower(path), &instance);
+            }
+        }
+    }
+    mutable std::optional<int> standard_revision_;
+    mutable std::optional<bool> long_integers_;
     // STD.STANDARD when the design analyzed no unit of it.
     std::optional<vhdl::Unit> standard_unit_;
     // The designs of analyzed units the elaborated design lacks, loaded when

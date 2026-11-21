@@ -11,6 +11,7 @@
 #include "fsim/support/vhdl_identifier.hpp"
 #include "fsim/support/vhdl_standard_declaration.hpp"
 
+#include <array>
 #include <algorithm>
 #include <cstdint>
 #include <limits>
@@ -348,6 +349,37 @@ enum class AnalysisExemption : std::uint8_t {
     generic_type,
 };
 
+/// The kind of named construct a label or enclosing-construct name denotes
+/// (IEEE 1076-2019 8.3 expanded names, 10.11/10.12 loop labels, 16.2.5
+/// 'PATH_NAME prefixes; gate BD2 E1).
+enum class ConstructKind : std::uint8_t {
+    none,
+    entity,
+    architecture,
+    package,
+    process,
+    block,
+    generate,
+    loop,
+    statement,
+    instance,
+    subprogram,
+    last = subprogram,
+};
+
+/// A named construct of the name's own unit: its declarative region and
+/// the HIR item that carries the label (one of statement/process/instance,
+/// none for a library unit or subprogram). Labels are local to a unit, so
+/// the ids need no anchor.
+struct ConstructDenotation {
+    ConstructKind kind { ConstructKind::none };
+    std::optional<ScopeId> scope;
+    std::optional<StatementId> statement;
+    std::optional<ProcessId> process;
+    std::optional<InstanceId> instance;
+    bool operator==(const ConstructDenotation&) const = default;
+};
+
 struct Name {
     std::string spelling;
     std::string canonical;
@@ -375,6 +407,12 @@ struct Name {
     /// members by its type (8.3, 8.4: `r.f`, `pt.method`); 0 when the
     /// stored result denotes the whole name.
     std::uint8_t selected_parts { };
+    /// The labeled or enclosing named construct the leading
+    /// `construct_parts` parts of the name denote (8.3: the prefix `L` of
+    /// `L.x`; the whole name of an `exit L` or a `L'PATH_NAME` prefix), set
+    /// by name analysis; construct_parts 0 = the name denotes none.
+    ConstructDenotation construct { };
+    std::uint8_t construct_parts { };
 
     /// The canonical text, or the source spelling when there is none.
     [[nodiscard]] std::string_view text() const noexcept
@@ -389,7 +427,9 @@ struct Name {
             && source == other.source && selected == other.selected
             && overloads == other.overloads && standard == other.standard
             && analyzed == other.analyzed && exemption == other.exemption
-            && selected_parts == other.selected_parts;
+            && selected_parts == other.selected_parts
+            && construct == other.construct
+            && construct_parts == other.construct_parts;
     }
 };
 
@@ -526,7 +566,10 @@ enum class PredefinedOperation : std::uint8_t {
     file_open, file_close, read, write, endfile, flush, file_rewind,
     file_seek, file_truncate, file_state, file_mode, file_position,
     file_size, file_canseek,
-    last = file_canseek,
+    /// FILE_OPEN(STATUS, F, EXTERNAL_NAME, OPEN_KIND) (5.5.2), the
+    /// procedure whose first formal is the status (gate BD2 E1).
+    file_open_status,
+    last = file_open_status,
 };
 
 /// What a typed expression node is (12.5, 8.x, 9.3): a `call` node of the
@@ -648,6 +691,11 @@ struct Expression {
     std::optional<Name> referenced_name;
     std::vector<ExpressionId> operands;
     std::vector<std::string> argument_names;
+    /// The interned formal designator of each argument_names entry (an
+    /// invalid symbol for a positional argument), set with the other
+    /// symbols by intern_names (gate BD2 E1: named associations are matched
+    /// by symbol, 15.4, never by text).
+    std::vector<support::SymbolId> argument_symbols;
     std::vector<AggregateAssociation> associations;
     // A range (kind binary) or slice node: the direction it was written
     // with, decided once from the reserved word when the HIR is built
@@ -773,6 +821,11 @@ struct ProcedureAssociation {
     std::optional<Name> formal;
     ExpressionId actual;
     SourceSpanId source;
+    /// The function name or type mark F of a formal part
+    /// `F(formal_designator)` (6.5.7.1), decided by the typing of the call:
+    /// an analyzed Name whose `selected` is the conversion function or type
+    /// (or `standard`, a STANDARD type mark). Absent for a plain formal.
+    std::optional<Name> conversion;
 };
 
 struct CaseAlternative {
@@ -837,6 +890,16 @@ struct Statement {
     // (gate BD D4, 4.2.2.1, 6.5.7.1; no_formal for none). Positions, not
     // declarations, so a callee in another library unit needs no anchor.
     std::vector<std::uint32_t> resolved_formals;
+    /// The implicitly declared operation a procedure call names when the
+    /// 12.5 pick has no declaration (5.5.2 file operations, 5.4.3
+    /// DEALLOCATE; gate BD2 E1), with the base type of its first operand
+    /// (the file or access type); none when resolved_procedure is set.
+    PredefinedOperation predefined_operation { PredefinedOperation::none };
+    TypeIdentity predefined_operation_type;
+    /// The loop statement an exit or next statement completes or continues
+    /// (10.11, 10.12: the loop its label names, else the innermost
+    /// enclosing loop), set by name analysis.
+    std::optional<StatementId> loop_target;
 };
 
 struct Process {
@@ -996,6 +1059,10 @@ struct Association {
     /// the conversion has an expression to lower; empty when the group's
     /// choices are not simple names.
     std::vector<ExpressionId> formal_conversion_calls;
+    /// The function name or type mark F of a formal part
+    /// `F(formal_designator)` (6.5.7.1) as decided by analysis: an analyzed
+    /// Name (selected = the function or type declaration, or `standard`).
+    std::optional<Name> conversion { };
 };
 
 struct Instance {
@@ -1246,6 +1313,10 @@ struct GenerateRegion {
     std::vector<ProcessId> processes;
     std::vector<StatementId> concurrent_statements;
     std::vector<GenerateRegion> nested;
+    /// The region of a conditional generate's else part (11.8), nested in
+    /// the region it continues (gate BD2 E1: found by this mark, not by the
+    /// `label.else` / alternative label spelling).
+    bool else_branch { };
     struct Choice {
         ExpressionId left;
         std::optional<ExpressionId> right;
@@ -1489,6 +1560,22 @@ enum class AnchoredSlot : std::uint8_t {
     instance_generic_formal_selected,
     /// The same of port map association `part`.
     instance_port_formal_selected,
+    /// The selected declaration of an analyzed alias target
+    /// (Declaration::alias_target, 6.6); item = the declaration's ordinal,
+    /// part 0 (gate BD2 E1).
+    declaration_alias_target_selected,
+    /// Overload `part` (its position in Name::overloads) of an analyzed
+    /// alias target.
+    declaration_alias_target_overload,
+    /// The conversion function or type of the formal part of procedure
+    /// call association `part` (ProcedureAssociation::conversion).
+    statement_procedure_conversion_selected,
+    /// The same of generic map association `part` of an instance
+    /// (Association::conversion).
+    instance_generic_conversion_selected,
+    /// The same of port map association `part`.
+    instance_port_conversion_selected,
+    last = instance_port_conversion_selected,
 };
 
 /// The subtype indications of a type definition an anchored
@@ -1699,8 +1786,30 @@ struct Unit {
 
 /// Owning VHDL semantic HIR. It contains no frontend nodes, pointers, or
 /// string views; every cross-record relationship uses a shared semantic ID.
+/// The owning collections of a VHDL HIR, for per-collection revisions.
+enum class HirTable : std::uint8_t {
+    units,
+    declarations,
+    types,
+    overload_sets,
+    expressions,
+    statements,
+    processes,
+    instances,
+    count_,
+};
+
 class Hir final {
 public:
+    /// The revision at which mutable access to collection `table` was last
+    /// requested (0 = never): lookup acceleration derived from some
+    /// collections only stays valid while those are untouched (gate BD2 E1,
+    /// V8: an analysis writing expressions keeps the declaration indexes).
+    [[nodiscard]] std::uint64_t revision(const HirTable table) const noexcept
+    {
+        return table_revisions_[static_cast<std::size_t>(table)];
+    }
+
     /// Changes whenever mutable access to an owning collection is requested.
     /// Consumers may use this to invalidate non-owning lookup acceleration;
     /// the revision is intentionally not part of the serialized HIR schema.
@@ -1708,6 +1817,25 @@ public:
     {
         return revision_;
     }
+
+    /// Advanced by a writer that changes, in place, a field the lookup
+    /// indexes are keyed by: a record id, name, scope, form/kind, a unit's
+    /// library/context/generate regions, or the order of a table
+    /// (relocation, a test forging a duplicate id). The indexes are then
+    /// built again (gate BD2 E1: they stay current across other in-place
+    /// writes and never search). Appending records, replacing a table, or
+    /// writing other fields (analysis results) needs no call. Also keyed
+    /// (CompiledDesign H6-H11): a declaration's children, initializer,
+    /// nested_scope, declared_type, native_intrinsic; a unit's primary_name/standard; a type's
+    /// declaration, designated subtype mark selection; a loop statement's
+    /// bounds; an instance's generic_map expressions; an external-name
+    /// call's kind/marker/operands.
+    /// FSIM_VERIFY_LOOKUP_INDEXES=1 aborts on a missing call.
+    [[nodiscard]] std::uint64_t structure_generation() const noexcept
+    {
+        return structure_generation_;
+    }
+    void note_structure_changed() noexcept { ++structure_generation_; }
 
     /// Continue the revision of `source` (the HIR this one is projected
     /// from), so a projection never repeats a revision `source` had.
@@ -1723,6 +1851,14 @@ public:
     [[nodiscard]] const Declaration* find_declaration(
         DeclarationId id) const noexcept;
     [[nodiscard]] const TypeDefinition* find_type(TypeId id) const noexcept;
+    /// The expression, statement, process or instance with `id`, or nullptr
+    /// (indexed; gate BD2 E1 H8).
+    [[nodiscard]] const Expression* find_expression(
+        ExpressionId id) const noexcept;
+    [[nodiscard]] const Statement* find_statement(
+        StatementId id) const noexcept;
+    [[nodiscard]] const Process* find_process(ProcessId id) const noexcept;
+    [[nodiscard]] const Instance* find_instance(InstanceId id) const noexcept;
     [[nodiscard]] const std::vector<OverloadSet>& overload_sets() const noexcept;
     [[nodiscard]] const std::vector<Expression>& expressions() const noexcept;
     [[nodiscard]] const std::vector<Statement>& statements() const noexcept;
@@ -1739,7 +1875,7 @@ public:
     std::vector<Instance>& mutable_instances() noexcept;
 
 private:
-    void note_mutation() noexcept;
+    void note_mutation(HirTable table) noexcept;
 
     std::vector<Unit> units_;
     std::vector<Declaration> declarations_;
@@ -1750,6 +1886,16 @@ private:
     std::vector<Process> processes_;
     std::vector<Instance> instances_;
     std::uint64_t revision_ { };
+    std::uint64_t structure_generation_ { };
+    std::array<std::uint64_t, static_cast<std::size_t>(HirTable::count_)>
+        table_revisions_ { };
+    // Id positions of the declaration and type tables (no lookup scans).
+    RecordIdIndex<Declaration> declaration_ids_;
+    RecordIdIndex<TypeDefinition> type_ids_;
+    RecordIdIndex<Expression> expression_ids_;
+    RecordIdIndex<Statement> statement_ids_;
+    RecordIdIndex<Process> process_ids_;
+    RecordIdIndex<Instance> instance_ids_;
 };
 
 /// The fields of a standard direct binding (IEEE 1076-2019 20.2.4.3).

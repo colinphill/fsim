@@ -2196,14 +2196,24 @@ void HierarchyBuilder::finish()
     // failures) while coalescing the identical second report.
     std::vector<Diagnostic> unique_diagnostics;
     unique_diagnostics.reserve(diagnostics_.size());
+    // BD2 E1 R2: retained diagnostics by (code, message), each bucket
+    // holding the positions in `unique_diagnostics`; the span is compared
+    // within the bucket.
+    std::unordered_map<std::string, std::vector<std::size_t>> retained_by_text;
     for (auto& diagnostic : diagnostics_) {
+        auto text_key = diagnostic.code;
+        text_key += '\0';
+        text_key += diagnostic.message;
+        auto& bucket = retained_by_text[text_key];
         const auto duplicate = std::ranges::any_of(
-            unique_diagnostics, [&](const Diagnostic& retained) {
+            bucket, [&](const std::size_t position) {
+                const auto& retained = unique_diagnostics[position];
                 return retained.code == diagnostic.code
                     && retained.message == diagnostic.message
                     && retained.span == diagnostic.span;
             });
         if (!duplicate) {
+            bucket.push_back(unique_diagnostics.size());
             unique_diagnostics.push_back(std::move(diagnostic));
         }
     }
@@ -2322,12 +2332,11 @@ void HierarchyBuilder::register_systemverilog_resolution_functions(
     if (compiled_ == nullptr) {
         return;
     }
-    if (std::ranges::find(
-            systemverilog_resolution_unit_registrations_, unit.id)
-        != systemverilog_resolution_unit_registrations_.end()) {
+    if (!systemverilog_resolution_unit_registrations_
+             .insert(unit.id.value())
+             .second) {
         return;
     }
-    systemverilog_resolution_unit_registrations_.push_back(unit.id);
     // Each nettype's function is found once, whether or not a net uses it.
     const semantic::CompiledDesignResolver resolver { *compiled_, unit.id };
     for (const auto declaration_id : unit.declarations) {
@@ -2424,13 +2433,13 @@ HierarchyBuilder::systemverilog_nettype_function(
                 const auto* next = owner;
                 owner = nullptr;
                 if (next->base) {
-                    for (const auto& candidate :
-                        compiled_->systemverilog_hir.classes()) {
-                        if (candidate.canonical_identity
-                            == next->base->declaration_identity) {
-                            owner = &candidate;
-                            break;
-                        }
+                    // BD2 E1 R2: the first class with this identity.
+                    if (const auto holders
+                        = compiled_->systemverilog_classes_with_identity(
+                            next->base->declaration_identity);
+                        !holders.empty()) {
+                        owner = &compiled_->systemverilog_hir
+                                     .classes()[holders.front()];
                     }
                 }
             }

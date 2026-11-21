@@ -215,7 +215,8 @@ Simulation::Impl::ScopeCatalog Simulation::Impl::scope_catalog()
                 const auto children = std::move(deferred->second);
                 scope_design->deferred.erase(deferred);
                 (void)materialize_systemverilog_vpi_children(
-                    *scope_design->registry, built, *interpreter, parent,
+                    *scope_design->registry, built, run_lookup().vpi_units, *interpreter,
+                    parent,
                     children);
             });
     }

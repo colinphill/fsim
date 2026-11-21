@@ -204,23 +204,13 @@ package visible_component_profiles is
   component overload_leaf is
     port (value : in integer);
   end component;
-  component overload_leaf is
-    port (value : in bit);
-  end component;
   component mode_leaf is
     port (value : in integer);
-  end component;
-  component mode_leaf is
-    port (value : out integer);
   end component;
   component vector_leaf is
     generic (width : positive := 4);
     port (
       value : in std_logic_vector(width - 1 downto 0));
-  end component;
-  component vector_leaf is
-    generic (width : positive := 8);
-    port (value : in std_logic_vector(7 downto 0));
   end component;
 end package;
 )",
@@ -426,9 +416,6 @@ package composite_component_profiles is
   component array_leaf is
     port (value : in nibble_t);
   end component;
-  component array_leaf is
-    port (value : in ascending_nibble_t);
-  end component;
   component scalar_leaf is
     port (value : in small_t);
   end component;
@@ -438,9 +425,6 @@ package composite_component_profiles is
   end component;
   component overload_leaf is
     port (value : in packet_t);
-  end component;
-  component overload_leaf is
-    port (value : in nibble_t);
   end component;
 end package;
 )",
@@ -684,19 +668,6 @@ architecture rtl of nonvalue_component_top is
       component_input : in component_t;
       component_output : out component_t);
   end component;
-  component nonvalue_component_leaf is
-    generic (
-      type component_t;
-      function component_function(value : component_t)
-        return component_t is <>;
-      procedure component_procedure(
-        variable value : inout component_t) is <>;
-      package component_helpers is new work.nonvalue_component_template
-        generic map (<>));
-    port (
-      component_input : in bit;
-      component_output : out bit);
-  end component;
   for configured_child : nonvalue_component_leaf
     use entity work.nonvalue_component_leaf(configured)
     generic map (
@@ -856,17 +827,16 @@ architecture rtl of unmatched_overload_top is
   component overloaded_target is
     port (value : in integer);
   end component;
-  component overloaded_target is
-    port (value : in bit);
-  end component;
 begin
   child: overloaded_target port map (value);
 end architecture;
 )",
         "vhdl:work.unmatched_overload_top(rtl)");
+    // One component (components are not overloadable, 12.3): the
+    // std_logic actual of the INTEGER port is a type mismatch.
     assert(!unmatched_overload.ok());
     assert(has_diagnostic(
-        unmatched_overload, "FSIM-ELAB-VHCOMP-012"));
+        unmatched_overload, "FSIM-ELAB-BIND-019"));
 
     const auto ambiguous_packages = elaborate_vhdl_component_text(
         "ambiguous_package_components.vhd",

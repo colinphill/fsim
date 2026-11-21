@@ -19,7 +19,9 @@ SystemVerilogCoverageHirInventory systemverilog_coverage_hir_inventory(
             inventory.declarations.push_back(&declaration);
         }
     }
-    std::ranges::sort(
+    // Stable: among equal identities the first in table order (units, then
+    // classes) stays first, as the Hir-walking finds answer.
+    std::ranges::stable_sort(
         inventory.declarations, { },
         [](const semantic::sv::CovergroupDeclaration* declaration) {
             return declaration->canonical_identity;
@@ -44,30 +46,6 @@ find_systemverilog_covergroup_declaration(
         : *found;
 }
 
-const semantic::sv::CovergroupDeclaration*
-find_systemverilog_covergroup_declaration(
-    const semantic::sv::Hir& hir,
-    const std::string_view canonical_identity) noexcept
-{
-    for (const auto& unit : hir.units()) {
-        const auto found = std::ranges::find(
-            unit.coverage, canonical_identity,
-            &semantic::sv::CovergroupDeclaration::canonical_identity);
-        if (found != unit.coverage.end()) {
-            return &*found;
-        }
-    }
-    for (const auto& owner : hir.classes()) {
-        const auto found = std::ranges::find(
-            owner.covergroups, canonical_identity,
-            &semantic::sv::CovergroupDeclaration::canonical_identity);
-        if (found != owner.covergroups.end()) {
-            return &*found;
-        }
-    }
-    return nullptr;
-}
-
 const semantic::sv::CovergroupInstance*
 find_systemverilog_covergroup_instance(
     const SystemVerilogCoverageHirInventory& inventory,
@@ -77,29 +55,6 @@ find_systemverilog_covergroup_instance(
         inventory.instances, runtime_identity,
         &semantic::sv::CovergroupInstance::runtime_identity);
     return found == inventory.instances.end() ? nullptr : &*found;
-}
-
-const semantic::sv::CovergroupInstance*
-find_systemverilog_covergroup_instance(
-    const semantic::sv::Hir& hir,
-    const std::string_view runtime_identity) noexcept
-{
-    const auto& instances = hir.covergroup_instances();
-    const auto found = std::ranges::find(
-        instances, runtime_identity,
-        &semantic::sv::CovergroupInstance::runtime_identity);
-    return found == instances.end() ? nullptr : &*found;
-}
-
-semantic::sv::CovergroupInstance* find_systemverilog_covergroup_instance(
-    semantic::sv::Hir& hir,
-    const std::string_view runtime_identity) noexcept
-{
-    auto& instances = hir.mutable_covergroup_instances();
-    const auto found = std::ranges::find(
-        instances, runtime_identity,
-        &semantic::sv::CovergroupInstance::runtime_identity);
-    return found == instances.end() ? nullptr : &*found;
 }
 
 void synchronize_systemverilog_covergroup_runtime_state(
@@ -716,7 +671,7 @@ runtime::SystemVerilogCoverageState make_systemverilog_coverage_state(
         runtime::SystemVerilogCovergroupOptionState options;
         options.runtime_identity = instance.runtime_identity;
         if (const auto* declaration = find_systemverilog_covergroup_declaration(
-                hir, instance.declaration_identity)) {
+                inventory, instance.declaration_identity)) {
             options.options = frontend::systemverilog_covergroup_initial_options(
                 project_systemverilog_covergroup_declaration(
                     *declaration, semantics),

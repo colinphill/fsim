@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include <cstdlib>
+#include <cstdio>
+#include <shared_mutex>
+#include <mutex>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -43,9 +47,24 @@ private:
     std::uint32_t value_{invalid_value};
 };
 
-/// The record with `id` in a table of records with an `id` member. Tables
-/// are usually dense (record `n` has ID `n`), which is checked first; any
-/// other layout falls back to a linear search. No record has an invalid ID.
+namespace detail {
+// Test-only cross-checks of the scan-free lookups (FSIM_VERIFY_LOOKUP_INDEXES=1).
+[[nodiscard]] inline bool verify_dense_record_tables() noexcept
+{
+    static const bool verify = [] {
+        const char* value = std::getenv("FSIM_VERIFY_LOOKUP_INDEXES");
+        return value != nullptr && value[0] == '1';
+    }();
+    return verify;
+}
+} // namespace detail
+
+/// The record with `id` in a DENSE table (record `n` has id `n`): the
+/// semantic Model's tables, which Model::add_* number by position. It never
+/// searches (gate BD2 E1, owner 11-21: no linear scans); HIR tables, whose
+/// ids need not be positions, use the Hir's indexed find_* instead. No
+/// record has an invalid ID. Under FSIM_VERIFY_LOOKUP_INDEXES=1 a miss is
+/// checked by a search, which aborts if a non-dense table holds the id.
 template <typename Records, typename Tag>
 [[nodiscard]] const typename Records::value_type* find_by_id(
     const Records& records, const Id<Tag> id) noexcept {
@@ -56,13 +75,192 @@ template <typename Records, typename Tag>
         && records[id.value()].id == id) {
         return &records[id.value()];
     }
-    for (const auto& record : records) {
-        if (record.id == id) {
-            return &record;
+    if (detail::verify_dense_record_tables()) {
+        for (const auto& record : records) {
+            if (record.id == id) {
+                std::fprintf(stderr,
+                    "FSIM_VERIFY_LOOKUP_INDEXES: find_by_id on a table that is not dense (id %u)\n",
+                    static_cast<unsigned>(id.value()));
+                std::abort();
+            }
         }
     }
     return nullptr;
 }
+
+/// The position of each id in one table of records with an `id` member, so
+/// find_by_id never searches a table that is not dense (gate BD2 E1, owner
+/// 11-21: no linear scans). Kept next to the table it indexes; copying or
+/// moving the table's owner starts with an empty index, which the next
+/// lookup builds. A dense hit (record `n` has id `n`) needs no index. After
+/// an in-place mutation the index stays valid while the table keeps its
+/// storage; a grown table is indexed over its new records, a moved or
+/// shrunk one again, and a position whose record no longer has the id (an
+/// erase or a reorder in place) indexes the table again. The first record
+/// with an id is the one found, as find_by_id's search did.
+template <typename Record>
+class RecordIdIndex {
+public:
+    RecordIdIndex() = default;
+    RecordIdIndex(const RecordIdIndex&) noexcept { }
+    RecordIdIndex(RecordIdIndex&&) noexcept { }
+    RecordIdIndex& operator=(const RecordIdIndex&) noexcept
+    {
+        reset();
+        return *this;
+    }
+    RecordIdIndex& operator=(RecordIdIndex&&) noexcept
+    {
+        reset();
+        return *this;
+    }
+    ~RecordIdIndex() = default;
+
+    /// The record with `id` in `records`. `structure_generation` is the owning
+    /// HIR's id generation (Hir::structure_generation): a writer that rewrites ids
+    /// in place advances it, and the index is then built again.
+    template <typename Tag>
+    [[nodiscard]] const Record* find(const std::vector<Record>& records,
+        const Id<Tag> id, const std::uint64_t structure_generation = 0U) const noexcept
+    {
+        if (!id.valid()) {
+            return nullptr;
+        }
+        if (id.value() < records.size() && records[id.value()].id == id) {
+            return &records[id.value()];
+        }
+        const Record* found = nullptr;
+        bool decided = false;
+        {
+            std::shared_lock lock { mutex_ };
+            if (current(records, structure_generation)) {
+                found = at(records, id);
+                decided = found != nullptr
+                    || (!moved(id) && records.data() == full_data_);
+            }
+        }
+        if (!decided) {
+            std::unique_lock lock { mutex_ };
+            if (!current(records, structure_generation)) {
+                catch_up(records, structure_generation);
+            }
+            found = at(records, id);
+            if (found == nullptr
+                && (moved(id) || records.data() != full_data_)) {
+                // The position no longer holds the id (an erase or a
+                // reorder in place), or the table was replaced since the
+                // last full index: index it again, once per storage.
+                rebuild(records, structure_generation);
+                found = at(records, id);
+            }
+        }
+        if (verify_record_id_index()) {
+            const Record* searched = nullptr;
+            for (const auto& record : records) {
+                if (record.id == id) {
+                    searched = &record;
+                    break;
+                }
+            }
+            if (searched != found) {
+                std::fprintf(stderr,
+                    "FSIM_VERIFY_LOOKUP_INDEXES: record id index disagrees with the search for id %u\n",
+                    static_cast<unsigned>(id.value()));
+                std::abort();
+            }
+        }
+        return found;
+    }
+
+private:
+    static constexpr std::uint32_t missing = 0xffff'ffffU;
+
+    void reset() noexcept
+    {
+        std::unique_lock lock { mutex_ };
+        positions_.clear();
+        full_data_ = nullptr;
+        size_ = 0U;
+        generation_ = 0U;
+        built_ = false;
+    }
+    // Test-only cross-check of every non-dense lookup against a search.
+    [[nodiscard]] static bool verify_record_id_index() noexcept
+    {
+        static const bool verify = [] {
+            const char* value = std::getenv("FSIM_VERIFY_LOOKUP_INDEXES");
+            return value != nullptr && value[0] == '1';
+        }();
+        return verify;
+    }
+    template <typename Tag>
+    [[nodiscard]] bool moved(const Id<Tag> id) const noexcept
+    {
+        return id.value() < positions_.size() && positions_[id.value()] != missing;
+    }
+    // Positions survive a reallocation (they are table positions, not
+    // addresses): a table that only grew is current once its new records
+    // are indexed.
+    [[nodiscard]] bool current(const std::vector<Record>& records,
+        const std::uint64_t structure_generation) const noexcept
+    {
+        return built_ && size_ == records.size() && generation_ == structure_generation;
+    }
+    template <typename Tag>
+    [[nodiscard]] const Record* at(
+        const std::vector<Record>& records, const Id<Tag> id) const noexcept
+    {
+        if (id.value() >= positions_.size() || positions_[id.value()] == missing
+            || positions_[id.value()] >= records.size()) {
+            return nullptr;
+        }
+        const auto& record = records[positions_[id.value()]];
+        return record.id == id ? &record : nullptr;
+    }
+    void index_from(const std::vector<Record>& records, const std::size_t first) const
+    {
+        for (std::size_t position = first; position < records.size(); ++position) {
+            const auto id = records[position].id;
+            if (!id.valid()) {
+                continue;
+            }
+            if (id.value() >= positions_.size()) {
+                positions_.resize(static_cast<std::size_t>(id.value()) + 1U, missing);
+            }
+            if (positions_[id.value()] == missing) {
+                positions_[id.value()] = static_cast<std::uint32_t>(position);
+            }
+        }
+        size_ = records.size();
+    }
+    void rebuild(const std::vector<Record>& records,
+        const std::uint64_t structure_generation) const
+    {
+        positions_.clear();
+        index_from(records, 0U);
+        full_data_ = records.data();
+        generation_ = structure_generation;
+        built_ = true;
+    }
+    void catch_up(const std::vector<Record>& records,
+        const std::uint64_t structure_generation) const
+    {
+        if (built_ && generation_ == structure_generation && size_ <= records.size()) {
+            index_from(records, size_);
+        } else {
+            rebuild(records, structure_generation);
+        }
+    }
+
+    mutable std::shared_mutex mutex_;
+    mutable std::vector<std::uint32_t> positions_;
+    // The storage of the last full index: a miss in other storage (a table
+    // replaced as a whole) indexes again once.
+    mutable const Record* full_data_ { };
+    mutable std::size_t size_ { };
+    mutable std::uint64_t generation_ { };
+    mutable bool built_ { };
+};
 
 struct SourceFileTag;
 struct SourceSpanTag;

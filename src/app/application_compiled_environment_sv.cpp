@@ -127,16 +127,35 @@ public:
                 prefix += "@" + declaration.compilation_unit_identity;
             collect_class(declaration, prefix);
         }
+        // BD2 E1 R2: the compilation-unit classes by (library, compilation
+        // unit) and the SystemVerilog units by compilation unit, built once
+        // (the parsed tables do not change size or keys in this pass).
+        std::map<std::pair<std::string, std::string>,
+            std::vector<const frontend::SystemVerilogClassDeclaration*>>
+            unit_classes;
+        for (const auto& declaration : parsed.systemverilog_classes) {
+            unit_classes[{ std::string { effective_library(declaration.library) },
+                              declaration.compilation_unit_identity }]
+                .push_back(&declaration);
+        }
+        std::map<std::string, std::vector<const frontend::DesignUnit*>>
+            units_of_compilation_unit;
+        for (const auto& unit : parsed.units) {
+            if (unit.language == frontend::Language::SystemVerilog2017)
+                units_of_compilation_unit[unit.compilation_unit_identity]
+                    .push_back(&unit);
+        }
         const auto unit_scope = [&](frontend::DesignUnit& unit) {
             SourceScope scope;
             scope.unit = &unit;
             scope.library = effective_library(unit.library);
             for (const auto& declaration : unit.systemverilog_classes)
                 scope.local_classes.insert(declaration.name);
-            for (const auto& declaration : parsed.systemverilog_classes) {
-                if (effective_library(declaration.library) == scope.library
-                    && declaration.compilation_unit_identity == unit.compilation_unit_identity)
-                    scope.local_classes.insert(declaration.name);
+            if (const auto found = unit_classes.find(
+                    { scope.library, unit.compilation_unit_identity });
+                found != unit_classes.end()) {
+                for (const auto* declaration : found->second)
+                    scope.local_classes.insert(declaration->name);
             }
             return scope;
         };
@@ -147,13 +166,13 @@ public:
             scope.imports = &declaration.compilation_unit_imports;
             // The typedefs of the compilation unit the class is declared in
             // (IEEE 1800-2023 3.12.1, 6.18).
-            for (const auto& unit : parsed.units) {
-                if (unit.language != frontend::Language::SystemVerilog2017
-                    || unit.compilation_unit_identity
-                        != declaration.compilation_unit_identity)
-                    continue;
-                for (const auto& alias : unit.type_aliases)
-                    scope.aliases.insert_or_assign(alias.name, &alias.type);
+            if (const auto found = units_of_compilation_unit.find(
+                    declaration.compilation_unit_identity);
+                found != units_of_compilation_unit.end()) {
+                for (const auto* unit : found->second) {
+                    for (const auto& alias : unit->type_aliases)
+                        scope.aliases.insert_or_assign(alias.name, &alias.type);
+                }
             }
             return scope;
         };
@@ -211,9 +230,9 @@ private:
                 library, name))
             return selected->systemverilog;
         const sv::Unit* selected { };
-        for (const auto& candidate : imported_.systemverilog_units()) {
-            if (candidate.kind != sv::UnitKind::package
-                || candidate.name != name)
+        for (const auto position : imported_.systemverilog_units_named(name)) {
+            const auto& candidate = imported_.systemverilog_units()[position];
+            if (candidate.kind != sv::UnitKind::package)
                 continue;
             if (selected != nullptr) {
                 error("FSIM-SV-PACKAGE-001", "compiled package '"
@@ -328,14 +347,23 @@ private:
         return result;
     }
 
+    // The first imported class (table order) with this canonical identity.
+    const sv::ClassDeclaration* imported_class(
+        const std::string_view identity) const
+    {
+        const auto positions
+            = imported_.systemverilog_classes_with_identity(identity);
+        return positions.empty()
+            ? nullptr
+            : &imported_.systemverilog_hir.classes()[positions.front()];
+    }
+
     const sv::ClassDeclaration* named_class(std::string_view spelling,
         const SourceScope& scope, const frontend::SourceSpan& source,
         const std::uint64_t source_order = 0U)
     {
-        if (const auto found = std::ranges::find(imported_.systemverilog_hir.classes(),
-                spelling, &sv::ClassDeclaration::canonical_identity);
-            found != imported_.systemverilog_hir.classes().end())
-            return &*found;
+        if (const auto* const found = imported_class(spelling))
+            return found;
         if (scope.local_classes.contains(spelling))
             return nullptr;
         auto found = visible(spelling, scope, source,
@@ -956,10 +984,8 @@ private:
                     ? source->second->base->declaration_identity : std::string { };
                 continue;
             }
-            const auto found = std::ranges::find(imported_.systemverilog_hir.classes(),
-                identity, &sv::ClassDeclaration::canonical_identity);
-            if (found == imported_.systemverilog_hir.classes().end()
-                || !visitor(*found))
+            const auto* const found = imported_class(identity);
+            if (found == nullptr || !visitor(*found))
                 return;
             identity = found->base_declaration_identity;
         }
@@ -1753,19 +1779,27 @@ private:
         // phase methods, by their recorded roles, named as the package of
         // run_test declares them.
         const auto& hir = imported_.systemverilog_hir;
-        const auto unit = std::ranges::find(
-            hir.units(), declaration->scope, &sv::Unit::scope);
+        // BD2 E1 R2: the unit whose scope is the class's scope (a scope's
+        // unit owns it), and the first non-forward class of a role.
+        const sv::Unit* unit { };
+        if (const auto* const unit_scope = imported_.find_scope(declaration->scope)) {
+            if (const auto owner = imported_.find_unit(unit_scope->unit);
+                owner && owner->systemverilog != nullptr
+                && owner->systemverilog->scope == declaration->scope)
+                unit = owner->systemverilog;
+        }
         const auto role_class = [&](const support::UvmRole role)
             -> const sv::ClassDeclaration* {
-            const auto found = std::ranges::find_if(hir.classes(),
-                [&](const sv::ClassDeclaration& item) {
-                    return !item.forward_declaration && item.uvm_role == role;
-                });
-            return found == hir.classes().end() ? nullptr : &*found;
+            for (const auto position :
+                imported_.systemverilog_classes_with_role(role)) {
+                if (!hir.classes()[position].forward_declaration)
+                    return &hir.classes()[position];
+            }
+            return nullptr;
         };
         const auto* phase = role_class(support::UvmRole::phase);
         const auto* component = role_class(support::UvmRole::component);
-        if (unit == hir.units().end() || phase == nullptr || component == nullptr) {
+        if (unit == nullptr || phase == nullptr || component == nullptr) {
             error("FSIM-SV-CLASS-013", "UVM run_test could not be prepared: "
                 "the library declares no uvm_phase or uvm_component", input.span);
             return;
@@ -2007,8 +2041,9 @@ private:
             return nullptr;
         }
         const sv::Unit* selected { };
-        for (const auto& candidate : design_.systemverilog_units()) {
-            if (candidate.kind != sv::UnitKind::package || candidate.name != spelling)
+        for (const auto position : design_.systemverilog_units_named(spelling)) {
+            const auto& candidate = design_.systemverilog_units()[position];
+            if (candidate.kind != sv::UnitKind::package)
                 continue;
             if (selected != nullptr) {
                 diagnostics_.error("FSIM-SV-PACKAGE-001", "compiled package '"

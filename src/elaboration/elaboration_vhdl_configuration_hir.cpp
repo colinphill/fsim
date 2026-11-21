@@ -414,7 +414,16 @@ const semantic::vhdl::Declaration* named_declaration(
     // architecture or its packages; accept a design-wide constant, type or
     // subtype only when the name is unique.
     const semantic::vhdl::Declaration* found = nullptr;
-    for (const auto& declaration : compiled.vhdl_hir.declarations()) {
+    // BD2 E1 R1: the declarations of this name ignoring ASCII case (the
+    // design's name index, table order; a superset of what
+    // configuration_name_equal accepts, which the test below still decides).
+    for (const auto candidate :
+        compiled.vhdl_declarations_named_ignoring_case(expression.text)) {
+        const auto view = compiled.find_declaration(candidate);
+        if (!view || view->vhdl == nullptr) {
+            continue;
+        }
+        const auto& declaration = *view->vhdl;
         using Form = semantic::vhdl::DeclarationForm;
         if ((declaration.form != Form::constant
                 && declaration.form != Form::generic_constant

@@ -80,23 +80,6 @@ constexpr std::uint32_t body_case = 4U;
             || record.update_kind == sv::UpdateKind::postfix);
 }
 
-// The assertion declarations of the generate block among `regions` (or one
-// nested in them) that is `scope`.
-[[nodiscard]] const std::vector<sv::AssertionDeclaration>* region_declarations(
-    const std::vector<sv::GenerateRegion>& regions,
-    const semantic::ScopeId scope)
-{
-    for (const auto& region : regions) {
-        if (region.scope == scope) {
-            return &region.assertion_declarations;
-        }
-        if (const auto* const nested = region_declarations(region.nested, scope)) {
-            return nested;
-        }
-    }
-    return nullptr;
-}
-
 // A for-loop increment written `k++` or `--k` (37.78).
 [[nodiscard]] bool step_update(const sv::Statement& record)
 {
@@ -842,6 +825,24 @@ VpiStatementModel::VpiStatementModel(const semantic::sv::Hir& hir,
     for (const auto& record : hir_.processes()) {
         processes_.emplace(record.id.value(), &record);
     }
+    {
+        const auto add_regions = [&](const auto& self,
+                                     const sv::Unit& unit,
+                                     const std::vector<sv::GenerateRegion>&
+                                         regions) -> void {
+            for (const auto& region : regions) {
+                assertion_regions_.try_emplace(region.scope.value(),
+                    AssertionRegion { &unit, &region.assertion_declarations });
+                self(self, unit, region.nested);
+            }
+        };
+        for (const auto& unit : hir_.units()) {
+            units_by_id_.emplace(unit.id.value(), &unit);
+            assertion_regions_.try_emplace(unit.scope.value(),
+                AssertionRegion { &unit, &unit.assertion_declarations });
+            add_regions(add_regions, unit, unit.generates);
+        }
+    }
     // A net declaration assignment is its own continuous assignment whose
     // delay is the declaration's (IEEE 1800-2023 10.3.3, 37.46); simulation
     // applies that delay to the net, so only this model sees it as the
@@ -895,9 +896,8 @@ const sv::Process* VpiStatementModel::process(const std::uint32_t id) const
 const sv::ModulePathDeclaration* VpiStatementModel::module_path_declaration(
     const std::uint32_t unit_id, std::size_t ordinal) const
 {
-    const auto unit = std::ranges::find(hir_.units(),
-        semantic::UnitId::from_index(unit_id), &sv::Unit::id);
-    if (unit == hir_.units().end()) {
+    const auto* const unit = unit_by_id(unit_id);
+    if (unit == nullptr) {
         return nullptr;
     }
     for (const auto& block : unit->timing) {
@@ -912,9 +912,8 @@ const sv::ModulePathDeclaration* VpiStatementModel::module_path_declaration(
 const sv::TimingCheckDeclaration* VpiStatementModel::timing_check_declaration(
     const std::uint32_t unit_id, std::size_t ordinal) const
 {
-    const auto unit = std::ranges::find(hir_.units(),
-        semantic::UnitId::from_index(unit_id), &sv::Unit::id);
-    if (unit == hir_.units().end()) {
+    const auto* const unit = unit_by_id(unit_id);
+    if (unit == nullptr) {
         return nullptr;
     }
     for (const auto& block : unit->timing) {
@@ -1713,9 +1712,8 @@ const sv::Statement* VpiStatementModel::find_block(
 std::optional<VpiStatementModel::Container> VpiStatementModel::locate(
     const VpiHirScope& scope)
 {
-    const auto unit = std::ranges::find(
-        hir_.units(), semantic::UnitId::from_index(scope.unit), &sv::Unit::id);
-    if (unit == hir_.units().end()) {
+    const auto* const unit = unit_by_id(scope.unit);
+    if (unit == nullptr) {
         return std::nullopt;
     }
     Container container;
@@ -1988,10 +1986,9 @@ std::vector<fsim_vpi_handle_v1> VpiStatementModel::assertion_declarations(
 {
     std::vector<fsim_vpi_handle_v1> found;
     const auto container = locate(scope);
-    const auto unit = std::ranges::find(
-        hir_.units(), semantic::UnitId::from_index(scope.unit), &sv::Unit::id);
+    const auto* const unit = unit_by_id(scope.unit);
     if (!container || container->assertion_declarations == nullptr
-        || unit == hir_.units().end()) {
+        || unit == nullptr) {
         return found;
     }
     for (const auto& declaration : *container->assertion_declarations) {
@@ -2017,10 +2014,9 @@ fsim_vpi_handle_v1 VpiStatementModel::assertion_declaration_named(
     const VpiHirScope& scope, const std::string& name)
 {
     const auto container = locate(scope);
-    const auto unit = std::ranges::find(
-        hir_.units(), semantic::UnitId::from_index(scope.unit), &sv::Unit::id);
+    const auto* const unit = unit_by_id(scope.unit);
     if (!container || container->assertion_declarations == nullptr
-        || unit == hir_.units().end()) {
+        || unit == nullptr) {
         return 0U;
     }
     for (const auto& declaration : *container->assertion_declarations) {
@@ -2487,13 +2483,10 @@ const sv::DpiDeclaration* VpiStatementModel::dpi_import(const Node& entry) const
             ? &hir_.dpi_declarations()[index]
             : nullptr;
     }
-    for (const auto& unit : hir_.units()) {
-        if (unit.id.value() != entry.id) {
-            continue;
-        }
+    if (const auto* const unit = unit_by_id(entry.id)) {
         const auto index = entry.aux >> 16U;
-        return index < unit.dpi_declarations.size()
-            ? &unit.dpi_declarations[index]
+        return index < unit->dpi_declarations.size()
+            ? &unit->dpi_declarations[index]
             : nullptr;
     }
     return nullptr;
@@ -2809,24 +2802,57 @@ fsim_vpi_handle_v1 VpiStatementModel::call_actual_at(const std::string_view file
         return file.empty() || base(location.logical_name) == base(file)
             || (physical != nullptr && base(*physical) == base(file));
     };
-    for (const auto& record : hir_.statements()) {
-        if (record.kind != sv::StatementKind::task_call
-            || !begins_here(record.source)) {
-            continue;
+    if (!call_sites_) {
+        // Each call statement and call expression by where it begins; the
+        // file test stays in begins_here.
+        auto& sites = call_sites_.emplace();
+        const auto key_of = [&](const semantic::SourceSpanId source)
+            -> std::optional<std::uint64_t> {
+            if (!source.valid()
+                || source.value() >= semantics_.source_spans().size()) {
+                return std::nullopt;
+            }
+            const auto& location = semantics_.source_spans().at(source.value());
+            return (static_cast<std::uint64_t>(location.begin.line) << 32U)
+                | location.begin.column;
+        };
+        for (const auto& record : hir_.statements()) {
+            if (record.kind != sv::StatementKind::task_call)
+                continue;
+            if (const auto key = key_of(record.source))
+                sites.statements[*key].push_back(&record);
         }
-        if (position < record.task_arguments.size()
-            && record.task_arguments[position].actual) {
-            return expression_handle(
-                *record.task_arguments[position].actual, scope, scope);
+        for (const auto& record : hir_.expressions()) {
+            if (record.kind != sv::ExpressionKind::call)
+                continue;
+            if (const auto key = key_of(record.source))
+                sites.expressions[*key].push_back(&record);
         }
     }
-    for (const auto& record : hir_.expressions()) {
-        if (record.kind != sv::ExpressionKind::call
-            || !begins_here(record.source)) {
-            continue;
+    const auto site_key
+        = (static_cast<std::uint64_t>(line) << 32U) | column;
+    if (const auto listed = call_sites_->statements.find(site_key);
+        listed != call_sites_->statements.end()) {
+        for (const auto* const record : listed->second) {
+            if (!begins_here(record->source)) {
+                continue;
+            }
+            if (position < record->task_arguments.size()
+                && record->task_arguments[position].actual) {
+                return expression_handle(
+                    *record->task_arguments[position].actual, scope, scope);
+            }
         }
-        if (position < record.operands.size()) {
-            return expression_handle(record.operands[position], scope, scope);
+    }
+    if (const auto listed = call_sites_->expressions.find(site_key);
+        listed != call_sites_->expressions.end()) {
+        for (const auto* const record : listed->second) {
+            if (!begins_here(record->source)) {
+                continue;
+            }
+            if (position < record->operands.size()) {
+                return expression_handle(record->operands[position], scope, scope);
+            }
         }
     }
     return 0U;
@@ -3764,20 +3790,18 @@ fsim_vpi_handle_v1 VpiStatementModel::expect_relation(
             return 0U;
         }
         const auto& reference = *record.expect_property;
-        for (const auto& unit : hir_.units()) {
-            const auto* const declarations = unit.scope == reference.container
-                ? &unit.assertion_declarations
-                : region_declarations(unit.generates, reference.container);
-            if (declarations == nullptr) {
-                continue;
-            }
+        if (const auto held
+            = assertion_regions_.find(reference.container.value());
+            held != assertion_regions_.end()) {
+            const auto* const declarations = held->second.declarations;
             if (reference.declaration >= declarations->size()) {
                 return 0U;
             }
             const auto& declaration = (*declarations)[reference.declaration];
             return node(Kind::assertion_spec,
                 assertion_entry(declaration,
-                    declaration.tree ? &*declaration.tree : nullptr, unit),
+                    declaration.tree ? &*declaration.tree : nullptr,
+                    *held->second.unit),
                 0U, scope, self);
         }
         return 0U;

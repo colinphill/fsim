@@ -5,6 +5,10 @@
 #include "fsim/support/vhdl_identifier.hpp"
 
 #include <algorithm>
+#include <cstdlib>
+#include <string>
+#include <mutex>
+#include <cstdio>
 #include <cctype>
 #include <charconv>
 #include <optional>
@@ -34,46 +38,49 @@ std::optional<vhdl::UnitKind> primary_vhdl_kind(
     return std::nullopt;
 }
 
-bool primary_vhdl_candidate_matches(
-    const vhdl::Unit& secondary,
-    const vhdl::UnitKind primary_kind,
-    const vhdl::Unit& candidate)
+std::string canonical_vhdl_identifier(std::string_view value);
+
+// A secondary unit's primary unit: same kind (entity of an architecture,
+// package declaration of a package body), library and name (15.4:
+// identifiers compared as canonical text).
+std::string primary_vhdl_unit_key(const vhdl::UnitKind kind,
+    const std::string_view library, const std::string_view name)
 {
-    const bool package_declaration
-        = primary_kind == vhdl::UnitKind::package;
-    return candidate.kind == primary_kind
-        && (!package_declaration || candidate.primary_name.empty())
-        && same_vhdl_identifier(
-            normalized_library(candidate.library),
-            normalized_library(secondary.library))
-        && same_vhdl_identifier(candidate.name,
-            package_declaration
-                ? std::string_view { secondary.name }
-                : std::string_view { secondary.primary_name });
+    std::string key;
+    key.push_back(static_cast<char>(kind));
+    key.push_back('\0');
+    key += canonical_vhdl_identifier(normalized_library(library));
+    key.push_back('\0');
+    key += canonical_vhdl_identifier(name);
+    return key;
 }
 
-std::optional<const vhdl::Unit*> scan_vhdl_primary_unit(
-    const std::span<const vhdl::Unit> units,
+// The key of a secondary unit's primary unit, if it has one.
+std::optional<std::string> primary_vhdl_unit_key_of(
     const vhdl::Unit& secondary)
 {
     const auto primary_kind = primary_vhdl_kind(secondary);
     if (!primary_kind) {
         return std::nullopt;
     }
-    const vhdl::Unit* selected { };
-    for (const auto& candidate : units) {
-        if (!primary_vhdl_candidate_matches(
-                secondary, *primary_kind, candidate)) {
-            continue;
-        }
-        if (selected != nullptr) {
-            return std::nullopt;
-        }
-        selected = &candidate;
+    return primary_vhdl_unit_key(*primary_kind, secondary.library,
+        *primary_kind == vhdl::UnitKind::package
+            ? std::string_view { secondary.name }
+            : std::string_view { secondary.primary_name });
+}
+
+// The key under which `candidate` is a primary unit (entity, package
+// declaration), if it is one.
+std::optional<std::string> primary_vhdl_unit_key_as_primary(
+    const vhdl::Unit& candidate)
+{
+    if (candidate.kind == vhdl::UnitKind::entity
+        || (candidate.kind == vhdl::UnitKind::package
+            && candidate.primary_name.empty())) {
+        return primary_vhdl_unit_key(
+            candidate.kind, candidate.library, candidate.name);
     }
-    return selected != nullptr
-        ? std::optional<const vhdl::Unit*> { selected }
-        : std::nullopt;
+    return std::nullopt;
 }
 
 std::string canonical_vhdl_identifier(const std::string_view value)
@@ -137,6 +144,37 @@ const HirRecord* find_unique_by_id(
     return result;
 }
 
+// Index the records of one language table from position `first` into
+// `index` (by id value): a second record with an id makes the id a duplicate.
+template <typename Index>
+void index_record_language(Index& index, const auto& records,
+    const std::size_t first, const std::uint8_t language) noexcept
+{
+    for (std::size_t position = first; position < records.size(); ++position) {
+        const auto id = records[position].id;
+        if (!id.valid() || id.value() >= index.size()) {
+            continue;
+        }
+        auto& indexed = index[id.value()];
+        if (indexed.language == missing_record) {
+            indexed.position = static_cast<std::uint32_t>(position);
+            indexed.language = language;
+        } else {
+            indexed.position = 0U;
+            indexed.language = duplicate_record;
+        }
+    }
+}
+
+bool verify_record_positions() noexcept
+{
+    static const bool verify = [] {
+        const char* value = std::getenv("FSIM_VERIFY_LOOKUP_INDEXES");
+        return value != nullptr && value[0] == '1';
+    }();
+    return verify;
+}
+
 template <typename Identity, typename Positions,
     typename SystemVerilogRecords, typename VhdlRecords>
 auto find_language_record(
@@ -162,18 +200,20 @@ auto find_language_record(
     if (use_indexes && id.value() < positions.size()) {
         const auto& indexed = positions[id.value()];
         if (indexed.language == systemverilog_record_language) {
-            const auto* record = static_cast<const SystemVerilogRecord*>(
-                indexed.address);
-            if (record != nullptr && record->id == id) {
-                return std::optional<View> { View { record, nullptr } };
+            const auto records = systemverilog_records();
+            if (indexed.position < records.size()
+                && records[indexed.position].id == id) {
+                return std::optional<View> {
+                    View { &records[indexed.position], nullptr } };
             }
             return std::optional<View> { };
         }
         if (indexed.language == vhdl_record_language) {
-            const auto* record = static_cast<const VhdlRecord*>(
-                indexed.address);
-            if (record != nullptr && record->id == id) {
-                return std::optional<View> { View { nullptr, record } };
+            const auto records = vhdl_records();
+            if (indexed.position < records.size()
+                && records[indexed.position].id == id) {
+                return std::optional<View> {
+                    View { nullptr, &records[indexed.position] } };
             }
             return std::optional<View> { };
         }
@@ -496,13 +536,13 @@ std::string claim_vhdl_generate_instances(
 
 } // namespace
 
-std::size_t CompiledDesign::LookupIndexes::VhdlIdentifierHash::operator()(
+std::size_t CompiledDesign::LookupIndexContent::VhdlIdentifierHash::operator()(
     const std::string_view value) const noexcept
 {
     return hash_vhdl_identifier(value);
 }
 
-bool CompiledDesign::LookupIndexes::VhdlIdentifierEqual::operator()(
+bool CompiledDesign::LookupIndexContent::VhdlIdentifierEqual::operator()(
     const std::string_view left, const std::string_view right) const noexcept
 {
     return same_vhdl_identifier(left, right);
@@ -685,6 +725,10 @@ CompiledDesign::CompiledDesign(const CompiledDesign& other)
 }
 
 CompiledDesign::CompiledDesign(CompiledDesign&& other)
+    // Moved tables keep their storage, so current indexes move with them.
+    // Indexes whose tables were replaced are dropped first: their string
+    // keys may name freed storage, and moving a hash table re-hashes its
+    // first key.
     : semantics { [&other]() -> Model&& {
           if (!other.lookup_indexes_current()) {
               other.lookup_indexes_ = LookupIndexes { };
@@ -701,6 +745,8 @@ CompiledDesign::CompiledDesign(CompiledDesign&& other)
     lookup_indexes_.owner = this;
     other.lookup_indexes_.initialized = false;
     other.lookup_indexes_.owner = nullptr;
+    other.unit_identity_index_ = UnitIdentityIndex { };
+    other.stale_lookup_indexes_.clear();
 }
 
 CompiledDesign& CompiledDesign::operator=(const CompiledDesign& other)
@@ -718,6 +764,8 @@ CompiledDesign& CompiledDesign::operator=(CompiledDesign&& other)
     if (this == &other) {
         return *this;
     }
+    // Moved tables keep their storage, so current indexes move with them
+    // (stale ones are dropped first, as in the move constructor).
     if (!other.lookup_indexes_current()) {
         other.lookup_indexes_ = LookupIndexes { };
     }
@@ -732,22 +780,140 @@ CompiledDesign& CompiledDesign::operator=(CompiledDesign&& other)
     lookup_indexes_.owner = this;
     other.lookup_indexes_.initialized = false;
     other.lookup_indexes_.owner = nullptr;
+    // A reused allocation must never pass as the indexed storage.
+    unit_identity_index_ = UnitIdentityIndex { };
+    other.unit_identity_index_ = UnitIdentityIndex { };
+    stale_lookup_indexes_.clear();
+    other.stale_lookup_indexes_.clear();
     return *this;
 }
 
-bool CompiledDesign::lookup_indexes_current() const noexcept
+namespace {
+
+std::pair<const void*, std::size_t> vhdl_table_storage(
+    const vhdl::Hir& hir, const vhdl::HirTable table) noexcept
 {
-    if (!lookup_indexes_.initialized
-        || lookup_indexes_.owner != this
-        || lookup_indexes_.systemverilog_revision
-            != systemverilog_hir.revision()
-        || lookup_indexes_.vhdl_revision != vhdl_hir.revision()) {
+    const auto storage = [](const auto& records) {
+        return std::pair<const void*, std::size_t> {
+            records.data(), records.size() };
+    };
+    switch (table) {
+    case vhdl::HirTable::units: return storage(hir.units());
+    case vhdl::HirTable::declarations: return storage(hir.declarations());
+    case vhdl::HirTable::types: return storage(hir.types());
+    case vhdl::HirTable::overload_sets: return storage(hir.overload_sets());
+    case vhdl::HirTable::expressions: return storage(hir.expressions());
+    case vhdl::HirTable::statements: return storage(hir.statements());
+    case vhdl::HirTable::processes: return storage(hir.processes());
+    case vhdl::HirTable::instances: return storage(hir.instances());
+    case vhdl::HirTable::count_: break;
+    }
+    return { };
+}
+
+} // namespace
+
+std::array<const void*, CompiledDesign::LookupIndexes::systemverilog_table_count>
+CompiledDesign::systemverilog_table_storage_data() const noexcept
+{
+    return { systemverilog_hir.units().data(),
+        systemverilog_hir.declarations().data(),
+        systemverilog_hir.statements().data(),
+        systemverilog_hir.processes().data(),
+        systemverilog_hir.types().data(),
+        systemverilog_hir.expressions().data(),
+        systemverilog_hir.classes().data(),
+        systemverilog_hir.udps().data(),
+        systemverilog_hir.instances().data() };
+}
+
+std::array<std::size_t, CompiledDesign::LookupIndexes::systemverilog_table_count>
+CompiledDesign::systemverilog_table_storage_sizes() const noexcept
+{
+    return { systemverilog_hir.units().size(),
+        systemverilog_hir.declarations().size(),
+        systemverilog_hir.statements().size(),
+        systemverilog_hir.processes().size(),
+        systemverilog_hir.types().size(),
+        systemverilog_hir.expressions().size(),
+        systemverilog_hir.classes().size(),
+        systemverilog_hir.udps().size(),
+        systemverilog_hir.instances().size() };
+}
+
+// Gate BD2 E1 (V8): indexes stay current while the tables they derive from
+// keep their storage and size and no writer reported a key change in place
+// (Hir::note_structure_changed). In-place writes of other fields (analysis
+// results) leave them current; FSIM_VERIFY_LOOKUP_INDEXES cross-checks that
+// contract against a fresh build (indexes_for).
+bool CompiledDesign::structure_current(const LookupIndexes& indexes,
+    const std::span<const vhdl::HirTable> tables) const noexcept
+{
+    if (!indexes.initialized || indexes.owner != this
+        || indexes.systemverilog_structure_generation
+            != systemverilog_hir.structure_generation()
+        || indexes.vhdl_structure_generation != vhdl_hir.structure_generation()
+        || indexes.systemverilog_table_data != systemverilog_table_storage_data()
+        || indexes.systemverilog_table_sizes
+            != systemverilog_table_storage_sizes()
+        || indexes.model_table_data != model_table_storage_data()
+        || indexes.model_table_sizes != model_table_storage_sizes()) {
         return false;
+    }
+    for (const auto table : tables) {
+        const auto index = static_cast<std::size_t>(table);
+        const auto [data, size] = vhdl_table_storage(vhdl_hir, table);
+        if (indexes.vhdl_table_data[index] != data
+            || indexes.vhdl_table_sizes[index] != size) {
+            return false;
+        }
     }
     return true;
 }
 
-void CompiledDesign::refresh_lookup_indexes()
+// The former rule (any mutable access invalidates): the verify-mode
+// cross-check compares indexes the new rule keeps against a fresh build
+// whenever this one would have rebuilt them.
+bool CompiledDesign::revisions_current(const LookupIndexes& indexes,
+    const std::span<const vhdl::HirTable> tables) const noexcept
+{
+    if (indexes.systemverilog_revision != systemverilog_hir.revision()) {
+        return false;
+    }
+    for (const auto table : tables) {
+        const auto index = static_cast<std::size_t>(table);
+        if (indexes.vhdl_table_revisions[index] != vhdl_hir.revision(table)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool CompiledDesign::systemverilog_current() const noexcept
+{
+    return structure_current(lookup_indexes_, { });
+}
+
+bool CompiledDesign::vhdl_tables_current(
+    const std::initializer_list<vhdl::HirTable> tables) const noexcept
+{
+    return structure_current(lookup_indexes_,
+        std::span<const vhdl::HirTable> { tables.begin(), tables.size() });
+}
+
+bool CompiledDesign::lookup_indexes_current() const noexcept
+{
+    static constexpr auto all = [] {
+        std::array<vhdl::HirTable, LookupIndexes::vhdl_table_count> tables { };
+        for (std::size_t index { }; index < tables.size(); ++index) {
+            tables[index] = static_cast<vhdl::HirTable>(index);
+        }
+        return tables;
+    }();
+    return structure_current(lookup_indexes_, std::span<const vhdl::HirTable> { all });
+}
+
+CompiledDesign::LookupIndexes CompiledDesign::build_lookup_indexes() const
 {
     LookupIndexes rebuilt;
     const auto build = [](RecordPositions& positions,
@@ -755,49 +921,27 @@ void CompiledDesign::refresh_lookup_indexes()
                            const auto& systemverilog_records,
                            const auto& vhdl_records) {
         positions.records.assign(identity_count, RecordPositions::Record { });
-        const auto index_language = [identity_count](auto& index,
-                                        const auto& records,
-                                        const std::uint8_t language) {
-            for (std::size_t position = 0; position < records.size();
-                 ++position) {
-                const auto id = records[position].id;
-                if (!id.valid() || id.value() >= identity_count) {
-                    continue;
-                }
-                auto& indexed = index[id.value()];
-                if (indexed.language == missing_record) {
-                    indexed.address = &records[position];
-                    indexed.language = language;
-                } else {
-                    indexed.address = nullptr;
-                    indexed.language = duplicate_record;
-                }
-            }
-        };
-        index_language(positions.records,
-            systemverilog_records, systemverilog_record_language);
-        index_language(
-            positions.records, vhdl_records, vhdl_record_language);
+        index_record_language(positions.records, systemverilog_records, 0U,
+            systemverilog_record_language);
+        index_record_language(
+            positions.records, vhdl_records, 0U, vhdl_record_language);
+        positions.built = true;
+        positions.systemverilog_size = systemverilog_records.size();
+        positions.vhdl_size = vhdl_records.size();
+        positions.full_systemverilog_data = systemverilog_records.data();
+        positions.full_vhdl_data = vhdl_records.data();
     };
 
     build(rebuilt.units, semantics.units().size(),
         systemverilog_hir.units(), vhdl_hir.units());
-    rebuilt.vhdl_primary_units.assign(
-        rebuilt.units.records.size(), nullptr);
-    for (const auto& secondary : vhdl_hir.units()) {
-        if (!secondary.id.valid()
-            || secondary.id.value() >= rebuilt.vhdl_primary_units.size()) {
-            continue;
+    // Primary units by (kind, library, name); a key held by two units
+    // selects none (as the former search did).
+    for (const auto& candidate : vhdl_hir.units()) {
+        if (auto key = primary_vhdl_unit_key_as_primary(candidate)) {
+            auto& entry = rebuilt.vhdl_primary_units_by_key[std::move(*key)];
+            entry.first = &candidate;
+            ++entry.second;
         }
-        const auto& indexed_secondary
-            = rebuilt.units.records[secondary.id.value()];
-        if (indexed_secondary.language != vhdl_record_language
-            || indexed_secondary.address != &secondary) {
-            continue;
-        }
-        rebuilt.vhdl_primary_units[secondary.id.value()]
-            = scan_vhdl_primary_unit(
-                  vhdl_hir.units(), secondary).value_or(nullptr);
     }
     rebuilt.vhdl_wide_integer = std::ranges::any_of(vhdl_hir.units(),
         [](const vhdl::Unit& unit) { return unit.standard == "2019"; });
@@ -818,10 +962,19 @@ void CompiledDesign::refresh_lookup_indexes()
     rebuilt.systemverilog_declarations_by_scope_and_name.resize(
         semantics.scopes().size());
     for (const auto& declaration : systemverilog_hir.declarations()) {
-        if (!declaration.scope.valid()
-            || declaration.scope.value()
-                >= rebuilt.systemverilog_declarations_by_scope.size()) {
+        if (!declaration.scope.valid()) {
+            rebuilt.systemverilog_unscoped_declarations.push_back(declaration.id);
+            rebuilt.systemverilog_unscoped_declarations_by_name[declaration.name]
+                .push_back(declaration.id);
             continue;
+        }
+        // A scope the model does not hold (yet) keeps its declarations too.
+        if (declaration.scope.value()
+            >= rebuilt.systemverilog_declarations_by_scope.size()) {
+            rebuilt.systemverilog_declarations_by_scope.resize(
+                declaration.scope.value() + 1U);
+            rebuilt.systemverilog_declarations_by_scope_and_name.resize(
+                declaration.scope.value() + 1U);
         }
         rebuilt.systemverilog_declarations_by_scope[
             declaration.scope.value()].push_back(declaration.id);
@@ -949,10 +1102,19 @@ void CompiledDesign::refresh_lookup_indexes()
             rebuilt.vhdl_type_declarations_by_name[declaration.name]
                 .push_back(declaration.id);
         }
-        if (!declaration.scope.valid()
-            || declaration.scope.value()
-                >= rebuilt.vhdl_declarations_by_scope.size()) {
+        if (!declaration.scope.valid()) {
+            rebuilt.vhdl_unscoped_declarations.push_back(declaration.id);
+            rebuilt.vhdl_unscoped_declarations_by_name[declaration.name]
+                .push_back(declaration.id);
             continue;
+        }
+        // A scope the model does not hold (yet) keeps its declarations too.
+        if (declaration.scope.value()
+            >= rebuilt.vhdl_declarations_by_scope.size()) {
+            rebuilt.vhdl_declarations_by_scope.resize(
+                declaration.scope.value() + 1U);
+            rebuilt.vhdl_declarations_by_scope_and_name.resize(
+                declaration.scope.value() + 1U);
         }
         const auto scope_index = declaration.scope.value();
         rebuilt.vhdl_declarations_by_scope[scope_index]
@@ -1112,7 +1274,8 @@ void CompiledDesign::refresh_lookup_indexes()
         }
         const auto& record = rebuilt.declarations.records[id.value()];
         return record.language == vhdl_record_language
-            ? static_cast<const vhdl::Declaration*>(record.address)
+            && record.position < vhdl_hir.declarations().size()
+            ? &vhdl_hir.declarations()[record.position]
             : nullptr;
     };
     const auto indexed_vhdl_type = [&](const TypeId id)
@@ -1122,7 +1285,8 @@ void CompiledDesign::refresh_lookup_indexes()
         }
         const auto& record = rebuilt.types.records[id.value()];
         return record.language == vhdl_record_language
-            ? static_cast<const vhdl::TypeDefinition*>(record.address)
+            && record.position < vhdl_hir.types().size()
+            ? &vhdl_hir.types()[record.position]
             : nullptr;
     };
     const auto index_vhdl_package_member = [&](const vhdl::Unit& package,
@@ -1165,17 +1329,31 @@ void CompiledDesign::refresh_lookup_indexes()
     }
     rebuilt.systemverilog_revision = systemverilog_hir.revision();
     rebuilt.vhdl_revision = vhdl_hir.revision();
+    for (std::size_t index { }; index < LookupIndexes::vhdl_table_count; ++index) {
+        const auto table = static_cast<vhdl::HirTable>(index);
+        const auto [data, size] = vhdl_table_storage(vhdl_hir, table);
+        rebuilt.vhdl_table_revisions[index] = vhdl_hir.revision(table);
+        rebuilt.vhdl_table_data[index] = data;
+        rebuilt.vhdl_table_sizes[index] = size;
+    }
+    build_extended_lookup_indexes(rebuilt);
+    rebuilt.model_table_data = model_table_storage_data();
+    rebuilt.model_table_sizes = model_table_storage_sizes();
+    rebuilt.systemverilog_table_data = systemverilog_table_storage_data();
+    rebuilt.systemverilog_table_sizes = systemverilog_table_storage_sizes();
+    rebuilt.systemverilog_structure_generation
+        = systemverilog_hir.structure_generation();
+    rebuilt.vhdl_structure_generation = vhdl_hir.structure_generation();
     rebuilt.owner = this;
     rebuilt.initialized = true;
-    lookup_indexes_ = std::move(rebuilt);
-    // With no checks recorded yet, find_unit compares each unit's identity
-    // with its HIR record in full.
+    // find_unit compares each unit's identity with its HIR record in full
+    // while the indexes in use are not current (their checks unused).
     std::vector<std::uint8_t> checks(semantics.units().size());
     for (std::size_t index = 0; index < checks.size(); ++index) {
         checks[index] = find_unit(UnitId::from_index(
             static_cast<std::uint32_t>(index))) ? 1U : 0U;
     }
-    lookup_indexes_.unit_identity_checks = std::move(checks);
+    rebuilt.unit_identity_checks = std::move(checks);
     const auto& scopes = semantics.scopes();
     std::vector<std::vector<const vhdl::Unit*>> scope_units(scopes.size());
     for (std::size_t index = 0; index < scopes.size(); ++index) {
@@ -1199,14 +1377,96 @@ void CompiledDesign::refresh_lookup_indexes()
             scope = *record.parent;
         }
     }
-    lookup_indexes_.vhdl_scope_units = std::move(scope_units);
+    rebuilt.vhdl_scope_units = std::move(scope_units);
+    return rebuilt;
+}
+
+void CompiledDesign::refresh_lookup_indexes()
+{
+    auto rebuilt = build_lookup_indexes();
+    lookup_indexes_ = std::move(rebuilt);
+    std::scoped_lock lock { stale_lookup_indexes_mutex_ };
+    stale_lookup_indexes_.clear();
+}
+
+bool CompiledDesign::indexes_current(const LookupIndexes& indexes,
+    const std::span<const vhdl::HirTable> tables) const noexcept
+{
+    return structure_current(indexes, tables);
+}
+
+void CompiledDesign::verify_unchanged_structure(const LookupIndexes& indexes,
+    const std::span<const vhdl::HirTable> tables) const noexcept
+{
+    if (!verify_record_positions() || revisions_current(indexes, tables)) {
+        return;
+    }
+    std::scoped_lock lock { stale_lookup_indexes_mutex_ };
+    if (revisions_current(indexes, tables)) {
+        return;
+    }
+    const auto fresh = build_lookup_indexes();
+    if (!(static_cast<const LookupIndexContent&>(fresh)
+            == static_cast<const LookupIndexContent&>(indexes))) {
+        std::fprintf(stderr,
+            "FSIM_VERIFY_LOOKUP_INDEXES: lookup indexes differ from a fresh "
+            "build after an in-place HIR change no writer reported "
+            "(Hir::note_structure_changed)\n");
+        std::abort();
+    }
+    // Checked at these revisions: later lookups compare again only after
+    // the next change.
+    auto& checked = const_cast<LookupIndexes&>(indexes);
+    checked.systemverilog_revision = fresh.systemverilog_revision;
+    checked.vhdl_revision = fresh.vhdl_revision;
+    checked.vhdl_table_revisions = fresh.vhdl_table_revisions;
+}
+
+const CompiledDesign::LookupIndexes& CompiledDesign::indexes_for(
+    const std::span<const vhdl::HirTable> tables) const noexcept
+{
+    if (indexes_current(lookup_indexes_, tables)) {
+        verify_unchanged_structure(lookup_indexes_, tables);
+        return lookup_indexes_;
+    }
+    // The HIR changed since the last refresh: answer from indexes built
+    // from the current HIR (once per change), never by searching. Earlier
+    // builds stay alive until the next refresh, so a span or pointer handed
+    // out from them stays valid as it did before (gate BD2 E1, V8: no scan
+    // fallback).
+    std::scoped_lock lock { stale_lookup_indexes_mutex_ };
+    if (stale_lookup_indexes_.empty()
+        || !indexes_current(*stale_lookup_indexes_.back(), tables)) {
+        stale_lookup_indexes_.push_back(
+            std::make_unique<LookupIndexes>(build_lookup_indexes()));
+    }
+    return *stale_lookup_indexes_.back();
+}
+
+const CompiledDesign::LookupIndexes& CompiledDesign::indexes_for(
+    const std::initializer_list<vhdl::HirTable> tables) const noexcept
+{
+    return indexes_for(std::span<const vhdl::HirTable> { tables.begin(), tables.size() });
+}
+
+const CompiledDesign::LookupIndexes&
+CompiledDesign::indexes_for_all_tables() const noexcept
+{
+    static constexpr auto all = [] {
+        std::array<vhdl::HirTable, LookupIndexes::vhdl_table_count> tables { };
+        for (std::size_t index { }; index < tables.size(); ++index) {
+            tables[index] = static_cast<vhdl::HirTable>(index);
+        }
+        return tables;
+    }();
+    return indexes_for(std::span<const vhdl::HirTable> { all });
 }
 
 const std::vector<const vhdl::Unit*>* CompiledDesign::vhdl_scope_units(
     const ScopeId scope) const noexcept
 {
-    const auto& units = lookup_indexes_.vhdl_scope_units;
-    if (!lookup_indexes_current() || !scope.valid()
+    const auto& units = indexes_for({ vhdl::HirTable::units }).vhdl_scope_units;
+    if (!scope.valid()
         || scope.value() >= units.size()
         || semantics.scopes()[scope.value()].id != scope) {
         return nullptr;
@@ -1251,6 +1511,11 @@ bool CompiledDesign::apply_linked_vhdl_expression_annotations(
             annotation.name_resolution->overloads);
     }
     lookup_indexes_.vhdl_revision = vhdl_hir.revision();
+    {
+        const auto index = static_cast<std::size_t>(vhdl::HirTable::expressions);
+        lookup_indexes_.vhdl_table_revisions[index]
+            = vhdl_hir.revision(vhdl::HirTable::expressions);
+    }
     return true;
 }
 
@@ -1303,33 +1568,124 @@ std::optional<std::size_t> CompiledDesign::vhdl_analysis_rank(
 
 bool CompiledDesign::vhdl_wide_integer() const noexcept
 {
-    if (lookup_indexes_current()) {
-        return lookup_indexes_.vhdl_wide_integer;
-    }
-    return std::ranges::any_of(vhdl_hir.units(),
-        [](const vhdl::Unit& unit) { return unit.standard == "2019"; });
+    return indexes_for({ vhdl::HirTable::units }).vhdl_wide_integer;
 }
 
 std::optional<const vhdl::Unit*> CompiledDesign::vhdl_primary_unit(
     const vhdl::Unit& secondary) const
 {
-    if (lookup_indexes_current() && secondary.id.valid()
-        && secondary.id.value() < lookup_indexes_.units.records.size()
-        && secondary.id.value()
-            < lookup_indexes_.vhdl_primary_units.size()) {
-        const auto& indexed_secondary
-            = lookup_indexes_.units.records[secondary.id.value()];
-        if (indexed_secondary.language == vhdl_record_language
-            && indexed_secondary.address == &secondary) {
-            const auto* primary
-                = lookup_indexes_.vhdl_primary_units[
-                    secondary.id.value()];
-            return primary != nullptr
-                ? std::optional<const vhdl::Unit*> { primary }
-                : std::nullopt;
+    const auto key = primary_vhdl_unit_key_of(secondary);
+    if (!key) {
+        return std::nullopt;
+    }
+    const auto& primaries
+        = indexes_for({ vhdl::HirTable::units }).vhdl_primary_units_by_key;
+    const auto found = primaries.find(*key);
+    if (found == primaries.end() || found->second.second != 1U) {
+        return std::nullopt;
+    }
+    return found->second.first;
+}
+
+template <typename Identities, typename SystemVerilogRecords,
+    typename VhdlRecords, typename Id>
+auto CompiledDesign::find_indexed(const Identities& identities,
+    RecordPositions& positions, const vhdl::HirTable table, const Id id,
+    const SystemVerilogRecords& systemverilog_records,
+    const VhdlRecords& vhdl_records) const noexcept
+{
+    const auto lookup = [&](const bool use_indexes) {
+        return find_language_record(std::span { identities },
+            std::span { positions.records }, use_indexes, id,
+            [&] { return std::span { systemverilog_records }; },
+            [&] { return std::span { vhdl_records }; });
+    };
+    // Current indexes: lock-free. The positions' own sizes and structure
+    // generations cover both languages' tables (an append to either one
+    // takes the catch-up below); hits are checked by id at their position,
+    // and FSIM_VERIFY_LOOKUP_INDEXES cross-checks misses.
+    if (vhdl_tables_current({ table }) && positions.built
+        && positions.records.size() == identities.size()
+        && positions.systemverilog_size == systemverilog_records.size()
+        && positions.vhdl_size == vhdl_records.size()
+        && positions.systemverilog_generation
+            == systemverilog_hir.structure_generation()
+        && positions.vhdl_generation == vhdl_hir.structure_generation()) {
+        return lookup(true);
+    }
+    std::scoped_lock lock { record_positions_mutex_ };
+    const auto systemverilog_generation = systemverilog_hir.structure_generation();
+    const auto vhdl_generation = vhdl_hir.structure_generation();
+    const auto reindex = [&] {
+        positions.records.assign(identities.size(), RecordPositions::Record { });
+        index_record_language(positions.records, systemverilog_records, 0U,
+            systemverilog_record_language);
+        index_record_language(
+            positions.records, vhdl_records, 0U, vhdl_record_language);
+        positions.built = true;
+        positions.systemverilog_size = systemverilog_records.size();
+        positions.vhdl_size = vhdl_records.size();
+        positions.systemverilog_generation = systemverilog_generation;
+        positions.vhdl_generation = vhdl_generation;
+        positions.full_systemverilog_data = systemverilog_records.data();
+        positions.full_vhdl_data = vhdl_records.data();
+    };
+    if (!positions.built
+        || positions.systemverilog_generation != systemverilog_generation
+        || positions.vhdl_generation != vhdl_generation
+        || systemverilog_records.size() < positions.systemverilog_size
+        || vhdl_records.size() < positions.vhdl_size
+        || identities.size() < positions.records.size()) {
+        reindex();
+    } else if (positions.records.size() != identities.size()
+        || positions.systemverilog_size != systemverilog_records.size()
+        || positions.vhdl_size != vhdl_records.size()) {
+        // The tables grew (in place or reallocated; positions keep):
+        // index their new records only.
+        positions.records.resize(identities.size(), RecordPositions::Record { });
+        index_record_language(positions.records, systemverilog_records,
+            positions.systemverilog_size, systemverilog_record_language);
+        index_record_language(positions.records, vhdl_records,
+            positions.vhdl_size, vhdl_record_language);
+        positions.systemverilog_size = systemverilog_records.size();
+        positions.vhdl_size = vhdl_records.size();
+    }
+    // A position that no longer holds its id (a reorder no writer reported)
+    // or a miss in storage replaced since the last full index: index the
+    // tables again (once per change; FSIM_VERIFY_LOOKUP_INDEXES finds the
+    // writer).
+    if (id.valid() && id.value() < positions.records.size()) {
+        const auto& indexed = positions.records[id.value()];
+        const auto holds = [&](const auto& records) {
+            return indexed.position < records.size()
+                && records[indexed.position].id == id;
+        };
+        const bool stale
+            = (indexed.language == systemverilog_record_language
+                  && !holds(systemverilog_records))
+            || (indexed.language == vhdl_record_language
+                && !holds(vhdl_records));
+        const bool replaced = indexed.language == missing_record
+            && (positions.full_systemverilog_data != systemverilog_records.data()
+                || positions.full_vhdl_data != vhdl_records.data());
+        if (stale || replaced) {
+            reindex();
         }
     }
-    return scan_vhdl_primary_unit(vhdl_hir.units(), secondary);
+    auto found = lookup(true);
+    if (verify_record_positions()) {
+        const auto searched = lookup(false);
+        const bool same = found.has_value() == searched.has_value()
+            && (!found || (found->systemverilog == searched->systemverilog
+                && found->vhdl == searched->vhdl));
+        if (!same) {
+            std::fprintf(stderr,
+                "FSIM_VERIFY_LOOKUP_INDEXES: record positions disagree with the search for id %u\n",
+                static_cast<unsigned>(id.value()));
+            std::abort();
+        }
+    }
+    return found;
 }
 
 std::optional<CompiledUnitView>
@@ -1342,19 +1698,16 @@ CompiledDesign::find_unit(const UnitId id) const noexcept
     if (identity.id != id) {
         return std::nullopt;
     }
-    const auto record = find_language_record(
-        std::span { semantics.units() },
-        std::span { lookup_indexes_.units.records },
-        lookup_indexes_current(), id,
-        [&] { return std::span { systemverilog_hir.units() }; },
-        [&] { return std::span { vhdl_hir.units() }; });
+    const auto record = find_indexed(semantics.units(), lookup_indexes_.units,
+        vhdl::HirTable::units, id, systemverilog_hir.units(), vhdl_hir.units());
     if (!record) {
         return std::nullopt;
     }
     const auto* systemverilog = record->systemverilog;
     const auto* vhdl = record->vhdl;
     const auto& checks = lookup_indexes_.unit_identity_checks;
-    if (lookup_indexes_current() && id.value() < checks.size()) {
+    if (vhdl_tables_current({ vhdl::HirTable::units })
+        && id.value() < checks.size()) {
         if (checks[id.value()] == 0U) {
             return std::nullopt;
         }
@@ -1372,6 +1725,145 @@ CompiledDesign::find_unit(const UnitId id) const noexcept
         identity.language, &identity, systemverilog, vhdl };
 }
 
+namespace {
+
+std::string unit_lookup_key(const char tag,
+    const std::string_view library, const std::string_view first,
+    const std::string_view second)
+{
+    std::string key;
+    key.reserve(library.size() + first.size() + second.size() + 4U);
+    key.push_back(tag);
+    key.push_back('\0');
+    key.append(normalized_library(library));
+    key.push_back('\0');
+    key.append(first);
+    key.push_back('\0');
+    key.append(second);
+    return key;
+}
+
+std::string unit_identity_key(const UnitKind kind,
+    const std::string_view library, const std::string_view first,
+    const std::string_view second)
+{
+    return unit_lookup_key(static_cast<char>(kind), library, first, second);
+}
+
+// The key lookup_identity_matches compares: an architecture is looked up
+// as (entity name, architecture name).
+std::string unit_identity_key(const Unit& unit)
+{
+    return unit.kind == UnitKind::vhdl_architecture
+        ? unit_identity_key(unit.kind, unit.library, unit.secondary_name, unit.name)
+        : unit_identity_key(unit.kind, unit.library, unit.name, unit.secondary_name);
+}
+
+// The same names keyed by the unit's language (find_unit(Language, ...)).
+std::string unit_language_key(const Language language,
+    const std::string_view library, const std::string_view first,
+    const std::string_view second)
+{
+    return unit_lookup_key(static_cast<char>(language), library, first, second);
+}
+
+std::string unit_language_key(const Unit& unit)
+{
+    return unit.kind == UnitKind::vhdl_architecture
+        ? unit_language_key(unit.language, unit.library, unit.secondary_name, unit.name)
+        : unit_language_key(unit.language, unit.library, unit.name, unit.secondary_name);
+}
+
+} // namespace
+
+void CompiledDesign::catch_up_unit_identity_index() const
+{
+    const auto& units = semantics.units();
+    auto& index = unit_identity_index_;
+    std::size_t first = index.size;
+    if (index.data != units.data() || index.size > units.size()) {
+        index.positions.clear();
+        index.by_language.clear();
+        first = 0U;
+    }
+    for (std::size_t position = first; position < units.size(); ++position) {
+        index.positions[unit_identity_key(units[position])].push_back(
+            static_cast<std::uint32_t>(position));
+        index.by_language[unit_language_key(units[position])].push_back(
+            static_cast<std::uint32_t>(position));
+    }
+    index.data = units.data();
+    index.size = units.size();
+}
+
+std::vector<std::uint32_t> CompiledDesign::unit_language_positions(
+    const Language language, const std::string_view library,
+    const std::string_view name, const std::string_view secondary_name) const
+{
+    const auto& units = semantics.units();
+    std::vector<std::uint32_t> found;
+    {
+        std::scoped_lock lock { record_positions_mutex_ };
+        catch_up_unit_identity_index();
+        const auto entry = unit_identity_index_.by_language.find(
+            unit_language_key(language, library, name, secondary_name));
+        if (entry != unit_identity_index_.by_language.end()) {
+            found = entry->second;
+        }
+    }
+    if (verify_record_positions()) {
+        std::vector<std::uint32_t> searched;
+        for (std::size_t position = 0; position < units.size(); ++position) {
+            const auto& unit = units[position];
+            if (language_matches(language, unit.language)
+                && normalized_library(unit.library) == normalized_library(library)
+                && lookup_name_matches(unit, name, secondary_name)) {
+                searched.push_back(static_cast<std::uint32_t>(position));
+            }
+        }
+        if (searched != found) {
+            std::fprintf(stderr,
+                "FSIM_VERIFY_LOOKUP_INDEXES: unit language index disagrees with the search\n");
+            std::abort();
+        }
+    }
+    return found;
+}
+
+std::vector<std::uint32_t> CompiledDesign::unit_positions(const UnitKind kind,
+    const std::string_view library, const std::string_view name,
+    const std::string_view secondary_name) const
+{
+    const auto& units = semantics.units();
+    std::vector<std::uint32_t> found;
+    {
+        std::scoped_lock lock { record_positions_mutex_ };
+        catch_up_unit_identity_index();
+        const auto entry = unit_identity_index_.positions.find(
+            unit_identity_key(kind, library, name, secondary_name));
+        if (entry != unit_identity_index_.positions.end()) {
+            found = entry->second;
+        }
+    }
+    // A unit renamed in place (same storage and size) would be missed;
+    // the test-only cross-check catches such a writer.
+    if (verify_record_positions()) {
+        std::vector<std::uint32_t> searched;
+        for (std::size_t position = 0; position < units.size(); ++position) {
+            if (lookup_identity_matches(
+                    units[position], kind, library, name, secondary_name)) {
+                searched.push_back(static_cast<std::uint32_t>(position));
+            }
+        }
+        if (searched != found) {
+            std::fprintf(stderr,
+                "FSIM_VERIFY_LOOKUP_INDEXES: unit identity index disagrees with the search\n");
+            std::abort();
+        }
+    }
+    return found;
+}
+
 std::optional<CompiledUnitView> CompiledDesign::find_unit(
     const UnitKind kind, const std::string_view library,
     const std::string_view name,
@@ -1379,11 +1871,14 @@ std::optional<CompiledUnitView> CompiledDesign::find_unit(
 {
     std::optional<CompiledUnitView> result;
     bool result_is_external = false;
-    for (const auto& unit : semantics.units()) {
-        if (!lookup_identity_matches(
-                unit, kind, library, name, secondary_name)) {
-            continue;
-        }
+    std::vector<std::uint32_t> positions;
+    try {
+        positions = unit_positions(kind, library, name, secondary_name);
+    } catch (...) {
+        return std::nullopt;
+    }
+    for (const auto position : positions) {
+        const auto& unit = semantics.units()[position];
         const auto candidate = find_unit(unit.id);
         if (!candidate) {
             return std::nullopt;
@@ -1414,11 +1909,14 @@ std::vector<CompiledUnitView> CompiledDesign::find_units(
     const std::string_view secondary_name) const noexcept
 {
     std::vector<CompiledUnitView> result;
-    for (const auto& unit : semantics.units()) {
-        if (!lookup_identity_matches(
-                unit, kind, library, name, secondary_name)) {
-            continue;
-        }
+    std::vector<std::uint32_t> positions;
+    try {
+        positions = unit_positions(kind, library, name, secondary_name);
+    } catch (...) {
+        return result;
+    }
+    for (const auto position : positions) {
+        const auto& unit = semantics.units()[position];
         const auto candidate = find_unit(unit.id);
         if (!candidate) {
             return {};
@@ -1435,13 +1933,9 @@ std::optional<CompiledUnitView> CompiledDesign::find_unit(
 {
     std::optional<CompiledUnitView> result;
     bool result_is_external = false;
-    for (const auto& unit : semantics.units()) {
-        if (!language_matches(language, unit.language)
-            || normalized_library(unit.library)
-                != normalized_library(library)
-            || !lookup_name_matches(unit, name, secondary_name)) {
-            continue;
-        }
+    for (const auto position :
+        unit_language_positions(language, library, name, secondary_name)) {
+        const auto& unit = semantics.units()[position];
         const auto candidate = find_unit(unit.id);
         if (!candidate) {
             return std::nullopt;
@@ -1469,23 +1963,15 @@ std::optional<CompiledUnitView> CompiledDesign::find_unit(
 std::optional<CompiledDeclarationView>
 CompiledDesign::find_declaration(const DeclarationId id) const noexcept
 {
-    return find_language_record(
-        std::span { semantics.declarations() },
-        std::span { lookup_indexes_.declarations.records },
-        lookup_indexes_current(), id,
-        [&] { return std::span { systemverilog_hir.declarations() }; },
-        [&] { return std::span { vhdl_hir.declarations() }; });
+    return find_indexed(semantics.declarations(), lookup_indexes_.declarations,
+        vhdl::HirTable::declarations, id, systemverilog_hir.declarations(), vhdl_hir.declarations());
 }
 
 std::optional<CompiledTypeView>
 CompiledDesign::find_type(const TypeId id) const noexcept
 {
-    return find_language_record(
-        std::span { semantics.types() },
-        std::span { lookup_indexes_.types.records },
-        lookup_indexes_current(), id,
-        [&] { return std::span { systemverilog_hir.types() }; },
-        [&] { return std::span { vhdl_hir.types() }; });
+    return find_indexed(semantics.types(), lookup_indexes_.types,
+        vhdl::HirTable::types, id, systemverilog_hir.types(), vhdl_hir.types());
 }
 
 std::optional<CompiledExpressionView>
@@ -1499,45 +1985,29 @@ CompiledDesign::find_expression(const ExpressionId id) const noexcept
                   CompiledExpressionView { interned, nullptr } }
             : std::nullopt;
     }
-    return find_language_record(
-        std::span { semantics.expression_identities() },
-        std::span { lookup_indexes_.expressions.records },
-        lookup_indexes_current(), id,
-        [&] { return std::span { systemverilog_hir.expressions() }; },
-        [&] { return std::span { vhdl_hir.expressions() }; });
+    return find_indexed(semantics.expression_identities(), lookup_indexes_.expressions,
+        vhdl::HirTable::expressions, id, systemverilog_hir.expressions(), vhdl_hir.expressions());
 }
 
 std::optional<CompiledStatementView>
 CompiledDesign::find_statement(const StatementId id) const noexcept
 {
-    return find_language_record(
-        std::span { semantics.statement_identities() },
-        std::span { lookup_indexes_.statements.records },
-        lookup_indexes_current(), id,
-        [&] { return std::span { systemverilog_hir.statements() }; },
-        [&] { return std::span { vhdl_hir.statements() }; });
+    return find_indexed(semantics.statement_identities(), lookup_indexes_.statements,
+        vhdl::HirTable::statements, id, systemverilog_hir.statements(), vhdl_hir.statements());
 }
 
 std::optional<CompiledProcessView>
 CompiledDesign::find_process(const ProcessId id) const noexcept
 {
-    return find_language_record(
-        std::span { semantics.process_identities() },
-        std::span { lookup_indexes_.processes.records },
-        lookup_indexes_current(), id,
-        [&] { return std::span { systemverilog_hir.processes() }; },
-        [&] { return std::span { vhdl_hir.processes() }; });
+    return find_indexed(semantics.process_identities(), lookup_indexes_.processes,
+        vhdl::HirTable::processes, id, systemverilog_hir.processes(), vhdl_hir.processes());
 }
 
 std::optional<CompiledInstanceView>
 CompiledDesign::find_instance(const InstanceId id) const noexcept
 {
-    return find_language_record(
-        std::span { semantics.instances() },
-        std::span { lookup_indexes_.instances.records },
-        lookup_indexes_current(), id,
-        [&] { return std::span { systemverilog_hir.instances() }; },
-        [&] { return std::span { vhdl_hir.instances() }; });
+    return find_indexed(semantics.instances(), lookup_indexes_.instances,
+        vhdl::HirTable::instances, id, systemverilog_hir.instances(), vhdl_hir.instances());
 }
 
 const Scope* CompiledDesign::find_scope(const ScopeId id) const noexcept
@@ -1571,11 +2041,10 @@ std::optional<std::span<const std::uint32_t>>
 CompiledDesign::vhdl_type_positions_named(
     const std::string_view name) const noexcept
 {
-    if (!lookup_indexes_current()) {
-        return std::nullopt;
-    }
-    const auto found = lookup_indexes_.vhdl_type_positions_by_name.find(name);
-    return found == lookup_indexes_.vhdl_type_positions_by_name.end()
+    const auto& positions
+        = indexes_for({ vhdl::HirTable::types }).vhdl_type_positions_by_name;
+    const auto found = positions.find(name);
+    return found == positions.end()
         ? std::span<const std::uint32_t> { }
         : std::span<const std::uint32_t> { found->second };
 }
@@ -1584,11 +2053,8 @@ std::optional<const sv::Unit*>
 CompiledDesign::systemverilog_compilation_unit_package(
     const sv::Unit& unit) const noexcept
 {
-    if (!lookup_indexes_current()) {
-        return std::nullopt;
-    }
     const auto& packages
-        = lookup_indexes_.systemverilog_compilation_unit_packages;
+        = indexes_for({ }).systemverilog_compilation_unit_packages;
     return unit.id.valid() && unit.id.value() < packages.size()
         ? packages[unit.id.value()]
         : nullptr;
@@ -1598,46 +2064,43 @@ std::optional<std::span<const std::uint32_t>>
 CompiledDesign::systemverilog_import_statements_in_scope(
     const ScopeId scope) const noexcept
 {
-    if (!lookup_indexes_current()) {
-        return std::nullopt;
-    }
-    if (!scope.valid()
-        || scope.value()
-            >= lookup_indexes_.systemverilog_import_statements_by_scope
-                   .size()) {
+    const auto& by_scope
+        = indexes_for({ }).systemverilog_import_statements_by_scope;
+    if (!scope.valid() || scope.value() >= by_scope.size()) {
         return std::span<const std::uint32_t> { };
     }
-    return std::span<const std::uint32_t> {
-        lookup_indexes_.systemverilog_import_statements_by_scope[
-            scope.value()] };
+    return std::span<const std::uint32_t> { by_scope[scope.value()] };
 }
 
 std::optional<std::span<const DeclarationId>>
 CompiledDesign::systemverilog_declarations_in_scope(
     const ScopeId scope) const noexcept
 {
-    if (!lookup_indexes_current() || !scope.valid()
-        || scope.value()
-            >= lookup_indexes_.systemverilog_declarations_by_scope.size()) {
-        return std::nullopt;
+    const auto& indexes = indexes_for({ });
+    if (!scope.valid()) {
+        return std::span<const DeclarationId> {
+            indexes.systemverilog_unscoped_declarations };
+    }
+    if (scope.value() >= indexes.systemverilog_declarations_by_scope.size()) {
+        return std::span<const DeclarationId> { };
     }
     return std::span<const DeclarationId> {
-        lookup_indexes_.systemverilog_declarations_by_scope[scope.value()] };
+        indexes.systemverilog_declarations_by_scope[scope.value()] };
 }
 
 std::optional<std::span<const DeclarationId>>
 CompiledDesign::systemverilog_declarations_named_in_scope(
     const ScopeId scope, const std::string_view name) const noexcept
 {
-    if (!lookup_indexes_current() || !scope.valid()
-        || scope.value()
-            >= lookup_indexes_.systemverilog_declarations_by_scope_and_name
-                   .size()) {
-        return std::nullopt;
+    const auto& indexes = indexes_for({ });
+    if (scope.valid()
+        && scope.value()
+            >= indexes.systemverilog_declarations_by_scope_and_name.size()) {
+        return std::span<const DeclarationId> { };
     }
-    const auto& declarations
-        = lookup_indexes_.systemverilog_declarations_by_scope_and_name[
-            scope.value()];
+    const auto& declarations = scope.valid()
+        ? indexes.systemverilog_declarations_by_scope_and_name[scope.value()]
+        : indexes.systemverilog_unscoped_declarations_by_name;
     const auto found = declarations.find(name);
     if (found == declarations.end()) {
         return std::span<const DeclarationId> { };
@@ -1649,13 +2112,9 @@ std::optional<std::span<const CompiledSystemVerilogGeneratePath>>
 CompiledDesign::systemverilog_generate_paths(
     const DeclarationId declaration) const noexcept
 {
-    if (!lookup_indexes_current()) {
-        return std::nullopt;
-    }
-    const auto found
-        = lookup_indexes_.systemverilog_generate_paths.find(
-            declaration.value());
-    if (found == lookup_indexes_.systemverilog_generate_paths.end()) {
+    const auto& paths = indexes_for({ }).systemverilog_generate_paths;
+    const auto found = paths.find(declaration.value());
+    if (found == paths.end()) {
         return std::span<const CompiledSystemVerilogGeneratePath> { };
     }
     return std::span<const CompiledSystemVerilogGeneratePath> {
@@ -1666,14 +2125,14 @@ std::optional<std::span<const CompiledSystemVerilogScopeGenvar>>
 CompiledDesign::systemverilog_scope_genvars(
     const ScopeId scope) const noexcept
 {
-    if (!lookup_indexes_current()
-        || lookup_indexes_.systemverilog_genvar_unordered_scopes.contains(
-            scope.value())) {
+    const auto& indexes = indexes_for({ });
+    // A scope opened by both a generate block and a process: genvar
+    // visibility follows region order there (the caller decides it).
+    if (indexes.systemverilog_genvar_unordered_scopes.contains(scope.value())) {
         return std::nullopt;
     }
-    const auto found
-        = lookup_indexes_.systemverilog_scope_genvars.find(scope.value());
-    if (found == lookup_indexes_.systemverilog_scope_genvars.end()) {
+    const auto found = indexes.systemverilog_scope_genvars.find(scope.value());
+    if (found == indexes.systemverilog_scope_genvars.end()) {
         return std::span<const CompiledSystemVerilogScopeGenvar> { };
     }
     return std::span<const CompiledSystemVerilogScopeGenvar> {
@@ -1684,24 +2143,25 @@ std::optional<std::span<const DeclarationId>>
 CompiledDesign::vhdl_declarations_in_scope(
     const ScopeId scope) const noexcept
 {
-    if (!lookup_indexes_current() || !scope.valid()
-        || scope.value()
-            >= lookup_indexes_.vhdl_declarations_by_scope.size()) {
-        return std::nullopt;
+    const auto& indexes = indexes_for({ vhdl::HirTable::declarations });
+    if (!scope.valid()) {
+        return std::span<const DeclarationId> {
+            indexes.vhdl_unscoped_declarations };
+    }
+    if (scope.value() >= indexes.vhdl_declarations_by_scope.size()) {
+        return std::span<const DeclarationId> { };
     }
     return std::span<const DeclarationId> {
-        lookup_indexes_.vhdl_declarations_by_scope[scope.value()] };
+        indexes.vhdl_declarations_by_scope[scope.value()] };
 }
 
 const CompiledVhdlUnitItems* CompiledDesign::vhdl_unit_items(
     const UnitId unit) const noexcept
 {
     static const CompiledVhdlUnitItems none;
-    if (!lookup_indexes_current()) {
-        return nullptr;
-    }
-    return unit.valid() && unit.value() < lookup_indexes_.vhdl_unit_items.size()
-        ? &lookup_indexes_.vhdl_unit_items[unit.value()]
+    const auto& items = indexes_for_all_tables().vhdl_unit_items;
+    return unit.valid() && unit.value() < items.size()
+        ? &items[unit.value()]
         : &none;
 }
 
@@ -1709,14 +2169,14 @@ std::optional<std::span<const DeclarationId>>
 CompiledDesign::vhdl_declarations_named_in_scope(
     const ScopeId scope, const std::string_view name) const noexcept
 {
-    if (!lookup_indexes_current() || !scope.valid()
-        || scope.value()
-            >= lookup_indexes_.vhdl_declarations_by_scope_and_name.size()) {
-        return std::nullopt;
+    const auto& indexes = indexes_for({ vhdl::HirTable::declarations });
+    if (scope.valid()
+        && scope.value() >= indexes.vhdl_declarations_by_scope_and_name.size()) {
+        return std::span<const DeclarationId> { };
     }
-    const auto& declarations
-        = lookup_indexes_.vhdl_declarations_by_scope_and_name[
-            scope.value()];
+    const auto& declarations = scope.valid()
+        ? indexes.vhdl_declarations_by_scope_and_name[scope.value()]
+        : indexes.vhdl_unscoped_declarations_by_name;
     const auto found = declarations.find(name);
     if (found == declarations.end()) {
         return std::span<const DeclarationId> { };
@@ -1728,12 +2188,10 @@ std::optional<std::span<const DeclarationId>>
 CompiledDesign::vhdl_type_declarations_named(
     const std::string_view name) const noexcept
 {
-    if (!lookup_indexes_current()) {
-        return std::nullopt;
-    }
-    const auto found
-        = lookup_indexes_.vhdl_type_declarations_by_name.find(name);
-    if (found == lookup_indexes_.vhdl_type_declarations_by_name.end()) {
+    const auto& by_name = indexes_for({ vhdl::HirTable::declarations })
+                              .vhdl_type_declarations_by_name;
+    const auto found = by_name.find(name);
+    if (found == by_name.end()) {
         return std::span<const DeclarationId> { };
     }
     return std::span<const DeclarationId> { found->second };
@@ -1742,23 +2200,22 @@ CompiledDesign::vhdl_type_declarations_named(
 std::optional<std::span<const CompiledVhdlImport>>
 CompiledDesign::vhdl_linked_imports(const UnitId owner) const noexcept
 {
-    if (!lookup_indexes_current() || !owner.valid()
-        || owner.value() >= lookup_indexes_.vhdl_imports_by_unit.size()) {
-        return std::nullopt;
+    const auto& imports = indexes_for_all_tables().vhdl_imports_by_unit;
+    if (!owner.valid() || owner.value() >= imports.size()) {
+        return std::span<const CompiledVhdlImport> { };
     }
-    return std::span<const CompiledVhdlImport> {
-        lookup_indexes_.vhdl_imports_by_unit[owner.value()] };
+    return std::span<const CompiledVhdlImport> { imports[owner.value()] };
 }
 
 std::optional<std::span<const CompiledVhdlPackageMemberIndexEntry>>
 CompiledDesign::vhdl_package_members(
     const std::string_view member) const noexcept
 {
-    if (!lookup_indexes_current()) {
-        return std::nullopt;
-    }
-    const auto found = lookup_indexes_.vhdl_package_members.find(member);
-    if (found == lookup_indexes_.vhdl_package_members.end()) {
+    const auto& members
+        = indexes_for({ vhdl::HirTable::units, vhdl::HirTable::declarations })
+              .vhdl_package_members;
+    const auto found = members.find(member);
+    if (found == members.end()) {
         return std::span<const CompiledVhdlPackageMemberIndexEntry> { };
     }
     return std::span<const CompiledVhdlPackageMemberIndexEntry> {
@@ -1769,11 +2226,8 @@ namespace {
 
     template <typename Map, typename Key>
     std::optional<std::span<const CompiledVhdlTypeMemberIndexEntry>>
-    find_type_members(const bool current, const Map& map, const Key& key)
+    find_type_members(const Map& map, const Key& key)
     {
-        if (!current) {
-            return std::nullopt;
-        }
         const auto found = map.find(key);
         return found == map.end()
             ? std::span<const CompiledVhdlTypeMemberIndexEntry> { }
@@ -1787,8 +2241,8 @@ std::optional<std::span<const CompiledVhdlTypeMemberIndexEntry>>
 CompiledDesign::vhdl_enumeration_literals_declared_by(
     const DeclarationId declaration) const noexcept
 {
-    return find_type_members(lookup_indexes_current(),
-        lookup_indexes_.vhdl_enumeration_literals_by_declaration,
+    return find_type_members(
+        indexes_for({ vhdl::HirTable::declarations, vhdl::HirTable::types }).vhdl_enumeration_literals_by_declaration,
         declaration.value());
 }
 
@@ -1796,16 +2250,16 @@ std::optional<std::span<const CompiledVhdlTypeMemberIndexEntry>>
 CompiledDesign::vhdl_enumeration_literals_spelled(
     const std::string_view name) const noexcept
 {
-    return find_type_members(lookup_indexes_current(),
-        lookup_indexes_.vhdl_enumeration_literals_by_spelling, name);
+    return find_type_members(
+        indexes_for({ vhdl::HirTable::declarations, vhdl::HirTable::types }).vhdl_enumeration_literals_by_spelling, name);
 }
 
 std::optional<std::span<const CompiledVhdlTypeMemberIndexEntry>>
 CompiledDesign::vhdl_physical_units_declared_by(
     const DeclarationId declaration) const noexcept
 {
-    return find_type_members(lookup_indexes_current(),
-        lookup_indexes_.vhdl_physical_units_by_declaration,
+    return find_type_members(
+        indexes_for({ vhdl::HirTable::declarations, vhdl::HirTable::types }).vhdl_physical_units_by_declaration,
         declaration.value());
 }
 
@@ -1813,8 +2267,8 @@ std::optional<std::span<const CompiledVhdlTypeMemberIndexEntry>>
 CompiledDesign::vhdl_physical_units_named(
     const std::string_view name) const noexcept
 {
-    return find_type_members(lookup_indexes_current(),
-        lookup_indexes_.vhdl_physical_units_by_name, name);
+    return find_type_members(
+        indexes_for({ vhdl::HirTable::declarations, vhdl::HirTable::types }).vhdl_physical_units_by_name, name);
 }
 
 bool CompiledDesign::valid() const
@@ -1829,16 +2283,30 @@ bool CompiledDesign::valid() const
                 vhdl_hir.instances() })) {
         return false;
     }
+    // Validation compares every unit's identity with its HIR record in
+    // full: find_unit's cached identity checks assume reported structural
+    // writes (Hir::note_structure_changed), validation assumes nothing.
+    const auto& identities = semantics.units();
+    const auto identity_of = [&](const UnitId id) -> const Unit* {
+        return id.valid() && id.value() < identities.size()
+                && identities[id.value()].id == id
+            ? &identities[id.value()] : nullptr;
+    };
     std::set<UnitId> language_units;
     for (const auto& unit : systemverilog_hir.units()) {
-        if (!language_units.insert(unit.id).second
-            || !find_unit(unit.id)) {
+        const auto* identity = identity_of(unit.id);
+        if (!language_units.insert(unit.id).second || identity == nullptr
+            || (identity->language != Language::verilog
+                && identity->language != Language::system_verilog)
+            || !same_identity(*identity, unit) || !find_unit(unit.id)) {
             return false;
         }
     }
     for (const auto& unit : vhdl_hir.units()) {
-        if (!language_units.insert(unit.id).second
-            || !find_unit(unit.id)) {
+        const auto* identity = identity_of(unit.id);
+        if (!language_units.insert(unit.id).second || identity == nullptr
+            || identity->language != Language::vhdl
+            || !same_identity(*identity, unit) || !find_unit(unit.id)) {
             return false;
         }
     }
@@ -1908,8 +2376,8 @@ bool CompiledDesign::valid() const
                     >= semantics.expression_identities().size()) {
                 return false;
             }
-            const auto* expression = find_by_id(
-                systemverilog_hir.expressions(), *use.expression);
+            const auto* expression
+                = systemverilog_hir.find_expression(*use.expression);
             if (expression == nullptr
                 || (expression->kind != sv::ExpressionKind::call
                     && expression->kind != sv::ExpressionKind::name)
@@ -1923,8 +2391,8 @@ bool CompiledDesign::valid() const
                     >= semantics.statement_identities().size()) {
                 return false;
             }
-            const auto* statement = find_by_id(
-                systemverilog_hir.statements(), *use.statement);
+            const auto* statement
+                = systemverilog_hir.find_statement(*use.statement);
             if (statement == nullptr
                 || statement->kind != sv::StatementKind::task_call
                 || !valid_callsite_owner(statement->scope)) {

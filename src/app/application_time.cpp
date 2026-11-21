@@ -1108,6 +1108,17 @@ public:
 
     bool user_units_built_ { };
     std::multimap<std::string, std::uint32_t> user_units_;
+    // BD2 E1 R2 (W5): per-normalizer maps over the unit tables, which this
+    // pass does not change: the first SystemVerilog HIR unit of each id, and
+    // the (id, scope) of the semantic units of each lower-cased (library,
+    // name), in table order.
+    mutable bool sv_units_by_id_built_ { };
+    mutable std::unordered_map<std::uint32_t, const semantic::sv::Unit*>
+        sv_units_by_id_;
+    bool units_by_name_built_ { };
+    std::unordered_map<std::string,
+        std::vector<std::pair<std::uint32_t, std::uint32_t>>>
+        units_by_library_name_;
 
     [[nodiscard]] bool normalize()
     {
@@ -1222,19 +1233,35 @@ private:
                     break;
                 }
                 const auto& unit_record = units[owner.value()];
-                for (const auto& candidate : units) {
-                    if (candidate.id == unit_record.id
-                        || lowercase(candidate.library)
-                            != lowercase(unit_record.library)
-                        || (lowercase(candidate.name)
-                                != lowercase(unit_record.name)
-                            && lowercase(candidate.name)
-                                != lowercase(unit_record.secondary_name))) {
+                // BD2 E1 R2: the units of the same library whose name is
+                // this unit's name or secondary name (lower-cased), from a
+                // map built once.
+                if (!units_by_name_built_) {
+                    units_by_name_built_ = true;
+                    for (const auto& candidate : units) {
+                        units_by_library_name_[lowercase(candidate.library)
+                            + '\0' + lowercase(candidate.name)]
+                            .emplace_back(candidate.id.value(),
+                                candidate.scope.value());
+                    }
+                }
+                const auto library_key = lowercase(unit_record.library) + '\0';
+                for (const auto& wanted : { lowercase(unit_record.name),
+                         lowercase(unit_record.secondary_name) }) {
+                    const auto named
+                        = units_by_library_name_.find(library_key + wanted);
+                    if (named == units_by_library_name_.end()) {
                         continue;
                     }
-                    for (auto entry = first; entry != last; ++entry) {
-                        if (entry->second == candidate.scope.value()) {
-                            return true;
+                    for (const auto& [candidate_id, candidate_scope] :
+                        named->second) {
+                        if (candidate_id == unit_record.id.value()) {
+                            continue;
+                        }
+                        for (auto entry = first; entry != last; ++entry) {
+                            if (entry->second == candidate_scope) {
+                                return true;
+                            }
                         }
                     }
                 }
@@ -1256,12 +1283,18 @@ private:
         if (!unit.valid()) {
             return { };
         }
-        const auto found = std::ranges::find(
-            compiled_.systemverilog_hir.units(), unit,
-            &semantic::sv::Unit::id);
-        return found == compiled_.systemverilog_hir.units().end()
+        // BD2 E1 R2: the first SystemVerilog HIR unit with the id, from a
+        // map built once (this pass does not change the unit table).
+        if (!sv_units_by_id_built_) {
+            sv_units_by_id_built_ = true;
+            for (const auto& candidate : compiled_.systemverilog_hir.units()) {
+                sv_units_by_id_.try_emplace(candidate.id.value(), &candidate);
+            }
+        }
+        const auto found = sv_units_by_id_.find(unit.value());
+        return found == sv_units_by_id_.end()
             ? std::string { }
-            : found->compilation.time_precision;
+            : found->second->compilation.time_precision;
     }
 
     void normalize_vhdl_expressions()

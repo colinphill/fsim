@@ -25,27 +25,23 @@ namespace {
 
 [[nodiscard]] const semantic::sv::ClassSpecialization&
 find_specialization(
-    const std::span<const semantic::sv::ClassSpecialization> specializations,
+    const UvmSpecializationIndex& specializations,
     const std::string_view identity) {
-  auto found = std::ranges::find(
-      specializations, identity,
-      &semantic::sv::ClassSpecialization::specialization_identity);
+  auto found = specializations.by_identity.find(identity);
   // The class of a generated scope or design element instance has the
   // classes of the specialization it is made from as its bases (IEEE
   // 1800-2023 6.22, 27.4).
-  if (found == specializations.end()) {
-    found = std::ranges::find(
-        specializations,
-        semantic::sv::generated_specialization_source(identity),
-        &semantic::sv::ClassSpecialization::specialization_identity);
+  if (found == specializations.by_identity.end()) {
+    found = specializations.by_identity.find(
+        semantic::sv::generated_specialization_source(identity));
   }
-  if (found == specializations.end()) {
+  if (found == specializations.by_identity.end()) {
     throw std::out_of_range {
         "SystemVerilog class specialization '" + std::string { identity }
         + "' is not available for UVM registration"
     };
   }
-  return *found;
+  return *found->second;
 }
 
 // Whether the class declares the members the registration macros make
@@ -53,7 +49,7 @@ find_specialization(
 // library's uvm_object::get_type, and a method overriding its virtual
 // get_object_type (IEEE 1800-2023 8.20).
 [[nodiscard]] bool has_registry_utility_methods(
-    const std::span<const semantic::sv::ClassSpecialization> specializations,
+    const UvmSpecializationIndex& specializations,
     const semantic::sv::ClassSpecialization& specialization) {
   // The library's uvm_object of the class's base chain: a method of the
   // class that overrides or hides one of its methods replaces it in the
@@ -121,7 +117,7 @@ find_specialization(
 }
 
 bool is_systemverilog_uvm_type(
-    const std::span<const semantic::sv::ClassSpecialization> specializations,
+    const UvmSpecializationIndex& specializations,
     const semantic::sv::ClassSpecialization& specialization,
     const support::UvmRole role) {
   for (const auto* current = &specialization; current != nullptr;
@@ -136,7 +132,7 @@ bool is_systemverilog_uvm_type(
 }
 
 void ensure_systemverilog_uvm_object_type(
-    const std::span<const semantic::sv::ClassSpecialization> specializations,
+    const UvmSpecializationIndex& specializations,
     const semantic::sv::ClassSpecialization& specialization,
     runtime::SystemVerilogUvmObjectService& objects) {
   if (objects.contains_type(specialization.specialization_identity))
@@ -169,9 +165,9 @@ void ensure_systemverilog_uvm_object_type(
 }
 
 void register_systemverilog_uvm_object_types(
-    const std::span<const semantic::sv::ClassSpecialization> specializations,
+    const UvmSpecializationIndex& specializations,
     runtime::SystemVerilogUvmObjectService& objects) {
-  for (const auto& specialization : specializations) {
+  for (const auto& specialization : specializations.specializations) {
     if (is_systemverilog_uvm_type(
             specializations, specialization, support::UvmRole::object)) {
       ensure_systemverilog_uvm_object_type(
@@ -181,9 +177,9 @@ void register_systemverilog_uvm_object_types(
 }
 
 void register_systemverilog_uvm_registry_types(
-    const std::span<const semantic::sv::ClassSpecialization> specializations,
+    const UvmSpecializationIndex& specializations,
     runtime::SystemVerilogUvmRegistryService& registry) {
-  for (const auto& specialization : specializations) {
+  for (const auto& specialization : specializations.specializations) {
     if (!is_systemverilog_uvm_type(
             specializations, specialization, support::UvmRole::object)
         || !has_registry_utility_methods(specializations, specialization)) {
@@ -206,7 +202,7 @@ void register_systemverilog_uvm_registry_types(
 
 std::optional<runtime::PackedLogic4>
 invoke_systemverilog_uvm_factory_method(
-    const std::span<const semantic::sv::ClassSpecialization> specializations,
+    const UvmSpecializationIndex& specializations,
     const runtime::SystemVerilogClassHeap& heap,
     runtime::SystemVerilogUvmFactoryService& factory,
     const std::uint64_t receiver,
@@ -222,14 +218,9 @@ invoke_systemverilog_uvm_factory_method(
   // the class that declares it, which an override replaces in the
   // receiver's own list.
   auto method = support::UvmRole::none;
-  for (const auto& candidate : specializations) {
-    const auto found = std::ranges::find(candidate.methods,
-        canonical_identity,
-        &semantic::sv::SpecializedClassMethod::canonical_identity);
-    if (found != candidate.methods.end()) {
-      method = found->uvm_role;
-      break;
-    }
+  if (const auto first = specializations.first_method.find(canonical_identity);
+      first != specializations.first_method.end()) {
+    method = first->second->uvm_role;
   }
   using support::UvmRole;
   if (method == UvmRole::factory_set_type_override_by_type
@@ -253,6 +244,19 @@ invoke_systemverilog_uvm_factory_method(
     return runtime::PackedLogic4::from_aval_bval(1, 0, 0);
   }
   return std::nullopt;
+}
+
+UvmSpecializationIndex make_uvm_specialization_index(
+    const std::span<const semantic::sv::ClassSpecialization> specializations) {
+  UvmSpecializationIndex index;
+  index.specializations = specializations;
+  for (const auto& specialization : specializations) {
+    index.by_identity.try_emplace(
+        specialization.specialization_identity, &specialization);
+    for (const auto& method : specialization.methods)
+      index.first_method.try_emplace(method.canonical_identity, &method);
+  }
+  return index;
 }
 
 }

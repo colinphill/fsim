@@ -20,6 +20,7 @@
 #include <string>
 #include <string_view>
 #include <tuple>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -103,6 +104,10 @@ void VhdlHirBuilder::add_design(const frontend::ParsedDesign& parsed)
             *output.subtype,
             output.source,
             output.origin);
+        // BD2 E1 R2: the generic type declarations by the model type they
+        // declare (read by the 'subtype projection).
+        lookups_.generic_types_by_declared_type[output.declared_type->value()]
+            .push_back(id);
     } else if (input.kind == frontend::ParameterKind::Value) {
         output.declared_value = ensure_value(
             input.name,
@@ -345,12 +350,13 @@ void VhdlHirBuilder::add_design(const frontend::ParsedDesign& parsed)
 {
     const auto instance_source = source(input.span);
     semantic::InstanceId id;
-    for (const auto& instance : model_.instances()) {
-        if (instance.scope == scope && instance.source == instance_source
-            && instance.name == input.name) {
-            id = instance.id;
-            break;
-        }
+    // BD2 E1 R2: the first model instance with (scope, source, name), from
+    // the local map (model instances only grow).
+    catch_up_model_instances();
+    if (const auto found = lookups_.model_instance_by_key.find(
+            LookupKey { scope.value(), instance_source.value(), input.name });
+        found != lookups_.model_instance_by_key.end()) {
+        id = found->second;
     }
     const auto instance_origin = origin(
         instance_source, parent, input.name);
@@ -358,8 +364,7 @@ void VhdlHirBuilder::add_design(const frontend::ParsedDesign& parsed)
         id = model_.add_instance(scope, input.name, input.unit_name,
             instance_source, instance_origin);
     }
-    if (std::ranges::find(hir_.instances(), id, &vh::Instance::id)
-        != hir_.instances().end()) {
+    if (hir_.find_instance(id) != nullptr) {
         return id;
     }
     vh::Instance output;
@@ -1177,8 +1182,9 @@ void VhdlHirBuilder::add_generate_body(
             : input.else_scope;
         synthetic.then_body = input.else_body;
         synthetic.span = input.span;
-        output.nested.push_back(add_generate(
-            synthetic, output.scope, declaration_origin));
+        auto else_region = add_generate(synthetic, output.scope, declaration_origin);
+        else_region.else_branch = true;
+        output.nested.push_back(std::move(else_region));
     }
     for (const auto& alternative : input.alternatives) {
         vh::GenerateRegion::Alternative retained;
@@ -1586,13 +1592,38 @@ void VhdlHirBuilder::add_unit_declarations(
 void VhdlHirBuilder::link_deferred_package_constants(
     const frontend::ParsedDesign& parsed)
 {
+    // BD2 E1 R2: unit id -> first position, built once for this pass (the
+    // HIR units are complete here).
+    std::unordered_map<std::uint32_t, std::size_t> unit_position_by_id;
+    for (std::size_t position = 0; position < hir_.units().size(); ++position) {
+        unit_position_by_id.try_emplace(
+            hir_.units()[position].id.value(), position);
+    }
     const auto find_unit = [&](const std::size_t index) -> const vh::Unit* {
         const auto id = semantic::UnitId::from_index(
             static_cast<std::uint32_t>(index));
-        const auto found = std::ranges::find_if(
-            hir_.units(), [&](const vh::Unit& unit) { return unit.id == id; });
-        return found == hir_.units().end() ? nullptr : &*found;
+        const auto found = unit_position_by_id.find(id.value());
+        return found == unit_position_by_id.end()
+            ? nullptr
+            : &hir_.units()[found->second];
     };
+    // The package body of a package specification: the first unit that is a
+    // VHDL package with primary_name == name == the specification's name in
+    // its library (an empty library is "work"), keyed (library, name).
+    std::map<std::pair<std::string, std::string>, std::size_t>
+        body_index_by_key;
+    for (std::size_t body = 0; body < parsed.units.size(); ++body) {
+        const auto& candidate = parsed.units[body];
+        if (candidate.kind != frontend::UnitKind::VhdlPackage
+            || candidate.primary_name != candidate.name) {
+            continue;
+        }
+        body_index_by_key.try_emplace(
+            { candidate.library.empty() ? std::string { "work" }
+                                        : candidate.library,
+                candidate.name },
+            body);
+    }
     const auto find_constant = [&](const vh::Unit& unit,
                                    const std::string_view name_value)
         -> std::optional<semantic::DeclarationId> {
@@ -1613,24 +1644,13 @@ void VhdlHirBuilder::link_deferred_package_constants(
             || !spec.primary_name.empty()) {
             continue;
         }
-        const auto body_index = std::ranges::find_if(
-            parsed.units, [&](const frontend::DesignUnit& candidate) {
-                const auto candidate_library = candidate.library.empty()
-                    ? std::string_view { "work" }
-                    : std::string_view { candidate.library };
-                const auto spec_library = spec.library.empty()
-                    ? std::string_view { "work" }
-                    : std::string_view { spec.library };
-                return candidate.kind == frontend::UnitKind::VhdlPackage
-                    && candidate.primary_name == spec.name
-                    && candidate.name == spec.name
-                    && candidate_library == spec_library;
-            });
-        if (body_index == parsed.units.end()) {
+        const auto body_found = body_index_by_key.find(
+            { spec.library.empty() ? std::string { "work" } : spec.library,
+                spec.name });
+        if (body_found == body_index_by_key.end()) {
             continue;
         }
-        const auto body_offset = static_cast<std::size_t>(
-            std::distance(parsed.units.begin(), body_index));
+        const auto body_offset = body_found->second;
         const auto* spec_unit = find_unit(spec_index);
         const auto* body_unit = find_unit(body_offset);
         if (spec_unit == nullptr || body_unit == nullptr) {
@@ -1691,10 +1711,12 @@ void VhdlHirBuilder::mark_foreign_subprograms()
         }
     }
     for (const auto id : completions) {
-        const auto found = std::ranges::find(
-            declarations, id, &vh::Declaration::id);
-        if (found != declarations.end() && found->callable) {
-            found->callable->foreign = true;
+        // BD2 E1 R2: the indexed find (first record with the id).
+        const auto* found = hir_.find_declaration(id);
+        if (found != nullptr && found->callable) {
+            declarations[static_cast<std::size_t>(
+                             found - hir_.declarations().data())]
+                .callable->foreign = true;
         }
     }
 }

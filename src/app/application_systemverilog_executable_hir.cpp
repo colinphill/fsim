@@ -65,14 +65,13 @@ namespace {
                 }
                 const auto unit_id = semantic::UnitId::from_index(
                     static_cast<std::uint32_t>(index));
-                const auto found = std::ranges::find_if(
-                    hir_.mutable_units(), [&](const sv::Unit& unit) {
-                        return unit.id == unit_id;
-                    });
-                if (found == hir_.mutable_units().end()) {
+                // BD2 E1 R2: the first HIR unit with the id, indexed.
+                const auto position = symbols_.hir_unit_position(unit_id);
+                if (position
+                    == systemverilog_hir_detail::SystemVerilogModelSymbols::npos) {
                     throw std::logic_error { "missing SystemVerilog HIR unit" };
                 }
-                fill_unit(input, *found);
+                fill_unit(input, hir_.mutable_units()[position]);
             }
             fill_classes(parsed.systemverilog_classes, std::nullopt);
             resolve_expression_names();
@@ -145,15 +144,22 @@ namespace {
             const semantic::ScopeId scope,
             const std::uint64_t source_order) const
         {
-            const auto owner = std::ranges::find(
-                hir_.units(), scope_unit(scope), &sv::Unit::id);
-            if (owner == hir_.units().end()) {
+            const auto owner_position
+                = symbols_.hir_unit_position(scope_unit(scope));
+            if (owner_position
+                == systemverilog_hir_detail::SystemVerilogModelSymbols::npos) {
                 return false;
             }
+            const auto owner = hir_.units().begin()
+                + static_cast<std::ptrdiff_t>(owner_position);
             const auto append_declarations
                 = [&](const support::SymbolId package_name,
                       const support::SymbolId declaration_name) {
-                for (const auto& package : hir_.units()) {
+                // BD2 E1 R2: the packages named like `package_name`, in
+                // table order, then the old library filter.
+                for (const auto package_position :
+                    symbols_.hir_packages_named(package_name)) {
+                    const auto& package = hir_.units()[package_position];
                     if (package.kind != sv::UnitKind::package
                         || package.library != owner->library
                         || unit_symbol(package) != package_name) {
@@ -247,10 +253,8 @@ namespace {
                             // A process of the block has its own scope
                             // outside the block's scope chain.
                             for (const auto process : region.processes) {
-                                const auto found = std::ranges::find(
-                                    hir_.processes(), process,
-                                    &sv::Process::id);
-                                if (found != hir_.processes().end()) {
+                                const auto* found = hir_.find_process(process);
+                                if (found != nullptr) {
                                     genvar_scopes_->insert_or_assign(
                                         found->scope, iterator);
                                 }
@@ -535,11 +539,23 @@ namespace {
                 }
                 return false;
             };
-            const auto declaration = std::ranges::find_if(
-                hir_.classes(), visible);
-            return declaration != hir_.classes().end()
-                ? &*declaration
-                : nullptr;
+            // BD2 E1 R2: the first class in table order that `visible`
+            // accepts: the first class of this identity, or the first
+            // earlier same-named class that is visible from `scope`.
+            auto best = symbols_.hir_class_by_identity(identity);
+            for (const auto position : symbols_.hir_classes_with_symbol(symbol)) {
+                if (position >= best) {
+                    break;
+                }
+                if (visible(hir_.classes()[position])) {
+                    best = position;
+                    break;
+                }
+            }
+            return best == systemverilog_hir_detail::SystemVerilogModelSymbols::
+                    npos
+                ? nullptr
+                : &hir_.classes()[best];
         }
 
         void bind_class_allocation(sv::Expression& output) const
@@ -562,11 +578,9 @@ namespace {
                 || output.operands.empty()) {
                 return;
             }
-            const auto receiver = std::ranges::find_if(
-                hir_.expressions(), [&](const sv::Expression& candidate) {
-                    return candidate.id == output.operands.front();
-                });
-            if (receiver == hir_.expressions().end()
+            const auto* receiver
+                = hir_.find_expression(output.operands.front());
+            if (receiver == nullptr
                 || !receiver->referenced_name
                 || !receiver->referenced_name->selected) {
                 return;
@@ -664,9 +678,8 @@ namespace {
             if (!receiver_id) {
                 return std::nullopt;
             }
-            const auto receiver = std::ranges::find(
-                hir_.expressions(), *receiver_id, &sv::Expression::id);
-            if (receiver == hir_.expressions().end()
+            const auto* receiver = hir_.find_expression(*receiver_id);
+            if (receiver == nullptr
                 || !receiver->referenced_name
                 || !receiver->referenced_name->selected) {
                 return std::nullopt;
@@ -701,9 +714,10 @@ namespace {
             const auto symbol = support::systemverilog_symbol(name);
             for (auto visible = std::optional<semantic::ScopeId> { scope };
                  visible; visible = parent_scope(*visible)) {
-                for (const auto& item : hir_.classes()) {
-                    if (item.scope == *visible
-                        && std::ranges::any_of(item.parameters,
+                // BD2 E1 R2: the classes of this scope, in table order.
+                for (const auto position : symbols_.hir_classes_of_scope(*visible)) {
+                    const auto& item = hir_.classes()[position];
+                    if (std::ranges::any_of(item.parameters,
                             [&](const sv::ClassParameter& parameter) {
                                 return parameter.type_parameter
                                     && parameter.symbol == symbol;
@@ -725,10 +739,8 @@ namespace {
             const auto symbol = support::systemverilog_symbol(name);
             for (auto visible = std::optional<semantic::ScopeId> { scope };
                  visible; visible = parent_scope(*visible)) {
-                for (const auto& item : hir_.classes()) {
-                    if (item.scope != *visible) {
-                        continue;
-                    }
+                for (const auto position : symbols_.hir_classes_of_scope(*visible)) {
+                    const auto& item = hir_.classes()[position];
                     const auto parameter = std::ranges::find_if(
                         item.parameters, [&](const sv::ClassParameter& p) {
                             return p.type_parameter && p.symbol == symbol;
@@ -1005,12 +1017,13 @@ namespace {
                             systemverilog_enclosing_class_type_parameter(
                                 scoped->first, scoped->second, scope, model_,
                                 hir_, [&](const semantic::ScopeId candidate) {
-                                    const auto found = std::ranges::find(
-                                        hir_.classes(), candidate,
-                                        &sv::ClassDeclaration::scope);
-                                    return found == hir_.classes().end()
+                                    const auto found
+                                        = symbols_.hir_class_by_scope(candidate);
+                                    return found
+                                            == systemverilog_hir_detail::
+                                                SystemVerilogModelSymbols::npos
                                         ? support::SymbolId { }
-                                        : found->symbol;
+                                        : hir_.classes()[found].symbol;
                                 },
                                 [&](const semantic::ScopeId body,
                                     const support::SymbolId symbol) {
@@ -2583,22 +2596,36 @@ namespace {
             const std::optional<semantic::ScopeId> parent_scope)
         {
             const auto input_source = source(input.span);
-            const auto found = std::ranges::find_if(
-                hir_.mutable_classes(), [&](const sv::ClassDeclaration& item) {
-                    if (parent_scope && item.source == input_source
-                        && item.scope.valid()
-                        && model_.scopes()[item.scope.value()].parent
-                            == parent_scope) {
-                        return true;
+            // BD2 E1 R2: the first class in table order that matches: by
+            // canonical identity for a top-level class, else among the
+            // classes of this source (a source-keyed local map).
+            std::size_t found = systemverilog_hir_detail::
+                SystemVerilogModelSymbols::npos;
+            if (!parent_scope) {
+                if (!input.canonical_identity.empty()) {
+                    found = symbols_.hir_class_by_identity(
+                        input.canonical_identity);
+                }
+            } else {
+                catch_up_classes_by_source();
+                if (const auto same_source
+                    = classes_by_source_.find(input_source.value());
+                    same_source != classes_by_source_.end()) {
+                    for (const auto position : same_source->second) {
+                        const auto& item = hir_.classes()[position];
+                        if (item.scope.valid()
+                            && model_.scopes()[item.scope.value()].parent
+                                == parent_scope) {
+                            found = position;
+                            break;
+                        }
                     }
-                    return !parent_scope
-                        && !input.canonical_identity.empty()
-                        && item.canonical_identity
-                            == input.canonical_identity;
-                });
-            if (found == hir_.mutable_classes().end())
+                }
+            }
+            if (found == systemverilog_hir_detail::SystemVerilogModelSymbols::
+                    npos)
                 return;
-            const auto class_scope = found->scope;
+            const auto class_scope = hir_.classes()[found].scope;
             for (const auto& method : input.methods) {
                 if (method.kind
                     == frontend::SystemVerilogClassMethodKind::Task) {
@@ -3238,6 +3265,28 @@ namespace {
         std::set<std::uint32_t> claimed_expressions_;
         std::optional<ExpressionCandidateIndex> expression_identity_candidate_index_;
         std::optional<ExpressionCandidateIndex> hir_expression_candidate_index_;
+        // BD2 E1 R2 (W5): the HIR unit and class indexes, extended over the
+        // records appended since the last call, and the classes by source.
+        mutable systemverilog_hir_detail::SystemVerilogModelSymbols symbols_ {
+            model_, hir_
+        };
+        std::size_t classes_by_source_indexed_ { };
+        std::unordered_map<std::uint32_t, std::vector<std::size_t>>
+            classes_by_source_;
+        void catch_up_classes_by_source()
+        {
+            const auto& classes = hir_.classes();
+            if (classes.size() < classes_by_source_indexed_) {
+                classes_by_source_.clear();
+                classes_by_source_indexed_ = 0U;
+            }
+            for (; classes_by_source_indexed_ < classes.size();
+                ++classes_by_source_indexed_) {
+                classes_by_source_[classes[classes_by_source_indexed_]
+                                       .source.value()]
+                    .push_back(classes_by_source_indexed_);
+            }
+        }
     };
 
 } // namespace

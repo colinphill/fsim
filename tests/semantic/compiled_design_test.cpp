@@ -11712,6 +11712,10 @@ void test_compiled_design_indexed_lookup_contract()
 
     auto stale = design;
     stale.mutable_vhdl().mutable_units().front().standard = "2019";
+    // The standard is an index key (vhdl_wide_integer): the write is
+    // reported, the indexes are stale, and the design is not validated
+    // until refreshed (gate BD2 E1).
+    stale.mutable_vhdl().note_structure_changed();
     assert(!validate_compiled_design(stale));
     const auto stale_systemverilog = make_specialized_hir_unit(
         stale, systemverilog_unit,
@@ -11782,13 +11786,21 @@ void test_compiled_design_indexed_lookup_contract()
     assert(overlay_resolver.resolve_vhdl(
         original_name, vhdl_declaration.scope).status
         == CompiledResolutionStatus::not_found);
-    assert(!design.vhdl_declarations_named_in_scope(
-        ScopeId { }, "payload"));
-    assert(!design.vhdl_declarations_named_in_scope(
-        ScopeId::from_index(1000U), "payload"));
-    assert(!design.vhdl_declarations_in_scope(ScopeId { }));
-    assert(!design.vhdl_declarations_in_scope(
-        ScopeId::from_index(1000)));
+    // The accessors always answer from current indexes (gate BD2 E1: no
+    // "not indexed" result for a caller to search after): an invalid scope
+    // asks for the unscoped declarations, an unknown scope holds none.
+    const auto unscoped_named = design.vhdl_declarations_named_in_scope(
+        ScopeId { }, "payload");
+    assert(unscoped_named && unscoped_named->empty());
+    const auto unknown_named = design.vhdl_declarations_named_in_scope(
+        ScopeId::from_index(1000U), "payload");
+    assert(unknown_named && unknown_named->empty());
+    const auto unscoped = design.vhdl_declarations_in_scope(ScopeId { });
+    assert(unscoped && std::ranges::find(*unscoped, vhdl_declaration.id)
+        == unscoped->end());
+    const auto unknown = design.vhdl_declarations_in_scope(
+        ScopeId::from_index(1000));
+    assert(unknown && unknown->empty());
 
     assert(!design.find_declaration(DeclarationId { }));
     assert(!design.find_declaration(DeclarationId::from_index(1000)));
@@ -11825,6 +11837,7 @@ void test_compiled_design_indexed_lookup_contract()
     assert(cross_language_duplicate.find_expression(vhdl_expression_id));
     cross_language_duplicate.mutable_vhdl().mutable_expressions().front().id
         = sv_expression_id;
+    cross_language_duplicate.mutable_vhdl().note_structure_changed();
     assert(!cross_language_duplicate.find_expression(sv_expression_id));
     assert(!cross_language_duplicate.find_expression(vhdl_expression_id));
 
@@ -12004,6 +12017,9 @@ void test_vhdl_primary_unit_index_contract()
         stale_units, architecture, &vhdl::Unit::id);
     assert(stale_architecture != stale_units.end());
     stale_architecture->primary_name = "Missing_Entity";
+    // Reported structural write: the primary-unit index is built again and
+    // names no entity Missing_Entity (gate BD2 E1).
+    stale.mutable_vhdl().note_structure_changed();
     assert(!stale.vhdl_primary_unit(*stale_architecture));
 
     LinkBundleBuilder owner_builder { "primary-vhdl-unit-owner" };
@@ -12971,10 +12987,17 @@ void test_vhdl_package_member_index_contract()
 
     auto stale = fixture.design;
     stale.mutable_vhdl().mutable_units().front().standard = "2019";
-    assert(!stale.vhdl_declarations_named_in_scope(
-        fixture.scope, "Member_Name"));
-    assert(!stale.vhdl_package_members("Member_Name"));
-    assert(!stale.vhdl_type_declarations_named("State_Type"));
+    // A reported structural write (the standard keys vhdl_wide_integer):
+    // the accessors answer from indexes built again, never by searching
+    // (gate BD2 E1).
+    stale.mutable_vhdl().note_structure_changed();
+    assert(!stale.lookup_indexes_current());
+    const auto stale_named = stale.vhdl_declarations_named_in_scope(
+        fixture.scope, "Member_Name");
+    assert(stale_named && !stale_named->empty());
+    const auto stale_members = stale.vhdl_package_members("Member_Name");
+    assert(stale_members && !stale_members->empty());
+    assert(stale.vhdl_type_declarations_named("State_Type"));
     const CompiledDesignResolver fallback_resolver {
         stale, fixture.package
     };
@@ -13159,9 +13182,15 @@ void test_vhdl_package_member_index_contract()
     auto stale_import_design = import_fixture.design;
     stale_import_design.mutable_vhdl().mutable_units().front().standard
         = "2019";
-    assert(!stale_import_design.vhdl_package_members("Shared_Item"));
-    assert(!stale_import_design.vhdl_linked_imports(
-        import_fixture.owner));
+    // Reported structural write: the accessors answer from indexes built
+    // again (gate BD2 E1).
+    stale_import_design.mutable_vhdl().note_structure_changed();
+    const auto stale_shared
+        = stale_import_design.vhdl_package_members("Shared_Item");
+    assert(stale_shared && stale_shared->size() == 2U);
+    const auto stale_linked
+        = stale_import_design.vhdl_linked_imports(import_fixture.owner);
+    assert(stale_linked && stale_linked->size() == 2U);
     const CompiledDesignResolver stale_import_resolver {
         stale_import_design, import_fixture.owner
     };
@@ -13360,8 +13389,13 @@ void test_compiled_vhdl_scope_name_index_resolution()
     auto stale = design;
     stale.mutable_vhdl().mutable_declarations().front().name
         = "Renamed_Overload";
-    assert(!stale.vhdl_declarations_named_in_scope(
-        root_scope, "renamed_overload"));
+    // Reported structural write: the name index is built again (gate BD2
+    // E1; the accessors never search).
+    stale.mutable_vhdl().note_structure_changed();
+    const auto renamed = stale.vhdl_declarations_named_in_scope(
+        root_scope, "renamed_overload");
+    assert(renamed && renamed->size() == 1U
+        && renamed->front() == first_overload);
     const CompiledDesignResolver stale_resolver { stale, unit };
     vhdl::Name renamed_name;
     renamed_name.spelling = "rEnAmEd_oVeRlOaD";
@@ -14064,12 +14098,21 @@ void run_compiled_design_tests()
     auto cross_language_duplicate = design;
     cross_language_duplicate.mutable_vhdl().mutable_units().front().id
         = duplicated_unit;
+    // Validation finds the unreported rewrite on its own (it compares every
+    // identity in full).
+    assert(!cross_language_duplicate.valid());
+    // Lookups assume reported structural writes (Hir::note_structure_changed;
+    // FSIM_VERIFY_LOOKUP_INDEXES catches a missing one): once reported, the
+    // record positions index the table again (gate BD2 E1).
+    cross_language_duplicate.mutable_vhdl().note_structure_changed();
     assert(!cross_language_duplicate.find_unit(duplicated_unit));
     assert(!cross_language_duplicate.valid());
 
     auto mismatched_identity = design;
     mismatched_identity.mutable_vhdl().mutable_units().front().name
         = "wrong_entity";
+    assert(!mismatched_identity.valid());
+    mismatched_identity.mutable_vhdl().note_structure_changed();
     assert(!mismatched_identity.find_unit(
         design.vhdl_units().front().id));
     assert(!mismatched_identity.valid());
@@ -14133,4 +14176,23 @@ void run_compiled_design_tests()
     test_compiled_vhdl_scope_name_index_resolution();
     test_compiled_vhdl_named_type_lexical_visibility();
     test_compiled_vhdl_type_identity_resolution();
+}
+
+// The FSIM_VERIFY_LOOKUP_INDEXES guard (owner 11-21): an in-place rename of a
+// unit that no writer reports (Hir::note_structure_changed) must abort the
+// next lookup in verify mode. Run by fsim.semantic.verify-lookup-guard with
+// the variable set; returns 1 only if the lookup survives.
+int run_verify_lookup_guard()
+{
+    LinkBundleBuilder builder { "verify-lookup-guard.vhd" };
+    builder.add_vhdl_unit(
+        UnitKind::vhdl_entity, vhdl::UnitKind::entity, "Guarded");
+    auto design = builder.finish();
+    assert(design.vhdl_units_named_ignoring_case("guarded").size() == 1U);
+    // Unreported key write (a fault the guard exists to catch).
+    design.mutable_vhdl().mutable_units().front().name = "Renamed";
+    const auto renamed = design.vhdl_units_named_ignoring_case("renamed");
+    std::cerr << "verify-lookup-guard: the unreported rename was not caught ("
+              << renamed.size() << " units named renamed)\n";
+    return 1;
 }

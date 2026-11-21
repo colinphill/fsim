@@ -146,9 +146,11 @@ public:
             }
             for (const auto& property : declaration.properties) {
                 class_member_identities_.insert(property.canonical_identity);
+                property_identities_.insert(property.canonical_identity);
             }
             for (const auto& method : declaration.methods) {
                 class_member_identities_.insert(method.canonical_identity);
+                method_identities_.insert(method.canonical_identity);
             }
             for (const auto& property : declaration.properties) {
                 if (property.parameter && property.initializer) {
@@ -160,6 +162,26 @@ public:
                 report(ClassSpecializationErrorKind::duplicate_declaration,
                     identity, declaration.source,
                     "duplicate compiled class declaration '" + identity + "'");
+            }
+        }
+        // The first class (in identity order) declaring each constraint.
+        for (const auto& [class_identity, declaration] : classes_) {
+            (void)class_identity;
+            for (const auto& constraint : declaration->constraints) {
+                constraints_by_identity_.emplace(
+                    std::string_view { constraint.canonical_identity },
+                    &constraint);
+            }
+        }
+        // Classes by name and by every `::` suffix of the identity, in
+        // identity order (BD2 E1 R1b; classes_ is fixed after this loop).
+        for (const auto& [class_identity, declaration] : classes_) {
+            classes_by_name_[std::string_view { declaration->name }]
+                .push_back(declaration);
+            const std::string_view view { class_identity };
+            for (auto cut = view.find("::"); cut != std::string_view::npos;
+                cut = view.find("::", cut + 1U)) {
+                class_suffixes_[view.substr(cut + 2U)].push_back(declaration);
             }
         }
         for (const auto& declaration : hir_.declarations()) {
@@ -468,11 +490,11 @@ public:
                 defaults.push_back(declaration);
             }
         }
-        std::vector<std::string> default_identities;
+        std::unordered_set<std::string> default_identities;
         for (const auto* declaration : defaults) {
             if (auto identity
                 = specialize(*declaration, { }, declaration->source)) {
-                default_identities.push_back(std::move(*identity));
+                default_identities.insert(std::move(*identity));
             }
         }
 
@@ -576,9 +598,9 @@ public:
         }
 
         for (auto& specialization : result_.specializations) {
-            specialization.default_specialization = std::ranges::find(
-                default_identities, specialization.specialization_identity)
-                != default_identities.end();
+            specialization.default_specialization
+                = default_identities.contains(
+                    specialization.specialization_identity);
         }
         std::ranges::sort(result_.specializations,
             {}, &ClassSpecialization::specialization_identity);
@@ -710,20 +732,17 @@ private:
                     + "' does not resolve to a compiled class");
             return nullptr;
         }
-        const ClassDeclaration* selected { };
-        for (const auto& [identity, declaration] : classes_) {
-            if (declaration->name != relation.name && identity != relation.name
-                && !identity.ends_with("::" + relation.name)) {
-                continue;
-            }
-            if (selected != nullptr && selected != declaration) {
-                report(ClassSpecializationErrorKind::incompatible_relation,
-                    class_declaration_identity(owner), relation.source,
-                    "class relation '" + relation.name + "' is ambiguous");
-                return nullptr;
-            }
-            selected = declaration;
+        // The classes the old identity-order walk matched (name, identity
+        // or `::` suffix), each once; two of them are an ambiguity.
+        const auto matched = matching_classes(relation.name, true);
+        if (matched.size() > 1U) {
+            report(ClassSpecializationErrorKind::incompatible_relation,
+                class_declaration_identity(owner), relation.source,
+                "class relation '" + relation.name + "' is ambiguous");
+            return nullptr;
         }
+        const ClassDeclaration* selected
+            = matched.empty() ? nullptr : matched.front();
         if (selected == nullptr) {
             report(ClassSpecializationErrorKind::incompatible_relation,
                 class_declaration_identity(owner), relation.source,
@@ -731,6 +750,38 @@ private:
                     + "' does not resolve to a compiled class");
         }
         return selected;
+    }
+
+    // The distinct classes whose identity equals `spelling` or ends with
+    // `::spelling` (and, with `by_name`, whose name equals it).
+    std::vector<const ClassDeclaration*> matching_classes(
+        const std::string_view spelling, const bool by_name) const
+    {
+        std::vector<const ClassDeclaration*> matched;
+        const auto add = [&](const ClassDeclaration* declaration) {
+            if (std::ranges::find(matched, declaration) == matched.end()) {
+                matched.push_back(declaration);
+            }
+        };
+        if (by_name) {
+            if (const auto found = classes_by_name_.find(spelling);
+                found != classes_by_name_.end()) {
+                for (const auto* declaration : found->second) {
+                    add(declaration);
+                }
+            }
+        }
+        if (const auto found = classes_.find(spelling);
+            found != classes_.end()) {
+            add(found->second);
+        }
+        if (const auto found = class_suffixes_.find(spelling);
+            found != class_suffixes_.end()) {
+            for (const auto* declaration : found->second) {
+                add(declaration);
+            }
+        }
+        return matched;
     }
 
     // An expression of the design or an interned constant.
@@ -1517,19 +1568,11 @@ private:
             const auto prefix = spelling.substr(0U, separator);
             if (owner != prefix
                 && !owner.ends_with("::" + std::string { prefix })) {
-                const ClassDeclaration* unique { };
-                for (const auto& [identity, declaration] : classes_) {
-                    if (identity == prefix || identity.ends_with(
-                            "::" + std::string { prefix })) {
-                        if (unique != nullptr) {
-                            return std::nullopt;
-                        }
-                        unique = declaration;
-                    }
-                }
-                if (unique == nullptr) {
+                const auto matched = matching_classes(prefix, false);
+                if (matched.size() != 1U) {
                     return std::nullopt;
                 }
+                const auto* unique = matched.front();
                 named_class = class_declaration_identity(*unique);
             }
         }
@@ -1621,6 +1664,20 @@ private:
         return selected;
     }
 
+    const std::unordered_map<std::string, const TypeDefinition*>&
+    type_by_identity() const
+    {
+        if (!type_by_identity_) {
+            type_by_identity_.emplace();
+            for (const auto& type : hir_.types()) {
+                type_by_identity_->emplace(
+                    declaration_identity(type.declaration) + '\0' + type.name,
+                    &type);
+            }
+        }
+        return *type_by_identity_;
+    }
+
     std::optional<TypeId> typedef_by_spelling(
         const std::string_view spelling, const std::string_view owner) const
     {
@@ -1654,13 +1711,14 @@ private:
             }
             prefix.resize(cut);
             const auto wanted = prefix + "::" + std::string { name };
-            const auto found = std::ranges::find_if(candidates,
-                [&](const TypeDefinition* definition) {
-                    return declaration_identity(definition->declaration)
-                        == wanted;
-                });
-            if (found != candidates.end()) {
-                return (*found)->id;
+            // The first candidate (table order) of that identity: the
+            // lazily built map keeps the first type per (identity, name).
+            const auto found = type_by_identity().find(
+                wanted + '\0' + std::string { name });
+            if (found != type_by_identity().end()
+                && (separator == std::string_view::npos
+                    || wanted.ends_with("::" + std::string { spelling }))) {
+                return found->second->id;
             }
         }
         return std::nullopt;
@@ -2241,16 +2299,11 @@ private:
                               + "::" + expression->text)
                         : nullptr;
                     if (named_class == nullptr) {
-                        for (const auto& [candidate_identity, candidate] :
-                            classes_) {
-                            if (candidate->name != expression->text) {
-                                continue;
-                            }
-                            if (named_class != nullptr) {
-                                named_class = nullptr;
-                                break;
-                            }
-                            named_class = candidate;
+                        if (const auto named
+                            = classes_by_name_.find(expression->text);
+                            named != classes_by_name_.end()
+                            && named->second.size() == 1U) {
+                            named_class = named->second.front();
                         }
                     }
                     if (named_class != nullptr) {
@@ -2849,16 +2902,9 @@ private:
     const ClassConstraint* constraint_for(
         const std::string_view identity) const
     {
-        for (const auto& [class_identity, declaration] : classes_) {
-            (void)class_identity;
-            const auto found = std::ranges::find(
-                declaration->constraints, identity,
-                &ClassConstraint::canonical_identity);
-            if (found != declaration->constraints.end()) {
-                return &*found;
-            }
-        }
-        return nullptr;
+        const auto found = constraints_by_identity_.find(identity);
+        return found == constraints_by_identity_.end() ? nullptr
+                                                       : found->second;
     }
 
     bool constraint_expression_resolves(
@@ -2872,15 +2918,8 @@ private:
                 // A path through class-handle properties (`h.m`, IEEE
                 // 1800-2017 18.5.9) names one property per component.
                 const auto property_exists = [&](const std::string_view identity) {
-                    return std::ranges::any_of(
-                        hir_.classes(), [&](const ClassDeclaration& declaration) {
-                            return std::ranges::any_of(
-                                declaration.properties,
-                                [&](const ClassProperty& property) {
-                                    return property.canonical_identity
-                                        == identity;
-                                });
-                        });
+                    return property_identities_.contains(
+                        std::string { identity });
                 };
                 // A component without a scope is a member of the structure
                 // its predecessor names (`s.m`, IEEE 1800-2017 7.2).
@@ -2905,15 +2944,8 @@ private:
                 }
             }
             if (binding.kind == ConstraintReferenceKind::method) {
-                const auto found = std::ranges::any_of(
-                    hir_.classes(), [&](const ClassDeclaration& declaration) {
-                        return std::ranges::any_of(
-                            declaration.methods,
-                            [&](const ClassMethod& method) {
-                                return method.canonical_identity
-                                    == binding.canonical_identity;
-                            });
-                    });
+                const auto found = method_identities_.contains(
+                    binding.canonical_identity);
                 if (!found) {
                     return false;
                 }
@@ -3304,6 +3336,16 @@ private:
     const Model& semantics_;
     const Hir& hir_;
     std::map<std::string, const ClassDeclaration*, std::less<>> classes_;
+    // Classes by name / by every `::` suffix of the identity (identity
+    // order); built once in the constructor.
+    std::unordered_map<std::string_view, std::vector<const ClassDeclaration*>>
+        classes_by_name_;
+    std::unordered_map<std::string_view, std::vector<const ClassDeclaration*>>
+        class_suffixes_;
+    // The first type per declaration identity + '\0' + name, built on use.
+    mutable std::optional<
+        std::unordered_map<std::string, const TypeDefinition*>>
+        type_by_identity_;
     std::map<DeclarationId, const Declaration*> declarations_;
     std::map<TypeId, const TypeDefinition*> types_;
     std::set<TypeId> type_parameter_types_;
@@ -3326,6 +3368,12 @@ private:
     // properties and methods, over every class.
     std::unordered_set<std::string> type_parameter_names_;
     std::unordered_set<std::string> class_member_identities_;
+    // Canonical identities of the properties / methods of every class, and
+    // the first class (in identity order) declaring each constraint.
+    std::unordered_set<std::string> property_identities_;
+    std::unordered_set<std::string> method_identities_;
+    std::unordered_map<std::string_view, const ClassConstraint*>
+        constraints_by_identity_;
     std::map<DeclarationId, std::vector<std::string>> generate_iterators_;
     std::map<std::string, std::vector<std::string>, std::less<>>
         instance_iterators_;
@@ -3738,14 +3786,10 @@ std::vector<ClassInstanceActual> class_instance_actuals(
         return values;
     }
     const auto& design = unit.design();
+    // Any class of the design declaring the parameter (BD2 E1 R1b: the
+    // hub's class-parameter index, exactly the old any-class walk).
     const auto class_parameter = [&](const DeclarationId id) {
-        return std::ranges::any_of(design.systemverilog_hir.classes(),
-            [&](const ClassDeclaration& candidate) {
-                return std::ranges::any_of(candidate.parameters,
-                    [&](const ClassParameter& parameter) {
-                        return parameter.declaration == id;
-                    });
-            });
+        return design.systemverilog_class_parameter(id).has_value();
     };
     // Whether the expression reads a parameter of the instance. Each
     // expression is visited once, so the walk ends on any finite graph.

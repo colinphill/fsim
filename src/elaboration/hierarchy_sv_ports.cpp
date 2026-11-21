@@ -571,14 +571,10 @@ bool HierarchyBuilder::bind_compiled_systemverilog_ports(
                 }
                 const auto actual_object = package_object
                     ? *package_object : actual->second;
-                const auto actual_info = std::ranges::find_if(
-                    design_.container_object_info_.rbegin(),
-                    design_.container_object_info_.rend(),
-                    [&](const ContainerObjectInfo& candidate) {
-                        return candidate.id == actual_object;
-                    });
-                if (actual_info
-                    == design_.container_object_info_.rend()) {
+                // BD2 E1 R2: object ids are info-table positions.
+                const auto* const actual_info
+                    = container_object_info_for(actual_object);
+                if (actual_info == nullptr) {
                     report(
                         "FSIM-ELAB-SVPORT-006",
                         "container connection object '" + actual_name
@@ -1423,14 +1419,10 @@ bool HierarchyBuilder::bind_compiled_systemverilog_ports(
             const auto actual_container
                 = working_containers.find(actual_name);
             if (actual_container != working_containers.end()) {
-                const auto actual_info = std::ranges::find_if(
-                    design_.container_object_info_.rbegin(),
-                    design_.container_object_info_.rend(),
-                    [&](const ContainerObjectInfo& candidate) {
-                        return candidate.id == actual_container->second;
-                    });
-                if (actual_info
-                        == design_.container_object_info_.rend()
+                // BD2 E1 R2: object ids are info-table positions.
+                const auto* const actual_info
+                    = container_object_info_for(actual_container->second);
+                if (actual_info == nullptr
                     || actual_container->second
                         >= design_.container_objects_.size()) {
                     report(

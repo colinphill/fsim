@@ -401,14 +401,13 @@ void SystemVerilogHirBuilder::apply_named_type_dimensions(
 [[nodiscard]] sv::Declaration& SystemVerilogHirBuilder::declaration(
     const semantic::DeclarationId id)
 {
-    const auto found = std::ranges::find_if(
-        hir_.mutable_declarations(), [&](const sv::Declaration& declaration) {
-            return declaration.id == id;
-        });
-    if (found == hir_.mutable_declarations().end()) {
+    // BD2 E1 R2: the indexed find (first record with the id).
+    const auto* found = hir_.find_declaration(id);
+    if (found == nullptr) {
         throw std::logic_error { "missing SystemVerilog HIR declaration" };
     }
-    return *found;
+    return hir_.mutable_declarations()[static_cast<std::size_t>(
+        found - hir_.declarations().data())];
 }
 
 [[nodiscard]] semantic::TypeId SystemVerilogHirBuilder::ensure_type(
@@ -1552,24 +1551,29 @@ template <typename Input>
 [[nodiscard]] semantic::ScopeId SystemVerilogHirBuilder::coverage_scope(
     const std::string_view owner_identity) const
 {
-    const auto unit = std::ranges::find_if(
-        hir_.units(), [&](const sv::Unit& candidate_unit) {
-            const auto library = candidate_unit.library.empty()
-                ? std::string_view { "work" }
-                : std::string_view { candidate_unit.library };
-            return owner_identity
-                == std::string { library } + "." + candidate_unit.name;
-        });
-    if (unit != hir_.units().end())
-        return unit->scope;
-    const auto declaration = std::ranges::find_if(
-        hir_.classes(), [&](const sv::ClassDeclaration& candidate) {
-            return owner_identity == candidate.canonical_identity
-                || owner_identity.ends_with(
-                    "." + candidate.canonical_identity);
-        });
-    if (declaration != hir_.classes().end())
-        return declaration->scope;
+    // BD2 E1 R2: the first unit whose `library.name` is the identity, from
+    // the HIR unit index.
+    if (const auto unit
+        = model_symbols_.hir_unit_by_qualified_name(owner_identity, true);
+        unit != SystemVerilogModelSymbols::npos)
+        return hir_.units()[unit].scope;
+    // The first class whose canonical identity is the owner identity or a
+    // dotted suffix of it: the earliest position among the first class of
+    // each such candidate identity.
+    std::size_t first_class = SystemVerilogModelSymbols::npos;
+    const auto consider = [&](const std::string_view identity) {
+        const auto position = model_symbols_.hir_class_by_identity(identity);
+        if (position < first_class) {
+            first_class = position;
+        }
+    };
+    consider(owner_identity);
+    for (auto dot = owner_identity.find('.'); dot != std::string_view::npos;
+        dot = owner_identity.find('.', dot + 1U)) {
+        consider(owner_identity.substr(dot + 1U));
+    }
+    if (first_class != SystemVerilogModelSymbols::npos)
+        return hir_.classes()[first_class].scope;
     throw std::logic_error {
         "SystemVerilog coverage record has no semantic owner scope"
     };

@@ -46,7 +46,7 @@ namespace fsim::app {
             const auto& specialization = class_specialization(
                 class_heap.object(handle).specialization_identity);
             if (is_systemverilog_uvm_type(
-                    built.compiled_systemverilog_class_specializations,
+                    run_lookup().uvm,
                     specialization, support::UvmRole::port_base)) {
                 UvmBaseConstruction state;
                 construct_uvm_base(specialization, handle, actuals,
@@ -63,10 +63,10 @@ namespace fsim::app {
                 class_heap.object(handle).specialization_identity);
             UvmBaseConstruction state;
             state.component = is_systemverilog_uvm_type(
-                    built.compiled_systemverilog_class_specializations,
+                    run_lookup().uvm,
                     specialization, support::UvmRole::component)
                 && !is_systemverilog_uvm_type(
-                    built.compiled_systemverilog_class_specializations,
+                    run_lookup().uvm,
                     specialization, support::UvmRole::root);
             try {
                 construct_uvm_base(specialization, handle, actuals,
@@ -285,7 +285,7 @@ namespace fsim::app {
         return runtime::PackedLogic4::from_aval_bval(1, 0, 0);
     }
     if (auto factory_result = invoke_systemverilog_uvm_factory_method(
-            built.compiled_systemverilog_class_specializations,
+            run_lookup().uvm,
             class_heap, uvm_factory, handle, canonical_identity, actuals)) {
         return std::move(*factory_result);
     }
@@ -704,7 +704,7 @@ Simulation::Impl::invoke_source_static_function(
             if (owner != uvm_tlm_owners.end()
                 && (uvm_tlm_implementations.contains(current)
                     || is_systemverilog_uvm_type(
-                        built.compiled_systemverilog_class_specializations,
+                        run_lookup().uvm,
                         class_specialization(
                             class_heap.object(current).specialization_identity),
                         support::UvmRole::analysis_imp))) {

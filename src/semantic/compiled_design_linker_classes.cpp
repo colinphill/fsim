@@ -310,8 +310,37 @@ void append_scoped_class_references(const CompiledDesign& design,
 
 } // namespace
 
+namespace {
+
+std::optional<UnitId> class_owner(const CompiledDesign& design,
+    const sv::ClassDeclaration& declaration, const FirstUnitByFile& by_file);
+
+} // namespace
+
+FirstUnitByFile first_units_by_file(const CompiledDesign& design)
+{
+    FirstUnitByFile units;
+    const auto& spans = design.semantics.source_spans();
+    for (const auto& item : design.systemverilog_hir.units()) {
+        if (item.source.valid() && item.source.value() < spans.size()) {
+            units.try_emplace(spans[item.source.value()].file.value(), item.id);
+        }
+    }
+    return units;
+}
+
 std::optional<UnitId> compiled_class_owner(
-    const CompiledDesign& design, const sv::ClassDeclaration& declaration)
+    const CompiledDesign& design,
+    const sv::ClassDeclaration& declaration,
+    const FirstUnitByFile& units_by_file)
+{
+    return class_owner(design, declaration, units_by_file);
+}
+
+namespace {
+
+std::optional<UnitId> class_owner(const CompiledDesign& design,
+    const sv::ClassDeclaration& declaration, const FirstUnitByFile& by_file)
 {
     if (declaration.scope.valid()
         && declaration.scope.value() < design.semantics.scopes().size()) {
@@ -340,17 +369,12 @@ std::optional<UnitId> compiled_class_owner(
     }
     const auto file
         = design.semantics.source_spans()[declaration.source.value()].file;
-    const auto unit = std::ranges::find_if(
-        design.systemverilog_hir.units(), [&](const sv::Unit& item) {
-            return item.source.valid()
-                && item.source.value() < design.semantics.source_spans().size()
-                && design.semantics.source_spans()[item.source.value()].file
-                    == file;
-        });
-    return unit == design.systemverilog_hir.units().end()
-        ? std::nullopt
-        : std::optional<UnitId> { unit->id };
+    const auto found = by_file.find(file.value());
+    return found == by_file.end() ? std::nullopt
+                                  : std::optional<UnitId> { found->second };
 }
+
+} // namespace
 
 void append_compiled_class_references(
     const CompiledDesign& design,
@@ -386,9 +410,10 @@ void append_compiled_class_references(
             types_by_declaration.try_emplace(type.declaration.value(), &type);
         }
     }
+    const auto units_by_file = first_units_by_file(design);
     for (const auto& declaration : design.systemverilog_hir.classes()) {
-        const auto selected_owner = compiled_class_owner(
-            design, declaration);
+        const auto selected_owner = class_owner(
+            design, declaration, units_by_file);
         if (!selected_owner) {
             continue;
         }

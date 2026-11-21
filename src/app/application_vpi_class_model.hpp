@@ -320,6 +320,17 @@ private:
     std::span<const semantic::sv::ClassSpecialization> specializations_;
     Hooks hooks_;
     std::unordered_map<std::string, std::size_t> identities_;
+    // Gate BD2 E1: the first property / method of each canonical identity,
+    // the first method of each declaration (class position, member position),
+    // and the classes directly derived from each base identity (table order).
+    std::unordered_map<std::string_view, std::pair<std::size_t, std::size_t>>
+        property_by_identity_;
+    std::unordered_map<std::string_view, std::pair<std::size_t, std::size_t>>
+        method_by_identity_;
+    std::unordered_map<std::uint32_t, std::pair<std::size_t, std::size_t>>
+        method_by_declaration_;
+    std::unordered_map<std::string_view, std::vector<std::size_t>>
+        derived_classes_;
     // The specializations of each declaration, and each by its identity.
     std::unordered_map<std::string, std::vector<std::size_t>> specialized_;
     std::unordered_map<std::string, std::size_t> specialization_index_;

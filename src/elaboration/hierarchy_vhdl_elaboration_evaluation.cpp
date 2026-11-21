@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <exception>
 #include <stdexcept>
@@ -209,23 +210,6 @@ std::optional<SignalId> HierarchyBuilder::run_compiled_vhdl_elaboration_program(
     // signals follow.
     const auto named_signals = sources.size();
     const auto named_sequence = sequence.size();
-    for (const auto& object : design_.container_objects_) {
-        auto change_signal = object.change_signal;
-        compact = compact && (!change_signal || rename(*change_signal));
-    }
-    auto result_image = result;
-    compact = compact && (!result_image || rename(*result_image));
-    // A value-only program whose result is a signal it names, reading no
-    // shared variable, is looked up among the programs already run.
-    const bool memoize = value != nullptr && compact && result_image
-        && *result_image < named_signals
-        && elaboration_program_memoizable(compacted)
-        && std::ranges::none_of(
-            std::span { sources }.first(named_signals),
-            [&](const SignalId signal) {
-                return vhdl_unprotected_shared_signals_.contains(signal);
-            });
-    sequence.resize(named_sequence);
     const auto memo_key = std::tuple { compacted.operations.size(),
         named_signals, compacted.register_count };
     const auto same_inputs
@@ -240,18 +224,36 @@ std::optional<SignalId> HierarchyBuilder::run_compiled_vhdl_elaboration_program(
               }
               return true;
           };
-    std::vector<runtime::simir::Signal> signals;
-    if (compact) {
-        signals.reserve(sources.size());
-        for (const auto source : sources) {
-            signals.push_back(design_.signals_[source]);
+    // BD2 E1 R2d: the memo decision needs nothing the container walk below
+    // computes except whether every change signal is a valid signal (the
+    // walk's only effect on `compact`), which the design keeps as a maximum.
+    // A result that is already named has its final image now (later renames
+    // only add images numbered from named_signals up). A hit therefore
+    // returns before the walk, whose renames would only append unnamed
+    // sources after the named ones.
+    const bool named_result = result && *result < design_.signals_.size()
+        && images.contains(*result);
+    const bool memoize_early = value != nullptr && compact && named_result
+        && design_.container_change_signals_below(design_.signals_.size())
+        && elaboration_program_memoizable(compacted)
+        && std::ranges::none_of(
+            std::span { sources }.first(named_signals),
+            [&](const SignalId signal) {
+                return vhdl_unprotected_shared_signals_.contains(signal);
+            });
+    if (memoize_early) {
+        // Operations name only the first named_signals signals, so those are
+        // the signals a structural comparison can index.
+        std::vector<runtime::simir::Signal> named;
+        named.reserve(named_signals);
+        for (std::size_t index = 0; index < named_signals; ++index) {
+            named.push_back(design_.signals_[sources[index]]);
         }
-    }
-    if (memoize) {
+        const auto named_result_image = images.at(*result);
         if (const auto bucket = vhdl_elaboration_program_memo_.find(memo_key);
             bucket != vhdl_elaboration_program_memo_.end()) {
             for (const auto& entry : bucket->second) {
-                if (entry.result != *result_image
+                if (entry.result != named_result_image
                     || entry.signal_sequence != sequence
                     || !same_inputs(entry)) {
                     continue;
@@ -260,16 +262,55 @@ std::optional<SignalId> HierarchyBuilder::run_compiled_vhdl_elaboration_program(
                 // same signals.
                 auto candidate = compacted;
                 if (runtime::simir::share_process_operations(
-                        entry.program, candidate, signals)) {
+                        entry.program, candidate, named)) {
                     if (entry.failure) {
                         trace_evaluation("memo", "an earlier run's failure");
                         throw std::runtime_error { *entry.failure };
                     }
                     trace_evaluation("memo", "an earlier run's value");
                     *value = entry.value;
-                    return result_image;
+                    return named_result_image;
                 }
             }
+        }
+    }
+    // No memo hit: the signals the container objects' change signals name
+    // follow the named ones, then the result.
+    for (const auto& object : design_.container_objects_) {
+        auto change_signal = object.change_signal;
+        compact = compact && (!change_signal || rename(*change_signal));
+    }
+    auto result_image = result;
+    compact = compact && (!result_image || rename(*result_image));
+    // A value-only program whose result is a signal it names, reading no
+    // shared variable, is kept among the programs already run.
+    const bool memoize = value != nullptr && compact && result_image
+        && *result_image < named_signals
+        && elaboration_program_memoizable(compacted)
+        && std::ranges::none_of(
+            std::span { sources }.first(named_signals),
+            [&](const SignalId signal) {
+                return vhdl_unprotected_shared_signals_.contains(signal);
+            });
+    if (memoize != memoize_early) {
+        static const bool verify = [] {
+            const char* verify_value
+                = std::getenv("FSIM_VERIFY_LOOKUP_INDEXES");
+            return verify_value != nullptr && verify_value[0] == '1';
+        }();
+        if (verify) {
+            std::fprintf(stderr,
+                "FSIM_VERIFY_LOOKUP_INDEXES: elaboration program memo "
+                "decision disagrees with the walk\n");
+            std::abort();
+        }
+    }
+    sequence.resize(named_sequence);
+    std::vector<runtime::simir::Signal> signals;
+    if (compact) {
+        signals.reserve(sources.size());
+        for (const auto source : sources) {
+            signals.push_back(design_.signals_[source]);
         }
     }
     std::optional<VhdlElaborationProgramMemo> memo_entry;
@@ -400,6 +441,9 @@ void HierarchyBuilder::keep_compiled_vhdl_elaboration_state(
     // Elaboration calls a function once for each evaluation; the state an
     // impure function leaves in a shared variable is seen by later
     // elaboration and by simulation (IEEE 1076-2008 14.4.2.1, 14.4.2.3).
+    // BD2 E1 R2c: PASS. This runs after an elaboration program ran, and every
+    // run copies all container objects (and string objects) into the
+    // interpreter, which is at least as large as this registry.
     for (const auto& object : design_.vhdl_protected_object_info_) {
         for (const auto& member : object.members) {
             if (member.storage < design_.container_objects_.size()) {

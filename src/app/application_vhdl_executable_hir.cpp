@@ -19,6 +19,9 @@ class VhdlExecutableBuilder final {
       : model_(model), hir_(hir) {}
 
   void add_design(const frontend::ParsedDesign& parsed) {
+    // BD2 E1 R2: the HIR units are complete here and fill_unit appends none:
+    // unit id -> first position, once.
+    catch_up_units();
     for (std::size_t index = 0; index < parsed.units.size(); ++index) {
       const auto& input = parsed.units[index];
       if (input.language != frontend::Language::Vhdl2008) {
@@ -26,14 +29,11 @@ class VhdlExecutableBuilder final {
       }
       const auto unit_id = semantic::UnitId::from_index(
           static_cast<std::uint32_t>(index));
-      const auto found = std::ranges::find_if(
-          hir_.mutable_units(), [&](const vh::Unit& unit) {
-            return unit.id == unit_id;
-          });
-      if (found == hir_.mutable_units().end()) {
+      const auto position = unit_position(unit_id);
+      if (!position) {
         throw std::logic_error{"missing VHDL HIR unit"};
       }
-      fill_unit(input, *found);
+      fill_unit(input, hir_.mutable_units()[*position]);
     }
     rebuild_overload_sets();
     resolve_expression_names();
@@ -67,18 +67,19 @@ class VhdlExecutableBuilder final {
       const std::string_view spelling,
       const frontend::SourceSpan& span,
       const semantic::ScopeId scope) {
-      vh::Name result { std::string { spelling },
-          support::canonical_vhdl_spelling(std::string { spelling }),
-          source(span), std::nullopt, { } };
+      vh::Name result;
+      result.spelling = std::string { spelling };
+      result.canonical = support::canonical_vhdl_spelling(std::string { spelling });
+      result.source = source(span);
       auto visible_scope = std::optional<semantic::ScopeId> { scope };
+      // BD2 E1 R2: (scope, canonical name) -> first overload set; the sets
+      // are fixed until rebuild_overload_sets.
+      catch_up_overload_sets();
       while (visible_scope) {
-          const auto found = std::ranges::find_if(
-              hir_.overload_sets(), [&](const vh::OverloadSet& overload) {
-                  return overload.scope == *visible_scope
-                      && overload.canonical_name == result.canonical;
-              });
-          if (found != hir_.overload_sets().end()) {
-              result.overloads = found->declarations;
+          const auto found = overload_by_key_.find(
+              Key { visible_scope->value(), 0U, 0U, result.canonical });
+          if (found != overload_by_key_.end()) {
+              result.overloads = hir_.overload_sets()[found->second].declarations;
               if (result.overloads.size() == 1) {
                   result.selected = result.overloads.front();
               }
@@ -394,15 +395,15 @@ class VhdlExecutableBuilder final {
     }
     semantic::TypeId target;
     auto visible_scope = std::optional<semantic::ScopeId>{scope};
+    // BD2 E1 R2: the first model type of (scope, canonical name), from the
+    // local type map.
+    catch_up_types();
+    const auto canonical_spelling = support::canonical_vhdl_spelling(spelling);
     while (visible_scope && !target.valid()) {
-      const auto found = std::ranges::find_if(
-          model_.types(), [&](const semantic::Type& type) {
-            return type.scope == *visible_scope
-                && support::canonical_vhdl_spelling(type.name)
-                    == support::canonical_vhdl_spelling(spelling);
-          });
-      if (found != model_.types().end()) {
-        target = found->id;
+      if (const auto found = types_by_scope_name_.find(
+              Key { visible_scope->value(), 0U, 0U, canonical_spelling });
+          found != types_by_scope_name_.end()) {
+        target = model_.types()[found->second.front()].id;
       }
       visible_scope = parent_scope(*visible_scope);
     }
@@ -411,10 +412,10 @@ class VhdlExecutableBuilder final {
       const auto member = std::string_view {spelling}.substr(separator + 1U);
       const auto package_type = [&](std::string_view package_name) {
         auto library = std::string_view {"work"};
-        if (const auto owner = std::ranges::find(
-                hir_.units(), scope_unit(scope), &vh::Unit::id);
-            owner != hir_.units().end() && !owner->library.empty()) {
-          library = owner->library;
+        catch_up_units();
+        if (const auto owner = unit_position(scope_unit(scope));
+            owner && !hir_.units()[*owner].library.empty()) {
+          library = hir_.units()[*owner].library;
         }
         if (const auto selected_separator = package_name.rfind('.');
             selected_separator != std::string_view::npos) {
@@ -425,7 +426,18 @@ class VhdlExecutableBuilder final {
           return value.empty() ? std::string_view {"work"} : value;
         };
         semantic::TypeId selected;
-        for (const auto& unit : hir_.units()) {
+        const auto package_canonical = support::canonical_vhdl_spelling(
+            std::string { package_name });
+        const auto member_canonical = support::canonical_vhdl_spelling(
+            std::string { member });
+        // The units named like the package (local name map), then the old
+        // predicate.
+        const auto named_units = units_by_name_.find(package_canonical);
+        const Positions no_positions;
+        for (const auto unit_index : named_units == units_by_name_.end()
+                 ? no_positions
+                 : named_units->second) {
+            const auto& unit = hir_.units()[unit_index];
             if (unit.kind != vh::UnitKind::package || !unit.primary_name.empty()
                 || support::canonical_vhdl_spelling(unit.name)
                     != support::canonical_vhdl_spelling(
@@ -436,12 +448,13 @@ class VhdlExecutableBuilder final {
                         std::string { normalized_library(library) })) {
                 continue;
             }
-          for (const auto& type : model_.types()) {
-            if (type.scope != unit.scope
-                || support::canonical_vhdl_spelling(type.name)
-                    != support::canonical_vhdl_spelling(std::string {member})) {
-              continue;
-            }
+          const auto scoped_types = types_by_scope_name_.find(
+              Key { unit.scope.value(), 0U, 0U, member_canonical });
+          if (scoped_types == types_by_scope_name_.end()) {
+            continue;
+          }
+          for (const auto type_index : scoped_types->second) {
+            const auto& type = model_.types()[type_index];
             if (selected.valid() && selected != type.id) {
               return semantic::TypeId { };
             }
@@ -457,13 +470,21 @@ class VhdlExecutableBuilder final {
       while (visible_scope && !target.valid()) {
         std::optional<semantic::TypeId> selected;
         bool ambiguous { };
-        for (const auto& declaration : hir_.declarations()) {
-          if (declaration.scope != *visible_scope
-              || (declaration.form != vh::DeclarationForm::package_instance
+        // The declarations of this scope named like the qualifier (local
+        // (scope, name) map), then the old predicate.
+        catch_up_declarations();
+        const auto scoped_declarations = declarations_by_scope_name_.find(
+            Key { visible_scope->value(), 0U, 0U,
+                support::canonical_vhdl_spelling(std::string {qualifier}) });
+        const Positions no_declarations;
+        for (const auto declaration_index
+             : scoped_declarations == declarations_by_scope_name_.end()
+                 ? no_declarations
+                 : scoped_declarations->second) {
+          const auto& declaration = hir_.declarations()[declaration_index];
+          if ((declaration.form != vh::DeclarationForm::package_instance
                   && declaration.form
                       != vh::DeclarationForm::generic_package)
-              || support::canonical_vhdl_spelling(declaration.name)
-                  != support::canonical_vhdl_spelling(std::string {qualifier})
               || !declaration.package) {
             continue;
           }
@@ -585,10 +606,10 @@ class VhdlExecutableBuilder final {
     subtype.written_type_mark = std::move(integer_mark);
     subtype.domain = vh::ValueDomain::integer;
     subtype.signed_value = true;
-    const auto owner = std::ranges::find(
-        hir_.units(), scope_unit(scope), &vh::Unit::id);
-    const auto integer_width = owner != hir_.units().end()
-            && owner->standard == "vhdl-2019"
+    catch_up_units();
+    const auto owner = unit_position(scope_unit(scope));
+    const auto integer_width = owner
+            && hir_.units()[*owner].standard == "vhdl-2019"
         ? 64U
         : 32U;
     subtype.executable_width = integer_width;
@@ -635,14 +656,15 @@ class VhdlExecutableBuilder final {
     if (declares_loop_parameter) {
       // The region builder already created the loop region of a loop that
       // contains a block statement.
-      const auto existing = std::ranges::find_if(
-          model_.scopes(), [&](const semantic::Scope& candidate) {
-            return candidate.parent == enclosing_scope
-                && candidate.role == semantic::ScopeRole::loop_parameters
-                && candidate.source == statement_source;
-          });
-      child_scope = existing != model_.scopes().end()
-          ? existing->id
+      // BD2 E1 R2: the first scope of (parent, source, role) from the local
+      // scope map (model scopes only grow).
+      catch_up_scopes();
+      const auto existing = scope_by_key_.find(Key {
+          enclosing_scope.value(), statement_source.value(),
+          static_cast<std::uint32_t>(semantic::ScopeRole::loop_parameters),
+          std::string { } });
+      child_scope = existing != scope_by_key_.end()
+          ? model_.scopes()[existing->second].id
           : model_.add_scope(
                 scope_unit(enclosing_scope),
                 enclosing_scope,
@@ -659,23 +681,26 @@ class VhdlExecutableBuilder final {
     } else if (input.kind == frontend::StatementKind::Block) {
       // The region builder created the block's scope; an unlabeled one has
       // no name to find it by.
-      const auto found_scope = std::ranges::find_if(
-          model_.scopes(), [&](const semantic::Scope& candidate) {
-            return candidate.parent == enclosing_scope
-                && (input.label.empty()
-                        ? candidate.role == semantic::ScopeRole::unnamed_block
-                        : candidate.role == semantic::ScopeRole::named
-                            && candidate.name == input.label)
-                && candidate.source == statement_source;
-          });
-      if (found_scope == model_.scopes().end()) {
+      catch_up_scopes();
+      const auto found_scope = scope_by_key_.find(Key {
+          enclosing_scope.value(), statement_source.value(),
+          static_cast<std::uint32_t>(input.label.empty()
+                  ? semantic::ScopeRole::unnamed_block
+                  : semantic::ScopeRole::named),
+          input.label });
+      if (found_scope == scope_by_key_.end()) {
         throw std::logic_error{"missing VHDL sequential block scope"};
       }
-      child_scope = found_scope->id;
+      child_scope = model_.scopes()[found_scope->second].id;
       output.nested_scope = child_scope;
-      for (const auto& declaration : hir_.declarations()) {
-        if (declaration.scope == child_scope) {
-          output.declarations.push_back(declaration.id);
+      // The declarations of the block's scope, in table order.
+      catch_up_declarations();
+      if (const auto in_scope = declarations_by_scope_.find(
+              child_scope.value());
+          in_scope != declarations_by_scope_.end()) {
+        for (const auto declaration_index : in_scope->second) {
+          output.declarations.push_back(
+              hir_.declarations()[declaration_index].id);
         }
       }
     }
@@ -815,14 +840,14 @@ class VhdlExecutableBuilder final {
   }
 
   [[nodiscard]] vh::Process& process(const semantic::ProcessId id) {
-    const auto found = std::ranges::find_if(
-        hir_.mutable_processes(), [&](const vh::Process& process) {
-          return process.id == id;
-        });
-    if (found == hir_.mutable_processes().end()) {
+    // BD2 E1 R2: the indexed find (first record with the id), then the same
+    // record through the mutable table.
+    const auto* found = hir_.find_process(id);
+    if (found == nullptr) {
       throw std::logic_error{"missing VHDL HIR process"};
     }
-    return *found;
+    return hir_.mutable_processes()[static_cast<std::size_t>(
+        found - hir_.processes().data())];
   }
 
   void fill_process(
@@ -850,17 +875,23 @@ class VhdlExecutableBuilder final {
       const semantic::ScopeId scope,
       const vh::DeclarationForm form) {
     const auto callable_source = source(span);
-    const auto found = std::ranges::find_if(
-        hir_.mutable_declarations(), [&](const vh::Declaration& declaration) {
-            return declaration.scope == scope && declaration.form == form
-                && declaration.source == callable_source
-                && support::canonical_vhdl_spelling(declaration.name)
-                == support::canonical_vhdl_spelling(
-                    std::string { callable_name });
-        });
-    return found == hir_.mutable_declarations().end()
-        ? nullptr
-        : &*found;
+    // BD2 E1 R2: the declarations of (scope, canonical name) in table order
+    // from the local map, then the old form and source filter.
+    catch_up_declarations();
+    const auto named = declarations_by_scope_name_.find(Key {
+        scope.value(), 0U, 0U,
+        support::canonical_vhdl_spelling(std::string { callable_name }) });
+    if (named == declarations_by_scope_name_.end()) {
+      return nullptr;
+    }
+    for (const auto declaration_index : named->second) {
+      const auto& declaration = hir_.declarations()[declaration_index];
+      if (declaration.form == form
+          && declaration.source == callable_source) {
+        return &hir_.mutable_declarations()[declaration_index];
+      }
+    }
+    return nullptr;
   }
 
   void fill_callable_bodies(
@@ -881,11 +912,10 @@ class VhdlExecutableBuilder final {
         statements.push_back(statement(
             item, callable_scope, callable_origin));
       }
-      const auto refreshed = std::ranges::find_if(
-          hir_.mutable_declarations(), [&](const vh::Declaration& candidate) {
-            return candidate.id == id;
-          });
-      refreshed->statements = std::move(statements);
+      const auto* refreshed_found = hir_.find_declaration(id);
+      hir_.mutable_declarations()[static_cast<std::size_t>(
+          refreshed_found - hir_.declarations().data())]
+          .statements = std::move(statements);
       fill_callable_bodies(
           input.functions, input.procedures, callable_scope);
       fill_protected_types(input.type_aliases, callable_scope);
@@ -904,11 +934,10 @@ class VhdlExecutableBuilder final {
         statements.push_back(statement(
             item, callable_scope, callable_origin));
       }
-      const auto refreshed = std::ranges::find_if(
-          hir_.mutable_declarations(), [&](const vh::Declaration& candidate) {
-            return candidate.id == id;
-          });
-      refreshed->statements = std::move(statements);
+      const auto* refreshed_found = hir_.find_declaration(id);
+      hir_.mutable_declarations()[static_cast<std::size_t>(
+          refreshed_found - hir_.declarations().data())]
+          .statements = std::move(statements);
       fill_callable_bodies(
           input.functions, input.procedures, callable_scope);
       fill_protected_types(input.type_aliases, callable_scope);
@@ -923,15 +952,22 @@ class VhdlExecutableBuilder final {
         continue;
       }
       const auto input_source = source(input.span);
-      const auto found = std::ranges::find_if(
-          hir_.declarations(), [&](const vh::Declaration& declaration) {
-            return declaration.scope == scope
-                && declaration.form == vh::DeclarationForm::type
-                && declaration.source == input_source
-                && support::canonical_vhdl_spelling(declaration.name)
-                    == support::canonical_vhdl_spelling(input.name);
-          });
-      if (found == hir_.declarations().end() || !found->nested_scope) {
+      catch_up_declarations();
+      const vh::Declaration* found { };
+      if (const auto named = declarations_by_scope_name_.find(Key {
+              scope.value(), 0U, 0U,
+              support::canonical_vhdl_spelling(input.name) });
+          named != declarations_by_scope_name_.end()) {
+        for (const auto declaration_index : named->second) {
+          const auto& declaration = hir_.declarations()[declaration_index];
+          if (declaration.form == vh::DeclarationForm::type
+              && declaration.source == input_source) {
+            found = &declaration;
+            break;
+          }
+        }
+      }
+      if (found == nullptr || !found->nested_scope) {
         continue;
       }
       fill_callable_bodies(
@@ -1023,17 +1059,10 @@ class VhdlExecutableBuilder final {
       // The block's implicit GUARD, by its place among the declarations.
       const auto guard = vh::block_guard_declaration(output,
           [&](const semantic::DeclarationId id) -> const vh::Declaration* {
-            const auto found = std::ranges::find_if(hir_.declarations(),
-                [&](const vh::Declaration& declaration) {
-                  return declaration.id == id;
-                });
-            return found != hir_.declarations().end() ? &*found : nullptr;
+            return hir_.find_declaration(id);
           });
-      const auto record = std::ranges::find_if(hir_.statements(),
-          [&](const vh::Statement& candidate) {
-            return candidate.id == driver_id;
-          });
-      if (guard && record != hir_.statements().end() && record->target) {
+      const auto* record = hir_.find_statement(driver_id);
+      if (guard && record != nullptr && record->target) {
         implicit_guard_targets_.emplace_back(*record->target, *guard);
       }
     }
@@ -1088,7 +1117,128 @@ class VhdlExecutableBuilder final {
     }
   }
 
+  // BD2 E1 R2 (W5): structure-local lookup maps over the tables this builder
+  // appends to. Each is indexed lazily from the first position not yet
+  // indexed, which is exact because the keyed fields (ids, names, scopes,
+  // sources, roles, unit library/kind/names) are set before a record is
+  // appended and never rewritten here.
+  using Positions = std::vector<std::uint32_t>;
+  struct Key {
+    std::uint32_t first { };
+    std::uint32_t second { };
+    std::uint32_t third { };
+    std::string name;
+    [[nodiscard]] friend bool operator==(const Key&, const Key&) = default;
+  };
+  struct KeyHash {
+    [[nodiscard]] std::size_t operator()(const Key& key) const noexcept {
+      return std::hash<std::string>{}(key.name)
+          ^ (static_cast<std::size_t>(key.first) * 0x9e3779b97f4a7c15ULL)
+          ^ (static_cast<std::size_t>(key.second) << 17U)
+          ^ (static_cast<std::size_t>(key.third) << 31U);
+    }
+  };
+
+  void catch_up_types() {
+    const auto& types = model_.types();
+    if (types_indexed_ > types.size()) {
+      types_indexed_ = 0U;
+      types_by_scope_name_.clear();
+    }
+    for (auto position = types_indexed_; position < types.size(); ++position) {
+      types_by_scope_name_[Key { types[position].scope.value(), 0U, 0U,
+                              support::canonical_vhdl_spelling(
+                                  types[position].name) }]
+          .push_back(static_cast<std::uint32_t>(position));
+    }
+    types_indexed_ = types.size();
+  }
+
+  void catch_up_units() {
+    const auto& units = hir_.units();
+    if (units_indexed_ > units.size()) {
+      units_indexed_ = 0U;
+      unit_by_id_.clear();
+      units_by_name_.clear();
+    }
+    for (auto position = units_indexed_; position < units.size(); ++position) {
+      unit_by_id_.try_emplace(units[position].id.value(), position);
+      units_by_name_[support::canonical_vhdl_spelling(units[position].name)]
+          .push_back(static_cast<std::uint32_t>(position));
+    }
+    units_indexed_ = units.size();
+  }
+
+  // The first HIR unit with this id.
+  [[nodiscard]] std::optional<std::size_t> unit_position(
+      const semantic::UnitId id) {
+    catch_up_units();
+    const auto found = unit_by_id_.find(id.value());
+    return found == unit_by_id_.end() ? std::nullopt
+                                      : std::optional { found->second };
+  }
+
+  void catch_up_declarations() {
+    const auto& declarations = hir_.declarations();
+    if (declarations_indexed_ > declarations.size()) {
+      declarations_indexed_ = 0U;
+      declarations_by_scope_name_.clear();
+      declarations_by_scope_.clear();
+    }
+    for (auto position = declarations_indexed_; position < declarations.size();
+        ++position) {
+      const auto& declaration = declarations[position];
+      const auto index = static_cast<std::uint32_t>(position);
+      declarations_by_scope_name_[Key { declaration.scope.value(), 0U, 0U,
+                                      support::canonical_vhdl_spelling(
+                                          declaration.name) }]
+          .push_back(index);
+      declarations_by_scope_[declaration.scope.value()].push_back(index);
+    }
+    declarations_indexed_ = declarations.size();
+  }
+
+  void catch_up_scopes() {
+    const auto& scopes = model_.scopes();
+    if (scopes_indexed_ > scopes.size()) {
+      scopes_indexed_ = 0U;
+      scope_by_key_.clear();
+    }
+    for (auto position = scopes_indexed_; position < scopes.size(); ++position) {
+      const auto& scope = scopes[position];
+      if (!scope.parent) {
+        continue;
+      }
+      // Only a named scope is looked up by its name.
+      scope_by_key_.try_emplace(
+          Key { scope.parent->value(), scope.source.value(),
+              static_cast<std::uint32_t>(scope.role),
+              scope.role == semantic::ScopeRole::named ? scope.name
+                                                       : std::string { } },
+          static_cast<std::uint32_t>(position));
+    }
+    scopes_indexed_ = scopes.size();
+  }
+
+  void catch_up_overload_sets() {
+    const auto& sets = hir_.overload_sets();
+    if (overload_sets_stale_ || overload_sets_indexed_ > sets.size()) {
+      overload_sets_indexed_ = 0U;
+      overload_by_key_.clear();
+      overload_sets_stale_ = false;
+    }
+    for (auto position = overload_sets_indexed_; position < sets.size();
+        ++position) {
+      overload_by_key_.try_emplace(
+          Key { sets[position].scope.value(), 0U, 0U,
+              sets[position].canonical_name },
+          static_cast<std::uint32_t>(position));
+    }
+    overload_sets_indexed_ = sets.size();
+  }
+
   void rebuild_overload_sets() {
+    overload_sets_stale_ = true;
     std::map<std::pair<semantic::ScopeId, std::string>,
              std::vector<semantic::DeclarationId>> groups;
     for (const auto& declaration : hir_.declarations()) {
@@ -1123,9 +1273,24 @@ class VhdlExecutableBuilder final {
           overload.canonical_name, &overload);
     }
     std::unordered_map<std::uint32_t, const vh::Unit*> units_by_id;
+    // BD2 E1 R2: the units by canonical name and by lower-cased name (a
+    // superset of unit_name_matches), in table order; the units are fixed.
+    std::unordered_map<std::string, std::vector<const vh::Unit*>>
+        units_by_canonical_name;
+    std::unordered_map<std::string, std::vector<const vh::Unit*>>
+        units_by_lower_name;
     for (const auto& unit : hir_.units()) {
       units_by_id.try_emplace(unit.id.value(), &unit);
+      units_by_canonical_name[support::canonical_vhdl_spelling(unit.name)]
+          .push_back(&unit);
+      units_by_lower_name[support::ascii_lower(unit.name)].push_back(&unit);
     }
+    static const std::vector<const vh::Unit*> no_units;
+    const auto units_named = [&](const auto& map, const std::string& key)
+        -> const std::vector<const vh::Unit*>& {
+      const auto found = map.find(key);
+      return found == map.end() ? no_units : found->second;
+    };
     const auto overload_in_scope = [&](const semantic::ScopeId scope,
                                        const std::string_view name)
         -> const vh::OverloadSet* {
@@ -1164,17 +1329,19 @@ class VhdlExecutableBuilder final {
       const auto library = support::canonical_vhdl_spelling(owner.library);
       const auto primary_name
           = support::canonical_vhdl_spelling(owner.primary_name);
-      const auto primary = std::ranges::find_if(
-          hir_.units(), [&](const vh::Unit& unit) {
-            return unit.kind == expected_kind
-                && (expected_kind != vh::UnitKind::package
-                    || unit.primary_name.empty())
-                && support::canonical_vhdl_spelling(unit.library) == library
-                && support::canonical_vhdl_spelling(unit.name)
-                    == primary_name;
-          });
-      const auto* result
-          = primary == hir_.units().end() ? nullptr : &*primary;
+      const vh::Unit* result { };
+      for (const auto* candidate :
+          units_named(units_by_canonical_name, primary_name)) {
+        const auto& unit = *candidate;
+        if (unit.kind == expected_kind
+            && (expected_kind != vh::UnitKind::package
+                || unit.primary_name.empty())
+            && support::canonical_vhdl_spelling(unit.library) == library
+            && support::canonical_vhdl_spelling(unit.name) == primary_name) {
+          result = candidate;
+          break;
+        }
+      }
       primaries.emplace(owner.id.value(), result);
       return result;
     };
@@ -1223,16 +1390,17 @@ class VhdlExecutableBuilder final {
           = support::canonical_vhdl_spelling(std::string { library });
       const auto package_name
           = support::canonical_vhdl_spelling(std::string { package });
-      const auto found = std::ranges::find_if(
-          hir_.units(), [&](const vh::Unit& unit) {
-              return unit.kind == vh::UnitKind::package
-                  && unit.primary_name.empty()
-                  && support::canonical_vhdl_spelling(unit.library)
-                      == library_name
-                  && support::canonical_vhdl_spelling(unit.name)
-                      == package_name;
-          });
-      known->second = found == hir_.units().end() ? nullptr : &*found;
+      for (const auto* candidate :
+          units_named(units_by_canonical_name, package_name)) {
+        const auto& unit = *candidate;
+        if (unit.kind == vh::UnitKind::package
+            && unit.primary_name.empty()
+            && support::canonical_vhdl_spelling(unit.library) == library_name
+            && support::canonical_vhdl_spelling(unit.name) == package_name) {
+          known->second = candidate;
+          break;
+        }
+      }
       return known->second;
     };
     std::unordered_map<std::string, const vh::Unit*> contexts;
@@ -1253,14 +1421,17 @@ class VhdlExecutableBuilder final {
       const auto context = parts.back();
       const auto library_name
           = support::canonical_vhdl_spelling(std::string { library });
-      const auto found = std::ranges::find_if(
-          hir_.units(), [&](const vh::Unit& unit) {
-            return unit.kind == vh::UnitKind::context
-                && support::canonical_vhdl_spelling(unit.library)
-                    == library_name
-                && vh::unit_name_matches(unit, context);
-          });
-      known->second = found == hir_.units().end() ? nullptr : &*found;
+      for (const auto* candidate : units_named(units_by_lower_name,
+               support::ascii_lower(
+                   support::decode_vhdl_identifier(context)))) {
+        const auto& unit = *candidate;
+        if (unit.kind == vh::UnitKind::context
+            && support::canonical_vhdl_spelling(unit.library) == library_name
+            && vh::unit_name_matches(unit, context)) {
+          known->second = candidate;
+          break;
+        }
+      }
       return known->second;
     };
     const auto package_from_prefix = [&](const semantic::ScopeId scope,
@@ -1634,8 +1805,12 @@ class VhdlExecutableBuilder final {
       }
     }
     for (const auto& [target, guard] : implicit_guard_targets_) {
-      for (auto& expression : hir_.mutable_expressions()) {
-        if (expression.id == target && expression.referenced_name) {
+      // Expression ids are unique: the indexed find replaces the scan.
+      if (const auto* found = hir_.find_expression(target);
+          found != nullptr) {
+        auto& expression = hir_.mutable_expressions()[static_cast<std::size_t>(
+            found - hir_.expressions().data())];
+        if (expression.referenced_name) {
           expression.referenced_name->selected = guard;
           expression.referenced_name->overloads = { guard };
         }
@@ -1647,14 +1822,25 @@ class VhdlExecutableBuilder final {
       }
     }
     const auto find_declaration = [&](const semantic::DeclarationId id)
-        -> const vh::Declaration* {
-      const auto found = std::ranges::find_if(
-          hir_.declarations(),
-          [&](const vh::Declaration& declaration) {
-            return declaration.id == id;
-          });
-      return found == hir_.declarations().end() ? nullptr : &*found;
-    };
+        -> const vh::Declaration* { return hir_.find_declaration(id); };
+    // BD2 E1 R2: the declarations by canonical name (table order) and the
+    // types by the declaration they define, once: this pass appends neither
+    // (it appends expressions only).
+    std::unordered_map<std::string, std::vector<std::uint32_t>>
+        declarations_by_canonical_name;
+    for (std::size_t position = 0; position < hir_.declarations().size();
+        ++position) {
+      declarations_by_canonical_name[support::canonical_vhdl_spelling(
+                                         hir_.declarations()[position].name)]
+          .push_back(static_cast<std::uint32_t>(position));
+    }
+    std::unordered_map<std::uint32_t, std::vector<std::uint32_t>>
+        types_by_declaration;
+    for (std::size_t position = 0; position < hir_.types().size();
+        ++position) {
+      types_by_declaration[hir_.types()[position].declaration.value()]
+          .push_back(static_cast<std::uint32_t>(position));
+    }
     const auto indexed_object = [](const vh::DeclarationForm form) {
       switch (form) {
         case vh::DeclarationForm::generic_constant:
@@ -1682,16 +1868,17 @@ class VhdlExecutableBuilder final {
       const auto method = support::canonical_vhdl_spelling(
           call.text.substr(dot + 1U));
       bool found = false;
-      for (const auto& declaration : hir_.declarations()) {
-        if (!declaration.subtype || declaration.callable
-            || support::canonical_vhdl_spelling(declaration.name) != object) {
+      const auto named_declarations = declarations_by_canonical_name.find(object);
+      if (named_declarations == declarations_by_canonical_name.end()) {
+        return found;
+      }
+      for (const auto declaration_index : named_declarations->second) {
+        const auto& declaration = hir_.declarations()[declaration_index];
+        if (!declaration.subtype || declaration.callable) {
           continue;
         }
-        const auto type = std::ranges::find_if(hir_.types(),
-            [&](const vh::TypeDefinition& candidate) {
-              return candidate.id == declaration.subtype->type_mark.target;
-            });
-        if (type == hir_.types().end()
+        const auto* type = hir_.find_type(declaration.subtype->type_mark.target);
+        if (type == nullptr
             || type->form != vh::TypeForm::protected_type) {
           continue;
         }
@@ -1795,22 +1982,16 @@ class VhdlExecutableBuilder final {
         // while integer indices keep the call form that already lowers.
         const auto character_index = std::ranges::any_of(
             expression.operands, [&](const semantic::ExpressionId operand) {
-              const auto found = std::ranges::find_if(hir_.expressions(),
-                  [&](const vh::Expression& candidate) {
-                    return candidate.id == operand;
-                  });
-              return found != hir_.expressions().end()
+              const auto* found = hir_.find_expression(operand);
+              return found != nullptr
                   && found->kind == vh::ExpressionKind::logic_literal;
             });
         std::size_t dimensions { };
         auto type_id = declaration->subtype->type_mark.target;
         std::unordered_set<std::uint32_t> visiting;
         while (type_id.valid() && visiting.insert(type_id.value()).second) {
-          const auto type = std::ranges::find_if(hir_.types(),
-              [&](const vh::TypeDefinition& candidate) {
-                return candidate.id == type_id;
-              });
-          if (type == hir_.types().end()) {
+          const auto* type = hir_.find_type(type_id);
+          if (type == nullptr) {
             break;
           }
           if (type->form == vh::TypeForm::array) {
@@ -1846,11 +2027,8 @@ class VhdlExecutableBuilder final {
         auto type_id = declaration->subtype->type_mark.target;
         std::unordered_set<std::uint32_t> visiting;
         while (type_id.valid() && visiting.insert(type_id.value()).second) {
-          const auto type = std::ranges::find_if(hir_.types(),
-              [&](const vh::TypeDefinition& candidate) {
-                return candidate.id == type_id;
-              });
-          if (type == hir_.types().end()) {
+          const auto* type = hir_.find_type(type_id);
+          if (type == nullptr) {
             return false;
           }
           if (type->form == vh::TypeForm::record) {
@@ -1911,11 +2089,8 @@ class VhdlExecutableBuilder final {
             || expression.operands.size() != 2U) {
           continue;
         }
-        const auto operand = std::ranges::find_if(hir_.expressions(),
-            [&](const vh::Expression& candidate) {
-              return candidate.id == expression.operands[1];
-            });
-        if (operand == hir_.expressions().end()
+        const auto* operand = hir_.find_expression(expression.operands[1]);
+        if (operand == nullptr
             || operand->kind != vh::ExpressionKind::name
             || !operand->referenced_name
             || !operand->referenced_name->selected) {
@@ -1938,9 +2113,14 @@ class VhdlExecutableBuilder final {
           }
         }
         if (!descending) {
-          for (const auto& type : hir_.types()) {
-            if (type.declaration == declaration->id && type.scalar_range) {
-              descending = type.scalar_range->descending;
+          if (const auto defined = types_by_declaration.find(
+                  declaration->id.value());
+              defined != types_by_declaration.end()) {
+            for (const auto type_index : defined->second) {
+              const auto& type = hir_.types()[type_index];
+              if (type.scalar_range) {
+                descending = type.scalar_range->descending;
+              }
             }
           }
         }
@@ -1978,13 +2158,7 @@ class VhdlExecutableBuilder final {
           std::make_move_iterator(bounds.end()));
     }
     const auto find_expression = [&](const semantic::ExpressionId id)
-        -> const vh::Expression* {
-      const auto found = std::ranges::find_if(
-          hir_.expressions(), [&](const vh::Expression& expression) {
-            return expression.id == id;
-          });
-      return found == hir_.expressions().end() ? nullptr : &*found;
-    };
+        -> const vh::Expression* { return hir_.find_expression(id); };
     const auto actual_type_identity = [&](const vh::Expression& expression)
         -> std::optional<std::string> {
       if (!expression.nominal_type.empty()) {
@@ -2129,6 +2303,19 @@ class VhdlExecutableBuilder final {
 
   semantic::Model& model_;
   vh::Hir& hir_;
+  std::size_t types_indexed_ { };
+  std::unordered_map<Key, Positions, KeyHash> types_by_scope_name_;
+  std::size_t units_indexed_ { };
+  std::unordered_map<std::uint32_t, std::size_t> unit_by_id_;
+  std::unordered_map<std::string, Positions> units_by_name_;
+  std::size_t declarations_indexed_ { };
+  std::unordered_map<Key, Positions, KeyHash> declarations_by_scope_name_;
+  std::unordered_map<std::uint32_t, Positions> declarations_by_scope_;
+  std::size_t scopes_indexed_ { };
+  std::unordered_map<Key, std::uint32_t, KeyHash> scope_by_key_;
+  std::size_t overload_sets_indexed_ { };
+  bool overload_sets_stale_ { true };
+  std::unordered_map<Key, std::uint32_t, KeyHash> overload_by_key_;
   // The implicit GUARD driver of a guarded block assigns the block's own
   // GUARD signal, while its expression sees an enclosing GUARD (IEEE
   // 1076-2008 11.2): target expression and declaration.

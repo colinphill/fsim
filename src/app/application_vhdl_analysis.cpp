@@ -17,12 +17,14 @@
 #include <array>
 #include <cctype>
 #include <cstddef>
+#include <cstdint>
 #include <map>
 #include <optional>
 #include <set>
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -59,8 +61,11 @@ namespace vh = semantic::vhdl;
     return false;
 }
 
+// `procedure_formals` holds the id of every formal of a procedure
+// declaration (BD2 E1 R2: built once by the caller).
 void validate_out_access_prefix_read(
     const semantic::CompiledDesign& design,
+    const std::unordered_set<std::uint32_t>& procedure_formals,
     const vh::Expression& expression,
     diagnostic::Engine& diagnostics)
 {
@@ -91,15 +96,7 @@ void validate_out_access_prefix_read(
             design, formal.subtype->type_mark.target)) {
         return;
     }
-    const auto& declarations = design.vhdl_hir.declarations();
-    const bool procedure_formal = std::ranges::any_of(
-        declarations, [&](const vh::Declaration& callable) {
-            return callable.callable && !callable.callable->function
-                && std::ranges::find(
-                       callable.callable->formals, formal.id)
-                    != callable.callable->formals.end();
-        });
-    if (!procedure_formal) {
+    if (!procedure_formals.contains(formal.id.value())) {
         return;
     }
 
@@ -857,8 +854,17 @@ void validate_vhdl_access_prefix_reads(
 {
     // Visibility (12.3, 12.4) is analyze_vhdl_names' (gate BD D3); the
     // implicit dereference this checks moves with expression typing (D4).
+    std::unordered_set<std::uint32_t> procedure_formals;
+    for (const auto& callable : design.vhdl_hir.declarations()) {
+        if (callable.callable && !callable.callable->function) {
+            for (const auto formal : callable.callable->formals) {
+                procedure_formals.insert(formal.value());
+            }
+        }
+    }
     for (const auto& expression : design.vhdl_hir.expressions()) {
-        validate_out_access_prefix_read(design, expression, diagnostics);
+        validate_out_access_prefix_read(
+            design, procedure_formals, expression, diagnostics);
     }
 }
 

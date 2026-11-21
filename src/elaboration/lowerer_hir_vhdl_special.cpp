@@ -403,8 +403,7 @@ std::optional<semantic::DeclarationId> find_vhdl_object(
         const auto specialized = unit.find_declaration(*stored->selected);
         const auto* declaration = specialized && specialized->vhdl != nullptr
             ? specialized->vhdl
-            : semantic::find_by_id(
-                  unit.design().vhdl_hir.declarations(), *stored->selected);
+            : unit.design().vhdl_hir.find_declaration(*stored->selected);
         // Name analysis stops at the first object of a selected name
         // (8.3): the stored selection is the object `name` denotes when it
         // is an object whose designator is the last part of `name`.
@@ -443,7 +442,7 @@ std::optional<semantic::DeclarationId> find_vhdl_object(
         if (specialized && specialized->vhdl != nullptr) {
             return specialized->vhdl;
         }
-        return semantic::find_by_id(unit.design().vhdl_hir.declarations(), id);
+        return unit.design().vhdl_hir.find_declaration(id);
     };
     while (found) {
         const auto* alias = declaration_of(*found);
@@ -484,8 +483,7 @@ const semantic::vhdl::Declaration* find_vhdl_declaration(
     if (specialized && specialized->vhdl != nullptr) {
         return specialized->vhdl;
     }
-    return semantic::find_by_id(
-        unit.design().vhdl_hir.declarations(), declaration_id);
+    return unit.design().vhdl_hir.find_declaration(declaration_id);
 }
 
 // A subprogram alias of a protected method (`alias inc is pt.increment
@@ -1121,14 +1119,12 @@ std::optional<ContainerObjectId> Lowerer::hir_vhdl_protected_anchor(
         } else {
             const auto prefix = hir_vhdl_local_protected_key(*object_id)
                 + ".";
-            const auto existing = std::ranges::find_if(
-                design_.vhdl_protected_object_info_,
-                [&](const VhdlProtectedObjectInfo& candidate) {
-                    return candidate.name.starts_with(prefix)
-                        && !candidate.members.empty();
-                });
-            if (existing != design_.vhdl_protected_object_info_.end()) {
-                anchor = existing->members.front().storage;
+            // BD2 E1 R2c: the first object (table order) with members whose
+            // name starts with the prefix (ElaboratedDesign index).
+            if (const auto existing
+                = design_.protected_object_first_with_prefix(prefix)) {
+                anchor = design_.vhdl_protected_object_info_[*existing]
+                             .members.front().storage;
             }
         }
     }
@@ -1184,9 +1180,14 @@ std::optional<ContainerObjectId> Lowerer::hir_vhdl_protected_anchor(
             const auto* const found = container_objects_.find_storage(
                 vhdl_package_object_key(
                     *instance, declaration->name + ".@protected"));
+            // BD2 E1 R2c: the objects of that span (ElaboratedDesign index,
+            // table order); the old predicate runs unchanged.
+            const auto span_objects = design_.protected_objects_at_span(span);
             if (found != nullptr
-                && std::ranges::any_of(design_.vhdl_protected_object_info_,
-                    [&](const VhdlProtectedObjectInfo& candidate) {
+                && std::ranges::any_of(span_objects,
+                    [&](const std::uint32_t position) {
+                        const auto& candidate
+                            = design_.vhdl_protected_object_info_[position];
                         return candidate.declaration_span == span
                             && !candidate.members.empty()
                             && candidate.members.front().storage
@@ -1205,13 +1206,24 @@ std::optional<ContainerObjectId> Lowerer::hir_vhdl_protected_anchor(
                     && candidate.name.find('@') == std::string::npos
                     && candidate.declaration_span == span;
             };
-            const auto found = std::ranges::find_if(
-                design_.vhdl_protected_object_info_, declared);
-            if (found != design_.vhdl_protected_object_info_.end()
-                && std::ranges::count_if(
-                       design_.vhdl_protected_object_info_, declared)
-                    == 1) {
-                anchor = found->members.front().storage;
+            // BD2 E1 R2c: the objects of that span (ElaboratedDesign index,
+            // table order): the first satisfying `declared`, provided it is
+            // the only one.
+            std::size_t declared_count { };
+            const VhdlProtectedObjectInfo* declared_first = nullptr;
+            for (const auto position :
+                design_.protected_objects_at_span(span)) {
+                const auto& candidate
+                    = design_.vhdl_protected_object_info_[position];
+                if (declared(candidate)) {
+                    if (declared_first == nullptr) {
+                        declared_first = &candidate;
+                    }
+                    ++declared_count;
+                }
+            }
+            if (declared_first != nullptr && declared_count == 1U) {
+                anchor = declared_first->members.front().storage;
             }
         }
     }
@@ -1520,15 +1532,19 @@ bool Lowerer::hir_vhdl_design_level_declaration(
     const auto& scopes = specialized_hir_unit_->design().semantics.scopes();
     for (auto scope = declaration.scope;
          scope.valid() && scope.value() < scopes.size();) {
-        if (std::ranges::any_of(
-                specialized_hir_unit_->design().vhdl_hir.processes(),
-                [&](const auto& process) { return process.scope == scope; })
-            || std::ranges::any_of(
-                specialized_hir_unit_->design().vhdl_hir.declarations(),
-                [&](const semantic::vhdl::Declaration& candidate) {
-                    return candidate.callable && candidate.nested_scope
-                        && *candidate.nested_scope == scope;
-                })) {
+        // BD2 E1 R2: any process in the scope (hub processes_in_scope), or
+        // any VHDL callable whose nested scope it is (hub callables_by_scope
+        // keeps the first VHDL one; the record is re-checked).
+        const auto& scope_design = specialized_hir_unit_->design();
+        const auto scope_callable = scope_design.callable_of_scope(scope);
+        const auto* scope_callable_record = scope_callable
+            ? scope_design.vhdl_hir.find_declaration(*scope_callable)
+            : nullptr;
+        if (!scope_design.vhdl_processes_in_scope(scope).empty()
+            || (scope_callable_record != nullptr
+                && scope_callable_record->callable
+                && scope_callable_record->nested_scope
+                && *scope_callable_record->nested_scope == scope)) {
             return false;
         }
         const auto& parent = scopes[scope.value()].parent;
@@ -1844,14 +1860,13 @@ std::optional<std::vector<Lowerer::HirVhdlProtectedMember>>
 Lowerer::hir_vhdl_protected_object_storage(const ContainerObjectId anchor,
     const semantic::vhdl::TypeDefinition& body)
 {
-    auto object = std::ranges::find_if(design_.vhdl_protected_object_info_,
-        [&](const VhdlProtectedObjectInfo& candidate) {
-            return !candidate.members.empty()
-                && candidate.members.front().storage == anchor;
-        });
-    if (object == design_.vhdl_protected_object_info_.end()) {
+    // BD2 E1 R2c: the first object whose first member is the anchor
+    // (ElaboratedDesign index).
+    const auto anchored_object = design_.protected_object_first_anchored(anchor);
+    if (!anchored_object) {
         return std::nullopt;
     }
+    auto* object = &design_.vhdl_protected_object_info_[*anchored_object];
     std::vector<semantic::DeclarationId> member_ids;
     // Private variables and files are the object's state, including the
     // private variables of the protected type declaration (IEEE 1076-2019
@@ -1952,11 +1967,9 @@ Lowerer::hir_vhdl_protected_object_storage(const ContainerObjectId anchor,
                 storage, hir_source_span(member->source) });
         }
         // Creating nested objects may have moved the registry.
-        object = std::ranges::find_if(design_.vhdl_protected_object_info_,
-            [&](const VhdlProtectedObjectInfo& candidate) {
-                return !candidate.members.empty()
-                    && candidate.members.front().storage == anchor;
-            });
+        // BD2 E1 R2c: the same lookup after the registry grew.
+        object = &design_.vhdl_protected_object_info_[
+            *design_.protected_object_first_anchored(anchor)];
         object->members.insert(
             object->members.end(), created.begin(), created.end());
     }
@@ -1993,15 +2006,13 @@ std::optional<bool> Lowerer::initialize_hir_vhdl_protected_object(
     auto anchor = hir_vhdl_local_protected_anchors_.find(key);
     if (anchor == hir_vhdl_local_protected_anchors_.end()) {
         // Another lowering of this unit may have created the object.
-        const auto existing = std::ranges::find_if(
-            design_.vhdl_protected_object_info_,
-            [&](const VhdlProtectedObjectInfo& candidate) {
-                return candidate.name == key + "." + variable.name
-                    && !candidate.members.empty();
-            });
-        if (existing != design_.vhdl_protected_object_info_.end()) {
-            anchor = hir_vhdl_local_protected_anchors_.emplace(
-                key, existing->members.front().storage).first;
+        // BD2 E1 R2c: the first object (table order) with members and this
+        // exact name (ElaboratedDesign index).
+        if (const auto existing = design_.protected_object_first_named(
+                key + "." + variable.name)) {
+            anchor = hir_vhdl_local_protected_anchors_.emplace(key,
+                design_.vhdl_protected_object_info_[*existing]
+                    .members.front().storage).first;
         }
     }
     if (anchor == hir_vhdl_local_protected_anchors_.end()) {
@@ -4466,7 +4477,20 @@ Lowerer::lower_hir_vhdl_reflection_expression(
             const auto& model = specialized_hir_unit_->design().semantics;
             for (std::size_t depth { };
                 depth <= model.scopes().size(); ++depth) {
-                for (const auto& candidate : model.declarations()) {
+                // BD2 E1 R2c: the model declarations whose name equals the
+                // text ignoring ASCII case (hub, model order); the old
+                // model-side predicate (scope, name compare, specialized
+                // record a VHDL type or subtype) runs unchanged and the first
+                // match wins.
+                for (const auto named_id : specialized_hir_unit_->design()
+                         .model_declarations_named_ignoring_case(
+                             operand->vhdl->text)) {
+                    const auto* candidate_pointer
+                        = semantic::find_by_id(model.declarations(), named_id);
+                    if (candidate_pointer == nullptr) {
+                        continue;
+                    }
+                    const auto& candidate = *candidate_pointer;
                     if (candidate.scope != scope
                         || !equal_ignoring_ascii_case(
                             candidate.name, operand->vhdl->text)) {
@@ -4487,9 +4511,9 @@ Lowerer::lower_hir_vhdl_reflection_expression(
                 if (declaration_id) {
                     break;
                 }
-                const auto found = std::ranges::find(
-                    model.scopes(), scope, &semantic::Scope::id);
-                if (found == model.scopes().end() || !found->parent) {
+                // BD2 E1 R2: scope ids are dense.
+                const auto* found = semantic::find_by_id(model.scopes(), scope);
+                if (found == nullptr || !found->parent) {
                     break;
                 }
                 scope = *found->parent;

@@ -1446,16 +1446,24 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
     // host signals that the kernel does not mirror (container_aliased); the
     // host access is exact only where none of them would be mirrored
     // anyway, or the members' delta order of the leaves' updates changes.
+    // BD2 E1 R2: the families of each object, built once per plan.
+    std::unordered_map<ContainerObjectId,
+        std::vector<const RegionSignalAliasFamilyDescriptor*>>
+        alias_families_of_object;
+    for (const auto& family : graph.signal_alias_families()) {
+        alias_families_of_object[family.object].push_back(&family);
+    }
     const auto host_family_ok = [&](const ContainerObjectId object) {
-        return std::ranges::all_of(graph.signal_alias_families(),
-            [&](const auto& family) {
-                return family.object != object
-                    || (never_sole_writer(family.proxy)
-                        && std::ranges::all_of(family.leaves,
+        const auto found = alias_families_of_object.find(object);
+        return found == alias_families_of_object.end()
+            || std::ranges::all_of(found->second,
+                [&](const RegionSignalAliasFamilyDescriptor* const family) {
+                    return never_sole_writer(family->proxy)
+                        && std::ranges::all_of(family->leaves,
                             [&](const auto& leaf) {
                                 return never_sole_writer(leaf.signal);
-                            }));
-            });
+                            });
+                });
     };
     const auto host_container_ok = [&](const ContainerObjectId object) {
         const auto root = slice_alias_root(object);
@@ -3406,6 +3414,16 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
             }
         }
     }
+    // BD2 E1 R2: the driver wirings by (target, stub) as positions, built
+    // once (driver_wirings is complete here; only `live` changes later).
+    std::map<std::pair<SignalId, ProcessId>, std::vector<std::size_t>>
+        driver_wirings_by_target_stub;
+    for (std::size_t position = 0U; position < driver_wirings.size();
+        ++position) {
+        driver_wirings_by_target_stub[{ driver_wirings[position].target,
+                                          driver_wirings[position].stub }]
+            .push_back(position);
+    }
     for (const auto& wiring : driver_wirings) {
         wiring_program[wiring.stub] = 1U;
     }
@@ -3659,11 +3677,13 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
     const auto mirror_stubs_live = [&](const SignalId signal) {
         return std::ranges::all_of(signals_[signal].vhdl_conversion_drivers,
             [&](const auto& driver) {
-                return std::ranges::any_of(driver_wirings,
-                    [&](const DriverWiring& wiring) {
-                        return wiring.live && wiring.target == signal
-                            && wiring.stub == driver.stub;
-                    });
+                const auto bucket = driver_wirings_by_target_stub.find(
+                    { signal, driver.stub });
+                return bucket != driver_wirings_by_target_stub.end()
+                    && std::ranges::any_of(bucket->second,
+                        [&](const std::size_t position) {
+                            return driver_wirings[position].live;
+                        });
             });
     };
     const auto user_resolved = [&](const SignalId signal) {
@@ -4351,22 +4371,29 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
         }
         begin = end;
     }
+    // BD2 E1 R2: counts of live mirror-feeding driver wirings and of live
+    // wirings by source, kept current as wirings die in the loop below.
+    std::unordered_map<SignalId, std::uint32_t> live_mirror_feeds_by_source;
+    for (const auto& feed : driver_wirings) {
+        if (feed.live && feed.mirror) {
+            ++live_mirror_feeds_by_source[feed.source];
+        }
+    }
+    std::unordered_map<SignalId, std::uint32_t> live_wirings_by_source;
+    for (const auto& follow : wirings) {
+        if (follow.live) {
+            ++live_wirings_by_source[follow.source];
+        }
+    }
     for (auto& wiring : wirings) {
         if (wiring.live
             && (owned[wiring.source] == 0U || owned[wiring.target] == 0U
                 || (wiring.mirror != no_signal
                     && (owned[wiring.mirror] == 0U
-                        || (std::ranges::none_of(driver_wirings,
-                                [&](const DriverWiring& feed) {
-                                    return feed.live && feed.mirror
-                                        && feed.source == wiring.mirror;
-                                })
+                        || (live_mirror_feeds_by_source[wiring.mirror] == 0U
                             // An unresolved actual converted from the mirror.
-                            && std::ranges::none_of(wirings,
-                                [&](const Wiring& follow) {
-                                    return follow.live
-                                        && follow.source == wiring.mirror;
-                                })))))) {
+                            && live_wirings_by_source[wiring.mirror] == 0U))))) {
+            --live_wirings_by_source[wiring.source];
             wiring.live = false;
             wiring_program[wiring.program] = 0U;
             convert_program[wiring.program] = 0U;
@@ -6047,23 +6074,44 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
     // The host's copy of a split formal is the conversion of its actual's
     // host copy, in the host's update commit: the kernel publishes the
     // actual, not the formal.
-    for (bool again = true; again;) {
-        again = false;
-        for (const auto& wiring : wirings) {
-            if (!wiring.live || wiring.mirror == no_signal) {
-                continue;
+    // BD2 E1 R2: the boundary outputs keep their order; an erase becomes a
+    // tombstone and a push appends, with a position map of the live entries
+    // (each signal is listed once), compacted after the fixpoint.
+    {
+        auto outputs = std::move(spec->boundary_outputs);
+        std::vector<std::uint8_t> alive(outputs.size(), 1U);
+        std::unordered_map<SignalId, std::size_t> position_of;
+        position_of.reserve(outputs.size());
+        for (std::size_t position = 0U; position < outputs.size();
+            ++position) {
+            position_of.emplace(outputs[position], position);
+        }
+        for (bool again = true; again;) {
+            again = false;
+            for (const auto& wiring : wirings) {
+                if (!wiring.live || wiring.mirror == no_signal) {
+                    continue;
+                }
+                const auto found = position_of.find(wiring.target);
+                if (found == position_of.end()) {
+                    continue;
+                }
+                alive[found->second] = 0U;
+                position_of.erase(found);
+                if (!position_of.contains(wiring.source)) {
+                    position_of.emplace(wiring.source, outputs.size());
+                    outputs.push_back(wiring.source);
+                    alive.push_back(1U);
+                }
+                again = true;
             }
-            const auto found = std::ranges::find(
-                spec->boundary_outputs, wiring.target);
-            if (found == spec->boundary_outputs.end()) {
-                continue;
+        }
+        spec->boundary_outputs.clear();
+        for (std::size_t position = 0U; position < outputs.size();
+            ++position) {
+            if (alive[position] != 0U) {
+                spec->boundary_outputs.push_back(outputs[position]);
             }
-            spec->boundary_outputs.erase(found);
-            if (std::ranges::find(spec->boundary_outputs, wiring.source)
-                == spec->boundary_outputs.end()) {
-                spec->boundary_outputs.push_back(wiring.source);
-            }
-            again = true;
         }
     }
     // The kernel's wiring is the only writer of a wired formal; the program

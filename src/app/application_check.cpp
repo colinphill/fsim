@@ -46,6 +46,7 @@
 #include <future>
 #include <ios>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -215,12 +216,9 @@ bool vhdl_declaration_directly_visible(
     const semantic::UnitId use_unit,
     const semantic::ScopeId use_scope,
     const semantic::DeclarationId candidate_id) {
+  // BD2 E1 R2: scopes are a dense table; find_scope answers in O(1).
   const auto find_scope = [&](const semantic::ScopeId id)
-      -> const semantic::Scope* {
-    const auto& scopes = checked.semantics.scopes();
-    const auto found = std::ranges::find(scopes, id, &semantic::Scope::id);
-    return found == scopes.end() ? nullptr : &*found;
-  };
+      -> const semantic::Scope* { return checked.find_scope(id); };
   const auto candidate = checked.find_declaration(candidate_id);
   if (!candidate || candidate->vhdl == nullptr) {
     return false;
@@ -254,12 +252,9 @@ bool vhdl_declaration_directly_visible(
 bool validate_vhdl_type_mark_visibility(
     const CompilationWorkspace& checked,
     diagnostic::Engine& diagnostics) {
-  const auto& scopes = checked.semantics.scopes();
+  // BD2 E1 R2: scopes are a dense table; find_scope answers in O(1).
   const auto find_scope = [&](const semantic::ScopeId id)
-      -> const semantic::Scope* {
-    const auto found = std::ranges::find(scopes, id, &semantic::Scope::id);
-    return found == scopes.end() ? nullptr : &*found;
-  };
+      -> const semantic::Scope* { return checked.find_scope(id); };
   std::unordered_set<std::uint32_t> source_units;
   for (const auto unit : checked.source_units) {
     source_units.insert(unit.value());
@@ -834,17 +829,18 @@ static std::optional<CompilationWorkspace> check_project_pass(
       continue;
     }
     auto snapshot = std::move(*parsed_inputs[input_index]);
+    // BD2 E1 R2b: the group's input paths indexed once (superset index,
+    // same_source_path applied to the candidates in input order).
+    SourcePathIndex input_paths;
+    for (const auto& input : groups[input_index].inputs) {
+      input_paths.add(input.path);
+    }
     for (auto& source : snapshot.sources) {
-      const auto found = std::find_if(
-          groups[input_index].inputs.begin(),
-          groups[input_index].inputs.end(),
-          [&](const ParseInput& input) {
-            return same_source_path(input.path, source.path);
-          });
-      if (found != groups[input_index].inputs.end()
+      const auto found = input_paths.find(source.path);
+      if (found != SourcePathIndex::npos
           && !source.content_digest.empty()) {
         checked_sources.emplace_back(
-            found->source_order, std::move(source));
+            groups[input_index].inputs[found].source_order, std::move(source));
       }
     }
     auto result = std::move(snapshot.result);
@@ -928,17 +924,19 @@ static std::optional<CompilationWorkspace> check_project_pass(
       bool root { };
   };
   std::vector<StandardUse> standard_uses;
+  SourcePathIndex standard_use_paths;
   const auto register_standard_use = [&](const std::filesystem::path& path,
                                          const frontend::StandardRevision standard,
                                          const bool root) {
-      const auto found = std::ranges::find_if(
-          standard_uses, [&](const StandardUse& use) {
-              return same_source_path(use.path, path);
-          });
-      if (found == standard_uses.end()) {
+      // BD2 E1 R2b: indexed by path, kept current where standard_uses grows.
+      const auto position = standard_use_paths.find(path);
+      if (position == SourcePathIndex::npos) {
           standard_uses.push_back({ path, standard, root });
+          standard_use_paths.add(path);
           return;
       }
+      const auto found = standard_uses.begin()
+          + static_cast<std::ptrdiff_t>(position);
       if (found->standard_revision == standard) {
           found->root = found->root || root;
           return;
@@ -1008,19 +1006,33 @@ static std::optional<CompilationWorkspace> check_project_pass(
                   && unit.primary_name.empty()));
     };
     std::vector<bool> replaced(ordered_units.size());
+    // BD2 E1 R2: the next primary unit of the same source file and key after
+    // each primary unit (one backward pass), the first `later` the former
+    // forward search found.
+    constexpr auto no_later = std::numeric_limits<std::size_t>::max();
+    std::vector<std::size_t> next_primary(ordered_units.size(), no_later);
+    {
+      std::map<std::pair<std::size_t, std::string>, std::size_t> latest;
+      for (auto index = ordered_units.size(); index-- > 0U;) {
+        const auto& unit = ordered_units[index].unit;
+        if (!vhdl_primary(unit)) {
+          continue;
+        }
+        const auto slot = latest.try_emplace(
+            std::pair { ordered_units[index].source_order, unit_key(unit) },
+            index);
+        if (!slot.second) {
+          next_primary[index] = slot.first->second;
+          slot.first->second = index;
+        }
+      }
+    }
     for (std::size_t earlier = 0; earlier < ordered_units.size(); ++earlier) {
       const auto& unit = ordered_units[earlier].unit;
       if (!vhdl_primary(unit)) {
         continue;
       }
-      const auto key = unit_key(unit);
-      for (auto later = earlier + 1U; later < ordered_units.size(); ++later) {
-        const auto& candidate = ordered_units[later].unit;
-        if (ordered_units[later].source_order
-                != ordered_units[earlier].source_order
-            || !vhdl_primary(candidate) || unit_key(candidate) != key) {
-          continue;
-        }
+      if (const auto later = next_primary[earlier]; later != no_later) {
         replaced[earlier] = true;
         for (auto between = earlier + 1U; between < later; ++between) {
           const auto& secondary = ordered_units[between].unit;
@@ -1030,7 +1042,6 @@ static std::optional<CompilationWorkspace> check_project_pass(
             replaced[between] = true;
           }
         }
-        break;
       }
     }
     std::size_t index = 0;

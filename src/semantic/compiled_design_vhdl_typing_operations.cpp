@@ -510,7 +510,7 @@ void file_operations(Emitter& e)
         const Type status = std_type(sd::StandardDeclaration::file_open_status);
         e.add(s.file_open, Op::file_open, { ft, string, kind }, Type {},
             { s.f, s.external_name, s.open_kind }, { false, false, true });
-        e.add(s.file_open, Op::file_open, { status, ft, string, kind }, Type {},
+        e.add(s.file_open, Op::file_open_status, { status, ft, string, kind }, Type {},
             { s.status, s.f, s.external_name, s.open_kind }, { false, false, false, true });
         // 1076-2019 5.5.2: the impure function form returning the status.
         if (e.since(2019U)) {

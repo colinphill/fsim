@@ -134,10 +134,8 @@ namespace {
         const semantic::design::Specialization& specialization)
     {
         auto identity = specialization.library + "::" + specialization.name;
-        const auto unit = std::ranges::find(
-            project.systemverilog_hir.units(), specialization.unit,
-            &semantic::sv::Unit::id);
-        if (unit != project.systemverilog_hir.units().end()) {
+        const auto unit = project.systemverilog_hir.find_unit(specialization.unit);
+        if (unit != nullptr) {
             identity = unit->library + "::" + unit->name;
         }
         const auto found = project.verilog_unit_revisions.find(identity);
@@ -173,21 +171,17 @@ namespace {
     void apply_vpi_unit_provenance(
         runtime::SystemVerilogVpiTypeInfo& type,
         const BuiltProject& project,
+        const VpiUnitIdentityIndex& unit_identities,
         const std::string_view identity)
     {
         const auto revision = project.verilog_unit_revisions.find(identity);
         const auto profile
             = project.verilog_unit_compatibility_profiles.find(identity);
-        const auto unit = std::ranges::find_if(
-            project.semantics.units(), [&](const auto& candidate) {
-                return (candidate.language == semantic::Language::verilog
-                           || candidate.language
-                               == semantic::Language::system_verilog)
-                    && candidate.library + "::" + candidate.name == identity;
-            });
-        if (unit == project.semantics.units().end()) {
+        const auto unit_found = unit_identities.by_identity.find(std::string { identity });
+        if (unit_found == unit_identities.by_identity.end()) {
             return;
         }
+        const auto* const unit = unit_found->second;
         // The unit's identity is what every recorded member of it (its
         // typedefs, formal typespecs, parameters) is keyed by.
         type.semantic_unit_id = unit->id.value();
@@ -239,16 +233,15 @@ namespace {
     void apply_vpi_specialization_provenance(
         runtime::SystemVerilogVpiTypeInfo& type,
         const BuiltProject& project,
+        const VpiUnitIdentityIndex& unit_identities,
         const semantic::design::Specialization& specialization)
     {
         auto identity = specialization.library + "::" + specialization.name;
-        const auto unit = std::ranges::find(
-            project.systemverilog_hir.units(), specialization.unit,
-            &semantic::sv::Unit::id);
-        if (unit != project.systemverilog_hir.units().end()) {
+        const auto unit = project.systemverilog_hir.find_unit(specialization.unit);
+        if (unit != nullptr) {
             identity = unit->library + "::" + unit->name;
         }
-        apply_vpi_unit_provenance(type, project, identity);
+        apply_vpi_unit_provenance(type, project, unit_identities, identity);
     }
 
     // The library.cell name of the SystemVerilog configuration that controls
@@ -302,10 +295,8 @@ namespace {
         if (specialization.name.find(".program(") != std::string::npos) {
             return runtime::SystemVerilogVpiObjectKind::Program;
         }
-        const auto unit = std::ranges::find(
-            project.systemverilog_hir.units(), specialization.unit,
-            &semantic::sv::Unit::id);
-        if (unit == project.systemverilog_hir.units().end()) {
+        const auto unit = project.systemverilog_hir.find_unit(specialization.unit);
+        if (unit == nullptr) {
             return runtime::SystemVerilogVpiObjectKind::Module;
         }
         switch (unit->kind) {
@@ -1616,6 +1607,7 @@ void defer_child(runtime::SystemVerilogVpiObjectRegistry& registry,
 [[nodiscard]] fsim_vpi_handle_v1 create_systemverilog_vpi_process(
     runtime::SystemVerilogVpiObjectRegistry& registry,
     const BuiltProject& project,
+    const VpiUnitIdentityIndex& unit_identities,
     const semantic::design::ProcessOccurrence& process,
     const fsim_vpi_handle_v1 parent, std::string name,
     const std::string& path, const bool synthesized_name,
@@ -1629,7 +1621,7 @@ void defer_child(runtime::SystemVerilogVpiObjectRegistry& registry,
     runtime::SystemVerilogVpiTypeInfo process_type;
     process_type.language = vpi_profile_language(project, specialization);
     apply_vpi_specialization_provenance(
-        process_type, project, specialization);
+        process_type, project, unit_identities, specialization);
     apply_vpi_source(process_type, project, process.source);
     descriptor.type = process_type;
     // A process the frontend or the elaborator generated (a declaration or
@@ -2150,10 +2142,10 @@ void publish_vpi_generate_blocks(
     if (!block_scopes_published) {
         publish_vpi_process_scopes(
             [&](const semantic::ProcessId id) {
-                return semantic::find_by_id(hir.processes(), id);
+                return hir.find_process(id);
             },
             [&](const semantic::StatementId id) {
-                return semantic::find_by_id(hir.statements(), id);
+                return hir.find_statement(id);
             },
             match->region->processes, full_path, scope_handle, publish);
     }
@@ -2214,10 +2206,10 @@ std::uint32_t count_vpi_generate_blocks(
     if (!block_scopes_published) {
         publish_vpi_process_scopes(
             [&](const semantic::ProcessId id) {
-                return semantic::find_by_id(hir.processes(), id);
+                return hir.find_process(id);
             },
             [&](const semantic::StatementId id) {
-                return semantic::find_by_id(hir.statements(), id);
+                return hir.find_statement(id);
             },
             match->region->processes, full_path, generate_scope,
             [&](const VpiScopeRequest& request)
@@ -2343,7 +2335,8 @@ void publish_vpi_genvar_objects(
 // their genvars, the order the design publication creates them in.
 void materialize_vpi_generate_scopes(
     runtime::SystemVerilogVpiObjectRegistry& registry,
-    const BuiltProject& project, const fsim_vpi_handle_v1 parent,
+    const BuiltProject& project, const VpiUnitIdentityIndex& unit_identities,
+    const fsim_vpi_handle_v1 parent,
     const std::vector<SystemVerilogVpiDeferredGenerateScope>& scopes)
 {
     runtime::SystemVerilogVpiTypeInfo scope_type;
@@ -2426,7 +2419,7 @@ void materialize_vpi_generate_scopes(
             continue;
         }
         for (const auto& process : deferred.processes) {
-            (void)create_systemverilog_vpi_process(registry, project,
+            (void)create_systemverilog_vpi_process(registry, project, unit_identities,
                 project.design_ir.processes().at(process.process), handle,
                 process.name, process.path, process.synthesized_name);
         }
@@ -2512,11 +2505,26 @@ decode_recorded_vpi_class_parameter(const semantic::sv::Hir& hir,
     return std::pair { std::move(decoded->value), decoded->type.is_signed };
 }
 
+VpiUnitIdentityIndex make_vpi_unit_identity_index(const semantic::Model& semantics)
+{
+    // The first Verilog or SystemVerilog unit of each `library::name`.
+    VpiUnitIdentityIndex index;
+    for (const auto& candidate : semantics.units()) {
+        if (candidate.language == semantic::Language::verilog
+            || candidate.language == semantic::Language::system_verilog) {
+            index.by_identity.try_emplace(
+                candidate.library + "::" + candidate.name, &candidate);
+        }
+    }
+    return index;
+}
+
 SystemVerilogVpiPublishedDesign make_systemverilog_vpi_design(
     const BuiltProject& project,
     const runtime::simir::Interpreter& interpreter)
 {
     SystemVerilogVpiPublishedDesign result;
+    const auto unit_identities = make_vpi_unit_identity_index(project.semantics);
     result.registry = make_empty_systemverilog_vpi_registry();
     // About one object per design object, and a few per instance (scopes,
     // parameters, ports), plus every generate block occurrence with its
@@ -2658,12 +2666,11 @@ SystemVerilogVpiPublishedDesign make_systemverilog_vpi_design(
     for (const auto& instance : project.design_ir.instances()) {
         const auto& specialization = project.design_ir.specializations().at(
             instance.specialization.value());
-        const auto& units = project.systemverilog_hir.units();
-        const auto unit
-            = std::ranges::find(units, specialization.unit, &semantic::sv::Unit::id);
-        if (unit != units.end() && !unit->generates.empty()) {
+        const auto* const unit
+            = project.systemverilog_hir.find_unit(specialization.unit);
+        if (unit != nullptr && !unit->generates.empty()) {
             generate_region_units.emplace(
-                std::string { project.design_ir.path(instance.path) }, &*unit);
+                std::string { project.design_ir.path(instance.path) }, unit);
         }
     }
     std::unordered_map<std::uint32_t, const semantic::sv::Statement*>
@@ -3017,7 +3024,7 @@ SystemVerilogVpiPublishedDesign make_systemverilog_vpi_design(
                         scope_type.language
                             = profile->second;
                         apply_vpi_unit_provenance(
-                            scope_type, project, unit_identity);
+                            scope_type, project, unit_identities, unit_identity);
                         // A generate statement of a VHDL architecture is
                         // part of that VHDL region.
                         if (const auto enclosing
@@ -3050,10 +3057,8 @@ SystemVerilogVpiPublishedDesign make_systemverilog_vpi_design(
         }
         runtime::SystemVerilogVpiTypeInfo scope_type;
         scope_type.language = profile->second;
-        if (const auto unit = std::ranges::find(
-                project.systemverilog_hir.units(), specialization.unit,
-                &semantic::sv::Unit::id);
-            unit != project.systemverilog_hir.units().end()) {
+        if (const auto unit = project.systemverilog_hir.find_unit(specialization.unit);
+            unit != nullptr) {
             scope_type.is_cell = unit->compilation.cell;
             runtime::SystemVerilogVpiTypeInfo definition;
             apply_vpi_source(definition, project, unit->source);
@@ -3081,7 +3086,7 @@ SystemVerilogVpiPublishedDesign make_systemverilog_vpi_design(
                 = unit->implicit_generate_scopes;
             scope_type.implicit_nets = unit->implicit_nets;
         }
-        apply_vpi_unit_provenance(scope_type, project, unit_identity);
+        apply_vpi_unit_provenance(scope_type, project, unit_identities, unit_identity);
         if (specialization.language == semantic::Language::vhdl) {
             scope_type.foreign_instance = true;
             apply_vpi_vhdl_provenance(scope_type, project, specialization);
@@ -3092,10 +3097,8 @@ SystemVerilogVpiPublishedDesign make_systemverilog_vpi_design(
         visiting_instances.erase(instance.id.value());
         instances.emplace(instance.id.value(), handle);
         instance_paths.emplace(instance_path, handle);
-        if (const auto unit = std::ranges::find(
-                project.systemverilog_hir.units(), specialization.unit,
-                &semantic::sv::Unit::id);
-            unit != project.systemverilog_hir.units().end()) {
+        if (const auto unit = project.systemverilog_hir.find_unit(specialization.unit);
+            unit != nullptr) {
             publish_callable_scopes(*unit, instance_path, handle, scope_type);
             publish_vpi_genvar_objects(*result.registry, unit->generates,
                 instance_path, handle, scope_type);
@@ -3145,7 +3148,7 @@ SystemVerilogVpiPublishedDesign make_systemverilog_vpi_design(
             type.language = vpi_profile_language(revision->second);
         }
         apply_vpi_unit_provenance(
-            type, project, unit.library + "::" + unit.name);
+            type, project, unit_identities, unit.library + "::" + unit.name);
         descriptor.type = type;
         const auto package = create_checked(
             *result.registry, std::move(descriptor), unit.name);
@@ -3581,7 +3584,7 @@ SystemVerilogVpiPublishedDesign make_systemverilog_vpi_design(
             descriptor.type = vpi_descriptor_type(class_descriptor);
             descriptor.type->language = class_profile;
             apply_vpi_unit_provenance(
-                *descriptor.type, project, unit_identity);
+                *descriptor.type, project, unit_identities, unit_identity);
             apply_vpi_source(*descriptor.type, project, source.source);
             const auto class_handle = create_checked(*result.registry,
                 std::move(descriptor), class_descriptor.nominal_name);
@@ -3626,7 +3629,7 @@ SystemVerilogVpiPublishedDesign make_systemverilog_vpi_design(
                         = runtime::SystemVerilogVpiLifetime::Automatic;
                 }
                 apply_vpi_unit_provenance(
-                    *property.type, project, unit_identity);
+                    *property.type, project, unit_identities, unit_identity);
                 apply_vpi_source(
                     *property.type, project, source.properties[index].source);
                 (void)create_checked(*result.registry, std::move(property),
@@ -3690,7 +3693,7 @@ SystemVerilogVpiPublishedDesign make_systemverilog_vpi_design(
                     runtime::SystemVerilogVpiTypeInfo scope_type;
                     scope_type.language = class_profile;
                     apply_vpi_unit_provenance(
-                        scope_type, project, unit_identity);
+                        scope_type, project, unit_identities, unit_identity);
                     scope.type = scope_type;
                     parent = create_checked(
                         *result.registry, std::move(scope), scope_path);
@@ -3862,7 +3865,7 @@ SystemVerilogVpiPublishedDesign make_systemverilog_vpi_design(
             descriptor.type->language
                 = vpi_profile_language(project, specialization);
             apply_vpi_specialization_provenance(
-                *descriptor.type, project, specialization);
+                *descriptor.type, project, unit_identities, specialization);
             apply_vpi_source(
                 *descriptor.type, project, declaration->source);
             const auto path = vpi_occurrence_path(instance, parameter.name);
@@ -3961,12 +3964,10 @@ SystemVerilogVpiPublishedDesign make_systemverilog_vpi_design(
     // ports (IEEE 1800-2023 37.15), not the net that holds its binding.
     std::set<std::string, std::less<>> interface_formal_paths;
     for (const auto& instance : project.design_ir.instances()) {
-        const auto unit = std::ranges::find(project.systemverilog_hir.units(),
-            project.design_ir.specializations()
+        const auto unit = project.systemverilog_hir.find_unit(project.design_ir.specializations()
                 .at(instance.specialization.value())
-                .unit,
-            &semantic::sv::Unit::id);
-        if (unit == project.systemverilog_hir.units().end()) {
+                .unit);
+        if (unit == nullptr) {
             continue;
         }
         for (const auto declaration_id : unit->declarations) {
@@ -4475,7 +4476,7 @@ SystemVerilogVpiPublishedDesign make_systemverilog_vpi_design(
                     = vpi_profile_language(project, specialization);
                 array.type->typespec = declared_array.typespec;
                 apply_vpi_specialization_provenance(
-                    *array.type, project, specialization);
+                    *array.type, project, unit_identities, specialization);
                 apply_vpi_source(*array.type, project, object.source);
                 array_handle = create_checked(*result.registry,
                     std::move(array),
@@ -4545,7 +4546,7 @@ SystemVerilogVpiPublishedDesign make_systemverilog_vpi_design(
             }
         }
         apply_vpi_specialization_provenance(
-            *descriptor.type, project, specialization);
+            *descriptor.type, project, unit_identities, specialization);
         apply_vpi_source(*descriptor.type, project, object.source);
         // The declared structure, union, enumeration or packed array type
         // (IEEE 1800-2023 37.17, 37.18, 37.26).
@@ -4727,7 +4728,7 @@ SystemVerilogVpiPublishedDesign make_systemverilog_vpi_design(
         descriptor.type->language
             = vpi_profile_language(project, specialization);
         apply_vpi_specialization_provenance(
-            *descriptor.type, project, specialization);
+            *descriptor.type, project, unit_identities, specialization);
         apply_vpi_source(*descriptor.type, project, object.source);
         descriptor.type->typespec = info.vpi_typespec;
         const auto memory = create_checked(
@@ -4739,17 +4740,15 @@ SystemVerilogVpiPublishedDesign make_systemverilog_vpi_design(
             = interpreter.container_object_value_snapshot(container);
         const auto category = container_category(type);
         auto word_type = container_word_type(specialization.language, type);
-        if (const auto unit = std::ranges::find(
-                project.systemverilog_hir.units(), specialization.unit,
-                &semantic::sv::Unit::id);
+        if (const auto unit = project.systemverilog_hir.find_unit(specialization.unit);
             specialization.language == semantic::Language::system_verilog
-            && unit != project.systemverilog_hir.units().end()) {
+            && unit != nullptr) {
             apply_packed_word_dimensions(word_type,
                 project.systemverilog_hir, *unit, object.name);
         }
         word_type.language = vpi_profile_language(project, specialization);
         apply_vpi_specialization_provenance(
-            word_type, project, specialization);
+            word_type, project, unit_identities, specialization);
         apply_vpi_source(word_type, project, object.source);
         if (net_array) {
             word_type.net_kind = runtime::SystemVerilogVpiNetKind::Wire;
@@ -4997,7 +4996,7 @@ SystemVerilogVpiPublishedDesign make_systemverilog_vpi_design(
                 type.direction = runtime::SystemVerilogVpiDirection::Inout;
             }
         }
-        apply_vpi_specialization_provenance(type, project, specialization);
+        apply_vpi_specialization_provenance(type, project, unit_identities, specialization);
         apply_vpi_source(type, project, object.source);
         runtime::SystemVerilogVpiObjectDescriptor descriptor;
         descriptor.kind = port != ports.end()
@@ -5044,14 +5043,12 @@ SystemVerilogVpiPublishedDesign make_systemverilog_vpi_design(
             specialization.instance.value());
         auto path = vpi_occurrence_path(instance, process.name);
         const semantic::sv::ConcurrentAssertion* assertion_source { };
-        const auto unit = std::ranges::find(
-            project.systemverilog_hir.units(), specialization.unit,
-            &semantic::sv::Unit::id);
+        const auto unit = project.systemverilog_hir.find_unit(specialization.unit);
         // The statement the elaborator recorded for an assertion process
         // (37.49).
         if (specialization.language
                 == semantic::Language::system_verilog
-            && unit != project.systemverilog_hir.units().end()
+            && unit != nullptr
             && process.assertion) {
             assertion_source = semantic::sv::find_concurrent_assertion(
                 *unit, *process.assertion);
@@ -5143,7 +5140,7 @@ SystemVerilogVpiPublishedDesign make_systemverilog_vpi_design(
             continue;
         }
         const auto process_handle = create_systemverilog_vpi_process(
-            *result.registry, project, process, descriptor.parent,
+            *result.registry, project, unit_identities, process, descriptor.parent,
             std::move(descriptor.name), path, synthesized_name,
             checker_expanded ? assertion_source->checker_instance
                              : std::string { });
@@ -5158,7 +5155,7 @@ SystemVerilogVpiPublishedDesign make_systemverilog_vpi_design(
             assertion_type.language
                 = vpi_profile_language(project, specialization);
             apply_vpi_specialization_provenance(
-                assertion_type, project, specialization);
+                assertion_type, project, unit_identities, specialization);
             apply_vpi_source(assertion_type, project,
                 assertion_source == nullptr
                     ? process.source
@@ -5212,9 +5209,8 @@ SystemVerilogVpiPublishedDesign make_systemverilog_vpi_design(
         }
         const auto& specialization = project.design_ir.specializations().at(
             instance.specialization.value());
-        const auto unit = std::ranges::find(project.systemverilog_hir.units(),
-            specialization.unit, &semantic::sv::Unit::id);
-        if (unit == project.systemverilog_hir.units().end()) {
+        const auto unit = project.systemverilog_hir.find_unit(specialization.unit);
+        if (unit == nullptr) {
             continue;
         }
         const std::string interface_path {
@@ -5308,9 +5304,8 @@ SystemVerilogVpiPublishedDesign make_systemverilog_vpi_design(
         }
         const auto& specialization = project.design_ir.specializations().at(
             instance.specialization.value());
-        const auto unit = std::ranges::find(project.systemverilog_hir.units(),
-            specialization.unit, &semantic::sv::Unit::id);
-        if (unit == project.systemverilog_hir.units().end()) {
+        const auto unit = project.systemverilog_hir.find_unit(specialization.unit);
+        if (unit == nullptr) {
             continue;
         }
         const std::string instance_path {
@@ -5449,9 +5444,8 @@ SystemVerilogVpiPublishedDesign make_systemverilog_vpi_design(
         }
         const auto& specialization = project.design_ir.specializations().at(
             instance.specialization.value());
-        const auto unit = std::ranges::find(project.systemverilog_hir.units(),
-            specialization.unit, &semantic::sv::Unit::id);
-        if (unit == project.systemverilog_hir.units().end()
+        const auto unit = project.systemverilog_hir.find_unit(specialization.unit);
+        if (unit == nullptr
             || unit->generates.empty()) {
             continue;
         }
@@ -5488,12 +5482,12 @@ SystemVerilogVpiPublishedDesign make_systemverilog_vpi_design(
         for (const auto& instance : project.design_ir.instances()) {
             const auto& specialization = project.design_ir.specializations().at(
                 instance.specialization.value());
-            const auto unit = std::ranges::find(
-                units, specialization.unit, &semantic::sv::Unit::id);
-            if (unit != units.end() && !unit->generates.empty()) {
+            const auto* const unit
+                = project.systemverilog_hir.find_unit(specialization.unit);
+            if (unit != nullptr && !unit->generates.empty()) {
                 generate_units.emplace(
                     std::string { project.design_ir.path(instance.path) },
-                    static_cast<std::uint32_t>(unit - units.begin()));
+                    static_cast<std::uint32_t>(unit - units.data()));
             }
         }
         // The published scopes and instances by path, a scope before an
@@ -5688,9 +5682,8 @@ SystemVerilogVpiPublishedDesign make_systemverilog_vpi_design(
         }
         const auto& specialization = project.design_ir.specializations().at(
             instance.specialization.value());
-        const auto unit = std::ranges::find(project.systemverilog_hir.units(),
-            specialization.unit, &semantic::sv::Unit::id);
-        if (unit == project.systemverilog_hir.units().end()) {
+        const auto unit = project.systemverilog_hir.find_unit(specialization.unit);
+        if (unit == nullptr) {
             continue;
         }
         const std::string instance_path {
@@ -6002,6 +5995,7 @@ fsim_vpi_handle_v1 create_systemverilog_vpi_memory_word(
 SystemVerilogVpiMaterializedChildren materialize_systemverilog_vpi_children(
     runtime::SystemVerilogVpiObjectRegistry& registry,
     const BuiltProject& project,
+    const VpiUnitIdentityIndex& unit_identities,
     const runtime::simir::Interpreter& interpreter,
     const fsim_vpi_handle_v1 parent,
     const SystemVerilogVpiDeferredChildren& deferred)
@@ -6022,7 +6016,7 @@ SystemVerilogVpiMaterializedChildren materialize_systemverilog_vpi_children(
         }
     }
     for (const auto& process : deferred.processes) {
-        (void)create_systemverilog_vpi_process(registry, project,
+        (void)create_systemverilog_vpi_process(registry, project, unit_identities,
             project.design_ir.processes().at(process.process), parent,
             process.name, process.path, process.synthesized_name);
     }
@@ -6033,8 +6027,8 @@ SystemVerilogVpiMaterializedChildren materialize_systemverilog_vpi_children(
         }
     }
     if (!deferred.generate_scopes.empty()) {
-        materialize_vpi_generate_scopes(
-            registry, project, parent, deferred.generate_scopes);
+        materialize_vpi_generate_scopes(registry, project, unit_identities,
+            parent, deferred.generate_scopes);
     }
     return result;
 }
