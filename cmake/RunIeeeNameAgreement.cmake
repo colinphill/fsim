@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
-# Runs the projection-names tool and compares its output with the names the
+# Runs the package-names tool (the declarations of the precompiled IEEE
+# packages) and compares its output with the names the
 # derived per-standard IEEE package sources declare
 # (scripts/check_ieee_derived_sources.py names).
 foreach(required IN ITEMS FSIM_NAMES_TOOL FSIM_PYTHON FSIM_SOURCE_DIR

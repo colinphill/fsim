@@ -14115,6 +14115,36 @@ private:
         }
         case KOp::unary_not:
             return unknown_of(inst.x);
+        case KOp::reduce: {
+            // E2 F7: the nine-valued reduction (std_logic_1164-body
+            // :509-576) is 'U' when an element is 'U' and no element decides
+            // the result first ('0' or 'L' for "and", '1' or 'H' for "or");
+            // "xor" is 'U' for any 'U'. The result's word (X for 'U') is the
+            // four-state reduction's (emit_reduce).
+            if (inst.aux != detail::reduce_nine_valued) {
+                return nullptr;
+            }
+            const auto value = load_register(inst.x);
+            auto* m = constant(mask_of(inst.width));
+            auto* uninitialized = nonzero(builder_.CreateAnd(unknown_of(inst.x), m));
+            llvm::Value* decisive = nullptr;
+            switch (static_cast<ReductionOperator>(inst.sub)) {
+            case ReductionOperator::bit_and:
+                decisive = nonzero(builder_.CreateAnd(
+                    builder_.CreateAnd(bit_not(value.a), bit_not(value.b)), m));
+                break;
+            case ReductionOperator::bit_or:
+                decisive = nonzero(builder_.CreateAnd(
+                    builder_.CreateAnd(value.a, bit_not(value.b)), m));
+                break;
+            default:
+                break;
+            }
+            return builder_.CreateZExt(decisive != nullptr
+                    ? builder_.CreateAnd(uninitialized, builder_.CreateNot(decisive))
+                    : uninitialized,
+                i64_);
+        }
         case KOp::conditional: {
             const auto condition = load_register(inst.x);
             auto* a0 = builder_.CreateAnd(condition.a, constant(1U));
@@ -14255,7 +14285,15 @@ private:
             break;
         case KOp::store_vhdl:
         case KOp::generic:
+        // E2 K2: the helper stores its results with their masks.
+        case KOp::file:
+        case KOp::string_report:
         case KOp::net_delay:
+        // E2 K1: their helpers write the masks through the register file.
+        case KOp::vital_delay:
+        case KOp::vital_check:
+        case KOp::vital_memory:
+        case KOp::host_attribute:
             break;
         default:
             if (result_unknown != nullptr) {
@@ -17024,12 +17062,27 @@ private:
     {
         using runtime::simir::ReductionOperator;
         const auto bits = inst.width;
-        const auto value = load_wide(inst.x, bits, false);
+        // E2 F7: the nine-valued reduction also reads the 'U' plane and
+        // gives the narrow result's 'U' mask (unknown_after).
+        const bool nine = detail::wide_reduce_nine_valued(inst);
+        const auto value = load_wide(inst.x, bits,
+            nine && wide_has(inst, detail::wide_alu_masks, 1U));
         auto* zero = wide_constant(bits, 0U);
         auto* ones = builder_.CreateAnd(value.a, builder_.CreateNot(value.b));
         auto* zeros = builder_.CreateAnd(builder_.CreateNot(value.a),
             builder_.CreateNot(value.b));
         auto* unknown = builder_.CreateICmpNE(value.b, zero);
+        if (nine) {
+            auto* uninitialized = value.u != nullptr
+                ? builder_.CreateICmpNE(value.u, zero) : builder_.getFalse();
+            const auto operation = static_cast<ReductionOperator>(inst.sub);
+            auto* decisive = operation == ReductionOperator::bit_and
+                ? builder_.CreateICmpNE(zeros, zero)
+                : operation == ReductionOperator::bit_or
+                ? builder_.CreateICmpNE(ones, zero) : builder_.getFalse();
+            last_unknown_ = builder_.CreateZExt(
+                builder_.CreateAnd(uninitialized, builder_.CreateNot(decisive)), i64_);
+        }
         const auto count = [&] {
             return builder_.CreateUnaryIntrinsic(llvm::Intrinsic::ctpop, ones);
         };
@@ -19054,7 +19107,10 @@ private:
     {
         using runtime::simir::ReductionOperator;
         const auto bits = inst.width;
-        const auto value = operand_words(inst.x, bits, false);
+        // E2 F7: the nine-valued reduction also reads the 'U' plane.
+        const bool nine = detail::wide_reduce_nine_valued(inst);
+        const auto value = operand_words(inst.x, bits,
+            nine && wide_has(inst, detail::wide_alu_masks, 1U));
         if ((inst.sub & runtime::simir::kernel_word::reduce_count) != 0U) {
             const auto states = static_cast<std::uint8_t>(inst.sub & 0x0FU);
             const auto total = each_word(bits, { constant(0U) },
@@ -19067,9 +19123,10 @@ private:
             store_register(inst.d, { total[0], constant(0U) });
             return;
         }
-        // (a zero, a one, an unknown, the count of ones).
+        // (a zero, a one, an unknown, the count of ones, a 'U').
         const auto seen = each_word(bits,
-            { builder_.getFalse(), builder_.getFalse(), builder_.getFalse(), constant(0U) },
+            { builder_.getFalse(), builder_.getFalse(), builder_.getFalse(), constant(0U),
+                builder_.getFalse() },
             [&](llvm::Value* k, const Carried& state) -> Carried {
                 auto* a = read_word(value, 0U, k);
                 auto* b = read_word(value, 1U, k);
@@ -19080,8 +19137,18 @@ private:
                     builder_.CreateOr(state[1], nonzero(ones)),
                     builder_.CreateOr(state[2], nonzero(b)),
                     builder_.CreateAdd(state[3],
-                        builder_.CreateUnaryIntrinsic(llvm::Intrinsic::ctpop, ones)) };
+                        builder_.CreateUnaryIntrinsic(llvm::Intrinsic::ctpop, ones)),
+                    builder_.CreateOr(state[4], nonzero(read_word(value, 2U, k))) };
             });
+        if (nine) {
+            // The narrow result's 'U' mask (unknown_after): 'U' unless an
+            // element decides the table first.
+            const auto operation = static_cast<ReductionOperator>(inst.sub);
+            auto* decisive = operation == ReductionOperator::bit_and ? seen[0]
+                : operation == ReductionOperator::bit_or ? seen[1] : builder_.getFalse();
+            last_unknown_ = builder_.CreateZExt(
+                builder_.CreateAnd(seen[4], builder_.CreateNot(decisive)), i64_);
+        }
         switch (static_cast<ReductionOperator>(inst.sub)) {
         case ReductionOperator::one_hot:
             store_register(inst.d, scalar_bool(builder_.CreateICmpEQ(seen[3], constant(1U))));
@@ -19433,6 +19500,60 @@ private:
                 builder_.CreateBr(report_skip);
                 builder_.SetInsertPoint(report_skip);
             }
+            break;
+        }
+        case KOp::vital_delay:
+        case KOp::vital_check:
+        case KOp::vital_memory:
+        case KOp::host_attribute: {
+            // E2 K1: the instruction's own helper (one per kind, no
+            // dispatch over operation kinds): it reads the operation's
+            // registers and writes its result through the register file (an
+            // instruction with these kinds keeps every register of the body
+            // there, see operands()).
+            auto* type = llvm::FunctionType::get(llvm::Type::getVoidTy(context_),
+                { ptr_, ptr_, i32_ }, false);
+            const char* name = inst.op == KOp::vital_delay ? "fsim_sk_vital_delay"
+                : inst.op == KOp::vital_check              ? "fsim_sk_vital_check"
+                : inst.op == KOp::vital_memory             ? "fsim_sk_vital_memory"
+                                                           : "fsim_sk_host_attribute";
+            builder_.CreateCall(type, helper_symbol(name, type),
+                { frame_, registers_, llvm::ConstantInt::get(i32_, at) });
+            cache_.clear();
+            if (two_state_ && inst.op != KOp::vital_delay) {
+                // A result with X or 'U' bits continues in the full code
+                // (status 4, see StaticKernel::native_dedicated).
+                (void)continue_point();
+            }
+            check_status();
+            break;
+        }
+        // E2 K2: a file operation (IEEE 1800-2023 21.3; IEEE 1076-2019
+        // 5.5.2, 16.4) or a report (10.8, 10.9) calls its own helper:
+        // fsim_sk_file_<name> of FileOp `sub`, fsim_sk_string_report of a
+        // computed report, fsim_sk_report of a report statement.
+        case KOp::file:
+        case KOp::string_report: {
+            auto* type = llvm::FunctionType::get(llvm::Type::getVoidTy(context_),
+                { ptr_, ptr_, i32_ }, false);
+            std::string name = inst.sub == detail::string_report_constant
+                ? "fsim_sk_report" : "fsim_sk_string_report";
+            if (inst.op == KOp::file) {
+                if (inst.sub >= detail::file_op_count) {
+                    throw std::logic_error("static kernel file instruction has no operation");
+                }
+                name = std::string { "fsim_sk_file_" } + detail::file_op_names[inst.sub];
+            }
+            builder_.CreateCall(type, helper_symbol(name.c_str(), type),
+                { frame_, registers_, llvm::ConstantInt::get(i32_, at) });
+            // The helper reads and writes registers through the pointer.
+            cache_.clear();
+            if (two_state_ && inst.op == KOp::file) {
+                // A result with X or 'U' bits continues in the full code
+                // after the instruction (status 4, StaticKernel::native_file).
+                (void)continue_point();
+            }
+            check_status();
             break;
         }
         case KOp::sva_tick: {
@@ -22653,6 +22774,10 @@ private:
         add("fsim_sk_flush_writes", helpers.flush_writes);
         add("fsim_sk_container_publish", helpers.container_publish);
         add("fsim_sk_net_delay", helpers.net_delay);
+        add("fsim_sk_vital_delay", helpers.vital_delay);
+        add("fsim_sk_vital_check", helpers.vital_check);
+        add("fsim_sk_vital_memory", helpers.vital_memory);
+        add("fsim_sk_host_attribute", helpers.host_attribute);
         add("fsim_sk_sva_tick", helpers.sva_tick);
         add("fsim_sk_sva_ensure", helpers.sva_ensure);
         add("fsim_sk_sva_grow", helpers.sva_grow);
@@ -22679,6 +22804,15 @@ private:
         add("fsim_sk_str_format", helpers.str_format);
         add("fsim_sk_str_radix", helpers.str_radix);
         add("fsim_sk_str_method", helpers.str_method);
+        // E2 K2: one helper per file operation, and the computed report.
+        for (std::size_t op = 0U; op < helpers.file_ops.size(); ++op) {
+            if (helpers.file_ops[op] != nullptr) {
+                add((std::string { "fsim_sk_file_" } + detail::file_op_names[op]).c_str(),
+                    helpers.file_ops[op]);
+            }
+        }
+        add("fsim_sk_string_report", helpers.string_report);
+        add("fsim_sk_report", helpers.report);
         add("fegetround", static_cast<int (*)()>(&::fegetround));
         // The math library (KOp::scalar; the reference's std:: calls, and
         // the library forms of rounding and remainder).

@@ -10,6 +10,7 @@
 
 #include "fsim/runtime/simir.hpp"
 
+#include <algorithm>
 #include <bit>
 #include <cstdint>
 #include <limits>
@@ -188,6 +189,131 @@ inline constexpr std::uint8_t reduce_count = 0x80U;
                                                      : Logic4::zero);
     }
     return scalar(Logic4::x);
+}
+
+/// The nine-valued reduction of std_logic_1164 ("and", "or", "xor" of a
+/// std_ulogic_vector; std_logic_1164-body :509-576). The tables are
+/// commutative and associative, so the fold over the elements has the same
+/// result in any order: "and" is '0' when any element is '0' or 'L', else
+/// 'U' when any is 'U', else 'X' when any is 'X', 'Z', 'W' or '-', else '1';
+/// "or" is the dual with '1' and 'H'; "xor" is 'U' when any element is 'U',
+/// else 'X' when any is a metavalue, else the parity of the '1' and 'H'
+/// elements. An empty vector gives the fold's start value ('1' for "and",
+/// '0' otherwise).
+struct Reduce9Seen {
+    bool zero { };
+    bool one { };
+    bool uninitialized { };
+    bool metavalue { };
+    /// Parity of the strong or weak one elements.
+    bool odd { };
+};
+
+[[nodiscard]] constexpr bool reduces_nine_valued(
+    const ReductionOperator operation) noexcept
+{
+    return operation == ReductionOperator::bit_and
+        || operation == ReductionOperator::bit_or
+        || operation == ReductionOperator::bit_xor;
+}
+
+[[nodiscard]] constexpr Logic9 reduce9_result(const ReductionOperator operation,
+    const Reduce9Seen seen) noexcept
+{
+    switch (operation) {
+    case ReductionOperator::bit_and:
+        return seen.zero ? Logic9::zero
+            : seen.uninitialized ? Logic9::u
+            : seen.metavalue ? Logic9::x : Logic9::one;
+    case ReductionOperator::bit_or:
+        return seen.one ? Logic9::one
+            : seen.uninitialized ? Logic9::u
+            : seen.metavalue ? Logic9::x : Logic9::zero;
+    default:
+        return seen.uninitialized ? Logic9::u
+            : seen.metavalue ? Logic9::x
+            : seen.odd ? Logic9::one : Logic9::zero;
+    }
+}
+
+/// A scalar Logic9 result as a register word and its 'U' mask: 'U' is the
+/// word X with the mask set (see UWord).
+struct Reduced9 {
+    Word value;
+    std::uint64_t unknown { };
+};
+
+[[nodiscard]] constexpr Reduced9 reduced9_word(const Logic9 code) noexcept
+{
+    switch (code) {
+    case Logic9::zero:
+        return { { 0U, 0U }, 0U };
+    case Logic9::one:
+        return { { 1U, 0U }, 0U };
+    case Logic9::u:
+        return { { 1U, 1U }, 1U };
+    default:
+        return { { 1U, 1U }, 0U };
+    }
+}
+
+/// KOp::reduce of a Logic9 register (aux reduce_nine_valued) of `width` bits:
+/// `value` is the register word and `unknown` its 'U' mask (UWord). The weak
+/// elements read as the Logic4 value their word holds: 'L' and 'H' as 0 and
+/// 1, 'W' and '-' as metavalues.
+[[nodiscard]] constexpr Reduced9 reduce9(const ReductionOperator operation,
+    const Word value, const std::uint64_t unknown, const std::uint32_t width) noexcept
+{
+    const auto m = mask(width);
+    const auto uninitialized = unknown & m;
+    Reduce9Seen seen;
+    seen.zero = (~value.a & ~value.b & m) != 0U;
+    seen.one = (value.a & ~value.b & m) != 0U;
+    seen.uninitialized = uninitialized != 0U;
+    seen.metavalue = (value.b & ~uninitialized & m) != 0U;
+    seen.odd = (std::popcount(value.a & ~value.b & m) & 1) != 0;
+    return reduced9_word(reduce9_result(operation, seen));
+}
+
+/// The nine-valued reduction of a Logic9 packed value of any width, word
+/// parallel over its four code planes (U 0000, X 0001, 0 0010, 1 0011,
+/// Z 0100, W 0101, L 0110, H 0111, '-' 1000): a one-element Logic9 result.
+[[nodiscard]] inline PackedLogic4 reduce_logic9_value(
+    const ReductionOperator operation, const PackedLogic4& operand)
+{
+    const auto promoted = operand.is_logic9() ? std::optional<PackedLogic4> {}
+                                              : std::optional { operand.promoted_to_logic9() };
+    const PackedLogic4& source = promoted ? *promoted : operand;
+    const auto width = static_cast<std::size_t>(source.width());
+    const auto words = (width + 63U) / 64U;
+    const auto planes = [&](const std::size_t plane, const std::size_t word) {
+        const auto span = source.logic9_plane_words(plane);
+        return word < span.size() ? span[word] : std::uint64_t { 0 };
+    };
+    Reduce9Seen seen;
+    for (std::size_t word = 0U; word < words; ++word) {
+        const auto count = std::min<std::size_t>(64U, width - 64U * word);
+        const auto m = mask(static_cast<std::uint32_t>(count));
+        const auto p0 = planes(0U, word);
+        const auto p1 = planes(1U, word);
+        const auto p2 = planes(2U, word);
+        const auto p3 = planes(3U, word);
+        const auto one = p1 & p0 & m;                      // 1, H
+        const auto zero = p1 & ~p0 & ~p3 & m;              // 0, L
+        const auto uninitialized = ~(p0 | p1 | p2 | p3) & m;
+        seen.zero = seen.zero || zero != 0U;
+        seen.one = seen.one || one != 0U;
+        seen.uninitialized = seen.uninitialized || uninitialized != 0U;
+        seen.metavalue = seen.metavalue
+            || ((m & ~one & ~zero & ~uninitialized) != 0U);
+        seen.odd = seen.odd != ((std::popcount(one) & 1) != 0);
+    }
+    const auto result = reduced9_word(reduce9_result(operation, seen));
+    const auto code = result.unknown != 0U ? std::uint64_t { 0 }
+        : result.value.b != 0U ? std::uint64_t { 1 }
+        : result.value.a != 0U ? std::uint64_t { 3 } : std::uint64_t { 2 };
+    return PackedLogic4::from_logic9_word(Logic9Word { 1U,
+        { code & 1U, (code >> 1U) & 1U, 0U, 0U } });
 }
 
 /// KOp::reduce's sub: a ReductionOperator, or a count (reduce_count).

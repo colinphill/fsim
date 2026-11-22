@@ -7,6 +7,7 @@
 
 #include <initializer_list>
 #include <array>
+#include <atomic>
 #include <optional>
 #include <memory>
 #include <mutex>
@@ -689,9 +690,10 @@ public:
     /// Rebuild non-owning dense-ID indexes after a completed HIR mutation
     /// phase and before sharing the design with parallel readers.
     void refresh_lookup_indexes();
-    /// Whether the design's own lookup indexes match its HIR tables: same
-    /// storage, size and structure generation (a lookup after a structural
-    /// change reads a rebuilt copy instead).
+    /// Whether every lookup-index section built in the design's own indexes
+    /// matches its HIR tables (same storage, size and structure
+    /// generation) and no section was rebuilt into a copy since the last
+    /// refresh.
     [[nodiscard]] bool lookup_indexes_current() const noexcept;
     /// Apply only linker-owned VHDL expression annotations. The input must
     /// contain one record per expression, in collection order, with matching
@@ -713,8 +715,6 @@ private:
     friend class SpecializedHirUnit;
     friend class ValidatedCompiledDesign;
 
-    static constexpr std::uint8_t systemverilog_index_language = 1U;
-    static constexpr std::uint8_t vhdl_index_language = 2U;
 
     struct RecordPositions {
         struct Record {
@@ -737,36 +737,119 @@ private:
         // table replaced as a whole) indexes again, once per storage.
         const void* full_systemverilog_data { };
         const void* full_vhdl_data { };
+        // The storage the positions were last caught up with (gate BD2 E2,
+        // V8): the lock-free lookup compares these two tables only.
+        const void* systemverilog_data { };
+        const void* vhdl_data { };
     };
 
-    // The derived lookup tables (compared as a whole by the verify-mode
-    // cross-check, FSIM_VERIFY_LOOKUP_INDEXES).
-    struct LookupIndexContent {
-        struct VhdlIdentifierHash {
-            using is_transparent = void;
+    // Gate BD2 E2 (owner 11-21, V8): the derived lookup tables are built in
+    // sections, each on first use and each from the tables it declares
+    // (lookup_section_dependencies); a lookup compares only its section's
+    // tables (storage, size, structure generation). The verify-mode
+    // cross-check compares one section with a fresh build of it.
+    struct LookupVhdlIdentifierHash {
+        using is_transparent = void;
 
-            [[nodiscard]] std::size_t operator()(
-                std::string_view) const noexcept;
-        };
+        [[nodiscard]] std::size_t operator()(
+            std::string_view) const noexcept;
+    };
 
-        struct VhdlIdentifierEqual {
-            using is_transparent = void;
+    struct LookupVhdlIdentifierEqual {
+        using is_transparent = void;
 
-            [[nodiscard]] bool operator()(
-                std::string_view, std::string_view) const noexcept;
-        };
+        [[nodiscard]] bool operator()(
+            std::string_view, std::string_view) const noexcept;
+    };
+    using LookupPositions = std::vector<std::uint32_t>;
 
-        // By unit identity: whether find_unit's identity check holds,
-        // decided once when the indexes are built.
-        std::vector<std::uint8_t> unit_identity_checks;
-        // By scope identity: see vhdl_scope_units.
-        std::vector<std::vector<const vhdl::Unit*>> vhdl_scope_units;
+    using LookupVhdlDeclarationsByName = std::unordered_map<
+        std::string_view, std::vector<DeclarationId>,
+        LookupVhdlIdentifierHash, LookupVhdlIdentifierEqual>;
+    using LookupVhdlTypeMembersByDeclaration = std::unordered_map<std::uint32_t,
+        std::vector<CompiledVhdlTypeMemberIndexEntry>>;
+    using LookupVhdlTypeMembersByName = std::unordered_map<std::string_view,
+        std::vector<CompiledVhdlTypeMemberIndexEntry>,
+        LookupVhdlIdentifierHash, LookupVhdlIdentifierEqual>;
+
+    enum class LookupSection : std::uint8_t {
+        vhdl_units,
+        unit_checks,
+        vhdl_scope_units,
+        systemverilog_scopes,
+        systemverilog_generates,
+        systemverilog_compilation_unit_packages,
+        systemverilog_import_statements,
+        vhdl_scopes,
+        vhdl_type_members,
+        vhdl_unit_items,
+        vhdl_imports,
+        vhdl_package_members,
+        scope_children,
+        systemverilog_unit_items,
+        systemverilog_scope_items,
+        vhdl_scope_items,
+        systemverilog_classes,
+        systemverilog_units,
+        references_by_owner,
+        declaration_owners,
+        vhdl_declaration_maps,
+        systemverilog_declaration_maps,
+        systemverilog_type_maps,
+        vhdl_type_maps,
+        vhdl_loops,
+        systemverilog_instance_sources,
+        systemverilog_statement_maps,
+        vhdl_generic_actuals,
+        vhdl_external_paths,
+        model_declaration_names,
+        model_scope_names,
+        vhdl_types_by_unit,
+        count_,
+    };
+    static constexpr std::size_t lookup_section_count
+        = static_cast<std::size_t>(LookupSection::count_);
+
+    // Section vhdl_units (reads V:units).
+    struct VhdlUnitsLookup {
         // Primary units (entities, package declarations) by kind, library
         // and canonical name, with the number of units holding the key.
         std::unordered_map<std::string,
             std::pair<const vhdl::Unit*, std::uint32_t>>
             vhdl_primary_units_by_key;
         bool vhdl_wide_integer { };
+        std::unordered_set<std::string> vhdl_folded_libraries;
+        std::unordered_map<std::string, LookupPositions> vhdl_units_by_folded_name;
+        std::unordered_map<std::string, LookupPositions> vhdl_units_by_folded_primary_name;
+
+        bool operator==(const VhdlUnitsLookup&) const = default;
+    };
+    // Section unit_checks (reads M:units S:units V:units).
+    // find_unit's answer for one unit identity, decided once when the
+    // section is built: whether the identity check holds and the unit's HIR
+    // record then (gate BD2 E2, V8: one section currency check per lookup).
+    struct UnitIdentityCheck {
+        const sv::Unit* systemverilog { };
+        const vhdl::Unit* vhdl { };
+        bool holds { };
+
+        bool operator==(const UnitIdentityCheck&) const = default;
+    };
+    struct UnitChecksLookup {
+        // By unit identity.
+        std::vector<UnitIdentityCheck> unit_identity_checks;
+
+        bool operator==(const UnitChecksLookup&) const = default;
+    };
+    // Section vhdl_scope_units (reads M:scopes M:units S:units V:units).
+    struct VhdlScopeUnitsLookup {
+        // By scope identity: see vhdl_scope_units.
+        std::vector<std::vector<const vhdl::Unit*>> vhdl_scope_units;
+
+        bool operator==(const VhdlScopeUnitsLookup&) const = default;
+    };
+    // Section systemverilog_scopes (reads M:scopes S:declarations).
+    struct SystemverilogScopesLookup {
         std::vector<std::vector<DeclarationId>>
             systemverilog_declarations_by_scope;
         std::vector<std::unordered_map<std::string_view,
@@ -776,6 +859,11 @@ private:
         std::vector<DeclarationId> systemverilog_unscoped_declarations;
         std::unordered_map<std::string_view, std::vector<DeclarationId>>
             systemverilog_unscoped_declarations_by_name;
+
+        bool operator==(const SystemverilogScopesLookup&) const = default;
+    };
+    // Section systemverilog_generates (reads S:processes S:units).
+    struct SystemverilogGeneratesLookup {
         std::unordered_map<std::uint32_t,
             std::vector<CompiledSystemVerilogGeneratePath>>
             systemverilog_generate_paths;
@@ -785,184 +873,367 @@ private:
         // Scopes opened both by a generate block and by a process; their
         // genvar visibility follows region order (systemverilog_genvar_scope).
         std::unordered_set<std::uint32_t> systemverilog_genvar_unordered_scopes;
-        std::vector<std::vector<std::uint32_t>>
-            systemverilog_import_statements_by_scope;
+
+        bool operator==(const SystemverilogGeneratesLookup&) const = default;
+    };
+    // Section systemverilog_compilation_unit_packages (reads S:units M:units).
+    struct SystemverilogCompilationUnitPackagesLookup {
         // By unit identity: see systemverilog_compilation_unit_package.
         std::vector<const sv::Unit*> systemverilog_compilation_unit_packages;
+
+        bool operator==(const SystemverilogCompilationUnitPackagesLookup&) const = default;
+    };
+    // Section systemverilog_import_statements (reads S:statements M:scopes).
+    struct SystemverilogImportStatementsLookup {
+        std::vector<std::vector<std::uint32_t>>
+            systemverilog_import_statements_by_scope;
+
+        bool operator==(const SystemverilogImportStatementsLookup&) const = default;
+    };
+    // Section vhdl_scopes (reads V:declarations M:scopes).
+    struct VhdlScopesLookup {
         std::vector<std::vector<DeclarationId>>
             vhdl_declarations_by_scope;
-        using VhdlDeclarationsByName = std::unordered_map<
-            std::string_view, std::vector<DeclarationId>,
-            VhdlIdentifierHash, VhdlIdentifierEqual>;
-        std::vector<VhdlDeclarationsByName>
+        std::vector<LookupVhdlDeclarationsByName>
             vhdl_declarations_by_scope_and_name;
         std::vector<DeclarationId> vhdl_unscoped_declarations;
-        VhdlDeclarationsByName vhdl_unscoped_declarations_by_name;
+        LookupVhdlDeclarationsByName vhdl_unscoped_declarations_by_name;
         std::unordered_map<std::string_view,
             std::vector<DeclarationId>,
-            VhdlIdentifierHash, VhdlIdentifierEqual>
+            LookupVhdlIdentifierHash, LookupVhdlIdentifierEqual>
             vhdl_type_declarations_by_name;
+
+        bool operator==(const VhdlScopesLookup&) const = default;
+    };
+    // Section vhdl_type_members (reads V:types).
+    struct VhdlTypeMembersLookup {
         std::unordered_map<std::string_view, std::vector<std::uint32_t>,
-            VhdlIdentifierHash, VhdlIdentifierEqual>
+            LookupVhdlIdentifierHash, LookupVhdlIdentifierEqual>
             vhdl_type_positions_by_name;
+        LookupVhdlTypeMembersByDeclaration vhdl_enumeration_literals_by_declaration;
+        LookupVhdlTypeMembersByName vhdl_enumeration_literals_by_spelling;
+        LookupVhdlTypeMembersByDeclaration vhdl_physical_units_by_declaration;
+        LookupVhdlTypeMembersByName vhdl_physical_units_by_name;
+
+        bool operator==(const VhdlTypeMembersLookup&) const = default;
+    };
+    // Section vhdl_unit_items (reads M:scopes M:units V:declarations V:expressions V:statements V:processes V:instances V:types).
+    struct VhdlUnitItemsLookup {
+        std::vector<CompiledVhdlUnitItems> vhdl_unit_items;
+
+        bool operator==(const VhdlUnitItemsLookup&) const = default;
+    };
+    // Section vhdl_imports (reads M:units M:references V:units).
+    struct VhdlImportsLookup {
         std::vector<std::vector<CompiledVhdlImport>>
             vhdl_imports_by_unit;
-        std::vector<CompiledVhdlUnitItems> vhdl_unit_items;
+
+        bool operator==(const VhdlImportsLookup&) const = default;
+    };
+    // Section vhdl_package_members (reads V:units V:declarations V:types M:declarations S:declarations).
+    struct VhdlPackageMembersLookup {
         std::unordered_map<std::string_view,
             std::vector<CompiledVhdlPackageMemberIndexEntry>,
-            VhdlIdentifierHash, VhdlIdentifierEqual>
+            LookupVhdlIdentifierHash, LookupVhdlIdentifierEqual>
             vhdl_package_members;
-        using VhdlTypeMembersByDeclaration = std::unordered_map<std::uint32_t,
-            std::vector<CompiledVhdlTypeMemberIndexEntry>>;
-        using VhdlTypeMembersByName = std::unordered_map<std::string_view,
-            std::vector<CompiledVhdlTypeMemberIndexEntry>,
-            VhdlIdentifierHash, VhdlIdentifierEqual>;
-        VhdlTypeMembersByDeclaration vhdl_enumeration_literals_by_declaration;
-        VhdlTypeMembersByName vhdl_enumeration_literals_by_spelling;
-        VhdlTypeMembersByDeclaration vhdl_physical_units_by_declaration;
-        VhdlTypeMembersByName vhdl_physical_units_by_name;
 
+        bool operator==(const VhdlPackageMembersLookup&) const = default;
+    };
+    // Section scope_children (reads M:scopes).
+    struct ScopeChildrenLookup {
+        std::vector<std::vector<ScopeId>> scope_children;
+
+        bool operator==(const ScopeChildrenLookup&) const = default;
+    };
+    // Section systemverilog_unit_items (reads M:scopes M:units S:declarations S:expressions S:statements S:processes S:instances S:classes S:types).
+    struct SystemverilogUnitItemsLookup {
         // Gate BD2 E1 H1-H7 (compiled_design_lookup_extended.cpp).
         std::vector<CompiledSystemVerilogUnitItems> systemverilog_unit_items;
+
+        bool operator==(const SystemverilogUnitItemsLookup&) const = default;
+    };
+    // Section systemverilog_scope_items (reads M:scopes S:expressions S:processes).
+    struct SystemverilogScopeItemsLookup {
         std::vector<std::vector<std::uint32_t>> systemverilog_expressions_by_scope;
-        std::vector<std::vector<std::uint32_t>> vhdl_expressions_by_scope;
         std::vector<std::vector<std::uint32_t>> systemverilog_processes_by_scope;
+
+        bool operator==(const SystemverilogScopeItemsLookup&) const = default;
+    };
+    // Section vhdl_scope_items (reads M:scopes V:expressions V:processes).
+    struct VhdlScopeItemsLookup {
+        std::vector<std::vector<std::uint32_t>> vhdl_expressions_by_scope;
         std::vector<std::vector<std::uint32_t>> vhdl_processes_by_scope;
-        std::vector<std::vector<ScopeId>> scope_children;
-        using Positions = std::vector<std::uint32_t>;
-        std::unordered_map<std::string_view, Positions>
+
+        bool operator==(const VhdlScopeItemsLookup&) const = default;
+    };
+    // Section systemverilog_classes (reads S:classes S:declarations).
+    struct SystemverilogClassesLookup {
+        std::unordered_map<std::string_view, LookupPositions>
             systemverilog_classes_by_identity;
-        std::unordered_map<std::string, Positions>
+        std::unordered_map<std::string, LookupPositions>
             systemverilog_classes_by_declaration_identity;
-        std::unordered_map<std::string_view, Positions>
+        std::unordered_map<std::string_view, LookupPositions>
             systemverilog_classes_by_name;
-        std::unordered_map<std::uint32_t, Positions>
+        std::unordered_map<std::uint32_t, LookupPositions>
             systemverilog_classes_by_scope;
-        std::unordered_map<std::string, Positions>
+        std::unordered_map<std::string, LookupPositions>
             systemverilog_classes_by_scope_and_name;
-        std::unordered_map<std::string_view, Positions>
+        std::unordered_map<std::string_view, LookupPositions>
             systemverilog_classes_by_base;
-        std::unordered_map<std::uint32_t, Positions>
+        std::unordered_map<std::uint32_t, LookupPositions>
             systemverilog_classes_by_role;
         std::unordered_map<std::uint32_t, std::uint32_t>
             systemverilog_class_by_body_scope;
         std::unordered_map<std::uint32_t, CompiledSystemVerilogClassMember>
             systemverilog_class_members;
-        std::unordered_map<std::string_view, Positions>
-            systemverilog_units_by_name;
-        std::unordered_map<std::string, Positions>
-            systemverilog_units_by_library;
-        std::unordered_map<std::string, Positions>
-            systemverilog_units_by_compilation_unit;
-        std::unordered_map<std::string, Positions> systemverilog_udps_by_name;
-        std::unordered_set<std::string> logical_libraries;
-        std::unordered_set<std::string> vhdl_folded_libraries;
-        std::vector<Positions> references_by_owner;
-        VhdlDeclarationsByName vhdl_declarations_by_name;
-        std::unordered_map<std::string, std::vector<DeclarationId>>
-            vhdl_declarations_by_folded_name;
-        std::unordered_map<std::string_view, std::vector<DeclarationId>>
-            systemverilog_declarations_by_name;
-        std::unordered_map<std::string_view, Positions>
-            systemverilog_types_by_name;
-        std::unordered_map<std::uint32_t, std::uint32_t>
-            systemverilog_type_by_declaration;
-        std::unordered_map<std::uint32_t, std::uint32_t>
-            vhdl_type_by_declaration;
-        std::unordered_map<std::uint32_t, std::vector<DeclarationId>>
-            systemverilog_declarations_by_type;
-        std::unordered_map<std::uint32_t, DeclarationId> declaration_owners;
-        std::unordered_map<std::uint32_t, DeclarationId> callables_by_scope;
-        std::unordered_map<std::uint32_t, DeclarationId>
-            vhdl_declarations_by_initializer;
-        std::unordered_map<std::uint32_t, std::uint32_t> vhdl_loops_by_bound;
         // H9 (owned keys: member strings live in vectors inside class
         // records, which grow without moving the classes table).
         std::unordered_map<std::string, std::vector<CompiledSystemVerilogClassMember>>
             systemverilog_class_properties_by_identity;
         std::unordered_map<std::string, std::vector<CompiledSystemVerilogClassMember>>
             systemverilog_class_methods_by_identity;
-        std::unordered_map<std::uint32_t, Positions> vhdl_types_by_declaration;
         std::unordered_map<std::uint32_t, std::vector<CompiledSystemVerilogClassMember>>
             systemverilog_member_holders;
-        std::unordered_map<std::string, Positions> systemverilog_classes_by_method_name;
-        std::unordered_map<std::string, Positions> systemverilog_classes_by_implemented;
-        std::unordered_map<std::string, Positions> systemverilog_classes_by_extended_interface;
+        std::unordered_map<std::string, LookupPositions> systemverilog_classes_by_method_name;
+        std::unordered_map<std::string, LookupPositions> systemverilog_classes_by_implemented;
+        std::unordered_map<std::string, LookupPositions> systemverilog_classes_by_extended_interface;
         std::unordered_map<std::uint32_t, std::pair<std::uint32_t, std::uint32_t>>
             systemverilog_class_parameters;
-        std::unordered_map<std::string, Positions> vhdl_units_by_folded_name;
-        std::unordered_map<std::string, Positions> vhdl_units_by_folded_primary_name;
-        // H10 (W4).
-        Positions systemverilog_export_packages;
-        Positions systemverilog_bind_units;
         std::unordered_map<std::string, std::vector<CompiledSystemVerilogClassMember>>
             systemverilog_class_methods_by_profile;
         std::unordered_set<std::string> systemverilog_class_identity_suffixes;
+        std::unordered_map<std::uint32_t, LookupPositions>
+            systemverilog_classes_by_generate_owner;
+
+        bool operator==(const SystemverilogClassesLookup&) const = default;
+    };
+    // Section systemverilog_units (reads S:units S:udps).
+    struct SystemverilogUnitsLookup {
+        std::unordered_map<std::string_view, LookupPositions>
+            systemverilog_units_by_name;
+        std::unordered_map<std::string, LookupPositions>
+            systemverilog_units_by_library;
+        std::unordered_map<std::string, LookupPositions>
+            systemverilog_units_by_compilation_unit;
+        std::unordered_map<std::string, LookupPositions> systemverilog_udps_by_name;
+        std::unordered_set<std::string> logical_libraries;
+        // H10 (W4).
+        LookupPositions systemverilog_export_packages;
+        LookupPositions systemverilog_bind_units;
+        std::unordered_set<std::string> systemverilog_modport_names;
+
+        bool operator==(const SystemverilogUnitsLookup&) const = default;
+    };
+    // Section references_by_owner (reads M:references M:units).
+    struct ReferencesByOwnerLookup {
+        std::vector<LookupPositions> references_by_owner;
+
+        bool operator==(const ReferencesByOwnerLookup&) const = default;
+    };
+    // Section declaration_owners (reads V:declarations S:declarations).
+    struct DeclarationOwnersLookup {
+        std::unordered_map<std::uint32_t, DeclarationId> declaration_owners;
+        std::unordered_map<std::uint32_t, DeclarationId> callables_by_scope;
+
+        bool operator==(const DeclarationOwnersLookup&) const = default;
+    };
+    // Section vhdl_declaration_maps (reads V:declarations).
+    struct VhdlDeclarationMapsLookup {
+        LookupVhdlDeclarationsByName vhdl_declarations_by_name;
+        std::unordered_map<std::string, std::vector<DeclarationId>>
+            vhdl_declarations_by_folded_name;
+        std::unordered_map<std::uint32_t, DeclarationId>
+            vhdl_declarations_by_initializer;
+        std::unordered_map<std::uint32_t, std::vector<DeclarationId>>
+            vhdl_declarations_by_declared_type;
+        std::unordered_set<std::uint32_t> vhdl_template_scopes;
+        std::unordered_map<std::uint32_t, std::vector<DeclarationId>>
+            vhdl_all_declarations_by_initializer;
+        std::unordered_map<std::uint64_t, std::vector<DeclarationId>>
+            vhdl_declarations_by_native;
+
+        bool operator==(const VhdlDeclarationMapsLookup&) const = default;
+    };
+    // Section systemverilog_declaration_maps (reads S:declarations).
+    struct SystemverilogDeclarationMapsLookup {
+        std::unordered_map<std::string_view, std::vector<DeclarationId>>
+            systemverilog_declarations_by_name;
+        std::unordered_map<std::uint32_t, std::vector<DeclarationId>>
+            systemverilog_declarations_by_type;
         std::unordered_set<std::string> systemverilog_resolved_type_references;
         std::unordered_map<std::uint32_t, DeclarationId>
             systemverilog_first_declaration_by_used_type;
-        std::unordered_map<std::uint32_t, std::uint32_t>
-            systemverilog_enumeration_type_by_literal;
-        std::unordered_set<std::uint32_t> systemverilog_instance_sources;
-        std::unordered_map<std::uint32_t, bool> systemverilog_deferred_actions;
         std::unordered_map<std::uint32_t, std::vector<DeclarationId>>
             systemverilog_callables_by_nested_scope;
-        std::unordered_map<std::uint32_t, std::vector<DeclarationId>>
-            vhdl_declarations_by_declared_type;
-        std::unordered_set<std::uint32_t> systemverilog_method_copy_origins;
-        std::unordered_map<std::uint32_t, Positions>
-            systemverilog_classes_by_generate_owner;
-        std::unordered_set<std::uint32_t> vhdl_template_scopes;
-        std::unordered_set<std::uint32_t> vhdl_generic_association_actuals;
-        std::unordered_set<std::uint32_t> vhdl_external_path_expressions;
+
+        bool operator==(const SystemverilogDeclarationMapsLookup&) const = default;
+    };
+    // Section systemverilog_type_maps (reads S:types).
+    struct SystemverilogTypeMapsLookup {
+        std::unordered_map<std::string_view, LookupPositions>
+            systemverilog_types_by_name;
+        std::unordered_map<std::uint32_t, std::uint32_t>
+            systemverilog_type_by_declaration;
+        std::unordered_map<std::uint32_t, std::uint32_t>
+            systemverilog_enumeration_type_by_literal;
+
+        bool operator==(const SystemverilogTypeMapsLookup&) const = default;
+    };
+    // Section vhdl_type_maps (reads V:types).
+    struct VhdlTypeMapsLookup {
+        std::unordered_map<std::uint32_t, std::uint32_t>
+            vhdl_type_by_declaration;
+        std::unordered_map<std::uint32_t, LookupPositions> vhdl_types_by_declaration;
+        std::unordered_map<std::uint32_t, LookupPositions> vhdl_types_by_form;
+
+        bool operator==(const VhdlTypeMapsLookup&) const = default;
+    };
+    // Section vhdl_loops (reads V:statements).
+    struct VhdlLoopsLookup {
+        std::unordered_map<std::uint32_t, std::uint32_t> vhdl_loops_by_bound;
         // H11 (lead).
-        std::unordered_map<std::uint32_t, Positions> vhdl_loops_by_any_bound;
-        std::unordered_map<std::uint32_t, Positions> vhdl_types_by_form;
-        std::unordered_set<std::string> systemverilog_modport_names;
-        std::unordered_map<std::uint32_t, std::vector<DeclarationId>>
-            vhdl_all_declarations_by_initializer;
+        std::unordered_map<std::uint32_t, LookupPositions> vhdl_loops_by_any_bound;
+
+        bool operator==(const VhdlLoopsLookup&) const = default;
+    };
+    // Section systemverilog_instance_sources (reads S:instances).
+    struct SystemverilogInstanceSourcesLookup {
+        std::unordered_set<std::uint32_t> systemverilog_instance_sources;
+
+        bool operator==(const SystemverilogInstanceSourcesLookup&) const = default;
+    };
+    // Section systemverilog_statement_maps (reads S:statements S:declarations M:origins).
+    struct SystemverilogStatementMapsLookup {
+        std::unordered_map<std::uint32_t, bool> systemverilog_deferred_actions;
+        std::unordered_set<std::uint32_t> systemverilog_method_copy_origins;
+
+        bool operator==(const SystemverilogStatementMapsLookup&) const = default;
+    };
+    // Section vhdl_generic_actuals (reads V:instances).
+    struct VhdlGenericActualsLookup {
+        std::unordered_set<std::uint32_t> vhdl_generic_association_actuals;
+
+        bool operator==(const VhdlGenericActualsLookup&) const = default;
+    };
+    // Section vhdl_external_paths (reads V:expressions).
+    struct VhdlExternalPathsLookup {
+        std::unordered_set<std::uint32_t> vhdl_external_path_expressions;
+
+        bool operator==(const VhdlExternalPathsLookup&) const = default;
+    };
+    // Section model_declaration_names (reads M:declarations).
+    struct ModelDeclarationNamesLookup {
         std::unordered_map<std::string, std::vector<DeclarationId>>
             model_declarations_by_folded_name;
+
+        bool operator==(const ModelDeclarationNamesLookup&) const = default;
+    };
+    // Section model_scope_names (reads M:scopes).
+    struct ModelScopeNamesLookup {
         std::unordered_map<std::string, std::vector<ScopeId>>
             scopes_by_unit_and_folded_name;
-        std::unordered_map<std::uint32_t, Positions> vhdl_types_by_declaring_unit;
-        std::unordered_map<std::uint64_t, std::vector<DeclarationId>>
-            vhdl_declarations_by_native;
+
+        bool operator==(const ModelScopeNamesLookup&) const = default;
+    };
+    // Section vhdl_types_by_unit (reads V:types V:declarations M:scopes).
+    struct VhdlTypesByUnitLookup {
+        std::unordered_map<std::uint32_t, LookupPositions> vhdl_types_by_declaring_unit;
+
+        bool operator==(const VhdlTypesByUnitLookup&) const = default;
+    };
+
+    struct LookupIndexContent
+        : VhdlUnitsLookup,
+          UnitChecksLookup,
+          VhdlScopeUnitsLookup,
+          SystemverilogScopesLookup,
+          SystemverilogGeneratesLookup,
+          SystemverilogCompilationUnitPackagesLookup,
+          SystemverilogImportStatementsLookup,
+          VhdlScopesLookup,
+          VhdlTypeMembersLookup,
+          VhdlUnitItemsLookup,
+          VhdlImportsLookup,
+          VhdlPackageMembersLookup,
+          ScopeChildrenLookup,
+          SystemverilogUnitItemsLookup,
+          SystemverilogScopeItemsLookup,
+          VhdlScopeItemsLookup,
+          SystemverilogClassesLookup,
+          SystemverilogUnitsLookup,
+          ReferencesByOwnerLookup,
+          DeclarationOwnersLookup,
+          VhdlDeclarationMapsLookup,
+          SystemverilogDeclarationMapsLookup,
+          SystemverilogTypeMapsLookup,
+          VhdlTypeMapsLookup,
+          VhdlLoopsLookup,
+          SystemverilogInstanceSourcesLookup,
+          SystemverilogStatementMapsLookup,
+          VhdlGenericActualsLookup,
+          VhdlExternalPathsLookup,
+          ModelDeclarationNamesLookup,
+          ModelScopeNamesLookup,
+          VhdlTypesByUnitLookup {
+        using VhdlIdentifierHash = LookupVhdlIdentifierHash;
+        using VhdlIdentifierEqual = LookupVhdlIdentifierEqual;
+        using Positions = LookupPositions;
+        using VhdlDeclarationsByName = LookupVhdlDeclarationsByName;
+        using VhdlTypeMembersByDeclaration = LookupVhdlTypeMembersByDeclaration;
+        using VhdlTypeMembersByName = LookupVhdlTypeMembersByName;
 
         bool operator==(const LookupIndexContent&) const = default;
     };
 
-    struct LookupIndexes : LookupIndexContent {
-        bool initialized { };
-        const CompiledDesign* owner { };
+    static constexpr std::size_t lookup_vhdl_table_count
+        = static_cast<std::size_t>(vhdl::HirTable::count_);
+    // units, declarations, statements, processes, types, expressions,
+    // classes, udps, instances.
+    static constexpr std::size_t lookup_systemverilog_table_count = 9U;
+    // Model units, scopes, declarations, references(), origins.
+    static constexpr std::size_t lookup_model_table_count = 5U;
+
+    // The tables a section was built from: storage and size of each table,
+    // the HIRs' structure generations (Hir::note_structure_changed) and, for
+    // the verify-mode cross-check only, the revisions.
+    struct LookupSnapshot {
+        std::array<const void*, lookup_vhdl_table_count> vhdl_data { };
+        std::array<std::size_t, lookup_vhdl_table_count> vhdl_sizes { };
+        std::array<std::uint64_t, lookup_vhdl_table_count> vhdl_revisions { };
+        std::array<const void*, lookup_systemverilog_table_count>
+            systemverilog_data { };
+        std::array<std::size_t, lookup_systemverilog_table_count>
+            systemverilog_sizes { };
+        std::array<const void*, lookup_model_table_count> model_data { };
+        std::array<std::size_t, lookup_model_table_count> model_sizes { };
         std::uint64_t systemverilog_revision { };
-        std::uint64_t vhdl_revision { };
-        // Each collection's storage when the indexes were built, and the
-        // HIRs' structure generations (Hir::note_structure_changed): an
-        // index derived from some collections stays current while their
-        // storage, size and keys are unchanged; in-place writes of other
-        // fields (analysis results) leave it current (gate BD2 E1, V8).
-        // The revisions are kept for the verify-mode cross-check only.
-        static constexpr std::size_t vhdl_table_count
-            = static_cast<std::size_t>(vhdl::HirTable::count_);
-        std::array<std::uint64_t, vhdl_table_count> vhdl_table_revisions { };
-        std::array<const void*, vhdl_table_count> vhdl_table_data { };
-        std::array<std::size_t, vhdl_table_count> vhdl_table_sizes { };
-        // units, declarations, statements, processes, types, expressions,
-        // classes, udps, instances.
-        static constexpr std::size_t systemverilog_table_count = 9U;
-        // semantics units, scopes, declarations; references().
-        // Model units, scopes, declarations, references, origins (H10 reads
-        // origins: method-copy origin sets).
-        static constexpr std::size_t model_table_count = 5U;
-        std::array<const void*, model_table_count> model_table_data { };
-        std::array<std::size_t, model_table_count> model_table_sizes { };
-        std::array<const void*, systemverilog_table_count>
-            systemverilog_table_data { };
-        std::array<std::size_t, systemverilog_table_count>
-            systemverilog_table_sizes { };
-        std::uint64_t systemverilog_structure_generation { };
-        std::uint64_t vhdl_structure_generation { };
+        std::uint64_t systemverilog_generation { };
+        std::uint64_t vhdl_generation { };
+    };
+
+    struct LookupSectionState {
+        std::atomic<bool> built { };
+        LookupSnapshot snapshot;
+
+        LookupSectionState() = default;
+        LookupSectionState(const LookupSectionState& other) noexcept
+            : built { other.built.load(std::memory_order_relaxed) }
+            , snapshot { other.snapshot }
+        {
+        }
+        LookupSectionState& operator=(
+            const LookupSectionState& other) noexcept
+        {
+            built.store(other.built.load(std::memory_order_relaxed),
+                std::memory_order_relaxed);
+            snapshot = other.snapshot;
+            return *this;
+        }
+    };
+
+    struct LookupIndexes : LookupIndexContent {
+        mutable std::array<LookupSectionState, lookup_section_count>
+            sections { };
         RecordPositions units;
         RecordPositions declarations;
         RecordPositions types;
@@ -972,76 +1243,35 @@ private:
         RecordPositions instances;
     };
 
-    template <typename SystemVerilogRecord, typename VhdlRecord,
-        typename Identity>
-    [[nodiscard]] CompiledLanguageView<SystemVerilogRecord, VhdlRecord>
-    indexed_language_record(const RecordPositions& positions,
-        const std::vector<SystemVerilogRecord>& systemverilog_records,
-        const std::vector<VhdlRecord>& vhdl_records,
-        const Identity id) const noexcept
-    {
-        if (!id.valid() || id.value() >= positions.records.size()) {
-            return { };
-        }
-        const auto& indexed = positions.records[id.value()];
-        if (indexed.language == systemverilog_index_language
-            && indexed.position < systemverilog_records.size()
-            && systemverilog_records[indexed.position].id == id) {
-            return { &systemverilog_records[indexed.position], nullptr };
-        }
-        if (indexed.language == vhdl_index_language
-            && indexed.position < vhdl_records.size()
-            && vhdl_records[indexed.position].id == id) {
-            return { nullptr, &vhdl_records[indexed.position] };
-        }
-        return { };
-    }
-
     [[nodiscard]] CompiledDeclarationView
     indexed_declaration(const DeclarationId id) const noexcept
     {
-        return indexed_language_record<sv::Declaration, vhdl::Declaration>(
-            lookup_indexes_.declarations, systemverilog_hir.declarations(),
-            vhdl_hir.declarations(), id);
+        return find_declaration(id).value_or(CompiledDeclarationView { });
     }
     [[nodiscard]] CompiledTypeView
     indexed_type(const TypeId id) const noexcept
     {
-        return indexed_language_record<
-            sv::TypeDefinition, vhdl::TypeDefinition>(
-            lookup_indexes_.types, systemverilog_hir.types(),
-            vhdl_hir.types(), id);
+        return find_type(id).value_or(CompiledTypeView { });
     }
     [[nodiscard]] CompiledExpressionView
     indexed_expression(const ExpressionId id) const noexcept
     {
-        if (id.valid() && id.value() >= sv::interned_constant_base) {
-            return { systemverilog_hir.find_interned_constant(id), nullptr };
-        }
-        return indexed_language_record<sv::Expression, vhdl::Expression>(
-            lookup_indexes_.expressions, systemverilog_hir.expressions(),
-            vhdl_hir.expressions(), id);
+        return find_expression(id).value_or(CompiledExpressionView { });
     }
     [[nodiscard]] CompiledStatementView
     indexed_statement(const StatementId id) const noexcept
     {
-        return indexed_language_record<sv::Statement, vhdl::Statement>(
-            lookup_indexes_.statements, systemverilog_hir.statements(),
-            vhdl_hir.statements(), id);
+        return find_statement(id).value_or(CompiledStatementView { });
     }
     [[nodiscard]] CompiledProcessView
     indexed_process(const ProcessId id) const noexcept
     {
-        return indexed_language_record<sv::Process, vhdl::Process>(
-            lookup_indexes_.processes, systemverilog_hir.processes(),
-            vhdl_hir.processes(), id);
+        return find_process(id).value_or(CompiledProcessView { });
     }
     [[nodiscard]] CompiledInstanceView
     indexed_instance(const InstanceId id) const noexcept
     {
-        return indexed_language_record<sv::Instance, vhdl::Instance>(
-            lookup_indexes_.instances, systemverilog_hir.instances(),
-            vhdl_hir.instances(), id);
+        return find_instance(id).value_or(CompiledInstanceView { });
     }
 
     std::vector<CompiledDependency> dependencies_;
@@ -1051,38 +1281,61 @@ private:
     // mutation (find_indexed); the mutex serializes that catch-up.
     mutable LookupIndexes lookup_indexes_;
     mutable std::mutex record_positions_mutex_;
-    // Indexes built from the HIR as it is after a change made since the
-    // last refresh (gate BD2 E1: a changed HIR is indexed again, never
-    // searched); kept until the next refresh so handed-out spans stay valid.
-    mutable std::mutex stale_lookup_indexes_mutex_;
+    // Sections built after a change of their tables since the last refresh
+    // (gate BD2 E1: a changed HIR is indexed again, never searched) live in
+    // further LookupIndexes objects, kept until the next refresh so
+    // handed-out spans stay valid; lookup_section_holders_[s] names the
+    // object holding the latest build of section s (null: lookup_indexes_).
+    // Builders may look up other sections (recursive mutex).
+    mutable std::recursive_mutex lookup_sections_mutex_;
     mutable std::vector<std::unique_ptr<LookupIndexes>> stale_lookup_indexes_;
-    [[nodiscard]] LookupIndexes build_lookup_indexes() const;
-    [[nodiscard]] bool indexes_current(const LookupIndexes& indexes,
-        std::span<const vhdl::HirTable> tables) const noexcept;
-    // H1-H7, called by build_lookup_indexes.
-    void build_extended_lookup_indexes(LookupIndexes& rebuilt) const;
-    [[nodiscard]] std::array<const void*, LookupIndexes::model_table_count>
-    model_table_storage_data() const noexcept;
-    [[nodiscard]] std::array<std::size_t, LookupIndexes::model_table_count>
-    model_table_storage_sizes() const noexcept;
-    [[nodiscard]] bool structure_current(const LookupIndexes& indexes,
-        std::span<const vhdl::HirTable> tables) const noexcept;
-    [[nodiscard]] bool revisions_current(const LookupIndexes& indexes,
-        std::span<const vhdl::HirTable> tables) const noexcept;
-    // FSIM_VERIFY_LOOKUP_INDEXES: indexes kept across an in-place change
-    // equal a fresh build (else std::abort, naming the missing report).
-    void verify_unchanged_structure(const LookupIndexes& indexes,
-        std::span<const vhdl::HirTable> tables) const noexcept;
-    [[nodiscard]] std::array<const void*, LookupIndexes::systemverilog_table_count>
-    systemverilog_table_storage_data() const noexcept;
-    [[nodiscard]] std::array<std::size_t, LookupIndexes::systemverilog_table_count>
-    systemverilog_table_storage_sizes() const noexcept;
-    // The indexes current for `tables` (and the SystemVerilog HIR).
-    [[nodiscard]] const LookupIndexes& indexes_for(
-        std::span<const vhdl::HirTable> tables) const noexcept;
-    [[nodiscard]] const LookupIndexes& indexes_for(
-        std::initializer_list<vhdl::HirTable> tables) const noexcept;
-    [[nodiscard]] const LookupIndexes& indexes_for_all_tables() const noexcept;
+    mutable std::array<std::atomic<const LookupIndexes*>, lookup_section_count>
+        lookup_section_holders_ { };
+    // The indexes holding a current build of `section` (built on first use).
+    [[nodiscard]] const LookupIndexes& lookup_section(
+        LookupSection section) const noexcept;
+    [[nodiscard]] bool lookup_section_current(
+        const LookupSectionState& state, LookupSection section) const noexcept;
+    [[nodiscard]] LookupSnapshot lookup_snapshot() const noexcept;
+    struct LookupDependencies;
+    [[nodiscard]] static const LookupDependencies& dependencies_of(
+        LookupSection section) noexcept;
+    [[nodiscard]] std::pair<const void*, std::size_t>
+    systemverilog_table_storage(std::size_t index) const noexcept;
+    [[nodiscard]] std::pair<const void*, std::size_t>
+    model_table_storage(std::size_t index) const noexcept;
+    template <typename Visitor>
+    static decltype(auto) visit_lookup_section(
+        LookupSection section, Visitor&& visitor);
+    // Builds `section` into `indexes` (its fields empty) and records the
+    // snapshot; caller holds lookup_sections_mutex_.
+    void build_lookup_section(
+        LookupIndexes& indexes, LookupSection section) const;
+    // The sections built in compiled_design.cpp / _lookup_extended.cpp;
+    // false: not this file's section.
+    [[nodiscard]] bool build_core_lookup_section(
+        LookupIndexes& indexes, LookupSection section) const;
+    [[nodiscard]] bool build_extended_lookup_section(
+        LookupIndexes& indexes, LookupSection section) const;
+    // FSIM_VERIFY_LOOKUP_INDEXES: a section kept across an in-place change
+    // equals a fresh build of it (else std::abort, naming the missing
+    // report).
+    void verify_lookup_section(
+        const LookupIndexes& indexes, LookupSection section) const noexcept;
+    // Every section empty and unbuilt, record positions unbuilt.
+    void reset_lookup_indexes() noexcept;
+    // Before a move: sections of lookup_indexes_ that are not current (or
+    // whose latest build lives in another object) are emptied, so moved
+    // indexes hold current sections only.
+    void drop_stale_lookup_sections() noexcept;
+    // find_unit's identity checks while their section is current: built on
+    // the first call after a refresh, never rebuilt on a change (the full
+    // identity comparison answers then, as before).
+    [[nodiscard]] const std::vector<UnitIdentityCheck>*
+    current_unit_identity_checks() const noexcept;
+    // find_unit by the full identity comparison (no checks section).
+    [[nodiscard]] std::optional<CompiledUnitView> find_unit_checked(
+        UnitId id) const noexcept;
     // Unit positions in semantics.units() by lookup identity (kind,
     // library, name, secondary name), caught up from the table's storage
     // like the record positions (gate BD2 E1: find_unit by identity never
@@ -1104,12 +1357,6 @@ private:
     [[nodiscard]] std::vector<std::uint32_t> unit_language_positions(
         Language language, std::string_view library, std::string_view name,
         std::string_view secondary_name) const;
-
-    // Whether the indexes derived from the VHDL collections `tables` (and
-    // no SystemVerilog change) are current.
-    [[nodiscard]] bool vhdl_tables_current(
-        std::initializer_list<vhdl::HirTable> tables) const noexcept;
-    [[nodiscard]] bool systemverilog_current() const noexcept;
 
     template <typename Identities, typename SystemVerilogRecords,
         typename VhdlRecords, typename Id>

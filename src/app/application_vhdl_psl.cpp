@@ -1171,6 +1171,30 @@ struct VhdlPslExecution::Impl {
             std::vector<std::string> occurrences;
             const auto unit_specializations
                 = specializations_by_unit.find(unit.id.value());
+            if (semantic::detail::verify_lookup_shadow()) {
+                // BD2 E2 shadow (verify only): the 2ca63ec8 scan of every
+                // specialization for this unit.
+                std::vector<std::size_t> old_indices;
+                for (std::size_t index = 0U;
+                    index < design_ir.specializations().size(); ++index) {
+                    const auto& candidate = design_ir.specializations()[index];
+                    if (candidate.language != semantic::Language::vhdl
+                        || candidate.unit != unit.id) {
+                        continue;
+                    }
+                    old_indices.push_back(index);
+                }
+                const auto empty_indices = std::vector<std::size_t> { };
+                const auto& new_indices
+                    = unit_specializations == specializations_by_unit.end()
+                    ? empty_indices
+                    : unit_specializations->second;
+                if (old_indices != new_indices) {
+                    semantic::detail::lookup_shadow_mismatch(
+                        "application_vhdl_psl.cpp:PSL model setup: "
+                        "specializations of a unit");
+                }
+            }
             for (const auto specialization_index :
                 unit_specializations == specializations_by_unit.end()
                     ? std::vector<std::size_t> { }

@@ -491,9 +491,14 @@ public:
             }
         }
         std::unordered_set<std::string> default_identities;
+        // BD2 E2 shadow (verify only): the 2ca63ec8 vector of identities.
+        std::vector<std::string> old_default_identities;
         for (const auto* declaration : defaults) {
             if (auto identity
                 = specialize(*declaration, { }, declaration->source)) {
+                if (semantic::detail::verify_lookup_shadow()) {
+                    old_default_identities.push_back(*identity);
+                }
                 default_identities.insert(std::move(*identity));
             }
         }
@@ -601,6 +606,15 @@ public:
             specialization.default_specialization
                 = default_identities.contains(
                     specialization.specialization_identity);
+            if (semantic::detail::verify_lookup_shadow()
+                && specialization.default_specialization
+                    != (std::ranges::find(old_default_identities,
+                            specialization.specialization_identity)
+                        != old_default_identities.end())) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "systemverilog_class_specialization.cpp:run: "
+                    "default specialization identity");
+            }
         }
         std::ranges::sort(result_.specializations,
             {}, &ClassSpecialization::specialization_identity);
@@ -779,6 +793,33 @@ private:
             found != class_suffixes_.end()) {
             for (const auto* declaration : found->second) {
                 add(declaration);
+            }
+        }
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 identity-order
+            // walks (relation resolution with by_name, the qualified-name
+            // walk without). The callers use the count and, for one match,
+            // the class, so compare the distinct matches as a set.
+            std::vector<const ClassDeclaration*> old_matched;
+            for (const auto& [identity, declaration] : classes_) {
+                const bool match = by_name
+                    ? (declaration->name == spelling || identity == spelling
+                        || identity.ends_with("::" + std::string { spelling }))
+                    : (identity == spelling
+                        || identity.ends_with("::" + std::string { spelling }));
+                if (match
+                    && std::ranges::find(old_matched, declaration)
+                        == old_matched.end()) {
+                    old_matched.push_back(declaration);
+                }
+            }
+            auto new_sorted = matched;
+            std::ranges::sort(new_sorted);
+            std::ranges::sort(old_matched);
+            if (new_sorted != old_matched) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "systemverilog_class_specialization.cpp:"
+                    "matching_classes: classes by name/identity/suffix");
             }
         }
         return matched;
@@ -1715,9 +1756,25 @@ private:
             // lazily built map keeps the first type per (identity, name).
             const auto found = type_by_identity().find(
                 wanted + '\0' + std::string { name });
-            if (found != type_by_identity().end()
+            const bool hit = found != type_by_identity().end()
                 && (separator == std::string_view::npos
-                    || wanted.ends_with("::" + std::string { spelling }))) {
+                    || wanted.ends_with("::" + std::string { spelling }));
+            if (semantic::detail::verify_lookup_shadow()) {
+                // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
+                const auto old_found = std::ranges::find_if(candidates,
+                    [&](const TypeDefinition* definition) {
+                        return declaration_identity(definition->declaration)
+                            == wanted;
+                    });
+                const TypeDefinition* old_type
+                    = old_found == candidates.end() ? nullptr : *old_found;
+                if (old_type != (hit ? found->second : nullptr)) {
+                    semantic::detail::lookup_shadow_mismatch(
+                        "systemverilog_class_specialization.cpp:"
+                        "typedef_by_spelling: first candidate of identity");
+                }
+            }
+            if (hit) {
                 return found->second->id;
             }
         }
@@ -2304,6 +2361,27 @@ private:
                             named != classes_by_name_.end()
                             && named->second.size() == 1U) {
                             named_class = named->second.front();
+                        }
+                        if (semantic::detail::verify_lookup_shadow()) {
+                            // BD2 E2 shadow (verify only): the 2ca63ec8
+                            // loop (the one class of that name, else none).
+                            const ClassDeclaration* old_class = nullptr;
+                            for (const auto& [candidate_identity, candidate] :
+                                classes_) {
+                                if (candidate->name != expression->text) {
+                                    continue;
+                                }
+                                if (old_class != nullptr) {
+                                    old_class = nullptr;
+                                    break;
+                                }
+                                old_class = candidate;
+                            }
+                            if (old_class != named_class) {
+                                semantic::detail::lookup_shadow_mismatch(
+                                    "systemverilog_class_specialization.cpp:"
+                                    "class actual by name: unique class");
+                            }
                         }
                     }
                     if (named_class != nullptr) {
@@ -2903,8 +2981,29 @@ private:
         const std::string_view identity) const
     {
         const auto found = constraints_by_identity_.find(identity);
-        return found == constraints_by_identity_.end() ? nullptr
-                                                       : found->second;
+        const auto* const result = found == constraints_by_identity_.end()
+            ? nullptr
+            : found->second;
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
+            const ClassConstraint* old_result = nullptr;
+            for (const auto& [class_identity, declaration] : classes_) {
+                (void)class_identity;
+                const auto old_found = std::ranges::find(
+                    declaration->constraints, identity,
+                    &ClassConstraint::canonical_identity);
+                if (old_found != declaration->constraints.end()) {
+                    old_result = &*old_found;
+                    break;
+                }
+            }
+            if (old_result != result) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "systemverilog_class_specialization.cpp:constraint_for: "
+                    "first class constraint by identity");
+            }
+        }
+        return result;
     }
 
     bool constraint_expression_resolves(
@@ -2918,8 +3017,28 @@ private:
                 // A path through class-handle properties (`h.m`, IEEE
                 // 1800-2017 18.5.9) names one property per component.
                 const auto property_exists = [&](const std::string_view identity) {
-                    return property_identities_.contains(
+                    const bool result = property_identities_.contains(
                         std::string { identity });
+                    if (semantic::detail::verify_lookup_shadow()) {
+                        // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
+                        const bool old_result = std::ranges::any_of(
+                            hir_.classes(),
+                            [&](const ClassDeclaration& declaration) {
+                                return std::ranges::any_of(
+                                    declaration.properties,
+                                    [&](const ClassProperty& property) {
+                                        return property.canonical_identity
+                                            == identity;
+                                    });
+                            });
+                        if (old_result != result) {
+                            semantic::detail::lookup_shadow_mismatch(
+                                "systemverilog_class_specialization.cpp:"
+                                "constraint_expression_resolves: property "
+                                "identity exists");
+                        }
+                    }
+                    return result;
                 };
                 // A component without a scope is a member of the structure
                 // its predecessor names (`s.m`, IEEE 1800-2017 7.2).
@@ -2946,6 +3065,24 @@ private:
             if (binding.kind == ConstraintReferenceKind::method) {
                 const auto found = method_identities_.contains(
                     binding.canonical_identity);
+                if (semantic::detail::verify_lookup_shadow()) {
+                    // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
+                    const auto old_found = std::ranges::any_of(
+                        hir_.classes(),
+                        [&](const ClassDeclaration& declaration) {
+                            return std::ranges::any_of(declaration.methods,
+                                [&](const ClassMethod& method) {
+                                    return method.canonical_identity
+                                        == binding.canonical_identity;
+                                });
+                        });
+                    if (old_found != found) {
+                        semantic::detail::lookup_shadow_mismatch(
+                            "systemverilog_class_specialization.cpp:"
+                            "constraint_expression_resolves: method identity "
+                            "exists");
+                    }
+                }
                 if (!found) {
                     return false;
                 }
@@ -3789,7 +3926,25 @@ std::vector<ClassInstanceActual> class_instance_actuals(
     // Any class of the design declaring the parameter (BD2 E1 R1b: the
     // hub's class-parameter index, exactly the old any-class walk).
     const auto class_parameter = [&](const DeclarationId id) {
-        return design.systemverilog_class_parameter(id).has_value();
+        const bool result
+            = design.systemverilog_class_parameter(id).has_value();
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
+            const bool old_result = std::ranges::any_of(
+                design.systemverilog_hir.classes(),
+                [&](const ClassDeclaration& candidate) {
+                    return std::ranges::any_of(candidate.parameters,
+                        [&](const ClassParameter& parameter) {
+                            return parameter.declaration == id;
+                        });
+                });
+            if (old_result != result) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "systemverilog_class_specialization.cpp:"
+                    "class_instance_actuals: class parameter by id");
+            }
+        }
+        return result;
     };
     // Whether the expression reads a parameter of the instance. Each
     // expression is visited once, so the walk ends on any finite graph.

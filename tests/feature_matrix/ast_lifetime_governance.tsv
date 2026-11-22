@@ -21,7 +21,6 @@ compile-local-interface	src/app/application_internal.hpp	compile-local-file
 compile-local-library-import	src/app/application_library_import.cpp	compile-local-file
 compile-local-semantic-projection	src/app/application_semantic.cpp	compile-local-file
 compile-local-standard-library	src/app/application_standard_library.cpp	compile-local-file
-compile-local-standard-library-vital	src/app/application_standard_library_vital.cpp	compile-local-file
 compile-local-sv-class-hir	src/app/application_systemverilog_class_hir.cpp	compile-local-file
 compile-local-sv-executable-hir	src/app/application_systemverilog_executable_hir.cpp	compile-local-file
 compile-local-sv-hir	src/app/application_systemverilog_hir.cpp	compile-local-file

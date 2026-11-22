@@ -2087,6 +2087,9 @@ bool HierarchyBuilder::materialize_compiled_systemverilog_declaration(
                 // BD2 E1 R2: object ids are info-table positions.
                 const auto* const info
                     = container_object_info_for(alias->second);
+                verify_container_object_info(alias->second, info,
+                    "hierarchy_sv_declarations.cpp:materialize_compiled_"
+                    "systemverilog_declaration: container object info");
                 if (info == nullptr) {
                     report(
                         "FSIM-ELAB-HIR-001",

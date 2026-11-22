@@ -227,6 +227,52 @@ HierarchyBuilder::validate_compiled_vhdl_subprograms(
     const auto* entity_items = compiled_->vhdl_unit_items(entity.id);
     const auto* architecture_items
         = compiled_->vhdl_unit_items(architecture.id);
+    if (semantic::detail::verify_lookup_shadow()) {
+        // BD2 E2 shadow (verify only): the 2ca63ec8 walk over every
+        // expression, selecting the calls whose scope belongs to the entity
+        // or the architecture. The scope found by id is the table's first
+        // scope of that id; it is built once here, not per expression.
+        std::unordered_map<std::uint32_t, semantic::UnitId> first_scope_unit;
+        for (const auto& scope : compiled_->semantics.scopes()) {
+            first_scope_unit.try_emplace(scope.id.value(), scope.unit);
+        }
+        std::vector<std::size_t> old_calls;
+        for (std::size_t position { }; position < all_expressions.size();
+             ++position) {
+            const auto& expression = all_expressions[position];
+            if (expression.kind != semantic::vhdl::ExpressionKind::call) {
+                continue;
+            }
+            const auto expression_scope
+                = first_scope_unit.find(expression.scope.value());
+            if (expression_scope == first_scope_unit.end()
+                || (expression_scope->second != entity.id
+                    && expression_scope->second != architecture.id)) {
+                continue;
+            }
+            old_calls.push_back(position);
+        }
+        std::vector<std::size_t> new_calls;
+        for (const auto* const items : { entity_items, architecture_items }) {
+            if (items == nullptr
+                || (items == architecture_items && entity.id == architecture.id)) {
+                continue;
+            }
+            for (const auto position : items->expressions) {
+                if (all_expressions[position].kind
+                    == semantic::vhdl::ExpressionKind::call) {
+                    new_calls.push_back(position);
+                }
+            }
+        }
+        std::ranges::sort(new_calls);
+        if (old_calls != new_calls) {
+            semantic::detail::lookup_shadow_mismatch(
+                "hierarchy_vhdl_subprograms.cpp:validate_compiled_vhdl_"
+                "subprograms: template-call expressions of the entity and "
+                "architecture");
+        }
+    }
     if (entity.id == architecture.id) {
         for (const auto position : entity_items->expressions) {
             check_template_call(all_expressions[position]);
@@ -402,6 +448,44 @@ HierarchyBuilder::validate_compiled_vhdl_subprograms(
             // BD2 E1 R2: units whose name equals the specification's ignoring
             // case (a superset of name_equal), table order, old predicate.
             const auto all_units = compiled_->vhdl_units();
+            if (semantic::detail::verify_lookup_shadow()) {
+                // BD2 E2 shadow (verify only): the units the 2ca63ec8 loop
+                // over every unit passed through its filter, compared with
+                // the same filter applied to the indexed candidates.
+                std::vector<std::size_t> old_bodies;
+                for (std::size_t position { }; position < all_units.size();
+                     ++position) {
+                    const auto& body_unit = all_units[position];
+                    if (body_unit.kind == semantic::vhdl::UnitKind::package
+                        && !body_unit.primary_name.empty()
+                        && library_equal(
+                            specification_unit.library, body_unit.library)
+                        && name_equal(
+                            specification_unit.name, body_unit.name)) {
+                        old_bodies.push_back(position);
+                    }
+                }
+                std::vector<std::size_t> new_bodies;
+                for (const auto body_position :
+                    compiled_->vhdl_units_named_ignoring_case(
+                        specification_unit.name)) {
+                    const auto& body_unit = all_units[body_position];
+                    if (body_unit.kind == semantic::vhdl::UnitKind::package
+                        && !body_unit.primary_name.empty()
+                        && library_equal(
+                            specification_unit.library, body_unit.library)
+                        && name_equal(
+                            specification_unit.name, body_unit.name)) {
+                        new_bodies.push_back(body_position);
+                    }
+                }
+                if (old_bodies != new_bodies) {
+                    semantic::detail::lookup_shadow_mismatch(
+                        "hierarchy_vhdl_subprograms.cpp:validate_compiled_"
+                        "vhdl_subprograms: package bodies of a package "
+                        "specification");
+                }
+            }
             for (const auto body_position :
                 compiled_->vhdl_units_named_ignoring_case(
                     specification_unit.name)) {

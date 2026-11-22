@@ -413,6 +413,7 @@ const semantic::vhdl::Declaration* named_declaration(
     // A configuration's names are not resolved against the configured
     // architecture or its packages; accept a design-wide constant, type or
     // subtype only when the name is unique.
+    const auto* const result = [&]() -> const semantic::vhdl::Declaration* {
     const semantic::vhdl::Declaration* found = nullptr;
     // BD2 E1 R1: the declarations of this name ignoring ASCII case (the
     // design's name index, table order; a superset of what
@@ -443,6 +444,38 @@ const semantic::vhdl::Declaration* named_declaration(
         found = &declaration;
     }
     return found;
+    }();
+    if (semantic::detail::verify_lookup_shadow()) {
+        // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
+        const semantic::vhdl::Declaration* old_found = nullptr;
+        bool old_ambiguous = false;
+        for (const auto& declaration : compiled.vhdl_hir.declarations()) {
+            using Form = semantic::vhdl::DeclarationForm;
+            if ((declaration.form != Form::constant
+                    && declaration.form != Form::generic_constant
+                    && declaration.form != Form::signal
+                    && declaration.form != Form::type
+                    && declaration.form != Form::subtype)
+                || !configuration_name_equal(declaration.name, expression.text)
+                // A deferred constant's value is in its package body.
+                || ((declaration.form == Form::constant
+                        || declaration.form == Form::generic_constant)
+                    && !declaration.initializer)) {
+                continue;
+            }
+            if (old_found != nullptr) {
+                old_ambiguous = true;
+                break;
+            }
+            old_found = &declaration;
+        }
+        if ((old_ambiguous ? nullptr : old_found) != result) {
+            semantic::detail::lookup_shadow_mismatch(
+                "elaboration_vhdl_configuration_hir.cpp:named_declaration: "
+                "unique design-wide declaration");
+        }
+    }
+    return result;
 }
 
 // A bound of a scalar subtype's range: 'LEFT, 'RIGHT, 'LOW or 'HIGH.

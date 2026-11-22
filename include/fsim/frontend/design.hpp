@@ -1882,6 +1882,10 @@ struct DesignUnit {
     // A VHDL package or package body the parser expanded from a design-unit
     // package instantiation (IEEE 1076-2019 4.9) by copying its template.
     bool vhdl_package_instance_expansion { };
+    // The template of that instantiation as written, lower case
+    // ("ieee.fixed_generic_pkg"; gate BD2 E2: the native intrinsic stamp of
+    // an instance of a precompiled IEEE generic package).
+    std::string vhdl_package_instance_template;
     std::vector<std::string> standard_package_declarations;
     std::vector<std::string> standard_package_operator_profiles;
     // Verilog/SystemVerilog compilation-unit timing context. Empty when no

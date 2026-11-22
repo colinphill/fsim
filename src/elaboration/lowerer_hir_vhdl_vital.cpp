@@ -14,169 +14,248 @@ using namespace runtime::simir;
 
 namespace {
 
-bool vital_logic_name(const std::string_view name)
+using VitalName = semantic::VhdlNativeName;
+
+// The gate families of VITAL_Primitives by native identity (never by the
+// spelling of the designator): the function forms with 2..4 inputs and the
+// N-bit vector form.
+bool vital_is_and(const VitalName name)
 {
-    for (const auto prefix : { std::string_view { "vitaland" },
-             std::string_view { "vitalor" },
-             std::string_view { "vitalxor" },
-             std::string_view { "vitalnand" },
-             std::string_view { "vitalnor" },
-             std::string_view { "vitalxnor" } }) {
-        if (name == prefix
-            || (name.starts_with(prefix)
-                && name.size() == prefix.size() + 1U
-                && name.back() >= '2' && name.back() <= '4')) {
-            return true;
+    return name == VitalName::vitaland || name == VitalName::vitaland2
+        || name == VitalName::vitaland3 || name == VitalName::vitaland4;
+}
+bool vital_is_nand(const VitalName name)
+{
+    return name == VitalName::vitalnand || name == VitalName::vitalnand2
+        || name == VitalName::vitalnand3 || name == VitalName::vitalnand4;
+}
+bool vital_is_or(const VitalName name)
+{
+    return name == VitalName::vitalor || name == VitalName::vitalor2
+        || name == VitalName::vitalor3 || name == VitalName::vitalor4;
+}
+bool vital_is_nor(const VitalName name)
+{
+    return name == VitalName::vitalnor || name == VitalName::vitalnor2
+        || name == VitalName::vitalnor3 || name == VitalName::vitalnor4;
+}
+bool vital_is_xor(const VitalName name)
+{
+    return name == VitalName::vitalxor || name == VitalName::vitalxor2
+        || name == VitalName::vitalxor3 || name == VitalName::vitalxor4;
+}
+bool vital_is_xnor(const VitalName name)
+{
+    return name == VitalName::vitalxnor || name == VitalName::vitalxnor2
+        || name == VitalName::vitalxnor3 || name == VitalName::vitalxnor4;
+}
+
+bool vital_logic_name(const VitalName name)
+{
+    return vital_is_and(name) || vital_is_nand(name) || vital_is_or(name)
+        || vital_is_nor(name) || vital_is_xor(name) || vital_is_xnor(name);
+}
+
+// The N-bit (Data vector) form of a gate function.
+bool vital_is_vector_gate(const VitalName name)
+{
+    return name == VitalName::vitaland || name == VitalName::vitalnand
+        || name == VitalName::vitalor || name == VitalName::vitalnor
+        || name == VitalName::vitalxor || name == VitalName::vitalxnor;
+}
+
+// The number of scalar inputs of a 2/3/4-input gate function, else zero.
+std::size_t vital_gate_inputs(const VitalName name)
+{
+    switch (name) {
+    case VitalName::vitaland2: case VitalName::vitalnand2:
+    case VitalName::vitalor2: case VitalName::vitalnor2:
+    case VitalName::vitalxor2: case VitalName::vitalxnor2:
+        return 2U;
+    case VitalName::vitaland3: case VitalName::vitalnand3:
+    case VitalName::vitalor3: case VitalName::vitalnor3:
+    case VitalName::vitalxor3: case VitalName::vitalxnor3:
+        return 3U;
+    case VitalName::vitaland4: case VitalName::vitalnand4:
+    case VitalName::vitalor4: case VitalName::vitalnor4:
+    case VitalName::vitalxor4: case VitalName::vitalxnor4:
+        return 4U;
+    default:
+        return 0U;
+    }
+}
+
+// VitalZeroDelay* and VitalDefDelay* constants.
+bool vital_is_delay_constant(const VitalName name)
+{
+    return name == VitalName::vitalzerodelay
+        || name == VitalName::vitalzerodelay01
+        || name == VitalName::vitalzerodelay01z
+        || name == VitalName::vitalzerodelay01zx
+        || name == VitalName::vitaldefdelay01
+        || name == VitalName::vitaldefdelay01z;
+}
+
+// The formal position of each operand of a call: its position in the
+// callee's formal list (gate BD D4 resolved_formals), else the operand's
+// order when it is positional; empty for a named operand the typing did not
+// resolve. Never the spelling of a formal.
+std::vector<std::optional<std::size_t>> vital_operand_positions(
+    const semantic::vhdl::Expression& call)
+{
+    std::vector<std::optional<std::size_t>> result(call.operands.size());
+    const bool resolved = call.resolved_formals.size() == call.operands.size();
+    for (std::size_t index { }; index < result.size(); ++index) {
+        if (resolved
+            && call.resolved_formals[index] != semantic::vhdl::no_formal) {
+            result[index] = call.resolved_formals[index];
+        } else if (call.argument_names.empty()
+            || call.argument_names[index].empty()) {
+            result[index] = index;
         }
     }
-    return false;
+    return result;
 }
 
-bool vital_expression_name(const std::string_view name)
+// The widest Data of a VitalDECODER function call: 2**16 elements. A wider
+// Data is an explicit error at lowering (VITAL-007), never a width of zero.
+constexpr std::size_t vital_decoder_function_limit = 16U;
+
+bool vital_expression_name(const VitalName name)
 {
-    return name == "vitaltimingdatainit"
-        || name == "vitalperioddatainit"
-        || name == "vitalskewdatainit"
-        || name == "vitaldefaultoutputmap"
-        || name == "vitaldefaultresultmap"
-        || name == "vitaldefaultresultzmap"
-        || name == "vitalzerodelay"
-        || name == "vitalzerodelay01"
-        || name == "vitalzerodelay01z"
-        || name == "vitalzerodelay01zx"
-        || name == "vitaldefdelay01"
-        || name == "vitaldefdelay01z"
-        || name == "vitalextendtofilldelay"
-        || name == "vitalcalcdelay"
-        || name == "vitaltruthtable"
-        || name == "vitalmux" || name == "vitalmux2"
-        || name == "vitalmux4" || name == "vitalmux8"
-        || name == "vitaldecoder" || name == "vitaldecoder2"
-        || name == "vitaldecoder4" || name == "vitaldecoder8"
-        || name == "vitalbufif0" || name == "vitalbufif1"
-        || name == "vitalinvif0" || name == "vitalinvif1"
-        || name == "vitalbuf" || name == "vitalinv"
-        || name == "vitalident" || vital_logic_name(name);
+    return name == VitalName::vitaltimingdatainit
+        || name == VitalName::vitalperioddatainit
+        || name == VitalName::vitalskewdatainit
+        || name == VitalName::vitaldefaultoutputmap
+        || name == VitalName::vitaldefaultresultmap
+        || name == VitalName::vitaldefaultresultzmap
+        || vital_is_delay_constant(name)
+        || name == VitalName::vitalextendtofilldelay
+        || name == VitalName::vitalcalcdelay
+        || name == VitalName::vitaltruthtable
+        || name == VitalName::vitalmux || name == VitalName::vitalmux2
+        || name == VitalName::vitalmux4 || name == VitalName::vitalmux8
+        || name == VitalName::vitaldecoder || name == VitalName::vitaldecoder2
+        || name == VitalName::vitaldecoder4 || name == VitalName::vitaldecoder8
+        || name == VitalName::vitalbufif0 || name == VitalName::vitalbufif1
+        || name == VitalName::vitalinvif0 || name == VitalName::vitalinvif1
+        || name == VitalName::vitalbuf || name == VitalName::vitalinv
+        || name == VitalName::vitalident || vital_logic_name(name);
 }
 
-std::optional<std::size_t> fixed_vital_width(
-    const std::string_view name)
+std::optional<std::size_t> fixed_vital_width(const VitalName name)
 {
-    if (name == "vitaltimingdatainit") {
-        return 261U;
-    }
-    if (name == "vitalperioddatainit") {
-        return 130U;
-    }
-    if (name == "vitalskewdatainit") {
-        return 259U;
-    }
-    if (name == "vitaldefaultoutputmap") {
-        return 9U;
-    }
-    if (name == "vitaldefaultresultmap") {
-        return 4U;
-    }
-    if (name == "vitaldefaultresultzmap") {
-        return 5U;
-    }
-    if (name == "vitalzerodelay") {
-        return 64U;
-    }
-    if (name == "vitalzerodelay01" || name == "vitaldefdelay01") {
-        return 128U;
-    }
-    if (name == "vitalzerodelay01z" || name == "vitaldefdelay01z") {
-        return 384U;
-    }
-    if (name == "vitalzerodelay01zx") {
-        return 768U;
-    }
-    if (name == "vitalcalcdelay") {
-        return 64U;
-    }
-    if (name == "vitaldecoder2") {
-        return 2U;
-    }
-    if (name == "vitaldecoder4") {
-        return 4U;
-    }
-    if (name == "vitaldecoder8") {
-        return 8U;
-    }
-    if (name == "vitalbuf" || name == "vitalinv"
-        || name == "vitalident" || vital_logic_name(name)
-        || name == "vitalbufif0" || name == "vitalbufif1"
-        || name == "vitalinvif0" || name == "vitalinvif1"
-        || name == "vitalmux" || name == "vitalmux2"
-        || name == "vitalmux4" || name == "vitalmux8") {
+    switch (name) {
+    case VitalName::vitaltimingdatainit: return 261U;
+    case VitalName::vitalperioddatainit: return 130U;
+    case VitalName::vitalskewdatainit: return 259U;
+    case VitalName::vitaldefaultoutputmap: return 9U;
+    case VitalName::vitaldefaultresultmap: return 4U;
+    case VitalName::vitaldefaultresultzmap: return 5U;
+    case VitalName::vitalzerodelay: return 64U;
+    case VitalName::vitalzerodelay01:
+    case VitalName::vitaldefdelay01: return 128U;
+    case VitalName::vitalzerodelay01z:
+    case VitalName::vitaldefdelay01z: return 384U;
+    case VitalName::vitalzerodelay01zx: return 768U;
+    case VitalName::vitalcalcdelay: return 64U;
+    case VitalName::vitaldecoder2: return 2U;
+    case VitalName::vitaldecoder4: return 4U;
+    case VitalName::vitaldecoder8: return 8U;
+    case VitalName::vitalbuf: case VitalName::vitalinv:
+    case VitalName::vitalident:
+    case VitalName::vitalbufif0: case VitalName::vitalbufif1:
+    case VitalName::vitalinvif0: case VitalName::vitalinvif1:
+    case VitalName::vitalmux: case VitalName::vitalmux2:
+    case VitalName::vitalmux4: case VitalName::vitalmux8:
         return 1U;
+    default:
+        return vital_logic_name(name) ? std::optional<std::size_t> { 1U }
+                                      : std::nullopt;
     }
-    return std::nullopt;
 }
 
-bool compiler_owned_vital_expression(
+bool vital_native_package(const semantic::VhdlNativePackage package)
+{
+    return package == semantic::VhdlNativePackage::ieee_vital_timing
+        || package == semantic::VhdlNativePackage::ieee_vital_primitives
+        || package == semantic::VhdlNativePackage::ieee_vital_memory;
+}
+
+// The native VITAL declaration `id` is (a subprogram alias denotes the one
+// subprogram its signature selects, IEEE 1076-2019 6.6.3); null for a user
+// declaration or another package's, which keeps its own meaning.
+const semantic::VhdlNativeIntrinsic* vital_native_declaration(
+    const semantic::SpecializedHirUnit& specialization,
+    std::optional<semantic::DeclarationId> id)
+{
+    for (std::size_t steps = 0; id && steps < 16U; ++steps) {
+        const auto declaration = specialization.find_declaration(*id);
+        if (!declaration || declaration->vhdl == nullptr) {
+            return nullptr;
+        }
+        if (const auto* entry
+            = semantic::vhdl_native_of(*declaration->vhdl)) {
+            return vital_native_package(entry->package_id) ? entry : nullptr;
+        }
+        const auto& target = declaration->vhdl->alias_target;
+        id = target ? target->selected : std::nullopt;
+    }
+    return nullptr;
+}
+
+// The native VITAL entry a call or name expression denotes: the declaration
+// name analysis stored, else the one the resolver finds when every visible
+// candidate is a native declaration of the same VITAL subprogram or constant.
+const semantic::VhdlNativeIntrinsic* vital_expression_native(
     const semantic::SpecializedHirUnit& specialization,
     const semantic::ExpressionId expression_id,
-    const std::string_view name,
     const std::span<const semantic::CompiledBindingFrame> binding_frames)
 {
     const auto expression = specialization.find_expression(expression_id);
     if (!expression || expression->vhdl == nullptr
-        || !expression->vhdl->referenced_name) {
-        return false;
+        || !expression->vhdl->referenced_name
+        || (expression->vhdl->kind != semantic::vhdl::ExpressionKind::name
+            && expression->vhdl->kind
+                != semantic::vhdl::ExpressionKind::call)) {
+        return nullptr;
     }
-
+    if (expression->vhdl->resolved_declaration) {
+        return vital_native_declaration(
+            specialization, expression->vhdl->resolved_declaration);
+    }
     const semantic::CompiledDesignResolver resolver {
         specialization, binding_frames };
-    const auto compiler_owned_declaration
-        = [&](const semantic::DeclarationId id) {
-        const auto declaration = specialization.find_declaration(id);
-        if (!declaration || declaration->vhdl == nullptr) {
-            return false;
+    const auto resolved = expression->vhdl->kind
+            == semantic::vhdl::ExpressionKind::name
+        ? resolver.resolve_expression_name(expression_id).candidates
+        : resolver.resolve_vhdl_callable_candidates(
+              *expression->vhdl->referenced_name,
+              expression->vhdl->scope).candidates;
+    const semantic::VhdlNativeIntrinsic* first { };
+    for (const auto candidate : resolved) {
+        const auto* entry = vital_native_declaration(specialization, candidate);
+        if (entry == nullptr
+            || (first != nullptr && first->name != entry->name)) {
+            return nullptr;
         }
-        const auto scope = declaration->vhdl->scope;
-        const auto& scopes = specialization.design().semantics.scopes();
-        if (!scope.valid() || scope.value() >= scopes.size()) {
-            return false;
-        }
-        const auto unit = specialization.design().find_unit(
-            scopes[scope.value()].unit);
-        if (!unit || unit->vhdl == nullptr
-            || unit->vhdl->kind != semantic::vhdl::UnitKind::package
-            || !unit->vhdl->primary_name.empty()
-            || lowercase_vhdl_simple_name(unit->vhdl->library) != "ieee"
-            || (lowercase_vhdl_simple_name(unit->vhdl->name)
-                    != "vital_timing"
-                && lowercase_vhdl_simple_name(unit->vhdl->name)
-                    != "vital_primitives")) {
-            return false;
-        }
-        return std::ranges::any_of(
-            unit->vhdl->standard_package_declarations,
-            [&](const std::string& member) {
-                return lowercase_vhdl_simple_name(member) == name;
-            });
-    };
-    std::vector<semantic::DeclarationId> resolved;
-    if (expression->vhdl->kind
-        == semantic::vhdl::ExpressionKind::name) {
-        resolved = resolver.resolve_expression_name(
-            expression_id).candidates;
-    } else {
-        resolved = resolver.resolve_vhdl_callable_candidates(
-            *expression->vhdl->referenced_name,
-            expression->vhdl->scope).candidates;
+        first = entry;
     }
-    if (std::ranges::any_of(
-            resolved, [&](const semantic::DeclarationId declaration) {
-                return !compiler_owned_declaration(declaration);
-            })) {
-        return false;
+    return first;
+}
+
+// The key of the native-VITAL cache: the expression/statement kind, its id
+// and the frame state, each in its own field (never a shifted xor). Disengaged
+// where a field does not fit, so the result is then not cached.
+std::optional<std::uint64_t> vital_native_cache_key(const bool statement,
+    const std::uint64_t id, const std::optional<std::size_t> state) noexcept
+{
+    constexpr std::uint64_t id_limit = UINT64_C(1) << 31U;
+    if (!state || id >= id_limit || *state > UINT32_MAX) {
+        return std::nullopt;
     }
-    return resolver.vhdl_standard_package_member_visible(
-        *expression->vhdl->referenced_name,
-        expression->vhdl->scope);
+    return (statement ? (UINT64_C(1) << 63U) : UINT64_C(0))
+        | (id << 32U) | static_cast<std::uint64_t>(*state);
 }
 
 } // namespace
@@ -195,28 +274,29 @@ resolve_vhdl_vital_named_constant(
         || !expression->vhdl->referenced_name) {
         return std::nullopt;
     }
-    const auto name = lowercase_vhdl_simple_name(expression->vhdl->text);
-    std::optional<std::string_view> mapped;
-    if (name == "vitaldefaultoutputmap") {
-        mapped = "UX01ZWLH-";
-    } else if (name == "vitaldefaultresultmap") {
-        mapped = "UX01";
-    } else if (name == "vitaldefaultresultzmap") {
-        mapped = "UX01Z";
-    }
-    const auto delay = name.starts_with("vitalzero")
-        || name.starts_with("vitaldefdelay");
-    if (!mapped && !delay) {
+    const auto* const native = vital_expression_native(
+        specialization, expression_id, binding_frames);
+    if (native == nullptr) {
         return std::nullopt;
     }
-    if (!compiler_owned_vital_expression(
-            specialization, expression_id, name, binding_frames)) {
+    const std::string name { semantic::vhdl_native_designator(*native) };
+    const auto native_name = native->name;
+    std::optional<std::string_view> mapped;
+    if (native_name == VitalName::vitaldefaultoutputmap) {
+        mapped = "UX01ZWLH-";
+    } else if (native_name == VitalName::vitaldefaultresultmap) {
+        mapped = "UX01";
+    } else if (native_name == VitalName::vitaldefaultresultzmap) {
+        mapped = "UX01Z";
+    }
+    const auto delay = vital_is_delay_constant(native_name);
+    if (!mapped && !delay) {
         return std::nullopt;
     }
 
     VhdlVitalNamedConstant result;
     result.canonical_name = name;
-    result.default_width = fixed_vital_width(name).value_or(0U);
+    result.default_width = fixed_vital_width(native_name).value_or(0U);
     result.domain = mapped
         ? frontend::ValueDomain::Logic9
         : frontend::ValueDomain::Integer;
@@ -252,25 +332,46 @@ Lowerer::hir_vhdl_vital_expression_profile(
         || !expression->vhdl->referenced_name) {
         return std::nullopt;
     }
-    const auto name = lowercase_vhdl_simple_name(expression->vhdl->text);
-    if (!vital_expression_name(name)) {
+    // The callee is a native declaration of a VITAL package (stamped when
+    // the standard library is built, gate BD2 E2): a user declaration of the
+    // same name is an ordinary declaration and keeps its own meaning.
+    const auto* const native = hir_vhdl_vital_native(expression_id);
+    if (native == nullptr) {
+        return std::nullopt;
+    }
+    const auto native_name = native->name;
+    if (!vital_expression_name(native_name)) {
         return std::nullopt;
     }
 
-    // Compiler-owned VITAL packages retain their declaration surface so HIR
-    // resolution preserves selected profiles. User declarations must continue
-    // to shadow every intrinsic entry point and named constant.
-    if (!compiler_owned_vital_expression(*specialized_hir_unit_,
-            expression_id, name, hir_generic_binding_frames_)) {
-        return std::nullopt;
+    auto width = fixed_vital_width(native_name).value_or(0U);
+    if (native_name == VitalName::vitaldecoder) {
+        // VitalDECODER returns 2**Data'LENGTH elements, "X" (one element) for
+        // a null Data (body :20855-20862); the result is an ordinary
+        // std_logic_vector, so its width is known from the call alone.
+        const auto& call = *expression->vhdl;
+        std::optional<semantic::ExpressionId> data;
+        const auto positions = vital_operand_positions(call);
+        for (std::size_t index { }; index < call.operands.size(); ++index) {
+            // Data is the first formal of VitalDECODER.
+            if (positions[index] && *positions[index] == 0U) {
+                data = call.operands[index];
+                break;
+            }
+        }
+        if (data) {
+            const auto data_width
+                = hir_expression_width(*data, hir_process_scope_);
+            if (data_width && *data_width <= vital_decoder_function_limit) {
+                width = *data_width == 0U
+                    ? 1U : std::size_t { 1U } << *data_width;
+            }
+        }
     }
-
-    const auto width = fixed_vital_width(name).value_or(0U);
     auto domain = frontend::ValueDomain::Logic9;
-    if (name.starts_with("vitalzero")
-        || name.starts_with("vitaldefdelay")
-        || name == "vitalextendtofilldelay"
-        || name == "vitalcalcdelay") {
+    if (vital_is_delay_constant(native_name)
+        || native_name == VitalName::vitalextendtofilldelay
+        || native_name == VitalName::vitalcalcdelay) {
         domain = frontend::ValueDomain::Integer;
     }
     return HirVhdlIntrinsicProfile { width, domain, false };
@@ -291,11 +392,33 @@ Lowerer::lower_hir_vhdl_vital_expression(
         return { true, std::nullopt };
     }
     const auto& source = *expression->vhdl;
-    const auto name = lowercase_vhdl_simple_name(source.text);
+    const auto* const native = hir_vhdl_vital_native(expression_id);
+    if (native == nullptr) {
+        return { false, std::nullopt };
+    }
+    const std::string name { semantic::vhdl_native_designator(*native) };
+    const auto native_name = native->name;
     const auto span = hir_source_span(source.source);
     const auto width = expected_width != 0U
         ? expected_width
         : profile->width;
+    // An actual whose length differs from its constrained array formal
+    // (VitalMUX4's std_logic_vector4 Data and std_logic_vector2 dSelect, the
+    // decoders' Data, ...) is an error, as for any call (IEEE 1076-2019
+    // 4.2.2.1, 14.6); the lowering below reads widths from the actuals.
+    if (const auto callee = hir_referenced_declaration(expression_id)) {
+        if (const auto actuals
+            = bind_hir_function_actuals(expression_id, *callee);
+            actuals
+            && !hir_vhdl_actual_lengths_fit(
+                *callee, *actuals, hir_process_scope_)) {
+            report("FSIM-ELAB-VITAL-007",
+                name + " has an actual whose length differs from its "
+                       "constrained array formal",
+                span);
+            return { true, std::nullopt };
+        }
+    }
 
     const auto load = [&](const PackedLogic4& value,
                           const frontend::ValueDomain domain) {
@@ -351,31 +474,27 @@ Lowerer::lower_hir_vhdl_vital_expression(
         }
         return normalized;
     };
+    // To_UX01Z (the cvt_to_ux01z table, body :18373-18374): U X 0 1 Z W L H -
+    // map to U X 0 1 Z X 0 1 X.
+    const auto normalize_ux01z = [&](const RegisterId value) {
+        return select(state_matches(value, runtime::Logic9::z),
+            state(runtime::Logic9::z), normalize_ux01(value), 1U,
+            frontend::ValueDomain::Logic9);
+    };
     const auto operand_span = [&](const semantic::ExpressionId id) {
         return hir_expression_span(id, span);
     };
-    // Binds the call's arguments to `formals` by name, or in order when
-    // unnamed; reports and fails on an unknown or duplicate argument.
-    const auto bind_arguments
-        = [&](const std::initializer_list<std::string_view> formals)
+    // Binds the call's arguments to its `count` formals by the formal's
+    // position in the callee's formal list; reports and fails on an unknown
+    // or duplicate argument.
+    const auto bind_arguments = [&](const std::size_t count)
         -> std::optional<std::vector<std::optional<semantic::ExpressionId>>> {
-        std::vector<std::optional<semantic::ExpressionId>> bound(
-            formals.size());
-        std::size_t positional { };
+        std::vector<std::optional<semantic::ExpressionId>> bound(count);
+        const auto positions = vital_operand_positions(source);
         for (std::size_t index { }; index < source.operands.size(); ++index) {
-            const auto argument_name = source.argument_names.empty()
-                ? std::string_view { }
-                : std::string_view { source.argument_names[index] };
             std::optional<std::size_t> target;
-            if (argument_name.empty()) {
-                if (positional < bound.size()) {
-                    target = positional++;
-                }
-            } else if (const auto found
-                = std::ranges::find(formals, argument_name);
-                found != formals.end()) {
-                target = static_cast<std::size_t>(
-                    std::distance(formals.begin(), found));
+            if (positions[index] && *positions[index] < bound.size()) {
+                target = positions[index];
             }
             if (!target || bound[*target]) {
                 report("FSIM-ELAB-VITAL-003",
@@ -545,10 +664,10 @@ Lowerer::lower_hir_vhdl_vital_expression(
         }
     }
 
-    if (name == "vitaltimingdatainit"
-        || name == "vitalperioddatainit"
-        || name == "vitalskewdatainit") {
-        const auto required = fixed_vital_width(name).value_or(0U);
+    if (native_name == VitalName::vitaltimingdatainit
+        || native_name == VitalName::vitalperioddatainit
+        || native_name == VitalName::vitalskewdatainit) {
+        const auto required = fixed_vital_width(native_name).value_or(0U);
         if (width != required || !source.operands.empty()) {
             report("FSIM-ELAB-VITAL-001",
                 name + " requires its exact parameterless record type",
@@ -557,20 +676,19 @@ Lowerer::lower_hir_vhdl_vital_expression(
         }
         PackedLogic4 value(width);
         value.fill(runtime::Logic9::zero);
-        if (name == "vitaltimingdatainit") {
+        if (native_name == VitalName::vitaltimingdatainit) {
             value.set_logic9(259U, runtime::Logic9::x);
             value.set_logic9(193U, runtime::Logic9::x);
-        } else if (name == "vitalperioddatainit") {
+        } else if (native_name == VitalName::vitalperioddatainit) {
             value.set_logic9(129U, runtime::Logic9::x);
         }
         return { true, load(value, frontend::ValueDomain::Logic9) };
     }
 
-    if (name == "vitalextendtofilldelay") {
+    if (native_name == VitalName::vitalextendtofilldelay) {
         if (source.operands.size() != 1U
-            || (!source.argument_names.empty()
-                && !source.argument_names.front().empty()
-                && source.argument_names.front() != "delay")) {
+            || !vital_operand_positions(source).front()
+            || *vital_operand_positions(source).front() != 0U) {
             report("FSIM-ELAB-VITAL-003",
                 "vitalextendtofilldelay requires one Delay argument",
                 span);
@@ -642,22 +760,26 @@ Lowerer::lower_hir_vhdl_vital_expression(
         return { true, result };
     }
 
-    if (name == "vitalcalcdelay") {
-        const auto bound = bind_arguments({ "newval", "oldval", "delay" });
+    if (native_name == VitalName::vitalcalcdelay) {
+        const auto bound = bind_arguments(3U);
         if (!bound) {
             return { true, std::nullopt };
         }
         const auto& arguments = *bound;
-        if (std::ranges::any_of(arguments,
-                [](const auto& value) { return !value; })
-            || width != 64U) {
+        // NewVal and OldVal default to 'X' (VITAL_Timing declaration 13.1; the
+        // body :9430/:9481 then yields MAXIMUM(tr10, tr01) for both X);
+        // Delay has no default.
+        if (!arguments[2] || width != 64U) {
             report("FSIM-ELAB-VITAL-003",
-                "vitalcalcdelay requires NewVal, OldVal, and Delay and returns TIME",
-                span);
+                "vitalcalcdelay requires Delay and returns TIME", span);
             return { true, std::nullopt };
         }
-        const auto new_value = lower_scalar_logic(*arguments[0]);
-        const auto old_value = lower_scalar_logic(*arguments[1]);
+        const auto new_value = arguments[0]
+            ? lower_scalar_logic(*arguments[0])
+            : std::optional<RegisterId> { state(runtime::Logic9::x) };
+        const auto old_value = arguments[1]
+            ? lower_scalar_logic(*arguments[1])
+            : std::optional<RegisterId> { state(runtime::Logic9::x) };
         auto delay_width = hir_expression_width(
             *arguments[2], hir_process_scope_);
         if ((!delay_width || *delay_width == 0U)
@@ -779,9 +901,10 @@ Lowerer::lower_hir_vhdl_vital_expression(
                            64U, frontend::ValueDomain::Integer) };
     }
 
-    const bool unary = name == "vitalbuf" || name == "vitalinv"
-        || name == "vitalident";
-    if (unary || vital_logic_name(name)) {
+    const bool unary = native_name == VitalName::vitalbuf
+        || native_name == VitalName::vitalinv
+        || native_name == VitalName::vitalident;
+    if (unary || vital_logic_name(native_name)) {
         if (width != 1U) {
             report("FSIM-ELAB-VITAL-002",
                 name + " returns one std_ulogic value", span);
@@ -790,23 +913,28 @@ Lowerer::lower_hir_vhdl_vital_expression(
         std::size_t input_count = unary ? 1U : 0U;
         bool reduction { };
         if (!unary) {
-            const auto suffix = name.back();
-            if (suffix >= '2' && suffix <= '4') {
-                input_count = static_cast<std::size_t>(suffix - '0');
-            } else {
+            if (vital_is_vector_gate(native_name)) {
                 input_count = 1U;
                 reduction = true;
+            } else {
+                input_count = vital_gate_inputs(native_name);
             }
         }
         std::vector<std::optional<semantic::ExpressionId>> inputs(
             input_count);
         std::optional<semantic::ExpressionId> map;
-        std::size_t positional { };
+        // The formals are the inputs (positions 0 .. input_count - 1) and
+        // then ResultMap (the declarations of VITAL_Primitives).
+        const auto positions = vital_operand_positions(source);
         for (std::size_t index { }; index < source.operands.size(); ++index) {
-            const auto argument_name = source.argument_names.empty()
-                ? std::string_view { }
-                : std::string_view { source.argument_names[index] };
-            if (argument_name == "resultmap") {
+            const auto position = positions[index];
+            if (!position || *position > input_count) {
+                report("FSIM-ELAB-VITAL-003",
+                    name + " has an unknown, duplicate, or misplaced association",
+                    operand_span(source.operands[index]));
+                return { true, std::nullopt };
+            }
+            if (*position == input_count) {
                 if (map) {
                     report("FSIM-ELAB-VITAL-003",
                         name + " has duplicate ResultMap associations",
@@ -816,34 +944,13 @@ Lowerer::lower_hir_vhdl_vital_expression(
                 map = source.operands[index];
                 continue;
             }
-            std::optional<std::size_t> target;
-            if (argument_name.empty()) {
-                while (positional < inputs.size() && inputs[positional]) {
-                    ++positional;
-                }
-                if (positional < inputs.size()) {
-                    target = positional++;
-                } else if (!map) {
-                    map = source.operands[index];
-                    continue;
-                }
-            } else if ((unary || reduction) && argument_name == "data") {
-                target = 0U;
-            } else if (!unary && !reduction
-                && argument_name.size() == 1U
-                && argument_name.front() >= 'a'
-                && argument_name.front()
-                    < static_cast<char>('a' + input_count)) {
-                target = static_cast<std::size_t>(
-                    argument_name.front() - 'a');
-            }
-            if (!target || inputs[*target]) {
+            if (inputs[*position]) {
                 report("FSIM-ELAB-VITAL-003",
                     name + " has an unknown, duplicate, or misplaced association",
                     operand_span(source.operands[index]));
                 return { true, std::nullopt };
             }
-            inputs[*target] = source.operands[index];
+            inputs[*position] = source.operands[index];
         }
         if (std::ranges::any_of(inputs,
                 [](const auto& input) { return !input; })) {
@@ -873,7 +980,8 @@ Lowerer::lower_hir_vhdl_vital_expression(
                 return { true, std::nullopt };
             }
             if (*input_width == 0U) {
-                raw = state(name.find("and") != std::string::npos
+                raw = state(vital_is_and(native_name)
+                            || vital_is_nand(native_name)
                         ? runtime::Logic9::one
                         : runtime::Logic9::zero);
             } else {
@@ -885,14 +993,18 @@ Lowerer::lower_hir_vhdl_vital_expression(
                         operand_span(*inputs.front()));
                     return { true, std::nullopt };
                 }
+                // The body's loop (:20242-20312) folds `Result op Data(i)`
+                // from '1' (AND, NAND) or '0' with the nine-value
+                // std_logic_1164 operators; those tables are associative and
+                // commutative, so it is the nine-valued Reduction (a Logic9
+                // source into a Logic9 destination, E2 F7): 'U' survives
+                // where no element decides the result.
                 raw = allocate_register(
                     1U, frontend::ValueDomain::Logic9);
                 process_.operations.emplace_back(Reduction {
-                    name.starts_with("vitaland")
-                            || name.starts_with("vitalnand")
+                    vital_is_and(native_name) || vital_is_nand(native_name)
                         ? ReductionOperator::bit_and
-                        : name.starts_with("vitalor")
-                                || name.starts_with("vitalnor")
+                        : vital_is_or(native_name) || vital_is_nor(native_name)
                         ? ReductionOperator::bit_or
                         : ReductionOperator::bit_xor,
                     raw, *input });
@@ -911,11 +1023,10 @@ Lowerer::lower_hir_vhdl_vital_expression(
                 values.push_back(*input);
             }
             raw = values.front();
-            const auto operation = name.starts_with("vitaland")
-                    || name.starts_with("vitalnand")
+            const auto operation = vital_is_and(native_name)
+                    || vital_is_nand(native_name)
                 ? BinaryOperator::bit_and
-                : name.starts_with("vitalor")
-                        || name.starts_with("vitalnor")
+                : vital_is_or(native_name) || vital_is_nor(native_name)
                 ? BinaryOperator::bit_or
                 : BinaryOperator::bit_xor;
             for (std::size_t index { 1U }; index < values.size(); ++index) {
@@ -926,44 +1037,140 @@ Lowerer::lower_hir_vhdl_vital_expression(
                 raw = combined;
             }
         }
-        if (name == "vitalinv" || name.starts_with("vitalnand")
-            || name.starts_with("vitalnor")
-            || name.starts_with("vitalxnor")) {
+        if (native_name == VitalName::vitalinv || vital_is_nand(native_name)
+            || vital_is_nor(native_name) || vital_is_xnor(native_name)) {
             const auto inverted = allocate_register(
                 1U, frontend::ValueDomain::Logic9);
             process_.operations.emplace_back(UnaryNot { inverted, raw });
             raw = inverted;
         }
-        if (name != "vitalident") {
+        // VitalIDENT returns ResultMap(To_UX01Z(Data)) (body :20563-20569)
+        // over the five-element VitalResultZMapType; every other gate returns
+        // a UX01 value through the four-element VitalResultMapType.
+        if (native_name == VitalName::vitalident) {
+            raw = normalize_ux01z(raw);
+        } else {
             raw = normalize_ux01(raw);
         }
         return { true, result_map(raw, map,
-                           name == "vitalident" ? 9U : 4U) };
+                           native_name == VitalName::vitalident ? 5U : 4U) };
     }
 
-    if (name == "vitaltruthtable") {
-        const auto bound = bind_arguments({ "truthtable", "datain" });
+    if (native_name == VitalName::vitaltruthtable) {
+        const auto bound = bind_arguments(2U);
         if (!bound) {
             return { true, std::nullopt };
         }
-        const auto table_expression = (*bound)[0];
+        auto table_expression = (*bound)[0];
         const auto data_expression = (*bound)[1];
         const auto data_width = data_expression
             ? hir_expression_width(*data_expression, hir_process_scope_)
             : std::nullopt;
+        // A table actual naming a constant stands for the constant's value
+        // (the TruthTable formal is an ordinary constant parameter, body
+        // :24049): follow the name to its initializer, also through
+        // constants initialised by another constant.
+        for (std::size_t steps { }; table_expression && steps < 8U; ++steps) {
+            const auto declaration
+                = hir_referenced_declaration(*table_expression);
+            const auto initializer = declaration
+                ? hir_constant_initializer(*declaration)
+                : std::nullopt;
+            if (!initializer || *initializer == *table_expression) {
+                break;
+            }
+            table_expression = initializer;
+        }
         const auto table = table_expression
             ? specialized_hir_unit_->find_expression(*table_expression)
             : std::nullopt;
         if (!table || table->vhdl == nullptr || !data_expression
-            || !data_width || *data_width == 0U || width == 0U
+            || !data_width || *data_width == 0U
             || table->vhdl->kind
                 != semantic::vhdl::ExpressionKind::aggregate
             || table->vhdl->operands.empty()) {
             report("FSIM-ELAB-VITAL-008",
                 "vitaltruthtable requires a nonempty static two-dimensional "
-                "table, non-null DataIn, and a concrete result width",
+                "table and a non-null DataIn",
                 span);
             return { true, std::nullopt };
+        }
+        // OutSize = TruthTable'LENGTH(2) - DataIn'LENGTH (:24053). The
+        // std_logic overload takes a table with more output columns than one
+        // too: it calls the vector overload, reports ErrTabResLrg (severity
+        // WARNING, :18498, :24131-24135) and returns TempResult(0), the
+        // rightmost output column (:24138). Which overload the call
+        // denotes follows from the callee's declared return type.
+        std::size_t row_columns { };
+        {
+            const auto first_row = specialized_hir_unit_->find_expression(
+                table->vhdl->operands.front());
+            if (first_row && first_row->vhdl != nullptr
+                && first_row->vhdl->kind
+                    == semantic::vhdl::ExpressionKind::aggregate) {
+                row_columns = first_row->vhdl->operands.size();
+            }
+        }
+        std::optional<bool> declared_scalar;
+        if (source.resolved_declaration) {
+            const auto declaration = specialized_hir_unit_->find_declaration(
+                *source.resolved_declaration);
+            if (declaration && declaration->vhdl != nullptr
+                && declaration->vhdl->callable
+                && declaration->vhdl->callable->return_type) {
+                if (const auto* const type = hir_vhdl_vital_stored_type_native(
+                        *declaration->vhdl->callable->return_type,
+                        declaration->vhdl->scope)) {
+                    declared_scalar = type->package_id
+                            == semantic::VhdlNativePackage::
+                                ieee_std_logic_1164
+                        && type->name == semantic::VhdlNativeName::std_logic;
+                }
+            }
+        }
+        if (!declared_scalar) {
+            // The overload (std_logic or std_logic_vector result) is the
+            // callee's declared one; with no resolved declaration it is
+            // never guessed from the context width.
+            report("FSIM-ELAB-VITAL-008",
+                "vitaltruthtable call does not resolve to a std_logic or "
+                "std_logic_vector overload",
+                span);
+            return { true, std::nullopt };
+        }
+        if (row_columns <= *data_width) {
+            // ErrTabWidSml (:24114, :24144-24147), severity ERROR: the std_logic
+            // overload returns 'X'.
+            const auto never = load_constant(unsigned_value(0U, 1U),
+                frontend::ValueDomain::Boolean);
+            process_.operations.emplace_back(Assert { never,
+                InternedString { std::string {
+                    "VitalTruthTable: Width of the Truth/State table is too small." } },
+                AssertionSeverity::error, runtime_source_location(span) });
+            if (!*declared_scalar) {
+                report("FSIM-ELAB-VITAL-008",
+                    "vitaltruthtable has no output column", span);
+                return { true, std::nullopt };
+            }
+            return { true, state(runtime::Logic9::x) };
+        }
+        const auto out_size = row_columns - *data_width;
+        const bool scalar_overload = *declared_scalar;
+        const std::size_t result_width = scalar_overload ? 1U : out_size;
+        if (expected_width != 0U && expected_width != result_width) {
+            report("FSIM-ELAB-VITAL-008",
+                "each vitaltruthtable row must contain exactly "
+                "DataIn'length plus result-width symbols",
+                span);
+            return { true, std::nullopt };
+        }
+        if (scalar_overload && out_size > 1U) {
+            const auto never = load_constant(unsigned_value(0U, 1U),
+                frontend::ValueDomain::Boolean);
+            process_.operations.emplace_back(Assert { never,
+                InternedString { std::string {
+                    "VitalTruthTable: Result of Truth/State table has too few elements." } },
+                AssertionSeverity::warning, runtime_source_location(span) });
         }
         const auto data = promote_logic(lower_hir_expression(
             *data_expression, *data_width), *data_width);
@@ -997,14 +1204,25 @@ Lowerer::lower_hir_vhdl_vital_expression(
             return result;
         };
         std::vector<RegisterId> outputs(
-            width, state(runtime::Logic9::x));
+            result_width, state(runtime::Logic9::x));
+        // A matched row whose output portion holds 'B' (TruthTableOutMap
+        // gives '-', body :18245-18249) is the run-time error ErrOutSym of
+        // TruthOutputX01Z (:18909-18925): ERROR "VitalTruthTable: Illegal
+        // symbol in the output portion of a Truth/State table." with the
+        // symbol, and the whole result is 'X' (:24072-24085). The error is
+        // raised only when the row is the first one that matches.
+        struct OutputError {
+            RegisterId row_match;
+            char symbol { };
+        };
+        std::vector<OutputError> output_errors;  // reverse table order
         for (auto row_id = table->vhdl->operands.rbegin();
              row_id != table->vhdl->operands.rend(); ++row_id) {
             const auto row = specialized_hir_unit_->find_expression(*row_id);
             if (!row || row->vhdl == nullptr
                 || row->vhdl->kind
                     != semantic::vhdl::ExpressionKind::aggregate
-                || row->vhdl->operands.size() != *data_width + width) {
+                || row->vhdl->operands.size() != row_columns) {
                 report("FSIM-ELAB-VITAL-008",
                     "each vitaltruthtable row must contain exactly "
                     "DataIn'length plus result-width symbols",
@@ -1056,12 +1274,33 @@ Lowerer::lower_hir_vhdl_vital_expression(
                     matches });
                 row_match = combined;
             }
-            for (std::size_t output { }; output < width; ++output) {
-                const auto value_id
-                    = row->vhdl->operands[*data_width + output];
+            // The first illegal output symbol of the row: the vector function
+            // converts the columns from the last one on and stops at the
+            // first error (:24072-24081); the std_logic overload calls it.
+            char bad_output { };
+            for (std::size_t column { row_columns };
+                 column > *data_width && bad_output == 0; --column) {
+                const auto table_symbol = symbol(
+                    row->vhdl->operands[column - 1U]);
+                if (table_symbol && *table_symbol == 'B') {
+                    bad_output = 'B';
+                }
+            }
+            if (bad_output != 0) {
+                output_errors.push_back({ row_match, bad_output });
+            }
+            for (std::size_t output { }; output < result_width; ++output) {
+                // The std_logic overload keeps the rightmost output column
+                // (TempResult(0), :24138); the vector one keeps all of them,
+                // the first output column leftmost.
+                const auto value_id = row->vhdl->operands[scalar_overload
+                        ? row_columns - 1U
+                        : *data_width + output];
                 const auto table_symbol = symbol(value_id);
                 auto value = runtime::Logic9::x;
-                if (table_symbol && *table_symbol == '0') {
+                if (bad_output != 0) {
+                    // The whole result of the row is 'X'.
+                } else if (table_symbol && *table_symbol == '0') {
                     value = runtime::Logic9::zero;
                 } else if (table_symbol && *table_symbol == '1') {
                     value = runtime::Logic9::one;
@@ -1070,7 +1309,8 @@ Lowerer::lower_hir_vhdl_vital_expression(
                 } else if (!table_symbol || (*table_symbol != 'X'
                                && *table_symbol != '-')) {
                     report("FSIM-ELAB-VITAL-009",
-                        "a vitaltruthtable output symbol must be X, 0, 1, or Z",
+                        "a vitaltruthtable output symbol must be X, 0, 1, -, "
+                        "B, or Z",
                         operand_span(value_id));
                     return { true, std::nullopt };
                 }
@@ -1078,28 +1318,59 @@ Lowerer::lower_hir_vhdl_vital_expression(
                     outputs[output], 1U, frontend::ValueDomain::Logic9);
             }
         }
-        if (width == 1U) {
+        {
+            // Forward table order: the error is raised when the row matches
+            // and no earlier row did.
+            auto earlier_matched = boolean(false);
+            for (auto error = output_errors.rbegin();
+                 error != output_errors.rend(); ++error) {
+                const auto none_before = allocate_register(
+                    1U, frontend::ValueDomain::Boolean);
+                process_.operations.emplace_back(
+                    UnaryNot { none_before, earlier_matched });
+                const auto selected = allocate_register(
+                    1U, frontend::ValueDomain::Boolean);
+                process_.operations.emplace_back(Binary {
+                    BinaryOperator::bit_and, selected, error->row_match,
+                    none_before });
+                const auto holds = allocate_register(
+                    1U, frontend::ValueDomain::Boolean);
+                process_.operations.emplace_back(
+                    UnaryNot { holds, selected });
+                process_.operations.emplace_back(Assert { holds,
+                    InternedString { std::string {
+                        "VitalTruthTable: Illegal symbol in the output "
+                        "portion of a Truth/State table." }
+                        + error->symbol },
+                    AssertionSeverity::error,
+                    runtime_source_location(span) });
+                earlier_matched = either(earlier_matched, error->row_match);
+            }
+        }
+        if (result_width == 1U) {
             return { true, outputs.front() };
         }
         const auto result = allocate_register(
-            width, frontend::ValueDomain::Logic9);
+            result_width, frontend::ValueDomain::Logic9);
         process_.operations.emplace_back(Concatenate { result,
-            std::move(outputs), static_cast<std::uint32_t>(width) });
+            std::move(outputs), static_cast<std::uint32_t>(result_width) });
         return { true, result };
     }
 
-    if (name == "vitalmux" || name == "vitalmux2"
-        || name == "vitalmux4" || name == "vitalmux8") {
+    if (native_name == VitalName::vitalmux
+        || native_name == VitalName::vitalmux2
+        || native_name == VitalName::vitalmux4
+        || native_name == VitalName::vitalmux8) {
         std::optional<semantic::ExpressionId> data_expression;
         std::optional<semantic::ExpressionId> select_expression;
         std::optional<semantic::ExpressionId> map;
         std::optional<semantic::ExpressionId> data0_expression;
         std::optional<semantic::ExpressionId> data1_expression;
-        std::size_t positional { };
+        // The formals of VitalMUX2 are Data1, Data0, dSelect, ResultMap; of
+        // the others Data, dSelect, ResultMap.
+        const bool mux2 = native_name == VitalName::vitalmux2;
+        const auto positions = vital_operand_positions(source);
         for (std::size_t index { }; index < source.operands.size(); ++index) {
-            const auto argument_name = source.argument_names.empty()
-                ? std::string_view { }
-                : std::string_view { source.argument_names[index] };
             const auto assign_once = [&](auto& target) {
                 if (target) {
                     return false;
@@ -1108,24 +1379,16 @@ Lowerer::lower_hir_vhdl_vital_expression(
                 return true;
             };
             bool assigned { };
-            if (name == "vitalmux2"
-                && (argument_name == "data1"
-                    || (argument_name.empty() && positional == 0U))) {
+            const auto position = positions[index];
+            if (position && mux2 && *position == 0U) {
                 assigned = assign_once(data1_expression);
-            } else if (name == "vitalmux2"
-                && (argument_name == "data0"
-                    || (argument_name.empty() && positional == 1U))) {
+            } else if (position && mux2 && *position == 1U) {
                 assigned = assign_once(data0_expression);
-            } else if (name != "vitalmux2"
-                && (argument_name == "data"
-                    || (argument_name.empty() && positional == 0U))) {
+            } else if (position && !mux2 && *position == 0U) {
                 assigned = assign_once(data_expression);
-            } else if (argument_name == "dselect"
-                || (argument_name.empty()
-                    && positional == (name == "vitalmux2" ? 2U : 1U))) {
+            } else if (position && *position == (mux2 ? 2U : 1U)) {
                 assigned = assign_once(select_expression);
-            } else if (argument_name == "resultmap"
-                || argument_name.empty()) {
+            } else if (position && *position == (mux2 ? 3U : 2U)) {
                 assigned = assign_once(map);
             }
             if (!assigned) {
@@ -1134,10 +1397,9 @@ Lowerer::lower_hir_vhdl_vital_expression(
                     operand_span(source.operands[index]));
                 return { true, std::nullopt };
             }
-            positional += argument_name.empty() ? 1U : 0U;
         }
         if (width != 1U || !select_expression
-            || (name == "vitalmux2"
+            || (native_name == VitalName::vitalmux2
                     ? !data0_expression || !data1_expression
                     : !data_expression)) {
             report("FSIM-ELAB-VITAL-003",
@@ -1147,7 +1409,7 @@ Lowerer::lower_hir_vhdl_vital_expression(
         std::size_t data_width { 2U };
         std::size_t select_width { 1U };
         std::optional<RegisterId> data;
-        if (name == "vitalmux2") {
+        if (native_name == VitalName::vitalmux2) {
             const auto data1 = lower_scalar_logic(*data1_expression);
             const auto data0 = lower_scalar_logic(*data0_expression);
             if (!data1 || !data0) {
@@ -1163,12 +1425,16 @@ Lowerer::lower_hir_vhdl_vital_expression(
                 *data_expression, hir_process_scope_);
             const auto inferred_select_width = hir_expression_width(
                 *select_expression, hir_process_scope_);
-            if (!inferred_data_width || !inferred_select_width
-                || *inferred_data_width == 0U
-                || *inferred_select_width == 0U) {
+            if (!inferred_data_width || !inferred_select_width) {
                 report("FSIM-ELAB-VITAL-007",
-                    name + " requires concrete non-null vectors", span);
+                    name + " requires concrete vectors", span);
                 return { true, std::nullopt };
+            }
+            if (*inferred_data_width == 0U || *inferred_select_width == 0U) {
+                // A null Data leaves lDat all 'X' (:20744) and a null dSelect
+                // reaches VInterMux's final ELSE (:20725): both return 'X'.
+                return { true, result_map(
+                                   state(runtime::Logic9::x), map, 4U) };
             }
             data_width = *inferred_data_width;
             select_width = *inferred_select_width;
@@ -1183,26 +1449,31 @@ Lowerer::lower_hir_vhdl_vital_expression(
                 span);
             return { true, std::nullopt };
         }
-        if (select_width >= std::numeric_limits<std::size_t>::digits
-            || data_width > (std::size_t { 1U } << select_width)) {
+        if (select_width >= std::numeric_limits<std::size_t>::digits) {
             report("FSIM-ELAB-VITAL-007",
-                name + " data width exceeds its select space", span);
+                name + " select width exceeds its index space", span);
             return { true, std::nullopt };
         }
-        const auto candidate_count = std::size_t { 1U } << select_width;
+        // lDat is msb = 2**dSelect'LENGTH elements (:20744-20760): Data longer
+        // than that contributes its msb rightmost elements (the leftmost
+        // excess is ignored), a shorter Data leaves the rest 'X'. Element
+        // index k counts from the right, so the rightmost `limit` bits are
+        // the candidates; an index beyond them is 'X', and a select level
+        // that pairs a candidate with 'X' merges to the candidate for the
+        // selecting value and to 'X' otherwise (VitalSame of unequal values).
+        const auto limit = select_width < 32U
+            ? std::min(data_width, std::size_t { 1U } << select_width)
+            : data_width;
         std::vector<RegisterId> candidates;
-        candidates.reserve(candidate_count);
-        for (std::size_t index { }; index < candidate_count; ++index) {
-            if (index >= data_width) {
-                candidates.push_back(state(runtime::Logic9::x));
-                continue;
-            }
+        candidates.reserve(limit);
+        for (std::size_t index { }; index < limit; ++index) {
             const auto bit = allocate_register(
                 1U, frontend::ValueDomain::Logic9);
             process_.operations.emplace_back(Extract { bit, *data,
                 static_cast<std::uint32_t>(index), 1U });
             candidates.push_back(normalize_ux01(bit));
         }
+        const auto unknown = state(runtime::Logic9::x);
         for (std::size_t bit { }; bit < select_width; ++bit) {
             const auto selected_bit = allocate_register(
                 1U, frontend::ValueDomain::Logic9);
@@ -1215,19 +1486,20 @@ Lowerer::lower_hir_vhdl_vital_expression(
                                                runtime::Logic9::one),
                 state_matches(selected_bit, runtime::Logic9::h));
             std::vector<RegisterId> next;
-            next.reserve(candidates.size() / 2U);
+            next.reserve((candidates.size() + 1U) / 2U);
             for (std::size_t index { }; index < candidates.size();
                  index += 2U) {
+                const auto low = candidates[index];
+                const auto high = index + 1U < candidates.size()
+                    ? candidates[index + 1U] : unknown;
                 const auto equal = allocate_register(
                     1U, frontend::ValueDomain::Boolean);
                 process_.operations.emplace_back(Binary {
-                    BinaryOperator::case_equal, equal,
-                    candidates[index], candidates[index + 1U] });
-                const auto merged = select(equal, candidates[index],
-                    state(runtime::Logic9::x), 1U,
+                    BinaryOperator::case_equal, equal, low, high });
+                const auto merged = select(equal, low, unknown, 1U,
                     frontend::ValueDomain::Logic9);
-                next.push_back(select(select_zero, candidates[index],
-                    select(select_one, candidates[index + 1U], merged,
+                next.push_back(select(select_zero, low,
+                    select(select_one, high, merged,
                         1U, frontend::ValueDomain::Logic9),
                     1U, frontend::ValueDomain::Logic9));
             }
@@ -1236,47 +1508,62 @@ Lowerer::lower_hir_vhdl_vital_expression(
         return { true, result_map(candidates.front(), map, 4U) };
     }
 
-    if (name == "vitaldecoder" || name == "vitaldecoder2"
-        || name == "vitaldecoder4" || name == "vitaldecoder8") {
+    if (native_name == VitalName::vitaldecoder
+        || native_name == VitalName::vitaldecoder2
+        || native_name == VitalName::vitaldecoder4
+        || native_name == VitalName::vitaldecoder8) {
         std::array<std::optional<semantic::ExpressionId>, 2U> arguments;
         std::optional<semantic::ExpressionId> map;
-        std::size_t positional { };
+        // The formals are Data, Enable, ResultMap.
+        const auto positions = vital_operand_positions(source);
         for (std::size_t index { }; index < source.operands.size(); ++index) {
-            const auto argument_name = source.argument_names.empty()
-                ? std::string_view { }
-                : std::string_view { source.argument_names[index] };
-            std::optional<std::size_t> target;
-            if (argument_name == "data") {
-                target = 0U;
-            } else if (argument_name == "enable") {
-                target = 1U;
-            } else if (argument_name == "resultmap"
-                || (argument_name.empty()
-                    && positional >= arguments.size())) {
-                if (!map) {
-                    map = source.operands[index];
-                    continue;
-                }
-            } else if (argument_name.empty()) {
-                target = positional++;
+            const auto position = positions[index];
+            if (position && *position == 2U && !map) {
+                map = source.operands[index];
+                continue;
             }
-            if (!target || arguments[*target]) {
+            if (!position || *position >= arguments.size()
+                || arguments[*position]) {
                 report("FSIM-ELAB-VITAL-003",
                     name + " has an unknown, duplicate, or misplaced argument",
                     operand_span(source.operands[index]));
                 return { true, std::nullopt };
             }
-            arguments[*target] = source.operands[index];
+            arguments[*position] = source.operands[index];
         }
-        if (!arguments[0] || !arguments[1] || width < 2U
-            || (width & (width - 1U)) != 0U) {
+        // The result is the function's own array (std_logic_vector2/4/8,
+        // 2**Data'LENGTH elements, or "X" for a null Data, body
+        // :20772-20862), never a width the context imposes.
+        const auto result_width = profile->width;
+        if (!arguments[0] || !arguments[1]) {
             report("FSIM-ELAB-VITAL-007",
-                name + " requires Data, Enable, and a power-of-two result width",
-                span);
+                name + " requires Data and Enable", span);
+            return { true, std::nullopt };
+        }
+        if (native_name == VitalName::vitaldecoder && result_width == 1U) {
+            // VitalDECODER of a null Data: ELSE RETURN "X" (:20862), the
+            // ResultMap is not applied.
+            return { true, state(runtime::Logic9::x) };
+        }
+        if (native_name == VitalName::vitaldecoder && result_width == 0U) {
+            // The profile leaves the width at zero for a Data wider than the
+            // limit (or of unknown width): say so, not a result-width error.
+            report("FSIM-ELAB-VITAL-007",
+                name + " supports a Data of at most "
+                    + std::to_string(vital_decoder_function_limit)
+                    + " elements of known width (2**"
+                    + std::to_string(vital_decoder_function_limit)
+                    + " results)",
+                operand_span(*arguments[0]));
+            return { true, std::nullopt };
+        }
+        if (result_width < 2U || (result_width & (result_width - 1U)) != 0U) {
+            report("FSIM-ELAB-VITAL-007",
+                name + " requires a power-of-two result width", span);
             return { true, std::nullopt };
         }
         const auto data_width
-            = static_cast<std::size_t>(std::bit_width(width)) - 1U;
+            = static_cast<std::size_t>(std::bit_width(result_width)) - 1U;
         const auto inferred_width = hir_expression_width(
             *arguments[0], hir_process_scope_);
         if (!inferred_width || *inferred_width != data_width) {
@@ -1293,22 +1580,28 @@ Lowerer::lower_hir_vhdl_vital_expression(
                 name + " requires standard-logic inputs", span);
             return { true, std::nullopt };
         }
-        std::vector<RegisterId> outputs(width);
-        for (std::size_t output { }; output < width; ++output) {
-            auto value = normalize_ux01(*enable);
+        // The Enable and each Data bit, normalized to UX01 and inverted once
+        // (not once per output).
+        const auto normalized_enable = normalize_ux01(*enable);
+        std::vector<RegisterId> bit_true(data_width);
+        std::vector<RegisterId> bit_false(data_width);
+        for (std::size_t bit { }; bit < data_width; ++bit) {
+            const auto source_bit = allocate_register(
+                1U, frontend::ValueDomain::Logic9);
+            process_.operations.emplace_back(Extract { source_bit,
+                *data, static_cast<std::uint32_t>(bit), 1U });
+            bit_true[bit] = normalize_ux01(source_bit);
+            bit_false[bit] = allocate_register(
+                1U, frontend::ValueDomain::Logic9);
+            process_.operations.emplace_back(
+                UnaryNot { bit_false[bit], bit_true[bit] });
+        }
+        std::vector<RegisterId> outputs(result_width);
+        for (std::size_t output { }; output < result_width; ++output) {
+            auto value = normalized_enable;
             for (std::size_t bit { }; bit < data_width; ++bit) {
-                const auto source_bit = allocate_register(
-                    1U, frontend::ValueDomain::Logic9);
-                process_.operations.emplace_back(Extract { source_bit,
-                    *data, static_cast<std::uint32_t>(bit), 1U });
-                auto selected_bit = normalize_ux01(source_bit);
-                if (((output >> bit) & 1U) == 0U) {
-                    const auto inverted = allocate_register(
-                        1U, frontend::ValueDomain::Logic9);
-                    process_.operations.emplace_back(
-                        UnaryNot { inverted, selected_bit });
-                    selected_bit = inverted;
-                }
+                const auto selected_bit = ((output >> bit) & 1U) == 0U
+                    ? bit_false[bit] : bit_true[bit];
                 const auto combined = allocate_register(
                     1U, frontend::ValueDomain::Logic9);
                 process_.operations.emplace_back(Binary {
@@ -1324,42 +1617,34 @@ Lowerer::lower_hir_vhdl_vital_expression(
         }
         std::ranges::reverse(outputs);
         const auto result = allocate_register(
-            width, frontend::ValueDomain::Logic9);
+            result_width, frontend::ValueDomain::Logic9);
         process_.operations.emplace_back(Concatenate { result,
-            std::move(outputs), static_cast<std::uint32_t>(width) });
+            std::move(outputs), static_cast<std::uint32_t>(result_width) });
         return { true, result };
     }
 
-    if (name == "vitalbufif0" || name == "vitalbufif1"
-        || name == "vitalinvif0" || name == "vitalinvif1") {
+    if (native_name == VitalName::vitalbufif0
+        || native_name == VitalName::vitalbufif1
+        || native_name == VitalName::vitalinvif0
+        || native_name == VitalName::vitalinvif1) {
         std::array<std::optional<semantic::ExpressionId>, 2U> arguments;
         std::optional<semantic::ExpressionId> map;
-        std::size_t positional { };
+        // The formals are Data, Enable, ResultMap.
+        const auto positions = vital_operand_positions(source);
         for (std::size_t index { }; index < source.operands.size(); ++index) {
-            const auto argument_name = source.argument_names.empty()
-                ? std::string_view { }
-                : std::string_view { source.argument_names[index] };
-            std::optional<std::size_t> target;
-            if (argument_name == "data") {
-                target = 0U;
-            } else if (argument_name == "enable") {
-                target = 1U;
-            } else if (argument_name == "resultmap" || (argument_name.empty()
-                    && positional >= arguments.size())) {
-                if (!map) {
-                    map = source.operands[index];
-                    continue;
-                }
-            } else if (argument_name.empty()) {
-                target = positional++;
+            const auto position = positions[index];
+            if (position && *position == 2U && !map) {
+                map = source.operands[index];
+                continue;
             }
-            if (!target || arguments[*target]) {
+            if (!position || *position >= arguments.size()
+                || arguments[*position]) {
                 report("FSIM-ELAB-VITAL-003",
                     name + " has an unknown, duplicate, or misplaced argument",
                     operand_span(source.operands[index]));
                 return { true, std::nullopt };
             }
-            arguments[*target] = source.operands[index];
+            arguments[*position] = source.operands[index];
         }
         if (width != 1U || !arguments[0] || !arguments[1]) {
             report("FSIM-ELAB-VITAL-003",
@@ -1374,7 +1659,8 @@ Lowerer::lower_hir_vhdl_vital_expression(
             return { true, std::nullopt };
         }
         data = normalize_ux01(*data);
-        if (name.starts_with("vitalinv")) {
+        if (native_name == VitalName::vitalinvif0
+            || native_name == VitalName::vitalinvif1) {
             const auto inverted = allocate_register(
                 1U, frontend::ValueDomain::Logic9);
             process_.operations.emplace_back(UnaryNot { inverted, *data });
@@ -1386,11 +1672,17 @@ Lowerer::lower_hir_vhdl_vital_expression(
         const auto high = either(state_matches(*enable,
                                      runtime::Logic9::one),
             state_matches(*enable, runtime::Logic9::h));
-        const bool active_high = name.ends_with('1');
+        const bool active_high = native_name == VitalName::vitalbufif1
+            || native_name == VitalName::vitalinvif1;
+        // BufIf0/BufIf1/InvIf0/InvIf1_Table (body :18180-18210): an enable
+        // of 'U' gives 'U' for every data value, any other non-0/1 enable
+        // gives 'X'.
         const auto raw = select(active_high ? high : low, *data,
             select(active_high ? low : high, state(runtime::Logic9::z),
-                state(runtime::Logic9::x), 1U,
-                frontend::ValueDomain::Logic9),
+                select(state_matches(*enable, runtime::Logic9::u),
+                    state(runtime::Logic9::u), state(runtime::Logic9::x),
+                    1U, frontend::ValueDomain::Logic9),
+                1U, frontend::ValueDomain::Logic9),
             1U, frontend::ValueDomain::Logic9);
         return { true, result_map(raw, map, 5U) };
     }
@@ -1398,20 +1690,175 @@ Lowerer::lower_hir_vhdl_vital_expression(
     return { false, std::nullopt };
 }
 
-// Compiler-owned IEEE VITAL packages deliberately retain only their
-// exported declaration surface. A linked user declaration therefore takes
-// precedence over the intrinsic even when the VITAL package is visible.
-bool Lowerer::hir_vhdl_vital_intrinsic_visible(
-    const semantic::vhdl::Name& procedure,
+// The native VITAL entry of a function call (IEEE 1076.4): none for a user
+// declaration, which takes precedence over the intrinsic even when a VITAL
+// package is visible, and for every other package's.
+void Lowerer::clear_hir_vital_native_cache() const noexcept
+{
+    hir_vital_native_cache_.clear();
+    hir_vital_native_cache_unit_ = nullptr;
+}
+
+const semantic::VhdlNativeIntrinsic* Lowerer::hir_vhdl_vital_native(
+    const semantic::ExpressionId expression) const
+{
+    if (specialized_hir_unit_ == nullptr) {
+        return nullptr;
+    }
+    if (hir_vital_native_cache_unit_ != specialized_hir_unit_) {
+        hir_vital_native_cache_.clear();
+        hir_vital_native_cache_unit_ = specialized_hir_unit_;
+    }
+    // The resolution depends on the unit, the expression and the generic
+    // binding frames; the interned frame state names the frames.
+    const auto key = vital_native_cache_key(false, expression.value(),
+        hir_binding_frames_state());
+    if (key) {
+        if (const auto found = hir_vital_native_cache_.find(*key);
+            found != hir_vital_native_cache_.end()) {
+            return found->second;
+        }
+    }
+    const auto* const native = vital_expression_native(
+        *specialized_hir_unit_, expression, hir_generic_binding_frames_);
+    if (key) {
+        hir_vital_native_cache_.emplace(*key, native);
+    }
+    return native;
+}
+
+// The native VITAL entry a procedure call statement calls: the declaration
+// name analysis resolved, else the one every visible candidate is.
+const semantic::VhdlNativeIntrinsic* Lowerer::hir_vhdl_vital_native(
+    const semantic::StatementId statement_id) const
+{
+    if (specialized_hir_unit_ == nullptr) {
+        return nullptr;
+    }
+    if (hir_vital_native_cache_unit_ != specialized_hir_unit_) {
+        hir_vital_native_cache_.clear();
+        hir_vital_native_cache_unit_ = specialized_hir_unit_;
+    }
+    // The same discipline as the expression overload: the resolution
+    // depends on the unit, the statement and the binding frames.
+    const auto key = vital_native_cache_key(true, statement_id.value(),
+        hir_binding_frames_state());
+    if (key) {
+        if (const auto found = hir_vital_native_cache_.find(*key);
+            found != hir_vital_native_cache_.end()) {
+            return found->second;
+        }
+    }
+    const auto* const native = [&]() -> const semantic::VhdlNativeIntrinsic* {
+        const auto statement
+            = specialized_hir_unit_->find_statement(statement_id);
+        if (!statement || statement->vhdl == nullptr
+            || statement->vhdl->kind
+                != semantic::vhdl::StatementKind::procedure_call) {
+            return nullptr;
+        }
+        if (statement->vhdl->resolved_procedure) {
+            return vital_native_declaration(*specialized_hir_unit_,
+                statement->vhdl->resolved_procedure);
+        }
+        const semantic::VhdlNativeIntrinsic* first { };
+        for (const auto candidate : hir_resolver()
+                 .resolve_vhdl_callable_candidates(
+                     statement->vhdl->procedure, statement->vhdl->scope)
+                 .candidates) {
+            const auto* entry
+                = vital_native_declaration(*specialized_hir_unit_, candidate);
+            if (entry == nullptr
+                || (first != nullptr && first->name != entry->name)) {
+                return nullptr;
+            }
+            first = entry;
+        }
+        return first;
+    }();
+    if (key) {
+        hir_vital_native_cache_.emplace(*key, native);
+    }
+    return native;
+}
+
+// The native VITAL type (VitalGlitchDataType, STD_LOGIC ...) a subtype
+// indication denotes through its subtype chain; null for another type.
+const semantic::VhdlNativeIntrinsic* Lowerer::hir_vhdl_vital_type_native(
+    const semantic::vhdl::SubtypeIndication& subtype) const
+{
+    return specialized_hir_unit_ == nullptr
+        ? nullptr
+        : semantic::vhdl_native_type_of(
+              *specialized_hir_unit_, subtype.type_mark.target);
+}
+
+// A written type mark of a unit loaded from a precompiled store keeps the
+// declaration its name analysis selected (Name::selected, anchored); the
+// resolved TypeMark::target is derived state that the load does not
+// restore, so the native identity follows the stored selection.
+const semantic::VhdlNativeIntrinsic* Lowerer::hir_vhdl_vital_stored_type_native(
+    const semantic::vhdl::SubtypeIndication& subtype,
     const semantic::ScopeId scope) const
 {
-    if (procedure.selected || !procedure.overloads.empty()) {
-        return false;
+    if (specialized_hir_unit_ == nullptr) {
+        return nullptr;
     }
-    const auto resolver = hir_resolver();
-    return resolver.resolve_vhdl_callable_candidates(procedure, scope)
-               .candidates.empty()
-        && resolver.vhdl_standard_package_member_visible(procedure, scope);
+    if (subtype.type_mark.resolved()) {
+        return hir_vhdl_vital_type_native(subtype);
+    }
+    const auto stored = hir_resolver().stored_vhdl_type_identity(
+        subtype, scope);
+    return stored && stored->type
+        ? semantic::vhdl_native_type_of(*specialized_hir_unit_, *stored->type)
+        : nullptr;
+}
+
+// The index range of a VITAL decoder call's value, as the printed body
+// (1076.4-2000 13.4, std_logic overloads :20772-20862) returns it:
+//  - VitalDECODER2/4/8 return std_logic_vector2/4/8, the constrained
+//    subtypes (1 DOWNTO 0), (3 DOWNTO 0), (7 DOWNTO 0) (:7855-7858);
+//  - VitalDECODER with Data'LENGTH 1, 2, 3 returns exactly those values
+//    (a function value keeps the bounds of the returned object, 4.2.1);
+//  - with Data'LENGTH > 3 it returns the concatenation of two decoder
+//    results (:20855-20860): by IEEE 1076-2019 9.2.5 a) the direction is
+//    that of the index subtype S of the base type of the result
+//    (std_logic_vector: NATURAL, ascending) and the left bound is S'LEFT
+//    (0), so the range is 0 TO width-1;
+//  - with a null Data it returns "X" (:20862): a one-element string literal
+//    of an unconstrained array type takes S'LEFT and the direction of S
+//    (9.3.2, 9.3.3.3), i.e. 0 TO 0.
+std::optional<Lowerer::HirPackedRange> Lowerer::hir_vhdl_vital_result_range(
+    const semantic::vhdl::Expression& call, const std::size_t width) const
+{
+    if (specialized_hir_unit_ == nullptr || width == 0U) {
+        return std::nullopt;
+    }
+    const auto* const native = vital_native_declaration(
+        *specialized_hir_unit_, call.resolved_declaration);
+    if (native == nullptr) {
+        return std::nullopt;
+    }
+    const auto downto = [](const std::size_t count) {
+        return HirPackedRange { static_cast<std::int64_t>(count) - 1, 0,
+            true };
+    };
+    switch (native->name) {
+    case VitalName::vitaldecoder2: return width == 2U ? std::optional { downto(2U) } : std::nullopt;
+    case VitalName::vitaldecoder4: return width == 4U ? std::optional { downto(4U) } : std::nullopt;
+    case VitalName::vitaldecoder8: return width == 8U ? std::optional { downto(8U) } : std::nullopt;
+    case VitalName::vitaldecoder:
+        if (width == 2U || width == 4U || width == 8U) {
+            return downto(width);
+        }
+        if ((width & (width - 1U)) != 0U) {
+            return std::nullopt;
+        }
+        return HirPackedRange { 0, static_cast<std::int64_t>(width) - 1,
+            false };
+    default:
+        return std::nullopt;
+    }
 }
 
 std::optional<semantic::ExpressionId> Lowerer::HirVitalActuals::find(

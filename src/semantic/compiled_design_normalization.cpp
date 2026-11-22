@@ -112,6 +112,13 @@ public:
         }
     }
 
+    // Same id -> first position map (verify mode compares a fresh build of
+    // the table with the index the pass used).
+    [[nodiscard]] bool same_positions(const RecordIndex& other) const noexcept
+    {
+        return size_ == other.size_ && positions_ == other.positions_;
+    }
+
     /// Nullopt when the index does not describe `records`.
     template <typename Record, typename Id>
     [[nodiscard]] std::optional<const Record*> find(
@@ -193,11 +200,34 @@ std::string specparam_local_key(const ScopeId scope, const std::string& name)
 // the typical value here would make every use ignore --delay-mode and hide
 // the minimum and maximum alternatives from the elaborated paths.
 bool specparam_local_parameter(
-    const CompiledDesign& /*design*/, const sv::Declaration& declaration)
+    const CompiledDesign& design, const sv::Declaration& declaration)
 {
     if (normalization_indexes != nullptr) {
-        return normalization_indexes->specparam_locals.contains(
+        const bool indexed = normalization_indexes->specparam_locals.contains(
             specparam_local_key(declaration.scope, declaration.name));
+        if (detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
+            bool old_answer = false;
+            for (const auto& unit : design.systemverilog_hir.units()) {
+                if (unit.scope != declaration.scope) {
+                    continue;
+                }
+                for (const auto& timing : unit.timing) {
+                    for (const auto& specparam : timing.specparams) {
+                        if (!specparam.path_pulse
+                            && specparam.name == declaration.name) {
+                            old_answer = true;
+                        }
+                    }
+                }
+            }
+            if (indexed != old_answer) {
+                detail::lookup_shadow_mismatch(
+                    "compiled_design_normalization.cpp:"
+                    "specparam_local_parameter: specparam local set");
+            }
+        }
+        return indexed;
     }
     // BD2 E1 R1c: normalize_compiled_design builds the pass indexes before
     // any pass (and fails when it cannot), and this is called only from its
@@ -212,6 +242,10 @@ const Record* find_record(const std::vector<Record>& records, const Id id,
 {
     if (index != nullptr) {
         if (const auto found = index->find(records, id)) {
+            // BD2 E2 shadow: the 2ca63ec8 loop (first record with the id)
+            // is what RecordIndex::build computes; verify mode checks once
+            // per pass that no record changed its id or position since
+            // (verify_normalization_indexes), not a linear find per call.
             return *found;
         }
     }
@@ -224,7 +258,20 @@ const sv::Declaration* find_declaration(
     const sv::Hir& hir, const DeclarationId id)
 {
     if (normalization_indexes == nullptr) {
-        return hir.find_declaration(id);
+        const auto* result = hir.find_declaration(id);
+        if (detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
+            const auto old_found = std::ranges::find(
+                hir.declarations(), id, &sv::Declaration::id);
+            const sv::Declaration* old_result
+                = old_found == hir.declarations().end() ? nullptr : &*old_found;
+            if (result != old_result) {
+                detail::lookup_shadow_mismatch(
+                    "compiled_design_normalization.cpp:find_declaration(sv): "
+                    "declaration by id");
+            }
+        }
+        return result;
     }
     return find_record(hir.declarations(), id,
         normalization_indexes == nullptr
@@ -235,7 +282,20 @@ const vhdl::Declaration* find_declaration(
     const vhdl::Hir& hir, const DeclarationId id)
 {
     if (normalization_indexes == nullptr) {
-        return hir.find_declaration(id);
+        const auto* result = hir.find_declaration(id);
+        if (detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
+            const auto old_found = std::ranges::find(
+                hir.declarations(), id, &vhdl::Declaration::id);
+            const vhdl::Declaration* old_result
+                = old_found == hir.declarations().end() ? nullptr : &*old_found;
+            if (result != old_result) {
+                detail::lookup_shadow_mismatch(
+                    "compiled_design_normalization.cpp:find_declaration(vhdl): "
+                    "declaration by id");
+            }
+        }
+        return result;
     }
     return find_record(hir.declarations(), id,
         normalization_indexes == nullptr
@@ -669,15 +729,45 @@ const ConstantValue* bound_value(
 const vhdl::Statement* find_statement(
     const vhdl::Hir& hir, const StatementId id)
 {
-    return hir.find_statement(id);
+    const auto* result = hir.find_statement(id);
+    if (detail::verify_lookup_shadow()) {
+        // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
+        const auto old_found = std::ranges::find(
+            hir.statements(), id, &vhdl::Statement::id);
+        const vhdl::Statement* old_result
+            = !id.valid() || old_found == hir.statements().end()
+            ? nullptr : &*old_found;
+        if (result != old_result) {
+            detail::lookup_shadow_mismatch(
+                "compiled_design_normalization.cpp:find_statement: "
+                "statement by id");
+        }
+    }
+    return result;
 }
 
 bool vhdl_callable_formal(
-    const CompiledDesign& /*design*/, const DeclarationId id,
+    const CompiledDesign& design, const DeclarationId id,
     const std::vector<DeclarationId>* cached_formals = nullptr)
 {
     if (cached_formals != nullptr) {
-        return std::ranges::binary_search(*cached_formals, id);
+        const bool cached = std::ranges::binary_search(*cached_formals, id);
+        if (detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
+            const bool old_answer = std::ranges::any_of(
+                design.vhdl_hir.declarations(), [&](const auto& declaration) {
+                    return declaration.callable
+                        && std::ranges::find(
+                            declaration.callable->formals, id)
+                            != declaration.callable->formals.end();
+                });
+            if (cached != old_answer) {
+                detail::lookup_shadow_mismatch(
+                    "compiled_design_normalization.cpp:"
+                    "vhdl_callable_formal: formal declaration cache");
+            }
+        }
+        return cached;
     }
     // BD2 E1 R1c: every VHDL fold passes the guard cache (its only callers,
     // fold_expression via annotate_expressions and add_initializer_dependencies,
@@ -2618,6 +2708,18 @@ bool annotate_classes(CompiledDesign& design)
             }
             const auto* type
                 = &design.systemverilog_hir.types()[*type_position];
+            if (detail::verify_lookup_shadow()) {
+                // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
+                const auto old_type = std::ranges::find(
+                    design.systemverilog_hir.types(), alias,
+                    &sv::TypeDefinition::declaration);
+                if (old_type == design.systemverilog_hir.types().end()
+                    || &*old_type != type) {
+                    detail::lookup_shadow_mismatch(
+                        "compiled_design_normalization.cpp:annotate_classes: "
+                        "type declared by alias");
+                }
+            }
             if (!add_type_dependencies(
                     expressions, type->base, declaration.dependencies)) {
                 return false;
@@ -2687,6 +2789,39 @@ bool annotate_classes(CompiledDesign& design)
 }
 
 } // namespace
+
+// Verify mode, once per pass: each pass index equals a fresh first-match
+// build of its table, so every find_record answer of the pass was the
+// 2ca63ec8 loop's (records keep their ids and order during the pass).
+void verify_normalization_indexes(
+    const CompiledDesign& design, const NormalizationIndexes& indexes)
+{
+    if (!detail::verify_lookup_shadow()) {
+        return;
+    }
+    const auto check = [](const RecordIndex& used, const auto& records,
+                           const char* table) {
+        RecordIndex fresh;
+        fresh.build(records);
+        if (!used.same_positions(fresh)) {
+            detail::lookup_shadow_mismatch(table);
+        }
+    };
+    check(indexes.systemverilog_declarations,
+        design.systemverilog_hir.declarations(),
+        "compiled_design_normalization.cpp:find_record: sv declarations");
+    check(indexes.vhdl_declarations, design.vhdl_hir.declarations(),
+        "compiled_design_normalization.cpp:find_record: vhdl declarations");
+    check(indexes.systemverilog_expressions,
+        design.systemverilog_hir.expressions(),
+        "compiled_design_normalization.cpp:find_record: sv expressions");
+    check(indexes.vhdl_expressions, design.vhdl_hir.expressions(),
+        "compiled_design_normalization.cpp:find_record: vhdl expressions");
+    check(indexes.semantic_scopes, design.semantics.scopes(),
+        "compiled_design_normalization.cpp:find_record: scopes");
+    check(indexes.semantic_types, design.semantics.types(),
+        "compiled_design_normalization.cpp:find_record: types");
+}
 
 bool normalize_compiled_design(CompiledDesign& design) noexcept
 {
@@ -2783,11 +2918,14 @@ bool normalize_compiled_design(CompiledDesign& design) noexcept
     }
     // Type each VHDL complete context once (IEEE 1076-2008 12.5). A failure
     // leaves expressions unannotated, which lowering reads as undecided.
+    bool typed = true;
     try {
-        return resolve_vhdl_expression_types(design);
+        typed = resolve_vhdl_expression_types(design);
     } catch (...) {
-        return true;
+        typed = true;
     }
+    verify_normalization_indexes(design, *indexes);
+    return typed;
 }
 
 bool vhdl_operator_overloaded_by_design(

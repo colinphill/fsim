@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "application_compiled_environment_vhdl.hpp"
 #include "application_compiled_source.hpp"
+#include "application_internal.hpp"
 
 #include "fsim/diagnostic/diagnostic.hpp"
 #include "fsim/semantic/compiled_design.hpp"
 #include "fsim/semantic/compiled_design_resolver.hpp"
+#include "fsim/semantic/vhdl_native_intrinsics.hpp"
 #include "fsim/support/vhdl_identifier.hpp"
 
 #include <map>
@@ -242,6 +244,27 @@ namespace {
         return true;
     }
 
+    // An instance of a package template whose declarations are native (IEEE
+    // 1076-2019 4.9, 16: IEEE.FIXED_GENERIC_PKG and FLOAT_GENERIC_PKG) has no
+    // body of its own to complete: the tool implements the template's
+    // subprograms (the package bodies of IEEE are the tool's), keyed on the
+    // template. The parser's expansion recorded the template.
+    bool instance_of_native_template(const vh::Unit& package)
+    {
+        if (package.package_instance_template.empty()) {
+            return false;
+        }
+        const auto dot = package.package_instance_template.find('.');
+        const auto standard = project::parse_vhdl_standard(package.standard);
+        if (dot == std::string::npos || !standard) {
+            return false;
+        }
+        const std::string_view text { package.package_instance_template };
+        return !semantic::vhdl_native_package_items(
+            frontend_vhdl_standard(*standard), text.substr(0U, dot),
+            text.substr(dot + 1U)).empty();
+    }
+
     void validate_callable(const semantic::CompiledDesign& design,
         const vh::Unit& package, const vh::Declaration& specification,
         diagnostic::Engine& diagnostics)
@@ -305,17 +328,23 @@ bool validate_and_link_vhdl_compiled_environment(
                 source_span(design, package.body->source));
             continue;
         }
+        const bool native_instance = instance_of_native_template(specification);
         for (const auto id : specification.declarations) {
             const auto* item = declaration(design, id);
             if (item == nullptr) {
                 continue;
             }
             if (item->form == vh::DeclarationForm::constant) {
+                if (native_instance && item->deferred) {
+                    // Completed natively with the template's subprograms.
+                    continue;
+                }
                 validate_constant(design, specification, package.body, *item,
                     diagnostics, completions);
             } else if ((item->form == vh::DeclarationForm::function
                            || item->form == vh::DeclarationForm::procedure)
-                && item->callable && !item->callable->defined) {
+                && item->callable && !item->callable->defined
+                && !native_instance) {
                 validate_callable(design, specification, *item, diagnostics);
             }
         }

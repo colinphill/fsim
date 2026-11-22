@@ -1169,6 +1169,30 @@ bool HierarchyBuilder::instantiate_compiled_udp(
         holder != udp_holder_unit_by_key_.end()) {
         profile.source_unit = holder->second;
     }
+    if (semantic::detail::verify_lookup_shadow()) {
+        // BD2 E2 shadow (verify only): the 2ca63ec8 walk over every unit.
+        std::optional<semantic::UnitId> old_unit;
+        for (const auto& holder : compiled_->semantics.units()) {
+            if (holder.udp_holder && holder.udp_primitive == declaration.name
+                && holder.kind
+                    == semantic::UnitKind::systemverilog_compilation_unit
+                && support::normalized_library(holder.library) == library
+                && holder.source == declaration.source) {
+                old_unit = holder.id;
+                break;
+            }
+        }
+        const auto new_found = udp_holder_unit_by_key_.find(
+            std::make_tuple(declaration.name, library,
+                declaration.source.value()));
+        const bool new_present = new_found != udp_holder_unit_by_key_.end();
+        if (old_unit.has_value() != new_present
+            || (new_present && *old_unit != new_found->second)) {
+            semantic::detail::lookup_shadow_mismatch(
+                "hierarchy_udp.cpp:instantiate_compiled_udp: UDP holder unit "
+                "by primitive, library and source");
+        }
+    }
     profile.source_span = declaration.source;
     profile.origin = declaration.origin;
     const auto declaration_source = compiled_source_span(

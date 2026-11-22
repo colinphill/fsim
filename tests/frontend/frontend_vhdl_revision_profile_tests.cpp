@@ -202,7 +202,7 @@ void test_vhdl_revision_lexical_profiles()
                 standard);
             require(
                 package_lexed.ok() && package_lexed.tokens.size() == 8U && package_lexed.tokens.front().span.begin.line == 1U && package_lexed.tokens[3].span.begin.line == 2U && package_lexed.tokens.back().span.begin.line == 3U,
-                "compiler-owned Synopsys package projections must be lexically "
+                "the Synopsys package declarations must be lexically "
                 "stable in every older owning revision");
         }
     }
@@ -871,8 +871,8 @@ void test_vhdl_synopsys_declaration_profiles()
                 "std_logic_misc",
                 "  type strength is (strn_x01, strn_x0h, strn_xl1);\n"
                 "  function strength_map(value : std_ulogic; level : strength) return std_logic;\n"
-                "  function and_reduce(value : std_ulogic_vector) return ux01;\n"
-                "  function xnor_reduce(value : std_ulogic_vector) return ux01;"),
+                "  function and_reduce(value : std_logic_vector) return ux01;\n"
+                "  function xnor_reduce(value : std_logic_vector) return ux01;"),
             Language::Vhdl2008,
             standard);
         require(

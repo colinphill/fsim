@@ -4,8 +4,11 @@
 
 IEEE 1076-2019 16 packages STD.TEXTIO, STD.ENV, IEEE.STD_LOGIC_1164,
 IEEE.NUMERIC_BIT, IEEE.NUMERIC_STD, IEEE.NUMERIC_BIT_UNSIGNED,
-IEEE.NUMERIC_STD_UNSIGNED and IEEE.MATH_REAL are implemented natively by the
-compiler. The standard library artifact of each edition analyzes the package
+IEEE.NUMERIC_STD_UNSIGNED, IEEE.MATH_REAL, the generic packages
+IEEE.FIXED_GENERIC_PKG and IEEE.FLOAT_GENERIC_PKG (with IEEE.FIXED_FLOAT_TYPES),
+the Synopsys packages IEEE.STD_LOGIC_ARITH, STD_LOGIC_UNSIGNED, STD_LOGIC_SIGNED,
+STD_LOGIC_MISC and STD_LOGIC_TEXTIO, and the VITAL packages IEEE.VITAL_TIMING,
+VITAL_PRIMITIVES and VITAL_MEMORY are implemented natively by the compiler. The standard library artifact of each edition analyzes the package
 declarations (real declarations, no bodies); the stamp
 (src/semantic/vhdl_native_intrinsic_stamp.cpp) gives every declaration an
 intrinsic id from the table written here, by position in the package's
@@ -23,7 +26,15 @@ of include/fsim/semantic/vhdl_native_intrinsics.hpp other than the stamp.
 
 Trees: 1987, 1993, 2002, 2008 are third_party/ieee-derived/<edition>; 2000
 uses the 2002 tree; 2019 is third_party/ieee-1076-2019. A package file a tree
-does not hold is skipped.
+does not hold is skipped. The Synopsys packages come from
+third_party/synopsys-derived/1987/ieee (editions 1987..2002; STD_LOGIC_TEXTIO
+there is the Synopsys one) and third_party/synopsys-derived/2008/ieee
+(2008, 2019; their STD_LOGIC_TEXTIO is the IEEE one of the IEEE tree, aliases
+only). The VITAL packages come from fsim's clean-room declarations in
+src/vhdl/vital: 1995 for 1987, 2000 for every other edition (owner rules 11-21;
+VITAL_Memory has no 1995 version). The packages fixed_pkg and float_pkg are instances of the generic
+packages and have no table entry of their own: the stamp gives an instance
+the ids of its template (IEEE 1076-2019 4.9; design report D-d).
 
 Every entry also carries generated enumerators (written to --header as
 include/fsim/semantic/vhdl_native_names.hpp): its package
@@ -32,7 +43,7 @@ include/fsim/semantic/vhdl_native_names.hpp): its package
 identifies a native declaration by these, never by its spelling.
 
 Usage: generate_vhdl_native_intrinsics.py --root-2019 DIR --derived DIR
-       --output FILE --header FILE
+       --synopsys-derived DIR --vital DIR --output FILE --header FILE
 """
 
 import argparse
@@ -63,13 +74,36 @@ PACKAGES = (
     ("ieee", "std_logic_1164"),
     ("std", "env"),
     ("std", "textio"),
+    ("ieee", "fixed_float_types"),
+    ("ieee", "fixed_generic_pkg"),
+    ("ieee", "float_generic_pkg"),
+    ("ieee", "std_logic_arith"),
+    ("ieee", "std_logic_unsigned"),
+    ("ieee", "std_logic_signed"),
+    ("ieee", "std_logic_misc"),
+    ("ieee", "std_logic_textio"),
+    ("ieee", "vital_timing"),
+    ("ieee", "vital_primitives"),
+    ("ieee", "vital_memory"),
 )
+# The Synopsys packages (declarations derived into third_party/synopsys-derived).
+SYNOPSYS = ("std_logic_arith", "std_logic_unsigned", "std_logic_signed",
+            "std_logic_misc")
+# VITAL: package -> (VITAL 95 file, VITAL 2000 file) under src/vhdl/vital; VITAL
+# 95 serves the VHDL-1987 library, VITAL 2000 every other edition (owner rule
+# 11-21).
+VITAL = {
+    "vital_timing": ("1995/vital_timing.vhdl", "2000/vital_timing.vhdl"),
+    "vital_primitives": ("1995/vital_primitives.vhdl",
+                         "2000/vital_primitives.vhdl"),
+    "vital_memory": (None, "2000/vital_memory.vhdl"),
+}
 # Items that stay ordinary VHDL (design report D2 section 1).
 KEPT_1164 = ("type|x01", "type|x01z", "type|ux01", "type|ux01z")
 KEPT_ANY = ("constant|copyrightnotice",)
 # Items of the context before the unit and use clauses are not declarations
 # of the package.
-NOT_DECLARATIONS = ("use", "library", "context")
+NOT_DECLARATIONS = ("use", "library", "context", "generic")
 
 
 def package_items(path):
@@ -126,7 +160,8 @@ OPERATOR_NAMES = {
     "rol": "op_rol", "ror": "op_ror", "sla": "op_sla", "sll": "op_sll",
     "sra": "op_sra", "srl": "op_srl", "xnor": "op_xnor", "xor": "op_xor",
 }
-KINDS = ("alias", "constant", "file", "function", "procedure", "type")
+KINDS = ("alias", "attribute", "constant", "file", "function", "procedure",
+         "type")
 # C++ keywords and alternative tokens a designator may spell: the enumerator
 # takes a trailing underscore (IEEE.NUMERIC_STD.SIGNED is `signed_`).
 CPP_RESERVED = frozenset("""
@@ -189,15 +224,31 @@ def cpp_string(text):
     return "".join(out)
 
 
-def build(root_2019, derived):
+def package_file(roots, standard, tree, package):
+    """The declaration file of PACKAGE in the edition STANDARD (TREE: its IEEE
+    tree name, None for the 2019 originals), or None where the edition has
+    none. ROOTS: (root_2019, derived, synopsys, vital)."""
+    root_2019, derived, synopsys, vital = roots
+    library, name = package
+    if name in VITAL:
+        files = VITAL[name]
+        file = files[0] if standard == 0 else files[1]
+        return None if file is None else Path(vital) / file
+    if name in SYNOPSYS or (name == "std_logic_textio" and standard <= 3):
+        return (Path(synopsys) / ("1987" if standard <= 3 else "2008")
+                / "ieee" / (name + ".vhdl"))
+    base = Path(root_2019) if tree is None else Path(derived) / tree
+    return base / library / (name + ".vhdl")
+
+
+def build(roots):
     entries = {}  # package -> {key: [order, mask]}
     order = {package: [] for package in PACKAGES}
     lists = {}  # (standard, package) -> keys in declaration order
     for _, standard, tree in EDITIONS:
         for package in PACKAGES:
-            base = Path(root_2019) if tree is None else Path(derived) / tree
-            path = base / package[0] / (package[1] + ".vhdl")
-            if not path.is_file():
+            path = package_file(roots, standard, tree, package)
+            if path is None or not path.is_file():
                 continue
             keys = package_items(path)
             lists[(standard, package)] = [
@@ -237,15 +288,14 @@ def key_identifier(key):
     return designator
 
 
-def designator_editions(root_2019, derived):
+def designator_editions(roots):
     """(package, identifier) -> mask of the editions whose package declares
     an item (aliases included) with that identifier designator."""
     index = {}
     for _, standard, tree in EDITIONS:
         for package in PACKAGES:
-            base = Path(root_2019) if tree is None else Path(derived) / tree
-            path = base / package[0] / (package[1] + ".vhdl")
-            if not path.is_file():
+            path = package_file(roots, standard, tree, package)
+            if path is None or not path.is_file():
                 continue
             for key in package_items(path):
                 name = key_identifier(key)
@@ -429,14 +479,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root-2019", required=True)
     parser.add_argument("--derived", required=True)
+    parser.add_argument("--synopsys-derived", required=True)
+    parser.add_argument("--vital", required=True)
     parser.add_argument("--output", required=True)
     parser.add_argument("--header", required=True)
     args = parser.parse_args()
-    rows, identity, lists = build(args.root_2019, args.derived)
+    roots = (args.root_2019, args.derived, args.synopsys_derived, args.vital)
+    rows, identity, lists = build(roots)
     digest = hashlib.sha256(
         canonical(rows, lists, identity).encode("ascii")).hexdigest()
     text = emit(rows, lists, identity, digest,
-                designator_editions(args.root_2019, args.derived))
+                designator_editions(roots))
     Path(args.output).parent.mkdir(parents=True, exist_ok=True)
     Path(args.output).write_bytes(text.encode("ascii"))
     header = emit_header(rows)

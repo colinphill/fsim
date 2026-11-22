@@ -464,6 +464,7 @@ public:
         }
         if (id.value() < records_.size()
             && records_[id.value()].id == id) {
+            shadow(id, &records_[id.value()]);
             return &records_[id.value()];
         }
         if (!built_) {
@@ -476,11 +477,39 @@ public:
             built_ = true;
         }
         const auto found = positions_.find(id.value());
-        return found == positions_.end() ? nullptr
-                                         : &records_[found->second];
+        const auto* const result = found == positions_.end()
+            ? nullptr
+            : &records_[found->second];
+        shadow(id, result);
+        return result;
     }
 
 private:
+    // BD2 E2 shadow (verify only): the 2ca63ec8 find_by_id (dense position,
+    // else a search of the span).
+    template <typename Tag>
+    void shadow(const Id<Tag> id, const Record* answer) const
+    {
+        if (!semantic::detail::verify_lookup_shadow()) {
+            return;
+        }
+        const Record* old_answer = nullptr;
+        if (id.value() < records_.size() && records_[id.value()].id == id) {
+            old_answer = &records_[id.value()];
+        } else {
+            for (const auto& record : records_) {
+                if (record.id == id) {
+                    old_answer = &record;
+                    break;
+                }
+            }
+        }
+        if (old_answer != answer) {
+            semantic::detail::lookup_shadow_mismatch(
+                "systemverilog_hir.cpp:SpanIdIndex::find: record by id");
+        }
+    }
+
     std::span<const Record> records_;
     mutable bool built_ { };
     mutable std::unordered_map<std::uint32_t, std::size_t> positions_;
@@ -502,6 +531,7 @@ const Statement* statement_for(
 // E1 R1), built once per validation call.
 struct ClassIndex {
     explicit ClassIndex(const std::span<const ClassDeclaration> classes)
+        : classes_(classes)
     {
         by_identity.reserve(classes.size());
         by_scope.reserve(classes.size());
@@ -516,18 +546,53 @@ struct ClassIndex {
         const std::string_view identity) const
     {
         const auto found = by_identity.find(std::string { identity });
-        return found == by_identity.end() ? nullptr : found->second;
+        const auto* const result
+            = found == by_identity.end() ? nullptr : found->second;
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
+            const auto old_found = std::ranges::find_if(
+                classes_, [&](const ClassDeclaration& declaration) {
+                    return class_declaration_identity(declaration) == identity;
+                });
+            const auto* const old_result = old_found == classes_.end()
+                ? nullptr
+                : &*old_found;
+            if (old_result != result) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "systemverilog_hir.cpp:ClassIndex::find: class by "
+                    "identity");
+            }
+        }
+        return result;
     }
 
     [[nodiscard]] const ClassDeclaration* find_by_scope(
         const ScopeId scope) const
     {
         const auto found = by_scope.find(scope.value());
-        return found == by_scope.end() ? nullptr : found->second;
+        const auto* const result
+            = found == by_scope.end() ? nullptr : found->second;
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
+            const auto old_found = std::ranges::find(
+                classes_, scope, &ClassDeclaration::scope);
+            const auto* const old_result = old_found == classes_.end()
+                ? nullptr
+                : &*old_found;
+            if (old_result != result) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "systemverilog_hir.cpp:ClassIndex::find_by_scope: class "
+                    "by scope");
+            }
+        }
+        return result;
     }
 
     std::unordered_map<std::string, const ClassDeclaration*> by_identity;
     std::unordered_map<std::uint32_t, const ClassDeclaration*> by_scope;
+
+private:
+    std::span<const ClassDeclaration> classes_;
 };
 
 bool valid_source_origin(const Model& semantics, const SourceSpanId source,
@@ -1116,6 +1181,18 @@ std::string class_hir_error(const Model& semantics,
                     enclosing->nested_class_identities.begin(),
                     enclosing->nested_class_identities.end());
             }
+            if (semantic::detail::verify_lookup_shadow()) {
+                // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
+                const bool old_listed = std::ranges::find(
+                                            enclosing->nested_class_identities,
+                                            identity)
+                    != enclosing->nested_class_identities.end();
+                if (old_listed != nested_set->second.contains(identity)) {
+                    semantic::detail::lookup_shadow_mismatch(
+                        "systemverilog_hir.cpp:class_hir_error: nested class "
+                        "identity listed by the enclosing class");
+                }
+            }
             if (declaration.enclosing_identity
                     != class_declaration_identity(*enclosing)
                 || !nested_set->second.contains(identity)) {
@@ -1241,6 +1318,26 @@ std::string class_hir_error(const Model& semantics,
                         break;
                     }
                 }
+            }
+        }
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
+            const auto old_owner = std::ranges::find_if(
+                declarations, [&](const Declaration& candidate) {
+                    return parent
+                        && candidate.scope == declaration.scope
+                        && candidate.form
+                            == DeclarationForm::typedef_declaration
+                        && candidate.origin == *parent
+                        && closure.claimed_declarations.contains(candidate.id);
+                });
+            const auto* const old_result = old_owner == declarations.end()
+                ? nullptr
+                : &*old_owner;
+            if (old_result != owner) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "systemverilog_hir.cpp:class_hir_error: claimed typedef "
+                    "owner of an enumeration literal");
             }
         }
         if (owner == nullptr

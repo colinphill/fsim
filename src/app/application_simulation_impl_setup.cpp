@@ -1024,6 +1024,35 @@ Simulation::Impl::Impl(
             if (owner->second.owner_design_process) {
                 const semantic::design::ProcessOccurrence*
                     owner_occurrence = nullptr;
+                if (semantic::detail::verify_lookup_shadow()) {
+                    // BD2 E2 shadow (verify only): the 2ca63ec8 loop (first
+                    // match, and whether a second one exists).
+                    const semantic::design::ProcessOccurrence* old_first
+                        = nullptr;
+                    bool old_ambiguous = false;
+                    for (const auto& process : built.design_ir.processes()) {
+                        if (process.runtime_index
+                            != *owner->second.owner_design_process) {
+                            continue;
+                        }
+                        if (old_first != nullptr) {
+                            old_ambiguous = true;
+                            break;
+                        }
+                        old_first = &process;
+                    }
+                    const auto held
+                        = run_lookup().processes_by_runtime_index.find(
+                            *owner->second.owner_design_process);
+                    const bool present
+                        = held != run_lookup().processes_by_runtime_index.end();
+                    if ((present ? held->second.front() : nullptr) != old_first
+                        || (present && held->second.size() > 1U)
+                            != old_ambiguous) {
+                        semantic::detail::lookup_shadow_mismatch(
+                            "application_simulation_impl_setup.cpp:class owner context: process by runtime index");
+                    }
+                }
                 if (const auto listed
                     = run_lookup().processes_by_runtime_index.find(
                         *owner->second.owner_design_process);
@@ -1054,6 +1083,34 @@ Simulation::Impl::Impl(
                     && owner_specialization.instance.valid()) {
                     const semantic::design::InstanceOccurrence*
                         owner_instance = nullptr;
+                    if (semantic::detail::verify_lookup_shadow()) {
+                        // BD2 E2 shadow (verify only): the 2ca63ec8 loop
+                        // (first match, and whether a second one exists).
+                        const semantic::design::InstanceOccurrence* old_first
+                            = nullptr;
+                        bool old_ambiguous = false;
+                        for (const auto& instance : built.design_ir.instances()) {
+                            if (instance.id != owner_specialization.instance) {
+                                continue;
+                            }
+                            if (old_first != nullptr) {
+                                old_ambiguous = true;
+                                break;
+                            }
+                            old_first = &instance;
+                        }
+                        const auto held = run_lookup().instances_by_id.find(
+                            owner_specialization.instance.value());
+                        const bool present
+                            = held != run_lookup().instances_by_id.end();
+                        if ((present ? held->second.front() : nullptr)
+                                != old_first
+                            || (present && held->second.size() > 1U)
+                                != old_ambiguous) {
+                            semantic::detail::lookup_shadow_mismatch(
+                                "application_simulation_impl_setup.cpp:class owner context: instance by id");
+                        }
+                    }
                     if (const auto listed = run_lookup().instances_by_id.find(
                             owner_specialization.instance.value());
                         listed != run_lookup().instances_by_id.end()) {
@@ -1396,6 +1453,20 @@ Simulation::Impl::Impl(
         const bool package_member = run_lookup().package_declarations.contains(
             (static_cast<std::uint64_t>(found->scope.value()) << 32U)
             | declaration_id.value());
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 any_of.
+            const bool old_member = std::ranges::any_of(
+                built.systemverilog_hir.units(), [&](const auto& unit) {
+                    return unit.kind == semantic::sv::UnitKind::package
+                        && unit.scope == found->scope
+                        && std::ranges::find(unit.declarations, declaration_id)
+                            != unit.declarations.end();
+                });
+            if (old_member != package_member) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "application_simulation_impl_setup.cpp:package_variable: package member");
+            }
+        }
         return package_member ? &*found : nullptr;
     };
     const auto package_runtime_object = [this, package_variable](
@@ -3240,6 +3311,19 @@ void Simulation::Impl::refresh_observation_hooks()
         listed != run_lookup().processes_by_runtime_index.end()) {
         occurrence = listed->second.front();
     }
+    if (semantic::detail::verify_lookup_shadow()) {
+        // BD2 E2 shadow (verify only): the 2ca63ec8 find_if.
+        const auto old_occurrence = std::ranges::find_if(
+            built.design_ir.processes(),
+            [&](const auto& item) {
+                return item.runtime_index == process;
+            });
+        if ((old_occurrence == built.design_ir.processes().end()
+                ? nullptr : &*old_occurrence) != occurrence) {
+            semantic::detail::lookup_shadow_mismatch(
+                "application_simulation_impl_setup.cpp:register concurrent assertion coverage: process by runtime index");
+        }
+    }
     coverage.process = occurrence != nullptr
         ? occurrence->name
         : coverage.name;
@@ -3499,6 +3583,18 @@ void Simulation::Impl::run_print_timescale(
         listed != run_lookup().processes_by_runtime_index.end()) {
         process_occurrence = listed->second.front();
     }
+    if (semantic::detail::verify_lookup_shadow()) {
+        // BD2 E2 shadow (verify only): the 2ca63ec8 find.
+        const auto old_occurrence = std::ranges::find(
+            built.design_ir.processes(),
+            runtime_process,
+            &semantic::design::ProcessOccurrence::runtime_index);
+        if ((old_occurrence == built.design_ir.processes().end()
+                ? nullptr : &*old_occurrence) != process_occurrence) {
+            semantic::detail::lookup_shadow_mismatch(
+                "application_simulation_impl_setup.cpp:run_print_timescale: process by runtime index");
+        }
+    }
     if (process_occurrence == nullptr) {
         throw std::runtime_error {
             "$printtimescale process has no DesignIR occurrence"
@@ -3514,7 +3610,21 @@ void Simulation::Impl::run_print_timescale(
         -> const semantic::design::InstanceOccurrence* {
         const auto& by_path = run_lookup().instances_by_path;
         const auto listed = by_path.find(path);
-        return listed == by_path.end() ? nullptr : listed->second.front();
+        const auto* const result
+            = listed == by_path.end() ? nullptr : listed->second.front();
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 find_if.
+            const auto old_instance = std::ranges::find_if(
+                built.design_ir.instances(), [&](const auto& instance) {
+                    return built.design_ir.path(instance.path) == path;
+                });
+            if ((old_instance == built.design_ir.instances().end()
+                    ? nullptr : &*old_instance) != result) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "application_simulation_impl_setup.cpp:run_print_timescale: instance by path");
+            }
+        }
+        return result;
     };
     const semantic::design::InstanceOccurrence* selected = nullptr;
     if (requested.empty()) {
@@ -3565,6 +3675,20 @@ void Simulation::Impl::run_print_timescale(
         };
     }
     const auto* const unit = unit_found->second;
+    if (semantic::detail::verify_lookup_shadow()) {
+        // BD2 E2 shadow (verify only): the 2ca63ec8 find_if.
+        const auto old_unit = std::ranges::find_if(
+            built.systemverilog_hir.units(),
+            [&](const semantic::sv::Unit& candidate) {
+                return candidate.library == semantic_unit.library
+                    && candidate.name == semantic_unit.name;
+            });
+        if (old_unit == built.systemverilog_hir.units().end()
+            || &*old_unit != unit) {
+            semantic::detail::lookup_shadow_mismatch(
+                "application_simulation_impl_setup.cpp:run_print_timescale: unit by library and name");
+        }
+    }
     const auto time_unit = unit->compilation.time_unit.empty()
         ? std::string_view { "1s" }
         : std::string_view { unit->compilation.time_unit };

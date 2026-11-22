@@ -1043,13 +1043,52 @@ std::optional<BuiltProject> build_checked_project(
         [&](const semantic::sv::ClassSpecialization& specialization) {
           const auto* const declaration = class_with_declaration_identity(
               specialization.declaration_identity);
+          if (semantic::detail::verify_lookup_shadow()) {
+              // BD2 E2 shadow (verify only): the 2ca63ec8 find_if over every
+              // class.
+              const auto old_declaration = std::ranges::find_if(
+                  checked->systemverilog_hir.classes(),
+                  [&](const auto& candidate) {
+                    return semantic::sv::class_declaration_identity(candidate)
+                        == specialization.declaration_identity;
+                  });
+              const auto* const old_answer
+                  = old_declaration
+                      == checked->systemverilog_hir.classes().end()
+                  ? nullptr
+                  : &*old_declaration;
+              if (old_answer != declaration) {
+                  semantic::detail::lookup_shadow_mismatch(
+                      "application_build.cpp:generated_class_is_selected: "
+                      "class by declaration identity");
+              }
+          }
           if (declaration == nullptr || !declaration->generate_owner) {
               return true;
           }
-          return selected_classes.contains(
+          const bool selected = selected_classes.contains(
               { specialization.declaration_identity,
                   declaration->generate_owner->value(),
                   declaration->scope.value(), declaration->origin.value() });
+          if (semantic::detail::verify_lookup_shadow()) {
+              // BD2 E2 shadow (verify only): the 2ca63ec8 any_of.
+              const bool old_selected = std::ranges::any_of(
+                  elaborated.selected_systemverilog_classes,
+                  [&](const auto& selection) {
+                    return selection.declaration_identity
+                            == specialization.declaration_identity
+                        && selection.generate_owner
+                            == *declaration->generate_owner
+                        && selection.declaration_scope == declaration->scope
+                        && selection.origin == declaration->origin;
+                  });
+              if (old_selected != selected) {
+                  semantic::detail::lookup_shadow_mismatch(
+                      "application_build.cpp:generated_class_is_selected: "
+                      "selected generated class");
+              }
+          }
+          return selected;
         };
     std::erase_if(
         checked->compiled_systemverilog_class_specializations,
@@ -1068,8 +1107,24 @@ std::optional<BuiltProject> build_checked_project(
         }
         for (const auto& specialization :
             *elaborated.instance_class_specializations) {
-            if (known_identities.insert(specialization.specialization_identity)
-                    .second) {
+            const bool added
+                = known_identities.insert(specialization.specialization_identity)
+                      .second;
+            if (semantic::detail::verify_lookup_shadow()) {
+                // BD2 E2 shadow (verify only): the 2ca63ec8 none_of.
+                const bool old_added = std::ranges::none_of(
+                    checked->compiled_systemverilog_class_specializations,
+                    [&](const auto& known) {
+                        return known.specialization_identity
+                            == specialization.specialization_identity;
+                    });
+                if (old_added != added) {
+                    semantic::detail::lookup_shadow_mismatch(
+                        "application_build.cpp:build_checked_project: "
+                        "instance class specialization already known");
+                }
+            }
+            if (added) {
                 checked->compiled_systemverilog_class_specializations
                     .push_back(specialization);
             }
@@ -1082,6 +1137,21 @@ std::optional<BuiltProject> build_checked_project(
     }
     for (const auto& selection :
         elaborated.selected_systemverilog_classes) {
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 none_of.
+            const bool old_missing = std::ranges::none_of(
+                checked->compiled_systemverilog_class_specializations,
+                [&](const auto& specialization) {
+                  return specialization.declaration_identity
+                      == selection.declaration_identity;
+                });
+            if (old_missing
+                != !declared_identities.contains(selection.declaration_identity)) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "application_build.cpp:build_checked_project: selected "
+                    "class has a specialization");
+            }
+        }
         if (!declared_identities.contains(selection.declaration_identity)) {
             diagnostics.error(
                 "FSIM-ELAB-GEN-015",

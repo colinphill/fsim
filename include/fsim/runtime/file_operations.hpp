@@ -152,6 +152,10 @@ enum class VhdlTextioRead : std::uint8_t {
     sread,
     // READ, OREAD and HREAD of STD_ULOGIC(_VECTOR) (16.7).
     logic9,
+    // The same procedures of the Synopsys STD_LOGIC_TEXTIO package, which
+    // follow that package's body (third_party/synopsys-ieee/
+    // std_logic_textio.vhdl), not the 1164 body.
+    logic9_synopsys,
 };
 struct InputScanConversion {
     std::string prefix;
@@ -248,6 +252,12 @@ struct FileScan {
 [[nodiscard]] inline bool vhdl_textio_logic9(const FileScan& operation) noexcept
 {
     return vhdl_textio_kind(operation) == VhdlTextioRead::logic9;
+}
+
+[[nodiscard]] inline bool vhdl_textio_logic9_synopsys(
+    const FileScan& operation) noexcept
+{
+    return vhdl_textio_kind(operation) == VhdlTextioRead::logic9_synopsys;
 }
 
 enum class FileBinaryTargetKind : std::uint8_t {

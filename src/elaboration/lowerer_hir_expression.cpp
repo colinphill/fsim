@@ -34,6 +34,7 @@
 #include "fsim/semantic/model.hpp"
 #include "fsim/semantic/systemverilog_hir.hpp"
 #include "fsim/semantic/vhdl_hir.hpp"
+#include "fsim/semantic/vhdl_standard_catalog.hpp"
 #include "fsim/semantic/vhdl_native_identity.hpp"
 #include "fsim/support/index_distance.hpp"
 #include "fsim/support/vhdl_identifier.hpp"
@@ -83,6 +84,44 @@ namespace {
         return value != nullptr && value[0] == '1';
     }();
     return verify;
+}
+
+// BD2 E2 shadow (verify only): the first class property (table order of the
+// classes, then of the properties) whose declaration is `declaration`, by the
+// 2ca63ec8 loop over every class, against the first such property reached
+// through the hub's holder index.
+void hir_shadow_check_property_holder(const semantic::CompiledDesign& design,
+    const semantic::DeclarationId declaration, const char* const site)
+{
+    const auto& classes = design.systemverilog_hir.classes();
+    const semantic::sv::ClassProperty* old_result = nullptr;
+    for (const auto& candidate : classes) {
+        for (const auto& property : candidate.properties) {
+            if (property.declaration == declaration) {
+                old_result = &property;
+                break;
+            }
+        }
+        if (old_result != nullptr) {
+            break;
+        }
+    }
+    const semantic::sv::ClassProperty* indexed_result = nullptr;
+    for (const auto& holder :
+        design.systemverilog_classes_holding_member(declaration)) {
+        for (const auto& property : classes[holder.class_position].properties) {
+            if (property.declaration == declaration) {
+                indexed_result = &property;
+                break;
+            }
+        }
+        if (indexed_result != nullptr) {
+            break;
+        }
+    }
+    if (old_result != indexed_result) {
+        semantic::detail::lookup_shadow_mismatch(site);
+    }
 }
 
 // String methods that read a string and are lowered as a runtime string
@@ -287,9 +326,19 @@ std::optional<std::string> vhdl_builtin_alias_call_name(
             target.overloads.clear();
             target.analyzed = false;
         }
-        // A declared target resolves as an ordinary call.
-        if (!resolver.resolve_vhdl_callable_candidates(
-                target, alias->vhdl->scope).candidates.empty()) {
+        // A declared target the signature selects resolves as an ordinary
+        // call; the signature selects among the visible homographs (6.6.3),
+        // so declared subprograms of other profiles (FLOAT_PKG TO_STRING
+        // beside `to_string [integer return string]`) do not make the
+        // STANDARD target a declared one.
+        const auto declared = resolver.resolve_vhdl_callable_candidates(
+            target, alias->vhdl->scope);
+        if (std::ranges::any_of(declared.candidates,
+                [&](const semantic::DeclarationId callable) {
+                    return resolver.vhdl_callable_matches_signature(
+                        *alias->vhdl->alias_signature, alias->vhdl->scope,
+                        callable);
+                })) {
             return std::nullopt;
         }
         auto name = std::string { target.text() };
@@ -1469,6 +1518,38 @@ PackedLogic4 character_string_value(const std::string_view text)
         default:
             return false;
         }
+    }
+
+    // STD_LOGIC_SIGNED (true) or STD_LOGIC_UNSIGNED (false) when `native` is
+    // a declaration of one of them: those packages interpret their
+    // STD_LOGIC_VECTOR operands as SIGNED or UNSIGNED; none for any other
+    // callee.
+    std::optional<bool> vhdl_synopsys_vector_signedness(
+        const semantic::VhdlNativeIntrinsic* native) noexcept
+    {
+        if (native == nullptr) {
+            return std::nullopt;
+        }
+        if (native->package_id
+            == semantic::VhdlNativePackage::ieee_std_logic_signed) {
+            return true;
+        }
+        if (native->package_id
+            == semantic::VhdlNativePackage::ieee_std_logic_unsigned) {
+            return false;
+        }
+        return std::nullopt;
+    }
+
+    // Whether `native` is declared by STD_LOGIC_ARITH, STD_LOGIC_SIGNED or
+    // STD_LOGIC_UNSIGNED.
+    bool vhdl_synopsys_numeric_callee(
+        const semantic::VhdlNativeIntrinsic* native) noexcept
+    {
+        return native != nullptr
+            && (native->package_id
+                    == semantic::VhdlNativePackage::ieee_std_logic_arith
+                || vhdl_synopsys_vector_signedness(native).has_value());
     }
 
     // Whether `subtype` is STD_ULOGIC or STD_LOGIC.
@@ -3930,6 +4011,32 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_signal_attribute(
         if (declaration && process_scope) {
             // BD2 E1 R2: processes of this scope from the hub (table order).
             const auto& process_design = specialized_hir_unit_->design();
+            if (semantic::detail::verify_lookup_shadow()) {
+                // BD2 E2 shadow (verify only): the 2ca63ec8 loop over every
+                // process, keeping those of this scope (table order).
+                std::vector<std::size_t> old_positions;
+                std::size_t old_position { };
+                for (const auto& old_process :
+                    process_design.vhdl_hir.processes()) {
+                    if (old_process.scope == *process_scope) {
+                        old_positions.push_back(old_position);
+                    }
+                    ++old_position;
+                }
+                const auto indexed_positions
+                    = process_design.vhdl_processes_in_scope(*process_scope);
+                if (!std::equal(old_positions.begin(), old_positions.end(),
+                        indexed_positions.begin(), indexed_positions.end(),
+                        [](const std::size_t old_value, const auto value) {
+                            return old_value
+                                == static_cast<std::size_t>(value);
+                        })) {
+                    semantic::detail::lookup_shadow_mismatch(
+                        "lowerer_hir_expression.cpp:"
+                        "lower_hir_vhdl_signal_attribute: processes of the "
+                        "scope");
+                }
+            }
             for (const auto process_position :
                 process_design.vhdl_processes_in_scope(*process_scope)) {
                 const auto& process
@@ -5557,9 +5664,6 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_aggregate(
             && effective->type_mark.target.valid()) {
             predefined_context = *effective;
         }
-        auto spelling = std::string_view {
-            predefined_context.type_mark.spelling
-        };
         auto type_id = predefined_context.type_mark.target;
         std::unordered_set<std::uint32_t> visited;
         while (type_id.valid() && visited.insert(type_id.value()).second) {
@@ -5572,7 +5676,6 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_aggregate(
                 break;
             }
             predefined_context = type->vhdl->base;
-            spelling = predefined_context.type_mark.spelling;
             type_id = predefined_context.type_mark.target;
         }
         auto standard_identity
@@ -5591,37 +5694,15 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_aggregate(
                 != semantic::vhdl::BuiltinTypeIdentity::none) {
                 standard_identity = actual_identity;
                 predefined_context = *effective;
-                spelling = predefined_context.type_mark.spelling;
             }
         }
-        // A projected standard-package result (for example a NUMERIC_STD
-        // function result) carries its package-qualified type mark.
-        auto simple_spelling = spelling;
-        if (const auto separator = simple_spelling.find_last_of(".:");
-            separator != std::string_view::npos
-            && !support::is_extended_vhdl_identifier(simple_spelling)) {
-            simple_spelling.remove_prefix(separator + 1U);
-        }
-        constexpr std::array logic_arrays {
-            // IEEE.FIXED_GENERIC_PKG and IEEE.FLOAT_GENERIC_PKG arrays of
-            // STD_ULOGIC (IEEE 1076-2008 G.2, G.3).
-            std::string_view { "unresolved_ufixed" },
-            std::string_view { "unresolved_sfixed" },
-            std::string_view { "unresolved_float" },
-            std::string_view { "ufixed" },
-            std::string_view { "sfixed" },
-            std::string_view { "float" },
-        };
         const auto predefined_array
             = standard_identity
                     == semantic::vhdl::BuiltinTypeIdentity::
                         std_standard_bit_vector
             || standard_identity
                 == semantic::vhdl::BuiltinTypeIdentity::
-                    std_standard_boolean_vector
-            || std::ranges::any_of(logic_arrays, [&](const auto name) {
-                   return same_vhdl_identifier(simple_spelling, name);
-               });
+                    std_standard_boolean_vector;
         struct PredefinedElement {
             std::string_view array;
             std::string_view element;
@@ -11324,9 +11405,10 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_standard_function(
     }
     if (source_width && *source_width == 0U
         && profile.kind == HirVhdlStandardFunctionKind::reduction) {
-        const bool identity = profile.projected == "and_reduce"
-            || profile.projected == "nor_reduce"
-            || profile.projected == "xnor_reduce";
+        const bool identity
+            = profile.name == semantic::VhdlNativeName::and_reduce
+            || profile.name == semantic::VhdlNativeName::nor_reduce
+            || profile.name == semantic::VhdlNativeName::xnor_reduce;
         const auto destination = allocate_register(
             1U, frontend::ValueDomain::Logic9);
         process_.operations.emplace_back(LoadConstant {
@@ -11394,15 +11476,190 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_standard_function(
         process_.operations.emplace_back(CopyRegister { widened, *value });
         value = widened;
     }
+    // STD_LOGIC_ARITH's conversions of vectors (CONV_UNSIGNED, CONV_SIGNED,
+    // CONV_STD_LOGIC_VECTOR, EXT, SXT) and CONV_INTEGER read their operand
+    // through tbl_BINARY and MAKE_BINARY: 'H' is '1', 'L' is '0', and a
+    // metavalue is converted to 0 (CONV_INTEGER) or makes the whole result
+    // 'X' (the others), each with a warning.
+    const auto synopsys_resize = profile.kind
+            == HirVhdlStandardFunctionKind::numeric_resize
+        && profile.native != nullptr
+        && profile.native->package_id
+            == semantic::VhdlNativePackage::ieee_std_logic_arith
+        && (profile.name == semantic::VhdlNativeName::conv_signed
+            || profile.name == semantic::VhdlNativeName::conv_unsigned
+            || profile.name == semantic::VhdlNativeName::conv_std_logic_vector
+            || profile.name == semantic::VhdlNativeName::ext
+            || profile.name == semantic::VhdlNativeName::sxt);
+    const auto synopsys_conv_integer
+        = profile.kind == HirVhdlStandardFunctionKind::numeric_to_integer
+        && profile.name == semantic::VhdlNativeName::conv_integer;
+    const auto synopsys_logic_operand
+        = synopsys_resize || synopsys_conv_integer;
+    // The overload of INTEGER (CONV_INTEGER, CONV_UNSIGNED, CONV_SIGNED and
+    // CONV_STD_LOGIC_VECTOR take one): the operand's type, whatever register
+    // its literal or constant loads into.
+    const auto synopsys_integer_operand = synopsys_logic_operand
+        && (register_domain(*value) == frontend::ValueDomain::Integer
+            || hir_expression_domain(source.operands[0], hir_process_scope_)
+                == std::optional { frontend::ValueDomain::Integer });
+    auto synopsys_logic_value = *value;
+    if (synopsys_logic_operand
+        && register_domain(synopsys_logic_value) != frontend::ValueDomain::Logic9
+        && register_domain(synopsys_logic_value) != frontend::ValueDomain::Integer) {
+        synopsys_logic_value = allocate_register(
+            register_width(*value), frontend::ValueDomain::Logic9);
+        process_.operations.emplace_back(CopyRegister {
+            synopsys_logic_value, *value });
+    }
+    const auto synopsys_logic_state = [&](const runtime::Logic9 state) {
+        const auto destination = allocate_register(
+            1U, frontend::ValueDomain::Logic9);
+        process_.operations.emplace_back(LoadConstant {
+            destination,
+            PackedLogic4::from_logic9_msb_string(
+                std::string(1U, runtime::to_char(state))),
+        });
+        return destination;
+    };
+    const auto synopsys_element = [&](const std::size_t bit) {
+        if (*source_width == 1U) {
+            return synopsys_logic_value;
+        }
+        const auto destination = allocate_register(
+            1U, frontend::ValueDomain::Logic9);
+        process_.operations.emplace_back(Extract {
+            destination, synopsys_logic_value, static_cast<std::uint32_t>(bit),
+            1U });
+        return destination;
+    };
+    const auto synopsys_either = [&](const RegisterId left, const RegisterId right) {
+        const auto destination = allocate_register(
+            1U, frontend::ValueDomain::Boolean);
+        process_.operations.emplace_back(Binary {
+            BinaryOperator::bit_or, destination, left, right });
+        return destination;
+    };
+    const auto synopsys_is_state = [&](const RegisterId scalar,
+                              const runtime::Logic9 state) {
+        const auto destination = allocate_register(
+            1U, frontend::ValueDomain::Boolean);
+        process_.operations.emplace_back(Binary {
+            BinaryOperator::case_equal, destination, scalar,
+            synopsys_logic_state(state) });
+        return destination;
+    };
+    // The Synopsys packages' CONV_INTEGER, as their bodies compute it
+    // (STD_LOGIC_ARITH CONV_INTEGER of INTEGER, UNSIGNED, SIGNED and
+    // STD_ULOGIC; STD_LOGIC_SIGNED / STD_LOGIC_UNSIGNED convert
+    // STD_LOGIC_VECTOR to SIGNED / UNSIGNED and call it).
+    if (synopsys_conv_integer) {
+        if (synopsys_integer_operand) {
+            // CONV_INTEGER (ARG: INTEGER) returns ARG.
+            const auto passed = resize_register(*value, profile.width, true);
+            if (register_domain(passed) == frontend::ValueDomain::Integer) {
+                return passed;
+            }
+            const auto integer = allocate_register(
+                profile.width, frontend::ValueDomain::Integer);
+            process_.operations.emplace_back(CopyRegister { integer, passed });
+            return integer;
+        }
+        // The operand is read as the callee's type: STD_LOGIC_SIGNED
+        // reads SIGNED, STD_LOGIC_UNSIGNED UNSIGNED; STD_LOGIC_ARITH's
+        // overload is the one of the operand's own type, SIGNED or
+        // UNSIGNED (a STD_ULOGIC is the 0 or 1 it holds).
+        const auto package_signedness = vhdl_synopsys_vector_signedness(
+            hir_vhdl_native_callee(expression_id));
+        const auto operand_subtype
+            = hir_vhdl_expression_subtype(source.operands[0]);
+        // A type conversion to SIGNED (`signed(v(7 downto 0))`) is typed by
+        // its mark, whatever its operand.
+        const auto conversion = hir_vhdl_conversion_profile(
+            source.operands[0]);
+        const bool signed_operand = package_signedness.has_value()
+            ? *package_signedness
+            : (operand_subtype
+                  && vhdl_provided_type_of_subtype(
+                         *specialized_hir_unit_, *operand_subtype)
+                      == semantic::vhdl::ProvidedType::std_logic_arith_signed)
+                || (conversion && conversion->signed_value);
+        const auto location = runtime_source_location(
+            hir_source_span(source.source));
+        // UNSIGNED takes at most 31 elements and SIGNED 32.
+        if (*source_width > (signed_operand ? 32U : 31U)) {
+            process_.operations.emplace_back(Assert {
+                load_integer(0, 1U, frontend::ValueDomain::Boolean),
+                "ARG is too large in CONV_INTEGER",
+                AssertionSeverity::failure,
+                location,
+            });
+            return load_integer(0, profile.width,
+                frontend::ValueDomain::Integer);
+        }
+        // tbl_BINARY: 'H' is '1', 'L' is '0', every other metavalue is
+        // converted to 0 with a warning, the sign element's by MAKE_BINARY.
+        std::vector<RegisterId> bits(*source_width);
+        std::vector<RegisterId> known_bits(*source_width);
+        for (std::size_t position { }; position < *source_width; ++position) {
+            const auto scalar = synopsys_element(position);
+            const auto one = synopsys_either(synopsys_is_state(scalar, runtime::Logic9::one),
+                synopsys_is_state(scalar, runtime::Logic9::h));
+            const auto zero = synopsys_either(synopsys_is_state(scalar, runtime::Logic9::zero),
+                synopsys_is_state(scalar, runtime::Logic9::l));
+            known_bits[position] = synopsys_either(one, zero);
+            const auto bit = allocate_register(
+                1U, frontend::ValueDomain::Bit2);
+            process_.operations.emplace_back(ConditionalSelect {
+                bit, one,
+                load_constant(unsigned_value(1U, 1U),
+                    frontend::ValueDomain::Bit2),
+                load_constant(unsigned_value(0U, 1U),
+                    frontend::ValueDomain::Bit2) });
+            bits[*source_width - position - 1U] = bit;
+        }
+        // The elements are visited left to right; a SIGNED sign element is
+        // converted after the others.
+        const auto warn = [&](const std::size_t position,
+                              const bool sign_element) {
+            process_.operations.emplace_back(Assert {
+                known_bits[position],
+                sign_element
+                    ? "There is an 'U'|'X'|'W'|'Z'|'-' in an arithmetic "
+                      "operand, the result will be 'X'(es)."
+                    : "CONV_INTEGER: There is an 'U'|'X'|'W'|'Z'|'-' in an "
+                      "arithmetic operand, and it has been converted to 0.",
+                AssertionSeverity::warning,
+                location,
+            });
+        };
+        for (std::size_t position = *source_width; position-- > 0U;) {
+            if (!signed_operand || position + 1U != *source_width) {
+                warn(position, false);
+            }
+        }
+        if (signed_operand) {
+            warn(*source_width - 1U, true);
+        }
+        auto vector = bits.front();
+        if (*source_width != 1U) {
+            vector = allocate_register(
+                *source_width, frontend::ValueDomain::Bit2);
+            process_.operations.emplace_back(Concatenate {
+                vector, std::move(bits),
+                static_cast<std::uint32_t>(*source_width) });
+        }
+        const auto converted = resize_register(
+            vector, profile.width, signed_operand);
+        const auto destination = allocate_register(
+            profile.width, frontend::ValueDomain::Integer);
+        process_.operations.emplace_back(CopyRegister {
+            destination, converted });
+        return destination;
+    }
     if (profile.kind
         == HirVhdlStandardFunctionKind::numeric_to_integer) {
-        auto signed_operand = hir_expression_signed(source.operands[0]);
-        if (profile.projected == "conv_integer" && !signed_operand) {
-            const auto context = hir_vhdl_synopsys_numeric_context(
-                source.scope);
-            signed_operand = context.signed_visible
-                && !context.unsigned_visible;
-        }
+        const auto signed_operand = hir_expression_signed(source.operands[0]);
         // VHDL integer is a bounded signed type.  An unsigned conversion can
         // therefore use only the positive-value bits, while a signed
         // conversion uses the complete predefined integer width.  Round-trip
@@ -11486,6 +11743,81 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_standard_function(
     if (profile.kind == HirVhdlStandardFunctionKind::numeric_resize) {
         const auto value_width = register_width(*value);
         auto resized = *value;
+        auto operand_value = *value;
+        auto extend_signed = profile.signed_value;
+        // E2 F3: whether MAKE_BINARY found no metavalue in ARG; when it
+        // did, the whole SIZE-element result is 'X' (std_logic_arith
+        // :2118-2140, :2160-2171, :2348-2391), not only ARG's elements.
+        std::optional<RegisterId> synopsys_known;
+        if (synopsys_resize) {
+            // The extension is that of the overload of ARG's type: SIGNED
+            // and INTEGER extend with the sign, UNSIGNED, STD_ULOGIC and
+            // STD_LOGIC_VECTOR (EXT) with zeros, SXT with the sign
+            // (STD_LOGIC_ARITH bodies).
+            const auto operand_subtype
+                = hir_vhdl_expression_subtype(source.operands[0]);
+            const auto conversion = hir_vhdl_conversion_profile(
+                source.operands[0]);
+            const bool integer_operand = synopsys_integer_operand;
+            extend_signed = profile.name == semantic::VhdlNativeName::sxt
+                || integer_operand
+                || (operand_subtype
+                    && vhdl_provided_type_of_subtype(
+                           *specialized_hir_unit_, *operand_subtype)
+                        == semantic::vhdl::ProvidedType::
+                            std_logic_arith_signed)
+                || (conversion && conversion->signed_value);
+            if (!integer_operand) {
+                // MAKE_BINARY: 'H' and 'L' read as '1' and '0'; a
+                // metavalue in any element makes every element 'X'.
+                std::vector<RegisterId> mapped(*source_width);
+                std::optional<RegisterId> known_all;
+                for (std::size_t position { }; position < *source_width;
+                     ++position) {
+                    const auto scalar = synopsys_element(position);
+                    const auto one
+                        = synopsys_either(synopsys_is_state(scalar, runtime::Logic9::one),
+                            synopsys_is_state(scalar, runtime::Logic9::h));
+                    const auto zero
+                        = synopsys_either(synopsys_is_state(scalar, runtime::Logic9::zero),
+                            synopsys_is_state(scalar, runtime::Logic9::l));
+                    const auto known = synopsys_either(one, zero);
+                    if (known_all) {
+                        const auto both = allocate_register(
+                            1U, frontend::ValueDomain::Boolean);
+                        process_.operations.emplace_back(Binary {
+                            BinaryOperator::bit_and, both, *known_all,
+                            known });
+                        known_all = both;
+                    } else {
+                        known_all = known;
+                    }
+                    const auto bit = allocate_register(
+                        1U, frontend::ValueDomain::Logic9);
+                    process_.operations.emplace_back(ConditionalSelect {
+                        bit, one, synopsys_logic_state(runtime::Logic9::one),
+                        synopsys_logic_state(runtime::Logic9::zero) });
+                    mapped[*source_width - position - 1U] = bit;
+                }
+                auto mapped_value = mapped.front();
+                if (*source_width != 1U) {
+                    mapped_value = allocate_register(
+                        *source_width, frontend::ValueDomain::Logic9);
+                    process_.operations.emplace_back(Concatenate {
+                        mapped_value, std::move(mapped),
+                        static_cast<std::uint32_t>(*source_width) });
+                }
+                process_.operations.emplace_back(Assert {
+                    *known_all,
+                    "There is an 'U'|'X'|'W'|'Z'|'-' in an arithmetic "
+                    "operand, the result will be 'X'(es).",
+                    AssertionSeverity::warning,
+                    runtime_source_location(hir_source_span(source.source)),
+                });
+                operand_value = mapped_value;
+                synopsys_known = known_all;
+            }
+        }
         if (profile.name == semantic::VhdlNativeName::resize && profile.signed_value
             && profile.width != 0U && profile.width < value_width) {
             // A shortened SIGNED keeps its sign bit above the rightmost
@@ -11507,7 +11839,18 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_standard_function(
             }
         } else {
             resized = resize_register(
-                *value, profile.width, profile.signed_value);
+                operand_value, profile.width, extend_signed);
+        }
+        if (synopsys_known && profile.width != 0U) {
+            const auto all_x = load_constant(
+                PackedLogic4::from_logic9_msb_string(
+                    std::string(profile.width, 'X')),
+                frontend::ValueDomain::Logic9);
+            const auto selected = allocate_register(
+                profile.width, frontend::ValueDomain::Logic9);
+            process_.operations.emplace_back(ConditionalSelect {
+                selected, *synopsys_known, resized, all_x });
+            resized = selected;
         }
         // An integer that does not fit SIZE is truncated with a warning
         // (IEEE 1076-2008 16.8.5.3, NUMERIC_STD TO_UNSIGNED and TO_SIGNED).
@@ -11592,8 +11935,27 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_standard_function(
         if (!amount) {
             return std::nullopt;
         }
+        // E2 F3: SHL and SHR of the Synopsys packages move elements by
+        // position and read COUNT as an UNSIGNED value (std_logic_arith
+        // :1879-1999); SHR of a SIGNED fills with its raw sign element.
+        if (vhdl_synopsys_numeric_callee(profile.native)
+            && (profile.name == semantic::VhdlNativeName::shl
+                || profile.name == semantic::VhdlNativeName::shr)) {
+            auto signed_argument = vhdl_synopsys_vector_signedness(profile.native);
+            if (!signed_argument) {
+                const auto argument_subtype
+                    = hir_vhdl_expression_subtype(source.operands[0]);
+                signed_argument = argument_subtype
+                    && vhdl_provided_type_of_subtype(
+                           *specialized_hir_unit_, *argument_subtype)
+                        == semantic::vhdl::ProvidedType::std_logic_arith_signed;
+            }
+            return lower_hir_vhdl_synopsys_shift(expression_id, *value,
+                *amount, profile.name == semantic::VhdlNativeName::shr,
+                signed_argument.value_or(false));
+        }
         const auto operation = profile.name == semantic::VhdlNativeName::shift_left
-                || profile.projected == "shl"
+                || profile.name == semantic::VhdlNativeName::shl
             ? "sll"
             : profile.name == semantic::VhdlNativeName::rotate_left ? "rol"
             : profile.name == semantic::VhdlNativeName::rotate_right ? "ror"
@@ -11718,10 +12080,12 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_standard_function(
             return destination;
         };
         auto result = scalar(0U);
-        const auto and_family = profile.projected == "and_reduce"
-            || profile.projected == "nand_reduce";
+        using ReduceName = semantic::VhdlNativeName;
+        const auto and_family = profile.name == ReduceName::and_reduce
+            || profile.name == ReduceName::nand_reduce;
         const auto operation = and_family ? BinaryOperator::bit_and
-            : profile.projected == "or_reduce" || profile.projected == "nor_reduce"
+            : profile.name == ReduceName::or_reduce
+                || profile.name == ReduceName::nor_reduce
             ? BinaryOperator::bit_or
             : BinaryOperator::bit_xor;
         for (std::size_t bit = 1U; bit < *source_width; ++bit) {
@@ -11731,8 +12095,9 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_standard_function(
                 operation, combined, result, scalar(bit) });
             result = combined;
         }
-        if (profile.projected == "nand_reduce" || profile.projected == "nor_reduce"
-            || profile.projected == "xnor_reduce") {
+        if (profile.name == ReduceName::nand_reduce
+            || profile.name == ReduceName::nor_reduce
+            || profile.name == ReduceName::xnor_reduce) {
             const auto negated = allocate_register(
                 1U, register_domain(result));
             process_.operations.emplace_back(UnaryNot { negated, result });
@@ -14391,6 +14756,13 @@ std::optional<RegisterId> Lowerer::lower_hir_virtual_interface_member_handle(
     }
     // BD2 E1 R2: the classes listing the receiver, table order; the old
     // property predicate runs unchanged inside each.
+    if (semantic::detail::verify_lookup_shadow()) {
+        hir_shadow_check_property_holder(specialized_hir_unit_->design(),
+            member.receiver,
+            "lowerer_hir_expression.cpp:"
+            "lower_hir_virtual_interface_member_handle: class property "
+            "holding the receiver");
+    }
     for (const auto& holder : specialized_hir_unit_->design()
                                   .systemverilog_classes_holding_member(
                                       member.receiver)) {
@@ -14426,6 +14798,12 @@ std::optional<RegisterId> Lowerer::lower_hir_virtual_interface_handle(
         // method): read the handle through the object (IEEE 1800-2017
         // 25.9, 8.4).
         // BD2 E1 R2: the classes listing the receiver, table order.
+        if (semantic::detail::verify_lookup_shadow()) {
+            hir_shadow_check_property_holder(specialized_hir_unit_->design(),
+                receiver,
+                "lowerer_hir_expression.cpp:lower_hir_virtual_interface_handle:"
+                " class property holding the receiver");
+        }
         for (const auto& holder : specialized_hir_unit_->design()
                                       .systemverilog_classes_holding_member(
                                           receiver)) {
@@ -14940,6 +15318,607 @@ bool Lowerer::report_hir_vhdl_ambiguous_literal_within(
     return true;
 }
 
+// E2 F3: the operators of STD_LOGIC_ARITH, STD_LOGIC_SIGNED and
+// STD_LOGIC_UNSIGNED as the bodies define them (third_party/synopsys-ieee/
+// std_logic_arith.vhdl): every operand converts with CONV_UNSIGNED or
+// CONV_SIGNED (:2093-2260) to the length of the overload, read through
+// MAKE_BINARY (:230-280: 'H' is '1', 'L' is '0', any other metavalue makes
+// the converted operand all 'X' with a warning), then plus, minus, mult,
+// is_less, is_less_or_equal or bitwise_eql (:414-597, :1276-1375, :1706).
+std::size_t Lowerer::hir_vhdl_synopsys_length(
+    const HirVhdlSynopsysShape& shape, const std::size_t left_width,
+    const std::size_t right_width) noexcept
+{
+    using Operand = HirVhdlSynopsysShape::Operand;
+    const auto vector = [](const Operand kind) {
+        return kind == Operand::unsigned_vector
+            || kind == Operand::signed_vector;
+    };
+    if (vector(shape.left) && vector(shape.right)) {
+        if (left_width == 0U || right_width == 0U) {
+            return 0U;
+        }
+        // CONV_SIGNED of an UNSIGNED operand against a SIGNED one has one
+        // element more (the sign element stays 0).
+        const auto left_length = left_width
+            + (shape.left == Operand::unsigned_vector
+                        && shape.right == Operand::signed_vector
+                    ? 1U : 0U);
+        const auto right_length = right_width
+            + (shape.right == Operand::unsigned_vector
+                        && shape.left == Operand::signed_vector
+                    ? 1U : 0U);
+        return shape.operation == HirVhdlSynopsysShape::Operation::multiply
+            ? left_length + right_length
+            : std::max(left_length, right_length);
+    }
+    const auto vector_width = vector(shape.left) ? left_width : right_width;
+    const auto vector_kind = vector(shape.left) ? shape.left : shape.right;
+    if (vector_width == 0U) {
+        return 0U;
+    }
+    return vector_width
+        + (shape.relation && vector_kind == Operand::unsigned_vector
+                ? 1U : 0U);
+}
+
+std::optional<Lowerer::HirVhdlSynopsysShape>
+Lowerer::hir_vhdl_synopsys_binary_shape(
+    const semantic::ExpressionId expression_id,
+    const semantic::ScopeId process_scope) const
+{
+    if (specialized_hir_unit_ == nullptr) {
+        return std::nullopt;
+    }
+    const auto expression
+        = specialized_hir_unit_->find_expression(expression_id);
+    if (!expression || expression->vhdl == nullptr
+        || expression->vhdl->kind != semantic::vhdl::ExpressionKind::binary
+        || expression->vhdl->operands.size() != 2U) {
+        return std::nullopt;
+    }
+    const auto* const native = hir_vhdl_native_callee(expression_id);
+    if (!vhdl_synopsys_numeric_callee(native)
+        || native->kind != semantic::VhdlNativeKind::function) {
+        return std::nullopt;
+    }
+    const auto package_signedness = vhdl_synopsys_vector_signedness(native);
+    const auto& source = *expression->vhdl;
+    using Shape = HirVhdlSynopsysShape;
+    using Operation = Shape::Operation;
+    using Class = Shape::Operand;
+    Shape shape;
+    if (source.text == "+") {
+        shape.operation = Operation::add;
+    } else if (source.text == "-") {
+        shape.operation = Operation::subtract;
+    } else if (source.text == "*") {
+        shape.operation = Operation::multiply;
+    } else if (source.text == "<") {
+        shape.operation = Operation::less;
+    } else if (source.text == "<=") {
+        shape.operation = Operation::less_equal;
+    } else if (source.text == ">") {
+        shape.operation = Operation::greater;
+    } else if (source.text == ">=") {
+        shape.operation = Operation::greater_equal;
+    } else if (source.text == "=") {
+        shape.operation = Operation::equal;
+    } else if (source.text == "/=") {
+        shape.operation = Operation::not_equal;
+    } else {
+        return std::nullopt;
+    }
+    shape.relation = shape.operation != Operation::add
+        && shape.operation != Operation::subtract
+        && shape.operation != Operation::multiply;
+    struct Side {
+        Class kind { Class::unknown };
+        std::size_t width { };
+    };
+    // The class of an operand: the STD_LOGIC_ARITH type its subtype denotes
+    // (the native identity of the type, never its spelling), the
+    // STD_LOGIC_VECTOR of STD_LOGIC_SIGNED / STD_LOGIC_UNSIGNED read as the
+    // package says, INTEGER or STD_ULOGIC.
+    const auto classify = [&](const semantic::ExpressionId id) {
+        Side side;
+        const auto node = specialized_hir_unit_->find_expression(id);
+        if (!node || node->vhdl == nullptr) {
+            return side;
+        }
+        if (node->vhdl->kind
+            == semantic::vhdl::ExpressionKind::integer_literal) {
+            side.kind = Class::integer;
+            return side;
+        }
+        if (node->vhdl->kind
+            == semantic::vhdl::ExpressionKind::logic_literal) {
+            side.kind = Class::logic_scalar;
+            side.width = 1U;
+            return side;
+        }
+        const auto subtype = hir_vhdl_expression_subtype(id);
+        using Provided = semantic::vhdl::ProvidedType;
+        Provided provided = Provided::none;
+        if (subtype) {
+            provided
+                = vhdl_provided_type_of_subtype(*specialized_hir_unit_, *subtype);
+        }
+        switch (provided) {
+        case Provided::std_logic_arith_unsigned:
+            side.kind = Class::unsigned_vector;
+            break;
+        case Provided::std_logic_arith_signed:
+            side.kind = Class::signed_vector;
+            break;
+        case Provided::std_logic_vector:
+        case Provided::std_ulogic_vector:
+            if (package_signedness) {
+                side.kind = *package_signedness ? Class::signed_vector
+                                                : Class::unsigned_vector;
+            }
+            break;
+        case Provided::std_ulogic:
+        case Provided::std_logic:
+            side.kind = Class::logic_scalar;
+            side.width = 1U;
+            return side;
+        default:
+            break;
+        }
+        if (side.kind == Class::unknown) {
+            const auto domain = hir_expression_domain(id, process_scope);
+            if ((subtype
+                    && subtype->domain
+                        == semantic::vhdl::ValueDomain::integer)
+                || (domain && *domain == frontend::ValueDomain::Integer)) {
+                side.kind = Class::integer;
+            }
+            return side;
+        }
+        // A vector whose length is known only when it is lowered (a call
+        // returning an unconstrained array) keeps width 0.
+        const auto width = hir_expression_width(id, process_scope);
+        side.width = width ? *width : 0U;
+        return side;
+    };
+    const auto left = classify(source.operands[0]);
+    const auto right = classify(source.operands[1]);
+    shape.left = left.kind;
+    shape.right = right.kind;
+    shape.left_width = left.width;
+    shape.right_width = right.width;
+    const auto vector = [](const Class kind) {
+        return kind == Class::unsigned_vector || kind == Class::signed_vector;
+    };
+    if (left.kind == Class::unknown || right.kind == Class::unknown) {
+        return std::nullopt;
+    }
+    // The overloads the packages declare: vector with vector, "+" and "-"
+    // also with an INTEGER or a STD_ULOGIC, the relations with an INTEGER;
+    // "*" has vectors only.
+    const bool both_vectors = vector(left.kind) && vector(right.kind);
+    const bool one_vector = vector(left.kind) != vector(right.kind);
+    const auto partner = vector(left.kind) ? right.kind : left.kind;
+    switch (shape.operation) {
+    case Operation::add:
+    case Operation::subtract:
+        if (!both_vectors
+            && !(one_vector
+                && (partner == Class::integer
+                    || partner == Class::logic_scalar))) {
+            return std::nullopt;
+        }
+        break;
+    case Operation::multiply:
+        if (!both_vectors) {
+            return std::nullopt;
+        }
+        break;
+    default:
+        if (!both_vectors && !(one_vector && partner == Class::integer)) {
+            return std::nullopt;
+        }
+        break;
+    }
+    shape.signed_compare = both_vectors
+        ? left.kind == Class::signed_vector
+            || right.kind == Class::signed_vector
+        : shape.relation;
+    shape.width = hir_vhdl_synopsys_length(shape, left.width, right.width);
+    return shape;
+}
+
+std::optional<std::optional<RegisterId>>
+Lowerer::lower_hir_vhdl_synopsys_binary(
+    const semantic::ExpressionId expression_id,
+    const std::size_t expected_width)
+{
+    const auto shape
+        = hir_vhdl_synopsys_binary_shape(expression_id, hir_process_scope_);
+    if (!shape) {
+        return std::nullopt;
+    }
+    const auto expression
+        = specialized_hir_unit_->find_expression(expression_id);
+    const auto& source = *expression->vhdl;
+    using Shape = HirVhdlSynopsysShape;
+    using Operation = Shape::Operation;
+    using Class = Shape::Operand;
+    const auto location
+        = runtime_source_location(hir_source_span(source.source));
+    const auto logic9 = frontend::ValueDomain::Logic9;
+    const auto boolean = frontend::ValueDomain::Boolean;
+    // An operand that cannot be lowered fails the expression (no fallback:
+    // the other operand may have been lowered already).
+    const auto failure = [] {
+        return std::optional<std::optional<RegisterId>> { std::in_place };
+    };
+    const auto logic_constant = [&](const std::string& text) {
+        return load_constant(
+            PackedLogic4::from_logic9_msb_string(text), logic9);
+    };
+    const auto boolean_constant = [&](const bool value) {
+        return load_constant(unsigned_value(value ? 1U : 0U, 1U), boolean);
+    };
+    const auto boolean_binary = [&](const BinaryOperator operation,
+                                    const RegisterId left,
+                                    const RegisterId right) {
+        const auto destination = allocate_register(1U, boolean);
+        process_.operations.emplace_back(
+            Binary { operation, destination, left, right });
+        return destination;
+    };
+    const auto select = [&](const RegisterId condition,
+                            const RegisterId when_true,
+                            const RegisterId when_false,
+                            const std::size_t width,
+                            const frontend::ValueDomain domain) {
+        const auto destination = allocate_register(width, domain);
+        process_.operations.emplace_back(ConditionalSelect {
+            destination, condition, when_true, when_false });
+        return destination;
+    };
+    // Each operand is lowered at its own length (a call returning an
+    // unconstrained array has the length its value has, read from the
+    // register), as a STD_ULOGIC vector; an INTEGER keeps its value.
+    struct Lowered {
+        RegisterId raw { };
+        std::size_t width { };
+    };
+    const auto lower_operand = [&](const semantic::ExpressionId operand,
+                                   const Class kind,
+                                   const std::size_t known_width)
+        -> std::optional<Lowered> {
+        Lowered lowered;
+        const auto own_width = kind == Class::integer
+            ? hir_expression_width(operand, hir_process_scope_).value_or(32U)
+            : known_width != 0U ? known_width
+                                : std::max<std::size_t>(expected_width, 1U);
+        const auto value = lower_hir_expression(operand, own_width);
+        if (!value) {
+            return std::nullopt;
+        }
+        lowered.raw = *value;
+        if (register_domain(lowered.raw) != logic9) {
+            lowered.raw = allocate_register(register_width(*value), logic9);
+            process_.operations.emplace_back(
+                CopyRegister { lowered.raw, *value });
+        }
+        lowered.width = register_width(lowered.raw);
+        return lowered;
+    };
+    const auto left_lowered = lower_operand(
+        source.operands[0], shape->left, shape->left_width);
+    if (!left_lowered) {
+        return failure();
+    }
+    const auto right_lowered = lower_operand(
+        source.operands[1], shape->right, shape->right_width);
+    if (!right_lowered) {
+        return failure();
+    }
+    const auto length = hir_vhdl_synopsys_length(*shape,
+        shape->left == Class::integer ? 0U : left_lowered->width,
+        shape->right == Class::integer ? 0U : right_lowered->width);
+    if (length == 0U || length > std::numeric_limits<std::uint32_t>::max()) {
+        return failure();
+    }
+    struct Converted {
+        // The operand converted to the overload's length: all 'X' when it
+        // holds a metavalue.
+        RegisterId value { };
+        // The same with 0 for a metavalue (a value only where known).
+        RegisterId clean { };
+        // Whether MAKE_BINARY found no metavalue; empty for an INTEGER.
+        std::optional<RegisterId> known;
+    };
+    // CONV_UNSIGNED / CONV_SIGNED (:2093-2260) of one operand to `length`
+    // elements: UNSIGNED and STD_ULOGIC extend with zeros, SIGNED with its
+    // sign element, an INTEGER wraps to the length (two's complement).
+    const auto convert = [&](const Lowered& operand, const Class kind) {
+        Converted converted;
+        if (kind == Class::integer) {
+            converted.clean = resize_register(operand.raw, length, true);
+            converted.value = converted.clean;
+            return converted;
+        }
+        const auto natural_width = operand.width;
+        // MAKE_BINARY: AND with '1' maps '0' and 'L' to '0', '1' and 'H' to
+        // '1' and every other element to 'U' or 'X'.
+        const auto normalized = allocate_register(natural_width, logic9);
+        process_.operations.emplace_back(Binary {
+            BinaryOperator::bit_and, normalized,
+            logic_constant(std::string(natural_width, '1')), operand.raw });
+        const auto self_equal
+            = allocate_register(1U, frontend::ValueDomain::Logic4);
+        process_.operations.emplace_back(Binary {
+            BinaryOperator::equal, self_equal, normalized, normalized });
+        const auto known = allocate_register(1U, boolean);
+        process_.operations.emplace_back(Binary {
+            BinaryOperator::case_equal, known, self_equal,
+            load_constant(unsigned_value(1U, 1U),
+                frontend::ValueDomain::Logic4) });
+        process_.operations.emplace_back(Assert {
+            known,
+            "There is an 'U'|'X'|'W'|'Z'|'-' in an arithmetic operand, the "
+            "result will be 'X'(es).",
+            AssertionSeverity::warning,
+            location,
+        });
+        const auto mapped = select(known, normalized,
+            logic_constant(std::string(natural_width, '0')), natural_width,
+            logic9);
+        const auto extended = resize_register(
+            mapped, length, kind == Class::signed_vector);
+        converted.clean = extended;
+        converted.value = select(known, extended,
+            logic_constant(std::string(length, 'X')), length, logic9);
+        converted.known = known;
+        return converted;
+    };
+    const auto left = convert(*left_lowered, shape->left);
+    const auto right = convert(*right_lowered, shape->right);
+    const auto finish = [&](const RegisterId value) {
+        process_.expression_profiles.push_back(ExpressionProfile {
+            runtime_source_location(hir_source_span(source.source)),
+            static_cast<std::uint32_t>(register_width(value)),
+            hir_expression_signed(expression_id),
+            ExpressionSizingKind::self_determined,
+            profile_domain(register_domain(value)),
+        });
+        return std::optional<std::optional<RegisterId>> { value };
+    };
+    const auto both_known = [&](const Converted& a, const Converted& b)
+        -> std::optional<RegisterId> {
+        if (a.known && b.known) {
+            return boolean_binary(BinaryOperator::bit_and, *a.known, *b.known);
+        }
+        return a.known ? a.known : b.known;
+    };
+    const auto operation = shape->operation;
+    if (!shape->relation) {
+        // "+" and "-" convert both operands to the result length and add or
+        // subtract with a metavalue anywhere giving all 'X' (plus, minus,
+        // unsigned_plus, unsigned_minus; the INTEGER and STD_ULOGIC forms
+        // compute one element more and keep the low ones). "*" extends both
+        // operands to the sum of their lengths (mult).
+        const auto signed_product = shape->left == Class::signed_vector
+            || shape->right == Class::signed_vector;
+        const auto binary = operation == Operation::add
+            ? BinaryOperator::add_unsigned
+            : operation == Operation::subtract
+            ? BinaryOperator::subtract_unsigned
+            : signed_product ? BinaryOperator::multiply_signed
+                             : BinaryOperator::multiply_unsigned;
+        const auto raw = allocate_register(length, logic9);
+        process_.operations.emplace_back(Binary {
+            binary, raw, left.clean, right.clean });
+        const auto known = both_known(left, right);
+        if (!known) {
+            return finish(raw);
+        }
+        return finish(select(*known, raw,
+            logic_constant(std::string(length, 'X')), length, logic9));
+    }
+    if (operation == Operation::equal || operation == Operation::not_equal) {
+        // bitwise_eql / bitwise_neq: an all-'X' operand equals another.
+        const auto equal = boolean_binary(
+            BinaryOperator::case_equal, left.value, right.value);
+        if (operation == Operation::equal) {
+            return finish(equal);
+        }
+        const auto inverted = allocate_register(1U, boolean);
+        process_.operations.emplace_back(LogicalNot { inverted, equal });
+        return finish(inverted);
+    }
+    // "<", "<=", ">" and ">=": is_less and is_less_or_equal of the
+    // converted operands, with the operands swapped for ">" and ">=". A
+    // metavalue makes an operand all 'X', which is neither 0 nor 1 for the
+    // compare functions (:1276-1375).
+    const bool swapped = operation == Operation::greater
+        || operation == Operation::greater_equal;
+    const bool strict = operation == Operation::less
+        || operation == Operation::greater;
+    const auto& a = swapped ? right : left;
+    const auto& b = swapped ? left : right;
+    const auto ordered = strict
+        ? (shape->signed_compare ? BinaryOperator::less_signed
+                                 : BinaryOperator::less_unsigned)
+        : (shape->signed_compare ? BinaryOperator::less_equal_signed
+                                 : BinaryOperator::less_equal_unsigned);
+    const auto compared = boolean_binary(ordered, a.clean, b.clean);
+    const auto known = both_known(a, b);
+    if (!known) {
+        return finish(compared);
+    }
+    const auto known_a = a.known ? *a.known : boolean_constant(true);
+    const auto known_b = b.known ? *b.known : boolean_constant(true);
+    const auto false_value = boolean_constant(false);
+    RegisterId fallback;
+    if (!shape->signed_compare) {
+        // unsigned_is_less starts FALSE and unsigned_is_less_or_equal TRUE,
+        // and every element then keeps (a is 0 and b is 1) or the result:
+        // an all-'X' a keeps b being all ones, an all-'X' b keeps a being
+        // all zeros, both give FALSE.
+        if (strict) {
+            fallback = false_value;
+        } else {
+            const auto b_ones = boolean_binary(BinaryOperator::case_equal,
+                b.clean, logic_constant(std::string(length, '1')));
+            const auto a_zeros = boolean_binary(BinaryOperator::case_equal,
+                a.clean, logic_constant(std::string(length, '0')));
+            const auto a_unknown
+                = select(known_b, b_ones, false_value, 1U, boolean);
+            fallback = select(known_a, a_zeros, a_unknown, 1U, boolean);
+        }
+    } else {
+        // is_less compares the sign elements first: unequal signs give
+        // A(sign) = '1', and an 'X' sign element is not '1'. Both all-'X'
+        // fall through to the element loop, which keeps FALSE for "<" and
+        // for "<=" at two or more elements (TRUE for the empty loop of one).
+        const auto sign = allocate_register(1U, logic9);
+        process_.operations.emplace_back(Extract {
+            sign, a.clean, static_cast<std::uint32_t>(length - 1U), 1U });
+        const auto a_negative = boolean_binary(
+            BinaryOperator::case_equal, sign, logic_constant("1"));
+        if (strict) {
+            fallback = select(known_a, a_negative, false_value, 1U, boolean);
+        } else {
+            const auto both_unknown = boolean_constant(length == 1U);
+            fallback = select(known_a, a_negative,
+                select(known_b, false_value, both_unknown, 1U, boolean), 1U,
+                boolean);
+        }
+    }
+    return finish(select(*known, compared, fallback, 1U, boolean));
+}
+
+// SHL and SHR of STD_LOGIC_ARITH (:1879-1999): COUNT is read through
+// MAKE_BINARY (a metavalue anywhere gives all 'X' with a warning); for each
+// set element i of COUNT the result moves by 2**i elements, vacated
+// elements are '0' (SHR of a SIGNED: the original sign element, taken
+// raw), and the elements of ARG itself move unchanged. The shift is by
+// element position, whatever the direction of ARG's range.
+std::optional<RegisterId> Lowerer::lower_hir_vhdl_synopsys_shift(
+    const semantic::ExpressionId expression_id, RegisterId argument,
+    RegisterId count, const bool right, const bool signed_argument)
+{
+    const auto expression
+        = specialized_hir_unit_->find_expression(expression_id);
+    if (!expression || expression->vhdl == nullptr) {
+        return std::nullopt;
+    }
+    const auto location = runtime_source_location(
+        hir_source_span(expression->vhdl->source));
+    const auto logic9 = frontend::ValueDomain::Logic9;
+    const auto boolean = frontend::ValueDomain::Boolean;
+    const auto widen = [&](const RegisterId value) {
+        if (register_domain(value) == logic9) {
+            return value;
+        }
+        const auto destination = allocate_register(register_width(value), logic9);
+        process_.operations.emplace_back(CopyRegister { destination, value });
+        return destination;
+    };
+    argument = widen(argument);
+    count = widen(count);
+    const auto width = register_width(argument);
+    const auto count_width = register_width(count);
+    if (width == 0U || count_width == 0U) {
+        return std::nullopt;
+    }
+    const auto logic_constant = [&](const std::string& text) {
+        return load_constant(
+            PackedLogic4::from_logic9_msb_string(text), logic9);
+    };
+    const auto select = [&](const RegisterId condition,
+                            const RegisterId when_true,
+                            const RegisterId when_false,
+                            const std::size_t selected_width) {
+        const auto destination = allocate_register(selected_width, logic9);
+        process_.operations.emplace_back(ConditionalSelect {
+            destination, condition, when_true, when_false });
+        return destination;
+    };
+    const auto extract = [&](const RegisterId source, const std::size_t offset,
+                             const std::size_t extracted_width) {
+        const auto destination = allocate_register(extracted_width, logic9);
+        process_.operations.emplace_back(Extract {
+            destination, source, static_cast<std::uint32_t>(offset),
+            static_cast<std::uint32_t>(extracted_width) });
+        return destination;
+    };
+    // control := MAKE_BINARY (COUNT)
+    const auto normalized = allocate_register(count_width, logic9);
+    process_.operations.emplace_back(Binary {
+        BinaryOperator::bit_and, normalized,
+        logic_constant(std::string(count_width, '1')), count });
+    const auto self_equal
+        = allocate_register(1U, frontend::ValueDomain::Logic4);
+    process_.operations.emplace_back(Binary {
+        BinaryOperator::equal, self_equal, normalized, normalized });
+    const auto known = allocate_register(1U, boolean);
+    process_.operations.emplace_back(Binary {
+        BinaryOperator::case_equal, known, self_equal,
+        load_constant(unsigned_value(1U, 1U), frontend::ValueDomain::Logic4) });
+    process_.operations.emplace_back(Assert {
+        known,
+        "There is an 'U'|'X'|'W'|'Z'|'-' in an arithmetic operand, the "
+        "result will be 'X'(es).",
+        AssertionSeverity::warning,
+        location,
+    });
+    const auto control = select(known, normalized,
+        logic_constant(std::string(count_width, '0')), count_width);
+    const auto one = logic_constant("1");
+    // The vacated elements: '0', or the raw sign element of ARG for SHR of
+    // a SIGNED value.
+    const auto fill = right && signed_argument
+        ? extract(argument, width - 1U, 1U)
+        : logic_constant("0");
+    const auto fill_run = [&](const std::size_t elements) {
+        if (elements == 1U) {
+            return fill;
+        }
+        const auto destination = allocate_register(elements, logic9);
+        process_.operations.emplace_back(Concatenate {
+            destination, std::vector<RegisterId>(elements, fill),
+            static_cast<std::uint32_t>(elements) });
+        return destination;
+    };
+    auto result = argument;
+    for (std::size_t bit { }; bit < count_width; ++bit) {
+        const auto element = count_width == 1U
+            ? control
+            : extract(control, bit, 1U);
+        const auto set = allocate_register(1U, boolean);
+        process_.operations.emplace_back(Binary {
+            BinaryOperator::case_equal, set, element, one });
+        // 2**i elements: beyond the result's length every element is vacated.
+        const bool whole = bit >= 40U || (std::uint64_t { 1 } << bit) >= width;
+        RegisterId moved;
+        if (whole) {
+            moved = fill_run(width);
+        } else {
+            const auto distance = static_cast<std::size_t>(
+                std::uint64_t { 1 } << bit);
+            const auto kept = extract(
+                result, right ? distance : 0U, width - distance);
+            const auto vacated = fill_run(distance);
+            moved = allocate_register(width, logic9);
+            process_.operations.emplace_back(Concatenate {
+                moved,
+                right ? std::vector<RegisterId> { vacated, kept }
+                      : std::vector<RegisterId> { kept, vacated },
+                static_cast<std::uint32_t>(width) });
+        }
+        result = select(set, moved, result, width);
+    }
+    return select(known, result, logic_constant(std::string(width, 'X')),
+        width);
+}
+
 std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
     const semantic::ExpressionId expression_id,
     const std::size_t expected_width,
@@ -15154,7 +16133,7 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
         };
         // UNSIGNED and SIGNED of IEEE.NUMERIC_STD / NUMERIC_BIT (and their
         // unresolved forms), identified by the native type declaration, and
-        // the projected Synopsys IEEE.STD_LOGIC_ARITH UNSIGNED / SIGNED by
+        // the Synopsys IEEE.STD_LOGIC_ARITH UNSIGNED / SIGNED by
         // the stamped provided type.
         const auto native_numeric_vector = [&](const semantic::ExpressionId operand) {
             const auto subtype = hir_vhdl_expression_subtype(operand);
@@ -15260,11 +16239,12 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
             // The IEEE numeric packages declare "=" for their vectors,
             // and STD_LOGIC_SIGNED/UNSIGNED for STD_LOGIC_VECTOR.
             const auto numeric_vector = native_numeric_vector;
-            const auto synopsys = hir_vhdl_synopsys_numeric_context(
-                comparison->vhdl->scope);
             // FIXED_GENERIC_PKG and FLOAT_GENERIC_PKG declare the relations
-            // of their types, comparing values (IEEE 1076-2019 G.4, G.5).
-            if (synopsys.signed_visible || synopsys.unsigned_visible
+            // of their types, comparing values (IEEE 1076-2019 G.4, G.5),
+            // as do STD_LOGIC_SIGNED and STD_LOGIC_UNSIGNED: the callee the
+            // overload resolution selected is theirs.
+            if (vhdl_synopsys_numeric_callee(
+                    hir_vhdl_native_callee(expression_id))
                 || numeric_vector(comparison->vhdl->operands[0])
                 || numeric_vector(comparison->vhdl->operands[1])
                 || is_hir_vhdl_fixed_operator(expression_id)
@@ -15710,6 +16690,12 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
         return attempt.value;
     }
     if (const auto attempt = lower_hir_vhdl_fixed_function(
+            expression_id, expected_width);
+        attempt.handled) {
+        return attempt.value;
+    }
+    // Synopsys STD_LOGIC_MISC functions (lowerer_hir_vhdl_synopsys_misc.cpp).
+    if (const auto attempt = lower_hir_vhdl_synopsys_misc_function(
             expression_id, expected_width);
         attempt.handled) {
         return attempt.value;
@@ -16708,6 +17694,42 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
         // (hub); the old per-declaration rule runs unchanged.
         // The initializer's owning constant may be in a linked unit rather
         // than the currently specialized unit.
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 loop over every
+            // declaration; the declarations the rule below would consider
+            // (constant, this initializer, a subtype), in table order.
+            std::vector<semantic::DeclarationId> old_owners;
+            for (const auto& old_declaration : specialized_hir_unit_->design()
+                                                   .vhdl_hir.declarations()) {
+                if (old_declaration.form
+                        == semantic::vhdl::DeclarationForm::constant
+                    && old_declaration.initializer
+                    && *old_declaration.initializer == expression_id
+                    && old_declaration.subtype) {
+                    old_owners.push_back(old_declaration.id);
+                }
+            }
+            std::vector<semantic::DeclarationId> indexed_owners;
+            for (const auto owner_id : specialized_hir_unit_->design()
+                     .vhdl_declarations_initialized_by(expression_id)) {
+                const auto* const owner_record
+                    = specialized_hir_unit_->design()
+                          .vhdl_hir.find_declaration(owner_id);
+                if (owner_record != nullptr
+                    && owner_record->form
+                        == semantic::vhdl::DeclarationForm::constant
+                    && owner_record->initializer
+                    && *owner_record->initializer == expression_id
+                    && owner_record->subtype) {
+                    indexed_owners.push_back(owner_record->id);
+                }
+            }
+            if (old_owners != indexed_owners) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "lowerer_hir_expression.cpp:lower_hir_expression_impl: "
+                    "declarations owning the initializer");
+            }
+        }
         for (const auto owner_id : specialized_hir_unit_->design()
                  .vhdl_declarations_initialized_by(expression_id)) {
             const auto* owner_record = specialized_hir_unit_->design()
@@ -20765,6 +21787,10 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
         && expression->vhdl->operands.size() == 2U
         && (expression->vhdl->text == "="
             || expression->vhdl->text == "/=")
+        // The predefined equality of a string type (9.2.3); an explicit
+        // "=" the overload resolution selected (NUMERIC_STD, Synopsys
+        // STD_LOGIC_ARITH, a user function) is that function's call (12.5).
+        && !expression->vhdl->resolved_declaration
         && hir_vhdl_string_comparison_operands(
             expression->vhdl->operands[0], expression->vhdl->operands[1])) {
         // An aggregate operand has the other operand's string subtype as
@@ -23836,9 +24862,14 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
                 const bool predefined_pair_decided
                     = target_predefined_array && operand_predefined_array
                     && !(target_array && operand_array);
+                // An array converts only to an array (IEEE 1076-2019
+                // 9.3.6); the comparisons below read both array definitions.
                 if (conversion_compatible && !predefined_pair_decided
-                    && (target_array || operand_array)) {
-                    conversion_compatible = target_array && operand_array;
+                    && (target_array != operand_array)) {
+                    conversion_compatible = false;
+                }
+                if (conversion_compatible && !predefined_pair_decided
+                    && target_array && operand_array) {
                     const auto& target_constraints
                         = target_subtype->constraints;
                     const auto& operand_constraints
@@ -24119,7 +25150,29 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
                         candidate.spelling,
                         operand_expression->vhdl->text);
                 });
-            if (literal
+            // A literal of IEEE.STD_LOGIC_1164.STD_ULOGIC (and so of
+            // STD_LOGIC) is the Logic9 value at its position, not the
+            // position itself (IEEE 1076-2019 16.7).
+            const auto* const target_native
+                = semantic::vhdl_native_type_of(
+                    *specialized_hir_unit_, target_type_id);
+            const bool logic9_literal = target_native != nullptr
+                && target_native->package_id
+                    == semantic::VhdlNativePackage::ieee_std_logic_1164
+                && target_native->name == semantic::VhdlNativeName::std_ulogic
+                && conversion->width == 1U
+                && conversion->domain == frontend::ValueDomain::Logic9
+                && literal
+                    != target_definition->vhdl->enumeration_literals.end()
+                && literal->ordinal
+                    <= static_cast<std::size_t>(runtime::Logic9::dont_care);
+            if (logic9_literal) {
+                contextual_enumeration_value = load_constant(
+                    PackedLogic4::from_logic9_msb_string(std::string(1U,
+                        runtime::to_char(
+                            static_cast<runtime::Logic9>(literal->ordinal)))),
+                    frontend::ValueDomain::Logic9);
+            } else if (literal
                 != target_definition->vhdl->enumeration_literals.end()) {
                 const auto destination = allocate_register(
                     conversion->width, conversion->domain);
@@ -25052,7 +26105,24 @@ report(
             destination, encoded.value });
         result = destination;
     } else if (source.integer || source.boolean || source.logic) {
-        if (auto literal = hir_literal(source, expected_width, language_)) {
+        // A character literal the compile-time typing typed as STANDARD.BIT
+        // is a BIT value of width 1 (IEEE 1076-2019 9.3.2, 12.5): BIT has no
+        // retained declaration to select, and the Logic9 literal of
+        // hir_literal would be a STD_ULOGIC value of another type.
+        const auto bit_literal = expression->vhdl != nullptr
+            && expression->vhdl->kind
+                == semantic::vhdl::ExpressionKind::logic_literal
+            && semantic::vhdl_standard_type_is(
+                expression->vhdl->type, support::StandardDeclaration::bit)
+            && expression->vhdl->text.size() == 3U
+            ? runtime::parse_logic4(expression->vhdl->text[1])
+            : std::nullopt;
+        if (bit_literal
+            && (*bit_literal == Logic4::zero || *bit_literal == Logic4::one)) {
+            result = load_constant(PackedLogic4(1U, *bit_literal),
+                frontend::ValueDomain::Bit2);
+        } else if (auto literal
+                   = hir_literal(source, expected_width, language_)) {
             const auto destination = allocate_register(
                 literal->value.width(), literal->domain);
             process_.operations.emplace_back(
@@ -26375,6 +27445,14 @@ report(
             && scalar_width == 0U && expected_width > operand_width
             && (source.text == "-" || source.text == "~"
                 || source.text == "+");
+        // An operator of STD_LOGIC_SIGNED or STD_LOGIC_UNSIGNED reads its
+        // STD_LOGIC_VECTOR operand as the package says (IEEE 1076-2019
+        // 12.5); other operands have their own signedness.
+        const auto unary_operand_signed = [&] {
+            return vhdl_synopsys_vector_signedness(
+                       hir_vhdl_native_callee(expression_id))
+                .value_or(hir_expression_signed(source.operands.front()));
+        };
         hir_unsigned_extension_ = unsigned_operation;
         auto operand = lower_hir_expression(
             source.operands[0],
@@ -26499,7 +27577,7 @@ report(
                         register_width(*operand),
                         register_domain(*operand));
                     process_.operations.emplace_back(Binary {
-                        hir_expression_signed(source.operands.front())
+                        unary_operand_signed()
                             ? BinaryOperator::subtract_signed
                             : BinaryOperator::subtract_unsigned,
                         destination,
@@ -26512,8 +27590,7 @@ report(
                 if (language_ != frontend::Language::Vhdl2008
                     || (register_domain(*operand)
                             != frontend::ValueDomain::Integer
-                        && !hir_expression_signed(
-                            source.operands.front()))) {
+                        && !unary_operand_signed())) {
                     report(
                         "FSIM-ELAB-082",
                         "the bounded packed abs operator requires a signed "
@@ -26587,11 +27664,19 @@ report(
                 result = destination;
             } else if (hir_reduction_operator(source.text)) {
                 const auto source_domain = register_domain(*operand);
+                // E2 F7: a std_logic operand of a VHDL reduction operator
+                // gives a std_logic result: one word-parallel Reduction in
+                // the nine-valued domain (std_logic_1164-body :509-576; 'U'
+                // survives where the table gives it), not a per-element
+                // fold. SystemVerilog reductions stay Logic4/Bit2.
                 const auto result_domain
                     = source_domain == frontend::ValueDomain::Bit2
                         || source_domain
                             == frontend::ValueDomain::Boolean
                     ? frontend::ValueDomain::Bit2
+                    : expression->vhdl != nullptr
+                        && source_domain == frontend::ValueDomain::Logic9
+                    ? frontend::ValueDomain::Logic9
                     : frontend::ValueDomain::Logic4;
                 auto operation = ReductionOperator::bit_xor;
                 if (source.text == "&" || source.text == "~&"
@@ -26699,6 +27784,15 @@ report(
             process_.operations[finish] = Jump { end };
             result = destination;
         } else {
+        // E2 F3: the operators the Synopsys packages declare are theirs,
+        // by the native identity of the callee the overload resolution
+        // selected (std_logic_arith.vhdl :414-1877).
+        if (expression->vhdl != nullptr) {
+            if (const auto synopsys = lower_hir_vhdl_synopsys_binary(
+                    expression_id, expected_width)) {
+                return *synopsys;
+            }
+        }
         const auto vhdl_enumeration_root = [&](
                                                const semantic::ExpressionId operand)
             -> std::optional<semantic::TypeId> {
@@ -26901,13 +27995,9 @@ report(
                 && expression->vhdl != nullptr
                 && (((logic9_array(lhs_composite)
                          || logic9_array(rhs_composite))
-                        && [&] {
-                               const auto context
-                                   = hir_vhdl_synopsys_numeric_context(
-                                       expression->vhdl->scope);
-                               return context.signed_visible
-                                   || context.unsigned_visible;
-                           }())
+                        && vhdl_synopsys_vector_signedness(
+                               hir_vhdl_native_callee(expression_id))
+                               .has_value())
                     || numeric_vector(source.operands[0])
                     || numeric_vector(source.operands[1]));
             if (array_relational && !numeric_relation
@@ -27586,34 +28676,6 @@ report(
             const auto relational = source.text == "<"
                 || source.text == "<=" || source.text == ">"
                 || source.text == ">=";
-            const auto equality = source.text == "="
-                || source.text == "/=";
-            const auto std_logic_vector_operand = [&](
-                                                        const semantic::ExpressionId operand) {
-                const auto subtype = hir_vhdl_expression_subtype(operand);
-                if (!subtype) {
-                    return false;
-                }
-                return vhdl_provided_type_of_subtype(
-                           *specialized_hir_unit_, *subtype)
-                    == semantic::vhdl::ProvidedType::std_logic_vector;
-            };
-            const auto numeric_context
-                = hir_vhdl_synopsys_numeric_context(
-                    expression->vhdl->scope);
-            if ((arithmetic || relational || equality)
-                && numeric_context.signed_visible
-                && numeric_context.unsigned_visible
-                && (std_logic_vector_operand(source.operands[0])
-                    || std_logic_vector_operand(source.operands[1]))) {
-                report(
-                    "FSIM-ELAB-VHSYN-001",
-                    "std_logic_signed and std_logic_unsigned expose "
-                    "conflicting std_logic_vector overloads; remove one "
-                    "use clause or add an explicit numeric conversion",
-                    hir_source_span(source.source));
-                return invalid_integral_result();
-            }
             const auto lhs_domain = hir_expression_domain(
                 source.operands[0], hir_process_scope_);
             const auto rhs_domain = hir_expression_domain(
@@ -27663,7 +28725,13 @@ report(
                         || node->vhdl->kind
                             == semantic::vhdl::ExpressionKind::string_literal);
             };
+            // STD_LOGIC_ARITH declares the operators of UNSIGNED with SIGNED
+            // (their bodies convert both to SIGNED): the call the overload
+            // resolution selected is theirs, so the mixture is legal.
+            const auto declared_mixture = vhdl_synopsys_numeric_callee(
+                hir_vhdl_native_callee(expression_id));
             if ((arithmetic || relational)
+                && !declared_mixture
                 && !logic_literal(source.operands[0])
                 && !logic_literal(source.operands[1])
                 && hir_vhdl_signed_array(source.operands[0])
@@ -28088,13 +29156,75 @@ report(
                 && (source.text == "+" || source.text == "-")
                 && hir_vhdl_array_valued(source.operands[0])
                 && hir_vhdl_array_valued(source.operands[1]);
-            const auto operand_width = scalar_result || vhdl_array_arithmetic
+            // STD_LOGIC_ARITH declares the operators of UNSIGNED with SIGNED:
+            // the body converts both to SIGNED of one element more than the
+            // UNSIGNED operand has, so the unsigned value stays nonnegative
+            // (IEEE-less Synopsys body: max (L'length + 1, R'length)). The
+            // callee is the declaration the overload resolution selected.
+            const auto* const operator_callee
+                = vhdl_synopsys_numeric_callee(
+                      hir_vhdl_native_callee(expression_id))
+                ? hir_vhdl_native_callee(expression_id)
+                : nullptr;
+            const auto package_signedness
+                = vhdl_synopsys_vector_signedness(operator_callee);
+            const auto arith_operand_type
+                = [&](const semantic::ExpressionId operand) {
+                      using Provided = semantic::vhdl::ProvidedType;
+                      if (operator_callee == nullptr
+                          || operator_callee->package_id
+                              != semantic::VhdlNativePackage::
+                                  ieee_std_logic_arith) {
+                          return Provided::none;
+                      }
+                      const auto subtype = hir_vhdl_expression_subtype(operand);
+                      const auto type = subtype
+                          ? vhdl_provided_type_of_subtype(
+                                *specialized_hir_unit_, *subtype)
+                          : Provided::none;
+                      return type == Provided::std_logic_arith_unsigned
+                              || type == Provided::std_logic_arith_signed
+                          ? type
+                          : Provided::none;
+                  };
+            const auto lhs_arith = arith_operand_type(source.operands[0]);
+            const auto rhs_arith = arith_operand_type(source.operands[1]);
+            using ArithProvided = semantic::vhdl::ProvidedType;
+            const bool mixed_arith
+                = (lhs_arith == ArithProvided::std_logic_arith_unsigned
+                      && rhs_arith == ArithProvided::std_logic_arith_signed)
+                || (lhs_arith == ArithProvided::std_logic_arith_signed
+                    && rhs_arith == ArithProvided::std_logic_arith_unsigned);
+            // The "*" of the Synopsys packages returns L'length + R'length
+            // elements (their bodies: STD_LOGIC_ARITH UNSIGNED and SIGNED,
+            // STD_LOGIC_SIGNED and STD_LOGIC_UNSIGNED STD_LOGIC_VECTOR).
+            const bool synopsys_product = !scalar_result
+                && source.text == "*"
+                && operator_callee != nullptr
+                && hir_vhdl_array_valued(source.operands[0])
+                && hir_vhdl_array_valued(source.operands[1]);
+            const auto base_operand_width
+                = synopsys_product
+                ? lhs_width + rhs_width
+                : scalar_result || vhdl_array_arithmetic
                 ? std::max(lhs_width, rhs_width)
                 : systemverilog_power
                 ? std::max(lhs_width,
                       std::max<std::size_t>(expected_width, 1U))
                 : std::max({ lhs_width, rhs_width,
                       std::max<std::size_t>(expected_width, 1U) });
+            const auto mixed_width = std::max(
+                lhs_width
+                    + (lhs_arith == ArithProvided::std_logic_arith_unsigned
+                            ? 1U : 0U),
+                rhs_width
+                    + (rhs_arith == ArithProvided::std_logic_arith_unsigned
+                            ? 1U : 0U));
+            const auto operand_width = mixed_arith
+                ? std::max(mixed_width,
+                      scalar_result || vhdl_array_arithmetic
+                          ? std::size_t { 1U } : base_operand_width)
+                : base_operand_width;
             // Context-determined SystemVerilog operands extend by the
             // operation's signedness, which is signed only when both
             // operands are (IEEE 1800-2017 11.8.1).
@@ -28113,8 +29243,30 @@ report(
                                   == semantic::vhdl::ExpressionKind::
                                       aggregate);
                   };
-            const bool lhs_signed = hir_expression_signed(source.operands[0]);
-            const bool rhs_signed = hir_expression_signed(source.operands[1]);
+            // A STD_LOGIC_VECTOR operand of STD_LOGIC_SIGNED's or
+            // STD_LOGIC_UNSIGNED's operator is read as the package says
+            // (its body converts to SIGNED or UNSIGNED).
+            const auto vector_signed
+                = [&](const semantic::ExpressionId operand)
+                -> std::optional<bool> {
+                if (!package_signedness) {
+                    return std::nullopt;
+                }
+                const auto subtype = hir_vhdl_expression_subtype(operand);
+                if (subtype
+                    && vhdl_provided_type_of_subtype(
+                           *specialized_hir_unit_, *subtype)
+                        == semantic::vhdl::ProvidedType::std_logic_vector) {
+                    return package_signedness;
+                }
+                return std::nullopt;
+            };
+            const bool lhs_signed = mixed_arith
+                || vector_signed(source.operands[0]).value_or(
+                    hir_expression_signed(source.operands[0]));
+            const bool rhs_signed = mixed_arith
+                || vector_signed(source.operands[1]).value_or(
+                    hir_expression_signed(source.operands[1]));
             const auto operands_signed
                 = (lhs_signed
                       || (rhs_signed
@@ -28509,6 +29661,18 @@ report(
                     result = destination;
                 } else {
                     const auto signed_operands = operands_signed;
+                    if (mixed_arith) {
+                        // The UNSIGNED operand converts with a zero sign
+                        // element (CONV_SIGNED of UNSIGNED).
+                        auto& unsigned_side
+                            = lhs_arith
+                                == ArithProvided::std_logic_arith_unsigned
+                            ? lhs : rhs;
+                        if (register_width(*unsigned_side) != operand_width) {
+                            unsigned_side = resize_register(
+                                *unsigned_side, operand_width, false);
+                        }
+                    }
                     auto integer_operation
                         = std::optional<IntegerBinaryOperator> { };
                     if (language_ == frontend::Language::Vhdl2008
@@ -28790,19 +29954,9 @@ report(
                             && (numeric_std_operand(source.operands[0])
                                 || numeric_std_operand(source.operands[1]));
                         // STD_LOGIC_UNSIGNED and STD_LOGIC_SIGNED order
-                        // STD_LOGIC_VECTOR operands through STD_LOGIC_ARITH.
-                        const auto synopsys_operand
-                            = [&](const semantic::ExpressionId operand) {
-                                  const auto subtype
-                                      = hir_vhdl_expression_subtype(operand);
-                                  if (!subtype) {
-                                      return false;
-                                  }
-                                  return vhdl_provided_type_of_subtype(
-                                             *specialized_hir_unit_, *subtype)
-                                      == semantic::vhdl::ProvidedType::
-                                          std_logic_vector;
-                              };
+                        // STD_LOGIC_VECTOR operands through STD_LOGIC_ARITH:
+                        // the relation is theirs when the overload
+                        // resolution selected it.
                         const auto synopsys_ordering = [&] {
                             if (vhdl_ordering
                                 || language_ != frontend::Language::Vhdl2008
@@ -28811,16 +29965,12 @@ report(
                                     && source.text != ">=")
                                 || (is_two_state_domain(register_domain(*lhs))
                                     && is_two_state_domain(
-                                        register_domain(*rhs)))
-                                || (!synopsys_operand(source.operands[0])
-                                    && !synopsys_operand(source.operands[1]))) {
+                                        register_domain(*rhs)))) {
                                 return false;
                             }
-                            const auto context
-                                = hir_vhdl_synopsys_numeric_context(
-                                    expression->vhdl->scope);
-                            return context.signed_visible
-                                || context.unsigned_visible;
+                            return vhdl_synopsys_vector_signedness(
+                                       hir_vhdl_native_callee(expression_id))
+                                .has_value();
                         }();
                         auto destination = allocate_register(width,
                             vhdl_ordering || synopsys_ordering
@@ -29535,14 +30685,31 @@ std::optional<std::string> Lowerer::hir_vhdl_path_text(
         -> const semantic::vhdl::Declaration* {
         // BD2 E1: the first VHDL callable declaring `scope` as its nested
         // scope (hub callables_by_scope keeps the first, VHDL before SV).
+        const semantic::vhdl::Declaration* result = nullptr;
         if (const auto callable = design.callable_of_scope(scope)) {
             const auto* found = design.vhdl_hir.find_declaration(*callable);
             if (found != nullptr && found->nested_scope == scope
                 && found->callable) {
-                return found;
+                result = found;
             }
         }
-        return nullptr;
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 loop, the first VHDL
+            // callable whose nested scope is `scope`.
+            const semantic::vhdl::Declaration* old_result = nullptr;
+            for (const auto& candidate : design.vhdl_hir.declarations()) {
+                if (candidate.nested_scope == scope && candidate.callable) {
+                    old_result = &candidate;
+                    break;
+                }
+            }
+            if (result != old_result) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "lowerer_hir_expression.cpp:hir_vhdl_path_text: first "
+                    "callable of a nested scope");
+            }
+        }
+        return result;
     };
     // Labels of the blocks, generates, processes and subprograms enclosing
     // a scope, inside the current design unit, outermost first. An
@@ -29725,6 +30892,36 @@ std::optional<std::string> Lowerer::hir_vhdl_path_text(
         }
         // BD2 E1: units whose name equals `name` ignoring ASCII case (a
         // superset of the lower() comparison), table order; old predicate.
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 loop over every unit
+            // against the first unit the indexed loop below accepts.
+            const auto accepts = [&](const auto& unit) {
+                return unit.kind == semantic::vhdl::UnitKind::package
+                    && lower(unit.name) == name
+                    && lower(unit.library) == library;
+            };
+            const semantic::vhdl::Unit* old_unit = nullptr;
+            for (const auto& unit : design.vhdl_hir.units()) {
+                if (accepts(unit)) {
+                    old_unit = &unit;
+                    break;
+                }
+            }
+            const semantic::vhdl::Unit* indexed_unit = nullptr;
+            for (const auto position :
+                design.vhdl_units_named_ignoring_case(name)) {
+                const auto& unit = design.vhdl_hir.units()[position];
+                if (accepts(unit)) {
+                    indexed_unit = &unit;
+                    break;
+                }
+            }
+            if (old_unit != indexed_unit) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "lowerer_hir_expression.cpp:hir_vhdl_path_text: package "
+                    "unit by name");
+            }
+        }
         for (const auto position : design.vhdl_units_named_ignoring_case(name)) {
             const auto& unit = design.vhdl_hir.units()[position];
             if (unit.kind == semantic::vhdl::UnitKind::package
@@ -29742,6 +30939,35 @@ std::optional<std::string> Lowerer::hir_vhdl_path_text(
     // A process or block label: the scope with that name.
     // BD2 E1 R2c: the unit's scopes whose name equals `name` ignoring ASCII
     // case (hub, scope order); the old predicate runs unchanged.
+    if (semantic::detail::verify_lookup_shadow()) {
+        // BD2 E2 shadow (verify only): the 2ca63ec8 loop over every scope,
+        // the first of this unit whose lowered name is `name`.
+        std::optional<semantic::ScopeId> old_scope;
+        for (std::size_t index { }; index < scopes.size(); ++index) {
+            if (scopes[index].unit == specialized_hir_unit_->unit()
+                && lower(scopes[index].name) == name) {
+                old_scope = scopes[index].id;
+                break;
+            }
+        }
+        std::optional<semantic::ScopeId> indexed_scope;
+        for (const auto candidate_scope :
+            design.scopes_of_unit_named_ignoring_case(
+                specialized_hir_unit_->unit(), name)) {
+            const auto* record = design.find_scope(candidate_scope);
+            if (record != nullptr
+                && record->unit == specialized_hir_unit_->unit()
+                && lower(record->name) == name) {
+                indexed_scope = record->id;
+                break;
+            }
+        }
+        if (old_scope != indexed_scope) {
+            semantic::detail::lookup_shadow_mismatch(
+                "lowerer_hir_expression.cpp:hir_vhdl_path_text: scope of the "
+                "unit by label");
+        }
+    }
     for (const auto candidate_scope : design.scopes_of_unit_named_ignoring_case(
              specialized_hir_unit_->unit(), name)) {
         const auto* record = design.find_scope(candidate_scope);
@@ -29849,6 +31075,19 @@ std::optional<StringRegisterId> Lowerer::lower_hir_vhdl_runtime_image(
             terminal_spelling = definition->base.type_mark.spelling;
         }
         type_id = definition->base.type_mark.target;
+    }
+    // A value with no subtype of its own, such as a character literal
+    // (9.3.2), has the type compile-time typing stored for it (12.5): a
+    // STD.STANDARD type row names that type (16.3).
+    if (terminal_spelling.empty() && definition == nullptr && !type_prefix
+        && value_expression && value_expression->vhdl != nullptr
+        && value_expression->vhdl->type.kind
+            == semantic::vhdl::TypeIdentity::Kind::standard
+        && value_expression->vhdl->type.standard
+            != support::StandardDeclaration::none) {
+        terminal_spelling = semantic::vhdl_standard_catalog()
+            [support::catalog_row(value_expression->vhdl->type.standard)]
+                .name;
     }
     if (terminal_spelling.empty() && !type_prefix) {
         // T'(X) has type T (IEEE 1076-2008 9.3.5).
@@ -32777,6 +34016,27 @@ std::optional<StringRegisterId> Lowerer::lower_hir_string_expression(
                     std::nullopt, runtime::simir::OutputFormat::binary,
                     false);
             }
+            // E2 F1b: TO_BSTRING / TO_OSTRING / TO_HSTRING (and aliases) of
+            // a fixed-point operand print its digits with the binary point
+            // (fixed_generic_pkg-body :5869-6083); nullopt for any other
+            // operand.
+            if (!logic_string_function->is_to_string && operand
+                && operand->vhdl != nullptr
+                && operand->vhdl->kind
+                    != semantic::vhdl::ExpressionKind::string_literal) {
+                const auto fixed
+                    = logic_string_function->radix
+                        == VhdlLogicStringRadix::binary
+                    ? lower_hir_vhdl_fixed_to_string(operand_id)
+                    : lower_hir_vhdl_fixed_to_radix_string(operand_id,
+                          logic_string_function->radix
+                                  == VhdlLogicStringRadix::octal
+                              ? 3U
+                              : 4U);
+                if (fixed) {
+                    return fixed;
+                }
+            }
             std::optional<LoweredLiteral> literal;
             if (operand && operand->vhdl != nullptr && width
                 && operand->vhdl->kind
@@ -34910,9 +36170,6 @@ bool Lowerer::lower_hir_vhdl_aggregate_copy_out(
     }
     const semantic::vhdl::TypeDefinition* definition { };
     auto type_id = effective->type_mark.target;
-    auto array_spelling = std::string_view {
-        effective->type_mark.spelling
-    };
     std::unordered_set<std::uint32_t> visited;
     while (type_id.valid() && visited.insert(type_id.value()).second) {
         const auto type = specialized_hir_unit_->find_type(type_id);
@@ -34924,7 +36181,6 @@ bool Lowerer::lower_hir_vhdl_aggregate_copy_out(
             definition = type->vhdl;
             break;
         }
-        array_spelling = type->vhdl->base.type_mark.spelling;
         type_id = type->vhdl->base.type_mark.target;
     }
     const auto resolve_builtin_array_element = [&]()
@@ -34939,32 +36195,9 @@ bool Lowerer::lower_hir_vhdl_aggregate_copy_out(
                 return element;
             }
         }
-        // STD_LOGIC by its native declaration (IEEE 1076-2019 16.7).
-        const auto logic_element = [&]() {
-            semantic::vhdl::SubtypeIndication element;
-            if (const auto native = vhdl_native_type_subtype(
-                    *specialized_hir_unit_,
-                    semantic::VhdlNativePackage::ieee_std_logic_1164,
-                    semantic::VhdlNativeName::std_logic)) {
-                element.type_mark = native->type_mark;
-            }
-            element.domain = semantic::vhdl::ValueDomain::logic9;
-            element.executable_width = 1U;
-            return std::optional { element };
-        };
-        array_spelling = simple_name_of(array_spelling);
-        // The arrays of IEEE.STD_LOGIC_1164 and IEEE.NUMERIC_STD are native
-        // declarations with a definition; the projected fixed- and
-        // floating-point types are arrays of STD_LOGIC.
-        if (same_vhdl_identifier(array_spelling, "ufixed")
-            || same_vhdl_identifier(array_spelling, "sfixed")
-            || same_vhdl_identifier(array_spelling, "unresolved_ufixed")
-            || same_vhdl_identifier(array_spelling, "unresolved_sfixed")
-            || same_vhdl_identifier(array_spelling, "float")
-            || same_vhdl_identifier(array_spelling, "unresolved_float")
-            || same_vhdl_identifier(array_spelling, "u_float")) {
-            return logic_element();
-        }
+        // The arrays of the IEEE packages (1164, NUMERIC_STD, the Synopsys
+        // packages, fixed- and floating-point) are declared with a
+        // definition.
         return std::nullopt;
     };
     const auto builtin_array_element = definition == nullptr

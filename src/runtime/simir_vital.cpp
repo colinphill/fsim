@@ -1535,6 +1535,105 @@ VitalMemoryVectorTimingResult evaluate_vital_memory_period_pulse(
   return result;
 }
 
+namespace {
+
+// To_X01Z classes: 0 X, 1 '0' (and L), 2 '1' (and H), 3 'Z'.
+std::size_t vital_x01z_class(const Logic9 value) noexcept {
+  return value == Logic9::z ? 3U : vital_x01_ordinal(value);
+}
+
+// VitalSetupHoldCheck (IEEE 1076.4-2000 body 10355-10453, scalar test signal)
+// and VitalRecoveryRemovalCheck (10612-10717, the same machinery with the
+// limits (Recovery, 0, 0, Removal) active low or (0, Recovery, Removal, 0)
+// active high), over InternalTimingCheck (10177-10342). The check keeps its
+// own last values (TimingData.TestLast/RefLast) and recognizes reference
+// edges and test changes by comparing them with the values at this call, so a
+// call that is not made on a signal event (a polling process) sees every
+// change since the previous call, with NOW of this call as its time.
+Logic9 evaluate_vital_setup_hold(
+    const VitalTimingCheck& operation,
+    VitalTimingState& state,
+    const SimulationTick now,
+    const Logic9 test,
+    const Logic9 reference) {
+  if (!state.initialized) {
+    // NotFirstFlag = FALSE: TestLast := To_X01(TestSignal), RefLast :=
+    // To_X01(RefSignal) (:10398-10402), and the call goes on: the reference
+    // compares equal (no edge), but TestEvent compares TestLast with
+    // To_X01Z(TestSignal) (:10414), so a 'Z' test signal is a test event of
+    // the first call.
+    state.initialized = true;
+    const auto ordinal = vital_x01_ordinal(test);
+    state.test = ordinal == 1U ? Logic9::zero
+        : ordinal == 2U ? Logic9::one : Logic9::x;
+    state.reference = reference;
+  }
+  // Detect reference edges and record the time of the last edge (:10404-10412).
+  const bool reference_edge = vital_edge_symbol_matches(
+      state.reference, reference, operation.reference_edges);
+  state.reference = reference;
+  if (reference_edge) {
+    state.reference_event = now;
+    state.setup_enabled = state.setup_enabled && operation.enables[1];
+    state.hold_enabled = operation.enables[2];
+  }
+  // Detect test (data) changes (:10414-10420): TestEvent := TestLast /=
+  // To_X01Z(TestSignal).
+  const bool test_event =
+      vital_x01z_class(state.test) != vital_x01z_class(test);
+  state.test = test;
+  if (test_event) {
+    state.test_event = now;
+    state.setup_enabled = operation.enables[0];
+    state.hold_enabled = state.hold_enabled && operation.enables[3];
+  }
+  state.last_violation = false;
+  if (!operation.check_enabled) return Logic9::zero;
+
+  // (SetupHigh, SetupLow, HoldHigh, HoldLow) as InternalTimingCheck takes them.
+  std::array<SimulationTick, 4> limits{};
+  if (operation.kind == VitalTimingCheckKind::setup_hold) {
+    limits = operation.limits;
+  } else if (operation.active_low) {
+    limits = {operation.limits[0], 0, 0, operation.limits[1]};
+  } else {
+    limits = {0, operation.limits[0], operation.limits[1], 0};
+  }
+  const auto setup_high = limits[0];
+  const auto setup_low = limits[1];
+  const auto hold_high = limits[2];
+  const auto hold_low = limits[3];
+  const auto state_class = vital_x01_ordinal(test);
+  bool violation = false;
+  if (reference_edge) {
+    if (state.setup_enabled) {
+      // :10196-10231; BC is the opposite (hold) limit for this level.
+      const auto observed = now - state.test_event.value_or(0);
+      const auto expected = state_class == 1U ? setup_low
+          : state_class == 2U ? setup_high : std::max(setup_high, setup_low);
+      const auto bc = state_class == 1U ? hold_high
+          : state_class == 2U ? hold_low : std::max(hold_high, hold_low);
+      violation = observed < expected && !(observed == bc && bc == 0);
+      state.setup_enabled = false;
+    }
+  } else if (test_event) {
+    if (state.hold_enabled) {
+      // :10236-10272.
+      const auto observed = now - state.reference_event.value_or(0);
+      const auto expected = state_class == 1U ? hold_high
+          : state_class == 2U ? hold_low : std::max(hold_high, hold_low);
+      const auto bc = state_class == 1U ? setup_low
+          : state_class == 2U ? setup_high : std::max(setup_high, setup_low);
+      violation = observed < expected && !(observed == bc && bc == 0);
+      state.hold_enabled = !violation;
+    }
+  }
+  state.last_violation = violation;
+  return violation && operation.x_on ? Logic9::x : Logic9::zero;
+}
+
+}  // namespace
+
 Logic9 evaluate_vital_timing_check(
     const VitalTimingCheck& operation,
     VitalTimingState& state,
@@ -1742,75 +1841,1144 @@ Logic9 evaluate_vital_timing_check(
   return violation && operation.x_on ? Logic9::x : Logic9::zero;
 }
 
+VitalTimingCheckStep step_vital_timing_check(
+    const VitalTimingCheck& operation,
+    VitalTimingState& state,
+    const VitalTimingCheckInputs& inputs,
+    const SimulationTick now,
+    const std::uint64_t delta) {
+  VitalTimingCheckStep step;
+  // An event of the current time that the check has not seen yet: the
+  // VITAL procedures compare event times, not delta cycles, so a test
+  // event one delta before the reference event is simultaneous with it.
+  const auto unseen_event = [&](
+      const std::optional<std::pair<SimulationTick, std::uint64_t>>& stamp,
+      auto& seen) {
+    if (!stamp || stamp->first != now || seen == stamp) {
+      return false;
+    }
+    seen = stamp;
+    return true;
+  };
+  const bool trigger_event = inputs.trigger_stamp
+      && inputs.trigger_stamp->first == now
+      && inputs.trigger_stamp->second == delta;
+  const bool pair_check = operation.kind == VitalTimingCheckKind::setup_hold
+      || operation.kind == VitalTimingCheckKind::recovery_removal;
+  // The setup/hold and recovery/removal procedures recognize edges and
+  // changes from the values they last saw, not from signal events (body
+  // :10398-10420), so a call made by a polling process works too.
+  if (pair_check) {
+    step.result = evaluate_vital_setup_hold(
+        operation, state, now, inputs.test, inputs.reference);
+  } else {
+    const bool test_event =
+        unseen_event(inputs.test_stamp, state.seen_test_event);
+    const bool reference_event = operation.reference_signal
+        && unseen_event(inputs.reference_stamp, state.seen_reference_event);
+    step.result = simir::evaluate_vital_timing_check(
+        operation,
+        state,
+        now,
+        inputs.test,
+        test_event,
+        inputs.reference,
+        reference_event,
+        operation.trigger_signal && trigger_event);
+  }
+  if (operation.trigger_signal && state.trigger_request) {
+    state.trigger_level = !state.trigger_level;
+    step.trigger_value = state.trigger_level ? Logic9::one : Logic9::zero;
+    step.trigger_delay = *state.trigger_request - now;
+  }
+  step.report = state.last_violation && operation.message_on;
+  return step;
+}
+
+VitalTimingCheckInputs Interpreter::Impl::vital_timing_inputs(
+    const VitalTimingCheck& operation) {
+  VitalTimingCheckInputs inputs;
+  const auto reference_signal =
+      operation.reference_signal.value_or(operation.test_signal);
+  inputs.test = get_signal(operation.test_signal)
+                    .initial_value.get_logic9(operation.test_offset);
+  inputs.reference = get_signal(reference_signal)
+                         .initial_value.get_logic9(operation.reference_offset);
+  inputs.test_stamp = signal_events[operation.test_signal];
+  inputs.reference_stamp = signal_events[reference_signal];
+  if (operation.trigger_signal) {
+    (void)get_signal(*operation.trigger_signal);
+    inputs.trigger_stamp = signal_events[*operation.trigger_signal];
+  }
+  return inputs;
+}
+
 Logic9 Interpreter::Impl::execute_vital_timing_check(
     const ProcessId process,
     const InstructionIndex instruction,
     const VitalTimingCheck& operation) {
   auto& state
       = get_process(process).cold().ensure_vital_state().timing[instruction];
-  const auto event = [&](const SignalId signal) {
-    (void)get_signal(signal);
-    const auto& stamp = signal_events[signal];
-    return stamp && stamp->first == scheduler.now()
-        && stamp->second == scheduler.delta();
-  };
-  // An event of the current time that the check has not seen yet: the
-  // VITAL procedures compare event times, not delta cycles, so a test
-  // event one delta before the reference event is simultaneous with it.
-  const auto unseen_event = [&](const SignalId signal,
-                                auto& seen) {
-    (void)get_signal(signal);
-    const auto& stamp = signal_events[signal];
-    if (!stamp || stamp->first != scheduler.now() || seen == stamp) {
-      return false;
-    }
-    seen = stamp;
-    return true;
-  };
-  const auto& test_value = get_signal(operation.test_signal).initial_value;
-  const auto reference_signal =
-      operation.reference_signal.value_or(operation.test_signal);
-  const auto& reference_value = get_signal(reference_signal).initial_value;
-  const bool test_event
-      = unseen_event(operation.test_signal, state.seen_test_event);
-  const bool reference_event = operation.reference_signal
-      && unseen_event(reference_signal, state.seen_reference_event);
-  const auto result = simir::evaluate_vital_timing_check(
-      operation,
-      state,
-      scheduler.now(),
-      test_value.get_logic9(operation.test_offset),
-      test_event,
-      reference_value.get_logic9(operation.reference_offset),
-      reference_event,
-      operation.trigger_signal && event(*operation.trigger_signal));
-  if (operation.trigger_signal && state.trigger_request) {
+  const auto now = scheduler.now();
+  const auto delta = scheduler.delta();
+  const auto step = step_vital_timing_check(
+      operation, state, vital_timing_inputs(operation), now, delta);
+  if (step.trigger_value) {
     PackedLogic4 trigger(1U);
-    state.trigger_level = !state.trigger_level;
-    trigger.fill(state.trigger_level ? Logic9::one : Logic9::zero);
+    trigger.fill(*step.trigger_value);
     schedule_delayed_update(DelayedUpdateKind::whole, process,
         *operation.trigger_signal, std::move(trigger), { }, 0U,
-        *state.trigger_request - scheduler.now());
+        step.trigger_delay);
   }
-  if (state.last_violation && operation.message_on && report_hook) {
+  if (step.report && report_hook) {
     report_hook(
         process,
         operation.message,
         operation.severity,
         operation.source,
-        scheduler.now(),
-        scheduler.delta());
+        now,
+        delta);
   }
-  return result;
+  return step.result;
 }
 
-void Interpreter::Impl::execute_vital_delay(
-    const ProcessId process,
-    const InstructionIndex instruction,
+// The concurrent logic primitives of VITAL_Primitives (IEEE 1076.4-2000
+// 13.4 package body :18049-24409). Every rule cites the printed body.
+namespace {
+
+using PTime = std::int64_t;
+using PSched = VitalPrimitiveSched;
+constexpr PTime p_high = std::numeric_limits<PTime>::max();
+
+PTime p_add(const PTime left, const PTime right) noexcept {
+  if (right > 0 && left > p_high - right) return p_high;
+  if (right < 0 && left < std::numeric_limits<PTime>::min() - right) {
+    return std::numeric_limits<PTime>::min();
+  }
+  return left + right;
+}
+
+PTime p_sub(const PTime left, const PTime right) noexcept {
+  if (right < 0 && left > p_high + right) return p_high;
+  if (right > 0 && left < std::numeric_limits<PTime>::min() + right) {
+    return std::numeric_limits<PTime>::min();
+  }
+  return left - right;
+}
+
+// std_logic_1164 value classes (the standard's UX01 conversions and tables).
+bool p_zero(const Logic9 value) noexcept {
+  return value == Logic9::zero || value == Logic9::l;
+}
+bool p_one(const Logic9 value) noexcept {
+  return value == Logic9::one || value == Logic9::h;
+}
+
+Logic9 p_to_x01(const Logic9 value) noexcept {
+  return p_zero(value) ? Logic9::zero : p_one(value) ? Logic9::one : Logic9::x;
+}
+Logic9 p_to_ux01(const Logic9 value) noexcept {
+  return value == Logic9::u ? Logic9::u : p_to_x01(value);
+}
+Logic9 p_to_x01z(const Logic9 value) noexcept {
+  return value == Logic9::z ? Logic9::z : p_to_x01(value);
+}
+Logic9 p_to_ux01z(const Logic9 value) noexcept {
+  return value == Logic9::u ? Logic9::u : p_to_x01z(value);
+}
+Logic9 p_not(const Logic9 value) noexcept {
+  if (value == Logic9::u) return Logic9::u;
+  return p_zero(value) ? Logic9::one : p_one(value) ? Logic9::zero : Logic9::x;
+}
+Logic9 p_and(const Logic9 left, const Logic9 right) noexcept {
+  if (p_zero(left) || p_zero(right)) return Logic9::zero;
+  if (left == Logic9::u || right == Logic9::u) return Logic9::u;
+  return p_one(left) && p_one(right) ? Logic9::one : Logic9::x;
+}
+Logic9 p_or(const Logic9 left, const Logic9 right) noexcept {
+  if (p_one(left) || p_one(right)) return Logic9::one;
+  if (left == Logic9::u || right == Logic9::u) return Logic9::u;
+  return p_zero(left) && p_zero(right) ? Logic9::zero : Logic9::x;
+}
+Logic9 p_xor(const Logic9 left, const Logic9 right) noexcept {
+  if (left == Logic9::u || right == Logic9::u) return Logic9::u;
+  const auto x01_left = p_to_x01(left);
+  const auto x01_right = p_to_x01(right);
+  if (x01_left == Logic9::x || x01_right == Logic9::x) return Logic9::x;
+  return x01_left == x01_right ? Logic9::zero : Logic9::one;
+}
+// VitalSame: the common UX01 value, else 'X'.
+Logic9 p_same(const Logic9 left, const Logic9 right) noexcept {
+  return p_to_ux01(left) == p_to_ux01(right) ? p_to_ux01(left) : Logic9::x;
+}
+
+// LogicToEdge / InitialEdge (body :18152-18190).
+char p_logic_to_edge(const Logic9 previous, const Logic9 current) noexcept {
+  static constexpr const char table[9][10] = {
+      "UxFRxxFRx", "xXFRxXFRX", "rr0/rr0/r", "ff\\1ff\\1f", "xXFRXxFRx",
+      "xXFRxXFRX", "rr0/rr0/r", "ff\\1ff\\1f", "xXFRxXFRX"};
+  return table[static_cast<std::size_t>(previous)]
+              [static_cast<std::size_t>(current)];
+}
+char p_initial_edge(const Logic9 value) noexcept {
+  return p_one(value) ? 'R' : p_zero(value) ? 'F' : 'x';
+}
+
+// GlitchMinTime (body :18444-18467).
+PTime p_glitch_min(const PTime time1, const PTime time2,
+                   const PTime now) noexcept {
+  if (time1 >= now) return time2 >= now ? std::min(time1, time2) : time1;
+  return time2 >= now ? time2 : 0;
+}
+
+// BufPath / InvPath (body :19320-19470); tpd = tr01, tr10.
+void p_buf_path(PSched& s, const char edge, const std::array<PTime, 6>& tpd,
+                const PTime now, const bool inverted) noexcept {
+  const auto rise = inverted ? tpd[1] : tpd[0];
+  const auto fall = inverted ? tpd[0] : tpd[1];
+  switch (edge) {
+  case '/':
+  case 'R':
+    s.inp0 = p_high;
+    s.inp1 = p_add(now, rise);
+    s.glch1 = s.inp1;
+    s.inpx = s.inp1;
+    break;
+  case '\\':
+  case 'F':
+    s.inp1 = p_high;
+    s.inp0 = p_add(now, fall);
+    s.glch0 = s.inp0;
+    s.inpx = s.inp0;
+    break;
+  case 'r':
+    s.inp1 = p_high;
+    s.inp0 = p_high;
+    s.inpx = p_add(now, rise);
+    break;
+  case 'f':
+    s.inp0 = p_high;
+    s.inp1 = p_high;
+    s.inpx = p_add(now, fall);
+    break;
+  case 'x':
+    s.inp1 = p_high;
+    s.inp0 = p_high;
+    s.inpx = p_add(now, std::min(tpd[1], tpd[0]));
+    break;
+  default:
+    break;
+  }
+}
+
+// BufEnab / InvEnab (body :19513-19610); tpd = tr01, tr10, tr0z, trz1, tr1z,
+// trz0.
+void p_enable_path(PSched& s1, PSched& s0, const char edge,
+                   const std::array<PTime, 6>& tpd, const PTime now,
+                   const bool inverted) noexcept {
+  const auto rise1 = inverted ? tpd[4] : tpd[3];
+  const auto rise0 = inverted ? tpd[2] : tpd[5];
+  const auto fall1 = inverted ? tpd[3] : tpd[4];
+  const auto fall0 = inverted ? tpd[5] : tpd[2];
+  const auto edge_rise = [&](PSched& s, const PTime delay) {
+    s.inp0 = p_high;
+    s.inp1 = p_add(now, delay);
+    s.glch1 = s.inp1;
+    s.inpx = s.inp1;
+  };
+  const auto edge_fall = [&](PSched& s, const PTime delay) {
+    s.inp1 = p_high;
+    s.inp0 = p_add(now, delay);
+    s.glch0 = s.inp0;
+    s.inpx = s.inp0;
+  };
+  const auto unknown_to = [&](PSched& s, const PTime delay) {
+    s.inp0 = p_high;
+    s.inp1 = p_high;
+    s.inpx = p_add(now, delay);
+  };
+  switch (edge) {
+  case '/':
+  case 'R':
+    edge_rise(s1, rise1);
+    edge_rise(s0, rise0);
+    break;
+  case '\\':
+  case 'F':
+    edge_fall(s1, fall1);
+    edge_fall(s0, fall0);
+    break;
+  case 'r':
+    unknown_to(s1, rise1);
+    unknown_to(s0, rise0);
+    break;
+  case 'f':
+    unknown_to(s1, fall1);
+    unknown_to(s0, fall0);
+    break;
+  case 'x':
+    unknown_to(s1, std::min(tpd[1], tpd[0]));
+    unknown_to(s0, std::min(tpd[1], tpd[0]));
+    break;
+  default:
+    break;
+  }
+}
+
+// The delay-selection operators on SchedType (body :19760-19990).
+PSched s_not(const PSched& a) noexcept {
+  PSched z;
+  z.inp1 = a.inp0;
+  z.inp0 = a.inp1;
+  z.inpx = a.inpx;
+  z.glch1 = a.glch0;
+  z.glch0 = a.glch1;
+  return z;
+}
+PSched s_and(const PSched& a, const PSched& b, const PTime now) noexcept {
+  PSched z;
+  z.inp1 = std::max(a.inp1, b.inp1);
+  z.inp0 = std::min(a.inp0, b.inp0);
+  z.inpx = p_glitch_min(a.inpx, b.inpx, now);
+  z.glch1 = std::max(a.glch1, b.glch1);
+  z.glch0 = p_glitch_min(a.glch0, b.glch0, now);
+  return z;
+}
+PSched s_or(const PSched& a, const PSched& b, const PTime now) noexcept {
+  PSched z;
+  z.inp0 = std::max(a.inp0, b.inp0);
+  z.inp1 = std::min(a.inp1, b.inp1);
+  z.inpx = p_glitch_min(a.inpx, b.inpx, now);
+  z.glch0 = std::max(a.glch0, b.glch0);
+  z.glch1 = p_glitch_min(a.glch1, b.glch1, now);
+  return z;
+}
+PSched s_xor2(const PSched& ab, const PSched& ai, const PSched& bb,
+              const PSched& bi, const PTime now) noexcept {
+  PSched z;
+  z.inp1 = std::max(std::min(ai.inp0, bi.inp0), std::min(ab.inp1, bb.inp1));
+  z.inp0 = std::min(std::max(ai.inp1, bi.inp1), std::max(ab.inp0, bb.inp0));
+  z.inpx = std::max(std::max(ai.inpx, bi.inpx), std::max(ab.inpx, bb.inpx));
+  z.glch1 = std::max(p_glitch_min(ai.glch0, bi.glch0, now),
+                     p_glitch_min(ab.glch1, bb.glch1, now));
+  z.glch0 = p_glitch_min(std::max(ai.glch1, bi.glch1),
+                         std::max(ab.glch0, bb.glch0), now);
+  return z;
+}
+PSched s_xnor2(const PSched& ab, const PSched& ai, const PSched& bb,
+               const PSched& bi, const PTime now) noexcept {
+  PSched z;
+  z.inp0 = std::max(std::min(ab.inp0, bb.inp0), std::min(ai.inp1, bi.inp1));
+  z.inp1 = std::min(std::max(ab.inp1, bb.inp1), std::max(ai.inp0, bi.inp0));
+  z.inpx = std::max(std::max(ab.inpx, bb.inpx), std::max(ai.inpx, bi.inpx));
+  z.glch0 = std::max(p_glitch_min(ab.glch0, bb.glch0, now),
+                     p_glitch_min(ai.glch1, bi.glch1, now));
+  z.glch1 = p_glitch_min(std::max(ab.glch1, bb.glch1),
+                         std::max(ai.glch0, bi.glch0), now);
+  return z;
+}
+// The N-bit VitalXOR / VitalXNOR (body :19990-20023): positions 1..Leng.
+// The printed recursion evaluates VitalXOR(B, I) and VitalXOR(I, B) of every
+// prefix again at every level (2^Leng calls). Both prefixes are carried
+// instead: with X_k = VitalXOR(B(1 TO k), I(1 TO k)) and Y_k = VitalXOR(
+// I(1 TO k), B(1 TO k)), the body gives X_2 = VitalXOR2(B1, I1, B2, I2),
+// Y_2 = VitalXOR2(I1, B1, I2, B2), X_k = VitalXOR2(X_{k-1}, Y_{k-1}, Bk, Ik)
+// and Y_k = VitalXOR2(Y_{k-1}, X_{k-1}, Ik, Bk); VitalXNOR(B, I) is
+// VitalXNOR2(X_{Leng-1}, Y_{Leng-1}, B(Leng), I(Leng)) (VitalXNOR2 of B1, I1,
+// B2, I2 for Leng = 2). Same results, Leng - 1 steps.
+std::pair<PSched, PSched> s_xor_prefix(const std::vector<PSched>& b,
+                                       const std::vector<PSched>& i,
+                                       const std::size_t length,
+                                       const PTime now) {
+  // X_length and Y_length, length >= 2.
+  auto x = s_xor2(b[0], i[0], b[1], i[1], now);
+  auto y = s_xor2(i[0], b[0], i[1], b[1], now);
+  for (std::size_t k = 2U; k < length; ++k) {
+    auto next_x = s_xor2(x, y, b[k], i[k], now);
+    auto next_y = s_xor2(y, x, i[k], b[k], now);
+    x = next_x;
+    y = next_y;
+  }
+  return {x, y};
+}
+PSched s_xor_n(const std::vector<PSched>& b, const std::vector<PSched>& i,
+               const std::size_t length, const PTime now) {
+  if (length < 2U || length > b.size() || length > i.size()) {
+    throw std::logic_error{"VITAL XOR schedule needs at least two inputs"};
+  }
+  return s_xor_prefix(b, i, length, now).first;
+}
+PSched s_xnor_n(const std::vector<PSched>& b, const std::vector<PSched>& i,
+                const std::size_t length, const PTime now) {
+  if (length < 2U || length > b.size() || length > i.size()) {
+    throw std::logic_error{"VITAL XNOR schedule needs at least two inputs"};
+  }
+  if (length == 2U) return s_xnor2(b[0], i[0], b[1], i[1], now);
+  const auto [x, y] = s_xor_prefix(b, i, length - 1U, now);
+  return s_xnor2(x, y, b[length - 1U], i[length - 1U], now);
+}
+
+// VitalMUX2/4/8 and VInterMux on schedules (body :20033-20135). d[0] is the
+// rightmost data element; sb/si index 0 is the least significant select. The
+// n > 3 branch pairs the low half with sb(sMsb), exactly as printed.
+PSched s_mux2(const PSched& d1, const PSched& d0, const PSched& sb,
+              const PSched& si, const PTime now) noexcept {
+  return s_or(s_and(d1, sb, now), s_and(d0, s_not(si), now), now);
+}
+PSched s_mux4(const PSched* d, const PSched* sb, const PSched* si,
+              const PTime now) noexcept {
+  return s_or(
+      s_and(sb[1], s_mux2(d[3], d[2], sb[0], si[0], now), now),
+      s_and(s_not(si[1]), s_mux2(d[1], d[0], sb[0], si[0], now), now), now);
+}
+PSched s_mux8(const PSched* d, const PSched* sb, const PSched* si,
+              const PTime now) noexcept {
+  return s_or(s_and(sb[2], s_mux4(d + 4, sb, si, now), now),
+              s_and(s_not(si[2]), s_mux4(d, sb, si, now), now), now);
+}
+PSched s_inter_mux(const PSched* d, const std::size_t length,
+                   const PSched* sb, const PSched* si,
+                   const std::size_t select_count, const PTime now) {
+  if (select_count == 1U) return s_mux2(d[1], d[0], sb[0], si[0], now);
+  if (select_count == 2U) return s_mux4(d, sb, si, now);
+  if (select_count == 3U) return s_mux8(d, sb, si, now);
+  const auto half = length / 2U;
+  const auto msb = select_count - 1U;
+  return s_or(
+      s_and(sb[msb], s_inter_mux(d, half, sb, si, select_count - 1U, now),
+            now),
+      s_and(s_not(si[msb]),
+            s_inter_mux(d + half, length - half, sb, si, select_count - 1U,
+                        now),
+            now),
+      now);
+}
+
+// VInterMux / VitalMUX2 / VitalMUX4 on values (body :20626-20760).
+Logic9 v_mux_inter(const Logic9* d, const std::size_t length,
+                   const Logic9* s, const std::size_t select_count) {
+  if (select_count == 1U) {
+    const auto select = p_to_x01(s[0]);
+    if (select == Logic9::zero) return p_to_ux01(d[0]);
+    if (select == Logic9::one) return p_to_ux01(d[1]);
+    return p_same(d[1], d[0]);
+  }
+  if (select_count == 2U) {
+    const auto high = p_to_x01(s[1]);
+    const auto low = p_to_x01(s[0]);
+    if (high == Logic9::zero && low == Logic9::zero) return p_to_ux01(d[0]);
+    if (high == Logic9::zero && low == Logic9::one) return p_to_ux01(d[1]);
+    if (high == Logic9::one && low == Logic9::zero) return p_to_ux01(d[2]);
+    if (high == Logic9::one && low == Logic9::one) return p_to_ux01(d[3]);
+    if (high == Logic9::zero) return p_same(d[1], d[0]);
+    if (high == Logic9::one) return p_same(d[2], d[3]);
+    if (low == Logic9::zero) return p_same(d[2], d[0]);
+    if (low == Logic9::one) return p_same(d[3], d[1]);
+    return p_same(p_same(d[3], d[2]), p_same(d[1], d[0]));
+  }
+  const auto half = length / 2U;
+  const auto msb = select_count - 1U;
+  const auto select = p_to_x01(s[msb]);
+  if (select == Logic9::zero) {
+    return v_mux_inter(d, half, s, select_count - 1U);
+  }
+  if (select == Logic9::one) {
+    return v_mux_inter(d + half, length - half, s, select_count - 1U);
+  }
+  return p_same(v_mux_inter(d, half, s, select_count - 1U),
+                v_mux_inter(d + half, length - half, s, select_count - 1U));
+}
+
+// The 3-state tables BufIf0/BufIf1/InvIf0/InvIf1 (body :18163-18225).
+Logic9 p_three_state(const Logic9 enable, const Logic9 data,
+                     const bool enable_high, const bool inverting) noexcept {
+  if (enable == Logic9::u) return Logic9::u;
+  const bool on = enable_high ? p_one(enable) : p_zero(enable);
+  const bool off = enable_high ? p_zero(enable) : p_one(enable);
+  if (off) return Logic9::z;
+  if (!on) return Logic9::x;
+  if (data == Logic9::u) return Logic9::u;
+  if (p_one(data)) return inverting ? Logic9::zero : Logic9::one;
+  if (p_zero(data)) return inverting ? Logic9::one : Logic9::zero;
+  return Logic9::x;
+}
+
+// The index of a UX01[Z] value in a VitalResultMapType / VitalResultZMapType.
+// The primitives' functions return UX01 (UX01Z for the 3-state ones and
+// IDENT), so 'W', 'L', 'H' and '-' never reach a result map.
+std::size_t p_map_index(const Logic9 value) {
+  switch (value) {
+  case Logic9::u: return 0U;
+  case Logic9::x: return 1U;
+  case Logic9::zero: return 2U;
+  case Logic9::one: return 3U;
+  case Logic9::z: return 4U;
+  default:
+    throw std::logic_error{
+        "VITAL result map index of a value outside UX01Z"};
+  }
+}
+
+struct PrimitiveAction {
+  std::size_t element{};
+  Logic9 value{Logic9::u};
+  PTime delay{};
+  bool transport{};
+};
+
+using PrimitiveMessage = VitalPrimitiveMessage;
+
+struct PrimitiveStep {
+  std::vector<PrimitiveAction> actions;
+  std::vector<PrimitiveMessage> messages;
+};
+
+// CurValue (body :19198-19225).
+Logic9 p_current_value(const VitalPrimitiveGlitch& glitch,
+                       const PTime now) noexcept {
+  if (now >= glitch.sched_time) return glitch.sched_value;
+  if (now >= glitch.glitch_time) return Logic9::x;
+  return glitch.current_value;
+}
+
+// GetSchedDelay (body :19649-19690): the delay of the new value and the
+// delay of the start of a glitch (negative: none).
+void p_sched_delay(const Logic9 new_value, const Logic9 current,
+                   const PSched& s, const PTime now, PTime& delay,
+                   PTime& glitch) noexcept {
+  PTime time;
+  PTime glch;
+  const auto value = p_to_ux01(new_value);
+  if (value == Logic9::zero) {
+    time = s.inp0;
+    glch = s.glch1;
+  } else if (value == Logic9::one) {
+    time = s.inp1;
+    glch = s.glch0;
+  } else {
+    time = s.inpx;
+    glch = -1;
+  }
+  if (current != new_value) glch = -1;
+  delay = p_sub(time, now);
+  glitch = glch < 0 ? glch : p_sub(glch, now);
+}
+
+// GetSchedDelay of a 3-state output (body :19731-19810).
+void p_sched_delay_three_state(const Logic9 new_value, const Logic9 current,
+                               const PSched& data, const PSched& en1,
+                               const PSched& en0, const PTime now,
+                               PTime& delay, PTime& glitch) noexcept {
+  const auto cur = p_to_x01z(current);
+  const auto val = p_to_x01z(new_value);
+  const auto z = Logic9::z;
+  const auto zero = Logic9::zero;
+  const auto one = Logic9::one;
+  const auto x = Logic9::x;
+  PTime time;
+  PTime glch;
+  const auto is = [&](const Logic9 c, const Logic9 n) {
+    return cur == c && val == n;
+  };
+  if (is(zero, zero)) {
+    time = std::max(data.inp0, en0.inp1);
+    glch = p_glitch_min(data.glch1, en0.glch0, now);
+  } else if (is(zero, one)) {
+    time = std::max(data.inp1, en1.inp1);
+    glch = en1.glch0;
+  } else if (is(zero, z)) {
+    time = en0.inp0;
+    glch = data.glch1;
+  } else if (is(zero, x)) {
+    time = std::max(data.inpx, en1.inpx);
+    glch = 0;
+  } else if (is(one, zero)) {
+    time = std::max(data.inp0, en0.inp1);
+    glch = en0.glch0;
+  } else if (is(one, one)) {
+    time = std::max(data.inp1, en1.inp1);
+    glch = p_glitch_min(data.glch0, en1.glch0, now);
+  } else if (is(one, z)) {
+    time = en1.inp0;
+    glch = data.glch0;
+  } else if (is(one, x)) {
+    time = std::max(data.inpx, en0.inpx);
+    glch = 0;
+  } else if (is(z, zero)) {
+    time = std::max(data.inp0, en0.inp1);
+    glch = data.glch0 > now ? std::max(data.glch1, en1.inp1) : 0;
+  } else if (is(z, one)) {
+    time = std::max(data.inp1, en1.inp1);
+    glch = data.glch1 > now ? std::max(data.glch0, en0.inp1) : 0;
+  } else if (is(z, x)) {
+    time = std::max(data.inpx, en1.inpx);
+    glch = 0;
+  } else if (is(z, z)) {
+    time = std::max(en1.inpx, en0.inpx);
+    glch = 0;
+  } else if (is(x, zero)) {
+    time = std::max(data.inp0, en0.inp1);
+    glch = 0;
+  } else if (is(x, one)) {
+    time = std::max(data.inp1, en1.inp1);
+    glch = 0;
+  } else if (is(x, z)) {
+    time = std::max(en1.inpx, en0.inpx);
+    glch = 0;
+  } else {
+    time = std::max(data.inpx, en1.inpx);
+    glch = 0;
+  }
+  delay = p_sub(time, now);
+  glitch = glch < 0 ? glch : p_sub(glch, now);
+}
+
+// VitalGlitchOnEvent with PrimGlitchMode = XOnly (body :18654-18747; the
+// vector form :18748-18870 is the same per element). `element` names the
+// output element of an array output.
+void p_glitch_on_event(VitalPrimitiveGlitch& data, const std::size_t element,
+                       const Logic9 value, const PTime delay_in,
+                       const PTime glitch_delay, const PTime now,
+                       PrimitiveStep& step) {
+  if (delay_in < 0) {
+    if (value != data.sched_value) {
+      step.messages.push_back({"VitalGlitchOnEvent: Negative delay. New "
+                               "output value not scheduled. Output signal "
+                               "is: q",
+          AssertionSeverity::warning});
+    }
+    return;
+  }
+  bool no_glitch = false;
+  bool old_glitch = false;
+  PTime delay = delay_in;
+  if (data.sched_time <= now) {
+    data.current_value = data.sched_value;
+    if (glitch_delay <= 0) {
+      if (value == data.sched_value) return;
+      no_glitch = true;
+    }
+  } else if (data.glitch_time <= now) {
+    data.current_value = Logic9::x;
+    old_glitch = true;
+    if (data.sched_value == value) {
+      delay = std::min(p_sub(data.sched_time, now), delay_in);
+    }
+  } else if (data.sched_value == value && data.sched_time == data.glitch_time
+             && glitch_delay <= 0) {
+    no_glitch = true;
+    delay = std::min(p_sub(data.sched_time, now), delay_in);
+  }
+  data.sched_time = p_add(now, delay);
+  if (old_glitch) {
+    step.actions.push_back({element, value, delay, false});
+  } else if (no_glitch) {
+    data.glitch_time = p_add(now, delay);
+    step.actions.push_back({element, value, delay, false});
+  } else {
+    data.glitch_time = p_glitch_min(
+        data.glitch_time, p_add(now, glitch_delay), now);
+    // XOnly: no message; 'X' from the glitch time, then the value.
+    step.actions.push_back(
+        {element, Logic9::x, p_sub(data.glitch_time, now), false});
+    step.actions.push_back({element, value, delay, true});
+  }
+  data.sched_value = value;
+}
+
+// The working arrays of one evaluation (a MUX's data and selects on values
+// and on schedules, a DECODER's outputs), reused from call to call so an
+// event allocates nothing once they have grown. They hold no state between
+// evaluations: VitalPrimitiveState is the run state's ("process.vital",
+// every field saved), so the arrays live beside it, one set per thread.
+struct PrimitiveScratch {
+  std::vector<Logic9> data;
+  std::vector<Logic9> select;
+  std::vector<Logic9> decoded;
+  std::vector<PSched> sched_data;
+  std::vector<PSched> sched_b;
+  std::vector<PSched> sched_i;
+};
+PrimitiveScratch& primitive_scratch() {
+  thread_local PrimitiveScratch scratch;
+  return scratch;
+}
+
+// One evaluation of a primitive call: the body of the procedure's LOOP, or
+// its all-zero-delay model.
+PrimitiveStep evaluate_vital_primitive(
+    VitalPrimitiveState& state, const VitalPrimitiveCall& call,
+    const std::vector<Logic9>& values,
+    const std::vector<std::array<PTime, 6>>& delays,
+    const std::array<Logic9, 5>& map, const PTime now) {
+  PrimitiveStep step;
+  const auto count = call.inputs.size();
+  const bool first = !state.started;
+  const auto function = call.function;
+  if (first) {
+    // The bodies' SchedType variables start at TIME'LEFT (PSched {}), but
+    // the scalar VitalDECODER2's Enable_Schd, declared := DefSchedType
+    // (body :23706; DefSchedType = (TIME'HIGH, TIME'HIGH, 0 ns, 0 ns, 0 ns),
+    // :18124), which BufPath keeps in the fields its edge does not assign.
+    // (VitalINVIF0's ne1_schd and ne0_schd, also := DefSchedType at :23215,
+    // are assigned before every use.) VitalDECODER2 is the decoder call
+    // with a scalar Data: one data input, not in vector form.
+    state.last.assign(count, Logic9::u);
+    state.sched.assign(2U * count, PSched {});
+    state.glitch.assign(call.output_count, VitalPrimitiveGlitch {});
+    if (function == vital_primitive_decoder && call.vector_form == 0U
+        && call.data_count == 1U && 2U * call.data_count < state.sched.size()) {
+      auto& enable = state.sched[2U * call.data_count];
+      enable.inp0 = p_high;
+      enable.inp1 = p_high;
+      enable.inpx = 0;
+      enable.glch0 = 0;
+      enable.glch1 = 0;
+    }
+  }
+  const auto mapped = [&](const Logic9 value) {
+    return map[p_map_index(value)];
+  };
+  const auto finish = [&] {
+    state.last = values;
+    state.started = true;
+    return step;
+  };
+
+  // All-zero-delay simple model: q <= f(inputs) on every event of an input.
+  bool all_zero = true;
+  for (std::size_t index { }; index < count && all_zero; ++index) {
+    for (std::size_t slot { }; slot < call.inputs[index].delay_count; ++slot) {
+      if (delays[index][slot] != 0) {
+        all_zero = false;
+        break;
+      }
+    }
+  }
+
+  // The function of the inputs, with the std_ulogic operators of the body.
+  Logic9 value = Logic9::u;
+  auto& scratch = primitive_scratch();
+  auto& decoded = scratch.decoded;
+  decoded.clear();
+  const std::size_t data_count = call.data_count;
+  switch (function) {
+  case vital_primitive_and:
+  case vital_primitive_nand:
+    value = Logic9::one;
+    for (const auto input : values) value = p_and(value, input);
+    if (function == vital_primitive_nand) value = p_not(value);
+    break;
+  case vital_primitive_or:
+  case vital_primitive_nor:
+    value = Logic9::zero;
+    for (const auto input : values) value = p_or(value, input);
+    if (function == vital_primitive_nor) value = p_not(value);
+    break;
+  case vital_primitive_xor:
+  case vital_primitive_xnor:
+    value = Logic9::zero;
+    for (const auto input : values) value = p_xor(value, input);
+    if (function == vital_primitive_xnor) value = p_not(value);
+    break;
+  case vital_primitive_buf:
+    value = p_to_ux01(values[0]);
+    break;
+  case vital_primitive_inv:
+    value = p_not(values[0]);
+    break;
+  case vital_primitive_ident:
+    value = p_to_ux01z(values[0]);
+    break;
+  case vital_primitive_bufif0:
+    value = p_three_state(values[1], values[0], false, false);
+    break;
+  case vital_primitive_bufif1:
+    value = p_three_state(values[1], values[0], true, false);
+    break;
+  case vital_primitive_invif0:
+    value = p_three_state(values[1], values[0], false, true);
+    break;
+  case vital_primitive_invif1:
+    value = p_three_state(values[1], values[0], true, true);
+    break;
+  case vital_primitive_mux: {
+    // VitalMUX (body :20738-20760): 2**select elements, padded with 'X'; a
+    // longer Data keeps its low 2**select elements.
+    const std::size_t select_count = call.select_count;
+    const std::size_t length = std::size_t { 1U } << select_count;
+    auto& data = scratch.data;
+    auto& select = scratch.select;
+    data.assign(length, Logic9::x);
+    select.assign(select_count, Logic9::u);
+    for (std::size_t k { }; k < std::min(length, data_count); ++k) {
+      data[k] = values[data_count - 1U - k];
+    }
+    for (std::size_t j { }; j < select_count; ++j) {
+      select[j] = values[data_count + select_count - 1U - j];
+    }
+    value = v_mux_inter(data.data(), length, select.data(), select_count);
+    break;
+  }
+  case vital_primitive_decoder: {
+    // VitalDECODER (body :20772-20868): ResultMap(Enable AND the literals).
+    const auto enable = values[data_count];
+    decoded.resize(std::size_t { 1U } << data_count);
+    for (std::size_t k { }; k < decoded.size(); ++k) {
+      auto result = enable;
+      for (std::size_t position { }; position < data_count; ++position) {
+        const auto bit = data_count - 1U - position;
+        const auto literal = ((k >> bit) & 1U) != 0U
+            ? values[position] : p_not(values[position]);
+        result = p_and(result, literal);
+      }
+      decoded[k] = mapped(result);
+    }
+    break;
+  }
+  default:
+    break;
+  }
+
+  if (all_zero) {
+    if (function == vital_primitive_decoder) {
+      for (std::size_t k { }; k < decoded.size(); ++k) {
+        step.actions.push_back({k, decoded[k], 0, false});
+      }
+    } else {
+      step.actions.push_back({0U, mapped(value), 0, false});
+    }
+    return finish();
+  }
+
+  const auto edge_of = [&](const std::size_t index) {
+    const auto previous = first
+        ? (call.inputs[index].from_unknown != 0U ? Logic9::u : values[index])
+        : state.last[index];
+    return p_logic_to_edge(previous, values[index]);
+  };
+  auto& sched = state.sched;
+  // The initialization of the schedules (InitialEdge) and then the edge of
+  // every path, as the body's two passes; `apply` is the path procedure.
+  const auto drive_paths = [&](const auto& apply) {
+    if (first) {
+      for (std::size_t index { }; index < count; ++index) {
+        apply(index, p_initial_edge(values[index]));
+      }
+    }
+    for (std::size_t index { }; index < count; ++index) {
+      apply(index, edge_of(index));
+    }
+  };
+  auto& glitch = state.glitch;
+  const auto schedule_output = [&](const Logic9 new_value,
+                                   const PSched& new_sched) {
+    PTime delay;
+    PTime glch;
+    p_sched_delay(new_value, p_current_value(glitch[0], now), new_sched, now,
+                  delay, glch);
+    p_glitch_on_event(glitch[0], 0U, mapped(new_value), delay, glch, now,
+                      step);
+  };
+
+  switch (function) {
+  case vital_primitive_and:
+  case vital_primitive_or:
+  case vital_primitive_nand:
+  case vital_primitive_nor: {
+    const bool inverted = function == vital_primitive_nand
+        || function == vital_primitive_nor;
+    const bool conjunction = function == vital_primitive_and
+        || function == vital_primitive_nand;
+    drive_paths([&](const std::size_t index, const char edge) {
+      p_buf_path(sched[2U * index], edge, delays[index], now, inverted);
+    });
+    const auto combine = [&](const PSched& left, const PSched& right) {
+      return conjunction ? s_and(left, right, now) : s_or(left, right, now);
+    };
+    PSched total;
+    if (call.vector_form != 0U) {
+      // new_schd := Data_Schd(LEFT), then every element, LEFT again first.
+      total = sched[0];
+      for (std::size_t index { }; index < count; ++index) {
+        total = combine(total, sched[2U * index]);
+      }
+    } else if (count == 4U && inverted) {
+      // (a AND b) NAND (c AND d), (a OR b) NOR (c OR d).
+      total = combine(combine(sched[0], sched[2]),
+                      combine(sched[4], sched[6]));
+    } else {
+      total = sched[0];
+      for (std::size_t index { 1U }; index < count; ++index) {
+        total = combine(total, sched[2U * index]);
+      }
+    }
+    if (inverted) total = s_not(total);
+    schedule_output(value, total);
+    break;
+  }
+  case vital_primitive_xor:
+  case vital_primitive_xnor: {
+    drive_paths([&](const std::size_t index, const char edge) {
+      p_buf_path(sched[2U * index], edge, delays[index], now, false);
+      p_buf_path(sched[2U * index + 1U], edge, delays[index], now, true);
+    });
+    auto& b = scratch.sched_b;
+    auto& i = scratch.sched_i;
+    b.clear();
+    i.clear();
+    for (std::size_t index { }; index < count; ++index) {
+      b.push_back(sched[2U * index]);
+      i.push_back(sched[2U * index + 1U]);
+    }
+    const bool negated = function == vital_primitive_xnor;
+    PSched total;
+    if (count == 2U) {
+      total = negated ? s_xnor2(b[0], i[0], b[1], i[1], now)
+                      : s_xor2(b[0], i[0], b[1], i[1], now);
+    } else if (count == 3U && call.vector_form == 0U) {
+      const auto ab = s_xor2(b[0], i[0], b[1], i[1], now);
+      const auto ai = s_xor2(i[0], b[0], i[1], b[1], now);
+      total = negated ? s_xnor2(ab, ai, b[2], i[2], now)
+                      : s_xor2(ab, ai, b[2], i[2], now);
+    } else if (count == 4U && call.vector_form == 0U) {
+      const auto ab = s_xor2(b[0], i[0], b[1], i[1], now);
+      const auto ai = s_xor2(i[0], b[0], i[1], b[1], now);
+      const auto cb = s_xor2(b[2], i[2], b[3], i[3], now);
+      const auto ci = s_xor2(i[2], b[2], i[3], b[3], now);
+      total = negated ? s_xnor2(ab, ai, cb, ci, now)
+                      : s_xor2(ab, ai, cb, ci, now);
+    } else {
+      total = negated ? s_xnor_n(b, i, count, now)
+                      : s_xor_n(b, i, count, now);
+    }
+    schedule_output(value, total);
+    break;
+  }
+  case vital_primitive_buf:
+  case vital_primitive_inv: {
+    // Body :22813-22866 and :23077-23125: the delay of the input's edge,
+    // on-event glitch handling with the default GlitchDelay (-1 ns).
+    const auto edge = edge_of(0U);
+    const auto& tpd = delays[0];
+    const bool inverting = function == vital_primitive_inv;
+    PTime delay;
+    if (edge == '1' || edge == '/' || edge == 'R' || edge == 'r') {
+      delay = inverting ? tpd[1] : tpd[0];
+    } else if (edge == '0' || edge == '\\' || edge == 'F' || edge == 'f') {
+      delay = inverting ? tpd[0] : tpd[1];
+    } else {
+      delay = std::min(tpd[0], tpd[1]);
+    }
+    p_glitch_on_event(glitch[0], 0U, mapped(value), delay, -1, now, step);
+    break;
+  }
+  case vital_primitive_ident: {
+    // Body :22940-23076: the delay of the change from the previous
+    // NewValue (UX01Z variable, initially 'U') to the input.
+    const auto& tpd = delays[0];
+    const auto previous = p_to_x01z(state.ident_value);
+    const auto current = p_to_x01z(values[0]);
+    const auto is = [&](const Logic9 p, const Logic9 c) {
+      return previous == p && current == c;
+    };
+    const auto x = Logic9::x;
+    const auto z = Logic9::z;
+    const auto zero = Logic9::zero;
+    const auto one = Logic9::one;
+    PTime delay;
+    if (is(zero, zero)) delay = tpd[1];
+    else if (is(zero, one)) delay = tpd[0];
+    else if (is(zero, z)) delay = tpd[2];
+    else if (is(zero, x)) delay = tpd[0];
+    else if (is(one, zero)) delay = tpd[1];
+    else if (is(one, one)) delay = tpd[0];
+    else if (is(one, z)) delay = tpd[4];
+    else if (is(one, x)) delay = tpd[1];
+    else if (is(z, zero)) delay = tpd[5];
+    else if (is(z, one)) delay = tpd[3];
+    else if (is(z, z)) delay = 0;
+    else if (is(z, x)) delay = std::min(tpd[3], tpd[5]);
+    else if (is(x, zero)) delay = tpd[1];
+    else if (is(x, one)) delay = tpd[0];
+    else if (is(x, z)) delay = std::min(tpd[2], tpd[4]);
+    else delay = std::min(tpd[0], tpd[1]);
+    state.ident_value = value;
+    p_glitch_on_event(glitch[0], 0U, mapped(value), delay, -1, now, step);
+    break;
+  }
+  case vital_primitive_bufif0:
+  case vital_primitive_bufif1:
+  case vital_primitive_invif0:
+  case vital_primitive_invif1: {
+    // Body :22867-22939, :23126-23288.
+    const bool data_inverted = function == vital_primitive_invif0
+        || function == vital_primitive_invif1;
+    const bool enable_low = function == vital_primitive_bufif0
+        || function == vital_primitive_invif0;
+    drive_paths([&](const std::size_t index, const char edge) {
+      if (index == 0U) {
+        p_buf_path(sched[0], edge, delays[0], now, data_inverted);
+      } else {
+        p_enable_path(sched[2], sched[3], edge, delays[1], now, enable_low);
+      }
+    });
+    auto en1 = sched[2];
+    auto en0 = sched[3];
+    if (enable_low) {
+      en1 = s_not(en1);
+      en0 = s_not(en0);
+    }
+    const auto data = data_inverted ? s_not(sched[0]) : sched[0];
+    PTime delay;
+    PTime glch;
+    p_sched_delay_three_state(value, p_current_value(glitch[0], now), data,
+                              en1, en0, now, delay, glch);
+    p_glitch_on_event(glitch[0], 0U, mapped(value), delay, glch, now, step);
+    break;
+  }
+  case vital_primitive_mux: {
+    // Body :23289-23692.
+    const std::size_t select_count = call.select_count;
+    drive_paths([&](const std::size_t index, const char edge) {
+      p_buf_path(sched[2U * index], edge, delays[index], now, false);
+      if (index >= data_count) {
+        p_buf_path(sched[2U * index + 1U], edge, delays[index], now, true);
+      }
+    });
+    const std::size_t length = std::size_t { 1U } << select_count;
+    // DefSchedAnd = (TIME'HIGH, 0 ns, 0 ns, TIME'HIGH, 0 ns).
+    PSched padding;
+    padding.inp0 = p_high;
+    padding.inp1 = 0;
+    padding.inpx = 0;
+    padding.glch0 = p_high;
+    padding.glch1 = 0;
+    auto& data = scratch.sched_data;
+    auto& sb = scratch.sched_b;
+    auto& si = scratch.sched_i;
+    data.assign(length, padding);
+    sb.assign(select_count, PSched {});
+    si.assign(select_count, PSched {});
+    for (std::size_t k { }; k < std::min(length, data_count); ++k) {
+      data[k] = sched[2U * (data_count - 1U - k)];
+    }
+    for (std::size_t j { }; j < select_count; ++j) {
+      const auto index = data_count + select_count - 1U - j;
+      sb[j] = sched[2U * index];
+      si[j] = sched[2U * index + 1U];
+    }
+    schedule_output(value,
+        s_inter_mux(data.data(), length, sb.data(), si.data(), select_count,
+                    now));
+    break;
+  }
+  case vital_primitive_decoder: {
+    // Body :23693-24060.
+    const auto enable_index = data_count;
+    drive_paths([&](const std::size_t index, const char edge) {
+      p_buf_path(sched[2U * index], edge, delays[index], now, false);
+      if (index < data_count) {
+        p_buf_path(sched[2U * index + 1U], edge, delays[index], now, true);
+      }
+    });
+    for (std::size_t k { }; k < decoded.size(); ++k) {
+      auto total = sched[2U * enable_index];
+      for (std::size_t position { }; position < data_count; ++position) {
+        const auto bit = data_count - 1U - position;
+        const auto literal = ((k >> bit) & 1U) != 0U
+            ? sched[2U * position] : s_not(sched[2U * position + 1U]);
+        total = s_and(total, literal, now);
+      }
+      PTime delay;
+      PTime glch;
+      p_sched_delay(decoded[k], p_current_value(glitch[k], now), total, now,
+                    delay, glch);
+      p_glitch_on_event(glitch[k], k, decoded[k], delay, glch, now, step);
+    }
+    break;
+  }
+  default:
+    break;
+  }
+  return finish();
+}
+
+}  // namespace
+
+VitalDelayStep step_vital_primitive(
+    const VitalPrimitiveCall& call,
+    VitalPrimitiveState& state,
+    const VitalPrimitiveRuntimeValues& values,
+    const SimulationTick now) {
+  // A concurrent VITAL primitive call (body 13.4): evaluate it with its own
+  // per-call state, then schedule what the body schedules.
+  auto primitive = evaluate_vital_primitive(state, call, values.inputs,
+      values.delays, values.result_map, static_cast<PTime>(now));
+  VitalDelayStep step;
+  step.messages = std::move(primitive.messages);
+  const bool array_output = call.function == vital_primitive_decoder;
+  step.waveforms.reserve(primitive.actions.size());
+  for (const auto& action : primitive.actions) {
+    const auto delay = static_cast<SimulationTick>(action.delay);
+    if (delay > std::numeric_limits<SimulationTick>::max() - now) {
+      throw std::overflow_error{
+          "simulation time overflow while scheduling a VITAL delay"};
+    }
+    VitalScheduledWaveform waveform;
+    waveform.elements.emplace_back(action.value, delay);
+    waveform.rejection = action.transport ? 0U : delay;
+    waveform.mode = action.transport ? ProjectedDelayMode::transport
+                                     : ProjectedDelayMode::inertial;
+    if (array_output) {
+      waveform.element = action.element;
+    }
+    step.waveforms.push_back(std::move(waveform));
+  }
+  return step;
+}
+
+VitalPrimitiveRuntimeValues read_vital_primitive_values(
+    const VitalPrimitiveCall& call, const VitalRegisterReader& read) {
+  VitalPrimitiveRuntimeValues values;
+  values.inputs.reserve(call.inputs.size());
+  values.delays.reserve(call.inputs.size());
+  for (const auto& input : call.inputs) {
+    values.inputs.push_back(read(input.value).get_logic9(0U));
+    std::array<PTime, 6> delays{};
+    for (std::size_t slot = 0; slot < input.delay_count && slot < 6U;
+         ++slot) {
+      const auto word = read(input.delays[slot]).low_word();
+      if (word.bval != 0U) {
+        throw std::invalid_argument{
+            "VITAL delay contains an unknown time value"};
+      }
+      delays[slot] = static_cast<PTime>(word.aval);
+    }
+    values.delays.push_back(delays);
+  }
+  const auto& map = read(call.result_map);
+  for (std::size_t ordinal = 0;
+       ordinal < call.result_map_size && ordinal < 5U; ++ordinal) {
+    values.result_map[ordinal]
+        = map.get_logic9(call.result_map_size - 1U - ordinal);
+  }
+  return values;
+}
+
+VitalDelayStep step_vital_delay(
     const VitalDelay& operation,
-    const VitalDelayRuntimeValues& values) {
-  auto& state
-      = get_process(process).cold().ensure_vital_state().delay[instruction];
+    VitalDelayState& state,
+    const VitalDelayRuntimeValues& values,
+    const SimulationTick now) {
+  VitalDelayStep step;
+  step.to_mirrors = true;
+  // VitalWireDelay uses VitalCalcDelay(InSig, InSig'LAST_VALUE, twire) (body
+  // :10108-10118): before the signal's first event 'LAST_VALUE is its
+  // current value, so the call at time zero sees OldVal = NewVal.
+  if (operation.kind == VitalDelayKind::wire && !state.initialized) {
+    state.last_value = values.source;
+  }
   auto delay = vital_transition_delay(
       state.last_value, values.source,
       operation.shape, values.default_delays);
@@ -1829,25 +2997,39 @@ void Interpreter::Impl::execute_vital_delay(
               operation.shape, values.source_delays[index]));
     }
   }
-  bool selected{};
+  // VitalSelectPathDelay (IEEE 1076.4-2000 body 9493-9561): of the enabled
+  // paths the most recent input event selects the delay (the smallest
+  // InputChangeTime, an age); paths whose input changed at the same time
+  // contribute the minimum of their transition delays (9520-9553). The
+  // chosen delay is reduced by the age of that input, and the default delay
+  // applies when the age exceeds it (9548-9557); with no enabled path the
+  // delay is TIME'HIGH, which IgnoreDefaultDelay keeps and otherwise becomes
+  // the default delay (prose 4795-4797, owner ruling).
+  constexpr auto time_high = std::numeric_limits<SimulationTick>::max();
+  SimulationTick input_age = time_high;
+  SimulationTick prop_delay = time_high;
   for (const auto& path : values.paths) {
-    if (!path.condition
-        || no_vital_path_input_event(path.input_change_time)) {
-      continue;
-    }
+    if (!path.condition) continue;
+    const auto age = no_vital_path_input_event(path.input_change_time)
+        ? time_high : path.input_change_time;
+    if (age > input_age) continue;
     const auto path_delay = vital_transition_delay(
         state.last_value, values.source, operation.shape, path.delays);
-    const auto remaining = path_delay > path.input_change_time
-        ? path_delay - path.input_change_time : SimulationTick{};
-    if (!selected || remaining < delay) delay = remaining;
-    selected = true;
+    if (age < input_age) {
+      prop_delay = path_delay;
+    } else if (path_delay < prop_delay) {
+      prop_delay = path_delay;
+    }
+    input_age = age;
   }
+  const bool selected = prop_delay != time_high;
+  if (selected && input_age <= prop_delay) delay = prop_delay - input_age;
   if (operation.kind == VitalDelayKind::path && !selected
       && operation.ignore_default_delay) {
     state.last_value = values.source;
-    return;
+    return step;
   }
-  if (delay > std::numeric_limits<SimulationTick>::max() - scheduler.now()) {
+  if (delay > std::numeric_limits<SimulationTick>::max() - now) {
     throw std::overflow_error{
         "simulation time overflow while scheduling a VITAL delay"};
   }
@@ -1859,7 +3041,6 @@ void Interpreter::Impl::execute_vital_delay(
     }
     output = values.output_map[ordinal];
   }
-  const auto now = scheduler.now();
   // VitalPathDelay schedules nothing when no transaction is pending and the
   // new value is the one last scheduled (initially 'U', so the
   // initialization call with an all-'U' result schedules nothing).
@@ -1867,7 +3048,7 @@ void Interpreter::Impl::execute_vital_delay(
       && output == state.scheduled_value) {
     state.initialized = true;
     state.last_value = values.source;
-    return;
+    return step;
   }
   const auto target = now + delay;
   const bool glitch = operation.kind == VitalDelayKind::path
@@ -1875,92 +3056,67 @@ void Interpreter::Impl::execute_vital_delay(
       && now < state.scheduled_time;
   state.last_glitch = glitch;
   if (glitch) state.glitch_time = now;
-  if (glitch && operation.message_on && report_hook) {
-    report_hook(
-        process, operation.message, operation.severity,
-        operation.source_location, now, scheduler.delta());
-  }
+  step.report = glitch && operation.message_on;
   if (glitch && operation.reject_fast_path && target < state.scheduled_time) {
     state.last_value = values.source;
-    return;
+    return step;
   }
   // A call on one element of a bus writes that element of the output and of
   // every mirror (the call is one expansion of a generate over the bus).
-  const std::optional<std::size_t> element = operation.wire->output_offset
-      ? std::optional<std::size_t>{*operation.wire->output_offset}
-      : std::nullopt;
+  VitalScheduledWaveform waveform;
+  if (operation.wire->output_offset) {
+    waveform.element = *operation.wire->output_offset;
+  }
   if (glitch && !operation.negative_preemption
       && target < state.scheduled_time) {
     delay = state.scheduled_time - now;
   }
   if (glitch && operation.x_on
       && operation.mode == VitalGlitchMode::on_detect) {
-    std::vector<ProjectedWaveformValue> waveform;
-    waveform.push_back({vital_scalar(Logic9::x), 0U});
-    if (delay != 0U) waveform.push_back({vital_scalar(output), delay});
-    schedule_projected_waveform(
-        process, operation.output, waveform, element, 0U,
-        ProjectedDelayMode::transport);
-    for (const auto mirror : operation.wire->mirrors) {
-      schedule_projected_waveform(
-          process, mirror, waveform, element, 0U,
-          ProjectedDelayMode::transport);
-    }
+    waveform.elements.emplace_back(Logic9::x, SimulationTick{});
+    if (delay != 0U) waveform.elements.emplace_back(output, delay);
+    waveform.mode = ProjectedDelayMode::transport;
     state.scheduled_value = delay == 0U ? Logic9::x : output;
     state.scheduled_time = now + delay;
   } else if (glitch && operation.x_on
              && operation.mode == VitalGlitchMode::on_event) {
     const auto event_delay = state.scheduled_time - now;
-    std::vector<ProjectedWaveformValue> waveform;
-    waveform.push_back({vital_scalar(Logic9::x), std::min(event_delay, delay)});
-    if (delay > event_delay) waveform.push_back({vital_scalar(output), delay});
-    schedule_projected_waveform(
-        process, operation.output, waveform, element, 0U,
-        ProjectedDelayMode::transport);
-    for (const auto mirror : operation.wire->mirrors) {
-      schedule_projected_waveform(
-          process, mirror, waveform, element, 0U,
-          ProjectedDelayMode::transport);
-    }
+    waveform.elements.emplace_back(Logic9::x, std::min(event_delay, delay));
+    if (delay > event_delay) waveform.elements.emplace_back(output, delay);
+    waveform.mode = ProjectedDelayMode::transport;
     state.scheduled_value = delay > event_delay ? output : Logic9::x;
     state.scheduled_time = now + delay;
   } else {
-    const auto mode = operation.mode == VitalGlitchMode::inertial
+    waveform.mode = operation.mode == VitalGlitchMode::inertial
         ? ProjectedDelayMode::inertial : ProjectedDelayMode::transport;
-    schedule_projected(
-        process, operation.output, vital_scalar(output), element,
-        delay, mode == ProjectedDelayMode::inertial ? delay : 0U, mode);
-    for (const auto mirror : operation.wire->mirrors) {
-      schedule_projected(
-          process, mirror, vital_scalar(output), element,
-          delay, mode == ProjectedDelayMode::inertial ? delay : 0U, mode);
-    }
+    waveform.elements.emplace_back(output, delay);
+    waveform.rejection =
+        waveform.mode == ProjectedDelayMode::inertial ? delay : 0U;
     state.scheduled_value = output;
     state.scheduled_time = now + delay;
   }
+  step.waveforms.push_back(std::move(waveform));
   state.initialized = true;
   state.last_value = values.source;
+  return step;
 }
 
-void Interpreter::Impl::execute_vital_delay_operation(
-    const ProcessId process_id,
-    ProcessState& process,
-    const InstructionIndex instruction,
-    const VitalDelay& operation) {
+VitalDelayRuntimeValues read_vital_delay_values(
+    const VitalDelay& operation, const VitalRegisterReader& read) {
   const auto tick = [&](const RegisterId id) {
-    const auto word = get_register(process, id).low_word();
+    const auto word = read(id).low_word();
     if (word.bval != 0U) {
       throw std::invalid_argument{"VITAL delay contains an unknown time value"};
     }
     return static_cast<SimulationTick>(word.aval);
   };
   VitalDelayRuntimeValues values;
-  values.source = get_register(process, operation.source).get_logic9(0U);
+  values.source = read(operation.source).get_logic9(0U);
   for (std::size_t index = 0; index < 6U; ++index) {
     values.default_delays[index] = tick(operation.default_delays[index]);
   }
   if (operation.shape == VitalDelayShape::delay01z) {
-    const auto& map = get_register(process, operation.output_map);
+    const auto& map = read(operation.output_map);
     for (std::size_t index = 0; index < 9U; ++index) {
       values.output_map[index] = map.get_logic9(8U - index);
     }
@@ -1969,7 +3125,7 @@ void Interpreter::Impl::execute_vital_delay_operation(
   for (const auto& path : operation.paths) {
     VitalPathRuntimeValue value;
     value.input_change_time = tick(path.input_change_time);
-    const auto condition = get_register(process, path.condition).low_word();
+    const auto condition = read(path.condition).low_word();
     if (condition.bval != 0U) {
       throw std::invalid_argument{
           "VITAL path condition contains an unknown value"};
@@ -1980,40 +3136,172 @@ void Interpreter::Impl::execute_vital_delay_operation(
     }
     values.paths.push_back(value);
   }
-  if (!operation.wire->wire_sources.empty()) {
-    // On every event on the actual of InSig, the sources that changed in
-    // this delta cycle are those whose shadow had an event in it. The
-    // initialization of the call, and a change that no source made (a
-    // deposit or a force), select every source.
-    // A call on one element of a bus tells the sources apart by the element:
-    // a shadow is a bus, and its event in this delta cycle counts when the
-    // element changed in it.
-    const auto event = [&](const SignalId signal) {
-      (void)get_signal(signal);
-      const auto& stamp = signal_events[signal];
-      const bool now_event = stamp && stamp->first == scheduler.now()
-          && stamp->second == scheduler.delta();
-      return now_event
-          && (!operation.wire->input_offset
-              || sensitivity_range_changed(signal_last_values[signal],
-                  get_signal(signal).initial_value,
-                  *operation.wire->input_offset, 1U));
-    };
-    std::vector<const VitalWireSource*> changed;
+  return values;
+}
+
+std::vector<std::array<SimulationTick, 6>>
+Interpreter::Impl::vital_wire_source_delays(const VitalDelay& operation) {
+  // On every event on the actual of InSig, the sources that changed in
+  // this delta cycle are those whose shadow had an event in it. The
+  // initialization of the call, and a change that no source made (a
+  // deposit or a force), select every source.
+  // A call on one element of a bus tells the sources apart by the element:
+  // a shadow is a bus, and its event in this delta cycle counts when the
+  // element changed in it.
+  const auto event = [&](const SignalId signal) {
+    (void)get_signal(signal);
+    const auto& stamp = signal_events[signal];
+    const bool now_event = stamp && stamp->first == scheduler.now()
+        && stamp->second == scheduler.delta();
+    return now_event
+        && (!operation.wire->input_offset
+            || sensitivity_range_changed(signal_last_values[signal],
+                get_signal(signal).initial_value,
+                *operation.wire->input_offset, 1U));
+  };
+  std::vector<const VitalWireSource*> changed;
+  for (const auto& wire_source : operation.wire->wire_sources) {
+    if (event(wire_source.shadow)) changed.push_back(&wire_source);
+  }
+  if (changed.empty()) {
     for (const auto& wire_source : operation.wire->wire_sources) {
-      if (event(wire_source.shadow)) changed.push_back(&wire_source);
-    }
-    if (changed.empty()) {
-      for (const auto& wire_source : operation.wire->wire_sources) {
-        changed.push_back(&wire_source);
-      }
-    }
-    values.source_delays.reserve(changed.size());
-    for (const auto* wire_source : changed) {
-      values.source_delays.push_back(wire_source->delays);
+      changed.push_back(&wire_source);
     }
   }
-  execute_vital_delay(process_id, instruction, operation, values);
+  std::vector<std::array<SimulationTick, 6>> delays;
+  delays.reserve(changed.size());
+  for (const auto* wire_source : changed) {
+    delays.push_back(wire_source->delays);
+  }
+  return delays;
+}
+
+VitalDelayStep Interpreter::Impl::evaluate_vital_delay_call(
+    const VitalDelay& operation,
+    VitalDelayState& state,
+    const VitalRegisterReader& read,
+    const SimulationTick now) {
+  if (operation.kind == VitalDelayKind::primitive) {
+    const auto& call = operation.wire->primitive;
+    return step_vital_primitive(
+        call, state.primitive, read_vital_primitive_values(call, read), now);
+  }
+  auto values = read_vital_delay_values(operation, read);
+  if (!operation.wire->wire_sources.empty()) {
+    values.source_delays = vital_wire_source_delays(operation);
+  }
+  return step_vital_delay(operation, state, values, now);
+}
+
+void Interpreter::Impl::apply_vital_delay_step(
+    const ProcessId process,
+    const VitalDelay& operation,
+    const VitalDelayStep& step) {
+  const auto now = scheduler.now();
+  if (report_hook) {
+    if (step.report) {
+      report_hook(
+          process, operation.message, operation.severity,
+          operation.source_location, now, scheduler.delta());
+    }
+    for (const auto& message : step.messages) {
+      report_hook(process, message.text, message.severity,
+          operation.source_location, now, scheduler.delta());
+    }
+  }
+  for (const auto& scheduled : step.waveforms) {
+    std::vector<ProjectedWaveformValue> waveform;
+    waveform.reserve(scheduled.elements.size());
+    for (const auto& [value, delay] : scheduled.elements) {
+      waveform.push_back({vital_scalar(value), delay});
+    }
+    schedule_projected_waveform(
+        process, operation.output, waveform, scheduled.element,
+        scheduled.rejection, scheduled.mode);
+    if (step.to_mirrors) {
+      for (const auto mirror : operation.wire->mirrors) {
+        schedule_projected_waveform(
+            process, mirror, waveform, scheduled.element,
+            scheduled.rejection, scheduled.mode);
+      }
+    }
+  }
+}
+
+void Interpreter::Impl::execute_vital_delay(
+    const ProcessId process,
+    const InstructionIndex instruction,
+    const VitalDelay& operation,
+    const VitalDelayRuntimeValues& values) {
+  auto& state
+      = get_process(process).cold().ensure_vital_state().delay[instruction];
+  apply_vital_delay_step(process, operation,
+      step_vital_delay(operation, state, values, scheduler.now()));
+}
+
+void Interpreter::Impl::execute_vital_delay_operation(
+    const ProcessId process_id,
+    ProcessState& process,
+    const InstructionIndex instruction,
+    const VitalDelay& operation) {
+  auto& state = get_process(process_id).cold().ensure_vital_state()
+                    .delay[instruction];
+  const auto step = evaluate_vital_delay_call(operation, state,
+      [&](const RegisterId id) -> const PackedLogic4& {
+        return get_register(process, id);
+      },
+      scheduler.now());
+  apply_vital_delay_step(process_id, operation, step);
+}
+
+VitalMemoryState declare_vital_memory(
+    const VitalMemoryDeclare& operation,
+    const bool load,
+    const std::string_view text) {
+  auto memory = make_vital_memory(
+      operation.word_count, operation.word_width,
+      operation.subword_width);
+  if (operation.embedded_load) {
+    load_vital_memory_text(
+        memory, operation.embedded_load_text, operation.binary);
+  } else if (load) {
+    load_vital_memory_text(memory, text, operation.binary);
+  }
+  return memory;
+}
+
+VitalMemoryState Interpreter::Impl::make_declared_vital_memory(
+    const ProcessId process,
+    const VitalMemoryDeclare& operation,
+    const std::string& path) {
+  // VitalDeclareMemory (IEEE.VITAL_Memory): an embedded load, else the file
+  // the MemoryLoadFile actual names, read whole within the 1 MiB input
+  // budget (as Interpreter::Impl::execute_container reads it).
+  if (operation.embedded_load || path.empty()) {
+    return declare_vital_memory(operation, false, { });
+  }
+  const auto handle = open_file(process, path, "r");
+  std::string text;
+  try {
+    while (!file_end_of_file(process, handle)) {
+      std::uint32_t count { };
+      auto line = read_file_line(process, handle, count);
+      if (text.size() + line.size() > maximum_memory_file_bytes) {
+        throw std::length_error {
+            "VITAL memory load file exceeds the 1 MiB input budget"
+        };
+      }
+      text += line;
+    }
+    close_file(process, handle);
+  } catch (...) {
+    try {
+      close_file(process, handle);
+    } catch (...) {
+    }
+    throw;
+  }
+  return declare_vital_memory(operation, true, text);
 }
 
 }  // namespace fsim::runtime::simir

@@ -58,14 +58,11 @@ bool Lowerer::is_hir_vhdl_vital_timing_call(
             != semantic::vhdl::StatementKind::procedure_call) {
         return false;
     }
-    const auto& procedure = statement->vhdl->procedure;
-    const auto qualified_name = procedure.text();
-    if (!vital_timing_procedure_name(
-            vital_simple_name(qualified_name))
-        || !has_vital_package_qualification(qualified_name, "vital_timing")) {
-        return false;
-    }
-    return hir_vhdl_vital_intrinsic_visible(procedure, statement->vhdl->scope);
+    const auto* const native = hir_vhdl_vital_native(statement_id);
+    return native != nullptr
+        && native->package_id == semantic::VhdlNativePackage::ieee_vital_timing
+        && vital_timing_procedure_name(
+            semantic::vhdl_native_designator(*native));
 }
 
 bool Lowerer::lower_hir_vhdl_vital_timing_call(
@@ -81,8 +78,8 @@ bool Lowerer::lower_hir_vhdl_vital_timing_call(
     }
     const auto& source = *statement->vhdl;
     const auto statement_span = hir_source_span(source.source);
-    const auto name = vital_simple_name(
-        source.procedure.text());
+    const auto name = semantic::vhdl_native_designator(
+        *hir_vhdl_vital_native(statement_id));
     const bool setup_hold = equal_ignoring_ascii_case(
         name, "vitalsetupholdcheck");
     const bool recovery_removal = equal_ignoring_ascii_case(
@@ -213,10 +210,14 @@ bool Lowerer::lower_hir_vhdl_vital_timing_call(
                 && binding->width == 1U;
         } else if (compatible) {
             const auto subtype = hir_vhdl_expression_subtype(*expression);
-            compatible = subtype
+            const auto* const native = subtype
+                ? hir_vhdl_vital_type_native(*subtype)
+                : nullptr;
+            compatible = native != nullptr
+                && native->package_id
+                    == semantic::VhdlNativePackage::ieee_vital_timing
                 && equal_ignoring_ascii_case(
-                    vital_simple_name(subtype->type_mark.spelling),
-                    type_name);
+                    semantic::vhdl_native_designator(*native), type_name);
         }
         if (!compatible) {
             report("FSIM-ELAB-VITAL-012",
@@ -248,14 +249,14 @@ bool Lowerer::lower_hir_vhdl_vital_timing_call(
         }
         // A signal that a SystemVerilog net carries is stored in the
         // four-state domain; its VHDL type decides (see
-        // vital_standard_logic_type_name).
+        // vital_standard_logic_type).
         const auto declared_type = binding->domain
                 == frontend::ValueDomain::Logic4
             ? hir_vhdl_expression_subtype(*expression)
             : std::nullopt;
         const bool four_state_storage = declared_type
-            && vital_standard_logic_type_name(
-                vital_simple_name(declared_type->type_mark.spelling));
+            && vital_standard_logic_type(
+                hir_vhdl_vital_type_native(*declared_type));
         if (binding->domain != frontend::ValueDomain::Logic9
             && !four_state_storage) {
             report("FSIM-ELAB-VITAL-012",

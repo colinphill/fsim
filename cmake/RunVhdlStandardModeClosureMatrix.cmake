@@ -46,7 +46,7 @@ foreach(FSIM_TRANSCRIPT IN ITEMS
     "FSIM-VHDL-SYNOPSYS-PACKAGES-PASS"
     "engines=interpreter/llvm-o0/llvm-o2 widths=137"
     "nulls=6 directions=ascending/descending"
-    "ambiguity=FSIM-ELAB-VHSYN-001 resources=as6g/delta1000"
+    "ambiguity=FSIM-VHDL-TYPE-001 resources=as6g/delta1000"
     "FSIM-VHDL-OLDER-MODES-PASS revisions=1987/1993/2000/2002"
     "stages=mixed-systemverilog/debug/vhpi/vcd widths=137logic9"
     "directions=ascending/descending resources=as6g/delta1000/vcd64"

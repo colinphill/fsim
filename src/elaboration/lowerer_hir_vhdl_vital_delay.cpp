@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <functional>
 
 namespace fsim::elaboration {
 using namespace runtime::simir;
@@ -11,13 +12,115 @@ using namespace vital_detail;
 
 namespace {
 
-bool is_vital_delay_name(const std::string_view name)
+bool is_vital_delay_name(const semantic::VhdlNativeName name)
 {
-    return equal_ignoring_ascii_case(name, "vitalsignaldelay")
-        || equal_ignoring_ascii_case(name, "vitalwiredelay")
-        || equal_ignoring_ascii_case(name, "vitalpathdelay")
-        || equal_ignoring_ascii_case(name, "vitalpathdelay01")
-        || equal_ignoring_ascii_case(name, "vitalpathdelay01z");
+    using Name = semantic::VhdlNativeName;
+    return name == Name::vitalsignaldelay || name == Name::vitalwiredelay
+        || name == Name::vitalpathdelay || name == Name::vitalpathdelay01
+        || name == Name::vitalpathdelay01z;
+}
+
+// The concurrent logic-primitive procedures of VITAL_Primitives (IEEE
+// 1076.4-2000 13.4), recognised by native identity.
+struct VitalPrimitiveProcedure {
+    enum class Form : std::uint8_t {
+        gate, buffer, inverter, ident, three_state, mux, decoder, resolve
+    };
+    Form form { Form::gate };
+    // One of the vital_primitive_* codes (0 for VitalResolve).
+    std::uint8_t function { };
+    // 2..4 for the scalar gates, 0 for the vector (Data) forms.
+    std::size_t inputs { };
+    // The exact Data width of VitalMUX4/8 and VitalDECODER2/4/8, else 0.
+    std::size_t fixed_data { };
+    bool mux2 { };
+};
+
+std::optional<VitalPrimitiveProcedure> vital_primitive_procedure(
+    const semantic::VhdlNativeName name)
+{
+    using Form = VitalPrimitiveProcedure::Form;
+    using Name = semantic::VhdlNativeName;
+    const auto gate = [](const std::uint8_t function,
+                          const std::size_t inputs) {
+        return VitalPrimitiveProcedure { Form::gate, function, inputs, 0U,
+            false };
+    };
+    switch (name) {
+    case Name::vitaland: return gate(vital_primitive_and, 0U);
+    case Name::vitaland2: return gate(vital_primitive_and, 2U);
+    case Name::vitaland3: return gate(vital_primitive_and, 3U);
+    case Name::vitaland4: return gate(vital_primitive_and, 4U);
+    case Name::vitalor: return gate(vital_primitive_or, 0U);
+    case Name::vitalor2: return gate(vital_primitive_or, 2U);
+    case Name::vitalor3: return gate(vital_primitive_or, 3U);
+    case Name::vitalor4: return gate(vital_primitive_or, 4U);
+    case Name::vitalxor: return gate(vital_primitive_xor, 0U);
+    case Name::vitalxor2: return gate(vital_primitive_xor, 2U);
+    case Name::vitalxor3: return gate(vital_primitive_xor, 3U);
+    case Name::vitalxor4: return gate(vital_primitive_xor, 4U);
+    case Name::vitalnand: return gate(vital_primitive_nand, 0U);
+    case Name::vitalnand2: return gate(vital_primitive_nand, 2U);
+    case Name::vitalnand3: return gate(vital_primitive_nand, 3U);
+    case Name::vitalnand4: return gate(vital_primitive_nand, 4U);
+    case Name::vitalnor: return gate(vital_primitive_nor, 0U);
+    case Name::vitalnor2: return gate(vital_primitive_nor, 2U);
+    case Name::vitalnor3: return gate(vital_primitive_nor, 3U);
+    case Name::vitalnor4: return gate(vital_primitive_nor, 4U);
+    case Name::vitalxnor: return gate(vital_primitive_xnor, 0U);
+    case Name::vitalxnor2: return gate(vital_primitive_xnor, 2U);
+    case Name::vitalxnor3: return gate(vital_primitive_xnor, 3U);
+    case Name::vitalxnor4: return gate(vital_primitive_xnor, 4U);
+    case Name::vitalbuf:
+        return VitalPrimitiveProcedure { Form::buffer, vital_primitive_buf,
+            1U, 0U, false };
+    case Name::vitalinv:
+        return VitalPrimitiveProcedure { Form::inverter, vital_primitive_inv,
+            1U, 0U, false };
+    case Name::vitalident:
+        return VitalPrimitiveProcedure { Form::ident, vital_primitive_ident,
+            1U, 0U, false };
+    case Name::vitalbufif0:
+        return VitalPrimitiveProcedure { Form::three_state,
+            vital_primitive_bufif0, 2U, 0U, false };
+    case Name::vitalbufif1:
+        return VitalPrimitiveProcedure { Form::three_state,
+            vital_primitive_bufif1, 2U, 0U, false };
+    case Name::vitalinvif0:
+        return VitalPrimitiveProcedure { Form::three_state,
+            vital_primitive_invif0, 2U, 0U, false };
+    case Name::vitalinvif1:
+        return VitalPrimitiveProcedure { Form::three_state,
+            vital_primitive_invif1, 2U, 0U, false };
+    case Name::vitalmux2:
+        return VitalPrimitiveProcedure { Form::mux, vital_primitive_mux, 3U,
+            2U, true };
+    case Name::vitalmux4:
+        return VitalPrimitiveProcedure { Form::mux, vital_primitive_mux, 0U,
+            4U, false };
+    case Name::vitalmux8:
+        return VitalPrimitiveProcedure { Form::mux, vital_primitive_mux, 0U,
+            8U, false };
+    case Name::vitalmux:
+        return VitalPrimitiveProcedure { Form::mux, vital_primitive_mux, 0U,
+            0U, false };
+    case Name::vitaldecoder2:
+        return VitalPrimitiveProcedure { Form::decoder,
+            vital_primitive_decoder, 1U, 1U, false };
+    case Name::vitaldecoder4:
+        return VitalPrimitiveProcedure { Form::decoder,
+            vital_primitive_decoder, 0U, 2U, false };
+    case Name::vitaldecoder8:
+        return VitalPrimitiveProcedure { Form::decoder,
+            vital_primitive_decoder, 0U, 3U, false };
+    case Name::vitaldecoder:
+        return VitalPrimitiveProcedure { Form::decoder,
+            vital_primitive_decoder, 0U, 0U, false };
+    case Name::vitalresolve:
+        return VitalPrimitiveProcedure { Form::resolve, 0U, 0U, 0U, false };
+    default:
+        return std::nullopt;
+    }
 }
 
 std::optional<VitalGlitchMode> vital_glitch_mode(
@@ -58,14 +161,15 @@ bool Lowerer::is_hir_vhdl_vital_delay_call(
             != semantic::vhdl::StatementKind::procedure_call) {
         return false;
     }
-    const auto& procedure = statement->vhdl->procedure;
-    const auto qualified_name = procedure.text();
-    const auto simple_name = vital_simple_name(qualified_name);
-    if (!is_vital_delay_name(simple_name)
-        || !has_vital_package_qualification(qualified_name, "vital_timing")) {
-        return false;
+    const auto* const native = hir_vhdl_vital_native(statement_id);
+    if (native != nullptr
+        && native->package_id
+            == semantic::VhdlNativePackage::ieee_vital_primitives) {
+        return vital_primitive_procedure(native->name).has_value();
     }
-    return hir_vhdl_vital_intrinsic_visible(procedure, statement->vhdl->scope);
+    return native != nullptr
+        && native->package_id == semantic::VhdlNativePackage::ieee_vital_timing
+        && is_vital_delay_name(native->name);
 }
 
 bool Lowerer::lower_hir_vhdl_vital_delay_call(
@@ -79,15 +183,28 @@ bool Lowerer::lower_hir_vhdl_vital_delay_call(
     if (!statement || statement->vhdl == nullptr) {
         return false;
     }
+    const auto* const native = hir_vhdl_vital_native(statement_id);
+    if (native == nullptr) {
+        return false;
+    }
+    if (native->package_id
+        == semantic::VhdlNativePackage::ieee_vital_primitives) {
+        return lower_hir_vhdl_vital_primitive_call(statement_id);
+    }
     const auto& source = *statement->vhdl;
     const auto statement_span = hir_source_span(source.source);
-    const auto name = vital_simple_name(source.procedure.text());
-    const bool signal_delay = equal_ignoring_ascii_case(
-        name, "vitalsignaldelay");
-    const bool wire_delay = equal_ignoring_ascii_case(name, "vitalwiredelay");
-    const bool path_single = equal_ignoring_ascii_case(name, "vitalpathdelay");
-    const bool path_01 = equal_ignoring_ascii_case(name, "vitalpathdelay01");
-    const bool path_01z = equal_ignoring_ascii_case(name, "vitalpathdelay01z");
+    const auto native_name = native->name;
+    const auto name = semantic::vhdl_native_designator(*native);
+    const bool signal_delay
+        = native_name == semantic::VhdlNativeName::vitalsignaldelay;
+    const bool wire_delay
+        = native_name == semantic::VhdlNativeName::vitalwiredelay;
+    const bool path_single
+        = native_name == semantic::VhdlNativeName::vitalpathdelay;
+    const bool path_01
+        = native_name == semantic::VhdlNativeName::vitalpathdelay01;
+    const bool path_01z
+        = native_name == semantic::VhdlNativeName::vitalpathdelay01z;
     const bool path_delay = path_single || path_01 || path_01z;
 
     bool valid = true;
@@ -198,8 +315,8 @@ bool Lowerer::lower_hir_vhdl_vital_delay_call(
             ? hir_vhdl_expression_subtype(*expression)
             : std::nullopt;
         const bool four_state_storage = declared_type
-            && vital_standard_logic_type_name(
-                vital_simple_name(declared_type->type_mark.spelling));
+            && vital_standard_logic_type(
+                hir_vhdl_vital_type_native(*declared_type));
         bool selected_element { };
         if (element != nullptr && binding->width > 1U && expression
             && binding->domain == frontend::ValueDomain::Logic9
@@ -516,9 +633,11 @@ bool Lowerer::lower_hir_vhdl_vital_delay_call(
         : std::nullopt;
     if (!glitch || !glitch_binding || !glitch_binding->local
         || !glitch_subtype
-        || !equal_ignoring_ascii_case(
-            vital_simple_name(glitch_subtype->type_mark.spelling),
-            "vitalglitchdatatype")) {
+        || hir_vhdl_vital_type_native(*glitch_subtype) == nullptr
+        || hir_vhdl_vital_type_native(*glitch_subtype)->package_id
+            != semantic::VhdlNativePackage::ieee_vital_timing
+        || hir_vhdl_vital_type_native(*glitch_subtype)->name
+            != semantic::VhdlNativeName::vitalglitchdatatype) {
         report("FSIM-ELAB-VITAL-019",
             "VITAL path GlitchData requires a writable "
             "VitalGlitchDataType variable",
@@ -758,6 +877,576 @@ bool Lowerer::lower_hir_vhdl_vital_delay_call(
     if (valid && output && defaults) {
         process_.operations.emplace_back(std::move(operation));
     }
+    return true;
+}
+
+// The concurrent logic primitives of VITAL_Primitives (IEEE 1076.4-2000
+// 13.4 package body :20869-24409). The call is one VitalDelay operation of
+// kind `primitive` (a VitalPrimitiveCall): the process wakes on the signal
+// actuals (the procedure's WAIT ON, IEEE 1076-2008 11.4), reads the current
+// value of every input element and the delays of its tpd actuals, and the
+// runtime keeps the call's schedules and glitch data (simir_vital.cpp); one
+// operation per call site, O(inputs) per event. The formals are taken by
+// their position in the callee's formal list (resolved_formals), never by
+// spelling. VitalResolve is the zero-delay `q <= resolved(Data)` (body
+// :24397-24407).
+bool Lowerer::lower_hir_vhdl_vital_primitive_call(
+    const semantic::StatementId statement_id)
+{
+    using Form = VitalPrimitiveProcedure::Form;
+    const auto statement = specialized_hir_unit_->find_statement(
+        statement_id);
+    if (!statement || statement->vhdl == nullptr) {
+        return false;
+    }
+    const auto& source = *statement->vhdl;
+    const auto statement_span = hir_source_span(source.source);
+    const auto* const native = hir_vhdl_vital_native(statement_id);
+    if (native == nullptr) {
+        return false;
+    }
+    const auto shape = vital_primitive_procedure(native->name);
+    if (!shape) {
+        return false;
+    }
+    const std::string name { semantic::vhdl_native_designator(*native) };
+    bool valid = true;
+
+    // The actual of each formal, by the formal's position.
+    std::vector<std::optional<semantic::ExpressionId>> actual;
+    {
+        const auto& arguments = source.procedure_arguments;
+        const bool resolved
+            = source.resolved_formals.size() == arguments.size();
+        for (std::size_t index { }; index < arguments.size(); ++index) {
+            std::size_t position { };
+            if (resolved
+                && source.resolved_formals[index]
+                    != semantic::vhdl::no_formal) {
+                position = source.resolved_formals[index];
+            } else if (!arguments[index].formal) {
+                position = index;
+            } else {
+                report("FSIM-ELAB-VITAL-017",
+                    name + " has an actual whose formal is not resolved",
+                    hir_source_span(arguments[index].source));
+                valid = false;
+                continue;
+            }
+            if (position >= actual.size()) {
+                actual.resize(position + 1U);
+            }
+            if (actual[position]) {
+                report("FSIM-ELAB-VITAL-017",
+                    name + " has two actuals for one formal",
+                    hir_source_span(arguments[index].source));
+                valid = false;
+            }
+            actual[position] = arguments[index].actual;
+        }
+    }
+    const auto actual_at = [&](const std::size_t position)
+        -> std::optional<semantic::ExpressionId> {
+        return position < actual.size() ? actual[position] : std::nullopt;
+    };
+    if (!valid) {
+        return true;
+    }
+
+    // A signal actual: a standard-logic signal of `width` elements (zero:
+    // any width of at least one).
+    struct SignalActual {
+        HirRuntimeBinding binding;
+        std::size_t width { };
+    };
+    const auto signal_of = [&](const std::size_t position,
+                               const std::string_view formal,
+                               const std::size_t width)
+        -> std::optional<SignalActual> {
+        const auto expression = actual_at(position);
+        if (!expression) {
+            report("FSIM-ELAB-VITAL-017",
+                name + " requires its '" + std::string { formal }
+                    + "' signal actual",
+                statement_span);
+            valid = false;
+            return std::nullopt;
+        }
+        auto binding = hir_direct_signal_binding(*expression);
+        if (!binding) {
+            const auto declaration = hir_target_declaration(*expression);
+            binding = declaration
+                ? hir_runtime_binding(
+                      *declaration, hir_process_scope_, false)
+                : std::nullopt;
+        }
+        if (!binding || !binding->signal
+            || binding->domain != frontend::ValueDomain::Logic9
+            || binding->width == 0U
+            || (width != 0U && binding->width != width)) {
+            report("FSIM-ELAB-VITAL-019",
+                name + " formal '" + std::string { formal }
+                    + "' requires a standard-logic signal"
+                    + (width == 1U ? " of one element" : "")
+                    + (width > 1U ? " of " + std::to_string(width)
+                              + " elements" : ""),
+                hir_expression_span(*expression, statement_span));
+            valid = false;
+            return std::nullopt;
+        }
+        const auto width_value = binding->width;
+        return SignalActual { std::move(*binding), width_value };
+    };
+
+    if (shape->form == Form::resolve) {
+        const auto output = signal_of(0U, "q", 1U);
+        const auto data = signal_of(1U, "Data", 0U);
+        if (!valid || !output || !data) {
+            return true;
+        }
+        record_implicit_signal_dependency(*data->binding.signal);
+        const auto whole = allocate_register(
+            data->width, frontend::ValueDomain::Logic9);
+        process_.operations.emplace_back(
+            ReadSignal { whole, *data->binding.signal });
+        std::vector<RegisterId> elements;
+        for (std::size_t element { }; element < data->width; ++element) {
+            const auto bit = allocate_register(
+                1U, frontend::ValueDomain::Logic9);
+            process_.operations.emplace_back(Extract { bit, whole,
+                static_cast<std::uint32_t>(data->width - 1U - element), 1U });
+            elements.push_back(bit);
+        }
+        const auto state = [&](const runtime::Logic9 symbol) {
+            PackedLogic4 packed(1U);
+            packed.fill(symbol);
+            return load_constant(packed, frontend::ValueDomain::Logic9);
+        };
+        const auto matches = [&](const RegisterId candidate,
+                                 const runtime::Logic9 expected) {
+            const auto result = allocate_register(
+                1U, frontend::ValueDomain::Boolean);
+            process_.operations.emplace_back(Binary {
+                BinaryOperator::case_equal, result, candidate,
+                state(expected) });
+            return result;
+        };
+        const auto either = [&](const RegisterId left,
+                                const RegisterId right) {
+            const auto result = allocate_register(
+                1U, frontend::ValueDomain::Boolean);
+            process_.operations.emplace_back(
+                Binary { BinaryOperator::bit_or, result, left, right });
+            return result;
+        };
+        const auto both = [&](const RegisterId left, const RegisterId right) {
+            const auto result = allocate_register(
+                1U, frontend::ValueDomain::Boolean);
+            process_.operations.emplace_back(
+                Binary { BinaryOperator::bit_and, result, left, right });
+            return result;
+        };
+        const auto choose = [&](const RegisterId condition,
+                                const RegisterId when_true,
+                                const RegisterId when_false) {
+            const auto result = allocate_register(
+                1U, frontend::ValueDomain::Logic9);
+            process_.operations.emplace_back(ConditionalSelect {
+                result, condition, when_true, when_false });
+            return result;
+        };
+        // resolved(uData) (:24397-24407): the std_logic resolution of all
+        // elements; a single element is its own resolution.
+        const auto resolve = [&](const RegisterId left,
+                                 const RegisterId right) {
+            const auto any = [&](const runtime::Logic9 symbol) {
+                return either(matches(left, symbol), matches(right, symbol));
+            };
+            const auto weak_equal = allocate_register(
+                1U, frontend::ValueDomain::Boolean);
+            process_.operations.emplace_back(Binary {
+                BinaryOperator::case_equal, weak_equal, left, right });
+            const auto weak = choose(weak_equal, left,
+                state(runtime::Logic9::w));
+            const auto strong0 = any(runtime::Logic9::zero);
+            const auto strong1 = any(runtime::Logic9::one);
+            auto result = choose(strong0, state(runtime::Logic9::zero),
+                choose(strong1, state(runtime::Logic9::one), weak));
+            result = choose(both(strong0, strong1),
+                state(runtime::Logic9::x), result);
+            result = choose(matches(right, runtime::Logic9::z), left, result);
+            result = choose(matches(left, runtime::Logic9::z), right, result);
+            result = choose(either(any(runtime::Logic9::x),
+                                any(runtime::Logic9::dont_care)),
+                state(runtime::Logic9::x), result);
+            return choose(any(runtime::Logic9::u),
+                state(runtime::Logic9::u), result);
+        };
+        auto value = elements.front();
+        for (std::size_t index { 1U }; index < elements.size(); ++index) {
+            value = resolve(value, elements[index]);
+        }
+        process_.operations.emplace_back(
+            WriteUpdate { *output->binding.signal, value });
+        return true;
+    }
+
+    // The layout of the formals (declarations, vital_primitives.vhdl).
+    VitalPrimitiveCall call;
+    call.function = shape->function;
+    std::size_t output_position { };
+    std::vector<SignalActual> input_signals;
+    // Each input signal formal: its position, the delay formal and the
+    // delay type (2 values: VitalDelayType01; 6: VitalDelayType01Z); the
+    // delay of an array formal is an array of the pairs, one per element.
+    struct InputFormal {
+        std::size_t position { };
+        std::string_view name;
+        std::size_t width { };
+        std::size_t delay_position { };
+        std::string_view delay_name;
+        std::size_t delay_slots { 2U };
+        bool vector { };
+        bool selector { };
+    };
+    std::vector<InputFormal> formals;
+    std::size_t map_position { };
+    bool z_map { };
+    static constexpr std::array<std::string_view, 4U> scalar_names {
+        "a", "b", "c", "d" };
+    static constexpr std::array<std::string_view, 4U> scalar_delays {
+        "tpd_a_q", "tpd_b_q", "tpd_c_q", "tpd_d_q" };
+    std::size_t output_width { 1U };
+    // The widths of the vector formals are the actuals' widths.
+    const auto vector_width = [&](const std::size_t position,
+                                  const std::string_view formal,
+                                  const std::size_t required)
+        -> std::optional<std::size_t> {
+        const auto signal = signal_of(position, formal, required);
+        if (!signal) {
+            return std::nullopt;
+        }
+        return signal->width;
+    };
+    switch (shape->form) {
+    case Form::gate:
+        if (shape->inputs != 0U) {
+            for (std::size_t index { }; index < shape->inputs; ++index) {
+                formals.push_back({ 1U + index, scalar_names[index], 1U,
+                    1U + shape->inputs + index, scalar_delays[index], 2U,
+                    false, false });
+            }
+            map_position = 1U + 2U * shape->inputs;
+        } else {
+            const auto width = vector_width(1U, "Data", 0U);
+            if (!width) {
+                return true;
+            }
+            const bool parity = shape->function == vital_primitive_xor
+                || shape->function == vital_primitive_xnor;
+            // With every delay zero the body's simple model applies (:21038-
+            // :21075, AllZeroDelay: q <= VitalXOR(Data, ResultMap)), which
+            // has no minimum length; only the delay selection with a
+            // non-zero delay recurses on Leng-1 down from Leng with its
+            // base case at Leng = 2 (VitalXOR :13581-13595), so fewer than
+            // two elements never reach it. The delays are zero when the
+            // actual is statically all zero.
+            if (parity && *width < 2U) {
+                const std::function<bool(semantic::ExpressionId, unsigned)>
+                    all_zero = [&](const semantic::ExpressionId delay,
+                                   const unsigned depth) {
+                        if (depth > 8U) {
+                            return false;
+                        }
+                        const auto expression
+                            = specialized_hir_unit_->find_expression(delay);
+                        if (!expression || expression->vhdl == nullptr) {
+                            return false;
+                        }
+                        if (expression->vhdl->kind
+                            == semantic::vhdl::ExpressionKind::aggregate) {
+                            return !expression->vhdl->operands.empty()
+                                && std::ranges::all_of(
+                                    expression->vhdl->operands,
+                                    [&](const semantic::ExpressionId part) {
+                                        return all_zero(part, depth + 1U);
+                                    });
+                        }
+                        if (const auto value = hir_constant_integer(delay)) {
+                            return *value == 0;
+                        }
+                        // A constant name (VitalZeroDelay01): its initializer.
+                        const auto declaration_id
+                            = hir_referenced_declaration(delay);
+                        const auto declaration = declaration_id
+                            ? specialized_hir_unit_->find_declaration(
+                                *declaration_id)
+                            : std::nullopt;
+                        return declaration && declaration->vhdl != nullptr
+                            && declaration->vhdl->object_class
+                                == semantic::vhdl::ObjectClass::constant
+                            && declaration->vhdl->initializer
+                            && all_zero(
+                                *declaration->vhdl->initializer, depth + 1U);
+                    };
+                const auto delay_actual = actual_at(2U);
+                if (!delay_actual || !all_zero(*delay_actual, 0U)) {
+                    report("FSIM-ELAB-VITAL-007",
+                        name + " requires a Data vector of at least two "
+                            "elements unless every delay is zero (the "
+                            "body's delay selection has no smaller case)",
+                        statement_span);
+                    return true;
+                }
+            }
+            formals.push_back({ 1U, "Data", *width, 2U, "tpd_data_q", 2U,
+                true, false });
+            call.vector_form = 1U;
+            map_position = 3U;
+        }
+        break;
+    case Form::buffer:
+    case Form::inverter:
+        formals.push_back({ 1U, "a", 1U, 2U, "tpd_a_q", 2U, false, false });
+        map_position = 3U;
+        break;
+    case Form::ident:
+        formals.push_back({ 1U, "a", 1U, 2U, "tpd_a_q", 6U, false, false });
+        map_position = 3U;
+        z_map = true;
+        break;
+    case Form::three_state:
+        formals.push_back({ 1U, "Data", 1U, 3U, "tpd_data_q", 2U, false,
+            false });
+        formals.push_back({ 2U, "Enable", 1U, 4U, "tpd_enable_q", 6U, false,
+            false });
+        map_position = 5U;
+        z_map = true;
+        break;
+    case Form::mux:
+        if (shape->mux2) {
+            formals.push_back({ 1U, "d1", 1U, 4U, "tpd_d1_q", 2U, false,
+                false });
+            formals.push_back({ 2U, "d0", 1U, 5U, "tpd_d0_q", 2U, false,
+                false });
+            formals.push_back({ 3U, "dSel", 1U, 6U, "tpd_dsel_q", 2U, false,
+                true });
+            call.data_count = 2U;
+            call.select_count = 1U;
+            map_position = 7U;
+        } else {
+            const auto data_width = vector_width(1U, "Data", shape->fixed_data);
+            const auto select_width = vector_width(2U, "dSel",
+                shape->fixed_data == 4U ? 2U : shape->fixed_data == 8U ? 3U
+                                                                       : 0U);
+            if (!data_width || !select_width) {
+                return true;
+            }
+            // 2**select elements are addressed; a select of more than 16
+            // elements cannot be a design-sized mux.
+            if (*select_width > 16U) {
+                report("FSIM-ELAB-VITAL-007",
+                    name + " supports at most 16 select elements (2**16 "
+                        "data elements)",
+                    statement_span);
+                return true;
+            }
+            formals.push_back({ 1U, "Data", *data_width, 3U, "tpd_data_q",
+                2U, true, false });
+            formals.push_back({ 2U, "dSel", *select_width, 4U, "tpd_dsel_q",
+                2U, true, true });
+            call.data_count = static_cast<std::uint32_t>(*data_width);
+            call.select_count = static_cast<std::uint32_t>(*select_width);
+            map_position = 5U;
+        }
+        break;
+    case Form::decoder: {
+        std::optional<std::size_t> data_width { 1U };
+        if (shape->inputs == 0U) {
+            data_width = vector_width(1U, "Data",
+                shape->fixed_data);
+            // A vector Data (VitalDECODER/4/8): the run time tells it from
+            // the scalar-Data VitalDECODER2, whose Enable schedule starts
+            // at DefSchedType (IEEE 1076.4-2000 13.4).
+            call.vector_form = 1U;
+        } else {
+            data_width = vector_width(1U, "Data", 1U);
+        }
+        if (!data_width) {
+            return true;
+        }
+        // The decoder has 2**Data'LENGTH outputs; the limit keeps the
+        // per-event work and the output signal within design size.
+        constexpr std::size_t decoder_width_limit = 16U;
+        if (*data_width > decoder_width_limit) {
+            report("FSIM-ELAB-VITAL-007",
+                name + " supports at most " + std::to_string(decoder_width_limit)
+                    + " Data elements (2**" + std::to_string(decoder_width_limit)
+                    + " outputs)",
+                statement_span);
+            return true;
+        }
+        formals.push_back({ 1U, "Data", *data_width, 3U, "tpd_data_q", 2U,
+            shape->inputs == 0U, false });
+        formals.push_back({ 2U, "Enable", 1U, 4U, "tpd_enable_q", 2U, false,
+            false });
+        call.data_count = static_cast<std::uint32_t>(*data_width);
+        output_width = std::size_t { 1U } << *data_width;
+        call.output_count = static_cast<std::uint32_t>(output_width);
+        map_position = 5U;
+        break;
+    }
+    case Form::resolve:
+        break;
+    }
+    if (!valid) {
+        return true;
+    }
+    const auto output = signal_of(output_position, "q", output_width);
+    if (!output) {
+        return true;
+    }
+    for (const auto& formal : formals) {
+        const auto signal = signal_of(formal.position, formal.name,
+            formal.width);
+        if (!signal) {
+            return true;
+        }
+        input_signals.push_back(*signal);
+    }
+
+    // The operation, which sets up each input element and its delays.
+    // Elements are listed in the textual order of the formals (left to
+    // right), and every vector formal is read whole then split.
+    const auto zero = load_constant(
+        unsigned_value(0U, 64U), frontend::ValueDomain::Integer);
+    for (std::size_t index { }; index < formals.size(); ++index) {
+        const auto& formal = formals[index];
+        const auto& signal = input_signals[index];
+        record_implicit_signal_dependency(*signal.binding.signal);
+        const auto whole = allocate_register(
+            signal.width, frontend::ValueDomain::Logic9);
+        process_.operations.emplace_back(
+            ReadSignal { whole, *signal.binding.signal });
+        // The delay actual: absent is the default (VitalDefDelay01[Z],
+        // all zero); the array form of a vector formal has one pair per
+        // element, and it is required (no default).
+        const auto delay_expression = actual_at(formal.delay_position);
+        const auto slots = formal.delay_slots;
+        const auto elements = formal.width;
+        std::optional<RegisterId> delays;
+        std::array<RegisterId, 6> literal_delays { };
+        bool literal_pair { };
+        if (delay_expression && elements == 1U && slots == 2U) {
+            // A delay pair written as an aggregate (rise, fall).
+            const auto aggregate = specialized_hir_unit_->find_expression(
+                *delay_expression);
+            if (aggregate && aggregate->vhdl != nullptr
+                && aggregate->vhdl->kind
+                    == semantic::vhdl::ExpressionKind::aggregate
+                && aggregate->vhdl->operands.size() == 2U
+                && aggregate->vhdl->associations.size() == 2U
+                && std::ranges::all_of(aggregate->vhdl->associations,
+                    &semantic::vhdl::AggregateAssociation::positional)) {
+                // Positional only (rise, fall): an aggregate with choices
+                // lowers through the general expression path below, by
+                // choice.
+                for (std::size_t edge { }; edge < 2U; ++edge) {
+                    const auto value = lower_hir_expression(
+                        aggregate->vhdl->operands[edge], 64U);
+                    if (!value) {
+                        report("FSIM-ELAB-VITAL-020",
+                            name + " has an incompatible delay value",
+                            hir_expression_span(
+                                aggregate->vhdl->operands[edge],
+                                statement_span));
+                        return true;
+                    }
+                    literal_delays[edge] = register_width(*value) == 64U
+                        ? *value : resize_register(*value, 64U, false);
+                }
+                literal_pair = true;
+            }
+        }
+        if (delay_expression && !literal_pair) {
+            const auto expected = elements * slots * 64U;
+            delays = lower_hir_expression(*delay_expression, expected);
+            if (!delays || register_width(*delays) != expected) {
+                report("FSIM-ELAB-VITAL-020",
+                    name + " formal '" + std::string { formal.delay_name }
+                        + "' requires " + std::to_string(elements)
+                        + (slots == 2U ? " VitalDelayType01 value(s)"
+                                       : " VitalDelayType01Z value(s)"),
+                    hir_expression_span(*delay_expression, statement_span));
+                return true;
+            }
+        } else if (formal.vector) {
+            report("FSIM-ELAB-VITAL-017",
+                name + " requires its '" + std::string { formal.delay_name }
+                    + "' actual",
+                statement_span);
+            return true;
+        }
+        for (std::size_t element { }; element < elements; ++element) {
+            VitalPrimitiveInput input;
+            input.value = allocate_register(
+                1U, frontend::ValueDomain::Logic9);
+            process_.operations.emplace_back(Extract { input.value, whole,
+                static_cast<std::uint32_t>(elements - 1U - element), 1U });
+            input.delay_count = static_cast<std::uint8_t>(slots);
+            input.from_unknown = formal.vector ? 1U : 0U;
+            for (std::size_t slot { }; slot < slots; ++slot) {
+                if (literal_pair) {
+                    input.delays[slot] = literal_delays[slot];
+                    continue;
+                }
+                if (!delays) {
+                    input.delays[slot] = zero;
+                    continue;
+                }
+                const auto time = allocate_register(
+                    64U, frontend::ValueDomain::Integer);
+                process_.operations.emplace_back(Extract { time, *delays,
+                    static_cast<std::uint32_t>(
+                        (elements - 1U - element) * slots * 64U
+                        + (slots - 1U - slot) * 64U),
+                    64U });
+                input.delays[slot] = time;
+            }
+            call.inputs.push_back(input);
+        }
+    }
+    // The result map: VitalResultMapType (UX01) or VitalResultZMapType
+    // (UX01Z); absent is the identity (VitalDefaultResultMap).
+    const std::size_t map_size = z_map ? 5U : 4U;
+    call.result_map_size = static_cast<std::uint8_t>(map_size);
+    if (const auto map = actual_at(map_position)) {
+        const auto packed = lower_hir_expression(*map, map_size);
+        if (!packed
+            || register_domain(*packed) != frontend::ValueDomain::Logic9
+            || register_width(*packed) != map_size) {
+            report("FSIM-ELAB-VITAL-005",
+                name + " requires its exact VITAL result-map type",
+                hir_expression_span(*map, statement_span));
+            return true;
+        }
+        call.result_map = *packed;
+    } else {
+        call.result_map = load_constant(
+            runtime::PackedLogic4::from_logic9_msb_string(
+                z_map ? "UX01Z" : "UX01"),
+            frontend::ValueDomain::Logic9);
+    }
+
+    VitalDelay operation;
+    operation.kind = VitalDelayKind::primitive;
+    operation.shape = VitalDelayShape::delay01;
+    operation.output = *output->binding.signal;
+    operation.severity = AssertionSeverity::warning;
+    operation.source_location = runtime_source_location(statement_span);
+    operation.message = name;
+    operation.wire.edit().primitive = std::move(call);
+    process_.operations.emplace_back(std::move(operation));
     return true;
 }
 

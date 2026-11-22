@@ -23,6 +23,7 @@
 #include <iterator>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -607,6 +608,66 @@ bool SystemVerilogHirBuilder::owner_matches(
             && owner[owner.size() - selected.size() - 1U] == ':');
 }
 
+namespace {
+
+// BD2 E2 shadow helpers (verify only): the 2ca63ec8 specialization walks.
+[[nodiscard]] const frontend::SystemVerilogClassSpecialization*
+old_base_specialization(
+    const std::span<const frontend::SystemVerilogClassSpecialization> all,
+    const std::string_view base_identity)
+{
+    const auto base = std::ranges::find(all, base_identity,
+        &frontend::SystemVerilogClassSpecialization::specialization_identity);
+    return base == all.end() ? nullptr : &*base;
+}
+
+[[nodiscard]] bool old_specializes_or_derives(
+    const std::span<const frontend::SystemVerilogClassSpecialization> all,
+    const frontend::SystemVerilogClassSpecialization& specialization,
+    const std::string_view declaration_identity)
+{
+    const auto* current = &specialization;
+    while (current != nullptr) {
+        if (current->declaration_identity == declaration_identity)
+            return true;
+        if (current->base_specialization_identity.empty())
+            return false;
+        current = old_base_specialization(
+            all, current->base_specialization_identity);
+    }
+    return false;
+}
+
+// The specializations (positions, in order) deriving from the declaration,
+// compared with the list the index answered (null = no entry).
+void shadow_check_deriving(
+    const std::span<const frontend::SystemVerilogClassSpecialization> all,
+    const std::string_view declaration_identity,
+    const std::vector<std::size_t>* indexed, const char* site)
+{
+    // The index is fixed once built, so each (specializations, identity) is
+    // checked once.
+    static thread_local std::set<
+        std::tuple<const void*, std::size_t, std::string>> checked;
+    if (!checked.emplace(all.data(), all.size(),
+                 std::string { declaration_identity }).second) {
+        return;
+    }
+    std::vector<std::size_t> old_positions;
+    for (std::size_t position = 0; position < all.size(); ++position) {
+        if (old_specializes_or_derives(
+                all, all[position], declaration_identity)) {
+            old_positions.push_back(position);
+        }
+    }
+    static const std::vector<std::size_t> none;
+    if (old_positions != (indexed == nullptr ? none : *indexed)) {
+        semantic::detail::lookup_shadow_mismatch(site);
+    }
+}
+
+} // namespace
+
 void SystemVerilogHirBuilder::build_specialization_index() const
 {
     auto& index = specializations_;
@@ -666,21 +727,33 @@ bool SystemVerilogHirBuilder::specializes_or_derives(
     const frontend::SystemVerilogClassSpecialization& specialization,
     const std::string_view declaration_identity) const
 {
-    const auto* current = &specialization;
-    build_specialization_index();
-    // BD2 E1 R2: the first specialization of an identity, from the index.
-    while (current != nullptr) {
-        if (current->declaration_identity == declaration_identity)
-            return true;
-        if (current->base_specialization_identity.empty())
-            return false;
-        const auto base = specializations_.by_identity.find(
-            current->base_specialization_identity);
-        current = base == specializations_.by_identity.end()
-            ? nullptr
-            : &class_specializations_[base->second];
+    const auto indexed = [&]() -> bool {
+        const auto* current = &specialization;
+        build_specialization_index();
+        // BD2 E1 R2: the first specialization of an identity, from the index.
+        while (current != nullptr) {
+            if (current->declaration_identity == declaration_identity)
+                return true;
+            if (current->base_specialization_identity.empty())
+                return false;
+            const auto base = specializations_.by_identity.find(
+                current->base_specialization_identity);
+            current = base == specializations_.by_identity.end()
+                ? nullptr
+                : &class_specializations_[base->second];
+        }
+        return false;
+    };
+    const bool result = indexed();
+    if (semantic::detail::verify_lookup_shadow()
+        && old_specializes_or_derives(
+               class_specializations_, specialization, declaration_identity)
+            != result) {
+        semantic::detail::lookup_shadow_mismatch(
+            "application_systemverilog_class_hir.cpp:specializes_or_derives: "
+            "base specialization walk");
     }
-    return false;
+    return result;
 }
 
 std::vector<std::string_view> SystemVerilogHirBuilder::visible_property_owners(
@@ -705,11 +778,20 @@ std::vector<std::string_view> SystemVerilogHirBuilder::visible_property_owners(
             break;
         }
         build_specialization_index();
+        const auto* const stepped_from = current;
         const auto base = specializations_.by_identity.find(
             current->base_specialization_identity);
         current = base == specializations_.by_identity.end()
             ? nullptr
             : &class_specializations_[base->second];
+        if (semantic::detail::verify_lookup_shadow()
+            && current
+                != old_base_specialization(class_specializations_,
+                    stepped_from->base_specialization_identity)) {
+            semantic::detail::lookup_shadow_mismatch(
+                "application_systemverilog_class_hir.cpp:"
+                "visible_property_owners: base specialization by identity");
+        }
     }
     return owners;
 }
@@ -921,6 +1003,34 @@ SystemVerilogHirBuilder::dotted_property_binding(
             && declared->second.first == 1U) {
             next = &class_specializations_[declared->second.second];
         }
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
+            const frontend::SystemVerilogClassSpecialization* old_next
+                = nullptr;
+            std::size_t old_matches { };
+            for (const auto& candidate : class_specializations_) {
+                if (candidate.specialization_identity
+                    == type.systemverilog_class_name) {
+                    old_next = &candidate;
+                    old_matches = 1U;
+                    break;
+                }
+                if (candidate.declaration_identity
+                    == type.systemverilog_class_declaration) {
+                    old_next = &candidate;
+                    ++old_matches;
+                }
+            }
+            if (old_next == nullptr || old_matches != 1U) {
+                old_next = nullptr;
+            }
+            if (old_next != next) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "application_systemverilog_class_hir.cpp:"
+                    "dotted_property_binding: specialization of the class "
+                    "type");
+            }
+        }
         if (next == nullptr) {
             return std::nullopt;
         }
@@ -1075,6 +1185,23 @@ SystemVerilogHirBuilder::state_variable_binding(
         owner_units.erase(std::unique(owner_units.begin(), owner_units.end()),
             owner_units.end());
     }
+    if (semantic::detail::verify_lookup_shadow()) {
+        // BD2 E2 shadow (verify only): the 2ca63ec8 scan of every unit.
+        std::vector<std::size_t> old_units;
+        for (std::size_t position = 0; position < hir_.units().size();
+            ++position) {
+            if (declaration.canonical_identity.find(
+                    "::" + hir_.units()[position].name + "::")
+                != std::string::npos) {
+                old_units.push_back(position);
+            }
+        }
+        if (old_units != owner_units) {
+            semantic::detail::lookup_shadow_mismatch(
+                "application_systemverilog_class_hir.cpp:"
+                "state_variable_binding: units named in the class identity");
+        }
+    }
     for (const auto unit_position : owner_units) {
         const auto& unit = hir_.units()[unit_position];
         for (const auto id : unit.declarations) {
@@ -1148,6 +1275,18 @@ void SystemVerilogHirBuilder::resolve_constraint_expression(
             0, expression.text.size() - 5U);
         // BD2 E1 R2: only the specializations deriving from the class.
         build_specialization_index();
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 filter of every
+            // specialization by specializes_or_derives.
+            const auto shadow_found = specializations_.deriving.find(
+                declaration.canonical_identity);
+            shadow_check_deriving(class_specializations_,
+                declaration.canonical_identity,
+                shadow_found == specializations_.deriving.end()
+                    ? nullptr
+                    : &shadow_found->second,
+                "application_systemverilog_class_hir.cpp:resolve_constraint_expression: specializations deriving from the class (container size)");
+        }
         bool container = false;
         if (const auto deriving = specializations_.deriving.find(
                 declaration.canonical_identity);
@@ -1199,6 +1338,15 @@ void SystemVerilogHirBuilder::resolve_constraint_expression(
                 ? hir_.units().end()
                 : hir_.units().begin()
                     + static_cast<std::ptrdiff_t>(unit_position);
+            if (semantic::detail::verify_lookup_shadow()) {
+                // BD2 E2 shadow (verify only): the 2ca63ec8 find.
+                if (std::ranges::find(hir_.units(), unit_id, &sv::Unit::id)
+                    != unit) {
+                    semantic::detail::lookup_shadow_mismatch(
+                        "application_systemverilog_class_hir.cpp:"
+                        "resolve_constraint_expression: HIR unit by id");
+                }
+            }
             const auto target_symbol = support::systemverilog_symbol(target);
             if (found == nullptr && unit != hir_.units().end()) {
                 for (const auto& imported : unit->imports) {
@@ -1210,6 +1358,26 @@ void SystemVerilogHirBuilder::resolve_constraint_expression(
                     // The first package whose interned name is the import's.
                     const auto packages = model_symbols_.hir_packages_named(
                         imported.package.symbol);
+                    if (semantic::detail::verify_lookup_shadow()) {
+                        // BD2 E2 shadow (verify only): the 2ca63ec8 find_if.
+                        const auto old_package = std::ranges::find_if(
+                            hir_.units(), [&](const sv::Unit& candidate) {
+                                return candidate.kind == sv::UnitKind::package
+                                    && scope_symbols_.unit_symbol(candidate)
+                                    == imported.package.symbol;
+                            });
+                        if ((old_package == hir_.units().end())
+                                != packages.empty()
+                            || (!packages.empty()
+                                && static_cast<std::size_t>(std::distance(
+                                       hir_.units().begin(), old_package))
+                                    != packages.front())) {
+                            semantic::detail::lookup_shadow_mismatch(
+                                "application_systemverilog_class_hir.cpp:"
+                                "resolve_constraint_expression: package by "
+                                "name");
+                        }
+                    }
                     if (packages.empty()) {
                         continue;
                     }
@@ -1268,6 +1436,18 @@ void SystemVerilogHirBuilder::resolve_constraint_expression(
         const auto root = path.substr(0U, dot);
         const frontend::Type* root_type = nullptr;
         build_specialization_index();
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 filter of every
+            // specialization by specializes_or_derives.
+            const auto shadow_found = specializations_.deriving.find(
+                declaration.canonical_identity);
+            shadow_check_deriving(class_specializations_,
+                declaration.canonical_identity,
+                shadow_found == specializations_.deriving.end()
+                    ? nullptr
+                    : &shadow_found->second,
+                "application_systemverilog_class_hir.cpp:resolve_constraint_expression: specializations deriving from the class (root property)");
+        }
         if (const auto deriving = specializations_.deriving.find(
                 declaration.canonical_identity);
             deriving != specializations_.deriving.end()) {
@@ -1380,6 +1560,18 @@ void SystemVerilogHirBuilder::resolve_constraint_expression(
     build_specialization_index();
     const auto deriving_found
         = specializations_.deriving.find(declaration.canonical_identity);
+    if (semantic::detail::verify_lookup_shadow()) {
+        // BD2 E2 shadow (verify only): the 2ca63ec8 filter of every
+        // specialization by specializes_or_derives.
+        shadow_check_deriving(class_specializations_,
+            declaration.canonical_identity,
+            deriving_found == specializations_.deriving.end()
+                ? nullptr
+                : &deriving_found->second,
+            "application_systemverilog_class_hir.cpp:"
+            "resolve_constraint_expression: specializations deriving from "
+            "the class (bindings)");
+    }
     static const std::vector<std::size_t> no_specializations;
     for (const auto specialization_position :
         deriving_found == specializations_.deriving.end()
@@ -1568,9 +1760,30 @@ semantic::ScopeId SystemVerilogHirBuilder::ensure_compilation_unit(
         ? canonical_parent
         : canonical_parent.substr(separator + 2U);
     // BD2 E1 R2: the first compilation unit of (library, name), indexed.
-    if (const auto existing
+    const auto existing
         = model_symbols_.hir_compilation_unit_position(library, name);
-        existing != SystemVerilogModelSymbols::npos)
+    if (semantic::detail::verify_lookup_shadow()) {
+        // BD2 E2 shadow (verify only): the 2ca63ec8 find_if.
+        const auto old_existing = std::ranges::find_if(
+            hir_.units(), [&](const sv::Unit& unit) {
+                const auto unit_library = unit.library.empty()
+                    ? std::string_view { "work" }
+                    : std::string_view { unit.library };
+                return unit.kind == sv::UnitKind::compilation_unit
+                    && unit_library == library && unit.name == name;
+            });
+        const auto old_position = old_existing == hir_.units().end()
+            ? SystemVerilogModelSymbols::npos
+            : static_cast<std::size_t>(
+                std::distance(hir_.units().begin(), old_existing));
+        if (old_position != existing) {
+            semantic::detail::lookup_shadow_mismatch(
+                "application_systemverilog_class_hir.cpp:"
+                "ensure_compilation_unit: compilation unit by library and "
+                "name");
+        }
+    }
+    if (existing != SystemVerilogModelSymbols::npos)
         return hir_.units()[existing].scope;
     if (!name.starts_with("$unit")) {
         throw std::logic_error {
@@ -1632,6 +1845,21 @@ semantic::ScopeId SystemVerilogHirBuilder::class_parent_scope(
         ? hir_.units().end()
         : hir_.units().begin()
             + static_cast<std::ptrdiff_t>(enclosing_position);
+    if (semantic::detail::verify_lookup_shadow()) {
+        // BD2 E2 shadow (verify only): the 2ca63ec8 find_if.
+        const auto old_unit = std::ranges::find_if(
+            hir_.units(), [&](const sv::Unit& unit) {
+                const auto library = unit.library.empty()
+                    ? std::string_view { "work" }
+                    : std::string_view { unit.library };
+                return parent == std::string { library } + "::" + unit.name;
+            });
+        if (old_unit != enclosing_unit) {
+            semantic::detail::lookup_shadow_mismatch(
+                "application_systemverilog_class_hir.cpp:"
+                "class_parent_scope: unit by qualified name");
+        }
+    }
     // A $unit class sees the packages imported where it is declared,
     // among them the one holding the compilation unit's own declarations
     // (IEEE 1800-2023 3.12.1, 26.3), so the names its members use select
@@ -1669,9 +1897,25 @@ semantic::ScopeId SystemVerilogHirBuilder::class_parent_scope(
         if (enclosing_unit->kind == sv::UnitKind::compilation_unit) {
             // The first unit with the id (unit ids are unique: the unit
             // itself).
-            if (const auto same = model_symbols_.hir_unit_position(
-                    enclosing_unit->id);
-                same != SystemVerilogModelSymbols::npos) {
+            const auto same
+                = model_symbols_.hir_unit_position(enclosing_unit->id);
+            if (semantic::detail::verify_lookup_shadow()) {
+                // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
+                std::size_t old_same = SystemVerilogModelSymbols::npos;
+                for (std::size_t position = 0;
+                    position < hir_.units().size(); ++position) {
+                    if (hir_.units()[position].id == enclosing_unit->id) {
+                        old_same = position;
+                        break;
+                    }
+                }
+                if (old_same != same) {
+                    semantic::detail::lookup_shadow_mismatch(
+                        "application_systemverilog_class_hir.cpp:"
+                        "class_parent_scope: compilation unit by id");
+                }
+            }
+            if (same != SystemVerilogModelSymbols::npos) {
                 auto& unit = hir_.mutable_units()[same];
                 add_compilation_unit_imports(unit);
                 return unit.scope;
@@ -1695,6 +1939,31 @@ semantic::ScopeId SystemVerilogHirBuilder::class_parent_scope(
         model_symbols_.hir_units_of_scope(scope).begin(),
         model_symbols_.hir_units_of_scope(scope).end()
     };
+    if (semantic::detail::verify_lookup_shadow()) {
+        // BD2 E2 shadow (verify only): the 2ca63ec8 loop over every unit
+        // (the compilation units of this scope, in table order).
+        std::vector<std::size_t> old_positions;
+        for (std::size_t position = 0; position < hir_.units().size();
+            ++position) {
+            if (hir_.units()[position].scope == scope
+                && hir_.units()[position].kind
+                    == sv::UnitKind::compilation_unit) {
+                old_positions.push_back(position);
+            }
+        }
+        std::vector<std::size_t> new_positions;
+        for (const auto position : scope_units) {
+            if (hir_.units()[position].kind
+                == sv::UnitKind::compilation_unit) {
+                new_positions.push_back(position);
+            }
+        }
+        if (old_positions != new_positions) {
+            semantic::detail::lookup_shadow_mismatch(
+                "application_systemverilog_class_hir.cpp:"
+                "class_parent_scope: compilation units of the scope");
+        }
+    }
     for (const auto position : scope_units) {
         auto& unit = hir_.mutable_units()[position];
         if (unit.kind == sv::UnitKind::compilation_unit) {
@@ -1721,9 +1990,24 @@ std::string SystemVerilogHirBuilder::class_identity(
         return input.canonical_identity;
     // BD2 E1 R2: the first class_scopes_ entry (in key order) whose scope
     // is the parent: the smallest identity recorded for it.
-    if (const auto enclosing_class
+    const auto enclosing_class
         = class_identity_by_scope_.find(parent_scope.value());
-        enclosing_class != class_identity_by_scope_.end()) {
+    if (semantic::detail::verify_lookup_shadow()) {
+        // BD2 E2 shadow (verify only): the 2ca63ec8 find_if.
+        const auto old_class = std::ranges::find_if(
+            class_scopes_, [&](const auto& item) {
+                return item.second == parent_scope;
+            });
+        if ((old_class == class_scopes_.end())
+                != (enclosing_class == class_identity_by_scope_.end())
+            || (old_class != class_scopes_.end()
+                && old_class->first != enclosing_class->second)) {
+            semantic::detail::lookup_shadow_mismatch(
+                "application_systemverilog_class_hir.cpp:class_identity: "
+                "enclosing class of the scope");
+        }
+    }
+    if (enclosing_class != class_identity_by_scope_.end()) {
         return enclosing_class->second + "::" + input.name;
     }
     const auto unit_id = scope_unit(parent_scope);
@@ -1808,6 +2092,20 @@ void SystemVerilogHirBuilder::add_class(
     // BD2 E1 R2: the first class declared in the parent scope, indexed.
     const auto enclosing_class_position
         = model_symbols_.hir_class_by_scope(parent_scope);
+    if (semantic::detail::verify_lookup_shadow()) {
+        // BD2 E2 shadow (verify only): the 2ca63ec8 find.
+        const auto old_class = std::ranges::find(
+            hir_.classes(), parent_scope, &sv::ClassDeclaration::scope);
+        const auto old_position = old_class == hir_.classes().end()
+            ? SystemVerilogModelSymbols::npos
+            : static_cast<std::size_t>(
+                std::distance(hir_.classes().begin(), old_class));
+        if (old_position != enclosing_class_position) {
+            semantic::detail::lookup_shadow_mismatch(
+                "application_systemverilog_class_hir.cpp:add_class: "
+                "enclosing class by scope");
+        }
+    }
     if (enclosing_class_position != SystemVerilogModelSymbols::npos) {
         output.enclosing_identity = sv::class_declaration_identity(
             hir_.classes()[enclosing_class_position]);
@@ -1930,6 +2228,57 @@ void SystemVerilogHirBuilder::add_class(
             // layout index; the first whose layout is a one-element
             // container wins.
             build_specialization_index();
+            if (semantic::detail::verify_lookup_shadow()) {
+                // BD2 E2 shadow (verify only): the 2ca63ec8 loop's pick, the
+                // (specialization, property) of the first one-element
+                // container layout.
+                std::optional<std::pair<std::size_t, std::size_t>> old_pick;
+                for (std::size_t position = 0;
+                    position < class_specializations_.size(); ++position) {
+                    const auto& specialization = class_specializations_[position];
+                    const auto layout = std::ranges::find_if(
+                        specialization.properties,
+                        [&](const frontend::SystemVerilogClassPropertyLayout&
+                                candidate) {
+                            return candidate.name == property.declaration.name
+                                && candidate.owner_identity == owner_identity;
+                        });
+                    if (layout == specialization.properties.end()
+                        || !layout->type.systemverilog_container
+                        || layout->type.systemverilog_container
+                               ->element_types.size() != 1U) {
+                        continue;
+                    }
+                    old_pick = std::pair { position,
+                        static_cast<std::size_t>(std::distance(
+                            specialization.properties.begin(), layout)) };
+                    break;
+                }
+                std::optional<std::pair<std::size_t, std::size_t>> new_pick;
+                if (const auto layouts = specializations_.layouts.find(
+                        owner_identity + '\0' + property.declaration.name);
+                    layouts != specializations_.layouts.end()) {
+                    for (const auto& [specialization_position,
+                             property_position] : layouts->second) {
+                        const auto& layout
+                            = class_specializations_[specialization_position]
+                                  .properties[property_position];
+                        if (!layout.type.systemverilog_container
+                            || layout.type.systemverilog_container
+                                   ->element_types.size() != 1U) {
+                            continue;
+                        }
+                        new_pick = std::pair { specialization_position,
+                            property_position };
+                        break;
+                    }
+                }
+                if (old_pick != new_pick) {
+                    semantic::detail::lookup_shadow_mismatch(
+                        "application_systemverilog_class_hir.cpp:add_class: "
+                        "property layout of the container");
+                }
+            }
             if (const auto layouts = specializations_.layouts.find(
                     owner_identity + '\0' + property.declaration.name);
                 layouts != specializations_.layouts.end()) {
@@ -2062,6 +2411,29 @@ void SystemVerilogHirBuilder::synchronize_generate_class_ownership()
             self(self, nested);
         }
         region.class_declarations.clear();
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 loop over every class.
+            std::vector<std::size_t> old_positions;
+            for (std::size_t position = 0; position < hir_.classes().size();
+                ++position) {
+                if (hir_.classes()[position].generate_owner
+                    == region.declaration) {
+                    old_positions.push_back(position);
+                }
+            }
+            static const std::vector<std::size_t> no_classes;
+            const auto shadow_owned
+                = classes_by_owner.find(region.declaration.value());
+            if (old_positions
+                != (shadow_owned == classes_by_owner.end()
+                        ? no_classes
+                        : shadow_owned->second)) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "application_systemverilog_class_hir.cpp:"
+                    "synchronize_generate_class_ownership: classes of a "
+                    "generate owner");
+            }
+        }
         if (const auto owned = classes_by_owner.find(region.declaration.value());
             owned != classes_by_owner.end()) {
             for (const auto position : owned->second) {
@@ -2128,6 +2500,42 @@ void SystemVerilogHirBuilder::compose_constraints()
                     { declaration.base_declaration_identity,
                         std::string_view { } });
             }
+            if (semantic::detail::verify_lookup_shadow()) {
+                // BD2 E2 shadow (verify only): the 2ca63ec8 find_if pair.
+                const auto same_base_identity = [&](const auto& candidate) {
+                    return candidate.canonical_identity
+                        == declaration.base_declaration_identity;
+                };
+                auto old_base = std::ranges::find_if(
+                    hir_.mutable_classes(), [&](const auto& candidate) {
+                        return same_base_identity(candidate)
+                            && candidate.alternative_discriminator
+                                == declaration.alternative_discriminator;
+                    });
+                if (old_base == hir_.mutable_classes().end()) {
+                    old_base = std::ranges::find_if(
+                        hir_.mutable_classes(), [&](const auto& candidate) {
+                            return same_base_identity(candidate)
+                                && candidate.alternative_discriminator
+                                       .empty();
+                        });
+                }
+                const auto old_position = old_base
+                        == hir_.mutable_classes().end()
+                    ? hir_.classes().size()
+                    : static_cast<std::size_t>(std::distance(
+                        hir_.mutable_classes().begin(), old_base));
+                const auto new_position
+                    = base_found == class_by_identity_discriminator.end()
+                    ? hir_.classes().size()
+                    : base_found->second;
+                if (old_position != new_position) {
+                    semantic::detail::lookup_shadow_mismatch(
+                        "application_systemverilog_class_hir.cpp:"
+                        "compose_constraints: base class by identity and "
+                        "discriminator");
+                }
+            }
             if (base_found != class_by_identity_discriminator.end()) {
                 auto& base = hir_.mutable_classes()[base_found->second];
                 compose(base);
@@ -2155,6 +2563,24 @@ void SystemVerilogHirBuilder::compose_constraints()
                 ? hir_.classes().end()
                 : hir_.classes().begin()
                     + static_cast<std::ptrdiff_t>(holder->second);
+            if (semantic::detail::verify_lookup_shadow()) {
+                // BD2 E2 shadow (verify only): the 2ca63ec8 find_if.
+                const auto old_owner = std::ranges::find_if(
+                    hir_.classes(), [&](const sv::ClassDeclaration& candidate) {
+                        return std::ranges::any_of(
+                            candidate.constraints,
+                            [&](const sv::ClassConstraint& block) {
+                                return block.canonical_identity
+                                    == inherited->selected_identity;
+                            });
+                    });
+                if (old_owner != inherited_owner) {
+                    semantic::detail::lookup_shadow_mismatch(
+                        "application_systemverilog_class_hir.cpp:"
+                        "compose_constraints: class holding the inherited "
+                        "constraint");
+                }
+            }
             const sv::ClassConstraint* inherited_block = nullptr;
             if (inherited_owner != hir_.classes().end()) {
                 const auto block = std::ranges::find(

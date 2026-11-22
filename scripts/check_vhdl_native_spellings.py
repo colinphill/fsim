@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Ratchet for spelling-based identification of the 8 native VHDL packages.
+"""Ratchet for spelling-based identification of the native VHDL packages.
 
 STD.TEXTIO, STD.ENV, IEEE.STD_LOGIC_1164, NUMERIC_BIT, NUMERIC_STD,
-NUMERIC_BIT_UNSIGNED, NUMERIC_STD_UNSIGNED and MATH_REAL are real precompiled
-declarations with native identities (include/fsim/semantic/vhdl_native_identity.hpp).
+NUMERIC_BIT_UNSIGNED, NUMERIC_STD_UNSIGNED, MATH_REAL, FIXED_FLOAT_TYPES,
+FIXED_GENERIC_PKG (and its instances), FLOAT_GENERIC_PKG (and its instances),
+the Synopsys STD_LOGIC_ARITH, STD_LOGIC_UNSIGNED, STD_LOGIC_SIGNED,
+STD_LOGIC_MISC and STD_LOGIC_TEXTIO and the VITAL_TIMING, VITAL_PRIMITIVES and
+VITAL_MEMORY packages are real precompiled declarations with native identities
+(include/fsim/semantic/vhdl_native_identity.hpp; gate BD2 build E2 added the
+last three groups).
 Code under src/elaboration, src/semantic and src/app must identify their types,
 functions and packages through that identity, not by spelling.
 
@@ -49,9 +54,6 @@ EXEMPT_GLOBS = (
     "src/elaboration/hierarchy_sv_*.cpp",
     "src/app/application_debugger.cpp",
     "src/app/application_sdf_condition_timing.cpp",
-    # IEEE fixed_pkg/float_pkg stay projected stubs (their to_integer/resize/sqrt are not the 8 packages).
-    "src/elaboration/lowerer_hir_vhdl_fixed.cpp",
-    "src/elaboration/lowerer_hir_vhdl_float.cpp",
 )
 
 # Type names of the 8 packages (plus the VITAL-style subtype spellings X01...).
@@ -59,11 +61,17 @@ TYPE_NAMES = (
     "std_ulogic", "std_logic", "std_ulogic_vector", "std_logic_vector",
     "unsigned", "signed", "unresolved_unsigned", "unresolved_signed",
     "u_unsigned", "u_signed", "x01", "x01z", "ux01", "ux01z",
+    "sfixed", "ufixed", "unresolved_sfixed", "unresolved_ufixed",
+    "unresolved_float", "float32", "float64", "float128",
 )
 # Package names (library names "ieee"/"std" alone are reserved identities, not banned).
 PACKAGE_NAMES = (
     "std_logic_1164", "numeric_std", "numeric_bit", "textio", "env",
     "math_real", "numeric_std_unsigned", "numeric_bit_unsigned",
+    "fixed_float_types", "fixed_generic_pkg", "fixed_pkg", "float_generic_pkg",
+    "float_pkg", "std_logic_arith", "std_logic_unsigned", "std_logic_signed",
+    "std_logic_misc", "std_logic_textio", "vital_timing", "vital_primitives",
+    "vital_memory",
 )
 # Function/procedure names that are distinctive enough to count anywhere as a literal.
 FUNCTION_NAMES = (
@@ -78,6 +86,11 @@ FUNCTION_NAMES = (
     "arctanh", "realmax", "realmin", "math_pi", "math_e", "dir_separator",
     "vhdl_getenv", "getenv", "uniform", "call_path", "call_path_element",
     "call_path_vector", "current_call_path", "get_call_path", "time_record",
+    "conv_integer", "conv_std_logic_vector", "conv_unsigned", "conv_signed",
+    "to_sfixed", "to_ufixed", "to_float", "vitalpathdelay", "vitalpathdelay01",
+    "vitalpathdelay01z", "vitalwiredelay", "vitalsetupholdcheck",
+    "vitalperiodpulsecheck", "vitalrecoveryremovalcheck", "vitalstatetable",
+    "vitalmemorytable", "vitalmemorypathdelay", "vitaltimingdatainit",
 )
 # Generic words: counted only as the operand of a comparison / name helper.
 GENERIC_NAMES = (
@@ -100,7 +113,10 @@ CALL_NAMES = (
 # "std.env.dayofweek", "std.textio.line").
 _native_packages = (
     "std_logic_1164|numeric_std_unsigned|numeric_bit_unsigned|numeric_std"
-    "|numeric_bit|math_real|textio|env")
+    "|numeric_bit|math_real|textio|env|fixed_float_types|fixed_generic_pkg"
+    "|fixed_pkg|float_generic_pkg|float_pkg|std_logic_arith|std_logic_unsigned"
+    "|std_logic_signed|std_logic_misc|std_logic_textio|vital_timing"
+    "|vital_primitives|vital_memory")
 RE_QUALIFIED = re.compile(
     r'"(?:ieee|std)\.(?:{})(?:\.|")'.format(_native_packages), re.IGNORECASE)
 
@@ -134,14 +150,10 @@ NOT_COUNTED = (
 #     type operators, projected-member loop): generic package membership;
 #   lowerer_hir_capability.cpp vhdl_builtin_package_member_imported("std",
 #     "reflection", ...): STD.REFLECTION, not one of the 8 packages.
-# Package predicates; a hit whose argument window names a projected stub
-# package or STD.STANDARD is a keeper and is not counted.
+# Package predicates; a hit whose argument window names STD.STANDARD is a
+# keeper and is not counted.
 PREDICATE_NAMES = ("vhdl_scope_in_package", "is_package")
-KEEPER_WORDS = (
-    '"standard"', "fixed_pkg", "float_pkg", "fixed_generic_pkg", "float_generic_pkg",
-    "fixed_float_types", "vital", "std_logic_arith", "std_logic_signed",
-    "std_logic_unsigned", "std_logic_misc", "std_logic_textio",
-)
+KEEPER_WORDS = ('"standard"',)
 
 LITERAL = r'"(?:{})"'
 RE_LITERAL = re.compile(
@@ -155,28 +167,33 @@ RE_GENERIC = re.compile(
 RE_CALL = re.compile(r"\b(?:{})\b".format("|".join(CALL_NAMES)))
 RE_PRED = re.compile(r"\b(?:{})\s*\(".format("|".join(PREDICATE_NAMES)))
 
-# Today's counts (generated with --update).
+# Today's counts (generated with --update). Gate BD2 E2 widened the patterns
+# to the fixed/float, Synopsys and VITAL packages and re-keyed their lowering
+# to the native identity; the remaining sites fall as they are converted
+# (re-run --update after each conversion).
 CEILINGS: dict[str, int] = {
     "src/app/application_analysis.cpp": 1,
     "src/app/application_vhdl_analysis.cpp": 3,
     "src/app/application_vhdl_executable_hir.cpp": 4,
     "src/app/application_vhdl_hir_projection.cpp": 2,
-    "src/elaboration/hierarchy_packages.cpp": 5,
+    "src/elaboration/hierarchy_packages.cpp": 15,
     "src/elaboration/hierarchy_resolution.cpp": 5,
-    "src/elaboration/lowerer_hir_callable.cpp": 1,
+    "src/elaboration/lowerer_hir_callable.cpp": 4,
     "src/elaboration/lowerer_hir_capability.cpp": 12,
     "src/elaboration/lowerer_hir_expression.cpp": 2,
-    "src/elaboration/lowerer_hir_file.cpp": 7,
+    "src/elaboration/lowerer_hir_file.cpp": 3,
     "src/elaboration/lowerer_hir_statement.cpp": 2,
+    "src/elaboration/lowerer_hir_vhdl_fixed.cpp": 11,
     "src/elaboration/lowerer_hir_vhdl_shaped.cpp": 1,
     "src/elaboration/lowerer_hir_vhdl_special.cpp": 5,
-    "src/elaboration/lowerer_hir_vhdl_vital.cpp": 4,
-    "src/elaboration/lowerer_hir_vhdl_vital_state.cpp": 1,
-    "src/elaboration/lowerer_vhdl_vital_names.hpp": 8,
-    "src/elaboration/vhdl_hir_type_validation.cpp": 6,
+    "src/elaboration/lowerer_hir_vhdl_vital.cpp": 2,
+    "src/elaboration/lowerer_hir_vhdl_vital_delay.cpp": 2,
+    "src/elaboration/lowerer_hir_vhdl_vital_state.cpp": 2,
+    "src/elaboration/lowerer_hir_vhdl_vital_timing.cpp": 8,
+    "src/elaboration/vhdl_hir_type_validation.cpp": 7,
     "src/semantic/compiled_design.cpp": 2,
-    "src/semantic/compiled_design_resolver.cpp": 22,
-    "src/semantic/compiled_design_specialization.cpp": 6,
+    "src/semantic/compiled_design_resolver.cpp": 18,
+    "src/semantic/compiled_design_specialization.cpp": 10,
     "src/semantic/compiled_design_vhdl_resolution.cpp": 8,
 }
 

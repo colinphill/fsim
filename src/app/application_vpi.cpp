@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "application_event_type.hpp"
 #include "application_internal.hpp"
+#include "application_vpi_lookup_shadow.hpp"
 #include "application_vpi_statements.hpp"
 #include "fsim/runtime/simir_interpreter.hpp"
 #include "fsim/support/index_distance.hpp"
@@ -59,6 +60,44 @@
 
 namespace fsim::app::application_detail {
 namespace {
+
+    // The indexed HIR finds E1 put in place of whole-table searches, each
+    // compared with the old search when FSIM_VERIFY_LOOKUP_INDEXES is set.
+    [[nodiscard]] const semantic::sv::Unit* shadowed_find_unit(
+        const semantic::sv::Hir& hir, const semantic::UnitId id) noexcept
+    {
+        const auto* const result = hir.find_unit(id);
+        if (semantic::detail::verify_lookup_shadow()
+            && result != shadow_old_find_by_id(hir.units(), id)) {
+            semantic::detail::lookup_shadow_mismatch(
+                "application_vpi.cpp:shadowed_find_unit: unit by id");
+        }
+        return result;
+    }
+
+    [[nodiscard]] const semantic::sv::Process* shadowed_find_process(
+        const semantic::sv::Hir& hir, const semantic::ProcessId id) noexcept
+    {
+        const auto* const result = hir.find_process(id);
+        if (semantic::detail::verify_lookup_shadow()
+            && result != shadow_old_find_by_id(hir.processes(), id)) {
+            semantic::detail::lookup_shadow_mismatch(
+                "application_vpi.cpp:shadowed_find_process: process by id");
+        }
+        return result;
+    }
+
+    [[nodiscard]] const semantic::sv::Statement* shadowed_find_statement(
+        const semantic::sv::Hir& hir, const semantic::StatementId id) noexcept
+    {
+        const auto* const result = hir.find_statement(id);
+        if (semantic::detail::verify_lookup_shadow()
+            && result != shadow_old_find_by_id(hir.statements(), id)) {
+            semantic::detail::lookup_shadow_mismatch(
+                "application_vpi.cpp:shadowed_find_statement: statement by id");
+        }
+        return result;
+    }
 
     std::atomic<std::uint64_t> next_vpi_simulation { 1 };
 
@@ -134,7 +173,7 @@ namespace {
         const semantic::design::Specialization& specialization)
     {
         auto identity = specialization.library + "::" + specialization.name;
-        const auto unit = project.systemverilog_hir.find_unit(specialization.unit);
+        const auto unit = shadowed_find_unit(project.systemverilog_hir, specialization.unit);
         if (unit != nullptr) {
             identity = unit->library + "::" + unit->name;
         }
@@ -178,6 +217,26 @@ namespace {
         const auto profile
             = project.verilog_unit_compatibility_profiles.find(identity);
         const auto unit_found = unit_identities.by_identity.find(std::string { identity });
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 find_if.
+            const auto old_unit = std::ranges::find_if(
+                project.semantics.units(), [&](const auto& candidate) {
+                    return (candidate.language == semantic::Language::verilog
+                               || candidate.language
+                                   == semantic::Language::system_verilog)
+                        && candidate.library + "::" + candidate.name == identity;
+                });
+            const semantic::Unit* const old_pointer
+                = old_unit == project.semantics.units().end() ? nullptr
+                                                              : &*old_unit;
+            const semantic::Unit* const new_pointer
+                = unit_found == unit_identities.by_identity.end()
+                ? nullptr : unit_found->second;
+            if (old_pointer != new_pointer) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "application_vpi.cpp:apply_vpi_unit_provenance: unit by identity");
+            }
+        }
         if (unit_found == unit_identities.by_identity.end()) {
             return;
         }
@@ -237,7 +296,7 @@ namespace {
         const semantic::design::Specialization& specialization)
     {
         auto identity = specialization.library + "::" + specialization.name;
-        const auto unit = project.systemverilog_hir.find_unit(specialization.unit);
+        const auto unit = shadowed_find_unit(project.systemverilog_hir, specialization.unit);
         if (unit != nullptr) {
             identity = unit->library + "::" + unit->name;
         }
@@ -295,7 +354,7 @@ namespace {
         if (specialization.name.find(".program(") != std::string::npos) {
             return runtime::SystemVerilogVpiObjectKind::Program;
         }
-        const auto unit = project.systemverilog_hir.find_unit(specialization.unit);
+        const auto unit = shadowed_find_unit(project.systemverilog_hir, specialization.unit);
         if (unit == nullptr) {
             return runtime::SystemVerilogVpiObjectKind::Module;
         }
@@ -2142,10 +2201,10 @@ void publish_vpi_generate_blocks(
     if (!block_scopes_published) {
         publish_vpi_process_scopes(
             [&](const semantic::ProcessId id) {
-                return hir.find_process(id);
+                return shadowed_find_process(hir, id);
             },
             [&](const semantic::StatementId id) {
-                return hir.find_statement(id);
+                return shadowed_find_statement(hir, id);
             },
             match->region->processes, full_path, scope_handle, publish);
     }
@@ -2206,10 +2265,10 @@ std::uint32_t count_vpi_generate_blocks(
     if (!block_scopes_published) {
         publish_vpi_process_scopes(
             [&](const semantic::ProcessId id) {
-                return hir.find_process(id);
+                return shadowed_find_process(hir, id);
             },
             [&](const semantic::StatementId id) {
-                return hir.find_statement(id);
+                return shadowed_find_statement(hir, id);
             },
             match->region->processes, full_path, generate_scope,
             [&](const VpiScopeRequest& request)
@@ -2667,7 +2726,7 @@ SystemVerilogVpiPublishedDesign make_systemverilog_vpi_design(
         const auto& specialization = project.design_ir.specializations().at(
             instance.specialization.value());
         const auto* const unit
-            = project.systemverilog_hir.find_unit(specialization.unit);
+            = shadowed_find_unit(project.systemverilog_hir, specialization.unit);
         if (unit != nullptr && !unit->generates.empty()) {
             generate_region_units.emplace(
                 std::string { project.design_ir.path(instance.path) }, unit);
@@ -3057,7 +3116,7 @@ SystemVerilogVpiPublishedDesign make_systemverilog_vpi_design(
         }
         runtime::SystemVerilogVpiTypeInfo scope_type;
         scope_type.language = profile->second;
-        if (const auto unit = project.systemverilog_hir.find_unit(specialization.unit);
+        if (const auto unit = shadowed_find_unit(project.systemverilog_hir, specialization.unit);
             unit != nullptr) {
             scope_type.is_cell = unit->compilation.cell;
             runtime::SystemVerilogVpiTypeInfo definition;
@@ -3097,7 +3156,7 @@ SystemVerilogVpiPublishedDesign make_systemverilog_vpi_design(
         visiting_instances.erase(instance.id.value());
         instances.emplace(instance.id.value(), handle);
         instance_paths.emplace(instance_path, handle);
-        if (const auto unit = project.systemverilog_hir.find_unit(specialization.unit);
+        if (const auto unit = shadowed_find_unit(project.systemverilog_hir, specialization.unit);
             unit != nullptr) {
             publish_callable_scopes(*unit, instance_path, handle, scope_type);
             publish_vpi_genvar_objects(*result.registry, unit->generates,
@@ -3964,7 +4023,7 @@ SystemVerilogVpiPublishedDesign make_systemverilog_vpi_design(
     // ports (IEEE 1800-2023 37.15), not the net that holds its binding.
     std::set<std::string, std::less<>> interface_formal_paths;
     for (const auto& instance : project.design_ir.instances()) {
-        const auto unit = project.systemverilog_hir.find_unit(project.design_ir.specializations()
+        const auto unit = shadowed_find_unit(project.systemverilog_hir, project.design_ir.specializations()
                 .at(instance.specialization.value())
                 .unit);
         if (unit == nullptr) {
@@ -4740,7 +4799,7 @@ SystemVerilogVpiPublishedDesign make_systemverilog_vpi_design(
             = interpreter.container_object_value_snapshot(container);
         const auto category = container_category(type);
         auto word_type = container_word_type(specialization.language, type);
-        if (const auto unit = project.systemverilog_hir.find_unit(specialization.unit);
+        if (const auto unit = shadowed_find_unit(project.systemverilog_hir, specialization.unit);
             specialization.language == semantic::Language::system_verilog
             && unit != nullptr) {
             apply_packed_word_dimensions(word_type,
@@ -5043,7 +5102,7 @@ SystemVerilogVpiPublishedDesign make_systemverilog_vpi_design(
             specialization.instance.value());
         auto path = vpi_occurrence_path(instance, process.name);
         const semantic::sv::ConcurrentAssertion* assertion_source { };
-        const auto unit = project.systemverilog_hir.find_unit(specialization.unit);
+        const auto unit = shadowed_find_unit(project.systemverilog_hir, specialization.unit);
         // The statement the elaborator recorded for an assertion process
         // (37.49).
         if (specialization.language
@@ -5209,7 +5268,7 @@ SystemVerilogVpiPublishedDesign make_systemverilog_vpi_design(
         }
         const auto& specialization = project.design_ir.specializations().at(
             instance.specialization.value());
-        const auto unit = project.systemverilog_hir.find_unit(specialization.unit);
+        const auto unit = shadowed_find_unit(project.systemverilog_hir, specialization.unit);
         if (unit == nullptr) {
             continue;
         }
@@ -5304,7 +5363,7 @@ SystemVerilogVpiPublishedDesign make_systemverilog_vpi_design(
         }
         const auto& specialization = project.design_ir.specializations().at(
             instance.specialization.value());
-        const auto unit = project.systemverilog_hir.find_unit(specialization.unit);
+        const auto unit = shadowed_find_unit(project.systemverilog_hir, specialization.unit);
         if (unit == nullptr) {
             continue;
         }
@@ -5444,7 +5503,7 @@ SystemVerilogVpiPublishedDesign make_systemverilog_vpi_design(
         }
         const auto& specialization = project.design_ir.specializations().at(
             instance.specialization.value());
-        const auto unit = project.systemverilog_hir.find_unit(specialization.unit);
+        const auto unit = shadowed_find_unit(project.systemverilog_hir, specialization.unit);
         if (unit == nullptr
             || unit->generates.empty()) {
             continue;
@@ -5483,7 +5542,7 @@ SystemVerilogVpiPublishedDesign make_systemverilog_vpi_design(
             const auto& specialization = project.design_ir.specializations().at(
                 instance.specialization.value());
             const auto* const unit
-                = project.systemverilog_hir.find_unit(specialization.unit);
+                = shadowed_find_unit(project.systemverilog_hir, specialization.unit);
             if (unit != nullptr && !unit->generates.empty()) {
                 generate_units.emplace(
                     std::string { project.design_ir.path(instance.path) },
@@ -5682,7 +5741,7 @@ SystemVerilogVpiPublishedDesign make_systemverilog_vpi_design(
         }
         const auto& specialization = project.design_ir.specializations().at(
             instance.specialization.value());
-        const auto unit = project.systemverilog_hir.find_unit(specialization.unit);
+        const auto unit = shadowed_find_unit(project.systemverilog_hir, specialization.unit);
         if (unit == nullptr) {
             continue;
         }

@@ -251,6 +251,12 @@ void Interpreter::Impl::StaticKernel::execute_body(
             case KOp::unary_not:
                 result_unknown = unknown(inst.x);
                 break;
+            case KOp::reduce:
+                // E2 F7: 'U' when the nine-valued table gives it
+                // (std_logic_1164-body :509-576).
+                result_unknown = kw::reduce9(static_cast<ReductionOperator>(inst.sub),
+                    registers[inst.x], unknown(inst.x), inst.width).unknown;
+                break;
             case KOp::shift: {
                 // The weak elements move with their words; the mask shifts
                 // as a word of its own (an unknown amount gives all X: no
@@ -366,8 +372,32 @@ void Interpreter::Impl::StaticKernel::execute_body(
             }
             execute_generic(body, registers, inst, member_index);
             break;
+        // E2 K2: the operation's own helper (behavioral.cpp).
+        case KOp::file:
+            (void)execute_file(body, registers, inst, member_index);
+            break;
+        case KOp::string_report:
+            if (inst.sub == string_report_constant) {
+                execute_report(inst, member_index);
+            } else {
+                (void)execute_string_report(body, registers, inst, member_index);
+            }
+            break;
         case KOp::net_delay:
             execute_net_delay(body, registers, inst, member_index);
+            break;
+        // E2 K1: the dedicated instructions, each its own routine.
+        case KOp::vital_delay:
+            execute_dedicated<KOp::vital_delay>(body, registers, inst, member_index);
+            break;
+        case KOp::vital_check:
+            execute_dedicated<KOp::vital_check>(body, registers, inst, member_index);
+            break;
+        case KOp::vital_memory:
+            execute_dedicated<KOp::vital_memory>(body, registers, inst, member_index);
+            break;
+        case KOp::host_attribute:
+            execute_dedicated<KOp::host_attribute>(body, registers, inst, member_index);
             break;
         case KOp::sva_tick:
             execute_sva_tick(body, registers, inst, member_index);
@@ -428,7 +458,10 @@ void Interpreter::Impl::StaticKernel::execute_body(
             }
             break;
         case KOp::reduce:
-            registers[inst.d] = kw::reduce_sub(inst.sub, registers[inst.x], inst.width);
+            registers[inst.d] = inst.aux == reduce_nine_valued
+                ? kw::reduce9(static_cast<ReductionOperator>(inst.sub),
+                      registers[inst.x], unknown(inst.x), inst.width).value
+                : kw::reduce_sub(inst.sub, registers[inst.x], inst.width);
             break;
         case KOp::unary_not:
             registers[inst.d] = kw::unary_not(registers[inst.x], inst.width);
@@ -991,7 +1024,15 @@ void Interpreter::Impl::StaticKernel::execute_body(
                 break;
             case KOp::store_vhdl:
             case KOp::generic:
+            // E2 K2: the helper stores its results with their masks.
+            case KOp::file:
+            case KOp::string_report:
             case KOp::net_delay:
+            // E2 K1: generic_store_results writes the masks.
+            case KOp::vital_delay:
+            case KOp::vital_check:
+            case KOp::vital_memory:
+            case KOp::host_attribute:
             // Wide registers hold their own 'U' masks.
             case KOp::wide_load:
             case KOp::wide_copy:
@@ -2015,6 +2056,319 @@ void Interpreter::Impl::StaticKernel::native_net_delay(
     } catch (...) {
         kernel.scratch().native_exception = std::current_exception();
         frame->status = 1U;
+    }
+}
+
+// E2 K1: the dedicated instructions of the VITAL operations and of the host
+// signals' history attributes. Each helper reads the operation's registers
+// from the register file into the member's reference-format registers (the
+// form the shared VITAL core and the verify record read), runs the
+// operation's own routine, and writes the result back; generated code calls
+// one helper per instruction kind, which dispatches over nothing.
+template <KOp K>
+bool Interpreter::Impl::StaticKernel::execute_dedicated(CompiledBody& body,
+    Word* registers, const KInst& inst, const std::uint32_t member_index,
+    const bool two_state_code)
+{
+    auto& member = members_[member_index];
+    const auto& operation = member.operations()[inst.x];
+    auto& reads = scratch().generic_reads;
+    std::optional<RegisterId> write;
+    operation_registers(operation, reads, write);
+    auto& writes = scratch().generic_writes;
+    operation_written_registers(operation, writes);
+    generic_load_operands(body, registers, inst, member_index, reads);
+    generic_load_written(body, registers, inst, member_index, reads, writes);
+    // FSIM_KERNEL_VERIFY: a VITAL call ran once with its effects (its state,
+    // schedules and reports); the reference replay takes its recorded
+    // results (run_dedicated_reference). A host attribute has no effect:
+    // the replay reads the host's history again and compares.
+    constexpr bool recorded = K != KOp::host_attribute;
+    if (recorded && shadow_ != nullptr && !shadow_->reference) {
+        shadow_note_reads(member_index, inst.x, reads);
+    }
+    if constexpr (K == KOp::vital_delay) {
+        run_vital_delay(member_index, inst.x);
+    } else if constexpr (K == KOp::vital_check) {
+        run_vital_check(member_index, inst.x);
+    } else if constexpr (K == KOp::vital_memory) {
+        run_vital_memory(member_index, inst.x);
+    } else {
+        static_assert(K == KOp::host_attribute);
+        run_host_attribute(member_index, inst.x);
+    }
+    if (recorded && shadow_ != nullptr && !shadow_->reference) {
+        shadow_record_generic(member_index, inst.x, writes);
+    }
+    return generic_store_results(body, registers, inst, member_index, writes,
+        two_state_code);
+}
+
+void Interpreter::Impl::StaticKernel::run_dedicated_reference(
+    const std::uint32_t member_index, const std::uint32_t pc)
+{
+    // The reference executor's VITAL call (step_operation): a member on the
+    // reference tier, a deopt's continuation, or the verify replay.
+    const auto& operation = members_[member_index].operations()[pc];
+    if (shadow_ != nullptr && shadow_->reference) {
+        // The verify replay: the compiled run made the call (its state,
+        // schedules and reports); take its recorded results after checking
+        // the operands it read, as for a generic-bridge operation.
+        std::string mismatch;
+        if (!replay_generic_record(member_index, pc, mismatch)) {
+            fail(member_index, pc,
+                "FSIM_KERNEL_VERIFY: the reference replay reached a VITAL "
+                "call the compiled run did not make");
+        }
+        if (!mismatch.empty()) {
+            fail(member_index, pc, "FSIM_KERNEL_VERIFY: " + mismatch);
+        }
+        return;
+    }
+    std::vector<RegisterId> reads;
+    std::optional<RegisterId> write;
+    std::vector<WrittenRegister> writes;
+    if (shadow_ != nullptr) {
+        operation_registers(operation, reads, write);
+        operation_written_registers(operation, writes);
+        shadow_note_reads(member_index, pc, reads);
+    }
+    if (operation_holds<VitalDelay>(operation)) {
+        run_vital_delay(member_index, pc);
+    } else if (operation_holds<VitalTimingCheck>(operation)) {
+        run_vital_check(member_index, pc);
+    } else if (operation_holds<VitalMemoryDeclare>(operation)) {
+        run_vital_memory(member_index, pc);
+    } else {
+        fail(member_index, pc,
+            "static kernel VITAL step names no VITAL operation");
+    }
+    if (shadow_ != nullptr) {
+        shadow_record_generic(member_index, pc, writes);
+    }
+}
+
+template <KOp K>
+void Interpreter::Impl::StaticKernel::native_dedicated(
+    StaticKernelNativeFrame* frame, Word* registers, const std::uint32_t at)
+{
+    auto& kernel = *static_cast<StaticKernel*>(frame->kernel);
+    if (kernel.profile_) {
+        ++kernel.profile_native_calls_[1];
+    }
+    try {
+        const auto& program = *static_cast<const CompiledBody*>(frame->program);
+        kernel.scratch().running_position = frame->position;
+        if (kernel.execute_dedicated<K>(
+                *static_cast<CompiledBody*>(frame->instance), registers,
+                program.code[at], frame->member,
+                kernel.scratch().two_state_running)) {
+            // The template's full code continues after the instruction.
+            frame->reserved = at + 1U;
+            frame->status = 4U;
+        }
+    } catch (const KernelDeopt& deopt) {
+        kernel.scratch().pending_deopt = deopt;
+        frame->status = 2U;
+    } catch (...) {
+        kernel.scratch().native_exception = std::current_exception();
+        frame->status = 1U;
+    }
+}
+
+void Interpreter::Impl::StaticKernel::vital_host_signals_check(
+    const std::uint32_t member_index, const std::uint32_t pc)
+{
+    // The planner keeps a VITAL call's signals on the host
+    // (static_kernel_vital_host_signals): the call reads their host values
+    // and event times and schedules their host drivers.
+    auto& touched = scratch().vital_signals;
+    touched.clear();
+    static_kernel_vital_host_signals(members_[member_index].operations()[pc],
+        touched);
+    for (const auto signal : touched) {
+        if (signal >= slot_of_signal_.size() || owned(signal)) {
+            fail(member_index, pc,
+                "static kernel VITAL call names a kernel signal");
+        }
+    }
+}
+
+void Interpreter::Impl::StaticKernel::run_vital_delay(
+    const std::uint32_t member_index, const std::uint32_t pc)
+{
+    auto& member = members_[member_index];
+    const auto& operation = operation_get<VitalDelay>(member.operations()[pc]);
+    vital_host_signals_check(member_index, pc);
+    // The call's state is its process's, keyed by the program's instruction
+    // as the interpreter keys it (Impl::execute_vital_delay_operation).
+    auto& state = impl_.get_process(member.process).cold().ensure_vital_state()
+                      .delay[member.original_instruction(pc)];
+    // A VITAL member touches host signals (the planner keeps its signals on
+    // the host), so its kernel never warps: kernel_now is the host's time.
+    const auto now = kernel_now();
+    VitalDelayStep step;
+    try {
+        step = impl_.evaluate_vital_delay_call(operation, state,
+            [&](const RegisterId id) -> const PackedLogic4& {
+                if (id >= member.registers.size()) {
+                    fail(member_index, pc, "invalid register ID");
+                }
+                return member.registers[id];
+            },
+            now);
+    } catch (const std::invalid_argument& error) {
+        fail(member_index, pc, error.what());
+    } catch (const std::overflow_error& error) {
+        fail(member_index, pc, error.what());
+    }
+    // The reports first, then the waveforms, as Impl::apply_vital_delay_step.
+    if (impl_.report_hook) {
+        if (step.report) {
+            impl_.report_hook(member.process, operation.message,
+                operation.severity, operation.source_location, now,
+                kernel_delta());
+        }
+        for (const auto& message : step.messages) {
+            impl_.report_hook(member.process, message.text, message.severity,
+                operation.source_location, now, kernel_delta());
+        }
+    }
+    for (const auto& scheduled : step.waveforms) {
+        std::vector<ProjectedWaveformValue> elements;
+        elements.reserve(scheduled.elements.size());
+        for (const auto& [value, delay] : scheduled.elements) {
+            PackedLogic4 element(1U);
+            element.fill(value);
+            elements.push_back({ std::move(element), delay });
+        }
+        const auto offset = scheduled.element
+            ? std::optional<std::uint32_t> {
+                  static_cast<std::uint32_t>(*scheduled.element) }
+            : std::nullopt;
+        // The kernel's projected-waveform write: the host's driver of the
+        // member's process for a host signal, as the interpreter schedules
+        // it (schedule_projected_waveform), else the kernel's waveform.
+        projected_write(member_index, pc, operation.output, elements, offset,
+            scheduled.rejection, scheduled.mode);
+        if (step.to_mirrors) {
+            for (const auto mirror : operation.wire->mirrors) {
+                projected_write(member_index, pc, mirror, elements, offset,
+                    scheduled.rejection, scheduled.mode);
+            }
+        }
+    }
+}
+
+void Interpreter::Impl::StaticKernel::run_vital_check(
+    const std::uint32_t member_index, const std::uint32_t pc)
+{
+    auto& member = members_[member_index];
+    const auto& operation
+        = operation_get<VitalTimingCheck>(member.operations()[pc]);
+    if (operation.destination >= member.registers.size()) {
+        fail(member_index, pc, "invalid register ID");
+    }
+    vital_host_signals_check(member_index, pc);
+    auto& state = impl_.get_process(member.process).cold().ensure_vital_state()
+                      .timing[member.original_instruction(pc)];
+    const auto now = kernel_now();
+    const auto delta = kernel_delta();
+    VitalTimingCheckStep step;
+    try {
+        // The test, reference and trigger signals are host signals (the
+        // planner's VITAL rule): their values and events are the host's.
+        step = step_vital_timing_check(operation, state,
+            impl_.vital_timing_inputs(operation), now, delta);
+    } catch (const std::invalid_argument& error) {
+        fail(member_index, pc, error.what());
+    }
+    if (step.trigger_value) {
+        PackedLogic4 trigger(1U);
+        trigger.fill(*step.trigger_value);
+        impl_.schedule_delayed_update(DelayedUpdateKind::whole, member.process,
+            *operation.trigger_signal, std::move(trigger), { }, 0U,
+            step.trigger_delay);
+    }
+    if (step.report && impl_.report_hook) {
+        impl_.report_hook(member.process, operation.message, operation.severity,
+            operation.source, now, delta);
+    }
+    PackedLogic4 result(1U);
+    result.fill(step.result);
+    member.registers[operation.destination] = std::move(result);
+}
+
+void Interpreter::Impl::StaticKernel::run_vital_memory(
+    const std::uint32_t member_index, const std::uint32_t pc)
+{
+    auto& member = members_[member_index];
+    const auto& operation
+        = operation_get<VitalMemoryDeclare>(member.operations()[pc]);
+    if (operation.destination >= member.registers.size()) {
+        fail(member_index, pc, "invalid register ID");
+    }
+    if (operation.load_file >= member.strings.size()) {
+        fail(member_index, pc, "invalid string register ID");
+    }
+    if (vital_memories_.size() < members_.size()) {
+        vital_memories_.resize(members_.size());
+    }
+    auto& memories = vital_memories_[member_index];
+    if (memories.size() >= std::numeric_limits<std::uint32_t>::max()) {
+        fail(member_index, pc, "VITAL memory handle space is exhausted");
+    }
+    memories.push_back(impl_.make_declared_vital_memory(member.process,
+        operation, member.strings[operation.load_file].str()));
+    member.registers[operation.destination]
+        = PackedLogic4::from_aval_bval(32, memories.size(), 0U);
+}
+
+void Interpreter::Impl::StaticKernel::run_host_attribute(
+    const std::uint32_t member_index, const std::uint32_t pc)
+{
+    auto& member = members_[member_index];
+    const auto destination = [&](const RegisterId id) -> PackedLogic4& {
+        if (id >= member.registers.size()) {
+            fail(member_index, pc, "invalid register ID");
+        }
+        return member.registers[id];
+    };
+    const auto kind_of = [&](const RegisterId id) {
+        return id < member.register_kinds.size() ? member.register_kinds[id]
+                                                 : ValueKind::logic4;
+    };
+    // The host's history of a host signal (IEEE 1076-2019 16.2.4), as the
+    // reference reads it (step_operation): the kernel's rounds are host
+    // cycles, so the current one is the host's.
+    const auto& operation = member.operations()[pc];
+    try {
+        if (const auto* event = operation_get_if<SignalEvent>(&operation)) {
+            destination(event->destination) = PackedLogic4(1,
+                impl_.signal_event_attribute(event->signal, event->selection)
+                    ? Logic4::one : Logic4::zero);
+        } else if (const auto* active = operation_get_if<SignalActive>(&operation)) {
+            destination(active->destination) = PackedLogic4(1,
+                impl_.signal_active_attribute(active->signal, active->selection)
+                    ? Logic4::one : Logic4::zero);
+        } else if (const auto* last = operation_get_if<SignalLastValue>(&operation)) {
+            destination(last->destination) = Impl::coerce_value_kind(
+                impl_.signal_last_value_attribute(last->signal, last->selection),
+                kind_of(last->destination));
+        } else if (const auto* elapsed = operation_get_if<SignalLastEvent>(&operation)) {
+            destination(elapsed->destination) = PackedLogic4::from_aval_bval(64,
+                impl_.signal_last_event_attribute(elapsed->signal,
+                    elapsed->selection), 0);
+        } else if (const auto* quiet = operation_get_if<SignalLastActive>(&operation)) {
+            destination(quiet->destination) = PackedLogic4::from_aval_bval(64,
+                impl_.signal_last_active_attribute(quiet->signal,
+                    quiet->selection), 0);
+        } else {
+            fail(member_index, pc,
+                "static kernel host attribute names no attribute operation");
+        }
+    } catch (const std::invalid_argument& error) {
+        fail(member_index, pc, error.what());
     }
 }
 
@@ -3158,6 +3512,11 @@ void Interpreter::Impl::StaticKernel::set_instruction_helpers(
             ...);
     }(std::make_index_sequence<wide_kinds.size()>());
     helpers.net_delay = &StaticKernel::native_net_delay;
+    helpers.vital_delay = &StaticKernel::native_dedicated<KOp::vital_delay>;
+    helpers.vital_check = &StaticKernel::native_dedicated<KOp::vital_check>;
+    helpers.vital_memory = &StaticKernel::native_dedicated<KOp::vital_memory>;
+    helpers.host_attribute
+        = &StaticKernel::native_dedicated<KOp::host_attribute>;
     helpers.sva_tick = &StaticKernel::native_sva_tick;
     helpers.sva_ensure = &StaticKernel::native_sva_ensure;
     helpers.sva_grow = &StaticKernel::native_sva_grow;
@@ -3184,6 +3543,8 @@ void Interpreter::Impl::StaticKernel::set_instruction_helpers(
     helpers.sva_bind = &StaticKernel::native_sva_bind;
     helpers.sva_verify_outcome = &StaticKernel::native_sva_verify_outcome;
     helpers.sva_report_grow = &StaticKernel::native_sva_report_grow;
+    // E2 K2: one helper per file operation and the computed report.
+    set_file_helpers(helpers);
     [&]<std::size_t... K>(std::index_sequence<K...>) {
         ((helpers.generic_ops[K] = &StaticKernel::native_generic_kind<K>), ...);
         ((helpers.step_ops[K] = &StaticKernel::native_step_kind<K>), ...);
@@ -3474,6 +3835,11 @@ const char* Interpreter::Impl::StaticKernel::execute_wide_alu(const CompiledBody
         result = (inst.sub & kw::reduce_count) != 0U
             ? count_bits_value(operand(1U, inst.x, inst.width),
                   static_cast<std::uint8_t>(inst.sub & 0x0FU))
+            : wide_reduce_nine_valued(inst)
+            // E2 F7: the nine-valued reduction of a Logic9 operand into a
+            // Logic9 result (std_logic_1164-body :509-576).
+            ? kw::reduce_logic9_value(static_cast<ReductionOperator>(inst.sub),
+                  operand(1U, inst.x, inst.width))
             : reduce_value(static_cast<ReductionOperator>(inst.sub),
                   operand(1U, inst.x, inst.width));
         break;

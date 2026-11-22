@@ -725,7 +725,7 @@ ParseResult VerilogParser::run() {
     }
     finish_unit_digests(design);
     normalize_udp_instances(design);
-    return ParseResult { std::move(design), std::move(diagnostics_) };
+    return ParseResult { std::move(design), std::move(diagnostics_), {} };
 }
 
 namespace {

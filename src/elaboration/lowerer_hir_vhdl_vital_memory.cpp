@@ -38,15 +38,12 @@ bool Lowerer::is_hir_vhdl_vital_memory_expression(
         || !expression->vhdl->referenced_name) {
         return false;
     }
-    const auto& source = *expression->vhdl;
-    const auto& reference = *source.referenced_name;
-    const auto qualified_name = reference.text();
-    if (!equal_ignoring_ascii_case(
-            simple_name_of(qualified_name), "vitaldeclarememory")
-        || !has_vital_package_qualification(qualified_name, "vital_memory")) {
-        return false;
-    }
-    return hir_vhdl_vital_intrinsic_visible(reference, source.scope);
+    // VitalDeclareMemory of IEEE.VITAL_Memory: a stamped native declaration;
+    // a user function of the same name is an ordinary one.
+    const auto* const native = hir_vhdl_vital_native(expression_id);
+    return native != nullptr
+        && native->package_id == semantic::VhdlNativePackage::ieee_vital_memory
+        && native->name == semantic::VhdlNativeName::vitaldeclarememory;
 }
 
 std::optional<RegisterId>
@@ -64,11 +61,22 @@ Lowerer::lower_hir_vhdl_vital_memory_expression(
     }
     const auto& source = *expression->vhdl;
     const auto span = hir_source_span(source.source);
-    const auto declared_result = simple_name_of(source.nominal_type);
+    // The result type, when the call's context fixes one, is the native
+    // VitalMemoryDataType.
+    const bool has_result_type
+        = source.type.kind == semantic::vhdl::TypeIdentity::Kind::declared
+        && source.type.declared.valid();
+    const auto* const result_type = has_result_type
+        ? semantic::vhdl_native_type_of(
+              *specialized_hir_unit_, source.type.declared)
+        : nullptr;
     if (expected_width != 32U
-        || (!declared_result.empty()
-            && !equal_ignoring_ascii_case(
-                declared_result, "vitalmemorydatatype"))) {
+        || (has_result_type
+            && (result_type == nullptr
+                || result_type->package_id
+                    != semantic::VhdlNativePackage::ieee_vital_memory
+                || result_type->name
+                    != semantic::VhdlNativeName::vitalmemorydatatype))) {
         report(
             "FSIM-ELAB-VITALMEM-001",
             "VitalDeclareMemory requires a VitalMemoryDataType result "

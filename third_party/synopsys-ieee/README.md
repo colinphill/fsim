@@ -6,8 +6,15 @@ This directory holds the Synopsys `std_logic_arith`, `std_logic_unsigned`,
 (Copyright (c) 1990, 1991, 1992 Synopsys, Inc.), byte-for-byte as shipped in
 the GHDL project.
 
-These files are included for reference only. fsim does not read them: it
-simulates these packages with its built-in models.
+fsim reads these files at build time: `scripts/derive_ieee_packages.py` derives
+the package declarations (the package body that follows each declaration in
+the file is cut; for VHDL-2008 and 2019 the declarations for
+`STD_ULOGIC_VECTOR` that are homographs of those for `STD_LOGIC_VECTOR` are
+deleted, `scripts/vhdl_synopsys_removals.tsv`) into
+`third_party/synopsys-derived`, which the precompiled `ieee` libraries are
+built from. The subprograms are implemented natively and bound to those
+declarations; the bodies kept in these files are the formal definition against
+which the native implementation is checked.
 
 Origin:
 

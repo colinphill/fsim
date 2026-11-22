@@ -219,6 +219,75 @@ class DesignIrBuilder final {
 
   [[nodiscard]] std::optional<semantic::UnitId> find_unit(
       const elaboration::SpecializationInfo& input) const noexcept {
+    const auto result = find_unit_indexed(input);
+    if (semantic::detail::verify_lookup_shadow()) {
+      // BD2 E2 shadow (verify only): the 2ca63ec8 loops over every unit.
+      std::optional<semantic::UnitId> old_result;
+      if (input.source_unit
+          && input.source_unit->value() < model_.units().size()
+          && model_.units()[input.source_unit->value()].id
+              == *input.source_unit) {
+        old_result = input.source_unit;
+      } else {
+        const auto input_language = language(input.language);
+        std::string_view primary = input.unit;
+        std::string_view secondary;
+        if (const auto open = primary.find('(');
+            open != std::string_view::npos && primary.ends_with(')')) {
+          secondary = primary.substr(open + 1U, primary.size() - open - 2U);
+          primary = primary.substr(0, open);
+        }
+        if (const auto separator = primary.rfind('.');
+            separator != std::string_view::npos) {
+          primary = primary.substr(separator + 1U);
+        }
+        for (const auto& unit : model_.units()) {
+          if (unit.language != input_language
+              || unit.library != input.library) {
+            continue;
+          }
+          if (!secondary.empty()) {
+            if (unit.name == secondary && unit.secondary_name == primary) {
+              old_result = unit.id;
+              break;
+            }
+            continue;
+          }
+          if (unit.name == primary || unit.secondary_name == primary) {
+            old_result = unit.id;
+            break;
+          }
+        }
+        if (!old_result) {
+          for (const auto& unit : model_.units()) {
+            if (unit.language != input_language || input.source.empty()) {
+              continue;
+            }
+            if (unit.source.value() >= model_.source_spans().size()) {
+              continue;
+            }
+            const auto& span = model_.source_spans()[unit.source.value()];
+            if (span.file.value() >= model_.source_files().size()) {
+              continue;
+            }
+            const auto& file = model_.source_files()[span.file.value()];
+            if (file.physical_name == input.source) {
+              old_result = unit.id;
+              break;
+            }
+          }
+        }
+      }
+      if (old_result != result) {
+        semantic::detail::lookup_shadow_mismatch(
+            "application_design_ir.cpp:find_unit: unit of a specialization");
+      }
+    }
+    return result;
+  }
+
+  [[nodiscard]] std::optional<semantic::UnitId> find_unit_indexed(
+      const elaboration::SpecializationInfo& input) const noexcept {
     if (input.source_unit
         && input.source_unit->value() < model_.units().size()
         && model_.units()[input.source_unit->value()].id
@@ -479,10 +548,34 @@ class DesignIrBuilder final {
       return;
     }
     // The callables of the unit, from the per-unit list.
+    const auto first_added = output.callables.size();
     if (const auto found = callables_by_unit_.find(output.unit.value());
         found != callables_by_unit_.end()) {
       output.callables.insert(output.callables.end(), found->second.begin(),
           found->second.end());
+    }
+    if (semantic::detail::verify_lookup_shadow()) {
+      // BD2 E2 shadow (verify only): the 2ca63ec8 loop over every
+      // declaration.
+      std::vector<semantic::DeclarationId> old_callables;
+      for (const auto& declaration : model_.declarations()) {
+        if (model_.scopes()[declaration.scope.value()].unit != output.unit) {
+          continue;
+        }
+        if (declaration.kind == semantic::DeclarationKind::function
+            || declaration.kind == semantic::DeclarationKind::procedure
+            || declaration.kind == semantic::DeclarationKind::task) {
+          old_callables.push_back(declaration.id);
+        }
+      }
+      if (!std::equal(old_callables.begin(), old_callables.end(),
+              output.callables.begin()
+                  + static_cast<std::ptrdiff_t>(first_added),
+              output.callables.end())
+          || old_callables.size() != output.callables.size() - first_added) {
+        semantic::detail::lookup_shadow_mismatch(
+            "application_design_ir.cpp:add_callables: callables of a unit");
+      }
     }
   }
 
@@ -658,6 +751,19 @@ class DesignIrBuilder final {
               && value_scope_name_source_.contains(
                   std::tuple<std::uint32_t, std::string_view, std::uint32_t> {
                       scope.value(), leaf, declaration_source->value() });
+          if (semantic::detail::verify_lookup_shadow()
+              && declares
+                  != (scope.valid()
+                      && std::ranges::any_of(model_.values(),
+                          [&](const semantic::Value& value) {
+                            return value.scope == scope && value.name == leaf
+                                && value.source == *declaration_source;
+                          }))) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 any_of.
+            semantic::detail::lookup_shadow_mismatch(
+                "application_design_ir.cpp:specialization_for_path: value of "
+                "a scope, name and source");
+          }
           if (declares) {
             return candidate.specialization;
           }
@@ -687,6 +793,42 @@ class DesignIrBuilder final {
       const std::string_view name,
       const semantic::SourceSpanId declaration_source,
       const di::SpecializationId specialization) const noexcept {
+    const auto result = find_value_indexed(name, declaration_source, specialization);
+    if (semantic::detail::verify_lookup_shadow()) {
+      // BD2 E2 shadow (verify only): the 2ca63ec8 loops over every value.
+      std::optional<semantic::ValueId> old_result;
+      for (const auto& value : model_.values()) {
+        if (value.name == name && value.source == declaration_source) {
+          old_result = value.id;
+          break;
+        }
+      }
+      if (!old_result && specialization.valid()) {
+        const auto scope
+            = result_.specializations()[specialization.value()].scope;
+        if (scope.valid()) {
+          const auto found = std::ranges::find_if(
+              model_.values(), [&](const semantic::Value& value) {
+                return value.scope == scope && value.name == name;
+              });
+          if (found != model_.values().end()) {
+            old_result = found->id;
+          }
+        }
+      }
+      if (old_result != result) {
+        semantic::detail::lookup_shadow_mismatch(
+            "application_design_ir.cpp:find_value: value by name and "
+            "source");
+      }
+    }
+    return result;
+  }
+
+  [[nodiscard]] std::optional<semantic::ValueId> find_value_indexed(
+      const std::string_view name,
+      const semantic::SourceSpanId declaration_source,
+      const di::SpecializationId specialization) const noexcept {
     if (const auto exact = value_by_name_source_.find(
             std::pair<std::string_view, std::uint32_t> {
                 name, declaration_source.value() });
@@ -708,6 +850,34 @@ class DesignIrBuilder final {
   }
 
   [[nodiscard]] std::optional<semantic::DeclarationId> find_declaration(
+      const std::optional<semantic::ValueId> value,
+      const semantic::SourceSpanId source,
+      const std::string_view name) const noexcept {
+    const auto result = find_declaration_indexed(value, source, name);
+    if (semantic::detail::verify_lookup_shadow()) {
+      // BD2 E2 shadow (verify only): the 2ca63ec8 find_if over every
+      // declaration.
+      const auto scope = value
+          ? model_.values()[value->value()].scope
+          : semantic::ScopeId{};
+      const auto found = std::ranges::find_if(
+          model_.declarations(), [&](const semantic::Declaration& item) {
+            return item.name == name && item.source == source
+                && (!scope.valid() || item.scope == scope);
+          });
+      const auto old_result = found == model_.declarations().end()
+          ? std::nullopt
+          : std::optional<semantic::DeclarationId>{found->id};
+      if (old_result != result) {
+        semantic::detail::lookup_shadow_mismatch(
+            "application_design_ir.cpp:find_declaration: declaration by "
+            "name and source");
+      }
+    }
+    return result;
+  }
+
+  [[nodiscard]] std::optional<semantic::DeclarationId> find_declaration_indexed(
       const std::optional<semantic::ValueId> value,
       const semantic::SourceSpanId source,
       const std::string_view name) const noexcept {
@@ -856,6 +1026,23 @@ class DesignIrBuilder final {
         if (value != value_by_scope_name_.end()) {
           alias_value = value->second;
         }
+        if (semantic::detail::verify_lookup_shadow()) {
+          // BD2 E2 shadow (verify only): the 2ca63ec8 find_if over every
+          // value.
+          const auto old_value = std::ranges::find_if(
+              model_.values(), [&](const semantic::Value& candidate) {
+                return candidate.scope == specialization_record.scope
+                    && candidate.name == alias_name;
+              });
+          const auto old_alias = old_value == model_.values().end()
+              ? std::optional<semantic::ValueId> { }
+              : std::optional<semantic::ValueId> { old_value->id };
+          if (old_alias != alias_value) {
+            semantic::detail::lookup_shadow_mismatch(
+                "application_design_ir.cpp: alias value of a scope and "
+                "name");
+          }
+        }
       }
       const auto alias_source = declaration_id
           ? std::optional<semantic::SourceSpanId>{
@@ -933,6 +1120,23 @@ class DesignIrBuilder final {
                 specialization_record.scope.value(), alias_name });
         if (value != value_by_scope_name_.end()) {
           alias_value = value->second;
+        }
+        if (semantic::detail::verify_lookup_shadow()) {
+          // BD2 E2 shadow (verify only): the 2ca63ec8 find_if over every
+          // value.
+          const auto old_value = std::ranges::find_if(
+              model_.values(), [&](const semantic::Value& candidate) {
+                return candidate.scope == specialization_record.scope
+                    && candidate.name == alias_name;
+              });
+          const auto old_alias = old_value == model_.values().end()
+              ? std::optional<semantic::ValueId> { }
+              : std::optional<semantic::ValueId> { old_value->id };
+          if (old_alias != alias_value) {
+            semantic::detail::lookup_shadow_mismatch(
+                "application_design_ir.cpp: alias value of a scope and "
+                "name");
+          }
         }
       }
       const auto alias_source = declaration_id
@@ -1317,6 +1521,17 @@ class DesignIrBuilder final {
     const auto* vhdl = vhdl_found == vhdl_units_by_id_.end()
         ? nullptr
         : vhdl_found->second;
+    if (semantic::detail::verify_lookup_shadow()) {
+      // BD2 E2 shadow (verify only): the 2ca63ec8 find_if.
+      const auto old_vhdl = std::ranges::find_if(checked_.vhdl_hir.units(),
+          [&](const semantic::vhdl::Unit& item) { return item.id == unit; });
+      const auto* const old_pointer
+          = old_vhdl == checked_.vhdl_hir.units().end() ? nullptr : &*old_vhdl;
+      if (old_pointer != vhdl) {
+        semantic::detail::lookup_shadow_mismatch(
+            "application_design_ir.cpp:unit_processes: VHDL HIR unit by id");
+      }
+    }
     if (vhdl != nullptr) {
       output = vhdl->processes;
       for (const auto& generate : vhdl->generates) {
@@ -1329,6 +1544,20 @@ class DesignIrBuilder final {
             == systemverilog_units_by_id_.end()
         ? nullptr
         : systemverilog_found->second;
+    if (semantic::detail::verify_lookup_shadow()) {
+      // BD2 E2 shadow (verify only): the 2ca63ec8 find_if.
+      const auto old_sv = std::ranges::find_if(
+          checked_.systemverilog_hir.units(),
+          [&](const semantic::sv::Unit& item) { return item.id == unit; });
+      const auto* const old_pointer
+          = old_sv == checked_.systemverilog_hir.units().end() ? nullptr
+                                                               : &*old_sv;
+      if (old_pointer != systemverilog) {
+        semantic::detail::lookup_shadow_mismatch(
+            "application_design_ir.cpp:unit_processes: SystemVerilog HIR "
+            "unit by id");
+      }
+    }
     if (systemverilog != nullptr) {
       output = systemverilog->processes;
       for (const auto& generate : systemverilog->generates) {
@@ -1386,6 +1615,22 @@ class DesignIrBuilder final {
     }
     const auto& legacy = elaborated_.specializations()[specialization.value()];
     const auto& indexes = specialization_process_index(specialization.value());
+    if (semantic::detail::verify_lookup_shadow()) {
+      // BD2 E2 shadow (verify only): the 2ca63ec8 find_if.
+      const auto old_direct = std::ranges::find_if(
+          legacy.semantic_processes, [&](const auto& candidate) {
+            return candidate.first == runtime_process;
+          });
+      const auto new_direct = indexes.semantic_process.find(runtime_process);
+      const bool old_found = old_direct != legacy.semantic_processes.end();
+      const bool new_found = new_direct != indexes.semantic_process.end();
+      if (old_found != new_found
+          || (old_found && !(old_direct->second == new_direct->second))) {
+        semantic::detail::lookup_shadow_mismatch(
+            "application_design_ir.cpp:source_process: semantic process of a "
+            "runtime process");
+      }
+    }
     if (const auto direct = indexes.semantic_process.find(runtime_process);
         direct != indexes.semantic_process.end()) {
       return direct->second;
@@ -1394,6 +1639,20 @@ class DesignIrBuilder final {
       return std::nullopt;
     }
     const auto found = indexes.position.find(runtime_process);
+    if (semantic::detail::verify_lookup_shadow()) {
+      // BD2 E2 shadow (verify only): the 2ca63ec8 find.
+      const auto old_found = std::ranges::find(legacy.processes, runtime_process);
+      const bool old_present = old_found != legacy.processes.end();
+      if (old_present != (found != indexes.position.end())
+          || (old_present
+              && static_cast<std::size_t>(
+                     std::distance(legacy.processes.begin(), old_found))
+                  != found->second)) {
+        semantic::detail::lookup_shadow_mismatch(
+            "application_design_ir.cpp:source_process: position of a runtime "
+            "process");
+      }
+    }
     if (found == indexes.position.end()) {
       return std::nullopt;
     }
@@ -1413,12 +1672,64 @@ class DesignIrBuilder final {
     }
     const auto& indexes = specialization_process_index(specialization.value());
     const auto found = indexes.statement_source.find(runtime_process);
+    if (semantic::detail::verify_lookup_shadow()) {
+      // BD2 E2 shadow (verify only): the 2ca63ec8 find.
+      const auto& sources
+          = elaborated_.specializations()[specialization.value()]
+                .statement_sources;
+      const auto old_found = std::ranges::find(
+          sources, runtime_process,
+          &std::pair<runtime::simir::ProcessId, semantic::SourceSpanId>::first);
+      const bool old_present = old_found != sources.end();
+      if (old_present != (found != indexes.statement_source.end())
+          || (old_present && !(old_found->second == found->second))) {
+        semantic::detail::lookup_shadow_mismatch(
+            "application_design_ir.cpp:statement_source: statement source of "
+            "a runtime process");
+      }
+    }
     return found != indexes.statement_source.end()
         ? std::optional<semantic::SourceSpanId>{found->second}
         : std::nullopt;
   }
 
   [[nodiscard]] di::SpecializationId process_specialization(
+      const runtime::simir::ProcessId process,
+      const std::string_view name) const {
+    const auto result = process_specialization_indexed(process, name);
+    if (semantic::detail::verify_lookup_shadow()) {
+      // BD2 E2 shadow (verify only): the 2ca63ec8 loops over every
+      // specialization and SystemC object.
+      std::optional<di::SpecializationId> old_result;
+      for (std::size_t index = 0; index < hdl_specialization_count_; ++index) {
+        const auto& processes = elaborated_.specializations()[index].processes;
+        if (std::ranges::find(processes, process) != processes.end()) {
+          old_result = di::SpecializationId::from_index(
+              static_cast<std::uint32_t>(index));
+          break;
+        }
+      }
+      if (!old_result) {
+        for (const auto& object : elaborated_.systemc_objects()) {
+          if (object.process && *object.process == process) {
+            old_result = specialization_for_path(object.name);
+            break;
+          }
+        }
+      }
+      if (!old_result) {
+        old_result = specialization_for_path(name);
+      }
+      if (!(*old_result == result)) {
+        semantic::detail::lookup_shadow_mismatch(
+            "application_design_ir.cpp:process_specialization: "
+            "specialization of a runtime process");
+      }
+    }
+    return result;
+  }
+
+  [[nodiscard]] di::SpecializationId process_specialization_indexed(
       const runtime::simir::ProcessId process,
       const std::string_view name) const {
     // BD2 E1 R2: the first specialization listing the process, and the
@@ -1540,6 +1851,25 @@ class DesignIrBuilder final {
       } else {
         // BD2 E1 R2: the first SystemC object of the process, indexed.
         build_process_owner_index();
+        if (semantic::detail::verify_lookup_shadow()) {
+          // BD2 E2 shadow (verify only): the 2ca63ec8 find_if.
+          const auto old_named = std::ranges::find_if(
+              elaborated_.systemc_objects(), [&](const auto& object) {
+                return object.process && *object.process == runtime_id;
+              });
+          const auto new_named = systemc_object_of_process_.find(runtime_id);
+          const bool old_present
+              = old_named != elaborated_.systemc_objects().end();
+          if (old_present != (new_named != systemc_object_of_process_.end())
+              || (old_present
+                  && static_cast<std::size_t>(std::distance(
+                         elaborated_.systemc_objects().begin(), old_named))
+                      != new_named->second)) {
+            semantic::detail::lookup_shadow_mismatch(
+                "application_design_ir.cpp: SystemC object of a runtime "
+                "process (process source)");
+          }
+        }
         if (const auto named = systemc_object_of_process_.find(runtime_id);
             named != systemc_object_of_process_.end()) {
           output.source = source(
@@ -1613,6 +1943,21 @@ class DesignIrBuilder final {
       const auto* named = named_index == systemc_object_of_process_.end()
           ? nullptr
           : &elaborated_.systemc_objects()[named_index->second];
+      if (semantic::detail::verify_lookup_shadow()) {
+        // BD2 E2 shadow (verify only): the 2ca63ec8 find_if.
+        const auto old_named = std::ranges::find_if(
+            elaborated_.systemc_objects(), [&](const auto& object) {
+              return object.process && *object.process == input.process;
+            });
+        const auto* const old_pointer
+            = old_named == elaborated_.systemc_objects().end() ? nullptr
+                                                               : &*old_named;
+        if (old_pointer != named) {
+          semantic::detail::lookup_shadow_mismatch(
+              "application_design_ir.cpp: SystemC object of a runtime "
+              "process (boundary)");
+        }
+      }
       add_boundary(
           di::BoundaryKind::systemc_process,
           named == nullptr
@@ -2121,6 +2466,17 @@ bool valid_runtime_projection(
     object_paths.emplace(object.kind, design.path(object.path));
   }
   for (const auto& instance : runtime.systemc_instances()) {
+    if (semantic::detail::verify_lookup_shadow()
+        && std::ranges::none_of(
+               design.boundaries(), [&](const auto& boundary) {
+                 return boundary.kind == BoundaryKind::systemc_instance
+                     && design.path(boundary.path) == instance.instance;
+               }) != !instance_boundary_paths.contains(instance.instance)) {
+      // BD2 E2 shadow (verify only): the 2ca63ec8 none_of.
+      semantic::detail::lookup_shadow_mismatch(
+          "application_design_ir.cpp:valid_runtime_projection: SystemC "
+          "instance boundary");
+    }
     if (!instance_boundary_paths.contains(instance.instance)) {
       if (trace_projection) {
         std::cerr << "[fsim-design-ir] systemc_instance_boundary_missing path="
@@ -2131,6 +2487,25 @@ bool valid_runtime_projection(
   }
   for (const auto& input : runtime.systemc_objects()) {
     if (input.kind == elaboration::SystemCNamedObjectKind::process) {
+      if (semantic::detail::verify_lookup_shadow()
+          && std::ranges::none_of(
+                 design.boundaries(), [&](const auto& boundary) {
+                   return boundary.kind == BoundaryKind::systemc_process
+                       && design.path(boundary.path) == input.name
+                       && boundary.process
+                       && input.process
+                       && design.processes()[boundary.process->value()]
+                              .runtime_index == *input.process;
+                 })
+              != (!input.process
+                  || !process_boundaries.contains(
+                      std::pair<std::string_view, std::uint64_t> { input.name,
+                          *input.process }))) {
+        // BD2 E2 shadow (verify only): the 2ca63ec8 none_of.
+        semantic::detail::lookup_shadow_mismatch(
+            "application_design_ir.cpp:valid_runtime_projection: SystemC "
+            "process boundary");
+      }
       if (!input.process
           || !process_boundaries.contains(
               std::pair<std::string_view, std::uint64_t> { input.name,
@@ -2164,6 +2539,19 @@ bool valid_runtime_projection(
       }
       return ObjectKind::systemc_module;
     }();
+    if (semantic::detail::verify_lookup_shadow()
+        && std::ranges::none_of(
+               design.objects(), [&](const auto& object) {
+                 return object.kind == expected
+                     && design.path(object.path) == input.name;
+               }) != !object_paths.contains(
+                   std::pair<ObjectKind, std::string_view> { expected,
+                       input.name })) {
+      // BD2 E2 shadow (verify only): the 2ca63ec8 none_of.
+      semantic::detail::lookup_shadow_mismatch(
+          "application_design_ir.cpp:valid_runtime_projection: SystemC "
+          "object");
+    }
     if (!object_paths.contains(
             std::pair<ObjectKind, std::string_view> { expected, input.name })) {
       if (trace_projection) {

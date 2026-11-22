@@ -1348,6 +1348,182 @@ InputScanResult scan_vhdl_logic9(
     return result;
 }
 
+// The READ, OREAD and HREAD of the Synopsys STD_LOGIC_TEXTIO package
+// (third_party/synopsys-ieee/std_logic_textio.vhdl, 1987 edition tree) for
+// STD_ULOGIC and STD_ULOGIC_VECTOR, step by step as its body does them (T:
+// that file). They differ from the 1164 package in: white space is ' ', CR
+// and HT only (T:95-98, T:117-120); the characters after the first are read
+// as one string with no skipping and checked afterwards (T:128-135); no
+// underscore handling; a failed READ yields all 'U' (T:100-102, T:122-126);
+// OREAD and HREAD accept digits only (no X or Z digits, T:275-280), a failed
+// one leaves the wrapper's all-'0' temporary (T:546-602) and an odd length
+// returns before reading (T:338-341, T:481-484). The messages are those of the
+// body's assertions (reported by the caller when GOOD is absent, severity
+// ERROR).
+InputScanResult scan_vhdl_synopsys_logic9(
+    const FileScan& operation, Scanner& scanner)
+{
+    InputScanResult result;
+    result.values.resize(operation.conversions.size());
+    const auto& conversion = operation.conversions.front();
+    const std::size_t width = conversion.target.width;
+    const auto format = conversion.format;
+    const bool scalar = format == InputScanFormat::vhdl_logic9_scalar;
+    const bool octal = format == InputScanFormat::vhdl_logic9_octal;
+    const bool hexadecimal
+        = format == InputScanFormat::vhdl_logic9_hexadecimal;
+    const bool radix = octal || hexadecimal;
+    // The value of a failed read: 'U' for READ, the wrapper's '0' for the
+    // radix reads.
+    const auto failed_value = [&] {
+        return InputScanValue {
+            PackedLogic4::from_logic9_msb_string(
+                std::string(width, radix ? '0' : 'U')),
+            { }, false
+        };
+    };
+    result.values.front() = failed_value();
+    const auto fail = [&](std::string message) {
+        result.diagnostic = std::move(message);
+        result.assignments = 0;
+        result.consumed = scanner.consumed();
+    };
+    const auto succeed = [&](const std::string_view elements) {
+        result.values.front() = InputScanValue {
+            PackedLogic4::from_logic9_msb_string(elements), { }, false
+        };
+        result.assignments = 1;
+        result.consumed = scanner.consumed();
+    };
+    const auto logic9_literal = [](const std::int32_t character) {
+        return character >= 0
+            && std::string_view { "UX01ZWLH-" }.find(
+                   static_cast<char>(character))
+            != std::string_view::npos;
+    };
+    const std::string_view read_name = scalar
+        ? "READ(STD_ULOGIC) "
+        : "READ(STD_ULOGIC_VECTOR) ";
+    const std::string_view radix_name = octal ? "OREAD " : "HREAD ";
+    const auto illegal_character = [&](const std::int32_t character) {
+        fail(std::string { read_name } + "Error: Character '"
+            + static_cast<char>(character)
+            + "' read, expected STD_ULOGIC literal.");
+    };
+    const auto illegal_digit = [&](const std::int32_t character) {
+        fail(std::string { radix_name } + "Error: Read a '"
+            + static_cast<char>(character)
+            + (octal ? "', expected an Octal character (0-7)."
+                     : "', expected a Hex character (0-F)."));
+    };
+    const std::size_t bits = octal ? 3U : 4U;
+    if (radix && width % bits != 0U) {
+        // T:338-341, T:481-484: returns before reading anything.
+        fail(std::string { radix_name }
+            + "Error: Trying to read vector with an odd (non multiple of "
+            + (octal ? "3" : "4") + ") length");
+        result.consumed = 0U;
+        return result;
+    }
+    // The loop `read(l, c); exit when c /= ' ' and c /= CR and c /= HT`
+    // (T:95-98); at the end of the line the READ of the CHARACTER fails and
+    // the body goes on with the variable's initial NUL.
+    std::int32_t first = scanner.read();
+    while (first == ' ' || first == '\r' || first == '\t') {
+        first = scanner.read();
+    }
+    if (first < 0) {
+        fail(std::string { radix ? radix_name : read_name }
+            + "End of string encountered");
+        return result;
+    }
+    if (width == 0U) {
+        scanner.unread(first);
+        result.assignments = 1;
+        result.consumed = scanner.consumed();
+        return result;
+    }
+    if (!radix) {
+        if (!logic9_literal(first)) {
+            illegal_character(first);
+            return result;
+        }
+        std::string elements(1U, static_cast<char>(first));
+        if (!scalar) {
+            // `read(l, s)` of the other length-1 characters (T:128).
+            std::string rest;
+            for (std::size_t index = 1U; index < width; ++index) {
+                const auto character = scanner.read();
+                if (character < 0) {
+                    fail(std::string { read_name }
+                        + "End of string encountered");
+                    return result;
+                }
+                rest.push_back(static_cast<char>(character));
+            }
+            for (const auto character : rest) {
+                if (!logic9_literal(static_cast<unsigned char>(character))) {
+                    illegal_character(
+                        static_cast<unsigned char>(character));
+                    return result;
+                }
+            }
+            elements += rest;
+        }
+        succeed(elements);
+        return result;
+    }
+    // Char2QuadBits / Char2TriBits (T:240-282, T:410-432): digits only.
+    const auto digit_bits = [&](const std::int32_t character)
+        -> std::optional<std::string> {
+        std::int32_t value = -1;
+        if (character >= '0' && character <= '9') {
+            value = character - '0';
+        } else if (hexadecimal && character >= 'A' && character <= 'F') {
+            value = character - 'A' + 10;
+        } else if (hexadecimal && character >= 'a' && character <= 'f') {
+            value = character - 'a' + 10;
+        }
+        if (value < 0 || value >= (octal ? 8 : 16)) {
+            return std::nullopt;
+        }
+        std::string text;
+        for (std::size_t bit = bits; bit-- > 0U;) {
+            text.push_back(
+                ((value >> static_cast<int>(bit)) & 1) != 0 ? '1' : '0');
+        }
+        return text;
+    };
+    const auto head = digit_bits(first);
+    if (!head) {
+        illegal_digit(first);
+        return result;
+    }
+    std::string elements = *head;
+    const std::size_t digits = width / bits;
+    std::string rest;
+    for (std::size_t index = 1U; index < digits; ++index) {
+        const auto character = scanner.read();
+        if (character < 0) {
+            // `read(L, s, ok)` fails (T:354-357, T:497-501).
+            fail(std::string { radix_name }
+                + "Error: Failed to read the STRING");
+            return result;
+        }
+        rest.push_back(static_cast<char>(character));
+    }
+    for (const auto character : rest) {
+        const auto text = digit_bits(static_cast<unsigned char>(character));
+        if (!text) {
+            illegal_digit(static_cast<unsigned char>(character));
+            return result;
+        }
+        elements += *text;
+    }
+    succeed(elements);
+    return result;
+}
+
 InputScanResult scan_formatted_input_impl(
     const FileScan& operation,
     const std::function<std::int32_t()>& read,
@@ -1357,6 +1533,9 @@ InputScanResult scan_formatted_input_impl(
     Scanner scanner { read, unread };
     if (vhdl_textio_logic9(operation)) {
         return scan_vhdl_logic9(operation, scanner);
+    }
+    if (vhdl_textio_logic9_synopsys(operation)) {
+        return scan_vhdl_synopsys_logic9(operation, scanner);
     }
     const bool vhdl_textio_line = vhdl_textio_read(operation);
     const bool vhdl_textio_2008 = vhdl_textio_read_2008(operation);

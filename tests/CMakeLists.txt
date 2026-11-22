@@ -6829,7 +6829,8 @@ endif()
 # error must contain named in its header, on every runtime engine.
 if(TARGET fsim)
   file(GLOB runtime_error_fixtures CONFIGURE_DEPENDS
-    "${PROJECT_SOURCE_DIR}/tests/fixtures/compliance/runtime_errors/*.sv")
+    "${PROJECT_SOURCE_DIR}/tests/fixtures/compliance/runtime_errors/*.sv"
+    "${PROJECT_SOURCE_DIR}/tests/fixtures/compliance/runtime_errors/*.vhd")
   foreach(runtime_error_fixture IN LISTS runtime_error_fixtures)
     get_filename_component(runtime_error_name "${runtime_error_fixture}" NAME_WE)
     foreach(runtime_error_engine IN LISTS compliance_engines)

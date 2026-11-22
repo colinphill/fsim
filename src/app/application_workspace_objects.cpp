@@ -177,16 +177,31 @@ std::optional<ObjectSelection> resolve_selection(
                                  const auto& records,
                                  const library::UnitIndexEntry& wanted)
         -> std::optional<std::size_t> {
-        const auto found = table.find(key);
-        if (found == table.end()) {
-            return std::nullopt;
-        }
-        for (const auto position : found->second) {
-            if (records[position] == wanted) {
-                return position;
+        std::optional<std::size_t> answer;
+        if (const auto found = table.find(key); found != table.end()) {
+            for (const auto position : found->second) {
+                if (records[position] == wanted) {
+                    answer = position;
+                    break;
+                }
             }
         }
-        return std::nullopt;
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 find over every
+            // record.
+            const auto old_found = std::ranges::find(records, wanted);
+            const std::optional<std::size_t> old_answer
+                = old_found == records.end()
+                ? std::nullopt
+                : std::optional<std::size_t> { static_cast<std::size_t>(
+                      std::distance(records.begin(), old_found)) };
+            if (old_answer != answer) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "application_workspace_objects.cpp:resolve_selection: "
+                    "unit entry by equality");
+            }
+        }
+        return answer;
     };
     for (const auto& entry : selection.active_units) {
         const auto lookup_key = entry_key(entry);
@@ -701,6 +716,19 @@ std::optional<CompilationWorkspace> load_workspace_objects(
                 continue;
             }
             const auto file = spans[unit.source.value()].file;
+            if (semantic::detail::verify_lookup_shadow() && file.valid()
+                && file.value() < files.size()
+                && !files[file.value()].content_digest.empty()
+                && (std::ranges::find(
+                        digests, files[file.value()].content_digest)
+                           != digests.end())
+                    != known_digests.contains(
+                        files[file.value()].content_digest)) {
+                // BD2 E2 shadow (verify only): the 2ca63ec8 find.
+                semantic::detail::lookup_shadow_mismatch(
+                    "application_workspace_objects.cpp:load_workspace_objects: "
+                    "recorded VHDL source digest");
+            }
             if (file.valid() && file.value() < files.size()
                 && !files[file.value()].content_digest.empty()
                 && known_digests.insert(files[file.value()].content_digest)

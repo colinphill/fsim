@@ -65,6 +65,25 @@ std::vector<const vhdl::Unit*> vhdl_package_declarations(
         }
         packages.push_back(&package);
     }
+    if (semantic::detail::verify_lookup_shadow()) {
+        // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
+        std::vector<const vhdl::Unit*> old_packages;
+        for (const auto& package : design.vhdl_units()) {
+            if (package.kind != vhdl::UnitKind::package
+                || !package.primary_name.empty()
+                || !same_vhdl_identifier(package.name, name)
+                || !same_vhdl_identifier(
+                    support::normalized_library(package.library), library)) {
+                continue;
+            }
+            old_packages.push_back(&package);
+        }
+        if (old_packages != packages) {
+            semantic::detail::lookup_shadow_mismatch(
+                "compiled_design_resolver.cpp:vhdl_package_declarations: "
+                "package declarations of the name");
+        }
+    }
     return packages;
 }
 
@@ -75,6 +94,21 @@ std::vector<std::uint32_t> classes_with_declaration_identity(
 {
     const auto positions
         = design.systemverilog_classes_with_declaration_identity(identity);
+    if (semantic::detail::verify_lookup_shadow()) {
+        // BD2 E2 shadow (verify only): the 2ca63ec8 loops.
+        std::vector<std::uint32_t> old_positions;
+        const auto& classes = design.systemverilog_hir.classes();
+        for (std::size_t position { }; position < classes.size(); ++position) {
+            if (sv::class_declaration_identity(classes[position]) == identity) {
+                old_positions.push_back(static_cast<std::uint32_t>(position));
+            }
+        }
+        if (!std::ranges::equal(old_positions, positions)) {
+            semantic::detail::lookup_shadow_mismatch(
+                "compiled_design_resolver.cpp:"
+                "classes_with_declaration_identity: classes of the identity");
+        }
+    }
     return { positions.begin(), positions.end() };
 }
 
@@ -98,7 +132,53 @@ std::vector<const vhdl::Unit*> vhdl_package_bodies_declaring(
             bodies.push_back(&unit);
         }
     }
+    if (semantic::detail::verify_lookup_shadow()) {
+        // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
+        std::vector<const vhdl::Unit*> old_bodies;
+        for (const auto& unit : design.vhdl_units()) {
+            if (unit.kind != vhdl::UnitKind::package
+                || unit.primary_name.empty()
+                || !same_vhdl_identifier(unit.library, package_unit.library)
+                || !same_vhdl_identifier(unit.name, package_unit.name)) {
+                continue;
+            }
+            old_bodies.push_back(&unit);
+        }
+        if (old_bodies != bodies) {
+            semantic::detail::lookup_shadow_mismatch(
+                "compiled_design_resolver.cpp:vhdl_package_bodies_declaring: "
+                "package body units");
+        }
+    }
     return bodies;
+}
+
+// BD2 E2 shadow (verify only): the SystemVerilog package units of a library
+// by the library index against the 2ca63ec8 loop over every unit.
+void shadow_check_systemverilog_package_units_in_library(
+    const CompiledDesign& design, const std::string_view library,
+    const char* const site)
+{
+    const auto& units = design.systemverilog_hir.units();
+    std::vector<std::uint32_t> new_positions;
+    for (const auto position : design.systemverilog_units_in_library(library)) {
+        if (units[position].kind == sv::UnitKind::package) {
+            new_positions.push_back(position);
+        }
+    }
+    std::vector<std::uint32_t> old_positions;
+    for (std::size_t position { }; position < units.size(); ++position) {
+        const auto& package = units[position];
+        if (package.kind != sv::UnitKind::package
+            || support::normalized_library(package.library)
+                != support::normalized_library(library)) {
+            continue;
+        }
+        old_positions.push_back(static_cast<std::uint32_t>(position));
+    }
+    if (new_positions != old_positions) {
+        semantic::detail::lookup_shadow_mismatch(site);
+    }
 }
 
 const bool semantic_profile_diagnostics_enabled
@@ -152,8 +232,33 @@ const sv::Unit* source_package_for_compilation_unit(
         || compilation_unit.compilation_unit_identity.empty()) {
         return nullptr;
     }
-    return design.systemverilog_compilation_unit_package(compilation_unit)
-        .value_or(nullptr);
+    const auto* result
+        = design.systemverilog_compilation_unit_package(compilation_unit)
+              .value_or(nullptr);
+    if (semantic::detail::verify_lookup_shadow()) {
+        // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
+        const auto matches = [&](const sv::Unit& candidate) {
+            return candidate.kind == sv::UnitKind::package
+                && candidate.compilation_unit_package
+                && normalized_library(candidate.library)
+                    == normalized_library(compilation_unit.library)
+                && candidate.compilation_unit_identity
+                    == compilation_unit.compilation_unit_identity;
+        };
+        const auto units = design.systemverilog_units();
+        const auto found = std::ranges::find_if(units, matches);
+        const sv::Unit* old_result
+            = found == units.end()
+                || std::ranges::count_if(units, matches) != 1U
+            ? nullptr : &*found;
+        if (result != old_result) {
+            semantic::detail::lookup_shadow_mismatch(
+                "compiled_design_resolver.cpp:"
+                "source_package_for_compilation_unit: package of the "
+                "compilation unit");
+        }
+    }
+    return result;
 }
 
 bool simple_systemverilog_identifier(const std::string_view value)
@@ -417,11 +522,33 @@ void visit_systemverilog_declarations_in_scope(
 {
     if (const auto indexed
         = design.systemverilog_declarations_in_scope(scope)) {
+        std::vector<DeclarationId> shadow_new;
         for (const auto id : *indexed) {
             const auto declaration = find_declaration(
                 design, effective, id);
             if (declaration && declaration->systemverilog != nullptr) {
+                if (semantic::detail::verify_lookup_shadow()) {
+                    shadow_new.push_back(declaration->systemverilog->id);
+                }
                 visitor(*declaration);
+            }
+        }
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
+            std::vector<DeclarationId> old_ids;
+            for (const auto& stored : design.systemverilog_hir.declarations()) {
+                const auto declaration = find_declaration(
+                    design, effective, stored.id);
+                if (declaration && declaration->systemverilog != nullptr
+                    && declaration->systemverilog->scope == scope) {
+                    old_ids.push_back(declaration->systemverilog->id);
+                }
+            }
+            if (old_ids != shadow_new) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "compiled_design_resolver.cpp:"
+                    "visit_systemverilog_declarations_in_scope: "
+                    "declarations of the scope");
             }
         }
         return;
@@ -480,11 +607,33 @@ void visit_vhdl_declarations_in_scope(const CompiledDesign& design,
         }
     }
     if (const auto indexed = design.vhdl_declarations_in_scope(scope)) {
+        std::vector<DeclarationId> shadow_new;
         for (const auto id : *indexed) {
             const auto declaration = find_declaration(
                 design, effective, id);
             if (declaration && declaration->vhdl != nullptr) {
+                if (semantic::detail::verify_lookup_shadow()) {
+                    shadow_new.push_back(declaration->vhdl->id);
+                }
                 visitor(*declaration->vhdl);
+            }
+        }
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
+            std::vector<DeclarationId> old_ids;
+            for (const auto& stored : design.vhdl_hir.declarations()) {
+                const auto declaration = find_declaration(
+                    design, effective, stored.id);
+                if (declaration && declaration->vhdl != nullptr
+                    && declaration->vhdl->scope == scope) {
+                    old_ids.push_back(declaration->vhdl->id);
+                }
+            }
+            if (old_ids != shadow_new) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "compiled_design_resolver.cpp:"
+                    "visit_vhdl_declarations_in_scope: declarations of the "
+                    "scope");
             }
         }
         return;
@@ -514,11 +663,26 @@ std::optional<TypeId> systemverilog_declared_type(
     }
     // BD2 E1 R1: the type declared by the declaration (first), by index.
     const auto type_position = design.systemverilog_type_of(declaration.id);
+    std::optional<TypeId> indexed_result;
     if (type_position
         && *type_position < design.systemverilog_hir.types().size()) {
-        return design.systemverilog_hir.types()[*type_position].id;
+        indexed_result = design.systemverilog_hir.types()[*type_position].id;
     }
-    return std::nullopt;
+    if (semantic::detail::verify_lookup_shadow()) {
+        // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
+        const auto& types = design.systemverilog_hir.types();
+        const auto found = std::ranges::find(
+            types, declaration.id, &sv::TypeDefinition::declaration);
+        const std::optional<TypeId> old_result
+            = found != types.end() ? std::optional { found->id }
+                                   : std::nullopt;
+        if (old_result != indexed_result) {
+            semantic::detail::lookup_shadow_mismatch(
+                "compiled_design_resolver.cpp:systemverilog_declared_type: "
+                "type declared by the declaration");
+        }
+    }
+    return indexed_result;
 }
 
 bool accepted(const CompiledDesign& design,
@@ -965,7 +1129,7 @@ std::size_t scope_depth(
     return result;
 }
 
-bool systemverilog_package_references(const CompiledDesign& design,
+bool systemverilog_package_references_indexed(const CompiledDesign& design,
     const sv::Unit& package, const std::string_view name)
 {
     // BD2 E1 R1: the package's own expressions and declarations come from
@@ -1018,6 +1182,70 @@ bool systemverilog_package_references(const CompiledDesign& design,
         }
     }
     return false;
+}
+
+// BD2 E2 shadow (verify only): the 2ca63ec8 whole-table loops.
+bool systemverilog_package_references_old(const CompiledDesign& design,
+    const sv::Unit& package, const std::string_view name)
+{
+    const auto& scopes = design.semantics.scopes();
+    const auto in_package = [&](const ScopeId scope) {
+        return scope.valid() && scope.value() < scopes.size()
+            && scopes[scope.value()].unit == package.id;
+    };
+    const auto names = [&](const std::string_view text) {
+        return text == name
+            || (text.size() > name.size() && text.ends_with(name)
+                && text.substr(0U, text.size() - name.size())
+                       .ends_with("::"));
+    };
+    for (const auto& expression : design.systemverilog_hir.expressions()) {
+        if (in_package(expression.scope)
+            && (names(expression.text)
+                || (expression.referenced_name
+                    && names(expression.referenced_name->spelling)))) {
+            return true;
+        }
+    }
+    for (const auto& declaration : design.systemverilog_hir.declarations()) {
+        if (declaration.name == name
+            && (declaration.form == sv::DeclarationForm::parameter
+                || declaration.form == sv::DeclarationForm::local_parameter)) {
+            return true;
+        }
+        if (!in_package(declaration.scope)) {
+            continue;
+        }
+        if (declaration.type && names(declaration.type->target.spelling)) {
+            return true;
+        }
+        const auto value = declaration.initializer
+            ? design.find_expression(*declaration.initializer)
+            : std::nullopt;
+        if (value && value->systemverilog != nullptr
+            && (names(value->systemverilog->text)
+                || (value->systemverilog->referenced_name
+                    && names(
+                        value->systemverilog->referenced_name->spelling)))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool systemverilog_package_references(const CompiledDesign& design,
+    const sv::Unit& package, const std::string_view name)
+{
+    const bool result
+        = systemverilog_package_references_indexed(design, package, name);
+    if (semantic::detail::verify_lookup_shadow()
+        && result != systemverilog_package_references_old(
+            design, package, name)) {
+        semantic::detail::lookup_shadow_mismatch(
+            "compiled_design_resolver.cpp:systemverilog_package_references: "
+            "package references the name");
+    }
+    return result;
 }
 
 template <typename AppendDirect>
@@ -1131,6 +1359,41 @@ std::optional<TypeId> vhdl_protected_type_of_body(
         }
         result = candidate.id;
     }
+    if (semantic::detail::verify_lookup_shadow()) {
+        // BD2 E2 shadow (verify only): the 2ca63ec8 full-table loop (the
+        // former fallback when the name index was absent).
+        std::optional<TypeId> old_result;
+        bool old_ambiguous = false;
+        for (std::size_t index { }; index < types.size(); ++index) {
+            const auto& candidate = types[index];
+            if (candidate.form != vhdl::TypeForm::protected_type
+                || !same_vhdl_identifier(candidate.name, body.name)) {
+                continue;
+            }
+            const auto* candidate_unit = unit_of(candidate.declaration);
+            if (body_unit != nullptr && candidate_unit != nullptr
+                && (!same_vhdl_identifier(
+                        candidate_unit->name, body_unit->name)
+                    || !same_vhdl_identifier(
+                        normalized_library(candidate_unit->library),
+                        normalized_library(body_unit->library)))) {
+                continue;
+            }
+            if (old_result && *old_result != candidate.id) {
+                old_ambiguous = true;
+                break;
+            }
+            old_result = candidate.id;
+        }
+        if (old_ambiguous) {
+            old_result.reset();
+        }
+        if (old_result != result) {
+            semantic::detail::lookup_shadow_mismatch(
+                "compiled_design_resolver.cpp:vhdl_protected_type_of_body: "
+                "protected type of the body");
+        }
+    }
     return result;
 }
 
@@ -1169,6 +1432,22 @@ std::optional<ScopeId> vhdl_protected_declaration_scope(
             && types[position].declaration == *owner) {
             body = &types[position];
             break;
+        }
+    }
+    if (semantic::detail::verify_lookup_shadow()) {
+        // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
+        const auto old_body = std::ranges::find_if(types,
+            [&](const vhdl::TypeDefinition& candidate) {
+                return candidate.form == vhdl::TypeForm::protected_body
+                    && candidate.declaration == *owner;
+            });
+        const vhdl::TypeDefinition* old_pointer
+            = old_body != types.end() ? &*old_body : nullptr;
+        if (old_pointer != body) {
+            semantic::detail::lookup_shadow_mismatch(
+                "compiled_design_resolver.cpp:"
+                "vhdl_protected_declaration_scope: protected body of the "
+                "declaration");
         }
     }
     const auto declared = body != nullptr
@@ -1344,16 +1623,7 @@ VhdlProfileTypeClass vhdl_profile_type_class(
         return VhdlProfileTypeClass::floating;
     }
     if (same_vhdl_identifier(spelling, "string")
-        || spelling.ends_with("_vector")
-        || subtype.provided_type == vhdl::ProvidedType::std_logic_arith_signed
-        || subtype.provided_type == vhdl::ProvidedType::std_logic_arith_unsigned
-        || same_vhdl_identifier(spelling, "ufixed")
-        || same_vhdl_identifier(spelling, "sfixed")
-        || same_vhdl_identifier(spelling, "unresolved_ufixed")
-        || same_vhdl_identifier(spelling, "unresolved_sfixed")
-        || same_vhdl_identifier(spelling, "float")
-        || same_vhdl_identifier(spelling, "unresolved_float")
-        || same_vhdl_identifier(spelling, "u_float")) {
+        || spelling.ends_with("_vector")) {
         return VhdlProfileTypeClass::array;
     }
     switch (subtype.domain) {
@@ -1497,11 +1767,111 @@ std::vector<const vhdl::Unit*> vhdl_lookup_units(
 }
 
 
+// BD2 E2 shadow (verify only): the 2ca63ec8 whole-table collector.
+std::vector<CompiledVhdlImport> shadow_collect_vhdl_linked_imports(
+    const CompiledDesign& design,
+    const std::vector<const vhdl::Unit*>& lookup_units)
+{
+    std::vector<CompiledVhdlImport> result;
+    for (const auto* unit : lookup_units) {
+        for (const auto& reference : design.references()) {
+            if (reference.kind != CompiledReferenceKind::package
+                || reference.owner != unit->id) {
+                continue;
+            }
+            for (const auto& item : unit->context) {
+                if (item.kind != vhdl::ContextKind::use_clause) {
+                    continue;
+                }
+                for (const auto& selected : item.selected_names) {
+                    const auto parts = vhdl_name_parts(
+                        vhdl_spelling(selected));
+                    if (parts.size() != 2U && parts.size() != 3U) {
+                        continue;
+                    }
+                    const auto library_prefix
+                        = vhdl::use_name_has_library_prefix(
+                            *unit, parts.size(), parts.front());
+                    const auto specified_library = library_prefix
+                        ? std::string_view { parts.front() }
+                        : normalized_library(unit->library);
+                    const auto library = same_vhdl_identifier(
+                            specified_library, "work")
+                        ? normalized_library(unit->library)
+                        : specified_library;
+                    const auto package = library_prefix
+                        ? std::string_view { parts[1] }
+                        : std::string_view { parts.front() };
+                    if (!same_vhdl_identifier(
+                            library, reference.library)
+                        || !same_vhdl_identifier(
+                            package, reference.name)) {
+                        continue;
+                    }
+                    const auto duplicate = std::ranges::any_of(
+                        result, [&](const CompiledVhdlImport& imported) {
+                            return same_vhdl_identifier(
+                                       imported.library,
+                                       reference.library)
+                                && same_vhdl_identifier(
+                                    imported.package, reference.name)
+                                && same_vhdl_identifier(
+                                    imported.member, parts.back());
+                        });
+                    if (!duplicate) {
+                        result.push_back({ reference.library,
+                            reference.name, std::string { parts.back() } });
+                    }
+                }
+            }
+        }
+    }
+    return result;
+}
+
 template <typename Visitor>
 bool visit_vhdl_linked_imports(const CompiledDesign& design,
     const std::vector<const vhdl::Unit*>& lookup_units,
     Visitor&& visitor)
 {
+    if (semantic::detail::verify_lookup_shadow()) {
+        // BD2 E2 shadow (verify only): the per-unit import lists, with the
+        // collector's duplicate rule applied, against the 2ca63ec8 collector.
+        std::vector<CompiledVhdlImport> merged;
+        for (const auto* unit : lookup_units) {
+            const auto imports = design.vhdl_linked_imports(unit->id)
+                .value_or(std::span<const CompiledVhdlImport> { });
+            for (const auto& imported : imports) {
+                const auto duplicate = std::ranges::any_of(
+                    merged, [&](const CompiledVhdlImport& seen) {
+                        return same_vhdl_identifier(
+                                   seen.library, imported.library)
+                            && same_vhdl_identifier(
+                                seen.package, imported.package)
+                            && same_vhdl_identifier(
+                                seen.member, imported.member);
+                    });
+                if (!duplicate) {
+                    merged.push_back(imported);
+                }
+            }
+        }
+        const auto old_imports
+            = shadow_collect_vhdl_linked_imports(design, lookup_units);
+        const bool same = merged.size() == old_imports.size()
+            && std::ranges::equal(merged, old_imports,
+                [](const CompiledVhdlImport& left,
+                    const CompiledVhdlImport& right) {
+                    return same_vhdl_identifier(left.library, right.library)
+                        && same_vhdl_identifier(left.package, right.package)
+                        && same_vhdl_identifier(left.member, right.member);
+                });
+        if (!same) {
+            semantic::detail::lookup_shadow_mismatch(
+                "compiled_design_resolver.cpp:visit_vhdl_linked_imports: "
+                "linked imports of the lookup units");
+        }
+    }
     for (const auto* unit : lookup_units) {
         const auto imports = design.vhdl_linked_imports(unit->id)
                                  .value_or(std::span<const CompiledVhdlImport> { });
@@ -1568,6 +1938,27 @@ bool visit_referenced_vhdl_contexts(const CompiledDesign& design,
         return false;
     }
     const auto library = context_reference_library(parts, owner_library);
+    if (semantic::detail::verify_lookup_shadow()) {
+        // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
+        std::vector<const vhdl::Unit*> new_contexts;
+        for (const auto* context
+            : vhdl_units_for_spelling(design, parts.back())) {
+            if (is_named_vhdl_context(*context, library, parts.back())) {
+                new_contexts.push_back(context);
+            }
+        }
+        std::vector<const vhdl::Unit*> old_contexts;
+        for (const auto& context : design.vhdl_units()) {
+            if (is_named_vhdl_context(context, library, parts.back())) {
+                old_contexts.push_back(&context);
+            }
+        }
+        if (new_contexts != old_contexts) {
+            semantic::detail::lookup_shadow_mismatch(
+                "compiled_design_resolver.cpp:visit_referenced_vhdl_contexts: "
+                "context units of the name");
+        }
+    }
     // BD2 E1 R1b: the units of the name (hub index) and the former predicate.
     for (const auto* context : vhdl_units_for_spelling(design, parts.back())) {
         if (is_named_vhdl_context(*context, library, parts.back())
@@ -1736,49 +2127,6 @@ CompiledVhdlStandardScalarIdentity builtin_standard_scalar_type_identity(
 bool builtin_standard_package_exports(const std::string_view library,
     const std::string_view package, const std::string_view member)
 {
-    if (same_vhdl_identifier(library, "ieee")
-        && (same_vhdl_identifier(package, "fixed_pkg")
-            || same_vhdl_identifier(package, "float_pkg"))) {
-        // The compiler provides the fixed- and floating-point packages
-        // (IEEE 1076-2008 G.3, G.4); their vector types stay visible
-        // through an IEEE use clause without retained declarations.
-        constexpr auto fixed_members = std::to_array<std::string_view>({
-            "ufixed", "sfixed", "unresolved_ufixed", "unresolved_sfixed",
-            "u_ufixed", "u_sfixed",
-        });
-        constexpr auto float_members = std::to_array<std::string_view>({
-            "float", "unresolved_float", "u_float", "float32", "float64",
-            "float128",
-        });
-        const auto& members = same_vhdl_identifier(package, "fixed_pkg")
-            ? std::span<const std::string_view> { fixed_members }
-            : std::span<const std::string_view> { float_members };
-        return std::ranges::any_of(members,
-            [&](const std::string_view candidate) {
-                return same_vhdl_identifier(candidate, member);
-            });
-    }
-    if (same_vhdl_identifier(library, "ieee")
-        && (same_vhdl_identifier(package, "std_logic_arith")
-            || same_vhdl_identifier(package, "std_logic_signed")
-            || same_vhdl_identifier(package, "std_logic_unsigned")
-            || same_vhdl_identifier(package, "std_logic_misc"))) {
-        // The Synopsys compatibility packages are compiler-governed inputs
-        // just like numeric_std.  Some object bundles intentionally omit the
-        // owning package declarations, so retain the visibility established
-        // by their IEEE use clauses in the compiled resolver itself.
-        constexpr auto members = std::to_array<std::string_view>({
-            "conv_integer", "conv_signed", "conv_unsigned",
-            "conv_std_logic_vector", "ext", "sxt", "shl", "shr",
-            "and_reduce", "nand_reduce", "or_reduce", "nor_reduce",
-            "xor_reduce", "xnor_reduce", "+", "-", "*", "/", "mod",
-            "rem", "=", "/=", "<", "<=", ">", ">=",
-        });
-        return std::ranges::any_of(members,
-            [&](const std::string_view candidate) {
-                return same_vhdl_identifier(candidate, member);
-            });
-    }
     if (!same_vhdl_identifier(library, "std")) {
         return false;
     }
@@ -1844,6 +2192,22 @@ bool systemverilog_genvar_scope(
                         // BD2 E1 R1: indexed process lookup.
                         const auto* found
                             = design.systemverilog_hir.find_process(process);
+                        if (semantic::detail::verify_lookup_shadow()) {
+                            // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
+                            const auto& processes
+                                = design.systemverilog_hir.processes();
+                            const auto old_found = std::ranges::find(
+                                processes, process, &sv::Process::id);
+                            const sv::Process* old_pointer
+                                = old_found != processes.end()
+                                ? &*old_found : nullptr;
+                            if (old_pointer != found) {
+                                semantic::detail::lookup_shadow_mismatch(
+                                    "compiled_design_resolver.cpp:"
+                                    "systemverilog_genvar_scope: process by "
+                                    "id");
+                            }
+                        }
                         return found != nullptr && found->scope == scope;
                     })) {
                 return true;
@@ -2207,6 +2571,24 @@ CompiledDesignResolver::resolve_systemverilog_package_class(
                 candidates.push_back(&declaration);
             }
         }
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
+            std::vector<const sv::ClassDeclaration*> old_candidates;
+            for (const auto& declaration : classes) {
+                if (declaration.name == member
+                    && class_belongs_to_unit(
+                        *design_, declaration, current.id)) {
+                    old_candidates.push_back(&declaration);
+                }
+            }
+            if (!std::ranges::equal(old_candidates,
+                    std::span(candidates).subspan(initial_size))) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "compiled_design_resolver.cpp:"
+                    "resolve_systemverilog_package_class: classes of the "
+                    "name in the package unit");
+            }
+        }
         return candidates.size() != initial_size;
     };
     std::unordered_set<std::uint32_t> visiting;
@@ -2257,6 +2639,23 @@ CompiledDesignResolver::resolve_systemverilog_class(
                 candidates.push_back(
                     &design_->systemverilog_hir.classes()[position]);
             }
+            if (semantic::detail::verify_lookup_shadow()) {
+                // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
+                std::vector<const sv::ClassDeclaration*> old_candidates;
+                for (const auto& declaration :
+                    design_->systemverilog_hir.classes()) {
+                    if (declaration.scope == scope
+                        && declaration.name == member) {
+                        old_candidates.push_back(&declaration);
+                    }
+                }
+                if (old_candidates != candidates) {
+                    semantic::detail::lookup_shadow_mismatch(
+                        "compiled_design_resolver.cpp:"
+                        "resolve_systemverilog_class: classes of the scope "
+                        "and name");
+                }
+            }
             auto result = make_result(std::move(candidates));
             if (result.status != CompiledResolutionStatus::not_found) {
                 return result;
@@ -2284,14 +2683,53 @@ CompiledDesignResolver::resolve_systemverilog_class(
                     units.push_back(unit.id);
                 }
             }
+            if (semantic::detail::verify_lookup_shadow()) {
+                // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
+                std::vector<UnitId> old_units;
+                for (const auto& unit : design_->systemverilog_units()) {
+                    if (unit.compilation_unit_identity
+                            == user.compilation_unit_identity
+                        && normalized_library(unit.library)
+                            == normalized_library(user.library)
+                        && (unit.kind == sv::UnitKind::compilation_unit
+                            || (unit.kind == sv::UnitKind::package
+                                && unit.compilation_unit_package))) {
+                        old_units.push_back(unit.id);
+                    }
+                }
+                if (old_units != units) {
+                    semantic::detail::lookup_shadow_mismatch(
+                        "compiled_design_resolver.cpp:"
+                        "resolve_systemverilog_class: units of the "
+                        "compilation unit");
+                }
+            }
             // A class declared in the compilation unit, not nested in
             // another class.
             const auto nested = [&](const sv::ClassDeclaration& declaration) {
                 // BD2 E1 R1: the enclosing class exists (identity index).
-                return !declaration.enclosing_identity.empty()
+                const bool indexed = !declaration.enclosing_identity.empty()
                     && !design_->systemverilog_classes_with_identity(
                             declaration.enclosing_identity)
                             .empty();
+                if (semantic::detail::verify_lookup_shadow()) {
+                    // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
+                    const bool old_answer
+                        = !declaration.enclosing_identity.empty()
+                        && std::ranges::any_of(
+                            design_->systemverilog_hir.classes(),
+                            [&](const sv::ClassDeclaration& enclosing) {
+                                return enclosing.canonical_identity
+                                    == declaration.enclosing_identity;
+                            });
+                    if (old_answer != indexed) {
+                        semantic::detail::lookup_shadow_mismatch(
+                            "compiled_design_resolver.cpp:"
+                            "resolve_systemverilog_class: enclosing class "
+                            "exists");
+                    }
+                }
+                return indexed;
             };
             std::vector<const sv::ClassDeclaration*> candidates;
             for (const auto position :
@@ -2305,6 +2743,28 @@ CompiledDesignResolver::resolve_systemverilog_class(
                     && std::ranges::find(units, record->unit)
                         != units.end()) {
                     candidates.push_back(&declaration);
+                }
+            }
+            if (semantic::detail::verify_lookup_shadow()) {
+                // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
+                std::vector<const sv::ClassDeclaration*> old_candidates;
+                for (const auto& declaration :
+                    design_->systemverilog_hir.classes()) {
+                    const auto* record
+                        = declaration.name == member && !nested(declaration)
+                        ? find_scope(*design_, declaration.scope)
+                        : nullptr;
+                    if (record != nullptr
+                        && std::ranges::find(units, record->unit)
+                            != units.end()) {
+                        old_candidates.push_back(&declaration);
+                    }
+                }
+                if (old_candidates != candidates) {
+                    semantic::detail::lookup_shadow_mismatch(
+                        "compiled_design_resolver.cpp:"
+                        "resolve_systemverilog_class: classes of the "
+                        "compilation unit");
                 }
             }
             auto result = make_result(std::move(candidates));
@@ -2350,6 +2810,12 @@ CompiledDesignResolver::resolve_systemverilog_class(
         return result;
     }
     std::vector<const sv::ClassDeclaration*> fallback;
+    if (semantic::detail::verify_lookup_shadow()) {
+        shadow_check_systemverilog_package_units_in_library(*design_,
+            owner->systemverilog->library,
+            "compiled_design_resolver.cpp:resolve_systemverilog_class: "
+            "package units of the owner's library");
+    }
     // BD2 E1 R1: the units of the owner's library (index, unit order).
     for (const auto unit_position :
         design_->systemverilog_units_in_library(
@@ -2386,6 +2852,25 @@ CompiledDesignResolver::resolve_systemverilog_class_property(
             candidates.push_back(&property);
         }
     }
+    if (semantic::detail::verify_lookup_shadow()) {
+        // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
+        std::vector<const sv::ClassProperty*> old_candidates;
+        for (const auto& declaration : design_->systemverilog_hir.classes()) {
+            for (const auto& property : declaration.properties) {
+                if (property.canonical_identity == identity
+                    && (!static_storage
+                        || property.static_storage == *static_storage)) {
+                    old_candidates.push_back(&property);
+                }
+            }
+        }
+        if (old_candidates != candidates) {
+            semantic::detail::lookup_shadow_mismatch(
+                "compiled_design_resolver.cpp:"
+                "resolve_systemverilog_class_property: properties of the "
+                "identity");
+        }
+    }
     return { status_for(candidates.size()), std::move(candidates) };
 }
 
@@ -2411,6 +2896,26 @@ CompiledDesignResolver::resolve_systemverilog_class_method(
             candidates.push_back(&method);
         }
     }
+    if (semantic::detail::verify_lookup_shadow()) {
+        // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
+        std::vector<const sv::ClassMethod*> old_candidates;
+        for (const auto& declaration : design_->systemverilog_hir.classes()) {
+            for (const auto& method : declaration.methods) {
+                if (method.canonical_identity == identity
+                    && (!static_method
+                        || method.static_method == *static_method)
+                    && (!kind || method.kind == *kind)) {
+                    old_candidates.push_back(&method);
+                }
+            }
+        }
+        if (old_candidates != candidates) {
+            semantic::detail::lookup_shadow_mismatch(
+                "compiled_design_resolver.cpp:"
+                "resolve_systemverilog_class_method: methods of the "
+                "identity");
+        }
+    }
     return { status_for(candidates.size()), std::move(candidates) };
 }
 
@@ -2426,6 +2931,22 @@ CompiledDesignResolver::systemverilog_import_statements(
     result.reserve(positions.size());
     for (const auto position : positions) {
         result.push_back(&statements[position]);
+    }
+    if (semantic::detail::verify_lookup_shadow()) {
+        // BD2 E2 shadow (verify only): the 2ca63ec8 per-scope map built
+        // from every statement.
+        std::vector<const sv::Statement*> old_result;
+        for (const auto& statement : statements) {
+            if (!statement.imports.empty() && statement.nested_scope
+                && statement.nested_scope->value() == scope.value()) {
+                old_result.push_back(&statement);
+            }
+        }
+        if (old_result != result) {
+            semantic::detail::lookup_shadow_mismatch(
+                "compiled_design_resolver.cpp:systemverilog_import_statements: "
+                "import statements of the scope");
+        }
     }
     return result;
 }
@@ -2856,6 +3377,27 @@ CompiledDesignResolver::resolve_systemverilog(
                 = design_->systemverilog_classes_named(package_name);
             scope_positions.assign(named.begin(), named.end());
         }
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
+            std::vector<std::uint32_t> old_positions;
+            for (std::size_t position { }; position < classes.size();
+                 ++position) {
+                const auto& declaration = classes[position];
+                if (bound_class
+                        ? declaration.forward_declaration
+                            || sv::class_declaration_identity(declaration)
+                                != *bound_class
+                        : declaration.name != package_name) {
+                    continue;
+                }
+                old_positions.push_back(static_cast<std::uint32_t>(position));
+            }
+            if (old_positions != scope_positions) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "compiled_design_resolver.cpp:resolve_systemverilog: "
+                    "classes of the class scope");
+            }
+        }
         for (const auto scope_position : scope_positions) {
             const auto& declaration = classes[scope_position];
             std::vector<const sv::ClassDeclaration*> visited;
@@ -2882,6 +3424,24 @@ CompiledDesignResolver::resolve_systemverilog(
                 const auto bases
                     = design_->systemverilog_classes_with_identity(
                         current->base_declaration_identity);
+                if (semantic::detail::verify_lookup_shadow()) {
+                    // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
+                    const auto base = std::ranges::find_if(classes,
+                        [&](const sv::ClassDeclaration& item) {
+                            return item.canonical_identity
+                                == current->base_declaration_identity;
+                        });
+                    const sv::ClassDeclaration* old_base
+                        = base == classes.end() ? nullptr : &*base;
+                    const sv::ClassDeclaration* new_base
+                        = bases.empty() ? nullptr : &classes[bases.front()];
+                    if (old_base != new_base) {
+                        semantic::detail::lookup_shadow_mismatch(
+                            "compiled_design_resolver.cpp:"
+                            "resolve_systemverilog: base class of the "
+                            "identity");
+                    }
+                }
                 current = bases.empty() ? nullptr : &classes[bases.front()];
             }
         }
@@ -2918,6 +3478,12 @@ CompiledDesignResolver::resolve_systemverilog(
     }
 
     std::vector<DeclarationId> fallback;
+    if (semantic::detail::verify_lookup_shadow()) {
+        shadow_check_systemverilog_package_units_in_library(*design_,
+            owner->systemverilog->library,
+            "compiled_design_resolver.cpp:resolve_systemverilog: package "
+            "units of the owner's library");
+    }
     // BD2 E1 R1: the units of the owner's library (index, unit order).
     for (const auto unit_position :
         design_->systemverilog_units_in_library(
@@ -3254,6 +3820,33 @@ std::optional<TypeId> CompiledDesignResolver::resolve_vhdl_named_type(
         }
         return ids;
     }();
+    if (semantic::detail::verify_lookup_shadow()) {
+        // BD2 E2 shadow (verify only): the 2ca63ec8 loop (every stored type
+        // when a specialization replaces types, else the name index); the
+        // consumers keep the types spelled like the name, so those compare.
+        const auto spelled = [&](const TypeId id) {
+            const auto type = find_type(id);
+            return type && type->vhdl != nullptr
+                && same_vhdl_identifier(type->vhdl->name, simple_name);
+        };
+        std::vector<TypeId> new_spelled;
+        for (const auto id : named_type_ids) {
+            if (spelled(id)) {
+                new_spelled.push_back(id);
+            }
+        }
+        std::vector<TypeId> old_spelled;
+        for (const auto& stored : design_->vhdl_hir.types()) {
+            if (spelled(stored.id)) {
+                old_spelled.push_back(stored.id);
+            }
+        }
+        if (new_spelled != old_spelled) {
+            semantic::detail::lookup_shadow_mismatch(
+                "compiled_design_resolver.cpp:resolve_vhdl_named_type: "
+                "types of the name");
+        }
+    }
     if (const auto identity = parse_vhdl_declaration_identity(spelling)) {
         std::vector<const vhdl::TypeDefinition*> named;
         for (const auto stored_id : named_type_ids) {
@@ -3341,6 +3934,41 @@ std::optional<TypeId> CompiledDesignResolver::resolve_vhdl_named_type(
                 && same_vhdl_identifier(
                     owner_vhdl->primary_name, declaration_vhdl->name);
         };
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 loop, against the
+            // declarations the name index lists, by the same predicate.
+            const auto accepted_package = [&](const DeclarationId stored_id) {
+                const auto declaration = find_declaration(
+                    *design_, effective_, stored_id);
+                return declaration && declaration->vhdl != nullptr
+                    && declaration->vhdl->package
+                    && (declaration->vhdl->form
+                            == vhdl::DeclarationForm::package_instance
+                        || declaration->vhdl->form
+                            == vhdl::DeclarationForm::generic_package)
+                    && same_vhdl_identifier(
+                        declaration->vhdl->name, qualifier_name)
+                    && declaration_visible(declaration->vhdl->scope);
+            };
+            std::vector<DeclarationId> new_accepted;
+            for (const auto stored_id :
+                design_->vhdl_declarations_named(qualifier_name)) {
+                if (accepted_package(stored_id)) {
+                    new_accepted.push_back(stored_id);
+                }
+            }
+            std::vector<DeclarationId> old_accepted;
+            for (const auto& stored : design_->vhdl_hir.declarations()) {
+                if (accepted_package(stored.id)) {
+                    old_accepted.push_back(stored.id);
+                }
+            }
+            if (new_accepted != old_accepted) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "compiled_design_resolver.cpp:resolve_vhdl_named_type: "
+                    "package instances of the qualifier");
+            }
+        }
         // BD2 E1 R1: the declarations spelled like the qualifier, by the
         // design-wide name index (15.4 folding), table order.
         for (const auto stored_id :
@@ -3948,6 +4576,40 @@ CompiledDesignResolver::compute_vhdl_type_identity(
                     }
                 }
                 sort_unique(candidate_types);
+                if (semantic::detail::verify_lookup_shadow()) {
+                    // BD2 E2 shadow (verify only): the 2ca63ec8 loop over
+                    // every stored type; the outcome (the one type, or
+                    // ambiguous) is what the caller consumes.
+                    const auto outcome = [&](const auto& ids) {
+                        std::optional<TypeId> found;
+                        for (const auto candidate_id : ids) {
+                            const auto type = find_type(
+                                *design_, effective_, candidate_id);
+                            if (!type || type->vhdl == nullptr
+                                || type->vhdl->declaration
+                                    != *declaration_id) {
+                                continue;
+                            }
+                            if (found && *found != type->vhdl->id) {
+                                return std::pair<std::optional<TypeId>, bool> {
+                                    std::nullopt, true };
+                            }
+                            found = type->vhdl->id;
+                        }
+                        return std::pair<std::optional<TypeId>, bool> {
+                            found, false };
+                    };
+                    std::vector<TypeId> all_types;
+                    for (const auto& stored : design_->vhdl_hir.types()) {
+                        all_types.push_back(stored.id);
+                    }
+                    if (outcome(candidate_types) != outcome(all_types)) {
+                        semantic::detail::lookup_shadow_mismatch(
+                            "compiled_design_resolver.cpp:"
+                            "compute_vhdl_type_identity: type declared by "
+                            "the declaration");
+                    }
+                }
                 for (const auto candidate_id : candidate_types) {
                     const auto type
                         = find_type(*design_, effective_, candidate_id);
@@ -4227,6 +4889,31 @@ CompiledDesignResolver::systemverilog_type(const sv::TypeReference& input,
                 }
                 selected = declared;
             }
+            if (semantic::detail::verify_lookup_shadow()) {
+                // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
+                std::optional<DeclarationId> old_selected;
+                bool old_ambiguous = false;
+                for (const auto& declaration :
+                    design_->systemverilog_hir.declarations()) {
+                    if (declaration.declared_type
+                        && *declaration.declared_type
+                            == reference.target.target) {
+                        if (old_selected && *old_selected != declaration.id) {
+                            old_ambiguous = true;
+                            break;
+                        }
+                        old_selected = declaration.id;
+                    }
+                }
+                if (old_ambiguous) {
+                    old_selected.reset();
+                }
+                if (old_selected != selected) {
+                    semantic::detail::lookup_shadow_mismatch(
+                        "compiled_design_resolver.cpp:systemverilog_type: "
+                        "declaration of the type");
+                }
+            }
             return selected;
         }
         if (!reference.names_type()
@@ -4401,6 +5088,27 @@ CompiledDesignResolver::systemverilog_type_parameter_scoped_typedef(
         class_positions = classes_with_declaration_identity(
             *design_, owner->class_identity);
     }
+    if (semantic::detail::verify_lookup_shadow()) {
+        // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
+        std::vector<std::uint32_t> old_positions;
+        for (std::size_t position { }; position < classes.size(); ++position) {
+            const auto& candidate = classes[position];
+            const bool matches = owner->class_identity.empty()
+                ? !candidate.forward_declaration
+                    && candidate.name == owner->target.spelling
+                : sv::class_declaration_identity(candidate)
+                    == owner->class_identity;
+            if (matches) {
+                old_positions.push_back(static_cast<std::uint32_t>(position));
+            }
+        }
+        if (old_positions != class_positions) {
+            semantic::detail::lookup_shadow_mismatch(
+                "compiled_design_resolver.cpp:"
+                "systemverilog_type_parameter_scoped_typedef: class of the "
+                "type parameter");
+        }
+    }
     if (class_positions.size() != 1U) {
         return std::nullopt;
     }
@@ -4414,6 +5122,34 @@ CompiledDesignResolver::systemverilog_type_parameter_scoped_typedef(
         const auto nested_name = name.substr(0U, next);
         const sv::ClassDeclaration* nested { };
         for (const auto& identity : scope_class->nested_class_identities) {
+            if (semantic::detail::verify_lookup_shadow()) {
+                // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
+                std::vector<std::uint32_t> new_matches;
+                for (const auto position :
+                    classes_with_declaration_identity(*design_, identity)) {
+                    if (!classes[position].forward_declaration
+                        && classes[position].name == nested_name) {
+                        new_matches.push_back(position);
+                    }
+                }
+                std::vector<std::uint32_t> old_matches;
+                for (std::size_t position { }; position < classes.size();
+                     ++position) {
+                    const auto& candidate = classes[position];
+                    if (!candidate.forward_declaration
+                        && sv::class_declaration_identity(candidate) == identity
+                        && candidate.name == nested_name) {
+                        old_matches.push_back(
+                            static_cast<std::uint32_t>(position));
+                    }
+                }
+                if (new_matches != old_matches) {
+                    semantic::detail::lookup_shadow_mismatch(
+                        "compiled_design_resolver.cpp:"
+                        "systemverilog_type_parameter_scoped_typedef: "
+                        "nested class of the identity");
+                }
+            }
             for (const auto position :
                 classes_with_declaration_identity(*design_, identity)) {
                 const auto& candidate = classes[position];
@@ -5196,20 +5932,6 @@ CompiledDesignResolver::compute_effective_vhdl_subtype(
                     ? vhdl::ValueDomain::bit2
                     : vhdl::ValueDomain::logic9;
             }
-            // The fixed- and floating-point packages are still compiler
-            // projected: their types have no declaration to denote.
-            if (element_width == 0U
-                && !result.type_mark.target.valid()
-                && (same_vhdl_identifier(name, "ufixed")
-                || same_vhdl_identifier(name, "sfixed")
-                || same_vhdl_identifier(name, "unresolved_ufixed")
-                || same_vhdl_identifier(name, "unresolved_sfixed")
-                || same_vhdl_identifier(name, "float")
-                || same_vhdl_identifier(name, "unresolved_float")
-                || same_vhdl_identifier(name, "u_float"))) {
-                element_width = 1U;
-                element_domain = vhdl::ValueDomain::logic9;
-            }
             if (element_width == 0U
                 && result.builtin_type == vhdl::BuiltinTypeIdentity::none
                 && same_vhdl_identifier(name, "string")
@@ -5232,23 +5954,10 @@ CompiledDesignResolver::compute_effective_vhdl_subtype(
             if (result.domain == vhdl::ValueDomain::unknown) {
                 result.domain = element_domain;
             }
-            // The IEEE fixed_pkg and float_pkg array types are compiler
-            // owned as well, with no retained declaration.
-            const bool compiler_owned_fixed_or_float
-                = result.builtin_type == vhdl::BuiltinTypeIdentity::none
-                && (same_vhdl_identifier(name, "ufixed")
-                    || same_vhdl_identifier(name, "sfixed")
-                    || same_vhdl_identifier(name, "unresolved_ufixed")
-                    || same_vhdl_identifier(name, "unresolved_sfixed")
-                    || same_vhdl_identifier(name, "float")
-                    || same_vhdl_identifier(name, "unresolved_float")
-                    || same_vhdl_identifier(name, "u_float"));
             const bool compiler_owned_unconstrained_logic_vector
-                = ((native != nullptr
-                        && vhdl_native_builtin_type(*native)
-                            != vhdl::BuiltinTypeIdentity::none)
-                    || (!result.type_mark.target.valid()
-                        && compiler_owned_fixed_or_float))
+                = native != nullptr
+                && vhdl_native_builtin_type(*native)
+                    != vhdl::BuiltinTypeIdentity::none
                 && result.constraints.empty();
             if (compiler_owned_unconstrained_logic_vector
                 && result.executable_width
@@ -6695,8 +7404,6 @@ CompiledDesignResolver::compute_effective_vhdl_subtype(
                 && definition_declaration->vhdl != nullptr
             ? definition_declaration->vhdl->scope
             : scope;
-        std::optional<decltype(result.type_mark)> compiler_owned_mark;
-        vhdl::ProvidedType compiler_owned_provided { vhdl::ProvidedType::none };
         if (definition.form == vhdl::TypeForm::subtype
             || definition.form == vhdl::TypeForm::alias
             || definition.form == vhdl::TypeForm::scalar) {
@@ -6735,35 +7442,6 @@ CompiledDesignResolver::compute_effective_vhdl_subtype(
                     result.executable_width.reset();
                 }
                 merge_inherited(result, *effective);
-                // The compiler-owned fixed_pkg and float_pkg types have no
-                // retained declaration: their name is their identity, which
-                // a subtype of one shares (IEEE 1076-2008 6.3).
-                const auto provided_family
-                    = (effective->provided_type == vhdl::ProvidedType::sfixed
-                    || effective->provided_type == vhdl::ProvidedType::ufixed
-                    || effective->provided_type
-                        == vhdl::ProvidedType::ieee_float);
-                if (!effective->type_mark.target.valid()
-                    && (provided_family
-                    // FLOAT32 and its relatives are subtypes of FLOAT
-                    // (G.5); the identity names the family.
-                    || std::ranges::any_of(
-                        std::array { std::string_view { "ufixed" },
-                            std::string_view { "sfixed" },
-                            std::string_view { "unresolved_ufixed" },
-                            std::string_view { "unresolved_sfixed" },
-                            std::string_view { "u_ufixed" },
-                            std::string_view { "u_sfixed" },
-                            std::string_view { "float" },
-                            std::string_view { "unresolved_float" },
-                            std::string_view { "u_float" } },
-                        [&](const std::string_view name) {
-                            return same_vhdl_identifier(
-                                effective->type_mark.spelling, name);
-                        }))) {
-                    compiler_owned_mark = effective->type_mark;
-                    compiler_owned_provided = effective->provided_type;
-                }
             }
         }
         if (definition.form == vhdl::TypeForm::enumeration
@@ -7626,13 +8304,6 @@ CompiledDesignResolver::compute_effective_vhdl_subtype(
             }
         }
         active_types.erase(result.type_mark.target);
-        if (compiler_owned_mark) {
-            // The provided type is the mark's: a subtype of SFIXED denotes
-            // SFIXED once its mark is (`subtype t is sfixed(3 downto -4)`,
-            // the expansion of a generic type bound to it, 6.5.3).
-            result.type_mark = *compiler_owned_mark;
-            result.provided_type = compiler_owned_provided;
-        }
         complete_predefined(result, active_frames, scope);
         return result;
     };
@@ -8794,6 +9465,52 @@ CompiledDesignResolver::resolve_vhdl_package_members(
                             found.begin(), found.end());
                     }
                     sort_unique(named_positions);
+                    if (semantic::detail::verify_lookup_shadow()) {
+                        // BD2 E2 shadow (verify only): the 2ca63ec8 loop
+                        // over every unit; the entities visited compare as
+                        // sets (the instances are sorted afterwards).
+                        std::vector<const Unit*> new_entities;
+                        for (const auto position : named_positions) {
+                            const auto entity_view = design_->find_unit(
+                                design_->vhdl_units()[position].id);
+                            if (!entity_view
+                                || entity_view->identity == nullptr) {
+                                continue;
+                            }
+                            const auto& entity = *entity_view->identity;
+                            if (entity.kind != UnitKind::vhdl_entity
+                                || !same_vhdl_identifier(
+                                    entity.library, owner_unit.library)
+                                || (!same_vhdl_identifier(
+                                        entity.name, owner_unit.name)
+                                    && !same_vhdl_identifier(entity.name,
+                                        owner_unit.secondary_name))) {
+                                continue;
+                            }
+                            new_entities.push_back(&entity);
+                        }
+                        std::vector<const Unit*> old_entities;
+                        for (const auto& entity : units) {
+                            if (entity.kind != UnitKind::vhdl_entity
+                                || !same_vhdl_identifier(
+                                    entity.library, owner_unit.library)
+                                || (!same_vhdl_identifier(
+                                        entity.name, owner_unit.name)
+                                    && !same_vhdl_identifier(entity.name,
+                                        owner_unit.secondary_name))) {
+                                continue;
+                            }
+                            old_entities.push_back(&entity);
+                        }
+                        std::ranges::sort(new_entities);
+                        std::ranges::sort(old_entities);
+                        if (new_entities != old_entities) {
+                            semantic::detail::lookup_shadow_mismatch(
+                                "compiled_design_resolver.cpp:"
+                                "resolve_vhdl_package_members: entities of "
+                                "the architecture");
+                        }
+                    }
                     for (const auto position : named_positions) {
                         const auto entity_view = design_->find_unit(
                             design_->vhdl_units()[position].id);
@@ -9719,18 +10436,31 @@ bool CompiledDesignResolver::vhdl_standard_package_member_visible_in(
         // BD2 E1 R1b: the units of the package name (hub index, ignoring
         // case) and the former predicate.
             const auto package_units = design_->vhdl_units();
-            return std::ranges::any_of(
+            const auto projection_exports = [&](const vhdl::Unit& package) {
+                return package.kind == vhdl::UnitKind::package
+                    && package.primary_name.empty()
+                    && package.standard_package_form
+                        == support::VhdlStandardPackageForm::projection
+                    && same_vhdl_identifier(package.library, library)
+                    && same_vhdl_identifier(package.name, package_name)
+                    && standard_package_exports(package, member);
+            };
+            const bool indexed_answer = std::ranges::any_of(
                 design_->vhdl_units_named_ignoring_case(package_name),
                 [&](const std::uint32_t position) {
-                    const auto& package = package_units[position];
-                    return package.kind == vhdl::UnitKind::package
-                        && package.primary_name.empty()
-                        && package.standard_package_form
-                            == support::VhdlStandardPackageForm::projection
-                        && same_vhdl_identifier(package.library, library)
-                        && same_vhdl_identifier(package.name, package_name)
-                        && standard_package_exports(package, member);
-                })
+                    return projection_exports(package_units[position]);
+                });
+            if (semantic::detail::verify_lookup_shadow()
+                && indexed_answer
+                    != std::ranges::any_of(
+                        design_->vhdl_units(), projection_exports)) {
+                // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
+                semantic::detail::lookup_shadow_mismatch(
+                    "compiled_design_resolver.cpp:"
+                    "vhdl_standard_package_member_visible_in: projection "
+                    "package exports the member");
+            }
+            return indexed_answer
                 || builtin_standard_package_exports(
                     library, package_name, member);
         }
@@ -9743,6 +10473,37 @@ bool CompiledDesignResolver::vhdl_standard_package_member_visible_in(
         // BD2 E1 R1b: the units of the package name (hub index, ignoring
         // case) and the former predicate, table order.
         const auto package_units = design_->vhdl_units();
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
+            const auto exports_member = [&](const vhdl::Unit& package) {
+                return package.kind == vhdl::UnitKind::package
+                    && package.primary_name.empty()
+                    && same_vhdl_identifier(package.library, library)
+                    && same_vhdl_identifier(package.name, package_name)
+                    && (standard_package_exports(package, member)
+                        || std::ranges::any_of(package.declarations,
+                            [&](const DeclarationId id) {
+                                const auto declaration = find_declaration(
+                                    *design_, effective_, id);
+                                return declaration
+                                    && declaration->vhdl != nullptr
+                                    && same_vhdl_identifier(
+                                        declaration->vhdl->name, member);
+                            }));
+            };
+            const bool new_answer = std::ranges::any_of(
+                design_->vhdl_units_named_ignoring_case(package_name),
+                [&](const std::uint32_t position) {
+                    return exports_member(package_units[position]);
+                });
+            if (new_answer
+                != std::ranges::any_of(design_->vhdl_units(), exports_member)) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "compiled_design_resolver.cpp:"
+                    "vhdl_standard_package_member_visible_in: package "
+                    "declares the member");
+            }
+        }
         for (const auto position :
             design_->vhdl_units_named_ignoring_case(package_name)) {
             const auto& package = package_units[position];
@@ -9883,55 +10644,6 @@ bool CompiledDesignResolver::vhdl_denotes_provided_package_member(
 
 namespace {
 
-// The provided types a package declares, with the names of each type's
-// unresolved and resolved forms (IEEE 1076-2019 16.4, 16.7, 16.8.5, G.3,
-// G.4).
-struct ProvidedPackageMember {
-    CompiledVhdlProvidedType type;
-    std::string_view library;
-    std::string_view package;
-    std::string_view member;
-};
-
-constexpr auto provided_package_members = std::to_array<ProvidedPackageMember>({
-    { CompiledVhdlProvidedType::sfixed, "ieee", "fixed_pkg", "sfixed" },
-    { CompiledVhdlProvidedType::sfixed, "ieee", "fixed_pkg",
-        "unresolved_sfixed" },
-    { CompiledVhdlProvidedType::sfixed, "ieee", "fixed_pkg", "u_sfixed" },
-    { CompiledVhdlProvidedType::sfixed, "ieee", "fixed_generic_pkg",
-        "sfixed" },
-    { CompiledVhdlProvidedType::sfixed, "ieee", "fixed_generic_pkg",
-        "unresolved_sfixed" },
-    { CompiledVhdlProvidedType::sfixed, "ieee", "fixed_generic_pkg",
-        "u_sfixed" },
-    { CompiledVhdlProvidedType::ufixed, "ieee", "fixed_pkg", "ufixed" },
-    { CompiledVhdlProvidedType::ufixed, "ieee", "fixed_pkg",
-        "unresolved_ufixed" },
-    { CompiledVhdlProvidedType::ufixed, "ieee", "fixed_pkg", "u_ufixed" },
-    { CompiledVhdlProvidedType::ufixed, "ieee", "fixed_generic_pkg",
-        "ufixed" },
-    { CompiledVhdlProvidedType::ufixed, "ieee", "fixed_generic_pkg",
-        "unresolved_ufixed" },
-    { CompiledVhdlProvidedType::ufixed, "ieee", "fixed_generic_pkg",
-        "u_ufixed" },
-    { CompiledVhdlProvidedType::ieee_float, "ieee", "float_pkg", "float" },
-    { CompiledVhdlProvidedType::ieee_float, "ieee", "float_pkg",
-        "unresolved_float" },
-    { CompiledVhdlProvidedType::ieee_float, "ieee", "float_pkg", "u_float" },
-    { CompiledVhdlProvidedType::ieee_float, "ieee", "float_pkg", "float32" },
-    { CompiledVhdlProvidedType::ieee_float, "ieee", "float_pkg", "float64" },
-    { CompiledVhdlProvidedType::ieee_float, "ieee", "float_pkg", "float128" },
-    { CompiledVhdlProvidedType::ieee_float, "ieee", "float_generic_pkg", "float" },
-    { CompiledVhdlProvidedType::ieee_float, "ieee", "float_generic_pkg",
-        "unresolved_float" },
-    { CompiledVhdlProvidedType::ieee_float, "ieee", "float_generic_pkg",
-        "u_float" },
-    { CompiledVhdlProvidedType::std_logic_arith_unsigned, "ieee",
-        "std_logic_arith", "unsigned" },
-    { CompiledVhdlProvidedType::std_logic_arith_signed, "ieee",
-        "std_logic_arith", "signed" },
-});
-
 [[nodiscard]] CompiledVhdlProvidedType provided_standard_scalar(
     const CompiledVhdlTypeIdentityResolution& identity) noexcept
 {
@@ -10000,13 +10712,6 @@ CompiledVhdlProvidedType CompiledDesignResolver::vhdl_provided_type_of(
         = denoted_native_type(*design_, effective_, type_id)) {
         return vhdl_native_provided_type(*native);
     }
-    for (const auto& provided : provided_package_members) {
-        if (same_vhdl_identifier(type->vhdl->name, provided.member)
-            && design_->vhdl_scope_in_package(declaration->vhdl->scope,
-                provided.library, provided.package)) {
-            return provided.type;
-        }
-    }
     return CompiledVhdlProvidedType::none;
 }
 
@@ -10065,22 +10770,10 @@ CompiledVhdlProvidedType CompiledDesignResolver::compute_provided_type(
         standard != CompiledVhdlProvidedType::none) {
         return standard;
     }
-    // Only the projected packages' types (fixed_pkg, float_pkg,
-    // std_logic_arith) have no declaration to resolve to; homographs that
-    // use clauses make visible hide each other (12.4).
-    auto found = CompiledVhdlProvidedType::none;
-    for (const auto& provided : provided_package_members) {
-        if (provided.type != found
-            && vhdl_denotes_provided_package_member(spelling,
-                provided.library, provided.package, provided.member,
-                use_scope)) {
-            if (found != CompiledVhdlProvidedType::none) {
-                return CompiledVhdlProvidedType::none;
-            }
-            found = provided.type;
-        }
-    }
-    return found;
+    // Every IEEE package's types are declarations (their native identity,
+    // vhdl_native_provided_type); a mark that denotes none is no provided
+    // type (IEEE 1076-2019 12.4).
+    return CompiledVhdlProvidedType::none;
 }
 
 bool CompiledDesignResolver::vhdl_standard_package_name_visible(
@@ -10262,6 +10955,30 @@ bool CompiledDesignResolver::vhdl_package_member_use_clause_names(
                         break;
                     }
                     referenced_context = &candidate;
+                }
+                if (semantic::detail::verify_lookup_shadow()) {
+                    // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
+                    const vhdl::Unit* old_context { };
+                    bool old_duplicate { };
+                    for (const auto& candidate : design_->vhdl_units()) {
+                        if (!is_named_vhdl_context(
+                                candidate, context_library, parts.back())) {
+                            continue;
+                        }
+                        if (old_context != nullptr
+                            && old_context->id != candidate.id) {
+                            old_duplicate = true;
+                            break;
+                        }
+                        old_context = &candidate;
+                    }
+                    if (old_context != referenced_context
+                        || old_duplicate != duplicate_context) {
+                        semantic::detail::lookup_shadow_mismatch(
+                            "compiled_design_resolver.cpp:"
+                            "vhdl_package_member_use_clause_names: context "
+                            "unit of the reference");
+                    }
                 }
                 if (!duplicate_context && referenced_context != nullptr
                     && self(self, *referenced_context)) {
@@ -11612,6 +12329,31 @@ CompiledDesignResolver::resolve_vhdl_callable(
                         templates.push_back(candidate.id);
                     }
                 }
+                if (semantic::detail::verify_lookup_shadow()) {
+                    // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
+                    std::vector<DeclarationId> old_templates;
+                    for (const auto& candidate :
+                        design_->vhdl_hir.declarations()) {
+                        const auto template_form
+                            = candidate.form
+                                == vhdl::DeclarationForm::
+                                    generic_function_template
+                            || candidate.form
+                                == vhdl::DeclarationForm::
+                                    generic_procedure_template;
+                        if (template_form
+                            && same_vhdl_identifier(
+                                candidate.name, template_simple_name)) {
+                            old_templates.push_back(candidate.id);
+                        }
+                    }
+                    if (old_templates != templates) {
+                        semantic::detail::lookup_shadow_mismatch(
+                            "compiled_design_resolver.cpp:"
+                            "resolve_vhdl_callable: generic templates of "
+                            "the name");
+                    }
+                }
             }
             sort_unique(templates);
             // The template's subprogram, whose type marks distinguish
@@ -11816,6 +12558,31 @@ CompiledDesignResolver::resolve_vhdl_callable(
                                 == vhdl::DeclarationForm::
                                     generic_procedure_template)) {
                         owner = candidate;
+                    }
+                }
+                if (semantic::detail::verify_lookup_shadow()) {
+                    // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
+                    const auto old_owner = std::ranges::find_if(
+                        design_->vhdl_hir.declarations(),
+                        [&](const vhdl::Declaration& candidate) {
+                            return (candidate.form
+                                       == vhdl::DeclarationForm::
+                                           generic_function_template
+                                   || candidate.form
+                                       == vhdl::DeclarationForm::
+                                           generic_procedure_template)
+                                && std::ranges::find(
+                                       candidate.children, selected)
+                                    != candidate.children.end();
+                        });
+                    const vhdl::Declaration* old_pointer
+                        = old_owner != design_->vhdl_hir.declarations().end()
+                        ? &*old_owner : nullptr;
+                    if (old_pointer != owner) {
+                        semantic::detail::lookup_shadow_mismatch(
+                            "compiled_design_resolver.cpp:"
+                            "resolve_vhdl_callable: generic template owning "
+                            "the callable");
                     }
                 }
                 if (owner != nullptr) {

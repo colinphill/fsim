@@ -463,14 +463,17 @@ begin
 
   wire01_delay_process : process(input_value)
   begin
-    VitalWireDelay(wire01_delayed, input_value, (2 ns, 5 ns));
+    -- An aggregate is typed by its context alone (IEEE 1076-2019
+    -- 9.3.3.1): the VitalDelayType01 and VitalDelayType01Z overloads both
+    -- fit an unqualified one.
+    VitalWireDelay(wire01_delayed, input_value, VitalDelayType01'(2 ns, 5 ns));
   end process;
 
   wire01z_delay_process : process(input_value)
   begin
     VitalWireDelay(
         wire01z_delayed, input_value,
-        (2 ns, 5 ns, 3 ns, 4 ns, 6 ns, 7 ns));
+        VitalDelayType01Z'(2 ns, 5 ns, 3 ns, 4 ns, 6 ns, 7 ns));
   end process;
 
   path_delay_process : process(input_value)
@@ -735,17 +738,21 @@ end architecture;
       directory.path, source, "",
       "VitalSignalDelay(OutSig => out_value, OutSig => out_value, "
       "InSig => in_value, Dly => 1 ns);",
-      "FSIM-ELAB-VITAL-017");
+      // A formal associated twice (IEEE 1076-2019 6.5.7.1): no profile fits
+      // at compile-time typing (12.5).
+      "FSIM-VHDL-TYPE-001");
   expect_failure(
       directory.path, source, "",
       "VitalPathDelay(OutSignal => out_value, GlitchData => glitch, "
       "OutTemp => in_value, Paths => (0 => (in_value'last_event, "
       "1 ns, true)), DefaultDelay => 1 ns, Mode => in_value);",
-      "FSIM-ELAB-VITAL-018");
+      // Mode takes a VitalTransportType, not a STD_LOGIC signal (12.5).
+      "FSIM-VHDL-TYPE-001");
   expect_failure(
       directory.path, source, "signal integer_output : integer;",
       "VitalSignalDelay(integer_output, in_value, 1 ns);",
-      "FSIM-ELAB-VITAL-019");
+      // OutSig is a STD_ULOGIC signal; an INTEGER signal fits no profile.
+      "FSIM-VHDL-TYPE-001");
   expect_failure(
       directory.path, source, "",
       "VitalSignalDelay(out_value, in_value, -1 ns);",
@@ -753,12 +760,13 @@ end architecture;
   expect_failure(
       directory.path, source, "",
       "VitalWireDelay(out_value, in_value, (1 ns, 2 ns, 3 ns));",
-      "FSIM-ELAB-VITAL-020");
+      "FSIM-VHDL-TYPE-002");
   expect_failure(
       directory.path, source, "",
       "VitalPathDelay(OutSignal => out_value, GlitchData => glitch, "
       "OutTemp => in_value, Paths => in_value, DefaultDelay => 1 ns);",
-      "FSIM-ELAB-VITAL-021");
+      // Paths takes a VitalPathArrayType; a STD_LOGIC signal fits no profile.
+      "FSIM-VHDL-TYPE-001");
   expect_memory_load_failure(
       directory.path, source, directory.path / "missing-memory.hex");
   return 0;

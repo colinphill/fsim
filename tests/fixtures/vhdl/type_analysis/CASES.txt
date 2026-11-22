@@ -46,3 +46,4 @@ t44_to_bstring_aliases_2008_legal	t44_to_bstring_aliases_2008_legal.vhd	2008	OK
 t45_to_bstring_aliases_2019_legal	t45_to_bstring_aliases_2019_legal.vhd	2019	OK
 t46_to_bstring_1993	t46_to_bstring_1993.vhd	1993	FSIM-VHDL-NAME-001
 t47_to_hex_string_2002	t47_to_hex_string_2002.vhd	2002	FSIM-VHDL-NAME-001
+t48_synopsys_signed_unsigned_1993	t48_synopsys_signed_unsigned_1993.vhd	1993	FSIM-VHDL-TYPE-002

@@ -514,6 +514,21 @@ public:
                     unit && unit->vhdl != nullptr) {
                     formal_scope = unit->vhdl->scope;
                 }
+                if (semantic::detail::verify_lookup_shadow()) {
+                    // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
+                    std::optional<ScopeId> old_scope;
+                    for (const auto& unit : design_.vhdl_hir.units()) {
+                        if (unit.id == *instance.linked_entity) {
+                            old_scope = unit.scope;
+                            break;
+                        }
+                    }
+                    if (old_scope != formal_scope) {
+                        semantic::detail::lookup_shadow_mismatch(
+                            "compiled_design_vhdl_resolution.cpp:run: "
+                            "linked entity unit scope");
+                    }
+                }
             } else if (instance.component && !instance.configuration) {
                 if (const auto* lookup = resolver(instance.scope)) {
                     const auto component = lookup->resolve_vhdl(
@@ -1539,6 +1554,44 @@ private:
                         return result;
                     }
                     body = stored;
+                }
+            }
+            if (semantic::detail::verify_lookup_shadow()) {
+                // BD2 E2 shadow (verify only): the 2ca63ec8 loop. It
+                // returns `result` early on a second distinct body.
+                const vhdl::TypeDefinition* old_body = nullptr;
+                bool old_ambiguous = false;
+                for (const auto& stored : design_.vhdl_hir.types()) {
+                    if (stored.form != vhdl::TypeForm::protected_body
+                        || lowered(stored.name) != lowered(public_type->name)) {
+                        continue;
+                    }
+                    if (old_body != nullptr && old_body->id != stored.id) {
+                        old_ambiguous = true;
+                        break;
+                    }
+                    old_body = &stored;
+                }
+                // The new code returns early (body left at the last
+                // match) exactly when the old one did.
+                bool new_ambiguous = false;
+                if (const auto named = protected_bodies_by_name_.find(
+                        lowered(public_type->name));
+                    named != protected_bodies_by_name_.end()) {
+                    const vhdl::TypeDefinition* seen = nullptr;
+                    for (const auto* stored : named->second) {
+                        if (seen != nullptr && seen->id != stored->id) {
+                            new_ambiguous = true;
+                            break;
+                        }
+                        seen = stored;
+                    }
+                }
+                if (old_ambiguous != new_ambiguous
+                    || (!old_ambiguous && old_body != body)) {
+                    semantic::detail::lookup_shadow_mismatch(
+                        "compiled_design_vhdl_resolution.cpp:"
+                        "protected_methods: protected body by name");
                 }
             }
         }
@@ -2693,6 +2746,28 @@ private:
             }
             if (chosen.size() == 1U) {
                 annotate(record.id, chosen.front()->key, "operator");
+                // The selected operator's formals give each operand its
+                // type, so that an overloaded operand (a call such as
+                // FROM_STRING with a UFIXED and an SFIXED form) is resolved
+                // against it (12.5: the complete context of the operand).
+                const auto& callable = *chosen.front();
+                if (const auto associated = associate(*callable.declaration,
+                        record.operands, record.argument_names);
+                    associated && associated->size() == 2U) {
+                    const auto formal_type = [&](const std::size_t index)
+                        -> std::optional<TypeKey> {
+                        auto key = formal_key(
+                            (*associated)[index], callable.instance);
+                        return key.known() ? std::optional { std::move(key) }
+                                           : std::nullopt;
+                    };
+                    if (!left) {
+                        left = formal_type(0U);
+                    }
+                    if (!right) {
+                        right = formal_type(1U);
+                    }
+                }
             }
         }
         // A character literal operand takes the formal type of the

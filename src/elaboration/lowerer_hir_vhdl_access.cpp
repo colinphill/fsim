@@ -1391,6 +1391,21 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_access_expression(
                 // BD2 E1 R2: the model's type table is dense (find_by_id).
                 const auto* semantic_type
                     = semantic::find_by_id(semantic_types, type_id);
+                if (semantic::detail::verify_lookup_shadow()) {
+                    // BD2 E2 shadow (verify only): the 2ca63ec8 find over the
+                    // model's type table by id.
+                    const auto old_type = std::ranges::find(
+                        semantic_types, type_id, &semantic::Type::id);
+                    const auto* const old_result
+                        = old_type != semantic_types.end() ? &*old_type
+                                                           : nullptr;
+                    if (old_result != semantic_type) {
+                        semantic::detail::lookup_shadow_mismatch(
+                            "lowerer_hir_vhdl_access.cpp:"
+                            "lower_hir_vhdl_access_expression: model type by "
+                            "id");
+                    }
+                }
                 if (!type || type->vhdl == nullptr
                     || semantic_type == nullptr) {
                     return std::nullopt;
@@ -1571,6 +1586,43 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_access_expression(
             access_candidates.erase(
                 std::unique(access_candidates.begin(), access_candidates.end()),
                 access_candidates.end());
+        }
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 walk over every
+            // stored type, keeping the positions whose specialized record is
+            // an access type with a designated subtype (the first test of
+            // the loop body below); the candidate list must keep exactly
+            // those, in table order.
+            const auto is_access_with_designated
+                = [&](const semantic::vhdl::TypeDefinition& stored) {
+                      const auto candidate
+                          = specialized_hir_unit_->find_type(stored.id);
+                      return candidate && candidate->vhdl != nullptr
+                          && candidate->vhdl->form
+                              == semantic::vhdl::TypeForm::access
+                          && candidate->vhdl->designated_subtype;
+                  };
+            const auto& all_types
+                = specialized_hir_unit_->design().vhdl_hir.types();
+            std::vector<std::uint32_t> old_positions;
+            for (std::uint32_t position { }; position < all_types.size();
+                 ++position) {
+                if (is_access_with_designated(all_types[position])) {
+                    old_positions.push_back(position);
+                }
+            }
+            std::vector<std::uint32_t> indexed_positions;
+            for (const auto position : access_candidates) {
+                if (is_access_with_designated(all_types[position])) {
+                    indexed_positions.push_back(position);
+                }
+            }
+            if (old_positions != indexed_positions) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "lowerer_hir_vhdl_access.cpp:"
+                    "lower_hir_vhdl_access_expression: access type "
+                    "candidates");
+            }
         }
         for (const auto stored_position : access_candidates) {
             const auto& stored

@@ -994,10 +994,13 @@ void test_vital_delay_scheduling() {
       VitalDelayKind::wire, VitalDelayShape::delay01z,
       VitalGlitchMode::transport, {2, 3, 4, 5, 6, 7}, {},
       {{10, Logic9::z}, {20, Logic9::one}}, "UX0HZWLH-");
+  // IEEE 1076.4-2000 13.2 VitalCalcDelay (01Z form): the first transition
+  // leaves the initial 'U'/'X' ('LAST_VALUE, 16.2.4), so its delay is the
+  // smaller of tr10 and trz0 (3); then 0->Z takes tr0z (4) and Z->1 trz1 (5).
   require(
       delay01z.changes
           == std::vector<std::pair<SimulationTick, std::string>>{
-              {7, "0"}, {14, "Z"}, {25, "H"}},
+              {3, "0"}, {14, "Z"}, {25, "H"}},
       "VitalWireDelay01Z selects Z transitions and applies OutputMap");
 
   const std::vector<std::array<SimulationTick, 6>> path_delays{
@@ -1029,10 +1032,12 @@ void test_vital_delay_scheduling() {
       "UX01ZWLH-", true, false, false, true,
       static_cast<SimulationTick>(std::numeric_limits<std::int64_t>::max())
           + 1U);
+  // VitalSelectPathDelay (IEEE 1076.4-2000 body 9548-9557): an input age
+  // greater than the selected path delay (4) takes the default delay (10).
   require(
       large_real_age.changes
           == std::vector<std::pair<SimulationTick, std::string>>{
-              {0, "0"}},
+              {10, "0"}},
       "a non-sentinel age above TIME'HIGH remains a real VITAL path age");
 
   const auto on_detect = run(

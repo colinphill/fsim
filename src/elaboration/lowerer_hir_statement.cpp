@@ -2659,6 +2659,22 @@ bool Lowerer::lower_hir_force_release(
                     const auto child
                         = design.systemverilog_units().begin()
                         + child_positions.front();
+                    if (semantic::detail::verify_lookup_shadow()) {
+                        // BD2 E2 shadow (verify only): the 2ca63ec8 find_if
+                        // over the SystemVerilog units by name.
+                        const auto old_child = std::ranges::find_if(
+                            design.systemverilog_units(),
+                            [&](const semantic::sv::Unit& candidate) {
+                                return candidate.name
+                                    == simple_name_of(
+                                        placed.target.spelling);
+                            });
+                        if (old_child != child) {
+                            semantic::detail::lookup_shadow_mismatch(
+                                "lowerer_hir_statement.cpp:"
+                                "lower_hir_force_release: first unit by name");
+                        }
+                    }
                     // The resolved associations include `.*` and `.name`
                     // connections (23.3.2).
                     const auto associations
@@ -3150,6 +3166,21 @@ Lowerer::hir_named_clocking_event(
     // BD2 E1 R2: scope ids are dense: find_scope is the id match.
     const auto* scope_record
         = specialized_hir_unit_->design().find_scope(scope);
+    if (semantic::detail::verify_lookup_shadow()) {
+        // BD2 E2 shadow (verify only): the 2ca63ec8 find over the scope
+        // table by id.
+        const auto& old_scopes
+            = specialized_hir_unit_->design().semantics.scopes();
+        const auto old_record = std::ranges::find(
+            old_scopes, scope, &semantic::Scope::id);
+        const auto* const old_result
+            = old_record != old_scopes.end() ? &*old_record : nullptr;
+        if (old_result != scope_record) {
+            semantic::detail::lookup_shadow_mismatch(
+                "lowerer_hir_statement.cpp:hir_named_clocking_event: scope "
+                "by id");
+        }
+    }
     const auto selected = specialized_hir_unit_->design()
         .find_unit(scope_record != nullptr
                 ? scope_record->unit
@@ -3395,6 +3426,25 @@ Lowerer::hir_named_clocking_event(
     if (interface_unit) {
         const auto interface_view
             = specialized_hir_unit_->design().find_unit(*interface_unit);
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 loop over every
+            // SystemVerilog unit, the first with the interface's id.
+            const semantic::sv::Unit* old_unit = nullptr;
+            for (const auto& candidate :
+                specialized_hir_unit_->design().systemverilog_units()) {
+                if (candidate.id == *interface_unit) {
+                    old_unit = &candidate;
+                    break;
+                }
+            }
+            const semantic::sv::Unit* const indexed_unit
+                = interface_view ? interface_view->systemverilog : nullptr;
+            if (old_unit != indexed_unit) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "lowerer_hir_statement.cpp:hir_named_clocking_event: "
+                    "interface unit by id");
+            }
+        }
         if (!interface_view || interface_view->systemverilog == nullptr) {
             return std::nullopt;
         }
@@ -5336,6 +5386,34 @@ bool Lowerer::lower_hir_statement_unsuspended(
             // BD2 E1 R2: the expressions whose scope is the body scope or
             // one of its descendants (hub scope_children + expressions per
             // scope); the verdict does not depend on visiting order.
+            // BD2 E2 shadow (verify only): the 2ca63ec8 loop over every
+            // expression; whether some name in the body denotes a callable.
+            // The indexed traversal below must reach the same verdict.
+            std::optional<bool> shadow_names_callable;
+            if (semantic::detail::verify_lookup_shadow()) {
+                bool old_names_callable = false;
+                for (const auto& stored : design.vhdl_hir.expressions()) {
+                    if (!stored.referenced_name
+                        || !within_body(stored.scope)) {
+                        continue;
+                    }
+                    const auto& name = *stored.referenced_name;
+                    const auto callable
+                        = [&](const semantic::DeclarationId named) {
+                              const auto declaration
+                                  = specialized_hir_unit_->find_declaration(
+                                      named);
+                              return declaration && declaration->vhdl != nullptr
+                                  && declaration->vhdl->callable.has_value();
+                          };
+                    if ((name.selected && callable(*name.selected))
+                        || std::ranges::any_of(name.overloads, callable)) {
+                        old_names_callable = true;
+                        break;
+                    }
+                }
+                shadow_names_callable = old_names_callable;
+            }
             std::vector<semantic::ScopeId> pending { body_scope };
             while (!pending.empty()) {
                 const auto current_scope = pending.back();
@@ -5357,12 +5435,23 @@ bool Lowerer::lower_hir_statement_unsuspended(
                           };
                     if ((name.selected && callable(*name.selected))
                         || std::ranges::any_of(name.overloads, callable)) {
+                        if (shadow_names_callable && !*shadow_names_callable) {
+                            semantic::detail::lookup_shadow_mismatch(
+                                "lowerer_hir_statement.cpp:"
+                                "lower_hir_statement_unsuspended: body "
+                                "expressions naming a subprogram");
+                        }
                         return false;
                     }
                 }
                 for (const auto child : design.scope_children(current_scope)) {
                     pending.push_back(child);
                 }
+            }
+            if (shadow_names_callable && *shadow_names_callable) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "lowerer_hir_statement.cpp:lower_hir_statement_unsuspended:"
+                    " body expressions naming a subprogram");
             }
             return true;
         };
@@ -5665,8 +5754,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                     }
                     return static_cast<std::size_t>(*width);
                 };
-                const auto builtin_array_element = [this](std::string_view name,
-                                                       const bool synopsys_arith)
+                const auto builtin_array_element = [this](std::string_view name)
                     -> std::optional<semantic::vhdl::SubtypeIndication> {
                     name = simple_name_of(name);
                     semantic::vhdl::SubtypeIndication element;
@@ -5704,56 +5792,6 @@ bool Lowerer::lower_hir_statement_unsuspended(
                     } else if (equal_ignoring_ascii_case(name, "real_vector")) {
                         set("real", support::StandardDeclaration::real,
                             semantic::vhdl::ValueDomain::bit2, 64U);
-                    } else if (synopsys_arith
-                        || equal_ignoring_ascii_case(name, "ufixed")
-                        || equal_ignoring_ascii_case(name, "sfixed")
-                        || equal_ignoring_ascii_case(name, "unresolved_ufixed")
-                        || equal_ignoring_ascii_case(name, "unresolved_sfixed")
-                        || equal_ignoring_ascii_case(name, "float")
-                        || equal_ignoring_ascii_case(name, "unresolved_float")
-                        || equal_ignoring_ascii_case(name, "u_float")) {
-                        // Arrays of STD_LOGIC, its native declaration
-                        // (IEEE 1076-2019 16.7).
-                        set({ }, support::StandardDeclaration::none,
-                            semantic::vhdl::ValueDomain::logic9, 1U);
-                        // BD2 E1 R2: the native-identity index (stamped
-                        // declarations, table order) + the old predicate.
-                        for (const auto declaration_id :
-                            semantic::vhdl_native_declarations(
-                                specialized_hir_unit_->design(),
-                                semantic::VhdlNativePackage::ieee_std_logic_1164,
-                                semantic::VhdlNativeName::std_logic)) {
-                            const auto* declaration_record
-                                = specialized_hir_unit_->design()
-                                      .vhdl_hir.find_declaration(declaration_id);
-                            if (declaration_record == nullptr) {
-                                continue;
-                            }
-                            const auto& declaration = *declaration_record;
-                            if (!declaration.declared_type
-                                || !semantic::vhdl_native_is(declaration,
-                                    semantic::VhdlNativePackage::
-                                        ieee_std_logic_1164,
-                                    semantic::VhdlNativeName::std_logic)) {
-                                continue;
-                            }
-                            element.type_mark.target
-                                = *declaration.declared_type;
-                            element.type_mark.spelling = std::string {
-                                semantic::vhdl_native_designator(
-                                    *semantic::vhdl_native_of(declaration))
-                            };
-                            // 12.4: the declaration the mark denotes.
-                            element.written_type_mark.emplace();
-                            element.written_type_mark->spelling
-                                = element.type_mark.spelling;
-                            element.written_type_mark->canonical
-                                = element.type_mark.spelling;
-                            element.written_type_mark->selected
-                                = declaration.id;
-                            element.written_type_mark->analyzed = true;
-                            break;
-                        }
                     } else {
                         return std::nullopt;
                     }
@@ -5791,18 +5829,12 @@ bool Lowerer::lower_hir_statement_unsuspended(
                         = semantic::vhdl_provided_type_name(array_provided);
                     return name.empty() ? array_spelling : name;
                 }();
-                // The Synopsys STD_LOGIC_ARITH projected stubs have no
-                // declaration to reach; the IEEE packages' vectors do and
-                // take the definition path.
-                const bool synopsys_arith_vector
-                    = array_provided
-                        == semantic::vhdl::ProvidedType::std_logic_arith_unsigned
-                    || array_provided
-                        == semantic::vhdl::ProvidedType::std_logic_arith_signed;
+                // The IEEE packages' vectors (1164, NUMERIC_STD, the Synopsys
+                // packages, fixed- and floating-point) are declared and take
+                // the definition path.
                 const auto builtin_element = definition != nullptr
                     ? std::nullopt
-                    : builtin_array_element(
-                          provided_array_name, synopsys_arith_vector);
+                    : builtin_array_element(provided_array_name);
                 if (definition == nullptr && !builtin_element) {
                     return false;
                 }
@@ -14112,12 +14144,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                 && (!value_expression->vhdl->referenced_name
                     || (!value_expression->vhdl->referenced_name->selected
                         && value_expression->vhdl->referenced_name
-                               ->overloads.empty()
-                        // A function a projected package exports (VITAL,
-                        // Synopsys) has no HIR declaration to select.
-                        && !hir_resolver().vhdl_projected_package_member_visible(
-                            *value_expression->vhdl->referenced_name,
-                            value_expression->vhdl->scope)));
+                               ->overloads.empty()));
             if (target_enumeration && unresolved_literal) {
                 report(
                     "FSIM-ELAB-VHENUM-001",
@@ -17728,6 +17755,27 @@ bool Lowerer::lower_hir_statement_unsuspended(
                                 const auto* selector_scope_record
                                     = specialized_hir_unit_->design()
                                           .find_scope(selector_scope);
+                                if (semantic::detail::verify_lookup_shadow()) {
+                                    // BD2 E2 shadow (verify only): the
+                                    // 2ca63ec8 find over the scope table.
+                                    const auto& old_scopes
+                                        = specialized_hir_unit_->design()
+                                              .semantics.scopes();
+                                    const auto old_record = std::ranges::find(
+                                        old_scopes, selector_scope,
+                                        &semantic::Scope::id);
+                                    const auto* const old_result
+                                        = old_record != old_scopes.end()
+                                        ? &*old_record : nullptr;
+                                    if (old_result != selector_scope_record) {
+                                        semantic::detail::
+                                            lookup_shadow_mismatch(
+                                                "lowerer_hir_statement.cpp:"
+                                                "lower_hir_statement_"
+                                                "unsuspended: selector scope "
+                                                "by id");
+                                    }
+                                }
                                 const auto selector_unit
                                     = selector_scope_record != nullptr
                                         ? specialized_hir_unit_->design()
@@ -29269,6 +29317,35 @@ Lowerer::hir_named_class_property(const std::string_view name,
             const auto member = name.substr(scoped + 2U);
             std::optional<HirNamedClassProperty> found;
             // BD2 E1 R2: classes of that name (hub, table order); old filter.
+            if (semantic::detail::verify_lookup_shadow()) {
+                // BD2 E2 shadow (verify only): the 2ca63ec8 loop over every
+                // class, keeping the non-forward ones of that name.
+                std::vector<std::uint32_t> old_positions;
+                std::uint32_t old_position { };
+                for (const auto& candidate : classes) {
+                    if (!candidate.forward_declaration
+                        && candidate.name == class_name) {
+                        old_positions.push_back(old_position);
+                    }
+                    ++old_position;
+                }
+                std::vector<std::uint32_t> indexed_positions;
+                for (const auto candidate_position :
+                    specialized_hir_unit_->design()
+                        .systemverilog_classes_named(class_name)) {
+                    const auto& candidate = classes[candidate_position];
+                    if (!candidate.forward_declaration
+                        && candidate.name == class_name) {
+                        indexed_positions.push_back(
+                            static_cast<std::uint32_t>(candidate_position));
+                    }
+                }
+                if (old_positions != indexed_positions) {
+                    semantic::detail::lookup_shadow_mismatch(
+                        "lowerer_hir_statement.cpp:hir_named_class_property: "
+                        "classes by name");
+                }
+            }
             for (const auto candidate_position : specialized_hir_unit_->design()
                      .systemverilog_classes_named(class_name)) {
                 const auto& candidate = classes[candidate_position];
@@ -29292,6 +29369,42 @@ Lowerer::hir_named_class_property(const std::string_view name,
             return std::nullopt;
         }
         // BD2 E1 R2: the classes listing the declaration, table order.
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 loop over every
+            // class, the first property of the declaration.
+            const semantic::sv::ClassProperty* old_property = nullptr;
+            for (const auto& candidate : classes) {
+                for (const auto& property : candidate.properties) {
+                    if (property.declaration == *declaration) {
+                        old_property = &property;
+                        break;
+                    }
+                }
+                if (old_property != nullptr) {
+                    break;
+                }
+            }
+            const semantic::sv::ClassProperty* indexed_property = nullptr;
+            for (const auto& holder : specialized_hir_unit_->design()
+                                          .systemverilog_classes_holding_member(
+                                              *declaration)) {
+                for (const auto& property :
+                    classes[holder.class_position].properties) {
+                    if (property.declaration == *declaration) {
+                        indexed_property = &property;
+                        break;
+                    }
+                }
+                if (indexed_property != nullptr) {
+                    break;
+                }
+            }
+            if (old_property != indexed_property) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "lowerer_hir_statement.cpp:hir_named_class_property: "
+                    "class property of the declaration");
+            }
+        }
         for (const auto& holder : specialized_hir_unit_->design()
                                       .systemverilog_classes_holding_member(
                                           *declaration)) {
@@ -29335,6 +29448,30 @@ Lowerer::hir_named_class_property(const std::string_view name,
     const auto member = name.substr(separator + 1U);
     // BD2 E1 R2: the classes whose class_declaration_identity is the
     // object's class identity (hub index, exact, table order).
+    if (semantic::detail::verify_lookup_shadow()) {
+        // BD2 E2 shadow (verify only): the 2ca63ec8 loop over every class,
+        // the positions whose declaration identity is the object's.
+        std::vector<std::uint32_t> old_positions;
+        std::uint32_t old_position { };
+        for (const auto& candidate : classes) {
+            if (semantic::sv::class_declaration_identity(candidate)
+                == class_identity) {
+                old_positions.push_back(old_position);
+            }
+            ++old_position;
+        }
+        const auto indexed = specialized_hir_unit_->design()
+            .systemverilog_classes_with_declaration_identity(class_identity);
+        if (!std::equal(old_positions.begin(), old_positions.end(),
+                indexed.begin(), indexed.end(),
+                [](const std::uint32_t old_value, const auto value) {
+                    return old_value == static_cast<std::uint32_t>(value);
+                })) {
+            semantic::detail::lookup_shadow_mismatch(
+                "lowerer_hir_statement.cpp:hir_named_class_property: classes "
+                "by declaration identity");
+        }
+    }
     for (const auto candidate_position :
         specialized_hir_unit_->design()
             .systemverilog_classes_with_declaration_identity(class_identity)) {

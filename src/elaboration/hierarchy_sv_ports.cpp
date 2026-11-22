@@ -574,6 +574,9 @@ bool HierarchyBuilder::bind_compiled_systemverilog_ports(
                 // BD2 E1 R2: object ids are info-table positions.
                 const auto* const actual_info
                     = container_object_info_for(actual_object);
+                verify_container_object_info(actual_object, actual_info,
+                    "hierarchy_sv_ports.cpp:bind_compiled_systemverilog_"
+                    "ports: container connection object info");
                 if (actual_info == nullptr) {
                     report(
                         "FSIM-ELAB-SVPORT-006",
@@ -1422,6 +1425,10 @@ bool HierarchyBuilder::bind_compiled_systemverilog_ports(
                 // BD2 E1 R2: object ids are info-table positions.
                 const auto* const actual_info
                     = container_object_info_for(actual_container->second);
+                verify_container_object_info(actual_container->second,
+                    actual_info,
+                    "hierarchy_sv_ports.cpp:bind_compiled_systemverilog_"
+                    "ports: container actual object info");
                 if (actual_info == nullptr
                     || actual_container->second
                         >= design_.container_objects_.size()) {

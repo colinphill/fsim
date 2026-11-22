@@ -26,8 +26,20 @@ struct SourceIdentity {
 
 struct SourceMappingIndex {
     std::vector<library::SourceNameMapping> ordered;
-    // The producer paths of `ordered` by position (BD2 E1 R2b), filled with it.
-    SourcePathIndex producer_paths;
+    // The producer paths of `ordered` by position (BD2 E1 R2b), built on the
+    // first query (BD2 E2, V8: a relocation whose names all map exactly by
+    // `producers` never resolves the paths' equivalence keys).
+    mutable std::optional<SourcePathIndex> producer_path_index;
+    [[nodiscard]] const SourcePathIndex& producer_paths() const
+    {
+        if (!producer_path_index) {
+            auto& index = producer_path_index.emplace();
+            for (const auto& mapping : ordered) {
+                index.add(support::path_from_utf8(mapping.producer_name));
+            }
+        }
+        return *producer_path_index;
+    }
     std::map<std::string, std::string, std::less<>> producers;
     std::set<std::string, std::less<>> logical_names;
     // Projections by input name: source spans repeat a few names, and an
@@ -88,8 +100,6 @@ std::optional<SourceMappingIndex> prepare_source_mappings(
                 support::path_from_utf8(mapping.logical_name)
                     .lexically_normal())
         });
-        result.producer_paths.add(
-            support::path_from_utf8(result.ordered.back().producer_name));
     }
     return result;
 }
@@ -537,7 +547,7 @@ bool relocate_equivalent_embedded_source_names(
         const auto encoded = support::path_to_utf8(embedded);
         auto known = mappings.equivalent_producers.find(encoded);
         if (known == mappings.equivalent_producers.end()) {
-            const auto found = mappings.producer_paths.find(embedded);
+            const auto found = mappings.producer_paths().find(embedded);
             known = mappings.equivalent_producers.emplace(encoded,
                 found == SourcePathIndex::npos
                     ? std::nullopt
@@ -610,7 +620,7 @@ SourceNameProjection project_uncached_source_name(
         return { mapping->second, true };
     }
     const auto native_name = support::path_from_utf8(name);
-    const auto equivalent = mappings.producer_paths.find(native_name);
+    const auto equivalent = mappings.producer_paths().find(native_name);
     if (equivalent != SourcePathIndex::npos) {
         return { mappings.ordered[equivalent].logical_name, true };
     }
@@ -1300,6 +1310,19 @@ bool relocate_compiled_design_sources(
     relocate_vhdl_identities(vhdl.mutable_statements(), *mapping_index);
     relocate_vhdl_identities(vhdl.mutable_processes(), *mapping_index);
     relocate_vhdl_identities(vhdl.mutable_instances(), *mapping_index);
+    // The semantic model's type marks carry the same VHDL declaration
+    // identities (a type's base, a value's type): a declaration copied from
+    // a standard-library template (package instance, 4.9) names the
+    // template's producer path there too.
+    // A design without VHDL units holds no VHDL declaration identity.
+    if (!vhdl.units().empty()) {
+        for (auto& type : records.types) {
+            relocate_vhdl_identity(type.base.spelling, *mapping_index);
+        }
+        for (auto& value : records.values) {
+            relocate_vhdl_identity(value.type.spelling, *mapping_index);
+        }
+    }
     auto& systemverilog = design.mutable_systemverilog();
     relocate_generated_collection(systemverilog.mutable_units());
     relocate_generated_collection(systemverilog.mutable_declarations());

@@ -72,6 +72,34 @@ vhdl::ProvidedType vhdl_native_provided_type(
             return ProvidedType::numeric_bit_signed;
         default: return ProvidedType::none;
         }
+    case Package::ieee_std_logic_arith:
+        // Synopsys UNSIGNED and SIGNED: distinct from NUMERIC_STD's.
+        switch (entry.name) {
+        case Name::unsigned_: return ProvidedType::std_logic_arith_unsigned;
+        case Name::signed_: return ProvidedType::std_logic_arith_signed;
+        default: return ProvidedType::none;
+        }
+    case Package::ieee_fixed_generic_pkg:
+        switch (entry.name) {
+        case Name::unresolved_ufixed:
+        case Name::ufixed: return ProvidedType::ufixed;
+        case Name::unresolved_sfixed:
+        case Name::sfixed: return ProvidedType::sfixed;
+        default: return ProvidedType::none;
+        }
+    case Package::ieee_float_generic_pkg:
+        switch (entry.name) {
+        case Name::unresolved_float:
+        case Name::float_:
+        case Name::unresolved_float32:
+        case Name::float32:
+        case Name::unresolved_float64:
+        case Name::float64:
+        case Name::unresolved_float128:
+        case Name::float128:
+            return ProvidedType::ieee_float;
+        default: return ProvidedType::none;
+        }
     case Package::std_textio:
         switch (entry.name) {
         case Name::line: return ProvidedType::textio_line;
@@ -138,6 +166,9 @@ VhdlNativeDomain vhdl_native_domain(const VhdlNativeIntrinsic& entry) noexcept
     switch (entry.package_id) {
     case Package::ieee_std_logic_1164:
     case Package::ieee_numeric_std:
+    case Package::ieee_std_logic_arith:
+    case Package::ieee_fixed_generic_pkg:
+    case Package::ieee_float_generic_pkg:
         return VhdlNativeDomain::logic9;
     case Package::ieee_numeric_bit:
         return VhdlNativeDomain::bit2;

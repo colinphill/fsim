@@ -100,6 +100,36 @@ struct SourceScope {
     std::set<std::string, std::less<>> local_classes;
 };
 
+// BD2 E2 shadow (verify only): the 2ca63ec8 loops over every SystemVerilog
+// unit visited the packages named `name` in table order; the indexed loops
+// visit the named units and apply the kind test.
+void shadow_package_candidates(
+    const semantic::CompiledDesign& design, const std::string_view name)
+{
+    if (!semantic::detail::verify_lookup_shadow()) {
+        return;
+    }
+    const auto& units = design.systemverilog_units();
+    std::vector<std::uint32_t> old_positions;
+    for (std::size_t position = 0; position < units.size(); ++position) {
+        if (units[position].kind == sv::UnitKind::package
+            && units[position].name == name) {
+            old_positions.push_back(static_cast<std::uint32_t>(position));
+        }
+    }
+    std::vector<std::uint32_t> positions;
+    for (const auto position : design.systemverilog_units_named(name)) {
+        if (units[position].kind == sv::UnitKind::package) {
+            positions.push_back(position);
+        }
+    }
+    if (old_positions != positions) {
+        semantic::detail::lookup_shadow_mismatch(
+            "application_compiled_environment_sv.cpp: compiled package "
+            "candidates by name");
+    }
+}
+
 class SourceEnvironment final {
 public:
     SourceEnvironment(const semantic::CompiledDesign& imported,
@@ -157,6 +187,24 @@ public:
                 for (const auto* declaration : found->second)
                     scope.local_classes.insert(declaration->name);
             }
+            if (semantic::detail::verify_lookup_shadow()) {
+                // BD2 E2 shadow (verify only): the 2ca63ec8 loop over every
+                // compilation-unit class.
+                std::set<std::string, std::less<>> old_classes;
+                for (const auto& declaration : unit.systemverilog_classes)
+                    old_classes.insert(declaration.name);
+                for (const auto& declaration : parsed.systemverilog_classes) {
+                    if (effective_library(declaration.library) == scope.library
+                        && declaration.compilation_unit_identity
+                            == unit.compilation_unit_identity)
+                        old_classes.insert(declaration.name);
+                }
+                if (old_classes != scope.local_classes) {
+                    semantic::detail::lookup_shadow_mismatch(
+                        "application_compiled_environment_sv.cpp:prepare: "
+                        "compilation-unit classes of a unit");
+                }
+            }
             return scope;
         };
         const auto compilation_unit_scope
@@ -172,6 +220,25 @@ public:
                 for (const auto* unit : found->second) {
                     for (const auto& alias : unit->type_aliases)
                         scope.aliases.insert_or_assign(alias.name, &alias.type);
+                }
+            }
+            if (semantic::detail::verify_lookup_shadow()) {
+                // BD2 E2 shadow (verify only): the 2ca63ec8 loop over every
+                // parsed unit.
+                std::map<std::string, const frontend::Type*, std::less<>>
+                    old_aliases;
+                for (const auto& unit : parsed.units) {
+                    if (unit.language != frontend::Language::SystemVerilog2017
+                        || unit.compilation_unit_identity
+                            != declaration.compilation_unit_identity)
+                        continue;
+                    for (const auto& alias : unit.type_aliases)
+                        old_aliases.insert_or_assign(alias.name, &alias.type);
+                }
+                if (old_aliases != scope.aliases) {
+                    semantic::detail::lookup_shadow_mismatch(
+                        "application_compiled_environment_sv.cpp:prepare: "
+                        "typedefs of a class's compilation unit");
                 }
             }
             return scope;
@@ -230,6 +297,7 @@ private:
                 library, name))
             return selected->systemverilog;
         const sv::Unit* selected { };
+        shadow_package_candidates(imported_, name);
         for (const auto position : imported_.systemverilog_units_named(name)) {
             const auto& candidate = imported_.systemverilog_units()[position];
             if (candidate.kind != sv::UnitKind::package)
@@ -353,9 +421,26 @@ private:
     {
         const auto positions
             = imported_.systemverilog_classes_with_identity(identity);
-        return positions.empty()
+        const auto* const result = positions.empty()
             ? nullptr
             : &imported_.systemverilog_hir.classes()[positions.front()];
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 find over every
+            // imported class.
+            const auto old_found
+                = std::ranges::find(imported_.systemverilog_hir.classes(),
+                    identity, &sv::ClassDeclaration::canonical_identity);
+            const auto* const old_result
+                = old_found == imported_.systemverilog_hir.classes().end()
+                ? nullptr
+                : &*old_found;
+            if (old_result != result) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "application_compiled_environment_sv.cpp:imported_class: "
+                    "class by canonical identity");
+            }
+        }
+        return result;
     }
 
     const sv::ClassDeclaration* named_class(std::string_view spelling,
@@ -1788,14 +1873,46 @@ private:
                 && owner->systemverilog->scope == declaration->scope)
                 unit = owner->systemverilog;
         }
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 find over every
+            // unit.
+            const auto old_unit = std::ranges::find(
+                hir.units(), declaration->scope, &sv::Unit::scope);
+            const sv::Unit* const old_pointer
+                = old_unit == hir.units().end() ? nullptr : &*old_unit;
+            if (old_pointer != unit) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "application_compiled_environment_sv.cpp:run_test: unit "
+                    "by scope");
+            }
+        }
         const auto role_class = [&](const support::UvmRole role)
             -> const sv::ClassDeclaration* {
+            const sv::ClassDeclaration* answer = nullptr;
             for (const auto position :
                 imported_.systemverilog_classes_with_role(role)) {
-                if (!hir.classes()[position].forward_declaration)
-                    return &hir.classes()[position];
+                if (!hir.classes()[position].forward_declaration) {
+                    answer = &hir.classes()[position];
+                    break;
+                }
             }
-            return nullptr;
+            if (semantic::detail::verify_lookup_shadow()) {
+                // BD2 E2 shadow (verify only): the 2ca63ec8 find_if over
+                // every class.
+                const auto found = std::ranges::find_if(hir.classes(),
+                    [&](const sv::ClassDeclaration& item) {
+                        return !item.forward_declaration
+                            && item.uvm_role == role;
+                    });
+                const sv::ClassDeclaration* const old_answer
+                    = found == hir.classes().end() ? nullptr : &*found;
+                if (old_answer != answer) {
+                    semantic::detail::lookup_shadow_mismatch(
+                        "application_compiled_environment_sv.cpp:run_test: "
+                        "first class of a role");
+                }
+            }
+            return answer;
         };
         const auto* phase = role_class(support::UvmRole::phase);
         const auto* component = role_class(support::UvmRole::component);
@@ -2041,6 +2158,7 @@ private:
             return nullptr;
         }
         const sv::Unit* selected { };
+        shadow_package_candidates(design_, spelling);
         for (const auto position : design_.systemverilog_units_named(spelling)) {
             const auto& candidate = design_.systemverilog_units()[position];
             if (candidate.kind != sv::UnitKind::package)

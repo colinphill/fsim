@@ -34,6 +34,9 @@ class SystemVerilogModelSymbols;
 /// Lookup maps over the class specializations (gate BD2 E1; defined in the
 /// implementation file).
 struct ClassHirSpecializationMaps;
+/// First positions of expression and statement ids, for the verify-mode
+/// shadow of the id lookups (BD2 E2).
+struct ClassHirShadowTables;
 
 /// Executes the parser-independent subset of specialized class bodies. The
 /// owning frontend specialization is deliberately absent from this type.
@@ -826,6 +829,9 @@ private:
     [[nodiscard]] const HirLookupIndex& hir_index() const;
     // Maps over specializations_ (fixed after construction), made on first use.
     [[nodiscard]] const ClassHirSpecializationMaps& specialization_index() const;
+    // Verify mode only (BD2 E2): first position of each expression and
+    // statement id, current while the tables keep storage and size.
+    [[nodiscard]] const ClassHirShadowTables& shadow_tables() const;
     // Whether a package in the declaration's own scope lists it.
     [[nodiscard]] bool is_package_member(
         const semantic::sv::Declaration& declaration) const;
@@ -928,6 +934,7 @@ private:
     mutable std::optional<HirLookupIndex> hir_index_;
     mutable std::shared_ptr<const ClassHirSpecializationMaps>
         specialization_index_;
+    mutable std::shared_ptr<ClassHirShadowTables> shadow_tables_;
     // Type names of semantics_ by symbol (made on the first type lookup).
     mutable std::shared_ptr<systemverilog_hir_detail::SystemVerilogModelSymbols>
         model_symbols_;

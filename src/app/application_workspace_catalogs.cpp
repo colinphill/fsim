@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <functional>
 #include <set>
 #include <optional>
 #include <unordered_map>
@@ -30,24 +31,8 @@ namespace {
     class ProviderIndex {
     public:
         explicit ProviderIndex(const WorkspaceCatalogs& catalogs)
+            : catalogs_ { &catalogs }
         {
-            std::size_t order { };
-            for (const auto& catalog : catalogs) {
-                for (const auto& artifact : catalog.artifacts) {
-                    for (const auto& owned : artifact.units) {
-                        // BD2 E1 R2b: units by (library, lowercased name), a
-                        // superset of every unit name comparison.
-                        by_name_[catalog.location.name + '\0'
-                            + support::ascii_lower(owned.unit.name)]
-                            .push_back({ &catalog, &artifact, &owned, order++ });
-                        auto& owners = owners_[key(catalog.location.name,
-                            workspace::unit_identity(owned.unit))];
-                        if (owners.empty() || owners.back() != &artifact) {
-                            owners.push_back(&artifact);
-                        }
-                    }
-                }
-            }
         }
 
         // The units of `library` whose lowercased name is one of `names`, in
@@ -56,6 +41,7 @@ namespace {
             const std::vector<std::string>& names) const
         {
             std::vector<CatalogUnit> result;
+            index_library(library);
             for (const auto& name : names) {
                 const auto found = by_name_.find(std::string { library } + '\0'
                     + support::ascii_lower(name));
@@ -79,6 +65,88 @@ namespace {
         const workspace::ArtifactRecord* provider(
             const workspace::UnitDependency& dependency) const
         {
+            const auto* const result = indexed_provider(dependency);
+            if (semantic::detail::verify_lookup_shadow()) {
+                // BD2 E2 shadow (verify only): the 2ca63ec8 provider, a walk
+                // over every catalog, artifact and owned unit.
+                const auto identity = workspace::unit_identity(dependency.unit);
+                const workspace::ArtifactRecord* first { };
+                const workspace::ArtifactRecord* old_result { };
+                for (const auto& catalog : *catalogs_) {
+                    if (catalog.location.name != dependency.library) {
+                        continue;
+                    }
+                    for (const auto& artifact : catalog.artifacts) {
+                        if (std::ranges::none_of(
+                                artifact.units, [&](const auto& owned) {
+                                    return workspace::unit_identity(owned.unit)
+                                        == identity;
+                                })) {
+                            continue;
+                        }
+                        if (artifact.fingerprint == dependency.fingerprint) {
+                            old_result = &artifact;
+                            break;
+                        }
+                        if (first == nullptr) {
+                            first = &artifact;
+                        }
+                    }
+                    if (old_result != nullptr) {
+                        break;
+                    }
+                }
+                if (old_result == nullptr) {
+                    old_result = first;
+                }
+                if (old_result != result) {
+                    semantic::detail::lookup_shadow_mismatch(
+                        "application_workspace_catalogs.cpp:"
+                        "ProviderIndex::provider: provider of a dependency");
+                }
+            }
+            return result;
+        }
+
+    private:
+        // Indexes the units of the catalogs of `library` on its first query
+        // (BD2 E2: a design never pays for the standard libraries' catalogs
+        // it does not depend on). Orders are catalog / artifact / unit
+        // positions over all catalogs, so they compare across libraries.
+        void index_library(const std::string_view library) const
+        {
+            if (!indexed_.emplace(library).second) {
+                return;
+            }
+            std::size_t order { };
+            for (const auto& catalog : *catalogs_) {
+                if (catalog.location.name != library) {
+                    for (const auto& artifact : catalog.artifacts) {
+                        order += artifact.units.size();
+                    }
+                    continue;
+                }
+                for (const auto& artifact : catalog.artifacts) {
+                    for (const auto& owned : artifact.units) {
+                        // BD2 E1 R2b: units by (library, lowercased name), a
+                        // superset of every unit name comparison.
+                        by_name_[catalog.location.name + '\0'
+                            + support::ascii_lower(owned.unit.name)]
+                            .push_back({ &catalog, &artifact, &owned, order++ });
+                        auto& owners = owners_[key(catalog.location.name,
+                            workspace::unit_identity(owned.unit))];
+                        if (owners.empty() || owners.back() != &artifact) {
+                            owners.push_back(&artifact);
+                        }
+                    }
+                }
+            }
+        }
+
+        const workspace::ArtifactRecord* indexed_provider(
+            const workspace::UnitDependency& dependency) const
+        {
+            index_library(dependency.library);
             const auto found = owners_.find(key(
                 dependency.library, workspace::unit_identity(dependency.unit)));
             if (found == owners_.end()) {
@@ -92,7 +160,8 @@ namespace {
             return found->second.front();
         }
 
-    private:
+        const WorkspaceCatalogs* catalogs_;
+
         static std::string key(
             const std::string_view library, const std::string_view identity)
         {
@@ -102,10 +171,14 @@ namespace {
             return result;
         }
 
-        std::unordered_map<std::string,
+        // Built per library on first use (index_library); a ProviderIndex is
+        // local to one walk on one thread.
+        mutable std::set<std::string, std::less<>> indexed_;
+        mutable std::unordered_map<std::string,
             std::vector<const workspace::ArtifactRecord*>>
             owners_;
-        std::unordered_map<std::string, std::vector<CatalogUnit>> by_name_;
+        mutable std::unordered_map<std::string, std::vector<CatalogUnit>>
+            by_name_;
     };
 
     bool dependency_reference(const semantic::CompiledReference& reference)
@@ -417,6 +490,15 @@ std::vector<WorkspaceObjectSelection> workspace_object_selections(
             }
             WorkspaceObjectSelection selection;
             for (const auto& owned : artifact.units) {
+                if (semantic::detail::verify_lookup_shadow()
+                    && (std::ranges::find(replaced_sources, owned.source_key)
+                           != replaced_sources.end())
+                        != replaced_keys.contains(owned.source_key)) {
+                    // BD2 E2 shadow (verify only): the 2ca63ec8 find.
+                    semantic::detail::lookup_shadow_mismatch(
+                        "application_workspace_catalogs.cpp:"
+                        "workspace_object_selections: replaced source key");
+                }
                 if (catalog.location.name == replacement_library
                     && replaced_keys.contains(owned.source_key)) {
                     continue;
@@ -602,6 +684,41 @@ std::vector<workspace::UnitDependency> workspace_dependencies(
                 }
             } else {
                 names.push_back(target->identity->name);
+            }
+            if (semantic::detail::verify_lookup_shadow()) {
+                // BD2 E2 shadow (verify only): the 2ca63ec8 walk over every
+                // catalog, artifact and unit, against the named candidates.
+                if (!classes) {
+                    classes = class_identity_index(design);
+                }
+                std::vector<const workspace::OwnedUnit*> old_matches;
+                for (const auto& catalog : catalogs) {
+                    if (catalog.location.name != library) {
+                        continue;
+                    }
+                    for (const auto& artifact : catalog.artifacts) {
+                        for (const auto& owned : artifact.units) {
+                            if (reference_matches(
+                                    design, reference, owned.unit, *classes)) {
+                                old_matches.push_back(&owned);
+                            }
+                        }
+                    }
+                }
+                std::vector<const workspace::OwnedUnit*> matches;
+                for (const auto& candidate :
+                    providers.units_named(library, names)) {
+                    if (reference_matches(
+                            design, reference, candidate.owned->unit, *classes)) {
+                        matches.push_back(candidate.owned);
+                    }
+                }
+                if (old_matches != matches) {
+                    semantic::detail::lookup_shadow_mismatch(
+                        "application_workspace_catalogs.cpp:"
+                        "workspace_dependencies: units providing a reference "
+                        "target");
+                }
             }
             for (const auto& candidate : providers.units_named(library, names)) {
                 const auto& catalog = *candidate.catalog;

@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -111,9 +112,20 @@ enum class VhdlSimulatorApi : std::uint8_t {
 [[nodiscard]] std::optional<Type> vhdl_reflection_type(
     std::string_view simple_name);
 
+// A standard-library template file a VHDL parse read (VhdlTemplateProvider):
+// the parse's spans name it, so the compile records it as a dependency of the
+// parsed source with its content digest, as it records an included file.
+struct VhdlTemplateDependency {
+  std::string source_name;
+  std::string content_digest;
+};
+
 struct ParseResult {
   ParsedDesign design;
   std::vector<Diagnostic> diagnostics;
+  // The template files the parse expanded package instances from, in first-use
+  // order, each once.
+  std::vector<VhdlTemplateDependency> vhdl_template_dependencies;
 
   [[nodiscard]] bool ok() const { return !has_errors(diagnostics); }
 };
@@ -185,11 +197,45 @@ private:
   std::unordered_map<std::string, Package> packages_;
 };
 
-// The names IEEE fixed_generic_pkg and float_generic_pkg (and their
-// fixed_pkg and float_pkg instances) export as compiler intrinsics; empty
-// for any other package.
-[[nodiscard]] std::vector<std::string> vhdl_ieee_intrinsic_package_declarations(
-    std::string_view package);
+// The source of a precompiled standard-library package that a VHDL parse
+// reads but is not part of the parsed text: the generic template of an
+// instantiation `package p is new ieee.fixed_generic_pkg ...` (IEEE 1076-2019
+// 4.9) and the attribute declarations a use clause makes visible (7.2, 12.4).
+struct VhdlTemplateSource {
+    // Name shown in diagnostics and spans: the path of the file read (the
+    // installed or build-copy path), which the compile records as a
+    // dependency of the parsed source.
+    std::string source_name;
+    // Hex SHA-256 of `text` (the dependency's content digest).
+    std::string content_digest;
+    // The complete design-file text: context clause, package declaration (and
+    // package body when the library keeps one).
+    std::string text;
+};
+
+class VhdlTemplateProvider {
+public:
+    VhdlTemplateProvider() = default;
+    VhdlTemplateProvider(const VhdlTemplateProvider&) = delete;
+    VhdlTemplateProvider& operator=(const VhdlTemplateProvider&) = delete;
+    virtual ~VhdlTemplateProvider() = default;
+
+    // The source of `package` (lower case) of `library` (lower case, only
+    // "ieee" is asked) for the VHDL edition `standard`, or nullopt when the
+    // library keeps no source for it. Called from any parsing thread.
+    [[nodiscard]] virtual std::optional<VhdlTemplateSource> package_source(
+        std::string_view library, std::string_view package,
+        VhdlStandard standard) const
+        = 0;
+};
+
+// Installs the process-wide provider (null removes it). Parses started after
+// the call use it; with none installed an instance of a package that is not
+// in the parsed text stays unsupported (FSIM-VHDL-UNSUPPORTED-022).
+void set_vhdl_template_provider(
+    std::shared_ptr<const VhdlTemplateProvider> provider);
+[[nodiscard]] std::shared_ptr<const VhdlTemplateProvider>
+vhdl_template_provider();
 
 [[nodiscard]] ParseResult parse(SourceText source, Language language,
     VhdlStandard vhdl_standard = VhdlStandard::Vhdl2008);

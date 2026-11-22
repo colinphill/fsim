@@ -8,7 +8,13 @@
 #
 # A fixture passes when every step succeeds, simulation prints a line that is
 # exactly PASS (or a VHDL report whose text is PASS), and no error, failure,
-# or fatal report is emitted.
+# or fatal report is emitted other than the expected ones.
+#
+# A fixture that checks a report a package body itself issues (a severity
+# error report of IEEE.FIXED_GENERIC_PKG on a division by zero, say) lists
+# each such report line exactly, one per line, in <fixture name>.expected-errors
+# beside it (lines starting with '#' are comments). Every listed line must be
+# printed; any other error, failure or fatal report still fails the fixture.
 
 include("${CMAKE_CURRENT_LIST_DIR}/../../cmake/FsimTestWorkspace.cmake")
 
@@ -100,7 +106,26 @@ endif()
 run_step(compile ${compile_args})
 run_step(elaborate elaborate -q --no-aot --top "${top}" ${generics})
 run_step(simulate simulate --engine "${FSIM_ENGINE}")
-if(step_output MATCHES "(error|failure|fatal)\\[")
+set(unexpected_output "${step_output}")
+get_filename_component(fixture_directory "${FSIM_FIXTURE}" DIRECTORY)
+set(expected_errors_file
+  "${fixture_directory}/${fixture_name}.expected-errors")
+if(EXISTS "${expected_errors_file}")
+  file(STRINGS "${expected_errors_file}" expected_errors)
+  foreach(expected IN LISTS expected_errors)
+    if(expected STREQUAL "" OR expected MATCHES "^#")
+      continue()
+    endif()
+    string(FIND "${unexpected_output}" "${expected}" expected_at)
+    if(expected_at EQUAL -1)
+      message(FATAL_ERROR
+        "${fixture_name} did not print the expected report:\n${expected}\n"
+        "output:\n${step_output}\nworkspace: ${workspace}")
+    endif()
+    string(REPLACE "${expected}" "" unexpected_output "${unexpected_output}")
+  endforeach()
+endif()
+if(unexpected_output MATCHES "(error|failure|fatal)\\[")
   message(FATAL_ERROR
     "${fixture_name} reported an error:\n${step_output}\nworkspace: ${workspace}")
 endif()

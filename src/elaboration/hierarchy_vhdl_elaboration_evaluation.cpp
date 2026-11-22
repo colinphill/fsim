@@ -241,6 +241,24 @@ std::optional<SignalId> HierarchyBuilder::run_compiled_vhdl_elaboration_program(
             [&](const SignalId signal) {
                 return vhdl_unprotected_shared_signals_.contains(signal);
             });
+    if (semantic::detail::verify_lookup_shadow()) {
+        // BD2 E2 shadow (verify only): the 2ca63ec8 walk over every
+        // container object, whose only effect on `compact` was to fail when
+        // a change signal is not a valid signal (rename's range check).
+        bool old_all_valid { true };
+        for (const auto& object : design_.container_objects_) {
+            if (object.change_signal
+                && *object.change_signal >= design_.signals_.size()) {
+                old_all_valid = false;
+            }
+        }
+        if (old_all_valid
+            != design_.container_change_signals_below(design_.signals_.size())) {
+            semantic::detail::lookup_shadow_mismatch(
+                "hierarchy_vhdl_elaboration_evaluation.cpp:run_compiled_vhdl_"
+                "elaboration_program: container change signals in range");
+        }
+    }
     if (memoize_early) {
         // Operations name only the first named_signals signals, so those are
         // the signals a structural comparison can index.

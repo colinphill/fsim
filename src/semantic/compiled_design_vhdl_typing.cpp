@@ -169,6 +169,10 @@ public:
         // whole-table walks visited them).
         const auto& statement_table = design_.vhdl_hir.statements();
         const auto statement_items = owned_positions(&CompiledVhdlUnitItems::statements);
+        shadow_owned(statement_table, &CompiledVhdlUnitItems::statements,
+            [&](const vhdl::Statement& statement) { return owned(statement.scope); },
+            [](const vhdl::Statement&) { return true; },
+            "compiled_design_vhdl_typing.cpp:Typing::run: statements of the units");
         std::vector<std::pair<std::size_t, const vhdl::Statement*>> loops;
         for (const auto position : statement_items) {
             const auto& statement = statement_table[position];
@@ -196,9 +200,22 @@ public:
                 }
             }
         }
+        shadow_owned(design_.vhdl_hir.declarations(), &CompiledVhdlUnitItems::declarations,
+            [&](const vhdl::Declaration& declaration) { return owned(declaration.scope); },
+            [](const vhdl::Declaration&) { return true; },
+            "compiled_design_vhdl_typing.cpp:Typing::run: declarations of the units");
         for (const auto position : owned_positions(&CompiledVhdlUnitItems::declarations)) {
             type_declaration(design_.vhdl_hir.declarations()[position]);
         }
+        shadow_owned(design_.vhdl_hir.types(), &CompiledVhdlUnitItems::types,
+            [&](const vhdl::TypeDefinition& type) {
+                const auto* owner = design_.vhdl_hir.find_declaration(type.declaration);
+                return owner != nullptr && owned(owner->scope);
+            },
+            [&](const vhdl::TypeDefinition& type) {
+                return design_.vhdl_hir.find_declaration(type.declaration) != nullptr;
+            },
+            "compiled_design_vhdl_typing.cpp:Typing::run: types of the units");
         for (const auto position : owned_positions(&CompiledVhdlUnitItems::types)) {
             const auto& type = design_.vhdl_hir.types()[position];
             const auto* owner = design_.vhdl_hir.find_declaration(type.declaration);
@@ -209,6 +226,10 @@ public:
         for (const auto position : statement_items) {
             type_statement(statement_table[position]);
         }
+        shadow_owned(design_.vhdl_hir.instances(), &CompiledVhdlUnitItems::instances,
+            [&](const vhdl::Instance& instance) { return owned(instance.scope); },
+            [](const vhdl::Instance&) { return true; },
+            "compiled_design_vhdl_typing.cpp:Typing::run: instances of the units");
         for (const auto position : owned_positions(&CompiledVhdlUnitItems::instances)) {
             type_instance(design_.vhdl_hir.instances()[position]);
         }
@@ -216,6 +237,10 @@ public:
         // (5.2.4.1, 9.3.2): one left untyped under an unmodeled parent (a
         // projected package's aggregate, BD2) is typed alone.
         std::vector<ExpressionId> physical;
+        shadow_owned(design_.vhdl_hir.expressions(), &CompiledVhdlUnitItems::expressions,
+            [&](const Expression& e) { return owned(e.scope); },
+            [](const Expression&) { return true; },
+            "compiled_design_vhdl_typing.cpp:Typing::run: expressions of the units");
         for (const auto position : owned_positions(&CompiledVhdlUnitItems::expressions)) {
             const auto& e = design_.vhdl_hir.expressions()[position];
             if (e.marker == support::ExpressionMarker::vhdl_physical
@@ -255,6 +280,34 @@ private:
         return positions;
     }
 
+    /// BD2 E2 shadow (verify only): the 2ca63ec8 whole-table walk (every
+    /// record of `table` whose `old_owned` holds, in table order) against
+    /// the per-unit index positions that `accept` keeps.
+    template <typename Table, typename OldOwned, typename Accept>
+    void shadow_owned(const Table& table,
+        std::vector<std::uint32_t> CompiledVhdlUnitItems::* member,
+        const OldOwned& old_owned, const Accept& accept, const char* site) const
+    {
+        if (!semantic::detail::verify_lookup_shadow()) {
+            return;
+        }
+        std::vector<std::uint32_t> old_positions;
+        for (std::size_t position { }; position < table.size(); ++position) {
+            if (old_owned(table[position])) {
+                old_positions.push_back(static_cast<std::uint32_t>(position));
+            }
+        }
+        std::vector<std::uint32_t> new_positions;
+        for (const auto position : owned_positions(member)) {
+            if (accept(table[position])) {
+                new_positions.push_back(position);
+            }
+        }
+        if (old_positions != new_positions) {
+            semantic::detail::lookup_shadow_mismatch(site);
+        }
+    }
+
     [[nodiscard]] bool owned(const ScopeId scope) const
     {
         const auto* unit = regions_.unit_of(scope);
@@ -275,6 +328,86 @@ private:
     {
         const auto* found = declaration(id);
         return found != nullptr && found->callable && found->callable->defined;
+    }
+
+    /// The declarative region `scope` declares into: an architecture or a
+    /// package body extends the region of its primary unit (12.1 c, d), so
+    /// its unit scope stands for the primary unit's.
+    [[nodiscard]] ScopeId declarative_region(const ScopeId scope) const
+    {
+        const auto* unit = regions_.unit_of(scope);
+        if (unit == nullptr || unit->scope != scope
+            || !(unit->kind == vhdl::UnitKind::architecture
+                || (unit->kind == vhdl::UnitKind::package && !unit->primary_name.empty()))) {
+            return scope;
+        }
+        const auto* region = regions_.find(scope);
+        return region != nullptr && region->enclosing ? *region->enclosing : scope;
+    }
+
+    /// How far out from the reference's scope `reference` the region `scope`
+    /// encloses it (0: the reference's own region), by the region chain
+    /// (12.1); nullopt when `scope` does not enclose the reference (a
+    /// declaration of it is then visible only through a use clause, 12.4).
+    [[nodiscard]] std::optional<std::size_t> enclosing_depth(const ScopeId scope,
+        ScopeId reference) const
+    {
+        for (std::size_t depth { }; depth < 4096U; ++depth) {
+            if (reference == scope) {
+                return depth;
+            }
+            const auto* region = regions_.find(reference);
+            if (region == nullptr || !region->enclosing) {
+                break;
+            }
+            reference = *region->enclosing;
+        }
+        return std::nullopt;
+    }
+
+    enum class HomographOrder : std::uint8_t {
+        /// One subprogram: its declaration and its body (4.2.1, 4.3).
+        same,
+        /// The first hides the second (12.3, 12.4 a).
+        first_hides,
+        second_hides,
+        /// Both made directly visible (12.4 c): overload resolution
+        /// considers both (12.5).
+        both,
+    };
+
+    /// Two explicitly declared overloadable homographs (same parameter and
+    /// result type profile, 12.3) seen from a reference in `reference`:
+    /// declared immediately within the same declarative region they are one
+    /// subprogram (other homographs there are illegal, 12.3); otherwise a
+    /// homograph in a region enclosing the reference hides one in a region
+    /// further out (12.3) and one only potentially visible through a use
+    /// clause (12.4 a); homographs only potentially visible through use
+    /// clauses, declared in different regions, are both made directly
+    /// visible (12.4 c).
+    [[nodiscard]] HomographOrder homograph_order(const DeclarationId first,
+        const DeclarationId second, const ScopeId reference) const
+    {
+        if (first == second) {
+            return HomographOrder::same;
+        }
+        const auto* a = declaration(first);
+        const auto* b = declaration(second);
+        if (a == nullptr || b == nullptr) {
+            throw std::logic_error { "VHDL typing: an overload profile names no declaration" };
+        }
+        if (declarative_region(a->scope) == declarative_region(b->scope)) {
+            return HomographOrder::same;
+        }
+        const auto depth_a = enclosing_depth(a->scope, reference);
+        const auto depth_b = enclosing_depth(b->scope, reference);
+        if (depth_a && (!depth_b || *depth_a < *depth_b)) {
+            return HomographOrder::first_hides;
+        }
+        if (depth_b && (!depth_a || *depth_b < *depth_a)) {
+            return HomographOrder::second_hides;
+        }
+        return HomographOrder::both;
     }
 
     [[nodiscard]] const vhdl::Declaration* declaration(const DeclarationId id) const
@@ -414,22 +547,36 @@ private:
         const auto edition = year(scope);
         const auto add = [&](Profile profile) {
             // An explicit declaration hides an implicit predefined operation
-            // it is a homograph of; the innermost of homographs hides the
-            // others (12.3 b, the order Lookup gives).
-            // A subprogram body and its declaration are one subprogram
-            // (4.2.1, 4.3); D3 rejects other directly visible homographs.
-            // The one subprogram is stored by its body where both are
-            // visible: elaboration executes the body.
+            // it is a homograph of (12.3, 12.4 b).
+            // Two explicit homographs (homograph_order): a subprogram body
+            // and its declaration are one subprogram (4.2.1, 4.3), stored by
+            // its body where both are visible (elaboration executes the
+            // body); a homograph declared in a region enclosing the node
+            // hides one further out or one only use-visible (12.3, 12.4 a);
+            // use-visible homographs of different regions are both visible
+            // (12.4 c), so a call both fit is ambiguous (12.5).
             for (auto& existing : result) {
                 if (existing.parameters == profile.parameters
                     && existing.result == profile.result
                     && (existing.source != Profile::Source::implicit
                         || profile.source == Profile::Source::implicit)) {
                     if (existing.source == Profile::Source::declaration
-                        && profile.source == Profile::Source::declaration
-                        && subprogram_body(profile.declaration)
-                        && !subprogram_body(existing.declaration)) {
-                        existing = std::move(profile);
+                        && profile.source == Profile::Source::declaration) {
+                        switch (homograph_order(existing.declaration, profile.declaration, scope)) {
+                        case HomographOrder::same:
+                            if (subprogram_body(profile.declaration)
+                                && !subprogram_body(existing.declaration)) {
+                                existing = std::move(profile);
+                            }
+                            return;
+                        case HomographOrder::first_hides:
+                            return;
+                        case HomographOrder::second_hides:
+                            existing = std::move(profile);
+                            return;
+                        case HomographOrder::both:
+                            continue;
+                        }
                     }
                     return;
                 }

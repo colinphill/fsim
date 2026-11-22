@@ -1599,3 +1599,29 @@ gives fsim's result in each case checked.
   (5.7.1); a nested class reads its enclosing class's static properties
   (8.23); an increment inside a constant function updates its variable
   (11.4.2).
+
+## Package bodies that disagree with the standard's own text (BD2 E2)
+
+fsim implements the IEEE fixed/float, Synopsys and VITAL subprograms natively
+and audits them against the package bodies (the formal definition of the
+semantics). Where a body contradicts the prose of its own standard, the owner
+ruled per case (11-21), using Vivado xsim as the tie-breaker:
+
+- `float_generic_pkg.Finite(x)` (IEEE 1076-2019 G.5.4.4 says "TRUE if x is not
+  positive or negative infinity"): the body (float_generic_pkg-body.vhdl
+  :4905-4916) returns TRUE only when x is +inf or -inf. fsim follows the body,
+  as xsim does: `finite(3.0) = FALSE`.
+- `VitalPathDelay` with no enabled path (IEEE 1076.4-2000): the prose says
+  `IgnoreDefaultDelay => TRUE` selects TIME'HIGH (the output is not driven);
+  the printed VITAL_Timing body uses `DefaultDelay` when it is TRUE. fsim
+  follows the prose, as xsim does.
+- Vector `VitalSetupHoldCheck` (IEEE 1076.4-2000): the printed body never
+  sets `TimingData.HoldEn`, so its hold check would never fire. fsim runs the
+  hold check, as xsim does.
+- Concurrent `VitalMUX4`, `VitalMUX8` and `VitalMUX` (IEEE 1076.4-2000
+  13.4): in the printed body the `ELSE` of the all-zero-delay test belongs to
+  the wrong `IF`, so a mux whose select delays are all zero while its data
+  delays are not would never drive `q` (xsim does exactly that: `q` stays
+  'U'). The owner ruled for the evident intent: fsim runs the ordinary
+  schedule model with the data delays (fixture e2_audit_vital_26). This is
+  the one listed case where fsim differs from xsim.

@@ -670,8 +670,42 @@ runtime::SystemVerilogCoverageState make_systemverilog_coverage_state(
     for (const auto& instance : state.instances) {
         runtime::SystemVerilogCovergroupOptionState options;
         options.runtime_identity = instance.runtime_identity;
-        if (const auto* declaration = find_systemverilog_covergroup_declaration(
-                inventory, instance.declaration_identity)) {
+        const auto* const found_declaration
+            = find_systemverilog_covergroup_declaration(
+                inventory, instance.declaration_identity);
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 Hir-walking find.
+            const semantic::sv::CovergroupDeclaration* old_declaration
+                = nullptr;
+            for (const auto& unit : hir.units()) {
+                const auto found = std::ranges::find(unit.coverage,
+                    std::string_view { instance.declaration_identity },
+                    &semantic::sv::CovergroupDeclaration::canonical_identity);
+                if (found != unit.coverage.end()) {
+                    old_declaration = &*found;
+                    break;
+                }
+            }
+            if (old_declaration == nullptr) {
+                for (const auto& owner : hir.classes()) {
+                    const auto found = std::ranges::find(owner.covergroups,
+                        std::string_view { instance.declaration_identity },
+                        &semantic::sv::CovergroupDeclaration::
+                            canonical_identity);
+                    if (found != owner.covergroups.end()) {
+                        old_declaration = &*found;
+                        break;
+                    }
+                }
+            }
+            if (old_declaration != found_declaration) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "application_systemverilog_coverage_hir.cpp:"
+                    "make_systemverilog_coverage_state: covergroup "
+                    "declaration by identity");
+            }
+        }
+        if (const auto* declaration = found_declaration) {
             options.options = frontend::systemverilog_covergroup_initial_options(
                 project_systemverilog_covergroup_declaration(
                     *declaration, semantics),

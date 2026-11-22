@@ -765,6 +765,7 @@ const vhdl::Unit* primary_entity(
     // equals the architecture's primary name ignoring case (hub index), by
     // the former predicate.
     const auto units = design.vhdl_units();
+    const vhdl::Unit* result = nullptr;
     for (const auto position : design.vhdl_units_named_ignoring_case(
              architecture.primary_name)) {
         const auto& candidate = units[position];
@@ -774,10 +775,30 @@ const vhdl::Unit* primary_entity(
                 normalized_library(architecture.library))
             && support::equal_ignoring_ascii_case(
                 candidate.name, architecture.primary_name)) {
-            return &candidate;
+            result = &candidate;
+            break;
         }
     }
-    return nullptr;
+    if (detail::verify_lookup_shadow()) {
+        // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
+        const auto found = std::ranges::find_if(
+            design.vhdl_units(), [&](const vhdl::Unit& candidate) {
+                return candidate.kind == vhdl::UnitKind::entity
+                    && support::equal_ignoring_ascii_case(
+                        normalized_library(candidate.library),
+                        normalized_library(architecture.library))
+                    && support::equal_ignoring_ascii_case(
+                        candidate.name, architecture.primary_name);
+            });
+        const vhdl::Unit* old_result
+            = found == design.vhdl_units().end() ? nullptr : &*found;
+        if (result != old_result) {
+            detail::lookup_shadow_mismatch(
+                "compiled_design_specialization.cpp:primary_entity: "
+                "entity of the architecture");
+        }
+    }
+    return result;
 }
 
 void add_systemverilog_actuals(const CompiledDesign& design,
@@ -936,6 +957,7 @@ void collect_expressions(const CompiledDesign& design,
         return;
     }
     const auto& expressions = design.systemverilog_hir.expressions();
+    const auto first_added = output.size();
     for (const auto unit : units) {
         const auto& items = design.systemverilog_unit_items(unit);
         for (const auto position : items.expressions) {
@@ -944,6 +966,32 @@ void collect_expressions(const CompiledDesign& design,
                 && intersects(expression.dependencies, actuals)) {
                 output.push_back(expression.id);
             }
+        }
+    }
+    if (detail::verify_lookup_shadow()) {
+        // BD2 E2 shadow (verify only): the 2ca63ec8 loop. Callers
+        // canonicalize the output, so the added ids compare sorted.
+        std::vector<ExpressionId> old_added;
+        for (const auto& expression : expressions) {
+            if (!expression.folded
+                && expression.scope.valid()
+                && expression.scope.value()
+                    < design.semantics.scopes().size()
+                && units.contains(
+                    design.semantics.scopes()[expression.scope.value()].unit)
+                && intersects(expression.dependencies, actuals)) {
+                old_added.push_back(expression.id);
+            }
+        }
+        std::vector<ExpressionId> new_added(
+            output.begin() + static_cast<std::ptrdiff_t>(first_added),
+            output.end());
+        std::ranges::sort(old_added);
+        std::ranges::sort(new_added);
+        if (old_added != new_added) {
+            detail::lookup_shadow_mismatch(
+                "compiled_design_specialization.cpp:collect_expressions: "
+                "SystemVerilog expressions of the units");
         }
     }
 }
@@ -2144,8 +2192,8 @@ public:
 
     // Whether a call node is a type conversion to a logic array type: the
     // native STD_LOGIC_VECTOR, STD_ULOGIC_VECTOR, NUMERIC_STD or NUMERIC_BIT
-    // vector type (by the identity of the type declaration its name denotes,
-    // IEEE 1076-2019 9.3.6) or one of the projected std_logic_arith arrays.
+    // vector type, or an IEEE std_logic_arith array (by the identity of the
+    // type declaration its name denotes, IEEE 1076-2019 9.3.6).
     [[nodiscard]] bool vhdl_logic_array_type_mark(
         const vhdl::Expression& expression) const
     {
@@ -2174,18 +2222,14 @@ public:
             }
         }
         // A mark analysis left unbound: the provided type its name denotes
-        // where it is written (12.3, 12.4), a native vector type or a
-        // projected std_logic_arith array.
+        // where it is written (12.3, 12.4), a native vector type.
         if (expression.referenced_name
             && expression.referenced_name->selected) {
             return false;
         }
-        using Provided = vhdl::ProvidedType;
         const auto provided = vhdl_provided_type_of_mark(expression,
             expression.text, expression.scope, vhdl_call_mark_name(expression));
-        return native_logic_vector_type(provided)
-            || provided == Provided::std_logic_arith_unsigned
-            || provided == Provided::std_logic_arith_signed;
+        return native_logic_vector_type(provided);
     }
 
     explicit HirIntegralEvaluator(const SpecializedHirUnit& unit,
@@ -2645,19 +2689,14 @@ public:
                     }
                     // A call whose analyzed name has no declaration is an
                     // implicit STANDARD operation (5.2.6, 5.3.2.4; Name::
-                    // analyzed). Every STD_LOGIC_1164 function (TO_X01) is a
-                    // declared artifact function, found above. A member of a
-                    // compiler-projected package (fixed/float, Synopsys) or
-                    // of a non-analyzed unit has no stored result: BD2 V4.
+                    // analyzed). Every IEEE package function (TO_X01, the
+                    // fixed- and floating-point, Synopsys and VITAL ones) is
+                    // a declared artifact function, found above.
                     if (!callee.selected && callee.overloads.empty()
-                        && ((prefix->vhdl->kind
-                                    == vhdl::ExpressionKind::call
-                                && callee.analyzed
-                                && callee.exemption
-                                    == vhdl::AnalysisExemption::none)
-                            || CompiledDesignResolver { unit_ }
-                                   .vhdl_projected_package_member_visible(
-                                       callee, prefix->vhdl->scope))) {
+                        && prefix->vhdl->kind == vhdl::ExpressionKind::call
+                        && callee.analyzed
+                        && callee.exemption
+                            == vhdl::AnalysisExemption::none) {
                         return true;
                     }
                 }
@@ -3540,7 +3579,8 @@ private:
         return native_logic_vector_type(provided);
     }
 
-    // The vector types of IEEE.STD_LOGIC_1164, NUMERIC_STD and NUMERIC_BIT.
+    // The vector types of IEEE.STD_LOGIC_1164, NUMERIC_STD, NUMERIC_BIT and
+    // the Synopsys STD_LOGIC_ARITH.
     [[nodiscard]] static bool native_logic_vector_type(
         const vhdl::ProvidedType provided) noexcept
     {
@@ -3552,6 +3592,8 @@ private:
         case Provided::numeric_std_signed:
         case Provided::numeric_bit_unsigned:
         case Provided::numeric_bit_signed:
+        case Provided::std_logic_arith_unsigned:
+        case Provided::std_logic_arith_signed:
             return true;
         default: return false;
         }
@@ -5553,6 +5595,20 @@ private:
                 return true;
             }
             const auto* scope = unit_.design().find_scope(candidate);
+            if (detail::verify_lookup_shadow()) {
+                // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
+                const auto old_scope = std::ranges::find_if(
+                    scopes, [&](const auto& record) {
+                        return record.id == candidate;
+                    });
+                const Scope* old_result
+                    = old_scope == scopes.end() ? nullptr : &*old_scope;
+                if (scope != old_result) {
+                    detail::lookup_shadow_mismatch(
+                        "compiled_design_specialization.cpp:"
+                        "vhdl_scope_within: scope by id");
+                }
+            }
             if (scope == nullptr) {
                 return false;
             }
@@ -7658,18 +7714,15 @@ private:
         if ((name == "ufixedhigh" || name == "ufixedlow"
                 || name == "sfixedhigh" || name == "sfixedlow")
             && expression.referenced_name
-            && (!expression.referenced_name->selected
-                || fixed_package_callable(
-                    *expression.referenced_name->selected))
+            && (expression.referenced_name->selected
+                    ? fixed_package_callable(
+                          *expression.referenced_name->selected)
+                    : !expression.referenced_name->overloads.empty())
             && std::ranges::all_of(expression.referenced_name->overloads,
                 fixed_package_callable)
             && expression.operands.size() >= 2U
             && expression.operands.size() <= 5U
-            && expression.operands.size() != 4U
-            // IEEE.FIXED_PKG is compiler-projected: BD2 V4.
-            && CompiledDesignResolver { unit_ }
-                   .vhdl_projected_package_member_visible(
-                       *expression.referenced_name, expression.scope)) {
+            && expression.operands.size() != 4U) {
             std::array<std::int64_t, 4> bounds { };
             auto operation = 'X';
             for (std::size_t index { }; index < expression.operands.size();
@@ -17465,6 +17518,26 @@ std::string vhdl_declaration_identity(
                     bodies.push_back(&unit);
                 }
             }
+            if (detail::verify_lookup_shadow()) {
+                // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
+                std::vector<const vhdl::Unit*> old_bodies;
+                for (const auto& unit : design.vhdl_units()) {
+                    if (unit.kind != vhdl::UnitKind::package
+                        || unit.primary_name.empty()
+                        || !support::equal_ignoring_ascii_case(
+                            unit.library, owner->vhdl->library)
+                        || !support::equal_ignoring_ascii_case(
+                            unit.name, owner->vhdl->name)) {
+                        continue;
+                    }
+                    old_bodies.push_back(&unit);
+                }
+                if (old_bodies != bodies) {
+                    detail::lookup_shadow_mismatch(
+                        "compiled_design_specialization.cpp:"
+                        "vhdl_declaration_identity: package body units");
+                }
+            }
             for (const auto* unit_pointer : bodies) {
                 const auto& unit = *unit_pointer;
                 for (const auto candidate_id : unit.declarations) {
@@ -17912,14 +17985,7 @@ InferredVhdlTypeClass vhdl_builtin_type_class(
         || support::equal_ignoring_ascii_case(name, "boolean_vector")
         || support::equal_ignoring_ascii_case(name, "integer_vector")
         || support::equal_ignoring_ascii_case(name, "real_vector")
-        || support::equal_ignoring_ascii_case(name, "time_vector")
-        || support::equal_ignoring_ascii_case(name, "ufixed")
-        || support::equal_ignoring_ascii_case(name, "sfixed")
-        || support::equal_ignoring_ascii_case(name, "unresolved_ufixed")
-        || support::equal_ignoring_ascii_case(name, "unresolved_sfixed")
-        || support::equal_ignoring_ascii_case(name, "float")
-        || support::equal_ignoring_ascii_case(name, "unresolved_float")
-        || support::equal_ignoring_ascii_case(name, "u_float")) {
+        || support::equal_ignoring_ascii_case(name, "time_vector")) {
         return InferredVhdlTypeClass::array;
     }
     if (support::equal_ignoring_ascii_case(name, "integer")
@@ -18195,6 +18261,38 @@ std::optional<InferredVhdlTypeActual> vhdl_type_mark_actual(
                 }
                 candidate = record->id;
             }
+            if (detail::verify_lookup_shadow()) {
+                // BD2 E2 shadow (verify only): the 2ca63ec8 loops.
+                std::optional<DeclarationId> old_candidate;
+                for (const auto& record : design.vhdl_hir.declarations()) {
+                    if (record.scope != *scope
+                        || !vhdl_type_declaration_form(record.form)
+                        || !support::equal_ignoring_ascii_case(
+                            record.name, type_name)) {
+                        continue;
+                    }
+                    if (old_candidate) {
+                        old_candidate.reset();
+                        break;
+                    }
+                    old_candidate = record.id;
+                }
+                if (old_candidate != candidate) {
+                    detail::lookup_shadow_mismatch(
+                        "compiled_design_specialization.cpp:"
+                        "vhdl_type_mark_actual: type declaration in scope");
+                }
+                const auto old_found = std::ranges::find(
+                    design.semantics.scopes(), *scope, &Scope::id);
+                const Scope* old_scope
+                    = old_found != design.semantics.scopes().end()
+                    ? &*old_found : nullptr;
+                if (design.find_scope(*scope) != old_scope) {
+                    detail::lookup_shadow_mismatch(
+                        "compiled_design_specialization.cpp:"
+                        "vhdl_type_mark_actual: scope by id");
+                }
+            }
             if (candidate) {
                 declaration = candidate;
                 break;
@@ -18227,6 +18325,27 @@ std::optional<InferredVhdlTypeActual> vhdl_type_mark_actual(
         }
         if (matches != 1U) {
             candidate.reset();
+        }
+        if (detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
+            std::optional<DeclarationId> old_candidate;
+            for (const auto& record : design.vhdl_hir.declarations()) {
+                if (!vhdl_type_declaration_form(record.form)
+                    || !support::equal_ignoring_ascii_case(
+                        record.name, simple_type_name)) {
+                    continue;
+                }
+                if (old_candidate) {
+                    old_candidate.reset();
+                    break;
+                }
+                old_candidate = record.id;
+            }
+            if (old_candidate != candidate) {
+                detail::lookup_shadow_mismatch(
+                    "compiled_design_specialization.cpp:"
+                    "vhdl_type_mark_actual: type declaration by name");
+            }
         }
         declaration = candidate;
     }
@@ -19442,19 +19561,18 @@ SpecializedHirAssociationResult resolve_specialized_hir_associations_impl(
                 const bool function
                     = formal_declaration->vhdl->callable->function;
                 // An implicit STANDARD function (RISING_EDGE of BIT, 2008:
-                // an analyzed name with no declaration) or a member of a
-                // compiler-projected package (BD2 V4) has no declaration:
+                // an analyzed name with no declaration) has no declaration:
                 // the formal stays bound to the actual expression, and its
                 // calls are that predefined function (IEEE 1076-2019
-                // 6.5.7.1). IEEE.STD_LOGIC_1164 RISING_EDGE is a declared
-                // artifact function, found in `visible`.
+                // 6.5.7.1). The IEEE packages' functions (STD_LOGIC_1164
+                // RISING_EDGE, the Synopsys, fixed- and floating-point and
+                // VITAL ones) are declared artifact functions, found in
+                // `visible`.
                 const bool predefined_actual = visible.candidates.empty()
                     && function
-                    && ((source.referenced_name->analyzed
-                            && source.referenced_name->exemption
-                                == vhdl::AnalysisExemption::none)
-                        || resolver.vhdl_projected_package_member_visible(
-                            *source.referenced_name, source.scope));
+                    && source.referenced_name->analyzed
+                    && source.referenced_name->exemption
+                        == vhdl::AnalysisExemption::none;
                 if (!predefined_actual) {
                     std::vector<DeclarationId> same_kind;
                     std::vector<CompiledVhdlCallableResolution>
@@ -20559,10 +20677,29 @@ SpecializedHirUnit::vhdl_types_named(const std::string_view name) const
             result.push_back(&type);
         }
     };
+    const auto first_design_type = result.size();
     for (const auto position : design_->vhdl_type_positions_named(name)
              .value_or(std::span<const std::uint32_t> { })) {
         if (position < types.size()) {
             consider(types[position]);
+        }
+    }
+    if (detail::verify_lookup_shadow()) {
+        // BD2 E2 shadow (verify only): the 2ca63ec8 fallback loop.
+        std::vector<const vhdl::TypeDefinition*> old_result;
+        for (const auto& type : types) {
+            if (named(type)
+                && find_replacement(vhdl_types_.get(), type.id) == nullptr) {
+                old_result.push_back(&type);
+            }
+        }
+        const std::vector<const vhdl::TypeDefinition*> new_result(
+            result.begin() + static_cast<std::ptrdiff_t>(first_design_type),
+            result.end());
+        if (old_result != new_result) {
+            detail::lookup_shadow_mismatch(
+                "compiled_design_specialization.cpp:"
+                "SpecializedHirUnit::vhdl_types_named: types of the name");
         }
     }
     if (!vhdl_types_.get().empty()) {
@@ -20971,6 +21108,7 @@ SpecializedHirUnit::vhdl_declaration_dependency_units(
                                                 const std::string_view name) {
         // BD2 E1 R1b: the units of that name (hub index, ignoring case).
         const auto package_units = design_->vhdl_units();
+        std::vector<UnitId> matched;
         for (const auto position :
             design_->vhdl_units_named_ignoring_case(name)) {
             const auto& candidate = package_units[position];
@@ -20980,6 +21118,26 @@ SpecializedHirUnit::vhdl_declaration_dependency_units(
                     normalized_library(library))
                 && support::equal_ignoring_ascii_case(candidate.name, name)) {
                 units.insert(candidate.id);
+                matched.push_back(candidate.id);
+            }
+        }
+        if (detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
+            std::vector<UnitId> old_matched;
+            for (const auto& candidate : design_->vhdl_units()) {
+                if (candidate.kind == vhdl::UnitKind::package
+                    && support::equal_ignoring_ascii_case(
+                        normalized_library(candidate.library),
+                        normalized_library(library))
+                    && support::equal_ignoring_ascii_case(
+                        candidate.name, name)) {
+                    old_matched.push_back(candidate.id);
+                }
+            }
+            if (old_matched != matched) {
+                detail::lookup_shadow_mismatch(
+                    "compiled_design_specialization.cpp:"
+                    "vhdl_declaration_dependency_units: package units");
             }
         }
     };
@@ -21096,6 +21254,45 @@ SpecializedHirUnit::vhdl_declaration_dependency_units(
                 for (const auto child : design_->scope_children(scope_now)) {
                     pending.push_back(child);
                 }
+            }
+        }
+        if (detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 loop (the visit is a
+            // closure over sets, so the expressions compare as sets).
+            const auto scope_within = [&](ScopeId scope, const ScopeId owner) {
+                std::set<ScopeId> visited_scopes;
+                while (scope.valid()
+                    && scope.value() < design_->semantics.scopes().size()
+                    && visited_scopes.insert(scope).second) {
+                    if (scope == owner) {
+                        return true;
+                    }
+                    const auto parent
+                        = design_->semantics.scopes()[scope.value()].parent;
+                    if (!parent) {
+                        break;
+                    }
+                    scope = *parent;
+                }
+                return false;
+            };
+            std::vector<const vhdl::Expression*> old_expressions;
+            for (const auto& expression : design_->vhdl_hir.expressions()) {
+                if (scope_within(expression.scope, *record.nested_scope)) {
+                    old_expressions.push_back(&expression);
+                }
+            }
+            auto new_expressions = nested_expressions;
+            std::ranges::sort(old_expressions);
+            std::ranges::sort(new_expressions);
+            new_expressions.erase(
+                std::unique(new_expressions.begin(), new_expressions.end()),
+                new_expressions.end());
+            if (old_expressions != new_expressions) {
+                detail::lookup_shadow_mismatch(
+                    "compiled_design_specialization.cpp:"
+                    "vhdl_declaration_dependency_units: nested-scope "
+                    "expressions");
             }
         }
         for (const auto* expression_pointer : nested_expressions) {

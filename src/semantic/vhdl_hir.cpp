@@ -269,6 +269,19 @@ std::optional<ForeignArchitectureBinding> foreign_architecture_binding(
         }
         const auto* const value
             = hir.find_expression(*candidate->attribute->value);
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
+            const auto& old_expressions = hir.expressions();
+            const auto old_value = std::ranges::find(
+                old_expressions, *candidate->attribute->value, &Expression::id);
+            const auto* const old_found
+                = old_value == old_expressions.end() ? nullptr : &*old_value;
+            if (old_found != value) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "vhdl_hir.cpp:foreign_architecture_binding: "
+                    "expression by id");
+            }
+        }
         if (value == nullptr || !value->decoded_string) {
             return std::nullopt;
         }

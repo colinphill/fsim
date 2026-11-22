@@ -2063,6 +2063,12 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                 } else if constexpr (std::is_same_v<T, SignalLastValue>) {
                     define(op.destination, op.selection
                         ? op.selection->width : signal_width(op.signal));
+                } else if constexpr (std::is_same_v<T, VitalTimingCheck>) {
+                    // E2 K1: the violation flag (KOp::vital_check).
+                    define(op.destination, 1U);
+                } else if constexpr (std::is_same_v<T, VitalMemoryDeclare>) {
+                    // E2 K1: the memory handle (KOp::vital_memory).
+                    define(op.destination, 32U);
                 } else if constexpr (std::is_same_v<T, SvaOperation>) {
                     // The outcome count or outcome code (run_sva); a local
                     // variable's read has the local's width, which the
@@ -4950,6 +4956,118 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
             body.code.push_back(inst);
             continue;
         }
+        {
+            // E2 K1: the VITAL operations (VitalDelay, VitalTimingCheck,
+            // VitalMemoryDeclare) and the history attributes of a host
+            // signal are dedicated instructions in every member kind
+            // (KOp::vital_delay, vital_check, vital_memory, host_attribute):
+            // their helper reads the operation's registers (any width) from
+            // the register file, runs the operation's own routine and
+            // writes its result back. x is the operation, y its register
+            // base (relocated like a generic instruction's).
+            const auto& operation = member.operations()[pc];
+            std::optional<KOp> dedicated;
+            if (operation_holds<VitalDelay>(operation)) {
+                dedicated = KOp::vital_delay;
+            } else if (operation_holds<VitalTimingCheck>(operation)) {
+                dedicated = KOp::vital_check;
+            } else if (operation_holds<VitalMemoryDeclare>(operation)) {
+                dedicated = KOp::vital_memory;
+            } else {
+                visit_operation([&](const auto& op) {
+                    using T = std::decay_t<decltype(op)>;
+                    if constexpr (std::is_same_v<T, SignalEvent>
+                        || std::is_same_v<T, SignalActive>
+                        || std::is_same_v<T, SignalLastValue>
+                        || std::is_same_v<T, SignalLastEvent>
+                        || std::is_same_v<T, SignalLastActive>) {
+                        // A host signal's attribute without a kernel
+                        // history record (the inline load below keeps the
+                        // others): the host's history (IEEE 1076-2019
+                        // 16.2.4).
+                        if (op.signal < slot_of_signal_.size() && !owned(op.signal)
+                            && (std::is_same_v<T, SignalLastValue>
+                                || history_index(op.signal, op.selection) == no_slot)) {
+                            dedicated = KOp::host_attribute;
+                        }
+                    }
+                }, operation);
+            }
+            if (dedicated) {
+                std::vector<RegisterId> registers_read;
+                std::optional<RegisterId> register_written;
+                operation_registers(operation, registers_read, register_written);
+                if (register_written) {
+                    registers_read.push_back(*register_written);
+                }
+                for (const auto reg : registers_read) {
+                    if (reg >= register_count || width[reg] == 0U
+                        || width[reg] == polymorphic) {
+                        throw reject(*dedicated == KOp::host_attribute
+                                ? "register_width" : "vital_operand");
+                    }
+                }
+                // The operands load into, and the result stores from, the
+                // reference registers (generic_load_operands), as for a
+                // generic instruction.
+                has_wide = true;
+                inst.op = *dedicated;
+                inst.x = pc;
+                inst.y = 0U;
+                body.code.push_back(inst);
+                continue;
+            }
+        }
+        // E2 K2: a file operation (IEEE 1800-2023 21.3; IEEE 1076-2019
+        // 5.5.2, 16.4) or a report statement or message (10.8, 10.9; a
+        // SystemVerilog severity message, IEEE 1800-2023 20.10), computed or
+        // constant, is a kernel instruction of its own in every member kind
+        // the planner admits it in (KOp::file, KOp::string_report): its
+        // helper runs the
+        // reference's operation on the registers its SimIR operation names,
+        // which must have a known width (those a file operation writes
+        // besides its result included).
+        {
+            bool emitted = false;
+            visit_operation([&](const auto& op) {
+                using T = std::decay_t<decltype(op)>;
+                if constexpr (kernel_file_operation<T>
+                    || std::is_same_v<T, StringReport> || std::is_same_v<T, Report>) {
+                    std::vector<RegisterId> operands;
+                    std::optional<RegisterId> result;
+                    operation_registers_of(op, operands, result);
+                    std::vector<WrittenRegister> written;
+                    operation_written_registers_of(op, written);
+                    for (const auto& output : written) {
+                        operands.push_back(output.reg);
+                    }
+                    for (const auto operand : operands) {
+                        if (operand >= register_count || width[operand] == 0U
+                            || width[operand] == polymorphic) {
+                            throw reject("file_operand");
+                        }
+                        has_wide = has_wide || width[operand] > 64U;
+                    }
+                    if constexpr (std::is_same_v<T, StringReport>) {
+                        inst.op = KOp::string_report;
+                        inst.sub = string_report_computed;
+                    } else if constexpr (std::is_same_v<T, Report>) {
+                        inst.op = KOp::string_report;
+                        inst.sub = string_report_constant;
+                    } else {
+                        inst.op = KOp::file;
+                        inst.sub = static_cast<std::uint8_t>(file_op_of<T>());
+                    }
+                    inst.x = pc;
+                    inst.y = 0U;
+                    emitted = true;
+                }
+            }, member.operations()[pc]);
+            if (emitted) {
+                body.code.push_back(inst);
+                continue;
+            }
+        }
         if (behavioral) {
             // Suspensions return to the thread runner; runtime-library
             // operations run through the generic bridge; calls use the
@@ -5075,7 +5193,6 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                 } else if constexpr (std::is_same_v<T, FormatDisplay>
                     || std::is_same_v<T, StringDisplay>
                     || std::is_same_v<T, TimeDisplay>
-                    || std::is_same_v<T, Report>
                     || std::is_same_v<T, RandomValue>
                     || std::is_same_v<T, ConcatenateStrings>
                     || std::is_same_v<T, LoadStringConstant>
@@ -5254,26 +5371,13 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                     || std::is_same_v<T, StringIndex>
                     || std::is_same_v<T, CompareStrings>
                     || std::is_same_v<T, StringReplaceByte>
-                    || std::is_same_v<T, StringReport>
                     || std::is_same_v<T, ReadStringObject>
-                    || std::is_same_v<T, WriteStringObject>
-                    || std::is_same_v<T, FileOpen>
-                    || std::is_same_v<T, FileClose>
-                    || std::is_same_v<T, FileWriteLiteral>
-                    || std::is_same_v<T, FileWriteFormatted>
-                    || std::is_same_v<T, FileWriteString>
-                    || std::is_same_v<T, FileFlush>
-                    || std::is_same_v<T, FileEndOfFile>
-                    || std::is_same_v<T, FileReadLine>
-                    || std::is_same_v<T, FileErrorStatus>
-                    || std::is_same_v<T, FileScan>
-                    || std::is_same_v<T, FilePosition>
-                    || std::is_same_v<T, FileBinaryRead>) {
-                    // String and file operations run through the generic
-                    // bridge on the thread's reference state (strings and the
-                    // file table are the host's): their numeric registers
-                    // must have a known width, those a file operation
-                    // writes besides its result included.
+                    || std::is_same_v<T, WriteStringObject>) {
+                    // String operations emit_str does not carry run through
+                    // the generic bridge on the thread's reference state:
+                    // their numeric registers must have a known width (file
+                    // operations and computed reports are KOp::file and
+                    // KOp::string_report, above; E2 K2).
                     std::vector<RegisterId> operands;
                     std::optional<RegisterId> result;
                     operation_registers_of(op, operands, result);
@@ -6301,8 +6405,7 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                     generic = generic
                         || (!op.inert && !sva_report_request(op)
                             && !sva_registration(op));
-                } else if constexpr (std::is_same_v<T, Report>
-                    || std::is_same_v<T, CodeCoverageHit>
+                } else if constexpr (std::is_same_v<T, CodeCoverageHit>
                     || std::is_same_v<T, CodeCoverageToggle>
                     || std::is_same_v<T, TimeDisplay>
                     || std::is_same_v<T, SystemVerilogMath>
@@ -6314,8 +6417,8 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                             return;
                         }
                     }
-                    // A report statement (IEEE 1076-2019 10.9; a SystemVerilog
-                    // severity message) and immediate output emit, a time
+                    // Immediate output emits (a report statement is
+                    // KOp::string_report, above; E2 K2), a time
                     // query reads the kernel's time, a real-number operation
                     // runs the shared scalar library, and a coverage hit
                     // bumps its host counter, through the kernel's operation
@@ -6795,6 +6898,14 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                 inst.d = narrow(op.destination);
                 inst.x = narrow(op.source);
                 inst.width = w(op.source);
+                // E2 F7: the reduction of a std_logic value into a std_logic
+                // result is the nine-valued one (std_logic_1164-body
+                // :509-576), with a 'U' mask on its result.
+                if (kernel_word::reduces_nine_valued(op.operation)
+                    && kind_of(op.source) == ValueKind::logic9
+                    && kind_of(op.destination) == ValueKind::logic9) {
+                    inst.aux = reduce_nine_valued;
+                }
             } else if constexpr (std::is_same_v<T, CountOnes>
                 || std::is_same_v<T, CountBits>) {
                 // $countones and $countbits (IEEE 1800-2023 20.9): a reduce

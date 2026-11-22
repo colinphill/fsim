@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
+# Reports the package body issues by design for this fixture's cases (exact lines;
+# run_compliance.cmake requires each and fails on any other error report).
+246:15: error[FSIM-HDL-REPORT]: NUMERIC_STD."?>": '-' found in compare string

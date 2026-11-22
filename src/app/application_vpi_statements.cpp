@@ -2829,6 +2829,66 @@ fsim_vpi_handle_v1 VpiStatementModel::call_actual_at(const std::string_view file
                 sites.expressions[*key].push_back(&record);
         }
     }
+    if (semantic::detail::verify_lookup_shadow()) {
+        // BD2 E2 shadow (verify only): the 2ca63ec8 loops over every call
+        // statement and call expression, against the indexed candidates; the
+        // record each would hand to expression_handle is compared.
+        const void* old_pick = nullptr;
+        for (const auto& record : hir_.statements()) {
+            if (record.kind != sv::StatementKind::task_call
+                || !begins_here(record.source)) {
+                continue;
+            }
+            if (position < record.task_arguments.size()
+                && record.task_arguments[position].actual) {
+                old_pick = &record;
+                break;
+            }
+        }
+        if (old_pick == nullptr) {
+            for (const auto& record : hir_.expressions()) {
+                if (record.kind != sv::ExpressionKind::call
+                    || !begins_here(record.source)) {
+                    continue;
+                }
+                if (position < record.operands.size()) {
+                    old_pick = &record;
+                    break;
+                }
+            }
+        }
+        const void* new_pick = nullptr;
+        const auto shadow_key
+            = (static_cast<std::uint64_t>(line) << 32U) | column;
+        if (const auto listed = call_sites_->statements.find(shadow_key);
+            listed != call_sites_->statements.end()) {
+            for (const auto* const record : listed->second) {
+                if (begins_here(record->source)
+                    && position < record->task_arguments.size()
+                    && record->task_arguments[position].actual) {
+                    new_pick = record;
+                    break;
+                }
+            }
+        }
+        if (new_pick == nullptr) {
+            if (const auto listed = call_sites_->expressions.find(shadow_key);
+                listed != call_sites_->expressions.end()) {
+                for (const auto* const record : listed->second) {
+                    if (begins_here(record->source)
+                        && position < record->operands.size()) {
+                        new_pick = record;
+                        break;
+                    }
+                }
+            }
+        }
+        if (old_pick != new_pick) {
+            semantic::detail::lookup_shadow_mismatch(
+                "application_vpi_statements.cpp:call_actual_at: call "
+                "statement or expression at a source position");
+        }
+    }
     const auto site_key
         = (static_cast<std::uint64_t>(line) << 32U) | column;
     if (const auto listed = call_sites_->statements.find(site_key);
@@ -3790,6 +3850,55 @@ fsim_vpi_handle_v1 VpiStatementModel::expect_relation(
             return 0U;
         }
         const auto& reference = *record.expect_property;
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 loop (and its
+            // region_declarations walk, a region's own scope before its
+            // nested ones) over the units.
+            const auto region_declarations = [](const auto& self,
+                const std::vector<sv::GenerateRegion>& regions,
+                const semantic::ScopeId scope)
+                -> const std::vector<sv::AssertionDeclaration>* {
+                for (const auto& region : regions) {
+                    if (region.scope == scope) {
+                        return &region.assertion_declarations;
+                    }
+                    if (const auto* const nested
+                        = self(self, region.nested, scope)) {
+                        return nested;
+                    }
+                }
+                return nullptr;
+            };
+            const sv::Unit* old_unit = nullptr;
+            const std::vector<sv::AssertionDeclaration>* old_declarations
+                = nullptr;
+            for (const auto& unit : hir_.units()) {
+                const auto* const declarations
+                    = unit.scope == reference.container
+                    ? &unit.assertion_declarations
+                    : region_declarations(
+                          region_declarations, unit.generates,
+                          reference.container);
+                if (declarations == nullptr) {
+                    continue;
+                }
+                old_unit = &unit;
+                old_declarations = declarations;
+                break;
+            }
+            const auto shadow_held
+                = assertion_regions_.find(reference.container.value());
+            const sv::Unit* new_unit = shadow_held == assertion_regions_.end()
+                ? nullptr : shadow_held->second.unit;
+            const auto* const new_declarations
+                = shadow_held == assertion_regions_.end()
+                ? nullptr : shadow_held->second.declarations;
+            if (old_unit != new_unit || old_declarations != new_declarations) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "application_vpi_statements.cpp:expect_relation: unit "
+                    "and assertion declarations of a scope");
+            }
+        }
         if (const auto held
             = assertion_regions_.find(reference.container.value());
             held != assertion_regions_.end()) {

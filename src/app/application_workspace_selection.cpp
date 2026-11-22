@@ -268,6 +268,55 @@ namespace {
             return found == table.end() ? no_records_ : found->second;
         }
 
+        // BD2 E2 shadow (verify only): the records the 2ca63ec8 loop over
+        // every record selected (those satisfying `old_predicate`, in record
+        // order) equal the indexed list.
+        template <class Predicate>
+        void shadow_record_list(const std::vector<std::size_t>& indexed,
+            Predicate&& old_predicate, const char* site) const
+        {
+            std::vector<std::size_t> old_list;
+            for (std::size_t index = 0; index < records_.size(); ++index) {
+                if (old_predicate(index)) {
+                    old_list.push_back(index);
+                }
+            }
+            if (old_list != indexed) {
+                semantic::detail::lookup_shadow_mismatch(site);
+            }
+        }
+
+        // BD2 E2 shadow (verify only): the 2ca63ec8 loops walked every unit
+        // of every record. The indexed loops walk `candidates` (table order)
+        // and apply the old predicate to them, so they equal the old loops
+        // when `candidates` is in (record, unit) order and every unit
+        // satisfying a necessary condition of the old predicate
+        // (`necessary`) is listed.
+        template <class Necessary>
+        void shadow_candidate_units(const std::vector<UnitRef>& candidates,
+            Necessary&& necessary, const char* site) const
+        {
+            std::size_t cursor = 0;
+            for (std::size_t index = 0; index < records_.size(); ++index) {
+                const auto& units = artifact(index).units;
+                for (std::size_t position = 0; position < units.size();
+                    ++position) {
+                    if (cursor < candidates.size()
+                        && candidates[cursor].record == index
+                        && candidates[cursor].unit == position) {
+                        ++cursor;
+                        continue;
+                    }
+                    if (necessary(index, units[position].unit)) {
+                        semantic::detail::lookup_shadow_mismatch(site);
+                    }
+                }
+            }
+            if (cursor != candidates.size()) {
+                semantic::detail::lookup_shadow_mismatch(site);
+            }
+        }
+
         void select_record(std::size_t index)
         {
             if (selected_[index]) {
@@ -277,6 +326,19 @@ namespace {
             pending_.push_back(index);
             const auto& library = location(index).name;
             if (involved_libraries_.insert(library).second) {
+                if (semantic::detail::verify_lookup_shadow()) {
+                    shadow_record_list(records_of(bind_records_, library),
+                        [&](const std::size_t candidate) {
+                            return location(candidate).name == library
+                                && std::ranges::any_of(
+                                    artifact(candidate).units,
+                                    [](const auto& owned) {
+                                        return owned.unit.kind == "bind";
+                                    });
+                        },
+                        "application_workspace_selection.cpp:select_record: "
+                        "bind records of a library");
+                }
                 for (const auto candidate : records_of(bind_records_, library)) {
                     select_record(candidate);
                 }
@@ -296,6 +358,24 @@ namespace {
         void select_compilation_unit_classes(
             std::string_view library, std::string_view compilation_unit)
         {
+            if (semantic::detail::verify_lookup_shadow()) {
+                shadow_record_list(
+                    records_of(compilation_unit_class_records_,
+                        std::string { library } + '\0'
+                            + std::string { compilation_unit }),
+                    [&](const std::size_t index) {
+                        return location(index).name == library
+                            && std::ranges::any_of(artifact(index).units,
+                                [&](const auto& owned) {
+                                    return owned.unit.primary_name
+                                            == compilation_unit
+                                        && compilation_unit_class(owned.unit);
+                                });
+                    },
+                    "application_workspace_selection.cpp:"
+                    "select_compilation_unit_classes: class records of a "
+                    "compilation unit");
+            }
             for (const auto index : records_of(compilation_unit_class_records_,
                      std::string { library } + '\0' + std::string { compilation_unit })) {
                 if (!selected_[index]) {
@@ -331,6 +411,21 @@ namespace {
                 }
             }
             bool found { false };
+            if (semantic::detail::verify_lookup_shadow()) {
+                shadow_candidate_units(units_named(target.name),
+                    [&](const std::size_t index, const auto& unit) {
+                        return in_scope(location(index).name, target,
+                                   owner_library)
+                            && (unit.language == "vhdl"
+                                    ? vhdl_identifier_matches(unit.name,
+                                          unit.name_form, target.name,
+                                          target.name_form)
+                                    : workspace_name_equal(unit.name,
+                                          target.name, unit.language));
+                    },
+                    "application_workspace_selection.cpp:select_target: "
+                    "units of a target name");
+            }
             for (const auto& reference : units_named(target.name)) {
                 const auto index = reference.record;
                 if (!in_scope(location(index).name, target, owner_library)) {
@@ -366,6 +461,24 @@ namespace {
         {
             const auto candidates = units_by_primary_name_.find(
                 support::ascii_lower(entity));
+            if (semantic::detail::verify_lookup_shadow()) {
+                shadow_candidate_units(
+                    candidates == units_by_primary_name_.end()
+                        ? no_units_
+                        : candidates->second,
+                    [&](const std::size_t index, const auto& unit) {
+                        return workspace_name_equal(
+                                   location(index).name, library, "vhdl")
+                            && unit.language == "vhdl"
+                            && unit.kind == "architecture"
+                            && entity_form != library::VhdlIdentifierForm::unknown
+                            && unit.primary_name_form == entity_form
+                            && vhdl_identifier_matches(unit.primary_name,
+                                unit.primary_name_form, entity, entity_form);
+                    },
+                    "application_workspace_selection.cpp:select_architectures: "
+                    "architectures of an entity");
+            }
             if (candidates == units_by_primary_name_.end()) {
                 return;
             }
@@ -402,6 +515,22 @@ namespace {
                 || specification.name_form
                     == library::VhdlIdentifierForm::unknown) {
                 return;
+            }
+            if (semantic::detail::verify_lookup_shadow()) {
+                shadow_candidate_units(units_named(specification.name),
+                    [&](const std::size_t index, const auto& unit) {
+                        return workspace_name_equal(
+                                   location(index).name, expected_library, "vhdl")
+                            && unit.language == "vhdl"
+                            && (unit.kind == "package"
+                                || unit.kind == "package_body")
+                            && unit.name_form == specification.name_form
+                            && unit.primary_name_form == specification.name_form
+                            && vhdl_identifier_matches(unit.name, unit.name_form,
+                                specification.name, specification.name_form);
+                    },
+                    "application_workspace_selection.cpp:select_package_body: "
+                    "package bodies of a specification");
             }
             for (const auto& reference : units_named(specification.name)) {
                 const auto index = reference.record;
@@ -446,6 +575,27 @@ namespace {
                 // several, which link as one unit); the dependency is current
                 // while one of them is the object it was compiled against.
                 bool current { false };
+                if (semantic::detail::verify_lookup_shadow()) {
+                    shadow_record_list(
+                        records_of(dependency_providers_,
+                            dependency.library + '\0'
+                                + workspace::unit_identity(dependency.unit)),
+                        [&](const std::size_t candidate) {
+                            return location(candidate).name
+                                    == dependency.library
+                                && !std::ranges::none_of(
+                                    artifact(candidate).units,
+                                    [&](const auto& owned) {
+                                        return workspace::unit_identity(
+                                                   owned.unit)
+                                            == workspace::unit_identity(
+                                                dependency.unit);
+                                    });
+                        },
+                        "application_workspace_selection.cpp:"
+                        "select_dependencies: records providing a "
+                        "dependency");
+                }
                 for (const auto candidate : records_of(dependency_providers_,
                          dependency.library + '\0'
                              + workspace::unit_identity(dependency.unit))) {
@@ -463,6 +613,19 @@ namespace {
         void select_hierarchy_scope(std::string_view library)
         {
             use_exported(library);
+            if (semantic::detail::verify_lookup_shadow()) {
+                shadow_record_list(
+                    records_of(hierarchy_records_, std::string { library }),
+                    [&](const std::size_t index) {
+                        return location(index).name == library
+                            && std::ranges::any_of(artifact(index).units,
+                                [](const auto& owned) {
+                                    return hierarchy_unit(owned.unit);
+                                });
+                    },
+                    "application_workspace_selection.cpp:"
+                    "select_hierarchy_scope: hierarchy records of a library");
+            }
             for (const auto index :
                 records_of(hierarchy_records_, std::string { library })) {
                 select_record(index);
@@ -541,13 +704,30 @@ namespace {
                 const auto owned_references = design.references_of(owner);
                 const auto find_owned = [&](const auto& predicate)
                     -> const semantic::CompiledReference* {
+                    const semantic::CompiledReference* answer = nullptr;
                     for (const auto position : owned_references) {
                         const auto& candidate = design.references()[position];
                         if (predicate(candidate)) {
-                            return &candidate;
+                            answer = &candidate;
+                            break;
                         }
                     }
-                    return nullptr;
+                    if (semantic::detail::verify_lookup_shadow()) {
+                        // BD2 E2 shadow (verify only): the 2ca63ec8 find_if
+                        // over every reference.
+                        const auto old_found = std::ranges::find_if(
+                            design.references(), predicate);
+                        const auto* const old_answer
+                            = old_found == design.references().end()
+                            ? nullptr
+                            : &*old_found;
+                        if (old_answer != answer) {
+                            semantic::detail::lookup_shadow_mismatch(
+                                "application_workspace_selection.cpp:"
+                                "select_instances: reference of an instance");
+                        }
+                    }
+                    return answer;
                 };
                 const auto* const unit_reference = find_owned(
                     [&](const auto& reference) {
@@ -650,6 +830,22 @@ namespace {
                     if (anchor.kind != UnitKind::package) {
                         continue;
                     }
+                    if (semantic::detail::verify_lookup_shadow()) {
+                        shadow_candidate_units(units_named(anchor.primary),
+                            [&](const std::size_t index, const auto& candidate) {
+                                return workspace_name_equal(
+                                           location(index).name, anchor.library,
+                                           "vhdl")
+                                    && candidate.language == "vhdl"
+                                    && candidate.kind == "package"
+                                    && candidate.primary_name.empty()
+                                    && vhdl_identifier_matches(candidate.name,
+                                        candidate.name_form, anchor.primary,
+                                        form);
+                            },
+                            "application_workspace_selection.cpp:"
+                            "select_anchors: packages of an anchor");
+                    }
                     for (const auto& reference : units_named(anchor.primary)) {
                         const auto index = reference.record;
                         if (!workspace_name_equal(
@@ -696,6 +892,27 @@ namespace {
                 && !target_unit->vhdl->standard_package_revision.empty()) {
                 return;
             }
+            if (semantic::detail::verify_lookup_shadow()) {
+                // BD2 E2 shadow (verify only): the 2ca63ec8 any_of over the
+                // instances.
+                const auto matches = [&](const auto& instance) {
+                    return instance.source == reference.source
+                        && instance.scope.valid()
+                        && instance.scope.value()
+                            < design.semantics.scopes().size()
+                        && design.semantics.scopes()[instance.scope.value()].unit
+                            == reference.owner;
+                };
+                const bool old_instance
+                    = std::ranges::any_of(
+                          design.systemverilog_hir.instances(), matches)
+                    || std::ranges::any_of(design.vhdl_hir.instances(), matches);
+                if (old_instance != instance_reference(instances, reference)) {
+                    semantic::detail::lookup_shadow_mismatch(
+                        "application_workspace_selection.cpp:"
+                        "select_reference: reference names an instance");
+                }
+            }
             if ((reference.kind == Kind::module || reference.kind == Kind::entity
                     || reference.kind == Kind::architecture || reference.kind == Kind::configuration)
                 && instance_reference(instances, reference)) {
@@ -730,6 +947,50 @@ namespace {
                             : std::string_view { decoded_reference_name });
                 } else {
                     candidates = &units_named(reference.name);
+                }
+                if (semantic::detail::verify_lookup_shadow()) {
+                    shadow_candidate_units(*candidates,
+                        [&](const std::size_t index, const auto& unit) {
+                            if (!workspace_name_equal(location(index).name,
+                                    referenced_library, language)
+                                || unit.language != language) {
+                                return false;
+                            }
+                            const bool class_matches
+                                = reference.kind == Kind::class_declaration
+                                && unit.kind == "class"
+                                && (unit.name == reference.secondary_name
+                                    || (reference.secondary_name.empty()
+                                        && unit.name.ends_with(
+                                            "::" + reference.name)));
+                            const bool unit_kind_matches
+                                = reference.kind == Kind::context
+                                ? unit.kind == "context"
+                                : unit.kind == "package"
+                                    && unit.primary_name.empty();
+                            const bool unit_matches_form = unit.language == "vhdl"
+                                ? (target_unit && target_unit->vhdl
+                                        ? vhdl_identifier_matches(unit.name,
+                                              unit.name_form,
+                                              target_unit->vhdl->name,
+                                              vhdl_identifier_form(
+                                                  target_unit->vhdl
+                                                      ->extended_name))
+                                        : vhdl_identifier_matches(unit.name,
+                                              unit.name_form,
+                                              support::decode_vhdl_identifier(
+                                                  reference.name),
+                                              vhdl_identifier_form(
+                                                  support::is_extended_vhdl_identifier(
+                                                      reference.name))))
+                                : workspace_name_equal(
+                                      unit.name, reference.name, unit.language);
+                            return reference.kind == Kind::class_declaration
+                                ? class_matches
+                                : unit_kind_matches && unit_matches_form;
+                        },
+                        "application_workspace_selection.cpp:select_reference: "
+                        "units a reference names");
                 }
                 for (const auto& candidate : *candidates) {
                     const auto index = candidate.record;
@@ -827,14 +1088,32 @@ namespace {
                 }
                 const auto find_paired = [&](const auto& predicate)
                     -> const semantic::CompiledReference* {
+                    const semantic::CompiledReference* answer = nullptr;
                     for (const auto position :
                         design.references_of(reference.owner)) {
                         const auto& candidate = design.references()[position];
                         if (predicate(candidate)) {
-                            return &candidate;
+                            answer = &candidate;
+                            break;
                         }
                     }
-                    return nullptr;
+                    if (semantic::detail::verify_lookup_shadow()) {
+                        // BD2 E2 shadow (verify only): the 2ca63ec8 find_if
+                        // over every reference.
+                        const auto old_found = std::ranges::find_if(
+                            design.references(), predicate);
+                        const auto* const old_answer
+                            = old_found == design.references().end()
+                            ? nullptr
+                            : &*old_found;
+                        if (old_answer != answer) {
+                            semantic::detail::lookup_shadow_mismatch(
+                                "application_workspace_selection.cpp:"
+                                "select_reference: paired architecture "
+                                "reference");
+                        }
+                    }
+                    return answer;
                 };
                 const auto* const paired = find_paired([&](const auto& candidate) {
                     if (candidate.kind != Kind::architecture

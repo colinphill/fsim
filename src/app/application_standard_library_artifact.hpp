@@ -27,8 +27,10 @@ struct StandardLibraryArtifactKey {
     /// fsim::standard_library_cache_version.
     std::string cache_version;
     frontend::VhdlStandard standard { frontend::VhdlStandard::Vhdl2019 };
-    /// SHA-256 (hex) of the edition source tree's SHA256SUMS file, recorded
-    /// at configure time (the generated vhdl_standard_library_keys.inc).
+    /// SHA-256 (hex) over the edition's source trees (its IEEE tree, its
+    /// Synopsys-derived tree and src/vhdl/vital): one line
+    /// "<tree>:<SHA-256 of the tree's SHA256SUMS>" per tree, recorded at
+    /// configure time (the generated vhdl_standard_library_keys.inc).
     std::string sources_digest;
     /// semantic::vhdl_native_intrinsics_digest().
     std::string natives_digest;
@@ -50,6 +52,13 @@ standard_library_artifact_editions() noexcept;
 /// or third_party/ieee-1076-2019, relative to the source root.
 [[nodiscard]] std::filesystem::path standard_library_source_tree(
     frontend::VhdlStandard standard);
+
+/// Installs, when no VHDL template provider is installed, the provider that
+/// serves IEEE package declarations (generic package templates expanded by
+/// design-unit package instantiations, attribute declarations named through
+/// use clauses) from the precompiled libraries' source copies of the parsed
+/// unit's edition (gate BD2 E2, IEEE 1076-2019 4.9). Idempotent.
+void ensure_standard_library_template_provider();
 
 /// The directory name of `standard`'s precompiled libraries (vhdl-2008).
 [[nodiscard]] std::string standard_library_edition_directory_name(

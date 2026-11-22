@@ -1794,6 +1794,104 @@ private:
     /// caller's register file.
     static void native_net_delay(StaticKernelNativeFrame* frame,
         Word* registers, std::uint32_t at);
+    // E2 K1: the VITAL operations and the history attributes of host
+    // signals as dedicated kernel instructions (KOp::vital_delay,
+    // vital_check, vital_memory, host_attribute): x the SimIR operation of
+    // the member, y its register base. The helper reads the operation's
+    // registers, runs the operation's own routine and writes its result
+    // back; no operation dispatch, no generic bridge.
+    /// The instruction of kind K: its operands from the register file, its
+    /// routine (run_vital_delay, run_vital_check, run_vital_memory,
+    /// run_host_attribute), its result back. Returns whether a two-state
+    /// caller got a result with X or U bits.
+    template <static_kernel_detail::KOp K>
+    bool execute_dedicated(CompiledBody& body, Word* registers,
+        const static_kernel_detail::KInst& inst, std::uint32_t member,
+        bool two_state_code = false);
+    /// The VITAL operations at `pc` on the member's reference-format
+    /// registers: the shared core of simir_vital.cpp, schedules through
+    /// projected_write (the host's driver of a host signal, the kernel's
+    /// projected waveform of a kernel signal), reports through the host's
+    /// report hook, per-call state in the member process's ProcessVitalState
+    /// (the run state's "process.vital" entries) keyed by the original
+    /// instruction, as the interpreter keys it.
+    void run_vital_delay(std::uint32_t member, std::uint32_t pc);
+    /// Fails unless every signal of the VITAL call at `pc` is a host signal.
+    void vital_host_signals_check(std::uint32_t member, std::uint32_t pc);
+    void run_vital_check(std::uint32_t member, std::uint32_t pc);
+    void run_vital_memory(std::uint32_t member, std::uint32_t pc);
+    /// The reference executor's VITAL call: run_vital_* with its verify
+    /// record, or in the verify replay the compiled run's recorded results.
+    void run_dedicated_reference(std::uint32_t member, std::uint32_t pc);
+    /// 'EVENT, 'ACTIVE, 'LAST_VALUE, 'LAST_EVENT or 'LAST_ACTIVE of a host
+    /// signal at `pc` from the host's history (IEEE 1076-2019 16.2.4).
+    void run_host_attribute(std::uint32_t member, std::uint32_t pc);
+    /// fsim_sk_vital_delay, fsim_sk_vital_check, fsim_sk_vital_memory and
+    /// fsim_sk_host_attribute: execute_dedicated<K> for instruction `at`.
+    template <static_kernel_detail::KOp K>
+    static void native_dedicated(StaticKernelNativeFrame* frame,
+        Word* registers, std::uint32_t at);
+    /// The memories VitalDeclareMemory made, per member (the handle a
+    /// declaration returns counts them, as the process frame's do).
+    std::vector<std::vector<VitalMemoryState>> vital_memories_;
+    // E2 K2: file operations and computed reports as kernel instructions
+    // (KOp::file, KOp::string_report), each run by its own helper; no
+    // dispatch over operation kinds and no generic bridge.
+    /// KOp::file on the bytecode tier: the helper of FileOp inst.sub.
+    /// Returns whether a two-state caller got a result with X or U bits.
+    bool execute_file(CompiledBody& body, Word* registers,
+        const static_kernel_detail::KInst& inst, std::uint32_t member,
+        bool two_state_code = false);
+    /// KOp::file of file operation T (operation inst.x, registers at base
+    /// inst.y): its operands from the register file, the reference's
+    /// run_file (run_member_file), every register it wrote back.
+    template <typename T>
+    bool execute_file_operation(CompiledBody& body, Word* registers,
+        const static_kernel_detail::KInst& inst, std::uint32_t member,
+        bool two_state_code);
+    /// `fsim_sk_file_<name>`: execute_file_operation of FileOp F for
+    /// instruction `at`, with the caller's register file.
+    template <std::size_t F>
+    static void native_file(StaticKernelNativeFrame* frame, Word* registers,
+        std::uint32_t at);
+    /// KOp::string_report: the severity register from the register file,
+    /// the message string register, run_string_report.
+    bool execute_string_report(CompiledBody& body, Word* registers,
+        const static_kernel_detail::KInst& inst, std::uint32_t member,
+        bool two_state_code = false);
+    /// `fsim_sk_string_report`: execute_string_report for instruction `at`.
+    static void native_string_report(StaticKernelNativeFrame* frame,
+        Word* registers, std::uint32_t at);
+    /// The KOp::file and KOp::string_report helpers of generated code.
+    static void set_file_helpers(StaticKernelNativeHelpers& helpers);
+    /// The reference's file operation `op` (run_file) on the member's
+    /// registers: the behavioral step's and KOp::file's one implementation.
+    template <typename T>
+    void run_member_file(std::uint32_t member, std::uint32_t pc, const T& op);
+    /// A StringReport with the severity register's value `encoded` and the
+    /// message: the behavioral step's and KOp::string_report's one
+    /// implementation (IEEE 1076-2019 10.8, 10.9).
+    void run_string_report(std::uint32_t member, std::uint32_t pc,
+        const StringReport& op, const PackedLogic4& encoded,
+        const std::string& message);
+    /// KOp::string_report sub string_report_constant: the report statement
+    /// (Report) operation inst.x names, run_report; it reads and writes no
+    /// register.
+    void execute_report(const static_kernel_detail::KInst& inst, std::uint32_t member);
+    /// `fsim_sk_report`: execute_report for instruction `at`.
+    static void native_report(StaticKernelNativeFrame* frame, Word* registers,
+        std::uint32_t at);
+    /// A report statement (IEEE 1076-2019 10.9; a SystemVerilog severity
+    /// message) of the member at `pc`: the behavioral step's, the operation
+    /// step's and KOp::string_report's one implementation. A non-behavioral
+    /// member's message waits in a worker's lane for the replay, and is not
+    /// repeated by the replay (LaneOutput).
+    void run_report(std::uint32_t member, std::uint32_t pc, const Report& op);
+    /// The message of a Report, in place or for a worker's lane in the
+    /// replay (LaneOutput::Kind::report): report_vhdl (VHDL-2019), else the
+    /// report hook and a failure's AssertionError of `instruction`.
+    void emit_report(std::uint32_t member, std::uint32_t pc, const Report& op,
+        InstructionIndex instruction);
     // Concurrent assertions in compiled members (task #186; IEEE 1800-2023
     // 16.14, 39.4.2). A directive's monitor publishes its attempt block's
     // base in sva_blocks_ (StaticKernelSvaTable::blocks), at the entry
@@ -4154,6 +4252,9 @@ private:
         std::vector<RegisterId> generic_reads;
         /// The registers the generic instruction running writes.
         std::vector<static_kernel_detail::WrittenRegister> generic_writes;
+        /// E2 K1: the signals of the VITAL call running
+        /// (vital_host_signals_check).
+        std::vector<SignalId> vital_signals;
     };
     /// Output a worker's unit made, which the leader emits in the replay at
     /// the unit's place in the serial order: text, a %t argument (formatted

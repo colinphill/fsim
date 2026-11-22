@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+#include "application_standard_library_artifact.hpp"
 #include "application_internal.hpp"
 #include "fsim/support/native_filesystem.hpp"
 #include "fsim/support/payload_checksum.hpp"
@@ -465,6 +466,27 @@ std::optional<std::string> source_canonical_key(
     return source_path_key(resolved);
 }
 
+// BD2 E2 shadow (verify only): the 2ca63ec8 loops compared the query with
+// every entry in list order (same_source_path(entry, query)) and took the
+// first match.
+void source_path_index_shadow(
+    const std::vector<std::filesystem::path>& paths,
+    const std::filesystem::path& query, const std::size_t answer)
+{
+    std::size_t old_position = SourcePathIndex::npos;
+    for (std::size_t position = 0; position < paths.size(); ++position) {
+        if (same_source_path(paths[position], query)) {
+            old_position = position;
+            break;
+        }
+    }
+    if (old_position != answer) {
+        semantic::detail::lookup_shadow_mismatch(
+            "application_analysis.cpp:SourcePathIndex::find: first "
+            "equivalent source path");
+    }
+}
+
 } // namespace
 
 void SourcePathIndex::add(const std::filesystem::path& path)
@@ -501,8 +523,14 @@ std::size_t SourcePathIndex::find(const std::filesystem::path& query) const
         std::unique(candidates.begin(), candidates.end()), candidates.end());
     for (const auto position : candidates) {
         if (same_source_path(paths_[position], query)) {
+            if (semantic::detail::verify_lookup_shadow()) {
+                source_path_index_shadow(paths_, query, position);
+            }
             return position;
         }
+    }
+    if (semantic::detail::verify_lookup_shadow()) {
+        source_path_index_shadow(paths_, query, npos);
     }
     return npos;
 }
@@ -968,15 +996,30 @@ ParsedSnapshot parse_group_snapshot(const ParseGroup& group)  {
       "input-path",
       stable_cache_source_name(input.path, group.base_directory));
   key.add("input-content", source.content_digest);
-  source.compilation_unit_digest = key.finish();
   frontend::SourceText parse_source {
       fsim::support::path_to_utf8(input.path), std::move(text) };
   parse_source.vhdl_psl_comments = group.vhdl_psl_comments;
+  if (group.language == frontend::Language::Vhdl2008) {
+      // Design-unit instances of the precompiled IEEE generic packages
+      // expand their template from the edition's library sources (4.9).
+      fsim::app::ensure_standard_library_template_provider();
+  }
   snapshot.result = identifiers.empty()
       ? frontend::parse(
             std::move(parse_source), input.language, input.vhdl_standard)
       : frontend::parse_vhdl(
             std::move(parse_source), input.vhdl_standard, identifiers);
+  // A package instance expanded from a standard-library template file: the
+  // source depends on that file as on an included one (its spans name it),
+  // so the file is recorded with its digest and keys the compilation unit.
+  for (const auto& dependency : snapshot.result.vhdl_template_dependencies) {
+      source.dependencies.push_back({
+          fsim::support::path_from_utf8(dependency.source_name),
+          dependency.content_digest, input.standard_revision });
+      key.add("template-dependency", dependency.source_name);
+      key.add("template-content", dependency.content_digest);
+  }
+  source.compilation_unit_digest = key.finish();
   for (auto& unit : snapshot.result.design.units) {
       add_unit_file_to_digest(unit, group.base_directory);
       unit.library = input.library;
@@ -1373,9 +1416,32 @@ const semantic::sv::UdpDeclaration* find_compiled_udp(
         return nullptr;
     }
     const auto positions = design.systemverilog_udps_named(library, name);
-    return positions.size() == 1U
+    const auto* const result = positions.size() == 1U
         ? &design.systemverilog_hir.udps()[positions.front()]
         : nullptr;
+    if (semantic::detail::verify_lookup_shadow()) {
+        // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
+        const semantic::sv::UdpDeclaration* old_result = nullptr;
+        for (const auto& declaration : design.systemverilog_hir.udps()) {
+            const auto declaration_library = declaration.library.empty()
+                ? std::string_view { "work" }
+                : std::string_view { declaration.library };
+            if (declaration_library != library || declaration.name != name) {
+                continue;
+            }
+            if (old_result != nullptr) {
+                old_result = nullptr;
+                break;
+            }
+            old_result = &declaration;
+        }
+        if (old_result != result) {
+            semantic::detail::lookup_shadow_mismatch(
+                "application_analysis.cpp:find_compiled_udp: UDP by library "
+                "and name");
+        }
+    }
+    return result;
 }
 
 const semantic::sv::Unit* compiled_class_owner(
@@ -1393,7 +1459,9 @@ const semantic::sv::Unit* compiled_class_owner(
         : nullptr;
 }
 
-const semantic::sv::ClassDeclaration* find_compiled_class(
+namespace {
+
+const semantic::sv::ClassDeclaration* find_compiled_class_indexed(
     const semantic::CompiledDesign& design,
     const std::string_view library,
     const std::string_view canonical_identity)
@@ -1415,6 +1483,46 @@ const semantic::sv::ClassDeclaration* find_compiled_class(
         result = &declaration;
     }
     return result;
+}
+
+} // namespace
+
+const semantic::sv::ClassDeclaration* find_compiled_class(
+    const semantic::CompiledDesign& design,
+    const std::string_view library,
+    const std::string_view canonical_identity)
+{
+    const auto* const answer
+        = find_compiled_class_indexed(design, library, canonical_identity);
+    if (semantic::detail::verify_lookup_shadow()) {
+        // BD2 E2 shadow (verify only): the 2ca63ec8 loop over every class.
+        const semantic::sv::ClassDeclaration* result { };
+        for (const auto& declaration : design.systemverilog_hir.classes()) {
+            if (semantic::sv::class_declaration_identity(declaration)
+                != canonical_identity) {
+                continue;
+            }
+            const auto* owner = compiled_class_owner(design, declaration);
+            const auto owner_library = owner == nullptr
+                    || owner->library.empty()
+                ? std::string_view { "work" }
+                : std::string_view { owner->library };
+            if (owner == nullptr || owner_library != library) {
+                continue;
+            }
+            if (result != nullptr) {
+                result = nullptr;
+                break;
+            }
+            result = &declaration;
+        }
+        if (result != answer) {
+            semantic::detail::lookup_shadow_mismatch(
+                "application_analysis.cpp:find_compiled_class: class by "
+                "library and identity");
+        }
+    }
+    return answer;
 }
 
 std::optional<library::UnitIndexEntry> compiled_class_metadata_entry(
@@ -1485,6 +1593,23 @@ void install_compiled_class_specializations(
                 || !declaration.alternative_discriminator.empty()) {
                 continue;
             }
+            if (semantic::detail::verify_lookup_shadow()) {
+                // BD2 E2 shadow (verify only): the 2ca63ec8 find_if.
+                const auto old_found = std::ranges::find_if(
+                    checked.compiled_systemverilog_class_specializations,
+                    [&](const auto& specialization) {
+                        return specialization.declaration_identity == identity;
+                    });
+                if ((old_found
+                        != checked.compiled_systemverilog_class_specializations
+                               .end())
+                    != specialized_identities.contains(identity)) {
+                    semantic::detail::lookup_shadow_mismatch(
+                        "application_analysis.cpp:"
+                        "install_compiled_class_specializations: class "
+                        "specialized by declaration identity");
+                }
+            }
             if (specialized_identities.contains(identity)) {
                 continue;
             }
@@ -1529,8 +1654,29 @@ void install_compiled_class_specializations(
             -> const semantic::sv::ClassDeclaration* {
             const auto positions
                 = compiled_classes_with_declaration_identity(checked, identity);
-            return positions.empty() ? nullptr
-                                     : &hir.classes()[positions.front()];
+            const auto* const answer = positions.empty()
+                ? nullptr
+                : &hir.classes()[positions.front()];
+            if (semantic::detail::verify_lookup_shadow()) {
+                // BD2 E2 shadow (verify only): the 2ca63ec8
+                // class_has_default_specialization find_if over the classes.
+                const auto old_found = std::ranges::find_if(hir.classes(),
+                    [&](const semantic::sv::ClassDeclaration& candidate) {
+                        return semantic::sv::class_declaration_identity(
+                                   candidate)
+                            == identity;
+                    });
+                const auto* const old_answer = old_found == hir.classes().end()
+                    ? nullptr
+                    : &*old_found;
+                if (old_answer != answer) {
+                    semantic::detail::lookup_shadow_mismatch(
+                        "application_analysis.cpp:"
+                        "install_compiled_class_specializations: class_for "
+                        "enclosing identity");
+                }
+            }
+            return answer;
         };
         for (const auto& variable : hir.declarations()) {
             if (variable.form != semantic::sv::DeclarationForm::variable
@@ -1550,6 +1696,25 @@ void install_compiled_class_specializations(
                 if (!hir.classes()[position].forward_declaration) {
                     named = &hir.classes()[position];
                     break;
+                }
+            }
+            if (semantic::detail::verify_lookup_shadow()) {
+                // BD2 E2 shadow (verify only): the 2ca63ec8 find_if.
+                const auto old_named = std::ranges::find_if(hir.classes(),
+                    [&](const semantic::sv::ClassDeclaration& candidate) {
+                        return !candidate.forward_declaration
+                            && semantic::sv::class_declaration_identity(
+                                   candidate)
+                            == identity;
+                    });
+                const auto* const old_answer = old_named == hir.classes().end()
+                    ? nullptr
+                    : &*old_named;
+                if (old_answer != named) {
+                    semantic::detail::lookup_shadow_mismatch(
+                        "application_analysis.cpp:"
+                        "install_compiled_class_specializations: variable "
+                        "class by identity");
                 }
             }
             if (named == nullptr
@@ -2038,6 +2203,20 @@ void validate_bindings(
             return unit.kind == semantic::sv::UnitKind::module
                 && !unit.external && unit.name == target->unit;
           });
+      if (semantic::detail::verify_lookup_shadow()) {
+        // BD2 E2 shadow (verify only): the 2ca63ec8 any_of over every unit.
+        const bool old_found = std::ranges::any_of(
+            compiled.systemverilog_hir.units(),
+            [&](const semantic::sv::Unit& unit) {
+              return unit.kind == semantic::sv::UnitKind::module
+                  && !unit.external && unit.name == target->unit;
+            });
+        if (old_found != found) {
+          semantic::detail::lookup_shadow_mismatch(
+              "application_analysis.cpp:validate_bindings: SystemVerilog "
+              "binding target unit");
+        }
+      }
     } else if (target->language == "vhdl") {
       found = std::ranges::any_of(
           compiled.vhdl_units_with_primary_name_ignoring_case(target->unit),
@@ -2047,6 +2226,20 @@ void validate_bindings(
                 && unit.primary_name == target->unit
                 && unit.extended_primary_name == target->unit_extended;
           });
+      if (semantic::detail::verify_lookup_shadow()) {
+        // BD2 E2 shadow (verify only): the 2ca63ec8 any_of over every unit.
+        const bool old_found = std::ranges::any_of(
+            compiled.vhdl_hir.units(), [&](const semantic::vhdl::Unit& unit) {
+              return unit.kind == semantic::vhdl::UnitKind::architecture
+                  && unit.primary_name == target->unit
+                  && unit.extended_primary_name == target->unit_extended;
+            });
+        if (old_found != found) {
+          semantic::detail::lookup_shadow_mismatch(
+              "application_analysis.cpp:validate_bindings: VHDL binding "
+              "target unit");
+        }
+      }
     } else if (target->language == "systemc") {
       if (target->qualifier.empty()) {
         diagnostics.error(

@@ -1,0 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# Reports the package body issues by design for this fixture's cases (exact lines;
+# run_compliance.cmake requires each and fails on any other error report).
+99:10: error[FSIM-HDL-REPORT]: :ieee:float_pkg:DIVIDE: Floating Point divide by zero
+107:10: error[FSIM-HDL-REPORT]: :ieee:float_pkg:DIVIDE: Floating Point divide by zero
+115:10: error[FSIM-HDL-REPORT]: :ieee:float_pkg:DIVIDE: Floating Point divide by zero

@@ -63,7 +63,24 @@ private:
     [[nodiscard]] const vh::TypeDefinition* type_definition(
         const semantic::TypeId id) const
     {
-        return hir_.find_type(id);
+        const auto* const result = hir_.find_type(id);
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 find_if over the
+            // type table by id.
+            const auto found = std::ranges::find_if(
+                hir_.types(),
+                [&](const vh::TypeDefinition& type) {
+                    return type.id == id;
+                });
+            const auto* const old_result
+                = found == hir_.types().end() ? nullptr : &*found;
+            if (result != old_result) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "application_vhdl_mode_view.cpp:type_definition: type by "
+                    "id");
+            }
+        }
+        return result;
     }
 
     [[nodiscard]] const vh::TypeDefinition* terminal_type(
@@ -128,6 +145,23 @@ private:
         const semantic::DeclarationId id) const
     {
         const auto* found = hir_.find_declaration(id);
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 find_if over the
+            // declaration table by id.
+            const auto old_found = std::ranges::find_if(
+                hir_.declarations(),
+                [&](const vh::Declaration& declaration) {
+                    return declaration.id == id;
+                });
+            const auto* const old_result
+                = old_found == hir_.declarations().end() ? nullptr
+                                                         : &*old_found;
+            if (old_result != found) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "application_vhdl_mode_view.cpp:declaration_index: "
+                    "declaration by id");
+            }
+        }
         if (found == nullptr) {
             return std::nullopt;
         }
@@ -138,18 +172,54 @@ private:
         const semantic::ScopeId scope) const
     {
         const auto found = unit_by_scope_.find(scope.value());
-        return found == unit_by_scope_.end() ? nullptr
-                                             : &hir_.units()[found->second];
+        const auto* const result = found == unit_by_scope_.end()
+            ? nullptr
+            : &hir_.units()[found->second];
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 find_if over the
+            // units by scope.
+            const auto old_found = std::ranges::find_if(
+                hir_.units(),
+                [&](const vh::Unit& unit) { return unit.scope == scope; });
+            const auto* const old_result
+                = old_found == hir_.units().end() ? nullptr : &*old_found;
+            if (old_result != result) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "application_vhdl_mode_view.cpp:unit_for_scope: first "
+                    "unit of the scope");
+            }
+        }
+        return result;
     }
 
     [[nodiscard]] std::optional<semantic::ScopeId> parent_scope(
         const semantic::ScopeId scope) const
     {
         const auto found = scope_owner_.find(scope.value());
-        if (found == scope_owner_.end()) {
-            return std::nullopt;
+        std::optional<semantic::ScopeId> result;
+        if (found != scope_owner_.end()) {
+            result = hir_.declarations()[found->second].scope;
         }
-        return hir_.declarations()[found->second].scope;
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 find_if over the
+            // declarations by nested scope.
+            const auto old_found = std::ranges::find_if(
+                hir_.declarations(),
+                [&](const vh::Declaration& declaration) {
+                    return declaration.nested_scope
+                        && *declaration.nested_scope == scope;
+                });
+            std::optional<semantic::ScopeId> old_result;
+            if (old_found != hir_.declarations().end()) {
+                old_result = old_found->scope;
+            }
+            if (old_result != result) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "application_vhdl_mode_view.cpp:parent_scope: scope of "
+                    "the declaration owning the nested scope");
+            }
+        }
+        return result;
     }
 
     [[nodiscard]] const vh::Unit* owning_unit(
@@ -198,6 +268,28 @@ private:
                 }
             }
         }
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 find_if over every
+            // unit.
+            const auto old_primary = std::ranges::find_if(
+                hir_.units(),
+                [&](const vh::Unit& unit) {
+                    return (unit.kind == vh::UnitKind::entity
+                               || unit.kind == vh::UnitKind::package)
+                        && unit.primary_name.empty()
+                        && unit.library == owner.library
+                        && support::canonical_vhdl_spelling(unit.name)
+                        == support::canonical_vhdl_spelling(
+                            owner.primary_name);
+                });
+            const auto* const old_result
+                = old_primary == hir_.units().end() ? nullptr : &*old_primary;
+            if (old_result != primary) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "application_vhdl_mode_view.cpp:context_items: primary "
+                    "unit of the owner");
+            }
+        }
         if (primary != nullptr) {
             for (const auto& item : primary->context) {
                 items.push_back(&item);
@@ -210,22 +302,47 @@ private:
         std::string_view library,
         std::string_view name) const
     {
-        const auto named = units_by_name_.find(
-            support::canonical_vhdl_spelling(std::string { name }));
-        if (named == units_by_name_.end()) {
-            return nullptr;
-        }
-        for (const auto position : named->second) {
-            const auto& unit = hir_.units()[position];
-            const auto unit_library = unit.library.empty()
-                ? std::string_view { "work" }
-                : std::string_view { unit.library };
-            if (unit.kind == vh::UnitKind::package
-                && unit.primary_name.empty() && unit_library == library) {
-                return &unit;
+        const vh::Unit* result = nullptr;
+        if (const auto named = units_by_name_.find(
+                support::canonical_vhdl_spelling(std::string { name }));
+            named != units_by_name_.end()) {
+            for (const auto position : named->second) {
+                const auto& unit = hir_.units()[position];
+                const auto unit_library = unit.library.empty()
+                    ? std::string_view { "work" }
+                    : std::string_view { unit.library };
+                if (unit.kind == vh::UnitKind::package
+                    && unit.primary_name.empty() && unit_library == library) {
+                    result = &unit;
+                    break;
+                }
             }
         }
-        return nullptr;
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 find_if over every
+            // unit.
+            const auto old_found = std::ranges::find_if(
+                hir_.units(),
+                [&](const vh::Unit& unit) {
+                    const auto unit_library = unit.library.empty()
+                        ? std::string_view { "work" }
+                        : std::string_view { unit.library };
+                    return unit.kind == vh::UnitKind::package
+                        && unit.primary_name.empty()
+                        && unit_library == library
+                        && support::canonical_vhdl_spelling(unit.name)
+                        == support::canonical_vhdl_spelling(
+                            std::string { name });
+                });
+            const auto* const old_result
+                = old_found == hir_.units().end() ? nullptr : &*old_found;
+            if (old_result != result) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "application_vhdl_mode_view.cpp:package_unit: package "
+                    "unit by library and name");
+            }
+        }
+        return result;
     }
 
     [[nodiscard]] const vh::Declaration* view_in_scope(
@@ -234,17 +351,39 @@ private:
     {
         const auto canonical = support::canonical_vhdl_spelling(
             std::string { name });
-        const auto named = declarations_by_scope_name_.find(
-            std::pair<std::uint32_t, std::string> { scope.value(), canonical });
-        if (named == declarations_by_scope_name_.end()) {
-            return nullptr;
-        }
-        for (const auto position : named->second) {
-            if (hir_.declarations()[position].mode_view) {
-                return &hir_.declarations()[position];
+        const vh::Declaration* result = nullptr;
+        if (const auto named = declarations_by_scope_name_.find(
+                std::pair<std::uint32_t, std::string> {
+                    scope.value(), canonical });
+            named != declarations_by_scope_name_.end()) {
+            for (const auto position : named->second) {
+                if (hir_.declarations()[position].mode_view) {
+                    result = &hir_.declarations()[position];
+                    break;
+                }
             }
         }
-        return nullptr;
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 find_if over every
+            // declaration.
+            const auto old_found = std::ranges::find_if(
+                hir_.declarations(),
+                [&](const vh::Declaration& declaration) {
+                    return declaration.scope == scope
+                        && declaration.mode_view
+                        && support::canonical_vhdl_spelling(declaration.name)
+                            == canonical;
+                });
+            const auto* const old_result
+                = old_found == hir_.declarations().end() ? nullptr
+                                                         : &*old_found;
+            if (old_result != result) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "application_vhdl_mode_view.cpp:view_in_scope: mode view "
+                    "by scope and name");
+            }
+        }
+        return result;
     }
 
     [[nodiscard]] const vh::TypeDefinition* type_in_scope(
@@ -255,19 +394,42 @@ private:
             std::string { name });
         // The types named exactly `canonical`, in table order, then the
         // old declaration-scope filter.
-        const auto named = types_by_name_.find(canonical);
-        if (named == types_by_name_.end()) {
-            return nullptr;
-        }
-        for (const auto position : named->second) {
-            const auto& type = hir_.types()[position];
-            const auto declaration = declaration_index(type.declaration);
-            if (declaration
-                && hir_.declarations()[*declaration].scope == scope) {
-                return &type;
+        const vh::TypeDefinition* result = nullptr;
+        if (const auto named = types_by_name_.find(canonical);
+            named != types_by_name_.end()) {
+            for (const auto position : named->second) {
+                const auto& type = hir_.types()[position];
+                const auto declaration = declaration_index(type.declaration);
+                if (declaration
+                    && hir_.declarations()[*declaration].scope == scope) {
+                    result = &type;
+                    break;
+                }
             }
         }
-        return nullptr;
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 find_if over every
+            // type.
+            const auto old_found = std::ranges::find_if(
+                hir_.types(),
+                [&](const vh::TypeDefinition& type) {
+                    return type.name == canonical && [&] {
+                        const auto declaration = declaration_index(
+                            type.declaration);
+                        return declaration
+                            && hir_.declarations()[*declaration].scope
+                                == scope;
+                    }();
+                });
+            const auto* const old_result
+                = old_found == hir_.types().end() ? nullptr : &*old_found;
+            if (old_result != result) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "application_vhdl_mode_view.cpp:type_in_scope: type by "
+                    "scope and name");
+            }
+        }
+        return result;
     }
 
     [[nodiscard]] const vh::TypeDefinition* visible_type(

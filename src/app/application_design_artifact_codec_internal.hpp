@@ -582,7 +582,7 @@ namespace codec_detail {
         } else if constexpr (
             std::same_as<T, runtime::simir::VhdlTextioRead>) {
             return value >= runtime::simir::VhdlTextioRead::none
-                && value <= runtime::simir::VhdlTextioRead::logic9;
+                && value <= runtime::simir::VhdlTextioRead::logic9_synopsys;
         } else if constexpr (
             std::same_as<T, runtime::simir::ScopeTaskKind>) {
             return value >= runtime::simir::ScopeTaskKind::scope
@@ -1068,7 +1068,7 @@ namespace codec_detail {
                 && value <= fsim::runtime::simir::VhdlPslApiKind::clear_state;
         } else if constexpr (std::same_as<T, fsim::runtime::simir::VitalDelayKind>) {
             return value >= fsim::runtime::simir::VitalDelayKind::signal
-                && value <= fsim::runtime::simir::VitalDelayKind::path;
+                && value <= fsim::runtime::simir::VitalDelayKind::primitive;
         } else if constexpr (std::same_as<T, fsim::runtime::simir::VitalDelayShape>) {
             return value >= fsim::runtime::simir::VitalDelayShape::single
                 && value <= fsim::runtime::simir::VitalDelayShape::delay01z;

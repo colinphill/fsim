@@ -197,22 +197,11 @@ void verify_analysis(const fsim::project::Config& config)
     assert(!diagnostics.has_error());
     assert(checked->source_count == 3);
     assert(checked->hdl_sources.size() == 3);
-    // STD_LOGIC_1164, NUMERIC_BIT, NUMERIC_STD and MATH_REAL come from the
-    // precompiled standard library (owner 11-19, gate BD D2): their eight
-    // declaration and body sources are no longer projected.
-    assert(checked->standard_sources.size() == 11);
-    for (const auto& source : checked->standard_sources) {
-        assert(source.path.generic_string().starts_with("fsim-standard/ieee/"));
-        if (source.path.filename() == "vital_timing.vhdl"
-            || source.path.filename() == "vital_primitives.vhdl"
-            || source.path.filename() == "vital_memory.vhdl") {
-            assert(source.backing_path.empty());
-        } else {
-            assert(source.backing_path.generic_string().find(
-                       "third_party/ieee-1076-2019/ieee/")
-                != std::string::npos);
-        }
-    }
+    // Every IEEE package (STD_LOGIC_1164, NUMERIC_BIT, NUMERIC_STD,
+    // MATH_REAL, STD_LOGIC_TEXTIO, FIXED_*, FLOAT_*, VITAL_*) comes from the
+    // precompiled standard library of the edition (gate BD2 E2): no
+    // projected source is served for any of them.
+    assert(checked->standard_sources.empty());
     const auto& hir = checked->vhdl_hir;
     std::vector<std::string> packages;
     for (const auto& unit : hir.units()) {
@@ -224,7 +213,10 @@ void verify_analysis(const fsim::project::Config& config)
     std::ranges::sort(packages);
     assert((packages == std::vector<std::string> { "fixed_float_types", "fixed_generic_pkg", "fixed_pkg", "float_generic_pkg", "float_pkg", "math_real", "numeric_bit", "numeric_std", "std_logic_1164", "std_logic_textio", "vital_memory", "vital_primitives", "vital_timing" }));
     for (const std::string_view package : {
-             "std_logic_1164", "numeric_bit", "numeric_std", "math_real" }) {
+             "std_logic_1164", "numeric_bit", "numeric_std", "math_real",
+             "std_logic_textio", "fixed_float_types", "fixed_generic_pkg",
+             "fixed_pkg", "float_generic_pkg", "float_pkg", "vital_timing",
+             "vital_primitives", "vital_memory" }) {
         const auto declaration = std::ranges::find_if(
             hir.units(),
             [&](const fsim::semantic::vhdl::Unit& unit) {
@@ -235,22 +227,24 @@ void verify_analysis(const fsim::project::Config& config)
         assert(declaration != hir.units().end());
         assert(declaration->standard_package_form
             == fsim::support::VhdlStandardPackageForm::artifact);
+        assert(declaration->standard_package_revision.starts_with(
+            "fsim-stdlib:"));
+        assert(std::ranges::any_of(
+            checked->precompiled_vhdl_package_dependencies,
+            [&](const fsim::library::VhdlPackageDependency& dependency) {
+                return dependency.package == "ieee." + std::string { package }
+                    && dependency.revision.starts_with("fsim-stdlib:");
+            }));
     }
+    // Package bodies are not compiled (declarations are native-stamped).
     for (const std::string_view package : {
              "fixed_generic_pkg", "float_generic_pkg" }) {
-        const auto declaration = std::ranges::find_if(
-            hir.units(),
-            [&](const fsim::semantic::vhdl::Unit& unit) {
+        assert(std::ranges::none_of(
+            hir.units(), [&](const fsim::semantic::vhdl::Unit& unit) {
                 return unit.kind == fsim::semantic::vhdl::UnitKind::package
                     && unit.library == "ieee" && unit.name == package
-                    && unit.primary_name.empty();
-            });
-        assert(declaration != hir.units().end());
-        const auto body = std::next(declaration);
-        assert(body != hir.units().end());
-        assert(body->kind == fsim::semantic::vhdl::UnitKind::package);
-        assert(body->library == "ieee" && body->name == package);
-        assert(body->primary_name == package);
+                    && unit.primary_name == package;
+            }));
     }
     const auto architecture = std::ranges::find_if(
         hir.units(),
@@ -309,19 +303,37 @@ void verify_analysis(const fsim::project::Config& config)
         assert(definition != hir.types().end());
         return *definition;
     };
+    // The VITAL 2000 declarations (IEEE 1076.4-2000) as compiled from the
+    // clean-room declarations (src/vhdl/vital/2000). Compiled package text
+    // has the representation of any user declaration: an array type, an
+    // access type, or a record with an array or access element carries no
+    // front-end executable width (elaboration sizes its objects); a record
+    // of scalars carries the sum of its elements' widths.
     const auto& transition = package_type(
         "vital_timing", "vitaltransitiontype");
     assert(transition.enumeration_literals.size() == 12);
     assert(transition.base.executable_width == 4);
     const auto& delays = package_type("vital_timing", "vitaldelaytype01");
-    assert(delays.base.executable_width == 128);
+    assert(!delays.base.executable_width);
     assert(delays.form == fsim::semantic::vhdl::TypeForm::array);
     assert(delays.array_dimensions.size() == 1);
-    assert(delays.array_dimensions.front().constraint);
-    assert(delays.array_dimensions.front().constraint->left == 0);
-    assert(delays.array_dimensions.front().constraint->right == 1);
+    // VitalTransitionType range tr01 to tr10: the bounds denote the first
+    // two literals of VitalTransitionType (13.1).
+    const auto& delay_range = delays.array_dimensions.front().constraint;
+    assert(delay_range && !delay_range->descending);
+    const auto literal_bound = [&](const std::optional<
+                                       fsim::semantic::ExpressionId>& bound,
+                                   const std::size_t ordinal) {
+        const auto* const expression
+            = bound ? hir.find_expression(*bound) : nullptr;
+        return expression != nullptr && expression->referenced_name
+            && expression->referenced_name->selected
+                == transition.enumeration_literals[ordinal].declaration;
+    };
+    assert(literal_bound(delay_range->left_expression, 0U));
+    assert(literal_bound(delay_range->right_expression, 1U));
     const auto& map = package_type("vital_timing", "vitalresultmaptype");
-    assert(map.base.executable_width == 4);
+    assert(!map.base.executable_width);
     const auto& table = package_type(
         "vital_primitives", "vitaltruthtabletype");
     assert(!table.base.executable_width);
@@ -333,21 +345,21 @@ void verify_analysis(const fsim::project::Config& config)
     const auto& time_access = package_type(
         "vital_timing", "vitaltimearraypt");
     assert(time_access.form == fsim::semantic::vhdl::TypeForm::access
-        && time_access.base.executable_width == 32);
+        && !time_access.base.executable_width);
     const auto& logic_access = package_type(
         "vital_timing", "vitallogicarraypt");
     assert(logic_access.form == fsim::semantic::vhdl::TypeForm::access
-        && logic_access.base.executable_width == 32);
+        && !logic_access.base.executable_width);
     const auto& timing_data = package_type(
         "vital_timing", "vitaltimingdatatype");
     assert(timing_data.record_elements.size() == 11);
     assert(timing_data.record_elements.front().name == "notfirstflag");
     assert(timing_data.record_elements.back().name == "setupena");
-    assert(timing_data.base.executable_width == 261);
+    assert(!timing_data.base.executable_width);
     const auto& period_data = package_type(
         "vital_timing", "vitalperioddatatype");
     assert(period_data.record_elements.size() == 4);
-    assert(period_data.base.executable_width == 130);
+    assert(!period_data.base.executable_width);
     const auto& glitch_kind = package_type(
         "vital_timing", "vitalglitchkindtype");
     const std::vector<std::string> glitch_literals {
@@ -360,31 +372,27 @@ void verify_analysis(const fsim::project::Config& config)
         "vital_timing", "vitalglitchdatatype");
     assert(glitch_data.record_elements.size() == 4);
     assert(glitch_data.base.executable_width == 130);
-    for (const auto& [record_name, array_name, width] : {
-             std::tuple {
-                 "vitalpathtype", "vitalpatharraytype", std::uint64_t { 129 } },
-             std::tuple {
-                 "vitalpath01type", "vitalpatharray01type",
-                 std::uint64_t { 193 } },
-             std::tuple {
-                 "vitalpath01ztype", "vitalpatharray01ztype",
-                 std::uint64_t { 449 } } }) {
+    for (const auto& [record_name, array_name] : {
+             std::pair { "vitalpathtype", "vitalpatharraytype" },
+             std::pair { "vitalpath01type", "vitalpatharray01type" },
+             std::pair { "vitalpath01ztype", "vitalpatharray01ztype" } }) {
         const auto& record = package_type("vital_timing", record_name);
         assert(record.record_elements.size() == 3U);
         assert(record.record_elements[0].name == "inputchangetime");
         assert(record.record_elements[1].name == "pathdelay");
         assert(record.record_elements[2].name == "pathcondition");
-        assert(record.base.executable_width == width);
+        // PathDelay is a VitalDelayType* array.
+        assert(!record.base.executable_width);
         const auto& array = package_type("vital_timing", array_name);
         assert(array.form == fsim::semantic::vhdl::TypeForm::array
             && !array.base.executable_width);
         assert(array.element_subtype);
-        assert(array.element_subtype->executable_width == width);
+        assert(!array.element_subtype->executable_width);
     }
     const auto& skew_data = package_type(
         "vital_timing", "vitalskewdatatype");
     assert(skew_data.record_elements.size() == 5);
-    assert(skew_data.base.executable_width == 259);
+    assert(!skew_data.base.executable_width);
     const auto& memory_arc = package_type(
         "vital_memory", "vitalmemoryarctype");
     const std::vector<std::string> memory_arc_literals {
@@ -402,24 +410,24 @@ void verify_analysis(const fsim::project::Config& config)
         "vital_memory", "vitalmemorytimingdatatype");
     assert(memory_timing.record_elements.size() == 13);
     assert(memory_timing.record_elements[9].name == "reflasta");
-    assert(memory_timing.base.executable_width == 325);
+    assert(!memory_timing.base.executable_width);
     const auto& port_state = package_type(
         "vital_memory", "vitalportstatetype");
     assert(port_state.enumeration_literals.size() == 5);
     const auto& port_flag = package_type(
         "vital_memory", "vitalportflagtype");
     assert(port_flag.record_elements.size() == 5);
-    assert(port_flag.base.executable_width == 13);
+    assert(!port_flag.base.executable_width);
     const auto& memory_word_ptr = package_type(
         "vital_memory", "memorywordptr");
     assert(memory_word_ptr.form == fsim::semantic::vhdl::TypeForm::access
-        && memory_word_ptr.base.executable_width == 32);
+        && !memory_word_ptr.base.executable_width);
     const auto& memory_data = package_type(
         "vital_memory", "vitalmemorydatatype");
     assert(memory_data.form == fsim::semantic::vhdl::TypeForm::access
-        && memory_data.base.executable_width == 32);
+        && !memory_data.base.executable_width);
     assert(memory_data.designated_subtype);
-    assert(memory_data.designated_subtype->executable_width == 160);
+    assert(!memory_data.designated_subtype->executable_width);
     const auto& memory_symbol = package_type(
         "vital_memory", "vitalmemorysymboltype");
     assert(memory_symbol.enumeration_literals.size() == 40);
@@ -579,17 +587,56 @@ void verify_revision_environments(const std::filesystem::path& directory)
                         && unit.primary_name.empty();
                 });
         };
-        const auto has_package_item = [](const auto& package,
-                                          const std::string_view name) {
-            return std::ranges::find(
-                       package->standard_package_declarations, name)
-                != package->standard_package_declarations.end();
+        const auto has_package_item = [&](const auto& package,
+                                           const std::string_view name) {
+            return std::ranges::any_of(package->declarations,
+                [&](const auto id) {
+                    const auto* declaration = hir.find_declaration(id);
+                    if (declaration == nullptr) {
+                        return false;
+                    }
+                    auto declared = fsim::support::ascii_lower(declaration->name);
+                    if (declared.size() > 2U && declared.front() == '"'
+                        && declared.back() == '"') {
+                        declared = declared.substr(1U, declared.size() - 2U);
+                    }
+                    return declared == name;
+                });
         };
-        const auto has_package_profile = [](const auto& package,
-                                             const std::string_view profile) {
-            return std::ranges::find(
-                       package->standard_package_operator_profiles, profile)
-                != package->standard_package_operator_profiles.end();
+        // "designator(type mark, ...)->type mark" of a declared subprogram,
+        // from the compiled declaration's written type marks.
+        const auto has_package_profile = [&](const auto& package,
+                                              const std::string_view profile) {
+            const auto mark = [](const auto& subtype) {
+                return subtype && subtype->written_type_mark
+                    ? fsim::support::ascii_lower(
+                          std::string { subtype->written_type_mark->text() })
+                    : std::string { };
+            };
+            return std::ranges::any_of(package->declarations,
+                [&](const auto id) {
+                    const auto* declaration = hir.find_declaration(id);
+                    if (declaration == nullptr || !declaration->callable) {
+                        return false;
+                    }
+                    auto text = fsim::support::ascii_lower(declaration->name);
+                    if (text.size() > 2U && text.front() == '"'
+                        && text.back() == '"') {
+                        text = text.substr(1U, text.size() - 2U);
+                    }
+                    text += '(';
+                    bool first = true;
+                    for (const auto formal : declaration->callable->formals) {
+                        const auto* parameter = hir.find_declaration(formal);
+                        if (parameter == nullptr) {
+                            return false;
+                        }
+                        text += (first ? "" : ",") + mark(parameter->subtype);
+                        first = false;
+                    }
+                    text += ")->" + mark(declaration->callable->return_type);
+                    return text == profile;
+                });
         };
         const auto arith = package_unit("std_logic_arith");
         const auto signed_package = package_unit("std_logic_signed");
@@ -602,16 +649,18 @@ void verify_revision_environments(const std::filesystem::path& directory)
         const auto numeric_package = package_unit("numeric_std");
         assert((numeric_package != hir.units().end())
             == (expected.year != "1987"));
+        // The Synopsys packages are the edition's precompiled packages
+        // (gate BD2 E2): their real declarations, no projection.
         for (const auto package : { arith, signed_package, unsigned_package, misc }) {
             assert(package->standard == architecture->standard);
+            assert(package->standard_package_form
+                == fsim::support::VhdlStandardPackageForm::artifact);
             assert(package->standard_package_revision.starts_with(
-                "synopsys-legacy-ieee:1990-1992:"
-                "fsim-synopsys-ieee-compat-v2:"));
-            assert(package->standard_package_revision.ends_with(
-                ":vhdl-" + std::string { expected.year }));
+                "fsim-stdlib:"));
+            assert(package->standard_package_revision.find(
+                       ":" + std::string { expected.year } + ":")
+                != std::string::npos);
         }
-        assert(arith < signed_package && signed_package < unsigned_package
-            && unsigned_package < misc);
         assert(has_package_item(arith, "unsigned"));
         assert(has_package_item(arith, "small_int"));
         assert(has_package_item(arith, "conv_std_logic_vector"));
@@ -637,21 +686,24 @@ void verify_revision_environments(const std::filesystem::path& directory)
         assert(has_package_item(misc, "xnor_reduce"));
         assert(has_package_profile(
             misc, "xnor_reduce(std_ulogic_vector)->ux01"));
+        // Every IEEE package (Synopsys included) is precompiled; only the
+        // VHDL-2019 STD.STANDARD/REFLECTION sources are still injected.
+        assert(std::ranges::all_of(checked->standard_sources,
+            [&](const fsim::app::CheckedSource& source) {
+                return expected.year == "2019"
+                    && source.path.parent_path().filename() == "std";
+            }));
         for (const auto package_name : { std::string_view { "std_logic_arith" },
                  std::string_view { "std_logic_signed" },
                  std::string_view { "std_logic_unsigned" },
                  std::string_view { "std_logic_misc" } }) {
-            const auto dependency_path = std::filesystem::path { "fsim-standard" }
-                / "ieee" / "synopsys"
-                / (std::string { package_name } + ".vhdl");
-            const auto dependency = std::ranges::find_if(
-                checked->standard_sources,
-                [&](const auto& candidate) {
-                    return candidate.path == dependency_path;
-                });
-            assert(dependency != checked->standard_sources.end());
-            assert(dependency->backing_path.empty());
-            assert(!dependency->content_digest.empty());
+            assert(std::ranges::any_of(
+                checked->precompiled_vhdl_package_dependencies,
+                [&](const fsim::library::VhdlPackageDependency& dependency) {
+                    return dependency.package
+                            == "ieee." + std::string { package_name }
+                        && dependency.revision.starts_with("fsim-stdlib:");
+                }));
         }
     }
 
@@ -720,9 +772,7 @@ end package std_logic_signed;
     assert(std::ranges::any_of(
         conflict_diagnostics.diagnostics(), [](const auto& diagnostic) {
             return diagnostic.code == "FSIM-FE-VHSTD-004"
-                && diagnostic.message.find("non-standard Synopsys")
-                != std::string::npos
-                && diagnostic.message.find("another logical library")
+                && diagnostic.message.find("ieee.std_logic_signed")
                 != std::string::npos;
         }));
 
@@ -873,6 +923,7 @@ architecture rtl of ieee_integration is
   signal vital_state_signal_ascending : std_logic_vector(0 to 1);
   signal vital_state_zero_states : std_logic_vector(1 downto 0);
   signal vital_state_null_input : std_logic;
+  signal vital_negative_delay : std_logic;
   signal vital_state_no_match : std_logic;
   signal vital_state_z_output : std_logic;
   signal vital_timing_test : std_logic;
@@ -938,6 +989,10 @@ begin
   vital_decoder8 <= VitalDECODER8("101", '1');
   vital_ident_u <= VitalIDENT('U');
   vital_ident_dash <= VitalIDENT('-');
+  -- Negative delay values are TIME values like any other (IEEE 1076.4-2000
+  -- VitalExtendToFillDelay / VitalCalcDelay): 0 -> 1 selects tr01.
+  vital_negative_delay <= '1' when VitalCalcDelay('1', '0',
+      VitalExtendToFillDelay(VitalDelayType01'(-1 ns, 2 ns))) = -1 ns else '0';
   vital_mux_ascending <= VitalMUX4(vital_ascending_data, "01");
   vital_stimulus : process
   begin
@@ -1259,12 +1314,18 @@ end architecture;
         "ieee_integration.vital_setup_vector_seen",
         "ieee_integration.vital_recovery_seen",
         "ieee_integration.vital_in_skew_seen",
-        "ieee_integration.vital_out_skew_seen"
+        "ieee_integration.vital_out_skew_seen",
+        "ieee_integration.vital_negative_delay"
     };
+    // Values of the IEEE 1076.4-2000 bodies: VitalIDENT returns
+    // ResultMap(To_UX01Z(Data)) (13.4), so 'W' and '-' give 'X' (xsim
+    // agrees); the null-DataIn VitalStateTable leaves state '0' through row
+    // ('0', '1') on its first run, then state '1' selects row ('1', '-')
+    // and StateTableOutMap('-') is 'X', after which no row matches.
     const std::vector<std::string> expected {
         "X01XXX01", "000000000011", "00000101", "000110", "0010",
         "01000000010000000000000000000000", "1", "1", "1", "0",
-        "X", "1", "W",
+        "X", "1", "X",
         "0000000000000000000000000000000000000000000000000000000000000001"
         "0000000000000000000000000000000000000000000000000000000000000010"
         "0000000000000000000000000000000000000000000000000000000000000001"
@@ -1273,9 +1334,9 @@ end architecture;
         "0000000000000000000000000000000000000000000000000000000000000010",
         "1", "1", "Z", "X", "0", "X", "1", "1", "0100", "00",
         "1", "1", "01", "1", "1", "1", "1", "1", "0", "1", "1",
-        "00100000", "U", "-", "1", "1", "11", "1", "11", "1",
-        "10", "10", "1", "X", "Z",
-        "1", "1", "1", "1", "1"
+        "00100000", "U", "X", "1", "1", "11", "1", "11", "1",
+        "10", "10", "X", "X", "Z",
+        "1", "1", "1", "1", "1", "1"
     };
     for (const auto optimization : {
              fsim::project::Optimization::o0,
@@ -1434,6 +1495,10 @@ end architecture;
             make_config(
                 directory.path, sources, fsim::project::Optimization::o0),
             diagnostics);
+        if (rejected) {
+            std::cerr << "expected " << code << " but accepted: "
+                      << assignment << '\n';
+        }
         assert(!rejected);
         const auto found = std::ranges::any_of(
             diagnostics.diagnostics(), [&](const auto& diagnostic) {
@@ -1453,19 +1518,23 @@ end architecture;
     expect_vital_failure(
         "signal invalid : std_logic;",
         "invalid <= VitalExtendToFillDelay(\"01\")(0);",
-        "FSIM-ELAB-VITAL-006");
-    expect_vital_failure(
-        "signal invalid : boolean;",
-        "invalid <= VitalCalcDelay('1', '0', "
-        "VitalExtendToFillDelay((-1 ns, 2 ns))) = 0 ns;",
-        "FSIM-ELAB-VITAL-006");
+        // A string literal is no VitalDelayType value (an array of TIME has
+        // no character elements, 9.3.2): compile-time typing (12.5).
+        "FSIM-VHDL-TYPE-001");
     expect_vital_failure(
         "signal invalid : std_logic;",
         "invalid <= VitalTruthTable((('0')), \"0\");",
-        "FSIM-ELAB-VITAL-008");
+        // (('0')) is a parenthesized character literal, no table (9.3.3):
+        // compile-time typing (12.5). VITAL-008 stays covered below.
+        "FSIM-VHDL-TYPE-001");
     expect_vital_failure(
         "signal invalid : std_logic;",
         "invalid <= VitalTruthTable((('Q', '1'), ('0', '0')), \"0\");",
+        // 'Q' is no VitalTruthSymbolType literal: compile-time typing.
+        "FSIM-VHDL-TYPE-001");
+    expect_vital_failure(
+        "signal invalid : std_logic;",
+        "invalid <= VitalTruthTable((('Z', '1'), ('0', '0')), \"0\");",
         "FSIM-ELAB-VITAL-009");
     expect_vital_failure(
         "signal table_value : VitalTruthTableType(0 to 0, 0 to 1); "
@@ -1491,6 +1560,14 @@ end architecture;
         "variable violation : std_logic := '0'; "
         "variable timing_data : VitalTimingDataType := VitalTimingDataInit; "
         "begin VitalPeriodPulseCheck(Violation => violation, "
+        "PeriodData => timing_data, TestSignal => test_signal); end process;",
+        // PeriodData is a VitalPeriodDataType: compile-time typing (12.5).
+        "FSIM-VHDL-TYPE-001");
+    expect_vital_failure(
+        "signal test_signal : std_logic; signal violation_signal : std_logic;",
+        "checker : process(test_signal) "
+        "variable timing_data : VitalPeriodDataType := VitalPeriodDataInit; "
+        "begin VitalPeriodPulseCheck(Violation => violation_signal, "
         "PeriodData => timing_data, TestSignal => test_signal); end process;",
         "FSIM-ELAB-VITAL-012");
     expect_vital_failure(
@@ -1528,6 +1605,18 @@ end architecture;
         "variable previous : bit_vector(0 downto 0) := \"0\"; "
         "begin VitalStateTable(Result => result_value, "
         "PreviousDataIn => previous, StateTable => (('-', '-', '1')), "
+        "DataIn => data_in); end process;",
+        // A BIT_VECTOR PreviousDataIn fits no VitalStateTable: compile-time
+        // typing (12.5).
+        "FSIM-VHDL-TYPE-001");
+    expect_vital_failure(
+        "signal data_in : std_logic_vector(1 downto 0);",
+        "checker : process(data_in) "
+        "variable result_value : std_logic := '0'; "
+        "variable previous : std_logic_vector(0 downto 0) := \"X\"; "
+        "begin VitalStateTable(Result => result_value, "
+        "PreviousDataIn => previous, StateTable => "
+        "(('-', '-', '-', '1'), ('1', '1', '-', '0')), "
         "DataIn => data_in); end process;",
         "FSIM-ELAB-VITAL-014");
     std::cout

@@ -5,15 +5,20 @@
 // against, and where they are looked up.
 #include "application_standard_library_artifact_internal.hpp"
 
+#include "fsim/frontend/parser.hpp"
 #include "fsim/semantic/vhdl_native_intrinsics.hpp"
 #include "fsim/support/environment.hpp"
 #include "fsim/support/native_filesystem.hpp"
 #include "fsim/support/path.hpp"
+#include "fsim/support/sha256.hpp"
 #include "fsim/version.hpp"
 
 #include <array>
 #include <fstream>
 #include <iterator>
+#include <memory>
+#include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <system_error>
 
@@ -57,8 +62,11 @@ std::string_view edition_year(const frontend::VhdlStandard standard)
     throw std::logic_error("unknown VHDL standard");
 }
 
-// SHA-256 of the SHA256SUMS file of the edition's source tree, recorded at
-// configure time (the 2000 edition shares the 2002 tree).
+// SHA-256 over the SHA256SUMS digests of the edition's source trees (its IEEE
+// tree, its third_party/synopsys-derived tree and src/vhdl/vital, in
+// that order), recorded at configure time by CMakeLists.txt (the 2000 edition
+// shares the 2002 tree; 1987..2002 share synopsys-derived/1987, 2008 and 2019
+// synopsys-derived/2008).
 std::string_view sources_digest(const frontend::VhdlStandard standard)
 {
     switch (standard) {
@@ -203,6 +211,8 @@ bool is_standard_library_package_revision(
 std::filesystem::path standard_library_source_tree(
     const frontend::VhdlStandard standard)
 {
+    // The edition's IEEE and STD tree; the Synopsys and VITAL trees are the
+    // builder's (fsim_standard_library_builder.cpp) and the key's.
     switch (standard) {
     case frontend::VhdlStandard::Vhdl1987:
         return std::filesystem::path { "third_party" } / "ieee-derived" / "1987";
@@ -245,6 +255,55 @@ std::filesystem::path standard_library_artifact_directory()
         }
     }
     return support::path_from_utf8(FSIM_STANDARD_LIBRARY_BUILD_DIR);
+}
+
+namespace {
+
+// Serves IEEE package declarations from the source copies the standard
+// library builder keeps beside each edition's libraries.
+class InstalledTemplateProvider final : public frontend::VhdlTemplateProvider {
+public:
+    std::optional<frontend::VhdlTemplateSource> package_source(
+        const std::string_view library, const std::string_view package,
+        const frontend::VhdlStandard standard) const override
+    {
+        if (library != "ieee") {
+            return std::nullopt;
+        }
+        const auto relative = std::filesystem::path { "src" } / "ieee"
+            / (std::string { package } + ".vhdl");
+        const auto path = standard_library_artifact_directory()
+            / standard_library_edition_directory_name(standard) / relative;
+        auto input = support::native_fs::open_ifstream(path, std::ios::binary);
+        if (!input) {
+            return std::nullopt;
+        }
+        std::string text { std::istreambuf_iterator<char> { input },
+            std::istreambuf_iterator<char> { } };
+        if (input.bad()) {
+            return std::nullopt;
+        }
+        // The file read, by its own path and digest: the compile records it
+        // as a dependency of the source whose instance it expands.
+        auto digest = support::Sha256::hex(support::Sha256::digest(text));
+        return frontend::VhdlTemplateSource {
+            .source_name = support::path_to_utf8(path),
+            .content_digest = std::move(digest),
+            .text = std::move(text),
+        };
+    }
+};
+
+} // namespace
+
+void ensure_standard_library_template_provider()
+{
+    static std::mutex mutex;
+    const std::lock_guard lock { mutex };
+    if (frontend::vhdl_template_provider() == nullptr) {
+        frontend::set_vhdl_template_provider(
+            std::make_shared<const InstalledTemplateProvider>());
+    }
 }
 
 std::vector<StandardLibraryLocation> standard_library_locations()

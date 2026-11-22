@@ -28,6 +28,8 @@ namespace fsim::app::application_detail {
 // are fixed once the executor is made; every list is in table order (the order
 // the replaced scans visited), so first-match and visit-all keep their meaning.
 struct ClassHirSpecializationMaps {
+    // The table the maps index, for the verify-mode shadows.
+    std::span<const semantic::sv::ClassSpecialization> specializations;
     // First specialization of each specialization identity.
     std::unordered_map<std::string_view,
         const semantic::sv::ClassSpecialization*> by_identity;
@@ -50,6 +52,44 @@ struct ClassHirSpecializationMaps {
         std::vector<const semantic::sv::SpecializedClassMethod*>>
         methods_by_identity;
 };
+
+// The first position of each id in the expression and statement tables, for
+// the verify-mode shadow of the two id lookups: the answer the 2ca63ec8
+// first-match scans gave, found without a scan per call.
+struct ClassHirShadowTables {
+    const void* expressions_data { };
+    std::size_t expressions_size { };
+    const void* statements_data { };
+    std::size_t statements_size { };
+    std::unordered_map<std::uint32_t, std::size_t> expressions;
+    std::unordered_map<std::uint32_t, std::size_t> statements;
+};
+
+namespace {
+
+// BD2 E2 shadow (verify only): the members of one canonical identity in the
+// 2ca63ec8 order (specialization, then member), compared with the list the
+// index holds.
+template <class Member>
+void shadow_check_members(
+    const std::span<const semantic::sv::ClassSpecialization> specializations,
+    const std::vector<Member> semantic::sv::ClassSpecialization::*table,
+    const std::string_view identity,
+    const std::vector<const Member*>* const listed, const char* const site)
+{
+    std::vector<const Member*> old_list;
+    for (const auto& specialization : specializations) {
+        for (const auto& member : specialization.*table) {
+            if (member.canonical_identity == identity)
+                old_list.push_back(&member);
+        }
+    }
+    static const std::vector<const Member*> none;
+    if ((listed == nullptr ? none : *listed) != old_list)
+        semantic::detail::lookup_shadow_mismatch(site);
+}
+
+} // namespace
 
 namespace {
 
@@ -234,7 +274,7 @@ constexpr std::size_t maximum_literal_width = 16U * 1024U * 1024U;
 }
 
 [[nodiscard]] const semantic::sv::SpecializedClassProperty*
-static_class_property(
+static_class_property_indexed(
     const ClassHirSpecializationMaps& index,
     const std::string_view identity,
     const std::optional<semantic::DeclarationId> declaration_id)
@@ -279,6 +319,53 @@ static_class_property(
         selected = &candidate;
     }
     return selected;
+}
+
+// The static property of the identity (or declaration) the class
+// specializations agree on, or null; checked against the old scan in
+// verify mode.
+[[nodiscard]] const semantic::sv::SpecializedClassProperty*
+static_class_property(
+    const ClassHirSpecializationMaps& index,
+    const std::string_view identity,
+    const std::optional<semantic::DeclarationId> declaration_id)
+{
+    const auto* const result
+        = static_class_property_indexed(index, identity, declaration_id);
+    if (semantic::detail::verify_lookup_shadow()) {
+        // BD2 E2 shadow (verify only): the 2ca63ec8 scan.
+        const semantic::sv::SpecializedClassProperty* selected { };
+        bool ambiguous = false;
+        if (!(identity.empty() && !declaration_id)) {
+            for (const auto& specialization : index.specializations) {
+                for (const auto& candidate : specialization.properties) {
+                    if (!candidate.static_storage
+                        || (declaration_id
+                            && candidate.declaration != *declaration_id)
+                        || (!identity.empty()
+                            && candidate.canonical_identity != identity)) {
+                        continue;
+                    }
+                    if (selected != nullptr
+                        && (selected->declaration != candidate.declaration
+                            || selected->canonical_identity
+                                != candidate.canonical_identity
+                            || selected->type != candidate.type)) {
+                        ambiguous = true;
+                        break;
+                    }
+                    selected = &candidate;
+                }
+                if (ambiguous)
+                    break;
+            }
+        }
+        if ((ambiguous ? nullptr : selected) != result) {
+            semantic::detail::lookup_shadow_mismatch(
+                "application_class_hir_execution.cpp:static_class_property: static property by identity");
+        }
+    }
+    return result;
 }
 
 // The static string property an expression names (IEEE 1800-2023 8.9),
@@ -675,6 +762,7 @@ SystemVerilogClassHirExecution::specialization_index() const
     if (specialization_index_)
         return *specialization_index_;
     auto index = std::make_shared<ClassHirSpecializationMaps>();
+    index->specializations = specializations_;
     for (const auto& specialization : specializations_) {
         index->by_identity.try_emplace(
             specialization.specialization_identity, &specialization);
@@ -705,6 +793,41 @@ SystemVerilogClassHirExecution::specialization(
 {
     const auto& index = specialization_index();
     const auto found = index.by_identity.find(identity);
+    if (semantic::detail::verify_lookup_shadow()) {
+        // BD2 E2 shadow (verify only): the 2ca63ec8 scans.
+        const auto old_same = std::ranges::find(
+            specializations_, identity,
+            &semantic::sv::ClassSpecialization::specialization_identity);
+        const semantic::sv::ClassSpecialization* old_result { };
+        std::size_t old_matches { };
+        if (old_same != specializations_.end()) {
+            old_result = &*old_same;
+        } else {
+            for (const auto& candidate : specializations_) {
+                if (candidate.declaration_identity != identity)
+                    continue;
+                if (++old_matches == 1U)
+                    old_result = &candidate;
+            }
+            if (old_matches > 1U)
+                old_result = nullptr;
+        }
+        const semantic::sv::ClassSpecialization* new_result { };
+        std::size_t new_matches { };
+        if (found != index.by_identity.end()) {
+            new_result = found->second;
+        } else if (const auto same
+            = index.by_declaration_identity.find(identity);
+            same != index.by_declaration_identity.end()) {
+            new_matches = same->second.size();
+            if (new_matches == 1U)
+                new_result = same->second.front();
+        }
+        if (old_result != new_result || old_matches != new_matches) {
+            semantic::detail::lookup_shadow_mismatch(
+                "application_class_hir_execution.cpp:specialization: specialization by identity");
+        }
+    }
     if (found != index.by_identity.end())
         return found->second;
     const semantic::sv::ClassSpecialization* selected { };
@@ -1359,6 +1482,26 @@ SystemVerilogClassHirExecution::handle_container_target(
     const auto& declared_properties
         = specialization_index().properties_by_identity;
     const auto declared_found = declared_properties.find(identity);
+    if (semantic::detail::verify_lookup_shadow()) {
+        // BD2 E2 shadow (verify only): the 2ca63ec8 any_of.
+        const bool old_declared = std::ranges::any_of(specializations_,
+            [&](const semantic::sv::ClassSpecialization& candidate) {
+                return std::ranges::any_of(candidate.properties,
+                    [&](const semantic::sv::SpecializedClassProperty& property) {
+                        return property.canonical_identity == identity
+                            && handle_container_type(property.type);
+                    });
+            });
+        const bool new_declared = declared_found != declared_properties.end()
+            && std::ranges::any_of(declared_found->second,
+                [&](const semantic::sv::SpecializedClassProperty* property) {
+                    return handle_container_type(property->type);
+                });
+        if (old_declared != new_declared) {
+            semantic::detail::lookup_shadow_mismatch(
+                "application_class_hir_execution.cpp:handle_container_target: handle container property");
+        }
+    }
     const bool declared = declared_found != declared_properties.end()
         && std::ranges::any_of(declared_found->second,
             [&](const semantic::sv::SpecializedClassProperty* property) {
@@ -2319,16 +2462,67 @@ SystemVerilogClassHirExecution::expression(
 {
     // The table's own records only; the Hir also answers interned constants,
     // which this lookup never found.
-    if (id.value() >= semantic::sv::interned_constant_base)
-        return nullptr;
-    return hir_.find_expression(id);
+    const auto* const result = id.value() >= semantic::sv::interned_constant_base
+        ? nullptr
+        : hir_.find_expression(id);
+    if (semantic::detail::verify_lookup_shadow()) {
+        // BD2 E2 shadow (verify only): the 2ca63ec8 first-match scan (its
+        // answer from the table's first position of the id).
+        const auto& tables = shadow_tables();
+        const auto old_found = tables.expressions.find(id.value());
+        const semantic::sv::Expression* const old_result
+            = old_found == tables.expressions.end()
+            ? nullptr : &hir_.expressions()[old_found->second];
+        if (old_result != result) {
+            semantic::detail::lookup_shadow_mismatch(
+                "application_class_hir_execution.cpp:expression: expression by id");
+        }
+    }
+    return result;
 }
 
 const semantic::sv::Statement*
 SystemVerilogClassHirExecution::statement(
     const semantic::StatementId id) const noexcept
 {
-    return hir_.find_statement(id);
+    const auto* const result = hir_.find_statement(id);
+    if (semantic::detail::verify_lookup_shadow()) {
+        // BD2 E2 shadow (verify only): the 2ca63ec8 first-match scan (its
+        // answer from the table's first position of the id).
+        const auto& tables = shadow_tables();
+        const auto old_found = tables.statements.find(id.value());
+        const semantic::sv::Statement* const old_result
+            = old_found == tables.statements.end()
+            ? nullptr : &hir_.statements()[old_found->second];
+        if (old_result != result) {
+            semantic::detail::lookup_shadow_mismatch(
+                "application_class_hir_execution.cpp:statement: statement by id");
+        }
+    }
+    return result;
+}
+
+const ClassHirShadowTables& SystemVerilogClassHirExecution::shadow_tables() const
+{
+    const auto& expressions = hir_.expressions();
+    const auto& statements = hir_.statements();
+    if (shadow_tables_ && shadow_tables_->expressions_data == expressions.data()
+        && shadow_tables_->expressions_size == expressions.size()
+        && shadow_tables_->statements_data == statements.data()
+        && shadow_tables_->statements_size == statements.size()) {
+        return *shadow_tables_;
+    }
+    auto tables = std::make_shared<ClassHirShadowTables>();
+    tables->expressions_data = expressions.data();
+    tables->expressions_size = expressions.size();
+    tables->statements_data = statements.data();
+    tables->statements_size = statements.size();
+    for (std::size_t position { }; position < expressions.size(); ++position)
+        tables->expressions.try_emplace(expressions[position].id.value(), position);
+    for (std::size_t position { }; position < statements.size(); ++position)
+        tables->statements.try_emplace(statements[position].id.value(), position);
+    shadow_tables_ = std::move(tables);
+    return *shadow_tables_;
 }
 
 const semantic::sv::SpecializedClassProperty*
@@ -3032,6 +3226,23 @@ SystemVerilogClassHirExecution::static_call(
         const auto found = methods.find(canonical_identity);
         if (found != methods.end())
             owner = found->second.front()->owner_identity;
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 scan.
+            std::string_view old_owner;
+            for (const auto& specialization : specializations_) {
+                const auto old_found = std::ranges::find(specialization.methods,
+                    canonical_identity,
+                    &semantic::sv::SpecializedClassMethod::canonical_identity);
+                if (old_found != specialization.methods.end()) {
+                    old_owner = old_found->owner_identity;
+                    break;
+                }
+            }
+            if (old_owner != owner) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "application_class_hir_execution.cpp:static_call: owner of method");
+            }
+        }
     }
     StaticCall result;
     if (owner.empty())
@@ -3049,6 +3260,19 @@ SystemVerilogClassHirExecution::static_call(
         if (result.specialization.empty()) {
             const auto& defaults = specialization_index().default_by_declaration;
             const auto found = defaults.find(owner);
+            if (semantic::detail::verify_lookup_shadow()) {
+                // BD2 E2 shadow (verify only): the 2ca63ec8 find_if.
+                const auto old_found = std::ranges::find_if(specializations_,
+                    [&](const semantic::sv::ClassSpecialization& candidate) {
+                        return candidate.default_specialization
+                            && candidate.declaration_identity == owner;
+                    });
+                if ((old_found == specializations_.end() ? nullptr : &*old_found)
+                    != (found == defaults.end() ? nullptr : found->second)) {
+                    semantic::detail::lookup_shadow_mismatch(
+                        "application_class_hir_execution.cpp:static_call: default specialization of owner");
+                }
+            }
             if (found != defaults.end())
                 result.specialization = found->second->specialization_identity;
         }
@@ -7336,6 +7560,14 @@ SystemVerilogClassHirExecution::evaluate_packed(
                 std::optional<semantic::sv::TypeReference> result_type;
                 std::size_t result_width { };
                 const auto& methods = specialization_index().methods_by_identity;
+                if (semantic::detail::verify_lookup_shadow()) {
+                    // BD2 E2 shadow (verify only): the 2ca63ec8 scan.
+                    const auto held = methods.find(identity);
+                    shadow_check_members(specializations_,
+                        &semantic::sv::ClassSpecialization::methods, identity,
+                        held == methods.end() ? nullptr : &held->second,
+                        "application_class_hir_execution.cpp:evaluate_packed: methods by identity (call type)");
+                }
                 if (const auto listed = methods.find(identity);
                     listed != methods.end()) {
                     for (const auto* method_pointer : listed->second) {
@@ -7773,6 +8005,14 @@ SystemVerilogClassHirExecution::evaluate_packed(
                 ? base_method_marker : method_marker);
         bool found { };
         const auto& methods = specialization_index().methods_by_identity;
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 scan.
+            const auto held = methods.find(identity);
+            shadow_check_members(specializations_,
+                &semantic::sv::ClassSpecialization::methods, identity,
+                held == methods.end() ? nullptr : &held->second,
+                "application_class_hir_execution.cpp:evaluate_packed: methods by identity (string call)");
+        }
         if (const auto listed = methods.find(identity);
             listed != methods.end()) {
             for (const auto* method_pointer : listed->second) {
@@ -10651,6 +10891,14 @@ bool SystemVerilogClassHirExecution::is_string_expression(
         const auto identity = marker_payload(*value, static_property_marker);
         const auto& properties
             = specialization_index().properties_by_identity;
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 scan.
+            const auto held = properties.find(identity);
+            shadow_check_members(specializations_,
+                &semantic::sv::ClassSpecialization::properties, identity,
+                held == properties.end() ? nullptr : &held->second,
+                "application_class_hir_execution.cpp:is_string_expression: properties by identity");
+        }
         if (const auto listed = properties.find(identity);
             listed != properties.end()) {
             const auto& first = *listed->second.front();
@@ -10679,6 +10927,14 @@ bool SystemVerilogClassHirExecution::is_string_expression(
                 : method_marker);
         bool found { };
         const auto& methods = specialization_index().methods_by_identity;
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 scan.
+            const auto held = methods.find(identity);
+            shadow_check_members(specializations_,
+                &semantic::sv::ClassSpecialization::methods, identity,
+                held == methods.end() ? nullptr : &held->second,
+                "application_class_hir_execution.cpp:is_string_expression: methods by identity");
+        }
         if (const auto listed = methods.find(identity);
             listed != methods.end()) {
             for (const auto* candidate : listed->second) {

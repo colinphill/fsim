@@ -39,14 +39,14 @@ void ApplicationTestFixture::test_artifact_phase_semantics()
 {
     install_governed_process_address_space_ceiling();
     const ScopedCurrentDirectory source_root { directory / "work" };
-    static_assert(app::kRuntimeStateSchema == 137);
+    static_assert(app::kRuntimeStateSchema == 138);
     static_assert(app::kSemanticStateSchema == 9);
-    static_assert(app::kDesignIrStateSchema == 21);
+    static_assert(app::kDesignIrStateSchema == 22);
     static_assert(app::kCompiledHirBundleSchema == 14);
     static_assert(app::kSystemVerilogConstraintHirStateSchema == 47);
     static_assert(app::kSystemVerilogCoverageStateSchema == 10);
     static_assert(app::kSystemVerilogUvmStateSchema == 3);
-    static_assert(app::kVhdlHirStateSchema == 28);
+    static_assert(app::kVhdlHirStateSchema == 29);
     const auto copy_artifact_tree = [](
                                         const std::filesystem::path& source_root,
                                         const std::filesystem::path& destination) {
@@ -385,9 +385,9 @@ end architecture;
     assert(vhdl_metadata->standard == "2008");
     assert(vhdl_metadata->compatibility_profile
         == "fsim-synopsys-ieee-compat-v2");
-    // STD_LOGIC_1164, NUMERIC_STD and TEXTIO come from the precompiled 2008
-    // standard library (owner 11-19, gate BD D2); the Synopsys and VITAL
-    // packages stay projected.
+    // Every governed package (STD_LOGIC_1164, NUMERIC_STD, TEXTIO, the
+    // Synopsys packages and VITAL) comes from the precompiled 2008 standard
+    // library (gate BD2 E2).
     assert(vhdl_metadata->vhdl_package_dependencies.size() == 7U);
     const auto vhdl_dependency = [&](const std::string_view package) {
         const auto found = std::ranges::find(
@@ -405,20 +405,12 @@ end architecture;
                 && dependency.source_digest.size() == 64U;
         }));
     for (const std::string_view precompiled :
-         { "ieee.numeric_std", "ieee.std_logic_1164", "std.textio" }) {
+         { "ieee.numeric_std", "ieee.std_logic_1164", "std.textio",
+           "ieee.std_logic_arith", "ieee.std_logic_unsigned",
+           "ieee.vital_timing", "ieee.vital_primitives" }) {
         assert(vhdl_dependency(precompiled)->revision.starts_with(
             "fsim-stdlib:vhdl-stdlib-artifacts-v1:2008:"));
     }
-    assert(vhdl_dependency("ieee.std_logic_arith")->revision
-        == "synopsys-legacy-ieee:1990-1992:"
-           "fsim-synopsys-ieee-compat-v2:std_logic_arith:vhdl-2008");
-    assert(vhdl_dependency("ieee.std_logic_unsigned")->revision
-        == "synopsys-legacy-ieee:1990-1992:"
-           "fsim-synopsys-ieee-compat-v2:std_logic_unsigned:vhdl-2008");
-    assert(vhdl_dependency("ieee.vital_timing")->revision
-        == "ieee-vital:2000:fsim-clean-room-v1");
-    assert(vhdl_dependency("ieee.vital_primitives")->revision
-        == "ieee-vital:2000:fsim-clean-room-v1");
     const auto vhdl_compilation_digest = artifact::compute_object_compilation_digest(*vhdl_metadata);
     auto changed_vhdl_revision = *vhdl_metadata;
     changed_vhdl_revision.standard = "1993";
@@ -598,7 +590,7 @@ end architecture;
         [](const auto& diagnostic) {
             return diagnostic.code == "FSIM-ART-0013"
                 && diagnostic.message.find(
-                       "found schema 20; required schema 21")
+                       "found schema 21; required schema 22")
                     != std::string::npos
                 && diagnostic.message.find("regenerate .fsimdesign")
                     != std::string::npos;
@@ -613,7 +605,7 @@ end architecture;
         [](const auto& diagnostic) {
             return diagnostic.code == "FSIM-ART-0013"
                 && diagnostic.message.find(
-                       "found schema 3; required schema 21")
+                       "found schema 3; required schema 22")
                     != std::string::npos
                 && diagnostic.message.find("regenerate .fsimdesign")
                     != std::string::npos;

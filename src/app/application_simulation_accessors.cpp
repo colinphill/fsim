@@ -375,6 +375,18 @@ Simulation::systemverilog_instance_time_scale(const std::string_view path) const
         if (listed != by_path.end())
             instance = listed->second.front();
     }
+    if (semantic::detail::verify_lookup_shadow()) {
+        // BD2 E2 shadow (verify only): the 2ca63ec8 find_if.
+        const auto old_instance = std::ranges::find_if(
+            built.design_ir.instances(), [&](const auto& candidate) {
+                return built.design_ir.path(candidate.path) == path;
+            });
+        if ((old_instance == built.design_ir.instances().end()
+                ? nullptr : &*old_instance) != instance) {
+            semantic::detail::lookup_shadow_mismatch(
+                "application_simulation_accessors.cpp:systemverilog_instance_time_scale: instance by path");
+        }
+    }
     if (instance == nullptr
         || !instance->specialization.valid()
         || instance->specialization.value()
@@ -397,6 +409,20 @@ Simulation::systemverilog_instance_time_scale(const std::string_view path) const
         return std::nullopt;
     }
     const auto* const unit = unit_found->second;
+    if (semantic::detail::verify_lookup_shadow()) {
+        // BD2 E2 shadow (verify only): the 2ca63ec8 find_if.
+        const auto old_unit = std::ranges::find_if(
+            built.systemverilog_hir.units(),
+            [&](const semantic::sv::Unit& candidate) {
+                return candidate.library == semantic_unit.library
+                    && candidate.name == semantic_unit.name;
+            });
+        if (old_unit == built.systemverilog_hir.units().end()
+            || &*old_unit != unit) {
+            semantic::detail::lookup_shadow_mismatch(
+                "application_simulation_accessors.cpp:systemverilog_instance_time_scale: unit by library and name");
+        }
+    }
     // `1us`, `10 ns` or `100ps`: the power of ten of a time literal.
     const auto exponent = [](std::string_view spelling) -> std::optional<int> {
         int digits { };

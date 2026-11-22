@@ -152,11 +152,17 @@ end architecture;
            "FSIM-ELAB-VHTEXTIO-009"}) {
     assert(has_diagnostic(rejected, code));
   }
-  // Two rejected HWRITE forms plus the preexisting unsupported enum WRITE.
+  // The unsupported enumeration WRITE.
   assert(std::ranges::count_if(
       rejected.diagnostics, [](const auto& diagnostic) {
         return diagnostic.code == "FSIM-ELAB-VHTEXTIO-009";
-      }) == 3);
+      }) == 1);
+  // STD.TEXTIO declares HWRITE for BIT_VECTOR only (IEEE 1076-2019 16.4):
+  // no overload fits either STRING actual (12.5).
+  assert(std::ranges::count_if(
+      rejected.diagnostics, [](const auto& diagnostic) {
+        return diagnostic.code == "FSIM-ELAB-VHOVER-005";
+      }) == 2);
 
   // A file type declared `is file of string` is not STD.TEXTIO.TEXT, so
   // READLINE, WRITELINE and TEE match none of their declarations

@@ -136,6 +136,20 @@ using ScalarKind = frontend::SystemVerilogScalarKind;
             return false;
         }
         // BD2 E1 R2: any class declared in this scope.
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 any_of over classes.
+            const auto old_any = std::ranges::any_of(
+                design.systemverilog_hir.classes(),
+                [&](const semantic::sv::ClassDeclaration& candidate) {
+                    return candidate.scope == record->id;
+                });
+            if (old_any
+                != !design.systemverilog_classes_in_scope(record->id).empty()) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "hierarchy_sv_constant_evaluator.cpp:scope holds a "
+                    "class: classes in a scope");
+            }
+        }
         if (!design.systemverilog_classes_in_scope(record->id).empty()) {
             return true;
         }
@@ -5136,6 +5150,38 @@ private:
             // then member order); the first one of a non-forward class is the
             // old first match.
             const auto& static_design = specialization_.design();
+            if (semantic::detail::verify_lookup_shadow()) {
+                // BD2 E2 shadow (verify only): the 2ca63ec8 walk over every
+                // class; the first non-forward class with a method of this
+                // identity, and that method, are what the loop acts on.
+                const semantic::sv::ClassMethod* old_method = nullptr;
+                for (const auto& candidate :
+                    static_design.systemverilog_hir.classes()) {
+                    if (candidate.forward_declaration) continue;
+                    const auto method = std::ranges::find(candidate.methods,
+                        identity, &semantic::sv::ClassMethod::canonical_identity);
+                    if (method == candidate.methods.end()) continue;
+                    old_method = &*method;
+                    break;
+                }
+                const semantic::sv::ClassMethod* new_method = nullptr;
+                for (const auto& holder :
+                    static_design.systemverilog_class_methods_with_identity(
+                        identity)) {
+                    const auto& candidate
+                        = static_design.systemverilog_hir.classes()[
+                            holder.class_position];
+                    if (candidate.forward_declaration) continue;
+                    new_method
+                        = &*(candidate.methods.begin() + holder.member_position);
+                    break;
+                }
+                if (old_method != new_method) {
+                    semantic::detail::lookup_shadow_mismatch(
+                        "hierarchy_sv_constant_evaluator.cpp:static method "
+                        "constant call: class method by canonical identity");
+                }
+            }
             for (const auto& holder :
                 static_design.systemverilog_class_methods_with_identity(
                     identity)) {
@@ -10178,6 +10224,43 @@ private:
                 }
             }
         }
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 walk over every
+            // class, with the same per-class tests.
+            const semantic::sv::ClassDeclaration* old_owner { };
+            const semantic::sv::ClassProperty* old_property { };
+            const semantic::sv::ClassParameter* old_formal { };
+            for (const auto& candidate :
+                specialization_.design().systemverilog_hir.classes()) {
+                if (candidate.forward_declaration) continue;
+                if (const auto found = std::ranges::find(candidate.properties,
+                        identity,
+                        &semantic::sv::ClassProperty::canonical_identity);
+                    found != candidate.properties.end()) {
+                    old_owner = &candidate;
+                    old_property = &*found;
+                    break;
+                }
+                if (cut != std::string_view::npos
+                    && identity.substr(0U, cut) == candidate.canonical_identity) {
+                    if (const auto found = std::ranges::find(
+                            candidate.parameters, member,
+                            &semantic::sv::ClassParameter::name);
+                        found != candidate.parameters.end()
+                        && !found->type_parameter) {
+                        old_owner = &candidate;
+                        old_formal = &*found;
+                        break;
+                    }
+                }
+            }
+            if (old_owner != owner || old_property != property
+                || old_formal != formal) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "hierarchy_sv_constant_evaluator.cpp:class constant "
+                    "evaluation: owner class of a class constant");
+            }
+        }
         if (sv_const_trace()) {
             std::fprintf(stderr, "FSIM_SV_CONST class constant '%s' %s\n",
                 std::string { identity }.c_str(),
@@ -10529,6 +10612,7 @@ bool hir_systemverilog_constant_expression(
                     ? std::string_view { source.marker_argument }
                     : std::string_view { };
                 const auto cut = identity.rfind("::");
+                const bool result_before_scan = result;
                 for (const auto owner_position : class_constant_candidates(
                          specialization.design(), identity, cut)) {
                     const auto& owner
@@ -10553,6 +10637,40 @@ bool hir_systemverilog_constant_expression(
                                 }))) {
                         result = true;
                         break;
+                    }
+                }
+                if (semantic::detail::verify_lookup_shadow()) {
+                    // BD2 E2 shadow (verify only): the 2ca63ec8 walk over
+                    // every class, with the same per-class test.
+                    bool old_found { };
+                    for (const auto& owner :
+                        specialization.design().systemverilog_hir.classes()) {
+                        if (owner.forward_declaration) continue;
+                        if (std::ranges::any_of(owner.properties,
+                                [&](const semantic::sv::ClassProperty& property) {
+                                    return property.parameter
+                                        && property.canonical_identity
+                                            == identity;
+                                })
+                            || (cut != std::string_view::npos
+                                && identity.substr(0U, cut)
+                                    == owner.canonical_identity
+                                && std::ranges::any_of(owner.parameters,
+                                    [&](const semantic::sv::ClassParameter&
+                                            parameter) {
+                                        return !parameter.type_parameter
+                                            && parameter.name
+                                                == identity.substr(cut + 2U);
+                                    }))) {
+                            old_found = true;
+                            break;
+                        }
+                    }
+                    if (result != (result_before_scan || old_found)) {
+                        semantic::detail::lookup_shadow_mismatch(
+                            "hierarchy_sv_constant_evaluator.cpp:constant "
+                            "expression check: class static property "
+                            "owner");
                     }
                 }
                 break;

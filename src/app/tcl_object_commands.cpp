@@ -1116,10 +1116,57 @@ namespace {
             -> const library::UnitIndexEntry* {
             const auto found = first_packages.find(
                 std::string { language_name(unit.language) } + '\0' + unit.name);
-            return found == first_packages.end() ? nullptr : found->second;
+            const auto* const indexed
+                = found == first_packages.end() ? nullptr : found->second;
+            if (semantic::detail::verify_lookup_shadow()) {
+                // BD2 E2 shadow (verify only): the 2ca63ec8 find_if.
+                const auto old_found = std::ranges::find_if(
+                    compiled_units, [&](const auto& entry) {
+                        return entry.kind == "package" && entry.name == unit.name
+                            && entry.language == language_name(unit.language);
+                    });
+                const auto* const old_entry
+                    = old_found == compiled_units.end() ? nullptr : &*old_found;
+                if (old_entry != indexed) {
+                    semantic::detail::lookup_shadow_mismatch(
+                        "tcl_object_commands.cpp:definition_catalog: first "
+                        "package entry by language and name");
+                }
+            }
+            return indexed;
         };
         const auto owns_class_name = [&](const std::string_view identity) {
-            return owned_classes.contains(std::string { identity });
+            const auto indexed = owned_classes.contains(std::string { identity });
+            if (semantic::detail::verify_lookup_shadow()) {
+                // BD2 E2 shadow (verify only): the 2ca63ec8 owns_class.
+                const auto old_owned = std::ranges::any_of(
+                    owned_units, [&](const auto& owned) {
+                        return owned.kind == "class" && owned.name == identity;
+                    });
+                if (old_owned != indexed) {
+                    semantic::detail::lookup_shadow_mismatch(
+                        "tcl_object_commands.cpp:definition_catalog: owned "
+                        "class name");
+                }
+            }
+            return indexed;
+        };
+        const auto owns_unit_identity = [&](const library::UnitIndexEntry& candidate) {
+            const auto identity = workspace::unit_identity(candidate);
+            const auto indexed = owned_identities.contains(identity);
+            if (semantic::detail::verify_lookup_shadow()) {
+                // BD2 E2 shadow (verify only): the 2ca63ec8 owns_unit.
+                const auto old_owned = std::ranges::any_of(
+                    owned_units, [&](const auto& owned) {
+                        return workspace::unit_identity(owned) == identity;
+                    });
+                if (old_owned != indexed) {
+                    semantic::detail::lookup_shadow_mismatch(
+                        "tcl_object_commands.cpp:definition_catalog: owned "
+                        "unit identity");
+                }
+            }
+            return indexed;
         };
         std::unordered_map<std::uint32_t, std::vector<const semantic::Value*>>
             values_by_unit;
@@ -1163,6 +1210,69 @@ namespace {
             if (const auto unit = owning_unit(specialization.declaration_scope))
                 specializations_by_unit[*unit].push_back(&specialization);
         }
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 per-package walks over
+            // the whole value/type/declaration/specialization tables kept the
+            // records whose scope belongs to the package, in table order.
+            // One pass over each table with a cursor per unit proves each
+            // group is exactly that list.
+            const auto check_groups = [&](const auto& table,
+                                          const auto& groups,
+                                          const char* const site) {
+                std::unordered_map<std::uint32_t, std::size_t> cursor;
+                for (const auto& record : table) {
+                    const auto unit = owning_unit(record.scope);
+                    if (!unit) {
+                        continue;
+                    }
+                    const auto found = groups.find(*unit);
+                    auto& at = cursor[*unit];
+                    if (found == groups.end() || at >= found->second.size()
+                        || found->second[at] != &record) {
+                        semantic::detail::lookup_shadow_mismatch(site);
+                    }
+                    ++at;
+                }
+                for (const auto& [unit, group] : groups) {
+                    if (cursor[unit] != group.size()) {
+                        semantic::detail::lookup_shadow_mismatch(site);
+                    }
+                }
+            };
+            check_groups(model.values(), values_by_unit,
+                "tcl_object_commands.cpp:definition_catalog: values by "
+                "owning unit");
+            check_groups(model.types(), types_by_unit,
+                "tcl_object_commands.cpp:definition_catalog: types by "
+                "owning unit");
+            check_groups(model.declarations(), declarations_by_unit,
+                "tcl_object_commands.cpp:definition_catalog: declarations "
+                "by owning unit");
+            std::unordered_map<std::uint32_t, std::size_t> specialization_cursor;
+            for (const auto& specialization : specializations) {
+                const auto unit = owning_unit(specialization.declaration_scope);
+                if (!unit) {
+                    continue;
+                }
+                const auto found = specializations_by_unit.find(*unit);
+                auto& at = specialization_cursor[*unit];
+                if (found == specializations_by_unit.end()
+                    || at >= found->second.size()
+                    || found->second[at] != &specialization) {
+                    semantic::detail::lookup_shadow_mismatch(
+                        "tcl_object_commands.cpp:definition_catalog: "
+                        "specializations by owning unit");
+                }
+                ++at;
+            }
+            for (const auto& [unit, group] : specializations_by_unit) {
+                if (specialization_cursor[unit] != group.size()) {
+                    semantic::detail::lookup_shadow_mismatch(
+                        "tcl_object_commands.cpp:definition_catalog: "
+                        "specializations by owning unit (extra)");
+                }
+            }
+        }
         for (const auto& unit : units) {
             if (unit.kind != semantic::UnitKind::systemverilog_package
                 && unit.kind != semantic::UnitKind::vhdl_package) {
@@ -1170,8 +1280,7 @@ namespace {
             }
             const auto* indexed_unit = package_entry(unit);
             if (indexed_unit == nullptr
-                || !owned_identities.contains(
-                    workspace::unit_identity(*indexed_unit))) {
+                || !owns_unit_identity(*indexed_unit)) {
                 continue;
             }
             DefinitionRecord package;
@@ -1217,7 +1326,21 @@ namespace {
             for (const auto* declaration_record : records_of(
                      declarations_by_unit, unit.id.value(), no_declarations)) {
                 const auto& declaration = *declaration_record;
-                if (listed.insert(declaration.name).second) {
+                const auto fresh = listed.insert(declaration.name).second;
+                if (semantic::detail::verify_lookup_shadow()) {
+                    // BD2 E2 shadow (verify only): the 2ca63ec8 any_of over
+                    // the members listed so far.
+                    const bool already_listed = std::ranges::any_of(
+                        package.members, [&](const DefinitionMember& member) {
+                            return member.name == declaration.name;
+                        });
+                    if (already_listed == fresh) {
+                        semantic::detail::lookup_shadow_mismatch(
+                            "tcl_object_commands.cpp:definition_catalog: "
+                            "declaration name already listed");
+                    }
+                }
+                if (fresh) {
                     package.members.push_back({ declaration.name,
                         "declaration",
                         "package-member:" + std::string { artifact_id } + ":"

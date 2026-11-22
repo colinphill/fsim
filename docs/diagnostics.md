@@ -239,22 +239,20 @@ are no longer emitted.
 | `FSIM-FE-VHENV-003` | error | A VHDL-2019 `STD.ENV` directory procedure has no standardized argument profile matching the call. |
 | `FSIM-FE-VHSTD-001` | error | A required compiler-supplied IEEE 1076-2019 source file is unavailable or unreadable. |
 | `FSIM-FE-VHSTD-002` | error | A compiler-supplied IEEE 1076-2019 source file does not match its pinned upstream checksum. |
-| `FSIM-FE-VHSTD-003` | error | A selected VHDL revision does not provide a declaration, expression, name, association, operator, context, generate, process, statement, instantiation, or port-map feature and names its minimum revision and migration, or fsim's intrinsic semantic projection of a pinned IEEE package is internally invalid for an owning revision. |
+| `FSIM-FE-VHSTD-003` | error | A selected VHDL revision does not provide a declaration, expression, name, association, operator, context, generate, process, statement, instantiation, or port-map feature and names its minimum revision and migration, or an internal IEEE context declaration of a precompiled standard library is invalid. |
 | `FSIM-FE-VHSTD-004` | error | A project source attempts to redeclare a compiler-supplied IEEE package. |
 | `FSIM-FE-VHSTD-005` | error | Sources using different VHDL revisions attempt to share one compiler-supplied IEEE package environment; analyze them into separate logical libraries. |
-| `FSIM-FE-VHSTD-006` | error | A requested compiler-supplied non-standard Synopsys compatibility package is unavailable or incompatible with the selected VHDL revision; select a compatible revision or remove its use clause. |
 | `FSIM-FE-VHSTD-007` | error | The precompiled VHDL standard libraries STD and IEEE of the selected revision (managed libraries built with fsim) are missing, or their key file is corrupt or records other sources, natives or a different fsim version than this build expects; the message names the key file and the reason. |
 | `FSIM-FE-VHDL-COMPAT-001` | error | A source set names an unknown or noncanonical VHDL compatibility profile, or selects one for a non-VHDL language. |
 | `FSIM-ELAB-VHSTD-001` | error | A compiler-supplied IEEE intrinsic is unavailable in the owning process's selected VHDL revision and no user-defined overload owns the name. |
 | `FSIM-ELAB-VHPROFILE-001` | error | Direct elaboration attempted to consume VHDL recovery nodes containing a construct unavailable in the selected language revision. |
 | `FSIM-ELAB-VHNUM-001` | error | An IEEE or Synopsys numeric function has the wrong arity or value profile. |
-| `FSIM-ELAB-VHNUM-002` | error | A numeric conversion or resize result size is not locally static and representable by SimIR; standard conversions require a positive size while historical Synopsys conversions also permit zero. |
+| `FSIM-ELAB-VHNUM-002` | error | A numeric conversion or resize result size is not locally static and representable by SimIR; NUMERIC_STD and NUMERIC_BIT conversions permit zero and reject a negative size, while the STD_LOGIC_ARITH conversions return a null array for any size below one, as their bodies declare the result `(SIZE-1 downto 0)`. |
 | `FSIM-ELAB-VHNUM-003` | error | `to_integer` or `conv_integer` lacks a constrained non-null signed or unsigned input profile. |
 | `FSIM-ELAB-VHNUM-004` | error | A numeric conversion or resize result size differs from its contextual width. |
 | `FSIM-ELAB-VHLOGIC-001` | error | A standard-logic conversion, predicate, or reduction has an unsupported argument count. |
 | `FSIM-ELAB-VHLOGIC-002` | error | A standard-logic conversion or reduction has an unsupported scalar/vector width, state domain, or contextual result width. |
 | `FSIM-ELAB-VHLOGIC-003` | error | A standard-logic mapping or string conversion is outside the supported static mapping profile. |
-| `FSIM-ELAB-VHSYN-001` | error | Simultaneously visible `std_logic_signed` and `std_logic_unsigned` declarations provide genuinely conflicting `std_logic_vector` operator or `conv_integer` profiles; remove one use clause, qualify the call, or add an explicit numeric conversion. |
 | `FSIM-ELAB-VHFIX-001` | error | A bounded fixed-point conversion or resize has the wrong arity, operand type, or value profile. |
 | `FSIM-ELAB-VHFIX-002` | error | A fixed-point result range is not locally static, descending, and from 1 through 64 bits. |
 | `FSIM-ELAB-VHFIX-003` | error | A fixed-point conversion, scale expansion, or rounded resize is outside the bounded static/default profile. |
@@ -262,7 +260,6 @@ are no longer emitted.
 | `FSIM-ELAB-VHFLT-001` | error | A bounded floating conversion has an unsupported argument or value profile. |
 | `FSIM-ELAB-VHFLT-002` | error | A floating result does not have the reviewed binary32 `float(8 downto -23)` context. |
 | `FSIM-ELAB-VHFLT-003` | error | Floating arithmetic or vector conversion is not locally static in the bounded binary32 profile. |
-| `FSIM-ELAB-VHFLT-004` | error | Floating-to-integer conversion has a NaN, infinity, or out-of-range result. |
 | `FSIM-FE-IO-001` | error | An HDL source file could not be opened. |
 | `FSIM-FE-IO-002` | error | Reading an HDL source file failed after it was opened. |
 | `FSIM-FE-IO-003` | error | HDL language inference failed for the source-file extension. |
@@ -2251,9 +2248,7 @@ scheduler.
 | `FSIM-ELAB-VHQUAL-003` | error | A VHDL qualified expression operand does not have the target base type, exact bounded shape, width, nominal identity, or state domain. |
 | `FSIM-ELAB-VHQUAL-004` | error | A VHDL qualified-expression result is incompatible with its contextual type. |
 | `FSIM-ELAB-VHQUAL-005` | error | The scalar operand of a VHDL qualified expression has another type than its type mark (IEEE 1076-2008 9.3.5). |
-| `FSIM-ELAB-VHLEGAL-001` | error | A VHDL package function body does not conform to any same-designator declaration. |
 | `FSIM-ELAB-VHLEGAL-002` | error | A VHDL package function declaration has no conforming body. |
-| `FSIM-ELAB-VHLEGAL-003` | error | A VHDL package procedure body does not conform to any same-designator declaration. |
 | `FSIM-ELAB-VHLEGAL-004` | error | A VHDL package procedure declaration has no conforming body. |
 | `FSIM-ELAB-VHLEGAL-005` | error | A pure VHDL function reads a non-formal signal. |
 | `FSIM-ELAB-VHLEGAL-006` | error | A pure VHDL function calls a procedure. |
@@ -2594,7 +2589,7 @@ scheduler.
 | `FSIM-ELAB-VITAL-004` | error | A VITAL primitive data, select, or enable actual is not a compatible standard-logic scalar or vector. |
 | `FSIM-ELAB-VITAL-005` | error | A caller-supplied VITAL result, result-Z, or output map has the wrong type or layout. |
 | `FSIM-ELAB-VITAL-006` | error | A VITAL delay function has an unsupported, unconstrained, or incompatible delay profile or cannot recover its TIME element type. |
-| `FSIM-ELAB-VITAL-007` | error | A VITAL mux or decoder has null, incompatible, non-power-of-two, or select-space-exceeding dimensions. |
+| `FSIM-ELAB-VITAL-007` | error | A VITAL mux or decoder has null, incompatible, non-power-of-two, or select-space-exceeding dimensions, or a VITAL primitive call has an actual whose length differs from its constrained array formal. |
 | `FSIM-ELAB-VITAL-008` | error | A VITAL truth table is dynamic, empty, dimensionally inconsistent, or lacks a concrete input/result layout. |
 | `FSIM-ELAB-VITAL-009` | error | A VITAL truth-table row contains a symbol that is illegal in its input or output portion. |
 | `FSIM-ELAB-VITAL-010` | error | A VITAL timing-check call has a missing, excessive, duplicate, unknown, or misplaced actual. |

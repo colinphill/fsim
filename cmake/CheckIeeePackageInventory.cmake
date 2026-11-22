@@ -125,3 +125,97 @@ foreach(required IN ITEMS README.md NOTICE)
     message(FATAL_ERROR "Synopsys bundle omits ${required}")
   endif()
 endforeach()
+
+# The declaration-only trees derived from the Synopsys packages
+# (scripts/derive_ieee_packages.py; reproduced byte for byte by
+# fsim.ieee-derived-sources): every file is checksummed and keeps the Synopsys
+# copyright statement.  Tree 1987 serves VHDL-1987 .. 2002, tree 2008 serves
+# VHDL-2008 and 2019.
+set(derived_root "${FSIM_SOURCE_DIR}/third_party/synopsys-derived")
+set(derived_trees 1987 2008)
+set(derived_1987_files
+  ieee/std_logic_arith.vhdl ieee/std_logic_misc.vhdl ieee/std_logic_signed.vhdl
+  ieee/std_logic_textio.vhdl ieee/std_logic_unsigned.vhdl)
+set(derived_2008_files
+  ieee/std_logic_arith.vhdl ieee/std_logic_misc.vhdl ieee/std_logic_signed.vhdl
+  ieee/std_logic_unsigned.vhdl)
+foreach(tree IN LISTS derived_trees)
+  set(tree_root "${derived_root}/${tree}")
+  file(STRINGS "${tree_root}/SHA256SUMS" tree_entries)
+  set(tree_sources)
+  foreach(entry IN LISTS tree_entries)
+    string(SUBSTRING "${entry}" 0 64 expected)
+    string(SUBSTRING "${entry}" 64 -1 relative_path)
+    string(STRIP "${relative_path}" relative_path)
+    if(NOT relative_path MATCHES "^ieee/std_logic_[a-z]+\\.vhdl$")
+      message(FATAL_ERROR "invalid Synopsys-derived checksum path: ${tree}/${relative_path}")
+    endif()
+    if(NOT EXISTS "${tree_root}/${relative_path}")
+      message(FATAL_ERROR "checksummed Synopsys-derived file is missing: ${tree}/${relative_path}")
+    endif()
+    file(SHA256 "${tree_root}/${relative_path}" actual)
+    if(NOT actual STREQUAL expected)
+      message(FATAL_ERROR "Synopsys-derived checksum mismatch: ${tree}/${relative_path}")
+    endif()
+    file(READ "${tree_root}/${relative_path}" header LIMIT 2400)
+    if(NOT header MATCHES "by Synopsys, Inc\\."
+        OR NOT header MATCHES "provided that the copyright statement is not removed")
+      message(FATAL_ERROR "Synopsys-derived file lost its copyright statement: ${tree}/${relative_path}")
+    endif()
+    list(APPEND tree_sources "${relative_path}")
+  endforeach()
+  file(GLOB tree_present RELATIVE "${tree_root}" "${tree_root}/ieee/*.vhdl")
+  list(SORT tree_sources)
+  list(SORT tree_present)
+  set(tree_expected ${derived_${tree}_files})
+  list(SORT tree_expected)
+  if(NOT tree_sources STREQUAL tree_present OR NOT tree_sources STREQUAL tree_expected)
+    message(FATAL_ERROR "Synopsys-derived ${tree} checksums, files and inventory differ")
+  endif()
+  foreach(required IN ITEMS README.md SHA256SUMS)
+    if(NOT EXISTS "${tree_root}/${required}")
+      message(FATAL_ERROR "Synopsys-derived ${tree} omits ${required}")
+    endif()
+  endforeach()
+endforeach()
+
+# The VITAL packages (IEEE Std 1076.4) are fsim's clean-room declarations
+# (declarations only, written from the standard's text): 1995 serves
+# VHDL-1987, 2000 every other edition.  Every file is checksummed and the set
+# is exactly the inventory.
+set(vital_root "${FSIM_SOURCE_DIR}/src/vhdl/vital")
+set(vital_expected
+  1995/vital_timing.vhdl 1995/vital_primitives.vhdl
+  2000/vital_timing.vhdl 2000/vital_primitives.vhdl 2000/vital_memory.vhdl)
+file(STRINGS "${vital_root}/SHA256SUMS" vital_entries)
+set(vital_sources)
+foreach(entry IN LISTS vital_entries)
+  string(SUBSTRING "${entry}" 0 64 expected)
+  string(SUBSTRING "${entry}" 64 -1 relative_path)
+  string(STRIP "${relative_path}" relative_path)
+  if(NOT expected MATCHES "^[0-9a-f]+$")
+    message(FATAL_ERROR "invalid VITAL checksum: ${expected}")
+  endif()
+  if(NOT relative_path MATCHES "^(1995|2000)/vital_[a-z]+\\.vhdl$")
+    message(FATAL_ERROR "invalid VITAL checksum path: ${relative_path}")
+  endif()
+  if(NOT EXISTS "${vital_root}/${relative_path}")
+    message(FATAL_ERROR "checksummed VITAL file is missing: ${relative_path}")
+  endif()
+  file(SHA256 "${vital_root}/${relative_path}" actual)
+  if(NOT actual STREQUAL expected)
+    message(FATAL_ERROR "VITAL source checksum mismatch: ${relative_path}")
+  endif()
+  list(APPEND vital_sources "${relative_path}")
+endforeach()
+file(GLOB vital_present RELATIVE "${vital_root}"
+  "${vital_root}/1995/*.vhdl" "${vital_root}/2000/*.vhdl")
+list(SORT vital_sources)
+list(SORT vital_present)
+list(SORT vital_expected)
+if(NOT vital_sources STREQUAL vital_present OR NOT vital_sources STREQUAL vital_expected)
+  message(FATAL_ERROR "VITAL checksums, files and inventory differ")
+endif()
+if(NOT EXISTS "${vital_root}/README.md")
+  message(FATAL_ERROR "VITAL bundle omits README.md")
+endif()

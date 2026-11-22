@@ -627,13 +627,18 @@ file(GLOB FSIM_NATIVE_INTRINSIC_PACKAGES CONFIGURE_DEPENDS
   "${PROJECT_SOURCE_DIR}/third_party/ieee-1076-2019/std/*.vhdl"
   "${PROJECT_SOURCE_DIR}/third_party/ieee-1076-2019/ieee/*.vhdl"
   "${PROJECT_SOURCE_DIR}/third_party/ieee-derived/*/std/*.vhdl"
-  "${PROJECT_SOURCE_DIR}/third_party/ieee-derived/*/ieee/*.vhdl")
+  "${PROJECT_SOURCE_DIR}/third_party/ieee-derived/*/ieee/*.vhdl"
+  "${PROJECT_SOURCE_DIR}/third_party/synopsys-derived/*/ieee/*.vhdl"
+  "${PROJECT_SOURCE_DIR}/src/vhdl/vital/1995/*.vhdl"
+  "${PROJECT_SOURCE_DIR}/src/vhdl/vital/2000/*.vhdl")
 add_custom_command(
   OUTPUT "${FSIM_NATIVE_INTRINSICS_SOURCE}" "${FSIM_NATIVE_NAMES_HEADER}"
   COMMAND "${FSIM_PYTHON_EXECUTABLE}" -I
     "${PROJECT_SOURCE_DIR}/scripts/generate_vhdl_native_intrinsics.py"
     --root-2019 "${PROJECT_SOURCE_DIR}/third_party/ieee-1076-2019"
     --derived "${PROJECT_SOURCE_DIR}/third_party/ieee-derived"
+    --synopsys-derived "${PROJECT_SOURCE_DIR}/third_party/synopsys-derived"
+    --vital "${PROJECT_SOURCE_DIR}/src/vhdl/vital"
     --output "${FSIM_NATIVE_INTRINSICS_SOURCE}"
     --header "${FSIM_NATIVE_NAMES_HEADER}"
   DEPENDS
@@ -1068,6 +1073,7 @@ endif()
       src/elaboration/lowerer_hir_vhdl_access.cpp
       src/elaboration/lowerer_hir_vhdl_fixed.cpp
       src/elaboration/lowerer_hir_vhdl_float.cpp
+      src/elaboration/lowerer_hir_vhdl_synopsys_misc.cpp
       src/elaboration/lowerer_hir_sv_resolution.cpp
       src/elaboration/lowerer_hir_sva.cpp
       src/elaboration/lowerer_hir_vhdl_shaped.cpp
@@ -1375,7 +1381,6 @@ if(EXISTS "${PROJECT_SOURCE_DIR}/src/app/application.cpp")
       src/app/application_compiled_design.cpp
       src/app/application_standard_library.cpp
       src/app/application_standard_library_artifact.cpp
-      src/app/application_standard_library_vital.cpp
       src/app/application_vhdl_analysis.cpp
       src/app/application_design_ir.cpp
       src/app/application_design_artifact_codec.cpp
@@ -1590,8 +1595,11 @@ if(EXISTS "${PROJECT_SOURCE_DIR}/src/app/application.cpp")
   # Precompiled VHDL standard libraries (gate BD build D2, IEEE 1076-2019
   # 16): managed libraries STD and IEEE per edition, compiled from the
   # edition's source tree at build time by fsim_standard_library_builder and
-  # mapped into every workspace. The key of each tree is the SHA-256 of its
-  # SHA256SUMS, recorded at configure time.
+  # mapped into every workspace. The key of an edition covers its IEEE tree,
+  # its Synopsys tree (third_party/synopsys-derived/1987 for 1987..2002, /2008
+  # for 2008 and 2019) and src/vhdl/vital (fsim's clean-room VITAL
+  # declarations): the SHA-256 of the three
+  # SHA256SUMS digests, recorded at configure time.
   file(READ "${PROJECT_SOURCE_DIR}/include/fsim/version.hpp" FSIM_VERSION_HEADER)
   string(REGEX MATCH
     "standard_library_cache_version =[ \t\r\n]*\"([^\"]+)\""
@@ -1612,11 +1620,29 @@ if(EXISTS "${PROJECT_SOURCE_DIR}/src/app/application.cpp")
     else()
       set(tree "${PROJECT_SOURCE_DIR}/third_party/ieee-derived/${edition}")
     endif()
-    file(SHA256 "${tree}/SHA256SUMS" sums_digest)
-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${tree}/SHA256SUMS")
+    if(edition STREQUAL "2008" OR edition STREQUAL "2019")
+      set(synopsys_tree "${PROJECT_SOURCE_DIR}/third_party/synopsys-derived/2008")
+    else()
+      set(synopsys_tree "${PROJECT_SOURCE_DIR}/third_party/synopsys-derived/1987")
+    endif()
+    set(vital_tree "${PROJECT_SOURCE_DIR}/src/vhdl/vital")
+    set(sums_combined "")
+    set(sums_files "")
+    foreach(sums_tree IN ITEMS "${tree}" "${synopsys_tree}" "${vital_tree}")
+      file(SHA256 "${sums_tree}/SHA256SUMS" tree_sums_digest)
+      set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${sums_tree}/SHA256SUMS")
+      string(APPEND sums_combined "${sums_tree}:${tree_sums_digest}\n")
+      list(APPEND sums_files "${sums_tree}/SHA256SUMS")
+    endforeach()
+    # Tree paths enter the digest relative to the source root, so the key
+    # does not depend on where the checkout lives.
+    string(REPLACE "${PROJECT_SOURCE_DIR}/" "" sums_combined "${sums_combined}")
+    string(SHA256 sums_digest "${sums_combined}")
     string(APPEND FSIM_STANDARD_LIBRARY_KEYS
       "FSIM_VHDL_STDLIB_SOURCES(Vhdl${edition}, \"${sums_digest}\")\n")
     set(FSIM_STANDARD_LIBRARY_TREE_${edition} "${tree}")
+    set(FSIM_STANDARD_LIBRARY_SUMS_${edition} ${sums_files})
+    set(FSIM_STANDARD_LIBRARY_EXTRA_TREES_${edition} "${synopsys_tree}" "${vital_tree}")
   endforeach()
   file(CONFIGURE OUTPUT "${FSIM_STANDARD_LIBRARY_KEYS_DIR}/vhdl_standard_library_keys.inc"
     CONTENT "${FSIM_STANDARD_LIBRARY_KEYS}" @ONLY)
@@ -1759,6 +1785,12 @@ set(FSIM_STANDARD_LIBRARY_ARTIFACTS "")
 foreach(edition IN ITEMS 1987 1993 2000 2002 2008 2019)
   set(tree "${FSIM_STANDARD_LIBRARY_TREE_${edition}}")
   file(GLOB tree_sources CONFIGURE_DEPENDS "${tree}/std/*.vhdl" "${tree}/ieee/*.vhdl")
+  foreach(extra_tree IN LISTS FSIM_STANDARD_LIBRARY_EXTRA_TREES_${edition})
+    file(GLOB extra_sources CONFIGURE_DEPENDS
+      "${extra_tree}/ieee/*.vhdl" "${extra_tree}/1995/*.vhdl"
+      "${extra_tree}/2000/*.vhdl")
+    list(APPEND tree_sources ${extra_sources})
+  endforeach()
   set(edition_directory "${FSIM_STANDARD_LIBRARY_BUILD_DIR}/vhdl-${edition}")
   set(artifact "${edition_directory}/standard-library.key")
   add_custom_command(
@@ -1769,7 +1801,8 @@ foreach(edition IN ITEMS 1987 1993 2000 2002 2008 2019)
       --edition ${edition}
       --source-root "${PROJECT_SOURCE_DIR}"
       --output "${edition_directory}"
-    DEPENDS fsim_standard_library_builder "${tree}/SHA256SUMS" ${tree_sources}
+    DEPENDS fsim_standard_library_builder ${FSIM_STANDARD_LIBRARY_SUMS_${edition}}
+      ${tree_sources}
     COMMENT "Compiling the VHDL-${edition} standard libraries STD and IEEE"
     VERBATIM
   )
@@ -2035,6 +2068,10 @@ install(
 install(
   DIRECTORY third_party/synopsys-ieee/
   DESTINATION "${CMAKE_INSTALL_DATADIR}/fsim/vhdl/synopsys-ieee"
+)
+install(
+  DIRECTORY third_party/synopsys-derived/
+  DESTINATION "${CMAKE_INSTALL_DATADIR}/fsim/vhdl/synopsys-derived"
 )
 install(
   FILES third_party/synopsys-ieee/NOTICE

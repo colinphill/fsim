@@ -1915,33 +1915,11 @@ void test_vhdl_revision_expression_elaboration()
     legacy_numeric("std_logic_signed", "legacy_signed", true);
     legacy_numeric("std_logic_unsigned", "legacy_unsigned", false);
 
-    const auto legacy_ambiguous = fsim::frontend::parse_text(
-        "legacy_synopsys_ambiguous.vhd",
-        R"(
-library ieee;
-use ieee.std_logic_1164.all;
-use ieee.std_logic_signed.all;
-use ieee.std_logic_unsigned.all;
-entity legacy_synopsys_ambiguous is end entity;
-library ieee;
-use ieee.std_logic_1164.all;
-use ieee.std_logic_signed.all;
-use ieee.std_logic_unsigned.all;
-architecture rtl of legacy_synopsys_ambiguous is
-  signal left_value, right_value, sum_value : std_logic_vector(7 downto 0);
-begin
-  sum_value <= left_value + right_value;
-end architecture;
-)",
-        fsim::frontend::Language::Vhdl2008,
-        fsim::frontend::VhdlStandard::Vhdl1993);
-    assert(legacy_ambiguous.ok());
-    const auto legacy_rejected = compile_and_elaborate(
-        legacy_ambiguous.design,
-        "vhdl:work.legacy_synopsys_ambiguous(rtl)");
-    assert(
-        !legacy_rejected.ok()
-        && has_diagnostic(legacy_rejected, "FSIM-ELAB-VHSYN-001"));
+    // Both STD_LOGIC_SIGNED and STD_LOGIC_UNSIGNED visible: their "+"
+    // homographs make the operator ambiguous (IEEE 1076-1993 10.4, 10.5).
+    // Compile-time typing reports it (FSIM-VHDL-TYPE-002) before
+    // elaboration; this harness skips compile-time analysis, so the case is
+    // tests/fixtures/vhdl/type_analysis/t48_synopsys_signed_unsigned_1993.
 }
 
 } // namespace fsim::tests::elaboration

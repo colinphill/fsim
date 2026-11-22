@@ -218,51 +218,100 @@ HierarchyBuilder::compiled_systemverilog_scoped_parameter(
     const std::span<const std::string> scope_names,
     const std::string_view name) const
 {
-    std::optional<semantic::DeclarationId> found;
-    // BD2 E1 R2: the declarations of this exact name, in table order.
-    for (const auto declaration_id :
-        compiled_->systemverilog_declarations_named(name)) {
-        const auto* declaration_record
-            = compiled_->systemverilog_hir.find_declaration(declaration_id);
-        if (declaration_record == nullptr) {
-            continue;
+    const auto indexed_result = [&]() -> std::optional<semantic::DeclarationId> {
+        std::optional<semantic::DeclarationId> found;
+        // BD2 E1 R2: the declarations of this exact name, in table order.
+        for (const auto declaration_id :
+            compiled_->systemverilog_declarations_named(name)) {
+            const auto* declaration_record
+                = compiled_->systemverilog_hir.find_declaration(declaration_id);
+            if (declaration_record == nullptr) {
+                continue;
+            }
+            const auto& declaration = *declaration_record;
+            if (declaration.form != semantic::sv::DeclarationForm::parameter
+                || declaration.name != name
+                || declaration.scope == child.systemverilog->scope) {
+                continue;
+            }
+            // The named scopes between the declaration and the unit, innermost
+            // first; an unnamed process or block scope adds no name.
+            std::vector<std::string_view> names;
+            bool inside { };
+            std::optional<semantic::ScopeId> current { declaration.scope };
+            // Each step moves to the parent scope, so the walk ends.
+            while (current) {
+                if (*current == child.systemverilog->scope) {
+                    inside = true;
+                    break;
+                }
+                const auto* scope = compiled_->find_scope(*current);
+                if (scope == nullptr) {
+                    break;
+                }
+                if (!scope->name.empty()
+                    && scope->role == semantic::ScopeRole::named) {
+                    names.push_back(scope->name);
+                }
+                current = scope->parent;
+            }
+            if (inside && std::ranges::equal(names | std::views::reverse,
+                              scope_names)) {
+                if (found) {
+                    return std::nullopt;
+                }
+                found = declaration.id;
+            }
         }
-        const auto& declaration = *declaration_record;
-        if (declaration.form != semantic::sv::DeclarationForm::parameter
-            || declaration.name != name
-            || declaration.scope == child.systemverilog->scope) {
-            continue;
-        }
-        // The named scopes between the declaration and the unit, innermost
-        // first; an unnamed process or block scope adds no name.
-        std::vector<std::string_view> names;
-        bool inside { };
-        std::optional<semantic::ScopeId> current { declaration.scope };
-        // Each step moves to the parent scope, so the walk ends.
-        while (current) {
-            if (*current == child.systemverilog->scope) {
-                inside = true;
-                break;
+        return found;
+    }();
+    if (semantic::detail::verify_lookup_shadow()) {
+        // BD2 E2 shadow (verify only): the 2ca63ec8 walk over every
+        // declaration of the design.
+        const auto old_result = [&]() -> std::optional<semantic::DeclarationId> {
+            std::optional<semantic::DeclarationId> found;
+            for (const auto& declaration :
+                compiled_->systemverilog_hir.declarations()) {
+                if (declaration.form != semantic::sv::DeclarationForm::parameter
+                    || declaration.name != name
+                    || declaration.scope == child.systemverilog->scope) {
+                    continue;
+                }
+                std::vector<std::string_view> names;
+                bool inside { };
+                std::optional<semantic::ScopeId> current { declaration.scope };
+                while (current) {
+                    if (*current == child.systemverilog->scope) {
+                        inside = true;
+                        break;
+                    }
+                    const auto* scope = compiled_->find_scope(*current);
+                    if (scope == nullptr) {
+                        break;
+                    }
+                    if (!scope->name.empty()
+                        && scope->role == semantic::ScopeRole::named) {
+                        names.push_back(scope->name);
+                    }
+                    current = scope->parent;
+                }
+                if (inside && std::ranges::equal(names | std::views::reverse,
+                                  scope_names)) {
+                    if (found) {
+                        return std::nullopt;
+                    }
+                    found = declaration.id;
+                }
             }
-            const auto* scope = compiled_->find_scope(*current);
-            if (scope == nullptr) {
-                break;
-            }
-            if (!scope->name.empty()
-                && scope->role == semantic::ScopeRole::named) {
-                names.push_back(scope->name);
-            }
-            current = scope->parent;
-        }
-        if (inside && std::ranges::equal(names | std::views::reverse,
-                          scope_names)) {
-            if (found) {
-                return std::nullopt;
-            }
-            found = declaration.id;
+            return found;
+        }();
+        if (old_result != indexed_result) {
+            semantic::detail::lookup_shadow_mismatch(
+                "hierarchy_sv_parameters.cpp:compiled_systemverilog_scoped_"
+                "parameter: parameter by name");
         }
     }
-    return found;
+    return indexed_result;
 }
 
 HierarchyBuilder::CompiledSystemVerilogParameterResult

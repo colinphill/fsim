@@ -370,8 +370,28 @@ std::optional<UnitId> class_owner(const CompiledDesign& design,
     const auto file
         = design.semantics.source_spans()[declaration.source.value()].file;
     const auto found = by_file.find(file.value());
-    return found == by_file.end() ? std::nullopt
-                                  : std::optional<UnitId> { found->second };
+    const auto result = found == by_file.end()
+        ? std::nullopt
+        : std::optional<UnitId> { found->second };
+    if (semantic::detail::verify_lookup_shadow()) {
+        // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
+        const auto unit = std::ranges::find_if(
+            design.systemverilog_hir.units(), [&](const sv::Unit& item) {
+                return item.source.valid()
+                    && item.source.value() < design.semantics.source_spans().size()
+                    && design.semantics.source_spans()[item.source.value()].file
+                        == file;
+            });
+        const auto old_result = unit == design.systemverilog_hir.units().end()
+            ? std::nullopt
+            : std::optional<UnitId> { unit->id };
+        if (result != old_result) {
+            semantic::detail::lookup_shadow_mismatch(
+                "compiled_design_linker_classes.cpp:class_owner: "
+                "first unit by source file");
+        }
+    }
+    return result;
 }
 
 } // namespace

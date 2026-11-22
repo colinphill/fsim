@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: Apache-2.0
+# Reports the package body issues by design for this fixture's cases (exact lines;
+# run_compliance.cmake requires each and fails on any other error report).
+45:17: error[FSIM-HDL-REPORT]: :ieee:fixed_pkg:DIVIDE(ufixed) Division by zero
+46:63: error[FSIM-HDL-REPORT]: :ieee:fixed_pkg:DIVIDE(ufixed) Division by zero
+46:84: error[FSIM-HDL-REPORT]: :ieee:fixed_pkg:DIVIDE(ufixed) Division by zero
+48:17: error[FSIM-HDL-REPORT]: :ieee:fixed_pkg:remainder(ufixed) Division by zero
+51:17: error[FSIM-HDL-REPORT]: :ieee:fixed_pkg:remainder(ufixed) Division by zero
+54:17: error[FSIM-HDL-REPORT]: :ieee:fixed_pkg:DIVIDE(sfixed) Division by zero
+55:63: error[FSIM-HDL-REPORT]: :ieee:fixed_pkg:DIVIDE(sfixed) Division by zero
+55:84: error[FSIM-HDL-REPORT]: :ieee:fixed_pkg:DIVIDE(sfixed) Division by zero

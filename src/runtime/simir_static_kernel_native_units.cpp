@@ -2775,7 +2775,17 @@ std::size_t Interpreter::Impl::StaticKernel::forward_partition_stores(
             forget_slot(inst.d);
             continue;
         case KOp::generic:
+        // E2 K2: a file read may write a signal target (commit_file_target);
+        // a report's hooks run foreign code, as on the generic bridge.
+        case KOp::file:
+        case KOp::string_report:
         case KOp::net_delay:
+        // E2 K1: their helpers write through the host or the kernel's
+        // projected waveforms, like a generic instruction.
+        case KOp::vital_delay:
+        case KOp::vital_check:
+        case KOp::vital_memory:
+        case KOp::host_attribute:
         case KOp::mem_write:
         case KOp::mem_copy:
         case KOp::mem_read:
@@ -3107,6 +3117,16 @@ void Interpreter::Impl::StaticKernel::concatenate_members(CompiledBody& program,
             case KOp::sva_report:
                 break;
             case KOp::generic:
+            // E2 K1: y is the operation's register base, as for generic.
+            case KOp::vital_delay:
+            case KOp::vital_check:
+            case KOp::vital_memory:
+            case KOp::host_attribute:
+                inst.y += register_base;
+                break;
+            // E2 K2: the operation's registers at the member's base.
+            case KOp::file:
+            case KOp::string_report:
                 inst.y += register_base;
                 break;
             case KOp::sva_tick:

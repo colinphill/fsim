@@ -625,6 +625,42 @@ struct StaticKernelInlinedProgram {
     }, operation);
 }
 
+// E2 K2
+/// The file operations a VHDL delta-mode member may use (KOp::file in every
+/// member kind): those of typed files and status queries that touch no
+/// string register, no signal and no container (IEEE 1076-2019 5.5.2: READ,
+/// WRITE, ENDFILE, FILE_CLOSE, FLUSH and the FILE_POSITION family on a file
+/// the process opened). TEXTIO's LINE operations and FILE_OPEN read or write
+/// string registers, which only a behavioral member holds.
+[[nodiscard]] inline bool static_kernel_vhdl_delta_file_operation(
+    const Operation& operation)
+{
+    return visit_operation([](const auto& value) {
+        using T = std::decay_t<decltype(value)>;
+        if constexpr (std::is_same_v<T, FileClose> || std::is_same_v<T, FileFlush>
+            || std::is_same_v<T, FileEndOfFile> || std::is_same_v<T, FilePosition>
+            || std::is_same_v<T, FileWriteFormatted>
+            || std::is_same_v<T, FileWriteLiteral>) {
+            (void)value;
+            return true;
+        } else if constexpr (std::is_same_v<T, FileScan>) {
+            if (value.string_source || value.runtime_format || value.diagnostic
+                || !value.hierarchy_path.empty()) {
+                return false;
+            }
+            for (const auto& conversion : value.conversions) {
+                if (!conversion.suppress
+                    && conversion.target.kind != InputScanTargetKind::packed_register) {
+                    return false;
+                }
+            }
+            return true;
+        } else {
+            return false;
+        }
+    }, operation);
+}
+
 /// A container register type the kernel's arena holds: a fixed array of
 /// packed or scalar elements stored densely. A behavioral member holds other
 /// registers in the reference's format (Member::dynamic_containers), among
@@ -1270,7 +1306,7 @@ template <typename OperationAt, typename Types, typename NineValued = std::nullp
                 || std::is_same_v<T, Assert>
                 || std::is_same_v<T, Report>;
         }
-    }, operation);
+    }, operation) || static_kernel_vhdl_delta_file_operation(operation);
 }
 
 /// An operation a port-association conversion program (a resolver with
@@ -1304,7 +1340,9 @@ template <typename OperationAt, typename Types, typename NineValued = std::nullp
             return false;
         }
     }
+    // E2 K2: a conversion runs no file operation.
     return static_kernel_vhdl_operation_supported(operation)
+        && !static_kernel_vhdl_delta_file_operation(operation)
         && !operation_holds<WriteUpdate>(operation)
         && !operation_holds<WriteUpdateSlice>(operation)
         && !operation_holds<WriteUpdateDynamicSlice>(operation)
@@ -1473,9 +1511,55 @@ template <typename OperationAt, typename Types, typename NineValued = std::nullp
                 || std::is_same_v<T, StringIndex>
                 || std::is_same_v<T, StringReplaceByte>
                 || std::is_same_v<T, CountOnes>
-                || std::is_same_v<T, CountBits>;
+                || std::is_same_v<T, CountBits>
+                // E2 K1: the VITAL calls (IEEE 1076.4-2000), the kernel's
+                // KOp::vital_delay, vital_check and vital_memory, on the
+                // host signals static_kernel_vital_host_signals names.
+                || std::is_same_v<T, VitalDelay>
+                || std::is_same_v<T, VitalTimingCheck>
+                || std::is_same_v<T, VitalMemoryDeclare>;
         }
     }, operation);
+}
+
+/// E2 K1: a VITAL call that touches signals (VitalDelay, VitalTimingCheck).
+[[nodiscard]] inline bool static_kernel_vital_operation(
+    const Operation& operation)
+{
+    return operation_holds<VitalDelay>(operation)
+        || operation_holds<VitalTimingCheck>(operation);
+}
+
+/// E2 K1: the signals a VITAL call keeps on the host (the planner marks
+/// them host-touched): a VitalDelay's output and mirrors, which the
+/// projected output waveform of the member's host driver schedules as the
+/// interpreter's call does, and the shadows of a wire call's sources, whose
+/// events in the delta cycle select the location delays; a timing check's
+/// test, reference and trigger signals, whose values and event times the
+/// host's history holds and whose trigger the host schedules. Appends to
+/// `out`; the kernel's call fails on a kernel signal (StaticKernel::
+/// run_vital_delay, run_vital_check).
+inline void static_kernel_vital_host_signals(const Operation& operation,
+    std::vector<SignalId>& out)
+{
+    if (const auto* delay = operation_get_if<VitalDelay>(&operation)) {
+        out.push_back(delay->output);
+        if (delay->kind != VitalDelayKind::primitive) {
+            out.insert(out.end(), delay->wire->mirrors.begin(),
+                delay->wire->mirrors.end());
+            for (const auto& source : delay->wire->wire_sources) {
+                out.push_back(source.shadow);
+            }
+        }
+    } else if (const auto* check = operation_get_if<VitalTimingCheck>(&operation)) {
+        out.push_back(check->test_signal);
+        if (check->reference_signal) {
+            out.push_back(*check->reference_signal);
+        }
+        if (check->trigger_signal) {
+            out.push_back(*check->trigger_signal);
+        }
+    }
 }
 
 /// An operation a final procedure's member may use (IEEE 1800-2023 9.2.3):

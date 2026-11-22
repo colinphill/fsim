@@ -357,6 +357,40 @@ const semantic::vhdl::TypeDefinition* find_protected_type(
     const semantic::SpecializedHirUnit& unit,
     const semantic::vhdl::SubtypeIndication& subtype);
 
+// BD2 E2 shadow (verify only): the stored VHDL declaration with `id`, by the
+// 2ca63ec8 search (position `id` first, then a linear search by id) over the
+// declaration table, against the Hir's indexed find_declaration.
+const semantic::vhdl::Declaration* shadow_checked_hir_declaration(
+    const semantic::SpecializedHirUnit& unit,
+    const semantic::DeclarationId id)
+{
+    const auto* const result = unit.design().vhdl_hir.find_declaration(id);
+    if (semantic::detail::verify_lookup_shadow()) {
+        const semantic::vhdl::Declaration* old_result = nullptr;
+        if (id.valid()) {
+            const auto& declarations
+                = unit.design().vhdl_hir.declarations();
+            if (id.value() < declarations.size()
+                && declarations[id.value()].id == id) {
+                old_result = &declarations[id.value()];
+            } else {
+                for (const auto& record : declarations) {
+                    if (record.id == id) {
+                        old_result = &record;
+                        break;
+                    }
+                }
+            }
+        }
+        if (old_result != result) {
+            semantic::detail::lookup_shadow_mismatch(
+                "lowerer_hir_vhdl_special.cpp:shadow_checked_hir_declaration: "
+                "stored declaration by id");
+        }
+    }
+    return result;
+}
+
 // The object `name` denotes in `scope`. `stored` is the analyzed name that
 // denotes that object itself (IEEE 1076-2019 12.3, 12.4): the prefix
 // expression's referenced name, or a whole name that is the object. A
@@ -403,7 +437,7 @@ std::optional<semantic::DeclarationId> find_vhdl_object(
         const auto specialized = unit.find_declaration(*stored->selected);
         const auto* declaration = specialized && specialized->vhdl != nullptr
             ? specialized->vhdl
-            : unit.design().vhdl_hir.find_declaration(*stored->selected);
+            : shadow_checked_hir_declaration(unit, *stored->selected);
         // Name analysis stops at the first object of a selected name
         // (8.3): the stored selection is the object `name` denotes when it
         // is an object whose designator is the last part of `name`.
@@ -442,7 +476,7 @@ std::optional<semantic::DeclarationId> find_vhdl_object(
         if (specialized && specialized->vhdl != nullptr) {
             return specialized->vhdl;
         }
-        return unit.design().vhdl_hir.find_declaration(id);
+        return shadow_checked_hir_declaration(unit, id);
     };
     while (found) {
         const auto* alias = declaration_of(*found);
@@ -483,7 +517,7 @@ const semantic::vhdl::Declaration* find_vhdl_declaration(
     if (specialized && specialized->vhdl != nullptr) {
         return specialized->vhdl;
     }
-    return unit.design().vhdl_hir.find_declaration(declaration_id);
+    return shadow_checked_hir_declaration(unit, declaration_id);
 }
 
 // A subprogram alias of a protected method (`alias inc is pt.increment
@@ -1540,11 +1574,32 @@ bool Lowerer::hir_vhdl_design_level_declaration(
         const auto* scope_callable_record = scope_callable
             ? scope_design.vhdl_hir.find_declaration(*scope_callable)
             : nullptr;
-        if (!scope_design.vhdl_processes_in_scope(scope).empty()
+        const bool scope_hosts_code
+            = !scope_design.vhdl_processes_in_scope(scope).empty()
             || (scope_callable_record != nullptr
                 && scope_callable_record->callable
                 && scope_callable_record->nested_scope
-                && *scope_callable_record->nested_scope == scope)) {
+                && *scope_callable_record->nested_scope == scope);
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 any_of loops over
+            // every process and every declaration.
+            const bool old_hosts_code = std::ranges::any_of(
+                scope_design.vhdl_hir.processes(),
+                [&](const auto& process) { return process.scope == scope; })
+                || std::ranges::any_of(
+                    scope_design.vhdl_hir.declarations(),
+                    [&](const semantic::vhdl::Declaration& candidate) {
+                        return candidate.callable && candidate.nested_scope
+                            && *candidate.nested_scope == scope;
+                    });
+            if (old_hosts_code != scope_hosts_code) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "lowerer_hir_vhdl_special.cpp:"
+                    "hir_vhdl_design_level_declaration: scope hosts a process "
+                    "or callable");
+            }
+        }
+        if (scope_hosts_code) {
             return false;
         }
         const auto& parent = scopes[scope.value()].parent;
@@ -4477,6 +4532,31 @@ Lowerer::lower_hir_vhdl_reflection_expression(
             const auto& model = specialized_hir_unit_->design().semantics;
             for (std::size_t depth { };
                 depth <= model.scopes().size(); ++depth) {
+                std::optional<semantic::DeclarationId> shadow_old_match;
+                if (semantic::detail::verify_lookup_shadow()) {
+                    // BD2 E2 shadow (verify only): the 2ca63ec8 loop over
+                    // every model declaration; the first one the rule below
+                    // accepts in this scope.
+                    for (const auto& old_candidate : model.declarations()) {
+                        if (old_candidate.scope != scope
+                            || !equal_ignoring_ascii_case(
+                                old_candidate.name, operand->vhdl->text)) {
+                            continue;
+                        }
+                        const auto old_record
+                            = specialized_hir_unit_->find_declaration(
+                                old_candidate.id);
+                        if (old_record && old_record->vhdl != nullptr
+                            && (old_record->vhdl->form
+                                    == semantic::vhdl::DeclarationForm::type
+                                || old_record->vhdl->form
+                                    == semantic::vhdl::DeclarationForm::
+                                        subtype)) {
+                            shadow_old_match = old_candidate.id;
+                            break;
+                        }
+                    }
+                }
                 // BD2 E1 R2c: the model declarations whose name equals the
                 // text ignoring ASCII case (hub, model order); the old
                 // model-side predicate (scope, name compare, specialized
@@ -4508,11 +4588,33 @@ Lowerer::lower_hir_vhdl_reflection_expression(
                         break;
                     }
                 }
+                if (semantic::detail::verify_lookup_shadow()
+                    && declaration_id != shadow_old_match) {
+                    semantic::detail::lookup_shadow_mismatch(
+                        "lowerer_hir_vhdl_special.cpp:"
+                        "lower_hir_vhdl_reflection_expression: model "
+                        "declaration by name");
+                }
                 if (declaration_id) {
                     break;
                 }
                 // BD2 E1 R2: scope ids are dense.
                 const auto* found = semantic::find_by_id(model.scopes(), scope);
+                if (semantic::detail::verify_lookup_shadow()) {
+                    // BD2 E2 shadow (verify only): the 2ca63ec8 find over the
+                    // scope table by id.
+                    const auto old_scope = std::ranges::find(
+                        model.scopes(), scope, &semantic::Scope::id);
+                    const auto* const old_found
+                        = old_scope != model.scopes().end() ? &*old_scope
+                                                            : nullptr;
+                    if (old_found != found) {
+                        semantic::detail::lookup_shadow_mismatch(
+                            "lowerer_hir_vhdl_special.cpp:"
+                            "lower_hir_vhdl_reflection_expression: scope by "
+                            "id");
+                    }
+                }
                 if (found == nullptr || !found->parent) {
                     break;
                 }

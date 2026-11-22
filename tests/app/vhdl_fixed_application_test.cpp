@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
+#include "fsim/semantic/vhdl_native_identity.hpp"
+#include "fsim/support/vhdl_identifier.hpp"
+#include "fsim/support/vhdl_standard_package_form.hpp"
 #include "fsim/app/application.hpp"
 #include "fsim/app/built_project.hpp"
 #include "fsim/semantic/vhdl_hir.hpp"
@@ -90,27 +93,20 @@ void verify_projection(const fsim::project::Config& config) {
   assert(!diagnostics.has_error());
   assert(checked->source_count == 1);
   assert(checked->hdl_sources.size() == 1);
-  // STD_LOGIC_1164, NUMERIC_STD and MATH_REAL (declaration and body each)
-  // come from the precompiled standard library (owner 11-19, gate BD D2),
-  // not from projected sources.
-  assert(checked->standard_sources.size() == 4);
+  // Every IEEE package the design needs (STD_LOGIC_1164, NUMERIC_STD,
+  // MATH_REAL and the fixed/float packages) comes from the precompiled
+  // standard library of the edition (gate BD2 E2), not from projected
+  // sources.
+  assert(checked->standard_sources.empty());
   for (const std::string_view package :
-       {"ieee.std_logic_1164", "ieee.numeric_std", "ieee.math_real"}) {
+       {"ieee.std_logic_1164", "ieee.numeric_std", "ieee.math_real",
+        "ieee.fixed_float_types", "ieee.fixed_generic_pkg",
+        "ieee.fixed_pkg"}) {
     assert(std::ranges::any_of(
         checked->precompiled_vhdl_package_dependencies,
         [&](const fsim::library::VhdlPackageDependency& dependency) {
           return dependency.package == package
               && dependency.revision.starts_with("fsim-stdlib:");
-        }));
-  }
-  for (const std::string_view digest : {
-           "76f98d70b4e5e80ee4411f3b669ac44beed112b8ea0d4fb89005a7aedd20ffef",
-           "b5e3731985388b9e396bc7c62949775e7b13241c3b53281262947ef88cb28fad",
-           "bbd601960c294aa0675a91b4576f1fcfff2d612fe911ad8cc51ca2c10b1565cd"}) {
-    assert(std::ranges::any_of(
-        checked->standard_sources,
-        [&](const fsim::app::CheckedSource& source) {
-          return source.content_digest == digest;
         }));
   }
   const auto& hir = checked->vhdl_hir;
@@ -122,12 +118,19 @@ void verify_projection(const fsim::project::Config& config) {
             && unit.primary_name.empty();
       });
   assert(package != hir.units().end());
-  assert(
-      package->standard_package_revision
-      == "ieee-p1076:1076-2019:16a012320947d378611cc7457f64ed76cb52bac4");
-  assert(std::ranges::find(
-             package->standard_package_declarations, "ufixed")
-         != package->standard_package_declarations.end());
+  assert(package->standard_package_revision.starts_with("fsim-stdlib:"));
+  assert(package->standard_package_form
+         == fsim::support::VhdlStandardPackageForm::artifact);
+  // fixed_pkg is the IEEE instance of FIXED_GENERIC_PKG (G.4): its declarations are the
+  // template's, native-stamped (gate BD2 E2).
+  for (const std::string_view name : {"ufixed", "to_sfixed"}) {
+    assert(std::ranges::any_of(package->declarations, [&](const auto id) {
+      const auto* declaration = hir.find_declaration(id);
+      return declaration != nullptr
+          && fsim::support::ascii_lower(declaration->name) == name
+          && fsim::semantic::vhdl_native_of(*declaration) != nullptr;
+    }));
+  }
   const auto entity = std::ranges::find_if(
       hir.units(),
       [](const fsim::semantic::vhdl::Unit& unit) {
@@ -205,8 +208,8 @@ architecture rtl of fixed_app is
 begin
   u <= to_ufixed(3, 3, -4);
   s <= to_sfixed(-2, 3, -4);
-  add_u <= u + to_ufixed(1, 3, -4);
-  sub_u <= u - to_ufixed(1, 3, -4);
+  add_u <= resize(u + to_ufixed(1, 3, -4), add_u'high, add_u'low);
+  sub_u <= resize(u - to_ufixed(1, 3, -4), sub_u'high, sub_u'low);
   saturated_u <= to_ufixed(20, 3, -4);
   saturated_s <= to_sfixed(10, 3, -4);
   round_source <= "000110";
@@ -217,7 +220,8 @@ begin
   wide129 <= to_sfixed(-2, 64, -64);
   resized257 <= resize(wide65, 128, -128);
   wide521 <= to_ufixed(1, 260, -260);
-  sum521 <= wide521 + to_ufixed(1, 260, -260);
+  sum521 <= resize(wide521 + to_ufixed(1, 260, -260), sum521'high,
+    sum521'low);
 end architecture;
 )";
     assert(output.good());

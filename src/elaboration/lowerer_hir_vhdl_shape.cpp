@@ -1342,7 +1342,7 @@ std::optional<Lowerer::HirVhdlShape> Lowerer::compute_hir_vhdl_shape(
     // An IEEE fixed-point operation or conversion has the index range its
     // package defines for the result (IEEE 1076-2019 G.4).
     if ((!result || (result->ranges.size() == 1U && !result->ranges.front()))
-        && (source.kind == Kind::binary
+        && (source.kind == Kind::binary || source.kind == Kind::unary
             || (source.kind == Kind::call
                 && ((declared_subtype
                         && hir_vhdl_fixed_subtype(

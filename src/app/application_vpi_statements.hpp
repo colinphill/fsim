@@ -8,6 +8,7 @@
 #include "sv_vpi_user.h"
 #include "fsim/runtime/vpi_abi.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -827,7 +828,20 @@ private:
         std::uint32_t id) const noexcept
     {
         const auto found = units_by_id_.find(id);
-        return found == units_by_id_.end() ? nullptr : found->second;
+        const auto* const unit
+            = found == units_by_id_.end() ? nullptr : found->second;
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 find by id.
+            const auto old_unit = std::ranges::find(hir_.units(),
+                semantic::UnitId::from_index(id), &semantic::sv::Unit::id);
+            if ((old_unit == hir_.units().end() ? nullptr : &*old_unit)
+                != unit) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "application_vpi_statements.hpp:unit_by_id: HIR unit by "
+                    "id");
+            }
+        }
+        return unit;
     }
     std::vector<Node> nodes_;
     // The operands of each instance array's connection list.

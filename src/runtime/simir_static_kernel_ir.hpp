@@ -16,6 +16,8 @@
 #include <new>
 #include <optional>
 #include <string>
+#include <tuple>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -353,11 +355,113 @@ enum class KOp : std::uint8_t {
     /// kernel's sampled-state snapshot unit (StaticKernel::SampledState) holds
     /// it; it reads no register.
     sampled_snapshot,
+    // E2 K1: dedicated instructions of operations that ran through the
+    // generic bridge or kept their process hosted. x is the SimIR operation
+    // of the member and y its register base (relocated like a generic
+    // instruction's); the operation's registers are read from, and its
+    // result written to, the register file. Generated code calls the
+    // instruction's own helper (fsim_sk_vital_delay, fsim_sk_vital_check,
+    // fsim_sk_vital_memory, fsim_sk_host_attribute).
+    /// A VitalDelay call (VitalSignalDelay, VitalWireDelay, VitalPathDelay
+    /// or a concurrent primitive of IEEE 1076.4-2000 13.4): the shared core
+    /// (step_vital_delay, step_vital_primitive) schedules the output's
+    /// projected waveform (projected_write) and reports its messages.
+    vital_delay,
+    /// A VitalTimingCheck call (the VITAL_Timing checks): the shared core
+    /// (step_vital_timing_check) writes the violation flag to its destination,
+    /// toggles the trigger signal and reports the violation.
+    vital_check,
+    /// A VitalDeclareMemory (VitalMemoryDeclare): the memory, its load file
+    /// read, and its handle in the destination register.
+    vital_memory,
+    /// 'EVENT, 'ACTIVE, 'LAST_VALUE, 'LAST_EVENT or 'LAST_ACTIVE of a host
+    /// signal without a kernel history record (IEEE 1076-2019 16.2.4) from
+    /// the host's history into the destination register.
+    host_attribute,
+    // E2 K2: TEXTIO and file operations and computed reports as kernel
+    // instructions of their own (no generic bridge).
+    /// A file operation (IEEE 1800-2023 21.3; IEEE 1076-2019 5.5.2, 16.4):
+    /// FileOp `sub` of SimIR operation x of the member (its static fields:
+    /// path and mode registers, conversions, texts), whose registers are at
+    /// base y of the register file. The bytecode tier and generated code
+    /// call the operation's own helper (`fsim_sk_file_<name>`, file_op_names;
+    /// StaticKernel::execute_file_operation), which runs the reference's
+    /// run_file on the operation's registers (one implementation) and
+    /// stores every register it wrote back (operation_written_registers_of).
+    file,
+    /// A report statement or assertion message (IEEE 1076-2019 10.8, 10.9;
+    /// a SystemVerilog severity message, IEEE 1800-2023 20.10): SimIR
+    /// operation x of the member, registers at base y. sub
+    /// string_report_computed: a StringReport (the severity register and the
+    /// message string register are the operation's); string_report_constant:
+    /// a Report (its message and severity are the operation's). Helper
+    /// `fsim_sk_string_report` (StaticKernel::execute_string_report).
+    string_report,
 };
 
-/// Number of kernel instruction kinds (KOp values 0 .. sampled_snapshot).
+/// KOp::string_report sub (E2 K2).
+inline constexpr std::uint8_t string_report_computed = 0U;
+inline constexpr std::uint8_t string_report_constant = 1U;
+
+/// Number of kernel instruction kinds (KOp values 0 .. string_report).
 inline constexpr std::size_t kernel_op_count
-    = static_cast<std::size_t>(KOp::sampled_snapshot) + 1U;
+    = static_cast<std::size_t>(KOp::string_report) + 1U;
+
+// E2 K2
+/// KOp::file operations (KInst::sub), in the order of FileOperationTypes.
+enum class FileOp : std::uint8_t {
+    open,
+    close,
+    write_literal,
+    write_formatted,
+    write_string,
+    flush,
+    end_of_file,
+    read_line,
+    error_status,
+    scan,
+    position,
+    binary_read,
+};
+
+/// The SimIR operation of each FileOp (FileOp value = tuple index).
+using FileOperationTypes = std::tuple<FileOpen, FileClose, FileWriteLiteral,
+    FileWriteFormatted, FileWriteString, FileFlush, FileEndOfFile, FileReadLine,
+    FileErrorStatus, FileScan, FilePosition, FileBinaryRead>;
+
+inline constexpr std::size_t file_op_count = std::tuple_size_v<FileOperationTypes>;
+
+/// Helper names of the FileOp values (`fsim_sk_file_<name>`).
+inline constexpr std::array<const char*, file_op_count> file_op_names { "open", "close",
+    "write_literal", "write_formatted", "write_string", "flush", "end_of_file",
+    "read_line", "error_status", "scan", "position", "binary_read" };
+
+namespace file_op_detail {
+template <typename T, std::size_t I = 0U>
+constexpr std::size_t index_of() noexcept
+{
+    if constexpr (I == file_op_count) {
+        return file_op_count;
+    } else if constexpr (std::is_same_v<T, std::tuple_element_t<I, FileOperationTypes>>) {
+        return I;
+    } else {
+        return index_of<T, I + 1U>();
+    }
+}
+} // namespace file_op_detail
+
+/// Whether T is one of the file operations KOp::file carries out.
+template <typename T>
+inline constexpr bool kernel_file_operation
+    = file_op_detail::index_of<T>() < file_op_count;
+
+/// The FileOp of file operation T (kernel_file_operation<T>).
+template <typename T>
+[[nodiscard]] constexpr FileOp file_op_of() noexcept
+{
+    static_assert(kernel_file_operation<T>);
+    return static_cast<FileOp>(file_op_detail::index_of<T>());
+}
 
 /// KOp::coverage sub bits: a toggle (else a hit), counters in bindings,
 /// and a toggle of chunked wide registers (x and y their storage).
@@ -996,6 +1100,13 @@ inline constexpr std::uint32_t wide_alu_masks = 1U;
 inline constexpr std::uint32_t wide_alu_wide = 1U << 4U;
 inline constexpr std::uint32_t wide_alu_logic9 = 1U << 8U;
 
+/// KInst::aux of a KOp::reduce (and of the Reduction it came from): the
+/// nine-valued std_logic_1164 reduction (kernel_word::reduce9) of a Logic9
+/// register into a Logic9 register. The result's 'U' mask is defined, so the
+/// destination is tracked. A wide reduction carries it as the Logic9 kind of
+/// operand slots 0 and 1 (wide_alu_logic9).
+inline constexpr std::uint32_t reduce_nine_valued = 1U;
+
 /// Chunks of a wide register of `width` bits.
 [[nodiscard]] constexpr std::uint32_t wide_chunks(const std::uint32_t width) noexcept
 {
@@ -1055,6 +1166,17 @@ struct KInst {
     std::uint64_t imm_a { };
     std::uint64_t imm_b { };
 };
+
+/// A KOp::wide_alu reduce that is the nine-valued reduction: and, or or xor
+/// (not a count) of a Logic9 operand into a Logic9 result.
+[[nodiscard]] inline bool wide_reduce_nine_valued(const KInst& inst) noexcept
+{
+    return static_cast<WideFamily>(inst.offset) == WideFamily::reduce
+        && (inst.sub & kernel_word::reduce_count) == 0U
+        && kernel_word::reduces_nine_valued(static_cast<ReductionOperator>(inst.sub))
+        && (inst.aux & (wide_alu_logic9 | (wide_alu_logic9 << 1U)))
+            == (wide_alu_logic9 | (wide_alu_logic9 << 1U));
+}
 
 /// KOp::str format reading the narrow register x (a wide one is chunked
 /// storage, which no use list names).

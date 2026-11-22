@@ -227,6 +227,7 @@ std::optional<semantic::DeclarationId> alias_target_declaration(
     // The native-identity index holds exactly the stamped declarations, in
     // table order; the old predicate (a type declaration) still decides.
     const auto& design = unit.design();
+    const semantic::vhdl::Declaration* chosen = nullptr;
     for (const auto id : semantic::vhdl_native_declarations(design,
              semantic::VhdlNativePackage::ieee_std_logic_1164,
              semantic::VhdlNativeName::std_ulogic)) {
@@ -235,10 +236,29 @@ std::optional<semantic::DeclarationId> alias_target_declaration(
             && semantic::vhdl_native_is(*declaration,
                 semantic::VhdlNativePackage::ieee_std_logic_1164,
                 semantic::VhdlNativeName::std_ulogic)) {
-            return declaration;
+            chosen = declaration;
+            break;
         }
     }
-    return nullptr;
+    if (semantic::detail::verify_lookup_shadow()) {
+        // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
+        const semantic::vhdl::Declaration* old_chosen = nullptr;
+        for (const auto& declaration : design.vhdl_hir.declarations()) {
+            if (declaration.declared_type
+                && semantic::vhdl_native_is(declaration,
+                    semantic::VhdlNativePackage::ieee_std_logic_1164,
+                    semantic::VhdlNativeName::std_ulogic)) {
+                old_chosen = &declaration;
+                break;
+            }
+        }
+        if (old_chosen != chosen) {
+            semantic::detail::lookup_shadow_mismatch(
+                "lowerer_hir_capability.cpp:native_std_ulogic: native "
+                "STD_ULOGIC declaration");
+        }
+    }
+    return chosen;
 }
 
 // The classes (positions in table order) whose declaration identity
@@ -248,7 +268,27 @@ std::optional<semantic::DeclarationId> alias_target_declaration(
 {
     const auto positions
         = design.systemverilog_classes_with_declaration_identity(identity);
-    return { positions.begin(), positions.end() };
+    std::vector<std::uint32_t> result { positions.begin(), positions.end() };
+    if (semantic::detail::verify_lookup_shadow()) {
+        // BD2 E2 shadow (verify only): the 2ca63ec8 loops over the classes
+        // (the identity test of both former callers, table order).
+        std::vector<std::uint32_t> old_positions;
+        const auto& classes = design.systemverilog_hir.classes();
+        for (std::size_t position { }; position < classes.size();
+            ++position) {
+            if (semantic::sv::class_declaration_identity(classes[position])
+                == identity) {
+                old_positions.push_back(static_cast<std::uint32_t>(position));
+            }
+        }
+        if (old_positions != result) {
+            semantic::detail::lookup_shadow_mismatch(
+                "lowerer_hir_capability.cpp:"
+                "classes_with_declaration_identity: classes by declaration "
+                "identity");
+        }
+    }
+    return result;
 }
 
 // The first non-forward class (table order) with this declaration identity.
@@ -257,13 +297,30 @@ first_class_with_declaration_identity(
     const semantic::CompiledDesign& design, const std::string_view identity)
 {
     const auto& classes = design.systemverilog_hir.classes();
+    const semantic::sv::ClassDeclaration* chosen = nullptr;
     for (const auto position :
         classes_with_declaration_identity(design, identity)) {
         if (!classes[position].forward_declaration) {
-            return &classes[position];
+            chosen = &classes[position];
+            break;
         }
     }
-    return nullptr;
+    if (semantic::detail::verify_lookup_shadow()) {
+        // BD2 E2 shadow (verify only): the 2ca63ec8 find_if.
+        const auto old_found = std::ranges::find_if(classes,
+            [&](const semantic::sv::ClassDeclaration& candidate) {
+                return !candidate.forward_declaration
+                    && semantic::sv::class_declaration_identity(candidate)
+                    == identity;
+            });
+        if ((old_found == classes.end() ? nullptr : &*old_found) != chosen) {
+            semantic::detail::lookup_shadow_mismatch(
+                "lowerer_hir_capability.cpp:"
+                "first_class_with_declaration_identity: first non-forward "
+                "class by declaration identity");
+        }
+    }
+    return chosen;
 }
 
 // A streaming concatenation `{<< ...}` or `{>> ...}` (IEEE 1800-2023 11.4.14).
@@ -371,6 +428,23 @@ first_class_with_declaration_identity(
                         [&](const semantic::ProcessId process) {
                             const auto* found = specialization.design()
                                 .systemverilog_hir.find_process(process);
+                            if (semantic::detail::verify_lookup_shadow()) {
+                                // BD2 E2 shadow (verify only): the
+                                // 2ca63ec8 find by id.
+                                const auto& processes = specialization.design()
+                                    .systemverilog_hir.processes();
+                                const auto old_found = std::ranges::find(
+                                    processes, process,
+                                    &semantic::sv::Process::id);
+                                if ((old_found == processes.end()
+                                        ? nullptr
+                                        : &*old_found)
+                                    != found) {
+                                    semantic::detail::lookup_shadow_mismatch(
+                                        "lowerer_hir_capability.cpp:"
+                                        "generate iterator: process by id");
+                                }
+                            }
                             return found != nullptr
                                 && scope_within(use_scope, found->scope);
                         }))) {
@@ -1040,6 +1114,26 @@ first_class_with_declaration_identity(
             || vhdl_relational_operator(operation);
     }
 
+    // Whether the declaration `native` is of STD_LOGIC_SIGNED (true) or
+    // STD_LOGIC_UNSIGNED (false), which interpret their STD_LOGIC_VECTOR
+    // operands by the package; none for any other callee.
+    std::optional<bool> vhdl_synopsys_vector_signedness(
+        const semantic::VhdlNativeIntrinsic* native) noexcept
+    {
+        if (native == nullptr) {
+            return std::nullopt;
+        }
+        if (native->package_id
+            == semantic::VhdlNativePackage::ieee_std_logic_signed) {
+            return true;
+        }
+        if (native->package_id
+            == semantic::VhdlNativePackage::ieee_std_logic_unsigned) {
+            return false;
+        }
+        return std::nullopt;
+    }
+
     bool supported_binary_operator(
         const frontend::Language language,
         const std::string_view operation,
@@ -1652,6 +1746,7 @@ void Lowerer::set_specialized_hir_unit(
     clear_hir_vhdl_subtype_name_cache();
     clear_hir_pure_integral_attempt_cache();
     clear_hir_vhdl_callable_cache();
+    clear_hir_vital_native_cache();
     unit_callable_body_scope_.clear();
     specialized_hir_unit_ = unit;
     vhdl_standard_ = frontend::VhdlStandard::Vhdl2008;
@@ -1800,6 +1895,28 @@ std::string Lowerer::hir_interface_instance_path(
                 "FSIM_VERIFY_LOOKUP_INDEXES: two design-element instances "
                 "share one interface handle\n");
             std::abort();
+        }
+    }
+    if (semantic::detail::verify_lookup_shadow()) {
+        // BD2 E2 shadow (verify only): the 2ca63ec8 loop over the whole
+        // handle table; its "first" is table-order dependent, so the count
+        // of design-element candidates must be at most one and equal the
+        // indexed choice.
+        std::size_t old_candidates { };
+        const std::string* old_chosen = nullptr;
+        for (const auto& [candidate, value] :
+            *systemverilog_interface_handles_) {
+            if (value == handle->second
+                && systemverilog_design_element_instances_->contains(
+                    candidate)) {
+                ++old_candidates;
+                old_chosen = &candidate;
+            }
+        }
+        if (old_candidates > 1U || old_chosen != chosen) {
+            semantic::detail::lookup_shadow_mismatch(
+                "lowerer_hir_capability.cpp:hir_interface_instance_path: "
+                "design-element instance of an interface handle");
         }
     }
     if (chosen != nullptr) {
@@ -2002,6 +2119,7 @@ Lowerer::HirUnitSwap::HirUnitSwap(
     lowerer_.clear_hir_vhdl_subtype_name_cache();
     lowerer_.clear_hir_pure_integral_attempt_cache();
     lowerer_.clear_hir_vhdl_callable_cache();
+    lowerer_.clear_hir_vital_native_cache();
     lowerer_.specialized_hir_unit_ = unit;
 }
 
@@ -2015,6 +2133,7 @@ Lowerer::HirUnitSwap::~HirUnitSwap()
     lowerer_.clear_hir_vhdl_subtype_name_cache();
     lowerer_.clear_hir_pure_integral_attempt_cache();
     lowerer_.clear_hir_vhdl_callable_cache();
+    lowerer_.clear_hir_vital_native_cache();
     lowerer_.specialized_hir_unit_ = saved_;
 }
 
@@ -4186,6 +4305,15 @@ std::optional<Lowerer::HirPackedRange> Lowerer::hir_expression_direct_range(
     if (!width || *width == 0U) {
         return std::nullopt;
     }
+    // A VITAL function with an unconstrained result (VitalDECODER): the
+    // index range of the value its body returns (IEEE 1076.4-2000 13.4).
+    if (expression->vhdl != nullptr
+        && expression->vhdl->kind == semantic::vhdl::ExpressionKind::call) {
+        if (const auto vital_range
+            = hir_vhdl_vital_result_range(*expression->vhdl, *width)) {
+            return vital_range;
+        }
+    }
     if (expression->vhdl != nullptr
         && expression->vhdl->builtin_operator
             != semantic::vhdl::BuiltinOperatorIdentity::none) {
@@ -5925,6 +6053,9 @@ bool Lowerer::hir_expression_signed(
         if (const auto profile = hir_vhdl_fixed_function_profile(candidate)) {
             return profile->signed_value;
         }
+        if (const auto profile = hir_vhdl_synopsys_misc_profile(candidate)) {
+            return profile->signed_value;
+        }
         if (const auto standard = hir_vhdl_standard_function_profile(
                 candidate)) {
             return standard->signed_value;
@@ -6144,28 +6275,14 @@ bool Lowerer::hir_expression_signed(
                 return source.type && hir_systemverilog_type_signed(
                     *source.type, source.scope);
             }
+            // A STD_LOGIC_VECTOR object has no signedness of its own: the
+            // STD_LOGIC_SIGNED and STD_LOGIC_UNSIGNED operators and
+            // functions interpret it by their package (IEEE 1076-2019
+            // 12.5), which the call or operator expression decides.
             const auto subtype = declaration->vhdl->subtype
                 ? hir_effective_vhdl_subtype(
                       *declaration->vhdl->subtype)
                 : std::nullopt;
-            if (subtype) {
-                // IEEE.STD_LOGIC_1164.STD_LOGIC_VECTOR (native identity)
-                // under the Synopsys STD_LOGIC_SIGNED context.
-                const auto* native = subtype->type_mark.resolved()
-                    ? semantic::vhdl_native_type_of(
-                          *specialized_hir_unit_, subtype->type_mark.target)
-                    : nullptr;
-                const auto numeric_context
-                    = hir_vhdl_synopsys_numeric_context(
-                        expression->vhdl->scope);
-                if (native != nullptr
-                    && semantic::vhdl_native_provided_type(*native)
-                        == semantic::vhdl::ProvidedType::std_logic_vector
-                    && numeric_context.signed_visible
-                    && !numeric_context.unsigned_visible) {
-                    return true;
-                }
-            }
             return subtype
                 && (subtype->signed_value
                     || subtype->domain
@@ -6239,6 +6356,15 @@ bool Lowerer::hir_expression_signed(
         if ((source.kind == Kind::unary || source.kind == Kind::update)
             && source.operands.size() == 1U) {
             return self(self, source.operands.front());
+        }
+        if (source.kind == Kind::binary || source.kind == Kind::unary) {
+            // An operator STD_LOGIC_SIGNED or STD_LOGIC_UNSIGNED declares
+            // returns a STD_LOGIC_VECTOR (or BOOLEAN) its package
+            // interprets as signed or unsigned.
+            if (const auto signedness = vhdl_synopsys_vector_signedness(
+                    hir_vhdl_native_callee(candidate))) {
+                return *signedness && !vhdl_comparison_operator(source.text);
+            }
         }
         if (source.kind == Kind::binary) {
             return binary_signed(source.text, source.operands, true);
@@ -6805,6 +6931,37 @@ Lowerer::hir_vhdl_loop_parameter_enumeration(
     // bound even though it has no selected declaration yet. Resolve it only
     // from the exact candidate declarations visible at that occurrence and
     // the common nominal enum of both endpoints.
+    if (semantic::detail::verify_lookup_shadow() && declared_loop == nullptr) {
+        // BD2 E2 shadow (verify only): the 2ca63ec8 loop's candidate
+        // statements (those it did not skip), against the indexed ones.
+        std::vector<std::size_t> old_positions;
+        const auto& old_statements = unit.design().vhdl_hir.statements();
+        for (std::size_t position { }; position < old_statements.size();
+            ++position) {
+            const auto& candidate = old_statements[position];
+            if (candidate.loop_initial && candidate.loop_limit
+                && (*candidate.loop_initial == value
+                    || *candidate.loop_limit == value)) {
+                old_positions.push_back(position);
+            }
+        }
+        std::vector<std::size_t> new_positions;
+        for (const auto loop_position :
+            unit.design().vhdl_loops_with_bound(value)) {
+            const auto& candidate = old_statements[loop_position];
+            if (candidate.loop_initial && candidate.loop_limit
+                && (*candidate.loop_initial == value
+                    || *candidate.loop_limit == value)) {
+                new_positions.push_back(loop_position);
+            }
+        }
+        if (old_positions != new_positions) {
+            semantic::detail::lookup_shadow_mismatch(
+                "lowerer_hir_capability.cpp:"
+                "hir_vhdl_loop_parameter_enumeration: loops bounded by an "
+                "expression");
+        }
+    }
     // Every statement bounded by `value` (table order): the loop continues
     // past statements whose endpoints are not both typed.
     for (const auto loop_position :
@@ -7003,43 +7160,6 @@ std::optional<std::string> Lowerer::hir_vhdl_array_type_family(
         default: break;
         }
     }
-    // The vector families of the compiler-provided IEEE packages: each
-    // package's array type and the subtypes it declares of it (IEEE
-    // 1076-2008 16.7, 16.8.5.1; fixed- and floating-point, G.3, G.4).
-    struct ProvidedFamily {
-        std::string_view family;
-        std::string_view package;
-        std::string_view member;
-    };
-    // The 1164, NUMERIC_STD and NUMERIC_BIT vector types are native
-    // declarations (family_of_native); only these projected packages are
-    // identified by package and member.
-    static constexpr std::array<ProvidedFamily, 24> provided_families { {
-        { "sfixed", "fixed_pkg", "sfixed" },
-        { "sfixed", "fixed_pkg", "unresolved_sfixed" },
-        { "sfixed", "fixed_pkg", "u_sfixed" },
-        { "sfixed", "fixed_generic_pkg", "sfixed" },
-        { "sfixed", "fixed_generic_pkg", "unresolved_sfixed" },
-        { "sfixed", "fixed_generic_pkg", "u_sfixed" },
-        { "ufixed", "fixed_pkg", "ufixed" },
-        { "ufixed", "fixed_pkg", "unresolved_ufixed" },
-        { "ufixed", "fixed_pkg", "u_ufixed" },
-        { "ufixed", "fixed_generic_pkg", "ufixed" },
-        { "ufixed", "fixed_generic_pkg", "unresolved_ufixed" },
-        { "ufixed", "fixed_generic_pkg", "u_ufixed" },
-        { "float", "float_pkg", "float" },
-        { "float", "float_pkg", "unresolved_float" },
-        { "float", "float_pkg", "u_float" },
-        { "float", "float_pkg", "float32" },
-        { "float", "float_pkg", "float64" },
-        { "float", "float_pkg", "float128" },
-        { "float", "float_generic_pkg", "float" },
-        { "float", "float_generic_pkg", "unresolved_float" },
-        { "float", "float_generic_pkg", "u_float" },
-        { "float", "float_generic_pkg", "float32" },
-        { "float", "float_generic_pkg", "float64" },
-        { "float", "float_generic_pkg", "float128" },
-    } };
     // The family of a type mark without a retained declaration: the type
     // of a compiler-provided package it denotes where it is written (12.3,
     // 12.4).
@@ -7083,13 +7203,6 @@ std::optional<std::string> Lowerer::hir_vhdl_array_type_family(
             = standard_family_for_identity(identity.builtin_type)) {
             return family;
         }
-        // Projected fixed/float packages: no compile-time analysis (BD2 V4).
-        for (const auto& provided : provided_families) {
-            if (resolver.vhdl_denotes_provided_package_member(spelling,
-                    "ieee", provided.package, provided.member, scope)) {
-                return std::string { provided.family };
-            }
-        }
         return std::nullopt;
     };
     // The family of a retained array type declared by one of those
@@ -7108,9 +7221,17 @@ std::optional<std::string> Lowerer::hir_vhdl_array_type_family(
             return family_tag(Provided::std_ulogic_vector);
         case Provided::numeric_std_unsigned:
         case Provided::numeric_bit_unsigned:
+        case Provided::std_logic_arith_unsigned:
         case Provided::numeric_std_signed:
         case Provided::numeric_bit_signed:
+        case Provided::std_logic_arith_signed:
             return family_tag(provided);
+        // The fixed- and floating-point types are declared by the instances
+        // of the generic packages (IEEE 1076-2019 G.3, G.4): the family of
+        // a type is the template's, whatever instance declares it.
+        case Provided::sfixed: return std::string { "sfixed" };
+        case Provided::ufixed: return std::string { "ufixed" };
+        case Provided::ieee_float: return std::string { "float" };
         default: return std::nullopt;
         }
     };
@@ -7125,14 +7246,6 @@ std::optional<std::string> Lowerer::hir_vhdl_array_type_family(
         }
         if (const auto native = family_of_native(*declaration->vhdl)) {
             return native;
-        }
-        // Projected fixed/float packages: no compile-time analysis (BD2 V4).
-        for (const auto& provided : provided_families) {
-            if (same_hir_identifier(definition.name, provided.member, true)
-                && specialized_hir_unit_->design().vhdl_scope_in_package(
-                    declaration->vhdl->scope, "ieee", provided.package)) {
-                return std::string { provided.family };
-            }
         }
         return std::nullopt;
     };
@@ -8253,6 +8366,17 @@ Lowerer::hir_hierarchical_virtual_interface(const std::string_view path) const
         return std::nullopt;
     }
     const auto* const unit = unit_view->systemverilog;
+    if (semantic::detail::verify_lookup_shadow()) {
+        // BD2 E2 shadow (verify only): the 2ca63ec8 find by id.
+        const auto old_unit = std::ranges::find(
+            hir.units(), *owner->source_unit, &semantic::sv::Unit::id);
+        if ((old_unit == hir.units().end() ? nullptr : &*old_unit) != unit) {
+            semantic::detail::lookup_shadow_mismatch(
+                "lowerer_hir_capability.cpp:"
+                "hir_hierarchical_virtual_interface: SystemVerilog unit by "
+                "id");
+        }
+    }
     for (const auto id : unit->declarations) {
         const auto* candidate = hir.find_declaration(id);
         if (candidate == nullptr
@@ -9152,6 +9276,22 @@ bool Lowerer::hir_resolve_hierarchical_path(const std::string_view name,
                     continue;
                 }
                 const auto unit = design.find_unit(*specialization.source_unit);
+                if (semantic::detail::verify_lookup_shadow()) {
+                    // BD2 E2 shadow (verify only): the 2ca63ec8 find by id.
+                    const auto& old_units = design.systemverilog_hir.units();
+                    const auto old_unit = std::ranges::find(old_units,
+                        *specialization.source_unit, &semantic::sv::Unit::id);
+                    const bool old_match = old_unit != old_units.end()
+                        && old_unit->name == module_name;
+                    const bool new_match = unit && unit->systemverilog != nullptr
+                        && unit->systemverilog->name == module_name;
+                    if (old_match != new_match) {
+                        semantic::detail::lookup_shadow_mismatch(
+                            "lowerer_hir_capability.cpp:"
+                            "hir_resolve_hierarchical_path: unit of a "
+                            "specialization by id");
+                    }
+                }
                 if (unit && unit->systemverilog != nullptr
                     && unit->systemverilog->name == module_name) {
                     found = true;
@@ -9484,8 +9624,27 @@ Lowerer::hir_systemverilog_interface_handle(
     // A modport selection denotes its interface instance (IEEE 1800-2017
     // 25.5, 25.9): `bus.mp` and `buses[1].mp` take the instance's handle.
     const auto modport_name = [&](const std::string_view name) {
-        return specialized_hir_unit_->design().systemverilog_modport_declared(
-            name);
+        const bool declared = specialized_hir_unit_->design()
+                                  .systemverilog_modport_declared(name);
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
+            const bool old_declared = std::ranges::any_of(
+                specialized_hir_unit_->design().systemverilog_hir.units(),
+                [&](const semantic::sv::Unit& unit) {
+                    return unit.kind == semantic::sv::UnitKind::interface
+                        && std::ranges::any_of(
+                            unit.modports,
+                            [&](const semantic::sv::Modport& modport) {
+                                return modport.name == name;
+                            });
+                });
+            if (old_declared != declared) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "lowerer_hir_capability.cpp:"
+                    "hir_systemverilog_interface_handle: modport declared");
+            }
+        }
+        return declared;
     };
     if (source.kind == semantic::sv::ExpressionKind::call
         && source.marker
@@ -9953,6 +10112,19 @@ Lowerer::hir_vhdl_current_process_scope() const
     for (std::size_t depth { }; depth <= scopes.size(); ++depth) {
         // The hub's processes-by-scope index (BD2 E1 R2): equal to the
         // former walk for every process in a valid scope of the model.
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
+            const bool old_any = std::ranges::any_of(
+                design.vhdl_hir.processes(),
+                [scope](const auto& process) {
+                    return process.scope == scope;
+                });
+            if (old_any != !design.vhdl_processes_in_scope(scope).empty()) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "lowerer_hir_capability.cpp:"
+                    "hir_vhdl_current_process_scope: processes in a scope");
+            }
+        }
         if (!design.vhdl_processes_in_scope(scope).empty()) {
             return scope;
         }
@@ -10107,7 +10279,7 @@ Lowerer::hir_runtime_binding(
             return result;
         }
     }
-    const auto callable_formal = [&] {
+    const auto callable_formal_indexed = [&] {
         if (declaration->vhdl != nullptr) {
             const auto owners = hir_vhdl_callables_by_nested_scope(
                 process_scope);
@@ -10139,6 +10311,44 @@ Lowerer::hir_runtime_binding(
                            declaration_id)
                     != owner->systemverilog->callable->formals.end();
             });
+    };
+    const auto callable_formal = [&] {
+        const bool formal = callable_formal_indexed();
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 loop over every
+            // declaration of the model.
+            const bool old_formal = std::ranges::any_of(
+                specialized_hir_unit_->design().semantics.declarations(),
+                [&](const semantic::Declaration& candidate) {
+                    const auto owner = specialized_hir_unit_->find_declaration(
+                        candidate.id);
+                    if (!owner) {
+                        return false;
+                    }
+                    if (owner->systemverilog != nullptr) {
+                        const auto& source = *owner->systemverilog;
+                        return source.nested_scope == process_scope
+                            && source.callable
+                            && std::ranges::find(
+                                   source.callable->formals,
+                                   declaration_id)
+                            != source.callable->formals.end();
+                    }
+                    const auto& source = *owner->vhdl;
+                    return source.nested_scope == process_scope
+                        && source.callable
+                        && std::ranges::find(
+                               source.callable->formals,
+                               declaration_id)
+                        != source.callable->formals.end();
+                });
+            if (old_formal != formal) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "lowerer_hir_capability.cpp:hir_runtime_binding: "
+                    "callable formal by nested scope");
+            }
+        }
+        return formal;
     };
     bool process_variable = false;
     std::optional<SignalId> package_constant;
@@ -13481,6 +13691,27 @@ Lowerer::hir_string_binding(
                            declaration_id)
                     != owner->vhdl->callable->formals.end();
             });
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
+            const bool old_formal = std::ranges::any_of(
+                specialized_hir_unit_->design().semantics.declarations(),
+                [&](const semantic::Declaration& candidate) {
+                    const auto owner = specialized_hir_unit_->find_declaration(
+                        candidate.id);
+                    return owner && owner->vhdl != nullptr
+                        && owner->vhdl->nested_scope == process_scope
+                        && owner->vhdl->callable
+                        && std::ranges::find(
+                               owner->vhdl->callable->formals,
+                               declaration_id)
+                        != owner->vhdl->callable->formals.end();
+                });
+            if (old_formal != callable_formal) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "lowerer_hir_capability.cpp:hir_string_binding: VHDL "
+                    "callable formal by nested scope");
+            }
+        }
         const auto local = hir_local_string_registers_.contains(
                                declaration_id.value())
             || (source.scope == process_scope
@@ -13587,6 +13818,27 @@ Lowerer::hir_string_binding(
                        declaration_id)
                 != owner->systemverilog->callable->formals.end();
         });
+    if (semantic::detail::verify_lookup_shadow()) {
+        // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
+        const bool old_formal = std::ranges::any_of(
+            specialized_hir_unit_->design().semantics.declarations(),
+            [&](const semantic::Declaration& candidate) {
+                const auto owner = specialized_hir_unit_->find_declaration(
+                    candidate.id);
+                return owner && owner->systemverilog != nullptr
+                    && owner->systemverilog->nested_scope == process_scope
+                    && owner->systemverilog->callable
+                    && std::ranges::find(
+                           owner->systemverilog->callable->formals,
+                           declaration_id)
+                    != owner->systemverilog->callable->formals.end();
+            });
+        if (old_formal != callable_formal) {
+            semantic::detail::lookup_shadow_mismatch(
+                "lowerer_hir_capability.cpp:hir_string_binding: "
+                "SystemVerilog callable formal by nested scope");
+        }
+    }
     // Nested statement scopes retain the callable's declaration-keyed string
     // storage just as packed locals do.
     const auto local = hir_local_string_registers_.contains(
@@ -15566,20 +15818,6 @@ Lowerer::hir_vhdl_attribute_profile(
     const auto* const terminal_definition = terminal_chain.definition;
     auto terminal_qualified_spelling = terminal_spelling;
     terminal_spelling = simple_name_of(terminal_spelling);
-    // The compiler-owned fixed_pkg and float_pkg arrays have an INTEGER
-    // index (IEEE 1076-2008 G.4, G.5).
-    const bool fixed_or_float_array = std::ranges::any_of(
-        std::array { std::string_view { "ufixed" },
-            std::string_view { "sfixed" },
-            std::string_view { "unresolved_ufixed" },
-            std::string_view { "unresolved_sfixed" },
-            std::string_view { "u_ufixed" }, std::string_view { "u_sfixed" },
-            std::string_view { "float" },
-            std::string_view { "unresolved_float" },
-            std::string_view { "u_float" } },
-        [&](const std::string_view name) {
-            return same_hir_identifier(terminal_spelling, name, true);
-        });
     const auto predefined_array = [&] {
         if (terminal_type.valid()) {
             return false;
@@ -15591,11 +15829,9 @@ Lowerer::hir_vhdl_attribute_profile(
             && terminal_builtin
                     <= semantic::vhdl::BuiltinTypeIdentity::
                         std_standard_time_vector;
-        // The 1164 and NUMERIC_STD/BIT arrays are declared types (native
-        // declarations); only the projected fixed and float arrays have
-        // none.
-        const bool ieee_member = fixed_or_float_array;
-        if (!standard_member && !ieee_member) {
+        // The IEEE packages' arrays (1164, NUMERIC_STD, NUMERIC_BIT, the
+        // Synopsys packages, fixed- and floating-point) are declared types.
+        if (!standard_member) {
             return false;
         }
 
@@ -15635,36 +15871,7 @@ Lowerer::hir_vhdl_attribute_profile(
             && vhdl_standard_ < frontend::VhdlStandard::Vhdl2008) {
             return false;
         }
-        if (standard_member) {
-            return true;
-        }
-        if (!ieee_member) {
-            return false;
-        }
-        const auto resolver = hir_resolver();
-        semantic::vhdl::Name type_name;
-        type_name.spelling = std::string { terminal_qualified_spelling };
-        type_name.canonical = type_name.spelling;
-        const auto visible_type = resolver.resolve_vhdl(
-            type_name, terminal_scope,
-            [](const semantic::CompiledDeclarationView& declaration) {
-                if (declaration.vhdl == nullptr) {
-                    return false;
-                }
-                const auto form = declaration.vhdl->form;
-                return form == semantic::vhdl::DeclarationForm::type
-                    || form == semantic::vhdl::DeclarationForm::subtype
-                    || form
-                        == semantic::vhdl::DeclarationForm::generic_type;
-            });
-        if (visible_type.status
-            != semantic::CompiledResolutionStatus::not_found) {
-            return false;
-        }
-        // Only the projected fixed/float arrays reach here (ieee_member):
-        // compiler-projected packages, BD2 V4.
-        return resolver.vhdl_builtin_type_visible(
-            terminal_qualified_spelling, terminal_scope);
+        return true;
     }();
 
     const auto subtype_array = std::ranges::any_of(
@@ -16002,15 +16209,11 @@ Lowerer::hir_vhdl_attribute_profile(
                 = terminal_builtin
                 == semantic::vhdl::BuiltinTypeIdentity::std_standard_string;
             semantic::vhdl::SubtypeIndication subtype;
-            subtype.type_mark.spelling = string_array
-                ? "positive"
-                : fixed_or_float_array ? "integer"
-                : "natural";
+            subtype.type_mark.spelling = string_array ? "positive" : "natural";
             subtype.type_mark.builtin_declaration = true;
             set_vhdl_standard_mark(subtype,
                 string_array ? support::StandardDeclaration::positive
-                : fixed_or_float_array ? support::StandardDeclaration::integer
-                                       : support::StandardDeclaration::natural);
+                             : support::StandardDeclaration::natural);
             subtype.domain = semantic::vhdl::ValueDomain::integer;
             const auto integer_width
                 = frontend::vhdl_predefined_integer_storage_width(
@@ -17016,6 +17219,26 @@ Lowerer::hir_vhdl_attribute_profile(
         std::ranges::sort(hits, [](const auto& a, const auto& b) {
             return a.first < b.first;
         });
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
+            std::vector<semantic::TypeId> old_hits;
+            for (const auto& stored : stored_types) {
+                const auto type = specialized_hir_unit_->find_type(stored.id);
+                if (type && type->vhdl != nullptr
+                    && type->vhdl->declaration == id) {
+                    old_hits.push_back(stored.id);
+                }
+            }
+            bool same = old_hits.size() == hits.size();
+            for (std::size_t at { }; same && at < hits.size(); ++at) {
+                same = old_hits[at] == hits[at].second;
+            }
+            if (!same) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "lowerer_hir_capability.cpp:hir_vhdl_attribute_profile: "
+                    "types declared by a declaration");
+            }
+        }
         for (const auto& hit : hits) {
             add_root(hit.second);
         }
@@ -17849,12 +18072,14 @@ bool Lowerer::is_hir_vhdl_vital_mux2(
             != semantic::vhdl::ExpressionKind::call) {
         return false;
     }
-    auto name = std::string_view { expression->vhdl->text };
-    const auto separator = name.find_last_of('.');
-    if (separator != std::string_view::npos) {
-        name.remove_prefix(separator + 1U);
-    }
-    return same_hir_identifier(name, "vitalmux2", true);
+    // VITALMUX2 of VITAL_Primitives, by the callee's native declaration
+    // (IEEE 1076.4 9.1), never by the name as written.
+    const auto* const native = hir_vhdl_native_callee(expression_id);
+    return native != nullptr
+        && native->kind == semantic::VhdlNativeKind::function
+        && native->package_id
+            == semantic::VhdlNativePackage::ieee_vital_primitives
+        && native->name == semantic::VhdlNativeName::vitalmux2;
 }
 
 std::optional<semantic::vhdl::SubtypeIndication>
@@ -18388,6 +18613,9 @@ std::optional<frontend::ValueDomain> Lowerer::hir_expression_domain(
         return profile->domain;
     }
     if (const auto profile = hir_vhdl_fixed_function_profile(expression_id)) {
+        return profile->domain;
+    }
+    if (const auto profile = hir_vhdl_synopsys_misc_profile(expression_id)) {
         return profile->domain;
     }
     if (const auto standard = hir_vhdl_standard_function_profile(
@@ -20179,9 +20407,24 @@ bool Lowerer::hir_class_body_scope(const semantic::ScopeId scope) const
     // Whether some class is declared in `scope` (its ClassDeclaration::scope):
     // the hub's classes-by-scope index; the per-revision set it replaces held
     // the same scopes.
-    return !specialized_hir_unit_->design()
-                .systemverilog_classes_in_scope(scope)
-                .empty();
+    const bool in_scope = !specialized_hir_unit_->design()
+                               .systemverilog_classes_in_scope(scope)
+                               .empty();
+    if (semantic::detail::verify_lookup_shadow()) {
+        // BD2 E2 shadow (verify only): the 2ca63ec8 per-revision set, built
+        // fresh (the scopes of all class declarations).
+        const bool old_in_scope = std::ranges::any_of(
+            specialized_hir_unit_->design().systemverilog_hir.classes(),
+            [&](const semantic::sv::ClassDeclaration& declaration) {
+                return declaration.scope.value() == scope.value();
+            });
+        if (old_in_scope != in_scope) {
+            semantic::detail::lookup_shadow_mismatch(
+                "lowerer_hir_capability.cpp:hir_class_body_scope: classes "
+                "in a scope");
+        }
+    }
+    return in_scope;
 }
 
 VhdlLoweringIndex& Lowerer::vhdl_lowering_index() const
@@ -22076,6 +22319,17 @@ void Lowerer::push_hir_vhdl_instance_member_frames(
                 ? specialized->vhdl
                 : specialized_hir_unit_->design().vhdl_hir.find_declaration(
                       instance_member->member);
+            if (semantic::detail::verify_lookup_shadow()
+                && !(specialized && specialized->vhdl != nullptr)
+                && declaration
+                    != semantic::find_by_id(
+                        specialized_hir_unit_->design().vhdl_hir.declarations(),
+                        instance_member->member)) {
+                // BD2 E2 shadow (verify only): the 2ca63ec8 find_by_id.
+                semantic::detail::lookup_shadow_mismatch(
+                    "lowerer_hir_capability.cpp:"
+                    "push_hir_vhdl_instance_member_frames: declaration by id");
+            }
             if (declaration != nullptr
                 && declaration->form
                     == semantic::vhdl::DeclarationForm::constant) {
@@ -22741,6 +22995,9 @@ std::optional<std::size_t> Lowerer::compute_hir_expression_width(
         return profile->width;
     }
     if (const auto profile = hir_vhdl_fixed_function_profile(expression_id)) {
+        return profile->width;
+    }
+    if (const auto profile = hir_vhdl_synopsys_misc_profile(expression_id)) {
         return profile->width;
     }
     if (const auto standard = hir_vhdl_standard_function_profile(
@@ -23789,6 +24046,42 @@ std::optional<std::size_t> Lowerer::compute_hir_expression_width(
             if (source.text == "??") {
                 return std::size_t { 1U };
             }
+            // E2 F7: a unary logical operator that is the predefined
+            // reduction of an array operand (IEEE 1076-2008 9.2.2) or
+            // STD_LOGIC_1164's reduction (16.7) is one element, of the
+            // operand's domain (hir_expression_domain), so a Logic9 vector
+            // reduces to one Logic9 element. A user-defined unary operator
+            // keeps its own result width.
+            const auto reduction = [&] {
+                using Operation = semantic::vhdl::PredefinedOperation;
+                switch (source.predefined_operation) {
+                case Operation::logical_and:
+                case Operation::logical_or:
+                case Operation::logical_nand:
+                case Operation::logical_nor:
+                case Operation::logical_xor:
+                case Operation::logical_xnor:
+                    return true;
+                default:
+                    break;
+                }
+                const auto* native = hir_vhdl_native_callee(expression_id);
+                if (native == nullptr
+                    || native->package_id
+                        != semantic::VhdlNativePackage::ieee_std_logic_1164) {
+                    return false;
+                }
+                using Name = semantic::VhdlNativeName;
+                return native->name == Name::op_and
+                    || native->name == Name::op_or
+                    || native->name == Name::op_nand
+                    || native->name == Name::op_nor
+                    || native->name == Name::op_xor
+                    || native->name == Name::op_xnor;
+            }();
+            if (reduction) {
+                return std::size_t { 1U };
+            }
             return hir_expression_width(
                 source.operands.front(), process_scope);
         }
@@ -23821,6 +24114,18 @@ std::optional<std::size_t> Lowerer::compute_hir_expression_width(
             }
             if (vhdl_comparison_operator(source.text)) {
                 return std::optional<std::size_t> { 1U };
+            }
+            // E2 F3: the operators the Synopsys packages declare have the
+            // length their bodies give (std_logic_arith "+", "-" and "*":
+            // the longer operand, one more for an UNSIGNED against a
+            // SIGNED, the sum of the lengths for "*").
+            if (source.text == "+" || source.text == "-"
+                || source.text == "*") {
+                if (const auto shape = hir_vhdl_synopsys_binary_shape(
+                        expression_id, process_scope);
+                    shape && shape->width != 0U) {
+                    return shape->width;
+                }
             }
             // NUMERIC_STD and NUMERIC_BIT arithmetic: "*" of two vectors
             // is L'LENGTH+R'LENGTH long and of a vector and a NATURAL twice
@@ -25448,9 +25753,12 @@ Lowerer::hir_vhdl_standard_function_profile(
     const auto& source = *expression->vhdl;
     using Name = semantic::VhdlNativeName;
     // The callee's native declaration (IEEE 1076-2019 16) selects the
-    // function; the Synopsys and std_logic_misc functions are still
-    // projected stubs and keep their designators.
+    // function: the IEEE packages' and the Synopsys STD_LOGIC_ARITH,
+    // STD_LOGIC_SIGNED, STD_LOGIC_UNSIGNED and STD_LOGIC_MISC functions.
     const auto* const native = hir_vhdl_native_callee(expression_id);
+    if (native == nullptr) {
+        return std::nullopt;
+    }
     if (native != nullptr
         && (native->kind != semantic::VhdlNativeKind::function
             || native->package_id
@@ -25470,19 +25778,6 @@ Lowerer::hir_vhdl_standard_function_profile(
     const auto vector_domain = bit_vector_package
         ? frontend::ValueDomain::Bit2
         : frontend::ValueDomain::Logic9;
-    auto projected_name = std::string_view { source.text };
-    if (const auto separator = projected_name.find_last_of('.');
-        separator != std::string_view::npos) {
-        projected_name.remove_prefix(separator + 1U);
-    }
-    const auto projected_is
-        = [&](const std::initializer_list<std::string_view> names) {
-              return native == nullptr
-                  && std::ranges::any_of(names,
-                      [&](const std::string_view candidate) {
-                          return projected_name == candidate;
-                      });
-          };
     const auto bit_conversion
         = native_is({ Name::to_bit, Name::to_bitvector });
     const auto logic_conversion = native_is({ Name::to_stdulogic,
@@ -25500,19 +25795,37 @@ Lowerer::hir_vhdl_standard_function_profile(
     const auto numeric_find
         = native_is({ Name::find_leftmost, Name::find_rightmost })
         && source.operands.size() == 2U;
-    const auto reduction = projected_is({ "and_reduce", "nand_reduce",
-        "or_reduce", "nor_reduce", "xor_reduce", "xnor_reduce" });
+    // STD_LOGIC_MISC's reductions (its declarations, IEEE 1164 UX01
+    // results).
+    const auto reduction = native->package_id
+            == semantic::VhdlNativePackage::ieee_std_logic_misc
+        && native_is({ Name::and_reduce, Name::nand_reduce, Name::or_reduce,
+            Name::nor_reduce, Name::xor_reduce, Name::xnor_reduce });
+    // The Synopsys packages' functions: those of STD_LOGIC_ARITH, and
+    // CONV_INTEGER, SHL and SHR of STD_LOGIC_SIGNED / STD_LOGIC_UNSIGNED.
+    const auto synopsys_package
+        = native->package_id == semantic::VhdlNativePackage::ieee_std_logic_arith
+        || native->package_id
+            == semantic::VhdlNativePackage::ieee_std_logic_signed
+        || native->package_id
+            == semantic::VhdlNativePackage::ieee_std_logic_unsigned;
+    const auto synopsys_to_integer
+        = synopsys_package && native_is({ Name::conv_integer });
     const auto numeric_to_integer = native_is({ Name::to_integer })
-        || projected_is({ "conv_integer" });
+        || synopsys_to_integer;
     const auto native_resize = native_is(
         { Name::to_signed, Name::to_unsigned, Name::resize });
-    const auto numeric_resize = native_resize
-        || projected_is({ "conv_signed", "conv_unsigned",
-            "conv_std_logic_vector", "ext", "sxt" });
+    const auto synopsys_resize = native->package_id
+            == semantic::VhdlNativePackage::ieee_std_logic_arith
+        && native_is({ Name::conv_signed, Name::conv_unsigned,
+            Name::conv_std_logic_vector, Name::ext, Name::sxt });
+    const auto numeric_resize = native_resize || synopsys_resize;
+    const auto synopsys_shift = synopsys_package
+        && native_is({ Name::shl, Name::shr });
     const auto numeric_shift = native_is({ Name::shift_left,
                                    Name::shift_right, Name::rotate_left,
                                    Name::rotate_right })
-        || projected_is({ "shl", "shr" });
+        || synopsys_shift;
     // NUMERIC_STD's VHDL-2008 MINIMUM and MAXIMUM of two UNSIGNED or SIGNED
     // values (IEEE 1076-2008 G.2); scalar forms are predefined elsewhere.
     const auto numeric_extremum
@@ -25536,10 +25849,8 @@ Lowerer::hir_vhdl_standard_function_profile(
         && !numeric_shift && !numeric_extremum && !psl_query) {
         return std::nullopt;
     }
-    const auto profile_name = native != nullptr ? native->name : Name {};
+    const auto profile_name = native->name;
     const auto finish = [&](HirVhdlStandardFunctionProfile profile) {
-        profile.projected = native == nullptr ? projected_name
-                                              : std::string_view { };
         profile.native = native;
         return profile;
     };
@@ -25553,48 +25864,6 @@ Lowerer::hir_vhdl_standard_function_profile(
             && (support::equal_ignoring_ascii_case(owner->library, "ieee")
                 || support::equal_ignoring_ascii_case(owner->library, "std"));
     };
-    if (native == nullptr) {
-        // A projected Synopsys function: overload resolution cannot tell
-        // it from a user homograph, so the visible declarations decide
-        // (compiler-projected package, BD2 V4).
-        auto resolver = hir_resolver();
-        if (!resolver.vhdl_standard_package_member_visible(
-                *source.referenced_name, source.scope)) {
-            return std::nullopt;
-        }
-        if (!source.referenced_name->selected
-            && std::ranges::any_of(source.referenced_name->overloads,
-                [&](const semantic::DeclarationId id) {
-                    return !standard_declaration(id);
-                })) {
-            if (const auto resolution = resolve_hir_vhdl_function_call(
-                    expression_id, source.scope, 0U);
-                resolution && !standard_declaration(resolution->body)) {
-                return std::nullopt;
-            }
-        }
-        if (source.text.find_first_of(".:") == std::string::npos
-            && source.referenced_name->spelling.find_first_of(".:")
-                == std::string::npos
-            && source.referenced_name->selected) {
-            const auto selected_id = *source.referenced_name->selected;
-            const auto resolution = hir_callable_resolution(selected_id);
-            const auto declaration = resolution
-                ? specialized_hir_unit_->find_declaration(resolution->body)
-                : specialized_hir_unit_->find_declaration(selected_id);
-            if (declaration && declaration->vhdl != nullptr
-                && declaration->vhdl->callable
-                && declaration->vhdl->callable->function
-                && same_hir_identifier(
-                    declaration->vhdl->name, projected_name, true)
-                && !standard_declaration(
-                    resolution ? resolution->body : selected_id)) {
-                // A local homograph was selected; ordinary callable
-                // lowering honors that exact selection.
-                return std::nullopt;
-            }
-        }
-    }
     if ((bit_conversion || logic_conversion || logic_mapping
             || logic_unknown_predicate || reduction)
         && source.operands.empty()) {
@@ -25730,16 +25999,23 @@ Lowerer::hir_vhdl_standard_function_profile(
                         source.operands[1], static_formal_actual);
             }
         }
+        // The signedness of the result type: SIGNED for TO_SIGNED and
+        // CONV_SIGNED, the operand's for RESIZE; SXT, EXT and
+        // CONV_STD_LOGIC_VECTOR return STD_LOGIC_VECTOR.  How the operand
+        // extends is the lowering's (STD_LOGIC_ARITH's bodies extend by the
+        // type of ARG).
         const auto signed_result
-            = native_is({ Name::to_signed })
-            || projected_is({ "conv_signed", "sxt" })
-            || (projected_is({ "conv_std_logic_vector" })
-                && hir_expression_signed(source.operands[0]))
+            = native_is({ Name::to_signed, Name::conv_signed })
             || (native_is({ Name::resize })
                 && hir_expression_signed(source.operands[0]));
         // NUMERIC_STD's RESIZE, TO_UNSIGNED and TO_SIGNED of a size below
-        // one return a null array (IEEE 1076-2008 16.8.5.3).
-        if (requested && *requested == 0 && native_resize) {
+        // one return a null array (IEEE 1076-2008 16.8.5.3), and so do
+        // STD_LOGIC_ARITH's conversions, whose results are declared
+        // (SIZE-1 downto 0) (CONV_UNSIGNED, CONV_SIGNED,
+        // CONV_STD_LOGIC_VECTOR, EXT, SXT).
+        if (requested
+            && (*requested == 0 || (synopsys_resize && *requested < 0))
+            && numeric_resize) {
             return finish(HirVhdlStandardFunctionProfile {
                 HirVhdlStandardFunctionKind::numeric_resize,
                 profile_name,
@@ -25801,13 +26077,16 @@ Lowerer::hir_vhdl_standard_function_profile(
         });
     }
     if (numeric_shift) {
+        // STD_LOGIC_SIGNED's and STD_LOGIC_UNSIGNED's SHL and SHR convert
+        // ARG to SIGNED or UNSIGNED by the package (their bodies).
         return finish(HirVhdlStandardFunctionProfile {
             HirVhdlStandardFunctionKind::numeric_shift,
             profile_name,
             *operand_width,
             hir_expression_domain(source.operands[0], hir_process_scope_)
                 .value_or(frontend::ValueDomain::Logic9),
-            hir_expression_signed(source.operands[0]),
+            vhdl_synopsys_vector_signedness(native).value_or(
+                hir_expression_signed(source.operands[0])),
         });
     }
     return finish(HirVhdlStandardFunctionProfile {
@@ -25822,90 +26101,6 @@ Lowerer::hir_vhdl_standard_function_profile(
                          : vector_domain,
         false,
     });
-}
-
-Lowerer::HirVhdlSynopsysNumericContext
-Lowerer::hir_vhdl_synopsys_numeric_context(
-    const semantic::ScopeId scope) const
-{
-    HirVhdlSynopsysNumericContext result;
-    if (specialized_hir_unit_ == nullptr) {
-        return result;
-    }
-    const auto& design = specialized_hir_unit_->design();
-    const auto* owner = design.vhdl_scope_unit(scope);
-    if (owner == nullptr) {
-        return result;
-    }
-    std::unordered_set<std::uint32_t> visiting;
-    const auto inspect = [&](const auto& self,
-                             const semantic::vhdl::Unit& unit) -> void {
-        if (!visiting.insert(unit.id.value()).second) {
-            return;
-        }
-        for (const auto& item : unit.context) {
-            for (const auto& selected : item.selected_names) {
-                const auto spelling = selected.text();
-                if (item.kind == semantic::vhdl::ContextKind::use_clause) {
-                    const auto visible = [&](const std::string_view package) {
-                        const auto position = spelling.find(package);
-                        return position != std::string_view::npos
-                            && (position == 0U
-                                || spelling[position - 1U] == '.')
-                            && (position + package.size() == spelling.size()
-                                || spelling[position + package.size()] == '.');
-                    };
-                    result.signed_visible
-                        = result.signed_visible
-                        || visible("std_logic_signed");
-                    result.unsigned_visible
-                        = result.unsigned_visible
-                        || visible("std_logic_unsigned");
-                    continue;
-                }
-                if (item.kind
-                    != semantic::vhdl::ContextKind::context_reference) {
-                    continue;
-                }
-                auto context_name = spelling;
-                const auto separator = context_name.find_last_of('.');
-                if (separator != std::string_view::npos) {
-                    context_name.remove_prefix(separator + 1U);
-                }
-                for (const auto context_position :
-                    design.vhdl_units_named_ignoring_case(context_name)) {
-                    const auto& context
-                        = design.vhdl_hir.units()[context_position];
-                    if (context.kind == semantic::vhdl::UnitKind::context
-                        && same_hir_identifier(
-                            context.name, context_name, true)) {
-                        self(self, context);
-                    }
-                }
-            }
-        }
-        // A secondary unit's context is its primary unit's as well: the
-        // use clauses before an entity apply to its architectures (IEEE
-        // 1076-2019 12.1, 13.4).
-        if (!unit.primary_name.empty()) {
-            for (const auto primary_position :
-                design.vhdl_units_named_ignoring_case(unit.primary_name)) {
-                const auto& primary
-                    = design.vhdl_hir.units()[primary_position];
-                if (primary.primary_name.empty()
-                    && primary.kind != semantic::vhdl::UnitKind::context
-                    && same_hir_identifier(
-                        primary.library, unit.library, true)
-                    && same_hir_identifier(
-                        primary.name, unit.primary_name, true)) {
-                    self(self, primary);
-                }
-            }
-        }
-        visiting.erase(unit.id.value());
-    };
-    inspect(inspect, *owner);
-    return result;
 }
 
 std::optional<std::size_t> Lowerer::hir_systemverilog_member_offset(
@@ -27010,6 +27205,12 @@ Lowerer::compute_hir_vhdl_expression_subtype(
             }
         }
     }
+    if (source.kind == semantic::vhdl::ExpressionKind::call) {
+        // Synopsys STD_LOGIC_MISC vector results (V'length-1 downto 0).
+        if (auto misc = hir_vhdl_synopsys_misc_result_subtype(expression_id)) {
+            return misc;
+        }
+    }
     if (source.kind == semantic::vhdl::ExpressionKind::call
         && !source.operands.empty() && source.referenced_name) {
         // NUMERIC_STD and NUMERIC_BIT functions whose result has the type of
@@ -27878,6 +28079,56 @@ Lowerer::compute_hir_vhdl_expression_subtype(
             && declaration->vhdl != nullptr
             && declaration->vhdl->scope.valid()
             && semantic::vhdl_native_of(*declaration->vhdl) == nullptr;
+        // The operators STD_LOGIC_ARITH, STD_LOGIC_SIGNED and
+        // STD_LOGIC_UNSIGNED declare return the type of the overload the
+        // call selected (UNSIGNED, SIGNED or STD_LOGIC_VECTOR), not the
+        // first operand's (IEEE 1076-2019 9.3.4, 12.5): the declaration's
+        // return type, at the length the Synopsys lowering computes.
+        const auto* const synopsys_callee
+            = hir_vhdl_native_callee(expression_id);
+        if (synopsys_callee != nullptr
+            && (synopsys_callee->package_id
+                    == semantic::VhdlNativePackage::ieee_std_logic_arith
+                || synopsys_callee->package_id
+                    == semantic::VhdlNativePackage::ieee_std_logic_signed
+                || synopsys_callee->package_id
+                    == semantic::VhdlNativePackage::ieee_std_logic_unsigned)) {
+            const auto chosen = hir_referenced_declaration(expression_id);
+            const auto chosen_declaration = chosen
+                ? specialized_hir_unit_->find_declaration(*chosen)
+                : std::nullopt;
+            if (chosen_declaration && chosen_declaration->vhdl != nullptr
+                && chosen_declaration->vhdl->callable
+                && chosen_declaration->vhdl->callable->return_type) {
+                const auto& declared_result
+                    = *chosen_declaration->vhdl->callable->return_type;
+                // The written type mark of a precompiled (loaded) package
+                // declaration is stored as its analyzed selection; the
+                // effective subtype resolves it.
+                auto result = hir_effective_vhdl_subtype(declared_result)
+                                  .value_or(declared_result);
+                const auto bits = hir_expression_width(
+                    expression_id, hir_process_scope_);
+                if (bits
+                    && *bits <= static_cast<std::size_t>(
+                        std::numeric_limits<std::int32_t>::max())) {
+                    result.executable_width = *bits;
+                    result.unconstrained = false;
+                    result.constraints.clear();
+                    semantic::vhdl::RangeConstraint normalized_range;
+                    normalized_range.kind
+                        = semantic::vhdl::RangeKind::array_index;
+                    normalized_range.left = static_cast<std::int64_t>(*bits) - 1;
+                    normalized_range.right = 0;
+                    normalized_range.descending = true;
+                    normalized_range.null = *bits == 0U;
+                    normalized_range.direction_from_bounds = false;
+                    normalized_range.source = source.source;
+                    result.constraints.push_back(std::move(normalized_range));
+                    return result;
+                }
+            }
+        }
         // The width walks the whole operand tree, so it is computed only
         // once an operand is a NUMERIC_STD or NUMERIC_BIT vector.
         std::optional<std::optional<std::size_t>> width;
@@ -29388,6 +29639,21 @@ Lowerer::compute_hir_vhdl_array_selection(
                                   .types();
                         const auto* semantic_type
                             = semantic::find_by_id(semantic_types, *type_id);
+                        if (semantic::detail::verify_lookup_shadow()) {
+                            // BD2 E2 shadow (verify only): the 2ca63ec8
+                            // find.
+                            const auto old_type = std::ranges::find(
+                                semantic_types, *type_id, &semantic::Type::id);
+                            if ((old_type == semantic_types.end()
+                                    ? nullptr
+                                    : &*old_type)
+                                != semantic_type) {
+                                semantic::detail::lookup_shadow_mismatch(
+                                    "lowerer_hir_capability.cpp:"
+                                    "compute_hir_vhdl_array_selection: "
+                                    "semantic type by id");
+                            }
+                        }
                         const auto integer_range = definition.scalar_range
                                 ? &*definition.scalar_range
                                 : nullptr;
@@ -31645,7 +31911,8 @@ bool Lowerer::can_lower_hir_expression(
                 return true;
             }
             if (is_hir_vhdl_float_function(expression_id)
-                || is_hir_vhdl_fixed_function(expression_id)) {
+                || is_hir_vhdl_fixed_function(expression_id)
+                || is_hir_vhdl_synopsys_misc_function(expression_id)) {
                 erase();
                 return true;
             }
@@ -32559,6 +32826,8 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_enumeration_string(
             }
         };
         consider(specialized_hir_unit_->vhdl_types());
+        const auto bits_before_design = bits;
+        const bool conflicting_before_design = conflicting;
         {
             // Every array type of the design, table order (last encoding wins).
             const auto& design = specialized_hir_unit_->design();
@@ -32570,6 +32839,29 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_enumeration_string(
                         = conflicting || (bits && *bits != *candidate);
                     bits = candidate;
                 }
+            }
+        }
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 consider() over
+            // every type of the design, from the state before the block.
+            auto old_bits = bits_before_design;
+            bool old_conflicting = conflicting_before_design;
+            for (const auto& type :
+                specialized_hir_unit_->design().vhdl_hir.types()) {
+                if (type.form != semantic::vhdl::TypeForm::array) {
+                    continue;
+                }
+                if (const auto candidate = encode(type)) {
+                    old_conflicting = old_conflicting
+                        || (old_bits && *old_bits != *candidate);
+                    old_bits = candidate;
+                }
+            }
+            if (old_bits != bits || old_conflicting != conflicting) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "lowerer_hir_capability.cpp:"
+                    "lower_hir_vhdl_enumeration_string: array types of the "
+                    "design");
             }
         }
         if (conflicting) {

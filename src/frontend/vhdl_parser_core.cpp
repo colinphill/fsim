@@ -3,6 +3,8 @@
 #include "fsim/support/vhdl_identifier.hpp"
 #include "fsim/support/vhdl_standard_enumeration.hpp"
 
+#include <mutex>
+
 namespace fsim::frontend {
 
 namespace {
@@ -137,8 +139,38 @@ void record_vhdl_spellings(
 
 }  // namespace
 
+namespace {
+
+std::mutex& template_provider_mutex()
+{
+    static std::mutex mutex;
+    return mutex;
+}
+
+std::shared_ptr<const VhdlTemplateProvider>& template_provider_slot()
+{
+    static std::shared_ptr<const VhdlTemplateProvider> provider;
+    return provider;
+}
+
+}  // namespace
+
+void set_vhdl_template_provider(
+    std::shared_ptr<const VhdlTemplateProvider> provider)
+{
+    const std::lock_guard lock { template_provider_mutex() };
+    template_provider_slot() = std::move(provider);
+}
+
+std::shared_ptr<const VhdlTemplateProvider> vhdl_template_provider()
+{
+    const std::lock_guard lock { template_provider_mutex() };
+    return template_provider_slot();
+}
+
 VhdlParser::VhdlParser(LexResult lexed, const VhdlStandard standard)
     : ParserBase(std::move(lexed.tokens), std::move(lexed.diagnostics))
+    , template_provider_(vhdl_template_provider())
     , vhdl_standard_(standard)
 {
     move_vhdl_generic_subprogram_headers(tokens_);
@@ -173,19 +205,17 @@ ParseResult VhdlParser::run()
                 return name == "ieee.numeric_bit" || name.starts_with("ieee.numeric_bit.");
             });
         });
-        // VITAL_Timing declares the BOOLEAN attributes VITAL_Level0 and
-        // VITAL_Level1 (IEEE 1076.4-2000 4.1); the built-in package carries
-        // no VHDL source for them.
-        if (std::ranges::any_of(pending_context, [](const VhdlContextItem& item) {
-                return item.kind == VhdlContextItemKind::UseClause
-                    && std::ranges::any_of(item.selected_names, [](const std::string_view name) {
-                           return name == "ieee.vital_timing.all"
-                               || name == "ieee.vital_timing.vital_level0"
-                               || name == "ieee.vital_timing.vital_level1";
-                       });
-            })) {
-            vhdl_declared_attributes_.try_emplace("vital_level0", "boolean");
-            vhdl_declared_attributes_.try_emplace("vital_level1", "boolean");
+        // The use clauses of the context clause are visible to the unit's
+        // attribute specifications (IEEE 1076-2019 7.2, 12.4); those of its
+        // own declarative regions are added as they are read.
+        region_use_names_.clear();
+        context_use_names_.clear();
+        secondary_primary_key_.reset();
+        for (const auto& item : pending_context) {
+            if (item.kind == VhdlContextItemKind::UseClause) {
+                context_use_names_.insert(context_use_names_.end(),
+                    item.selected_names.begin(), item.selected_names.end());
+            }
         }
         if (at(TokenKind::PslDirective)) {
             const auto marker = advance();
@@ -227,6 +257,7 @@ ParseResult VhdlParser::run()
         } else if (match_keyword("entity", true)) {
             const auto context = pending_context;
             auto unit = parse_entity(previous());
+            record_primary_use_names("entity:" + unit.name);
             attach_context(unit);
             design.units.push_back(std::move(unit));
             append_nested_packages(context);
@@ -247,29 +278,27 @@ ParseResult VhdlParser::run()
         } else if (match_keyword("package", true)) {
             const auto start = previous();
             const auto start_index = position() - 1U;
-            const auto expanded = std::ranges::any_of(
+            const auto expansion = std::ranges::find_if(
                 expanded_package_instances_, [&](const auto& instance) {
                     return start_index >= instance.begin
                         && start_index < instance.end;
                 });
+            const auto expanded = expansion != expanded_package_instances_.end();
+            const std::string instance_template
+                = expanded ? expansion->template_name : std::string { };
             const auto context = pending_context;
             if (match_keyword("body", true)) {
                 auto unit = parse_package(start, true);
                 unit.vhdl_package_instance_expansion = expanded;
+                unit.vhdl_package_instance_template = instance_template;
                 attach_context(unit);
                 design.units.push_back(std::move(unit));
             } else {
                 auto unit = parse_package(start);
+                record_primary_use_names("package:" + unit.name);
                 unit.vhdl_package_instance_expansion = expanded;
+                unit.vhdl_package_instance_template = instance_template;
                 attach_context(unit);
-                for (const auto& [instance, template_name] :
-                    ieee_intrinsic_package_instances_) {
-                    if (instance == detail::ascii_lower(unit.name)) {
-                        unit.standard_package_declarations
-                            = vhdl_ieee_intrinsic_package_declarations(
-                                template_name);
-                    }
-                }
                 design.units.push_back(std::move(unit));
             }
             // Nested packages follow their enclosing unit, with its context.
@@ -341,7 +370,16 @@ ParseResult VhdlParser::run()
         }
     }
     design.vhdl_profile_compatible = vhdl_profile_compatible_;
-    return ParseResult { std::move(design), std::move(diagnostics_) };
+    return ParseResult { std::move(design), std::move(diagnostics_),
+        std::move(template_dependencies_) };
+}
+
+void VhdlParser::record_primary_use_names(const std::string& key)
+{
+    auto& names = primary_use_names_[key];
+    names = context_use_names_;
+    names.insert(
+        names.end(), region_use_names_.begin(), region_use_names_.end());
 }
 
 SourceSpan VhdlParser::span_from(const Token& first, const Token& last)
@@ -472,6 +510,8 @@ std::optional<VhdlContextItem> VhdlParser::parse_context_item()
     // for the rest of the design unit (IEEE 1076-2008 12.4); the unit's
     // context clause resets this flag for the next unit.
     if (item.kind == VhdlContextItemKind::UseClause) {
+        region_use_names_.insert(region_use_names_.end(),
+            item.selected_names.begin(), item.selected_names.end());
         for (const auto& name : item.selected_names) {
             numeric_bit_context_ = numeric_bit_context_
                 || name == "ieee.numeric_bit"
@@ -573,6 +613,7 @@ DesignUnit VhdlParser::parse_package(const Token& start, const bool body)
         // unit until elaboration merges its bounded subprogram bodies.
         unit.primary_name = unit.name;
         unit.vhdl_extended_primary_name = unit.vhdl_extended_name;
+        secondary_primary_key_ = "package:" + unit.name;
     }
     expect_keyword("is", true, "FSIM-VHDL-PARSE-086");
     while (!at_end() && !keyword("end", 0, true)) {
@@ -1575,8 +1616,11 @@ Type VhdlParser::parse_vhdl_type_mark_and_constraint(const bool allow_integer)
     } else if (simple_name == "float" || simple_name == "unresolved_float" || simple_name == "u_float") {
         type.domain = ValueDomain::Logic9;
     } else if (simple_name == "float32" || simple_name == "unresolved_float32" || simple_name == "u_float32") {
+        // The range is the declaration's (IEEE.FLOAT_GENERIC_PKG
+        // `subtype UNRESOLVED_float32 is UNRESOLVED_float (8 downto -23)`),
+        // never one supplied by spelling: an alias or a further subtype of
+        // it would otherwise be constrained twice (6.3).
         type.domain = ValueDomain::Logic9;
-        type.packed_range = PackedRange { 8, -23, true };
     } else if (simple_name == "boolean") {
         type.domain = ValueDomain::Boolean;
     } else if (simple_name == "string" || simple_name == "line") {
@@ -1960,6 +2004,7 @@ DesignUnit VhdlParser::parse_architecture(const Token& start)
     unit.primary_name = vhdl_name(entity.text);
     unit.vhdl_extended_primary_name
         = support::is_extended_vhdl_identifier(entity.text);
+    secondary_primary_key_ = "entity:" + unit.primary_name;
     expect_keyword("is", true, "FSIM-VHDL-PARSE-015");
 
     while (!at_end() && !keyword("begin", 0, true)) {

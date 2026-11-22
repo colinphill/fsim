@@ -112,6 +112,12 @@ void Kernel::audit_run_state(std::vector<std::string>& messages) const
     // work. The same holds for the capacity buffers.
     FSIM_RS_IDLE("kernel.impl", conversion_queue_);
     busy(!conversion_queue_.empty(), "conversion queue");
+    // The contents of the memories VitalDeclareMemory made (KOp::vital_memory)
+    // have no save form yet: a design holding one refuses the save.
+    FSIM_RS_IDLE("kernel.impl", vital_memories_);
+    busy(std::ranges::any_of(vital_memories_,
+             [](const auto& memories) { return !memories.empty(); }),
+        "VITAL memory table");
     // The FSIM_KERNEL_SVA_CHECK reference monitors live within one generated
     // tick.
     FSIM_RS_IDLE("kernel.impl", sva_check_refs_);

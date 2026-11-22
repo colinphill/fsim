@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# Declarations removed from the Synopsys package sources (third_party/synopsys-ieee)
+# to give the declaration files of the VHDL-2008 and VHDL-2019 library
+# (third_party/synopsys-derived/2008; scripts/derive_ieee_packages.py).
+# Columns (tab separated): standard (the derived tree), package, item key, clause,
+# reason.  Item keys are those of scripts/vhdl_ieee_removals.tsv.  The 1987 tree
+# (VHDL-1987, 1993, 2000, 2002) has no row: it is the declaration of each file
+# as vendored.
+# In IEEE Std 1164-2008 STD_LOGIC_VECTOR is a subtype of STD_ULOGIC_VECTOR, so of
+# two declarations that differ only in STD_LOGIC_VECTOR against STD_ULOGIC_VECTOR
+# (in a parameter or in the result) one is a homograph of the other.  The
+# Synopsys text marks the declarations that a VHDL-2008 compile must not see with
+# `--!V08` or between `--START-!V08` and `--END-!V08`; every row below is one of
+# them.
+2008	std_logic_misc	function|drive(std_logic_vector)->std_ulogic_vector	IEEE Std 1076-2019 12.3; IEEE Std 1164-2008 (STD_LOGIC_VECTOR subtype)	homograph of DRIVE (STD_ULOGIC_VECTOR) return STD_LOGIC_VECTOR once STD_LOGIC_VECTOR is a subtype of STD_ULOGIC_VECTOR; marked --!V08 in the Synopsys text
+2008	std_logic_misc	function|sense(std_ulogic_vector,std_ulogic,std_ulogic,std_ulogic)->std_logic_vector	IEEE Std 1076-2019 12.3; IEEE Std 1164-2008 (STD_LOGIC_VECTOR subtype)	homograph of SENSE (STD_LOGIC_VECTOR...) return STD_ULOGIC_VECTOR (same base parameter and result types); marked --START-!V08 in the Synopsys text
+2008	std_logic_misc	function|sense(std_logic_vector,std_ulogic,std_ulogic,std_ulogic)->std_logic_vector	IEEE Std 1076-2019 12.3; IEEE Std 1164-2008 (STD_LOGIC_VECTOR subtype)	homograph of SENSE (STD_ULOGIC_VECTOR...) return STD_ULOGIC_VECTOR; marked --START-!V08 in the Synopsys text
+2008	std_logic_misc	function|sense(std_logic_vector,std_ulogic,std_ulogic,std_ulogic)->std_ulogic_vector	IEEE Std 1076-2019 12.3; IEEE Std 1164-2008 (STD_LOGIC_VECTOR subtype)	homograph of SENSE (STD_ULOGIC_VECTOR...) return STD_ULOGIC_VECTOR; marked --START-!V08 in the Synopsys text
+2008	std_logic_misc	function|and_reduce(std_logic_vector)->ux01	IEEE Std 1076-2019 12.3; IEEE Std 1164-2008 (STD_LOGIC_VECTOR subtype)	homograph of AND_REDUCE (STD_ULOGIC_VECTOR); marked --START-!V08 in the Synopsys text
+2008	std_logic_misc	function|nand_reduce(std_logic_vector)->ux01	IEEE Std 1076-2019 12.3; IEEE Std 1164-2008 (STD_LOGIC_VECTOR subtype)	homograph of NAND_REDUCE (STD_ULOGIC_VECTOR); marked --START-!V08 in the Synopsys text
+2008	std_logic_misc	function|or_reduce(std_logic_vector)->ux01	IEEE Std 1076-2019 12.3; IEEE Std 1164-2008 (STD_LOGIC_VECTOR subtype)	homograph of OR_REDUCE (STD_ULOGIC_VECTOR); marked --START-!V08 in the Synopsys text
+2008	std_logic_misc	function|nor_reduce(std_logic_vector)->ux01	IEEE Std 1076-2019 12.3; IEEE Std 1164-2008 (STD_LOGIC_VECTOR subtype)	homograph of NOR_REDUCE (STD_ULOGIC_VECTOR); marked --START-!V08 in the Synopsys text
+2008	std_logic_misc	function|xor_reduce(std_logic_vector)->ux01	IEEE Std 1076-2019 12.3; IEEE Std 1164-2008 (STD_LOGIC_VECTOR subtype)	homograph of XOR_REDUCE (STD_ULOGIC_VECTOR); marked --START-!V08 in the Synopsys text
+2008	std_logic_misc	function|xnor_reduce(std_logic_vector)->ux01	IEEE Std 1076-2019 12.3; IEEE Std 1164-2008 (STD_LOGIC_VECTOR subtype)	homograph of XNOR_REDUCE (STD_ULOGIC_VECTOR); marked --START-!V08 in the Synopsys text

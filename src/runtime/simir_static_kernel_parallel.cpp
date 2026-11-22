@@ -636,8 +636,30 @@ void Interpreter::Impl::StaticKernel::build_parallel_plan()
                         members_[current].operations()[inst.x]);
                 break;
             case KOp::step:
+            // E2 K1: the host's drivers, reports, histories and the
+            // member's VITAL state are the leader's.
+            case KOp::vital_delay:
+            case KOp::vital_check:
+            case KOp::vital_memory:
+            case KOp::host_attribute:
                 touch_operation(current, inst.x);
                 ok = false;
+                break;
+            // E2 K2: the host's file table and standard streams run on the
+            // leader, in the unit's serial place.
+            case KOp::file:
+                touch_operation(current, inst.x);
+                ok = false;
+                break;
+            case KOp::string_report:
+                // A sequential member's severity message waits in the lane
+                // for the replay (as on the generic bridge); another report
+                // runs on the leader.
+                touch_operation(current, inst.x);
+                ok = ok && group[unit] == sequential_group && current < member_count
+                    && inst.x < members_[current].operations().size()
+                    && static_kernel_sequential_operation_supported(
+                        members_[current].operations()[inst.x]);
                 break;
             case KOp::net_delay:
                 // The delayed write's timers belong to the kernel: a worker

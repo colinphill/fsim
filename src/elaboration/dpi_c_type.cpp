@@ -1001,7 +1001,24 @@ struct DpiHirIndex {
     {
         build_typedefs();
         const auto found = by_name_.find(name);
-        return found == by_name_.end() ? none_ : found->second;
+        const auto& result = found == by_name_.end() ? none_ : found->second;
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 loop's matches.
+            std::vector<const semantic::sv::Declaration*> old_result;
+            for (const auto& declaration : hir.declarations()) {
+                if (declaration.form
+                        != semantic::sv::DeclarationForm::typedef_declaration
+                    || declaration.name != name || !declaration.type) {
+                    continue;
+                }
+                old_result.push_back(&declaration);
+            }
+            if (old_result != result) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "dpi_c_type.cpp:DpiHirIndex::typedefs_named: typedefs of a name");
+            }
+        }
+        return result;
     }
 
     // Typedef declarations declaring `type` or whose type names it, in
@@ -1011,7 +1028,26 @@ struct DpiHirIndex {
     {
         build_typedefs();
         const auto found = by_type_.find(type.value());
-        return found == by_type_.end() ? none_ : found->second;
+        const auto& result = found == by_type_.end() ? none_ : found->second;
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 loop's matches.
+            using Form = semantic::sv::DeclarationForm;
+            std::vector<const semantic::sv::Declaration*> old_result;
+            for (const auto& candidate : hir.declarations()) {
+                if (candidate.form != Form::typedef_declaration
+                    || (candidate.declared_type != type
+                        && (!candidate.type
+                            || candidate.type->target.target != type))) {
+                    continue;
+                }
+                old_result.push_back(&candidate);
+            }
+            if (old_result != result) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "dpi_c_type.cpp:DpiHirIndex::typedefs_of: typedefs of a type");
+            }
+        }
+        return result;
     }
 
     [[nodiscard]] bool class_named(const std::string_view name)
@@ -1022,7 +1058,19 @@ struct DpiHirIndex {
                 class_names_.insert(declaration.name);
             }
         }
-        return class_names_.contains(name);
+        const bool result = class_names_.contains(name);
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
+            const bool old_result = std::ranges::any_of(hir.classes(),
+                [name](const semantic::sv::ClassDeclaration& declaration) {
+                    return declaration.name == name;
+                });
+            if (result != old_result) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "dpi_c_type.cpp:DpiHirIndex::class_named: class name");
+            }
+        }
+        return result;
     }
 
     // The name of the first unit whose scope is `scope`, or null.
@@ -1036,7 +1084,23 @@ struct DpiHirIndex {
             }
         }
         const auto found = unit_by_scope_.find(scope.value());
-        return found == unit_by_scope_.end() ? nullptr : found->second;
+        const auto* const result
+            = found == unit_by_scope_.end() ? nullptr : found->second;
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
+            const std::string* old_result { };
+            for (const auto& unit : hir.units()) {
+                if (unit.scope == scope) {
+                    old_result = &unit.name;
+                    break;
+                }
+            }
+            if (result != old_result) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "dpi_c_type.cpp:DpiHirIndex::unit_name_of: unit of a scope");
+            }
+        }
+        return result;
     }
 
 private:

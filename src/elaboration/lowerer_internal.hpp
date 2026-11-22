@@ -2489,10 +2489,33 @@ private:
     [[nodiscard]] HirVhdlSubtypeChain hir_vhdl_subtype_chain(
         const semantic::vhdl::SubtypeIndication& subtype,
         semantic::ScopeId scope) const;
-    // Whether an unresolved VITAL procedure name denotes the compiler's
-    // intrinsic rather than a user declaration.
-    [[nodiscard]] bool hir_vhdl_vital_intrinsic_visible(
-        const semantic::vhdl::Name& procedure, semantic::ScopeId scope) const;
+    // The native entry (IEEE.VITAL_Timing, VITAL_Primitives, VITAL_Memory
+    // declarations stamped at library build, gate BD2 E2) of the function call
+    // or name `expression` denotes, or of the procedure `statement` calls;
+    // null for a user declaration, which keeps its own meaning, and for every
+    // other package's.
+    [[nodiscard]] const semantic::VhdlNativeIntrinsic* hir_vhdl_vital_native(
+        semantic::ExpressionId expression) const;
+    [[nodiscard]] const semantic::VhdlNativeIntrinsic* hir_vhdl_vital_native(
+        semantic::StatementId statement) const;
+    // The native type a subtype indication denotes through its subtype chain.
+    [[nodiscard]] const semantic::VhdlNativeIntrinsic*
+    hir_vhdl_vital_type_native(
+        const semantic::vhdl::SubtypeIndication& subtype) const;
+    // The same for a subtype indication written in `scope`'s unit when its
+    // type mark carries only the stored name-analysis result
+    // (written_type_mark.selected, anchored for a loaded unit) and no
+    // resolved target: the native type of the declaration the mark selects.
+    [[nodiscard]] const semantic::VhdlNativeIntrinsic*
+    hir_vhdl_vital_stored_type_native(
+        const semantic::vhdl::SubtypeIndication& subtype,
+        semantic::ScopeId scope) const;
+    // The index range of the value a VITAL_Primitives decoder call returns
+    // (IEEE 1076.4-2000 13.4 body), for a call whose element count is
+    // `width`; none for another call or an element count the body cannot
+    // return.
+    [[nodiscard]] std::optional<HirPackedRange> hir_vhdl_vital_result_range(
+        const semantic::vhdl::Expression& call, std::size_t width) const;
     // The named (lower-case formal) and positional actuals of a VITAL
     // intrinsic procedure call.
     struct HirVitalActuals {
@@ -2886,21 +2909,15 @@ private:
         frontend::ValueDomain domain { frontend::ValueDomain::Unknown };
         bool signed_value { };
         bool invalid_numeric_size { };
-        // The designator of a projected Synopsys or std_logic_misc
-        // function (CONV_INTEGER, AND_REDUCE, SHL, ...), which has no
-        // native declaration; empty for a native function, which `name`
-        // identifies.
-        std::string_view projected { };
-        // The native declaration `name` identifies (null for a projected
-        // function).
+        // The native declaration `name` identifies.
         const semantic::VhdlNativeIntrinsic* native { };
 
-        // The designator for diagnostics and generated names: the
-        // projected designator or the native one (never for identity).
+        // The designator for diagnostics and generated names (never for
+        // identity).
         [[nodiscard]] std::string_view designator() const noexcept
         {
             return native != nullptr ? semantic::vhdl_native_designator(*native)
-                                     : projected;
+                                     : std::string_view { };
         }
     };
     [[nodiscard]] std::optional<HirVhdlStandardFunctionProfile>
@@ -2934,6 +2951,13 @@ private:
     // The index range of an IEEE ufixed or sfixed value: a constrained
     // object, a conversion with static bounds, or a fixed_generic_pkg
     // arithmetic operator result (IEEE 1076-2019 G.4).
+    // The rounding and overflow styles of a fixed_generic_pkg instance
+    // (fixed_round_style, fixed_overflow_style).
+    struct HirVhdlFixedStyle {
+        bool round { true };
+        bool saturate { true };
+        bool defaults() const noexcept { return round && saturate; }
+    };
     struct HirVhdlFixedRange {
         std::int64_t left { };
         std::int64_t right { };
@@ -2961,9 +2985,10 @@ private:
     // The operand at `range`, converting a REAL or INTEGER operand.
     [[nodiscard]] std::optional<RegisterId> lower_hir_vhdl_fixed_operand(
         semantic::ExpressionId operand, const HirVhdlFixedRange& range);
-    // RESIZE with fixed_round and fixed_saturate, the fixed_pkg styles.
+    // RESIZE with the rounding and overflow styles of the instance.
     [[nodiscard]] RegisterId lower_hir_vhdl_fixed_resize(RegisterId value,
-        const HirVhdlFixedRange& from, std::int64_t left, std::int64_t right);
+        const HirVhdlFixedRange& from, std::int64_t left, std::int64_t right,
+        HirVhdlFixedStyle style);
     // A run-time REAL rounded to the nearest value of `range`, saturated.
     [[nodiscard]] std::optional<RegisterId> lower_hir_vhdl_real_to_fixed(
         RegisterId real, const HirVhdlFixedRange& range);
@@ -2977,8 +3002,94 @@ private:
     // '.' between indices 0 and -1.
     [[nodiscard]] std::optional<StringRegisterId>
     lower_hir_vhdl_fixed_to_string(semantic::ExpressionId operand);
+    // fixed_generic_pkg operations implemented to the package body (gate BD2
+    // E2 fix round F, F1): the unary - and abs of SFIXED, "/" and DIVIDE
+    // (guard bits, round_fixed), RECIPROCAL, "rem"/REMAINDER, "mod"/MODULO,
+    // SCALB, SATURATE, TO_UNSIGNED/TO_SIGNED of a fixed value and the
+    // conversions to and from UNSIGNED, SIGNED, STD_ULOGIC_VECTOR and the
+    // other fixed type.
+    struct HirVhdlFixedValue {
+        RegisterId value { };
+        HirVhdlFixedRange range;
+    };
+    // The generics of the fixed_generic_pkg instance behind a call.
+    struct HirVhdlFixedInstance {
+        HirVhdlFixedStyle style;
+        std::int64_t guard_bits { 3 };
+    };
+    [[nodiscard]] bool is_hir_vhdl_fixed_unary(
+        semantic::ExpressionId expression) const;
+    // The SIZE of TO_UNSIGNED/TO_SIGNED: an integer, or the length of the
+    // UNSIGNED/SIGNED size_res argument.
+    [[nodiscard]] std::optional<std::int64_t> hir_vhdl_fixed_size_argument(
+        semantic::ExpressionId operand) const;
+    [[nodiscard]] std::optional<HirVhdlFixedInstance>
+    hir_vhdl_fixed_instance(semantic::ExpressionId expression,
+        const frontend::SourceSpan& span);
+    // The overflow and round styles written as arguments `overflow_index`
+    // and `round_index` of the call, else the instance's.
+    [[nodiscard]] std::optional<HirVhdlFixedStyle>
+    hir_vhdl_fixed_call_style(semantic::ExpressionId expression,
+        std::size_t overflow_index, std::size_t round_index,
+        const frontend::SourceSpan& span);
+    [[nodiscard]] HirVhdlIntrinsicAttempt lower_hir_vhdl_fixed_call_extra(
+        semantic::ExpressionId expression, std::size_t expected_width);
+    [[nodiscard]] HirVhdlIntrinsicAttempt lower_hir_vhdl_fixed_conversion(
+        semantic::ExpressionId expression, std::size_t expected_width);
+    [[nodiscard]] RegisterId lower_hir_vhdl_fixed_logic(RegisterId value);
+    [[nodiscard]] RegisterId lower_hir_vhdl_fixed_binary(
+        runtime::simir::BinaryOperator operation, RegisterId lhs,
+        RegisterId rhs, std::size_t width);
+    [[nodiscard]] RegisterId lower_hir_vhdl_fixed_shift(
+        runtime::simir::ShiftOperator operation, RegisterId value,
+        std::size_t amount);
+    [[nodiscard]] RegisterId lower_hir_vhdl_fixed_pick(RegisterId condition,
+        RegisterId when_true, RegisterId when_false);
+    [[nodiscard]] RegisterId lower_hir_vhdl_fixed_bits(RegisterId value,
+        std::size_t offset, std::size_t width);
+    // A one-bit known condition: `value` is exactly the bit pattern `bits`.
+    [[nodiscard]] RegisterId lower_hir_vhdl_fixed_is(
+        RegisterId value, std::uint64_t bits);
+    // The constant SATURATE (left, right) of a ufixed or sfixed range; the
+    // sfixed one is the positive bound or, `negative`, its complement.
+    [[nodiscard]] RegisterId lower_hir_vhdl_fixed_saturated(
+        const HirVhdlFixedRange& range, bool negative);
+    // A report of severity error when `condition` (known) is false; the
+    // message is prefixed with the package instance path, as the body's
+    // `fixed_generic_pkg'instance_name & ...` reports are.
+    void emit_hir_vhdl_fixed_assertion(RegisterId condition,
+        std::string_view message, const frontend::SourceSpan& span);
+    [[nodiscard]] HirVhdlFixedValue lower_hir_vhdl_fixed_negate(
+        const HirVhdlFixedValue& value, bool absolute);
+    [[nodiscard]] HirVhdlFixedValue lower_hir_vhdl_fixed_sum(
+        const HirVhdlFixedValue& lhs, const HirVhdlFixedValue& rhs,
+        bool subtract);
+    [[nodiscard]] HirVhdlFixedValue lower_hir_vhdl_fixed_abs_to_ufixed(
+        const HirVhdlFixedValue& value);
+    [[nodiscard]] std::optional<HirVhdlFixedValue> lower_hir_vhdl_fixed_divide(
+        const HirVhdlFixedValue& lhs, const HirVhdlFixedValue& rhs,
+        bool round, std::int64_t guard_bits, const frontend::SourceSpan& span);
+    [[nodiscard]] std::optional<HirVhdlFixedValue>
+    lower_hir_vhdl_fixed_remainder(
+        const HirVhdlFixedValue& lhs, const HirVhdlFixedValue& rhs,
+        bool round, std::int64_t guard_bits, const frontend::SourceSpan& span);
+    [[nodiscard]] std::optional<HirVhdlFixedValue>
+    lower_hir_vhdl_fixed_modulo(
+        const HirVhdlFixedValue& lhs, const HirVhdlFixedValue& rhs,
+        HirVhdlFixedStyle style, std::int64_t guard_bits,
+        const frontend::SourceSpan& span);
+    // A REAL rounded and saturated to `range` by the package body: the value
+    // truncated to `guard_bits` extra bits, then round_fixed (G.4).
+    [[nodiscard]] std::optional<RegisterId> lower_hir_vhdl_real_to_fixed_guarded(
+        RegisterId real, const HirVhdlFixedRange& range,
+        std::int64_t guard_bits, bool round, const frontend::SourceSpan& span,
+        bool negative_report = true);
     [[nodiscard]] bool is_hir_vhdl_float_function(
         semantic::ExpressionId expression) const;
+    // The result range of TO_UFIXED / TO_SFIXED (FLOAT): (left_index,
+    // right_index) or size_res'range, locally static; nullopt otherwise.
+    [[nodiscard]] std::optional<HirVhdlFixedRange>
+    hir_vhdl_float_to_fixed_bounds(semantic::ExpressionId expression) const;
     [[nodiscard]] std::optional<HirVhdlIntrinsicProfile>
     hir_vhdl_float_function_profile(
         semantic::ExpressionId expression) const;
@@ -2989,13 +3100,41 @@ private:
     [[nodiscard]] bool validate_hir_vhdl_float_context(
         semantic::ExpressionId expression,
         const semantic::vhdl::SubtypeIndication& context);
-    // Whether any package of the design exports the IEEE intrinsic
-    // `member` (UFIXED, FLOAT32): fixed and float operators exist only then.
-    [[nodiscard]] bool hir_vhdl_intrinsic_member_present(
-        std::string_view member) const;
-    mutable std::unordered_map<std::string,
-        std::pair<const semantic::CompiledDesign*, bool>>
-        hir_vhdl_intrinsic_member_presence_;
+    // The native entry of the call or operator `expression` resolved to when
+    // it is a declaration of the template package `package` (fixed_generic_pkg
+    // or float_generic_pkg, stamped into every instance of it, gate BD2 E2
+    // D-d); null for any other callee, a user declaration included.
+    [[nodiscard]] const semantic::VhdlNativeIntrinsic*
+    hir_vhdl_template_native(semantic::ExpressionId expression,
+        semantic::VhdlNativePackage package) const;
+    // The lower-case designator of that native entry ("to_ufixed", "add");
+    // empty for another callee. Derived from the identity, never matched.
+    // 'INSTANCE_NAME of the package instance that declares the native
+    // callee of `expression` (IEEE 1076-2019 16.2.5 package-based path,
+    // `:library:package:`; inside an instance the template's name denotes
+    // the instance, 4.9); empty when the callee is not a native declaration
+    // of a package instance.
+    [[nodiscard]] std::string hir_vhdl_template_instance_path(
+        semantic::ExpressionId expression) const;
+    [[nodiscard]] std::string hir_vhdl_template_name(
+        semantic::ExpressionId expression,
+        semantic::VhdlNativePackage package) const;
+    // The value of the generic constant `generic` of the package instance
+    // that declares the callee of `expression` (D-d): the integer position of
+    // an enumeration or Boolean value; nullopt when the instance has no such
+    // constant or its value is not locally static.
+    [[nodiscard]] std::optional<std::int64_t> hir_vhdl_template_generic(
+        semantic::ExpressionId expression, std::string_view generic) const;
+    // The fixed_round_style / fixed_overflow_style (and guard bits) of the
+    // instance behind `expression`; an elaboration error (and nullopt) for a
+    // generic value the native lowering does not implement.
+    [[nodiscard]] std::optional<HirVhdlFixedStyle> hir_vhdl_fixed_instance_style(
+        semantic::ExpressionId expression, bool defaults_only,
+        const frontend::SourceSpan& span);
+    // The float_generic_pkg generics of the instance behind `expression`
+    // must be the binary32 ones the native lowering implements.
+    [[nodiscard]] bool hir_vhdl_float_instance_supported(
+        semantic::ExpressionId expression, const frontend::SourceSpan& span);
     // A value of an IEEE float_generic_pkg binary32 FLOAT subtype.
     [[nodiscard]] bool hir_vhdl_float_valued(
         semantic::ExpressionId expression) const;
@@ -3012,12 +3151,6 @@ private:
         std::optional<RegisterId>* unknown = nullptr);
     // A REAL payload rounded to the nearest binary32 FLOAT.
     [[nodiscard]] RegisterId hir_vhdl_real_to_float_bits(RegisterId real);
-    struct HirVhdlSynopsysNumericContext {
-        bool signed_visible { };
-        bool unsigned_visible { };
-    };
-    [[nodiscard]] HirVhdlSynopsysNumericContext
-    hir_vhdl_synopsys_numeric_context(semantic::ScopeId scope) const;
     struct HirPackedMemberSelection {
         struct TaggedMember {
             std::size_t offset { };
@@ -5783,6 +5916,12 @@ private:
     // made visible by `use std.env.all` (IEEE 1076-2019 16.5).
     // Both operands of a VHDL `=` or `/=` are STRING; FILE_LINE takes its
     // STRING overload beside a STRING operand (IEEE 1076-2019 16.5).
+    // Whether `instance_member` is the copy of generic-package member
+    // `template_member` in a package instance expanded from that template
+    // (4.9): the instance declaration written at the member's position.
+    [[nodiscard]] bool hir_vhdl_instance_counterpart(
+        semantic::DeclarationId template_member,
+        semantic::DeclarationId instance_member) const;
     [[nodiscard]] bool hir_vhdl_string_comparison_operands(
         semantic::ExpressionId left, semantic::ExpressionId right) const;
     [[nodiscard]] frontend::VhdlSimulatorApi hir_vhdl_simulator_api(
@@ -6931,6 +7070,10 @@ private:
     mutable std::vector<std::vector<HirCasePatternBinding>>
         hir_case_pattern_binding_frames_;
     mutable HirGenericBindingFrames hir_generic_binding_frames_;
+    // The instance path the fixed/float native reports of the call being
+    // lowered are prefixed with (hir_vhdl_template_instance_path), set for
+    // the duration of that call.
+    std::string hir_vhdl_native_report_prefix_;
     std::optional<semantic::CompiledBindingFrame> base_generic_binding_frame_;
     mutable std::unordered_set<std::uint32_t>
         hir_vhdl_function_shape_frames_;
@@ -7250,6 +7393,141 @@ private:
         const std::function<bool(const std::string&)>& lookup) const;
     [[nodiscard]] bool hir_genvar_hides_signal(
         std::string_view name, semantic::ScopeId scope) const;
+
+    // E2 F4: the Synopsys STD_LOGIC_MISC functions strength_map(_z), Drive,
+    // Sense, STD_ULOGICtoBIT, the *toBIT_VECTOR conversions and the gate
+    // functions fun_BUF3S, fun_BUF3SL, fun_MUX2x1, fun_MAJ23, fun_WiredX
+    // (lowerer_hir_vhdl_synopsys_misc.cpp), recognised by native identity.
+    [[nodiscard]] bool is_hir_vhdl_synopsys_misc_function(
+        semantic::ExpressionId expression) const;
+    // The actuals of such a call by formal position (named associations
+    // resolved); an absent defaulted actual is nullopt.
+    [[nodiscard]] std::optional<std::vector<std::optional<semantic::ExpressionId>>>
+    hir_vhdl_synopsys_misc_actuals(semantic::ExpressionId expression) const;
+    // The result's width and domain (a vector result has its argument's
+    // length).
+    [[nodiscard]] std::optional<HirVhdlIntrinsicProfile>
+    hir_vhdl_synopsys_misc_profile(semantic::ExpressionId expression) const;
+    // The constrained subtype (V'length-1 downto 0) of a vector result.
+    [[nodiscard]] std::optional<semantic::vhdl::SubtypeIndication>
+    hir_vhdl_synopsys_misc_result_subtype(
+        semantic::ExpressionId expression) const;
+    [[nodiscard]] HirVhdlIntrinsicAttempt
+    lower_hir_vhdl_synopsys_misc_function(
+        semantic::ExpressionId expression, std::size_t expected_width);
+
+    // E2 F3: the operators of STD_LOGIC_ARITH, STD_LOGIC_SIGNED and
+    // STD_LOGIC_UNSIGNED, as their bodies define them (std_logic_arith
+    // :2093-2260 CONV_UNSIGNED / CONV_SIGNED to the overload's length, then
+    // plus, minus, mult, is_less, bitwise_eql).
+    struct HirVhdlSynopsysShape {
+        enum class Operation : std::uint8_t {
+            add, subtract, multiply, less, less_equal, greater,
+            greater_equal, equal, not_equal
+        };
+        enum class Operand : std::uint8_t {
+            unknown, unsigned_vector, signed_vector, integer, logic_scalar
+        };
+        Operation operation { Operation::add };
+        Operand left { Operand::unknown };
+        Operand right { Operand::unknown };
+        // The elements of each vector (STD_ULOGIC) operand; 0 for others.
+        std::size_t left_width { };
+        std::size_t right_width { };
+        // The length both operands convert to: the result length of
+        // "+", "-" and "*", the compared length of a relation.
+        std::size_t width { };
+        // A relation compares SIGNED values unless both are UNSIGNED.
+        bool signed_compare { };
+        bool relation { };
+    };
+    // The length both operands of the operator convert to (the `length`
+    // constant of each overload): the longer operand, one more for an
+    // UNSIGNED against a SIGNED, the sum of those for "*"; an INTEGER or
+    // STD_ULOGIC partner takes the vector's length, one more for an UNSIGNED
+    // against an INTEGER in a relation; 0 when a vector's length is unknown.
+    [[nodiscard]] static std::size_t hir_vhdl_synopsys_length(
+        const HirVhdlSynopsysShape& shape, std::size_t left_width,
+        std::size_t right_width) noexcept;
+    // The shape of a binary operator the Synopsys packages declare, by the
+    // native identity of its callee; none for any other expression or when
+    // an operand's class or length is not known statically.
+    [[nodiscard]] std::optional<HirVhdlSynopsysShape>
+    hir_vhdl_synopsys_binary_shape(
+        semantic::ExpressionId expression, semantic::ScopeId scope) const;
+    // The operator's value; the outer optional is empty when the operator
+    // is not one of the Synopsys operators (nothing was lowered).
+    [[nodiscard]] std::optional<std::optional<RegisterId>>
+    lower_hir_vhdl_synopsys_binary(
+        semantic::ExpressionId expression, std::size_t expected_width);
+    // SHL and SHR of the Synopsys packages (std_logic_arith :1879-1999) of
+    // the lowered ARG and COUNT.
+    [[nodiscard]] std::optional<RegisterId> lower_hir_vhdl_synopsys_shift(
+        semantic::ExpressionId expression, RegisterId argument,
+        RegisterId count, bool right, bool signed_argument);
+    // E2 F6: the concurrent logic-primitive procedures of VITAL_Primitives
+    // (VitalAND .. VitalXNOR, VitalBUF, VitalINV, VitalResolve), reached from
+    // lower_hir_vhdl_vital_delay_call (lowerer_hir_vhdl_vital_delay.cpp).
+    [[nodiscard]] bool lower_hir_vhdl_vital_primitive_call(
+        semantic::StatementId statement);
+    // E2 F6b: the native VITAL entry each call or name expression denotes,
+    // found once per (specialized unit, expression, binding-frame state)
+    // instead of building a resolver for every expression whose analysis
+    // stored no declaration (hir_vhdl_vital_native). The entries are the
+    // static native table's. Cleared when the specialized unit changes:
+    // set_specialized_hir_unit and HirUnitSwap must call
+    // clear_hir_vital_native_cache (the cache also drops itself when the
+    // unit pointer differs).
+    void clear_hir_vital_native_cache() const noexcept;
+    mutable std::unordered_map<std::uint64_t,
+        const semantic::VhdlNativeIntrinsic*> hir_vital_native_cache_;
+    mutable const semantic::SpecializedHirUnit* hir_vital_native_cache_unit_ { };
+    // E2 F1b: the fixed_generic_pkg operations of the second part of fix
+    // round F (lowerer_hir_vhdl_fixed.cpp), recognised by native identity:
+    // the shift and rotate operators, the logical operators and reductions,
+    // the matching operators, find_leftmost/find_rightmost, Is_Negative,
+    // STD_MATCH, Is_X, TO_01/TO_X01/TO_X01Z/TO_UX01 and the FROM_STRING
+    // family of ufixed/sfixed.
+    friend struct HirVhdlFixedKit;
+    enum class HirVhdlFixedMisc : std::uint8_t {
+        none, shift, logical, logical_not, reduction, match, find, negative,
+        std_match, is_x, map, from_string
+    };
+    [[nodiscard]] HirVhdlFixedMisc hir_vhdl_fixed_misc_kind(
+        semantic::ExpressionId expression) const;
+    // The fixed result range of a vector-valued operation of the family.
+    [[nodiscard]] std::optional<HirVhdlFixedRange> hir_vhdl_fixed_misc_range(
+        semantic::ExpressionId expression, std::size_t depth) const;
+    // The profile of a scalar-valued operation of the family.
+    [[nodiscard]] std::optional<HirVhdlIntrinsicProfile>
+    hir_vhdl_fixed_misc_profile(semantic::ExpressionId expression) const;
+    [[nodiscard]] HirVhdlIntrinsicAttempt lower_hir_vhdl_fixed_misc(
+        semantic::ExpressionId expression, std::size_t expected_width);
+    // The range of an operand of a fixed operator; `comparison` selects the
+    // conversion of an INTEGER or REAL operand of the relational and
+    // matching operators (to_ufixed (r, l'high, l'low), body :4100-5002).
+    [[nodiscard]] std::optional<HirVhdlFixedRange>
+    hir_vhdl_fixed_operand_range_for(semantic::ExpressionId operand,
+        semantic::ExpressionId other, bool comparison,
+        std::size_t depth = 0U) const;
+    // The operand of `operator_expression` at `range`: a fixed value, or an
+    // INTEGER or REAL converted with the instance's guard bits, round style
+    // and saturation (body :2473-2694).
+    [[nodiscard]] std::optional<RegisterId> lower_hir_vhdl_fixed_operand_in(
+        semantic::ExpressionId operator_expression,
+        semantic::ExpressionId operand, const HirVhdlFixedRange& range);
+    // TO_HSTRING (group 4) and TO_OSTRING (group 3) of a fixed value; null
+    // for another operand.
+    [[nodiscard]] std::optional<StringRegisterId>
+    lower_hir_vhdl_fixed_to_radix_string(
+        semantic::ExpressionId operand, std::size_t group);
+    // A report of `severity` when `condition` (a known Boolean) is false.
+    // `instance_message`: the body reports it as `<generic package>'
+    // instance_name & message` (prefixed with the instance path); false for
+    // the reports of the packages the body calls (NUMERIC_STD).
+    void emit_hir_vhdl_fixed_report(RegisterId condition,
+        std::string_view message, runtime::simir::AssertionSeverity severity,
+        const frontend::SourceSpan& span, bool instance_message = true);
 };
 
 // "; rejected <construct>" when the lowerer recorded why its last process

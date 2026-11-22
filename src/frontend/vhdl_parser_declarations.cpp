@@ -1435,13 +1435,21 @@ void VhdlParser::parse_vhdl_attribute_declaration(DesignUnit &unit,
   bind_declared_constants(bind_declared_constants, value);
   // The attribute may be declared in the unit, its entity, or a package
   // analyzed earlier (IEEE 1076-2008 7.2).
+  // An attribute declared in a package of another source is visible through
+  // a use clause (IEEE 1076-2019 7.2, 12.4); a package the parser cannot read
+  // leaves the declaration to the later stages.
   if (!std::ranges::any_of(unit.vhdl_attributes, [&](const auto &attribute) {
         return !attribute.specification && attribute.name == name;
       })
       && !vhdl_declared_attributes_.contains(name)) {
-    error(name_token, "FSIM-VHDL-SEM-099",
-          "VHDL attribute specification references undeclared attribute '" +
-              name + "'");
+    const auto visible = vhdl_attribute_from_use_clauses(name);
+    if (visible.type_mark) {
+      vhdl_declared_attributes_.try_emplace(name, *visible.type_mark);
+    } else if (!visible.unknown) {
+      error(name_token, "FSIM-VHDL-SEM-099",
+            "VHDL attribute specification references undeclared attribute '" +
+                name + "'");
+    }
   }
   // The value has the attribute's type, as a qualified expression of
   // its type mark (IEEE 1076-2008 7.2, 9.3.5).
@@ -2621,6 +2629,97 @@ void VhdlParser::parse_concurrent_statement(DesignUnit &unit) {
         "unsupported concurrent statement starting with '" + unexpected.text +
             "'");
   skip_to_semicolon();
+}
+
+VhdlParser::VisibleAttribute VhdlParser::vhdl_attribute_from_use_clauses(
+    const std::string& name) const
+{
+  VisibleAttribute result;
+  const auto consider = [&](const std::string& selected) {
+    std::vector<std::string> parts;
+    for (std::size_t begin {}; begin <= selected.size();) {
+      const auto dot = selected.find('.', begin);
+      parts.push_back(selected.substr(
+          begin, dot == std::string::npos ? std::string::npos : dot - begin));
+      if (dot == std::string::npos) {
+        break;
+      }
+      begin = dot + 1U;
+    }
+    // `use library.package.all` and `use library.package.name` make the
+    // declarations of the package visible; `use library.package` does not.
+    if (parts.size() < 3U || (parts[2] != "all" && parts[2] != name)) {
+      return;
+    }
+    const auto& library = parts[0];
+    if (library != "ieee" && library != "std") {
+      result.unknown = true;
+      return;
+    }
+    if (!template_provider_) {
+      result.unknown = true;
+      return;
+    }
+    const auto source = template_provider_->package_source(
+        library, parts[1], vhdl_standard_);
+    if (!source) {
+      return;
+    }
+    SourceText text { source->source_name, source->text };
+    text.vhdl_psl_comments = false;
+    const auto lexed = lex(std::move(text), Language::Vhdl2008, vhdl_standard_);
+    const auto& tokens = lexed.tokens;
+    for (std::size_t index {}; index + 3U < tokens.size(); ++index) {
+      if (tokens[index].kind != TokenKind::Identifier
+          || detail::ascii_lower(tokens[index].text) != "attribute"
+          || tokens[index + 1U].kind != TokenKind::Identifier
+          || vhdl_name(tokens[index + 1U].text) != name
+          || tokens[index + 2U].kind != TokenKind::Colon) {
+        continue;
+      }
+      std::string type_mark;
+      for (auto cursor = index + 3U; cursor < tokens.size()
+           && tokens[cursor].kind != TokenKind::Semicolon;
+           ++cursor) {
+        type_mark += tokens[cursor].kind == TokenKind::Identifier
+            ? vhdl_name(tokens[cursor].text)
+            : tokens[cursor].text;
+      }
+      if (!type_mark.empty()) {
+        result.type_mark = std::move(type_mark);
+        return;
+      }
+    }
+  };
+  for (const auto& selected : context_use_names_) {
+    consider(selected);
+    if (result.type_mark) {
+      return result;
+    }
+  }
+  for (const auto& selected : region_use_names_) {
+    consider(selected);
+    if (result.type_mark) {
+      return result;
+    }
+  }
+  // The context clause and declarative part of a primary unit apply to its
+  // secondary units (IEEE 1076-2019 13.1, 12.4); a primary unit that is not
+  // in this parse leaves the decision to the later stages.
+  if (secondary_primary_key_) {
+    const auto primary = primary_use_names_.find(*secondary_primary_key_);
+    if (primary == primary_use_names_.end()) {
+      result.unknown = true;
+      return result;
+    }
+    for (const auto& selected : primary->second) {
+      consider(selected);
+      if (result.type_mark) {
+        return result;
+      }
+    }
+  }
+  return result;
 }
 
 } // namespace fsim::frontend

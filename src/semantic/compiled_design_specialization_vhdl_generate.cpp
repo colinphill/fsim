@@ -346,6 +346,8 @@ private:
                     }
                     choice_declaration = value.id;
                 };
+                const auto shadow_initial_choice = choice_declaration;
+                const bool shadow_initial_ambiguous = ambiguous;
                 // BD2 E1 R1c: the design's declarations spelled like the
                 // choice ignoring case (hub index, table order).
                 for (const auto value_id :
@@ -355,6 +357,27 @@ private:
                         = unit_.design().vhdl_hir.find_declaration(value_id)) {
                         consider(*value);
                     }
+                }
+                if (semantic::detail::verify_lookup_shadow()) {
+                    // BD2 E2 shadow (verify only): the 2ca63ec8 loop over
+                    // the design's declarations, from the same start state.
+                    const auto new_choice = choice_declaration;
+                    const bool new_ambiguous = ambiguous;
+                    choice_declaration = shadow_initial_choice;
+                    ambiguous = shadow_initial_ambiguous;
+                    for (const auto& value :
+                        unit_.design().vhdl_hir.declarations()) {
+                        consider(value);
+                    }
+                    if (choice_declaration != new_choice
+                        || ambiguous != new_ambiguous) {
+                        semantic::detail::lookup_shadow_mismatch(
+                            "compiled_design_specialization_vhdl_generate.cpp:"
+                            "choice_matches: declarations named like the "
+                            "choice");
+                    }
+                    choice_declaration = new_choice;
+                    ambiguous = new_ambiguous;
                 }
                 // The specialization's own declarations (its overlay, one
                 // unit's worth, not design-sized).

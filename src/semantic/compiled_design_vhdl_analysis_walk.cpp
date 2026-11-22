@@ -48,8 +48,26 @@ public:
         // The record lives in `records_` (the HIR's own table, held
         // mutably by the walker); the indexed find returns its address.
         // A table without a find (the units) answers from the caller.
-        return finder_ == nullptr ? nullptr
-                                  : const_cast<Record*>((hir_.*finder_)(id));
+        Record* const result = finder_ == nullptr
+            ? nullptr
+            : const_cast<Record*>((hir_.*finder_)(id));
+        if (finder_ != nullptr && semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 per-walker index
+            // (the first record of each id, built from the whole table).
+            const Record* old_found = nullptr;
+            for (const auto& record : records_) {
+                if (record.id.value() == id.value()) {
+                    old_found = &record;
+                    break;
+                }
+            }
+            if (old_found != result) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "compiled_design_vhdl_analysis_walk.cpp:Table::find: "
+                    "record of an id");
+            }
+        }
+        return result;
     }
 
     [[nodiscard]] std::vector<Record>& table() const noexcept { return records_; }
@@ -88,6 +106,30 @@ public:
                 &unit, units_.table().data() + units_.table().size())
             && unit.id == (&unit)->id) {
             owner = const_cast<vhdl::Unit*>(&unit);
+        }
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 Table::find on the
+            // units (dense hit, else the first record of the id).
+            const vhdl::Unit* old_owner = nullptr;
+            if (unit.id.valid()) {
+                const auto& table = units_.table();
+                if (unit.id.value() < table.size()
+                    && table[unit.id.value()].id == unit.id) {
+                    old_owner = &table[unit.id.value()];
+                } else {
+                    for (const auto& record : table) {
+                        if (record.id.value() == unit.id.value()) {
+                            old_owner = &record;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (old_owner != owner) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "compiled_design_vhdl_analysis_walk.cpp:Walker::walk: "
+                    "owner unit of an id");
+            }
         }
         if (owner == nullptr) {
             return;

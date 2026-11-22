@@ -142,9 +142,11 @@ conversions retain exact arbitrary-width results, `std_logic_misc` reductions
 propagate standard-logic unknowns and use the historical identities on null
 vectors, and zero-width built-in vector constraints remain concrete through
 elaboration. Simultaneously importing signed and unsigned vector overloads is
-not resolved by preference: a genuinely conflicting expression fails with
-`FSIM-ELAB-VHSYN-001`; use one package, qualify `conv_integer`, or convert to an
-explicit standard numeric type.
+not resolved by preference: the homograph declarations of the two packages
+hide each other (IEEE 1076-2019 12.4), so an expression that needs one of them
+fails at compile time with `FSIM-VHDL-TYPE-001`; use one package, select the
+declaration by an expanded name, or convert to an explicit standard numeric
+type.
 
 The revision-indexed conformance corpus is published in
 `tests/feature_matrix/vhdl_revision_corpus.tsv`: every VHDL-87, VHDL-93,

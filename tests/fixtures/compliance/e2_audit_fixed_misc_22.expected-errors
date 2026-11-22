@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
+# Reports the package body issues by design for this fixture's cases (exact lines;
+# run_compliance.cmake requires each and fails on any other error report).
+189:14: error[FSIM-HDL-REPORT]: :ieee:fixed_pkg:from_hstring: Bad string X.8

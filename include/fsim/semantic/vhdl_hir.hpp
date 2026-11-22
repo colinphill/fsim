@@ -1653,6 +1653,9 @@ struct Unit {
     // (4.9): compile-time name analysis leaves its copied names to BD2's
     // re-analysis of instances (V4).
     bool package_instance_expansion { };
+    // The instantiated template as written, lower case, library-qualified
+    // ("ieee.fixed_generic_pkg"); empty for other units (gate BD2 E2).
+    std::string package_instance_template;
     // False when parsing retained a recovery node for syntax unavailable in
     // this unit's selected VHDL revision. Such HIR is inspectable and
     // serializable, but elaboration must not make it executable.

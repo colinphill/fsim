@@ -35,6 +35,27 @@ find_specialization(
     found = specializations.by_identity.find(
         semantic::sv::generated_specialization_source(identity));
   }
+  if (semantic::detail::verify_lookup_shadow()) {
+    // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
+    auto old_found = std::ranges::find(
+        specializations.specializations, identity,
+        &semantic::sv::ClassSpecialization::specialization_identity);
+    if (old_found == specializations.specializations.end()) {
+      old_found = std::ranges::find(
+          specializations.specializations,
+          semantic::sv::generated_specialization_source(identity),
+          &semantic::sv::ClassSpecialization::specialization_identity);
+    }
+    const semantic::sv::ClassSpecialization* const old_pointer
+        = old_found == specializations.specializations.end()
+        ? nullptr : &*old_found;
+    const semantic::sv::ClassSpecialization* const new_pointer
+        = found == specializations.by_identity.end() ? nullptr : found->second;
+    if (old_pointer != new_pointer) {
+      semantic::detail::lookup_shadow_mismatch(
+          "application_uvm_registry.cpp:find_specialization: specialization by identity");
+    }
+  }
   if (found == specializations.by_identity.end()) {
     throw std::out_of_range {
         "SystemVerilog class specialization '" + std::string { identity }
@@ -221,6 +242,23 @@ invoke_systemverilog_uvm_factory_method(
   if (const auto first = specializations.first_method.find(canonical_identity);
       first != specializations.first_method.end()) {
     method = first->second->uvm_role;
+  }
+  if (semantic::detail::verify_lookup_shadow()) {
+    // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
+    auto old_method = support::UvmRole::none;
+    for (const auto& candidate : specializations.specializations) {
+      const auto found = std::ranges::find(candidate.methods,
+          canonical_identity,
+          &semantic::sv::SpecializedClassMethod::canonical_identity);
+      if (found != candidate.methods.end()) {
+        old_method = found->uvm_role;
+        break;
+      }
+    }
+    if (old_method != method) {
+      semantic::detail::lookup_shadow_mismatch(
+          "application_uvm_registry.cpp:invoke_systemverilog_uvm_factory_method: first method role");
+    }
   }
   using support::UvmRole;
   if (method == UvmRole::factory_set_type_override_by_type

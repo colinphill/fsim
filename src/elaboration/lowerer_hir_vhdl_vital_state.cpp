@@ -41,15 +41,11 @@ bool Lowerer::is_hir_vhdl_vital_state_table_call(
             != semantic::vhdl::StatementKind::procedure_call) {
         return false;
     }
-    const auto& procedure = statement->vhdl->procedure;
-    const auto qualified_name = procedure.text();
-    if (!equal_ignoring_ascii_case(
-            vital_simple_name(qualified_name), "vitalstatetable")
-        || !has_vital_package_qualification(
-            qualified_name, "vital_primitives")) {
-        return false;
-    }
-    return hir_vhdl_vital_intrinsic_visible(procedure, statement->vhdl->scope);
+    const auto* const native = hir_vhdl_vital_native(statement_id);
+    return native != nullptr
+        && native->package_id
+            == semantic::VhdlNativePackage::ieee_vital_primitives
+        && native->name == semantic::VhdlNativeName::vitalstatetable;
 }
 
 bool Lowerer::lower_hir_vhdl_vital_state_table_call(
@@ -167,8 +163,9 @@ bool Lowerer::lower_hir_vhdl_vital_state_table_call(
     std::optional<SignalId> data_signal;
     std::optional<RegisterId> data_register;
     if (variable_profile) {
-        const auto data_source = specialized_hir_unit_->find_expression(
+        const auto data_view = specialized_hir_unit_->find_expression(
             *data_expression);
+        const auto* const data_source = data_view ? &*data_view : nullptr;
         const auto null_string = data_source
             && data_source->vhdl != nullptr
             && data_source->vhdl->kind
@@ -197,6 +194,25 @@ bool Lowerer::lower_hir_vhdl_vital_state_table_call(
             data_type.executable_width = data_width;
             data_register = lower_hir_expression(*data_expression, data_width,
                 frontend::SystemVerilogScalarKind::None, &data_type);
+            // A string literal of type STD_LOGIC_VECTOR (the formal's type,
+            // IEEE 1076-2019 9.3.2) is lowered by its characters alone, so
+            // "01" arrives in the two-state domain (lower_hir_expression_impl
+            // string_literal branch ignores the context type). Its element
+            // type is STD_ULOGIC: every character it carries ('0' or '1'
+            // when two-state; any other literal is already nine-valued)
+            // keeps its value in the nine-value domain.
+            if (data_register && data_source != nullptr
+                && data_source->vhdl != nullptr
+                && data_source->vhdl->kind
+                    == semantic::vhdl::ExpressionKind::string_literal
+                && register_domain(*data_register)
+                    == frontend::ValueDomain::Bit2) {
+                const auto promoted = allocate_register(
+                    data_width, frontend::ValueDomain::Logic9);
+                process_.operations.emplace_back(
+                    CopyRegister { promoted, *data_register });
+                data_register = promoted;
+            }
             if (!data_register
                 || register_domain(*data_register)
                     != frontend::ValueDomain::Logic9) {
@@ -343,6 +359,20 @@ bool Lowerer::lower_hir_vhdl_vital_state_table_call(
             inverted(either(zero, one)), zero, one
         };
     };
+    // To_X01 of one element: L and 0 -> 0, H and 1 -> 1, anything else X.
+    const auto x01_value = [&](const RegisterId value) {
+        const auto classes = x01_classes(value);
+        const auto one_or_x = allocate_register(
+            1U, frontend::ValueDomain::Logic9);
+        process_.operations.emplace_back(ConditionalSelect { one_or_x,
+            classes[2], logic_constant(runtime::Logic9::one),
+            logic_constant(runtime::Logic9::x) });
+        const auto result = allocate_register(
+            1U, frontend::ValueDomain::Logic9);
+        process_.operations.emplace_back(ConditionalSelect { result,
+            classes[1], logic_constant(runtime::Logic9::zero), one_or_x });
+        return result;
+    };
     const auto symbol_match = [&](const char symbol,
                                   const RegisterId previous,
                                   const RegisterId current,
@@ -403,6 +433,18 @@ bool Lowerer::lower_hir_vhdl_vital_state_table_call(
 
     std::vector<RegisterId> outputs(
         result_width, logic_constant(runtime::Logic9::x));
+    // A matched row whose output portion holds a symbol StateTableOutMap maps
+    // to '-' (an edge symbol, 'B'; body :18245-18249) is the run-time error
+    // ErrOutSym of StateOutputX01Z (:18955-18968): ERROR "VitalStateTable:
+    // Illegal symbol in the output portion of a Truth/State table." with the
+    // symbol, and the whole result is 'X' (:19045-19075). Rows in table order
+    // are matched first-to-last, so the error is raised only when this row is
+    // the one that matched (no earlier row matched).
+    struct OutputError {
+        RegisterId row_match;
+        char symbol { };
+    };
+    std::vector<OutputError> output_errors;  // in reverse table order
     for (auto row_id = table->vhdl->operands.rbegin();
          row_id != table->vhdl->operands.rend(); ++row_id) {
         const auto row = specialized_hir_unit_->find_expression(*row_id);
@@ -471,6 +513,35 @@ bool Lowerer::lower_hir_vhdl_vital_state_table_call(
             }
             row_match = both(row_match, *matched);
         }
+        // The first illegal output symbol, the rightmost column first (k = 0
+        // is the last column of the row, body :19062-19070).
+        char bad_output { };
+        for (std::size_t k { }; k < result_width && bad_output == 0; ++k) {
+            const auto table_column = data_width + num_states
+                + (result_width - 1U - k);
+            const auto symbol_expression
+                = specialized_hir_unit_->find_expression(
+                    row->vhdl->operands[table_column]);
+            const auto symbol = symbol_expression
+                    && symbol_expression->vhdl != nullptr
+                ? vital_state_symbol(*symbol_expression->vhdl)
+                : std::nullopt;
+            if (!symbol) {
+                report("FSIM-ELAB-VITAL-016",
+                    "a VitalStateTable output column requires X, 0, 1, -, Z, "
+                    "or S",
+                    hir_expression_span(
+                        row->vhdl->operands[table_column], statement_span));
+                return true;
+            }
+            if (*symbol != 'X' && *symbol != '0' && *symbol != '1'
+                && *symbol != '-' && *symbol != 'Z' && *symbol != 'S') {
+                bad_output = *symbol;
+            }
+        }
+        if (bad_output != 0) {
+            output_errors.push_back({ row_match, bad_output });
+        }
         for (std::size_t output { }; output < result_width; ++output) {
             const auto table_column = data_width + num_states + output;
             const auto symbol_expression
@@ -481,7 +552,9 @@ bool Lowerer::lower_hir_vhdl_vital_state_table_call(
                 ? vital_state_symbol(*symbol_expression->vhdl)
                 : std::nullopt;
             RegisterId value { };
-            if (symbol && *symbol == 'X') {
+            if (bad_output != 0) {
+                value = logic_constant(runtime::Logic9::x);
+            } else if (symbol && *symbol == 'X') {
                 value = logic_constant(runtime::Logic9::x);
             } else if (symbol && *symbol == '0') {
                 value = logic_constant(runtime::Logic9::zero);
@@ -489,8 +562,14 @@ bool Lowerer::lower_hir_vhdl_vital_state_table_call(
                 value = logic_constant(runtime::Logic9::one);
             } else if (symbol && *symbol == 'Z') {
                 value = logic_constant(runtime::Logic9::z);
-            } else if (symbol && (*symbol == '-' || *symbol == 'S')) {
-                value = bit(result_register, result_width, output);
+            } else if (symbol && *symbol == '-') {
+                // StateTableOutMap maps '-' to 'X' (body :18245-18249).
+                value = logic_constant(runtime::Logic9::x);
+            } else if (symbol && *symbol == 'S') {
+                // 'S' maps to 'W', which StateOutputX01Z (:18937-18954)
+                // turns into To_X01Z(PrevOut); PrevOut is the present state
+                // already converted by To_X01 (:24209-24211).
+                value = x01_value(bit(result_register, result_width, output));
             } else {
                 report("FSIM-ELAB-VITAL-016",
                     "a VitalStateTable output column requires X, 0, 1, -, Z, "
@@ -507,6 +586,25 @@ bool Lowerer::lower_hir_vhdl_vital_state_table_call(
         }
     }
 
+    {
+        // Forward table order: a row's error is raised when it matches and no
+        // earlier row did.
+        auto earlier_matched = bool_constant(false);
+        for (auto error = output_errors.rbegin();
+             error != output_errors.rend(); ++error) {
+            const auto selected = both(error->row_match,
+                inverted(earlier_matched));
+            process_.operations.emplace_back(Assert {
+                inverted(selected),
+                InternedString { std::string {
+                    "VitalStateTable: Illegal symbol in the output portion "
+                    "of a Truth/State table." }
+                    + error->symbol },
+                AssertionSeverity::error,
+                runtime_source_location(statement_span) });
+            earlier_matched = either(earlier_matched, error->row_match);
+        }
+    }
     auto evaluated = outputs.front();
     if (result_width > 1U) {
         evaluated = allocate_register(
@@ -517,10 +615,29 @@ bool Lowerer::lower_hir_vhdl_vital_state_table_call(
     if (variable_profile) {
         process_.operations.emplace_back(
             CopyRegister { result_register, evaluated });
-        if (data_width != 0U) {
-            process_.operations.emplace_back(Insert { *previous_register,
-                *previous_register, *data_register,
-                static_cast<std::uint32_t>(previous_width - data_width) });
+        // PrevDataAlias(0 TO InputSize - 1) := To_X01(DataIn) and
+        // PreviousDataIn := PrevDataAlias, itself To_X01(PreviousDataIn)
+        // elsewhere (body :24209-24251): the whole vector is stored
+        // converted.
+        if (previous_width != 0U) {
+            std::vector<RegisterId> converted;
+            converted.reserve(previous_width);
+            for (std::size_t column { }; column < previous_width; ++column) {
+                converted.push_back(column < data_width
+                        ? x01_value(bit(*data_register, data_width, column))
+                        : x01_value(bit(
+                              *previous_register, previous_width, column)));
+            }
+            auto stored = converted.front();
+            if (previous_width > 1U) {
+                stored = allocate_register(
+                    previous_width, frontend::ValueDomain::Logic9);
+                process_.operations.emplace_back(Concatenate { stored,
+                    std::move(converted),
+                    static_cast<std::uint32_t>(previous_width) });
+            }
+            process_.operations.emplace_back(
+                CopyRegister { *previous_register, stored });
         }
     } else {
         process_.operations.emplace_back(

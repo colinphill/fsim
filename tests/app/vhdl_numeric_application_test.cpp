@@ -435,7 +435,9 @@ begin
   sxt137 <= sxt(conv_std_logic_vector(-3, 4), 137);
   shifted_left <= shl(conv_unsigned(3, 8), conv_unsigned(2, 8));
   shifted_right <= shr(conv_signed(-8, 8), conv_unsigned(2, 8));
-  signed_integer <= conv_integer(conv_signed(-7, 137));
+  -- STD_LOGIC_ARITH's CONV_INTEGER takes at most 32 elements of a SIGNED
+  -- (its body asserts ARG'length <= 32 with severity FAILURE).
+  signed_integer <= conv_integer(conv_signed(-7, 32));
   ones <= "1111";
   unknowns <= "11X1";
   reduced_and <= and_reduce(ones);
@@ -469,7 +471,9 @@ use ieee.std_logic_1164.all;
 use ieee.std_logic_signed.all;
 architecture rtl of synopsys_signed_app is
   signal a_down, b_down : std_logic_vector(7 downto 0);
-  signal sum_down, difference_down, product_down : std_logic_vector(7 downto 0);
+  signal sum_down, difference_down : std_logic_vector(7 downto 0);
+  -- "*" returns L'length + R'length elements (the package body).
+  signal product_down : std_logic_vector(15 downto 0);
   signal absolute_down, negated_down, plus_integer_down : std_logic_vector(7 downto 0);
   signal shifted_down : std_logic_vector(7 downto 0);
   signal less_down, less_zero_down : boolean;
@@ -520,7 +524,9 @@ use ieee.std_logic_1164.all;
 use ieee.std_logic_unsigned.all;
 architecture rtl of synopsys_unsigned_app is
   signal a_down, b_down : std_logic_vector(7 downto 0);
-  signal sum_down, difference_down, product_down : std_logic_vector(7 downto 0);
+  signal sum_down, difference_down : std_logic_vector(7 downto 0);
+  -- "*" returns L'length + R'length elements (the package body).
+  signal product_down : std_logic_vector(15 downto 0);
   signal plus_integer_down, shifted_down : std_logic_vector(7 downto 0);
   signal less_down, less_zero_down : boolean;
   signal integer_down : integer;
@@ -904,7 +910,7 @@ end architecture;
             {
                 "11111110",
                 "11111010",
-                "11111000",
+                "1111111111111000",
                 "00000100",
                 "11111110",
                 "11111101",
@@ -942,7 +948,7 @@ end architecture;
             {
                 "11111110",
                 "11111010",
-                "11111000",
+                "0000000111111000",
                 "11111101",
                 "00111111",
                 "0",
@@ -1005,7 +1011,12 @@ end architecture;
         make_config(
             directory.path, synopsys_ambiguous, "synopsys_ambiguous",
             "synopsys-ambiguous", fsim::project::Optimization::o0),
-        { "FSIM-ELAB-VHSYN-001" });
+        // Both packages declare "+" (STD_LOGIC_VECTOR, STD_LOGIC_VECTOR)
+        // return STD_LOGIC_VECTOR: homographs made potentially visible by
+        // two use clauses are both made directly visible (IEEE 1076-2019
+        // 12.4 c: each is the declaration of a subprogram), so the operator
+        // has two interpretations at compile-time typing (12.5).
+        { "FSIM-VHDL-TYPE-002" });
     verify_diagnostics(
         make_config(
             directory.path, invalid, "numeric_invalid", "numeric-invalid",
@@ -1032,6 +1043,6 @@ end architecture;
            "packages=std_logic_signed/std_logic_unsigned/std_logic_arith/"
            "std_logic_misc engines=interpreter/llvm-o0/llvm-o2 widths=137 "
            "nulls=6 directions=ascending/descending "
-           "ambiguity=FSIM-ELAB-VHSYN-001 resources=as6g/delta1000\n";
+           "ambiguity=FSIM-VHDL-TYPE-002 resources=as6g/delta1000\n";
     return 0;
 }

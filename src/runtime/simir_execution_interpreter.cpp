@@ -10,6 +10,7 @@
 #include "simir_execution_context.hpp"
 #include "simir_execution_shared.hpp"
 #include "simir_internal.hpp"
+#include "simir_kernel_word_ops.hpp"
 #include "simir_signal_attributes.hpp"
 #include "fsim/runtime/code_coverage.hpp"
 #include "fsim/runtime/logic.hpp"
@@ -1139,9 +1140,19 @@ bool Interpreter::Impl::execute_operation(ProcessState& process,
                 get_register(process, op.rhs));
             ++process.pc;
         } else if constexpr (std::is_same_v<OperationType, Reduction>) {
-            get_register(process, op.destination) = reduce_value(
-                op.operation,
-                get_register(process, op.source));
+            // E2 F7: a std_logic operand into a std_logic result is the
+            // nine-valued reduction (std_logic_1164-body :509-576).
+            get_register(process, op.destination)
+                = kernel_word::reduces_nine_valued(op.operation)
+                    && register_value_kind(process, op.destination)
+                        == ValueKind::logic9
+                    && register_value_kind(process, op.source)
+                        == ValueKind::logic9
+                ? kernel_word::reduce_logic9_value(
+                      op.operation, get_register(process, op.source))
+                : reduce_value(
+                      op.operation,
+                      get_register(process, op.source));
             ++process.pc;
         } else if constexpr (std::is_same_v<OperationType, CountOnes>) {
             get_register(process, op.destination) = count_ones_value(
@@ -2108,54 +2119,26 @@ bool Interpreter::Impl::execute_operation(ProcessState& process,
             }
             ++process.pc;
         } else if constexpr (std::is_same_v<OperationType, StringReport>) {
-            const auto& encoded = get_register(process, op.severity);
-            if (encoded.width() != 2
-                || encoded.get(0) == Logic4::x
-                || encoded.get(0) == Logic4::z
-                || encoded.get(1) == Logic4::x
-                || encoded.get(1) == Logic4::z) {
-                fail(
-                    process,
-                    "VHDL severity expression produced an invalid value");
-            }
-            const auto ordinal = (encoded.get(0) == Logic4::one ? 1U : 0U)
-                | (encoded.get(1) == Logic4::one ? 2U : 0U);
-            const auto severity = static_cast<AssertionSeverity>(ordinal);
+            // E2 K2: one implementation with the static kernel
+            // (run_vhdl_string_report).
             const auto& message = get_string_register(process, op.message);
-            if (process.program().language_standard() == "2019") {
-                execute_vhdl_report(
-                    process, process.pc, message, severity,
-                    op.source, op.standalone);
-            } else if (severity == AssertionSeverity::failure) {
-                if (op.standalone && report_hook) {
-                    report_hook(
-                        process.id,
-                        message,
-                        severity,
-                        op.source,
-                        scheduler.now(),
-                        scheduler.delta());
-                }
-                throw AssertionError(
-                    process.id,
-                    process.pc,
-                    message.empty()
-                        ? (op.standalone
-                                  ? "report failure"
-                                  : "assertion failed")
-                        : message,
-                    severity,
-                    op.source,
-                    op.standalone);
-            } else if (report_hook) {
-                report_hook(
-                    process.id,
-                    message,
-                    severity,
-                    op.source,
-                    scheduler.now(),
-                    scheduler.delta());
-            }
+            run_vhdl_string_report(op, get_register(process, op.severity), message,
+                process.program().language_standard() == "2019", process.id,
+                process.pc,
+                [&] {
+                    fail(process,
+                        "VHDL severity expression produced an invalid value");
+                },
+                [&](const AssertionSeverity severity) {
+                    execute_vhdl_report(process, process.pc, message, severity,
+                        op.source, op.standalone);
+                },
+                [&](const AssertionSeverity severity) {
+                    if (report_hook) {
+                        report_hook(process.id, message, severity, op.source,
+                            scheduler.now(), scheduler.delta());
+                    }
+                });
             ++process.pc;
         } else if constexpr (std::is_same_v<OperationType, TimeDisplay>) {
             auto text = make_time_output(

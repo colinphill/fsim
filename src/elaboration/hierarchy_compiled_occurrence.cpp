@@ -116,10 +116,48 @@ const semantic::CompiledReference* find_instance_reference(
             named_match = &reference;
         }
     }
-    if (named_match != nullptr && !ambiguous_name) {
-        return named_match;
+    const auto* const result = named_match != nullptr && !ambiguous_name
+        ? named_match
+        : ambiguous_source ? nullptr : source_match;
+    if (semantic::detail::verify_lookup_shadow()) {
+        // BD2 E2 shadow (verify only): the 2ca63ec8 loop over every reference.
+        const semantic::CompiledReference* old_source = nullptr;
+        const semantic::CompiledReference* old_named = nullptr;
+        bool old_ambiguous_source = false;
+        bool old_ambiguous_name = false;
+        for (const auto& reference : design.references()) {
+            if (reference.owner != owner
+                || reference.kind != instance.reference_kind
+                || reference.source != instance.source) {
+                continue;
+            }
+            if (old_source != nullptr
+                && old_source->target != reference.target) {
+                old_ambiguous_source = true;
+            } else if (old_source == nullptr) {
+                old_source = &reference;
+            }
+            if (!equal_ignoring_ascii_case(reference.name, target)) {
+                continue;
+            }
+            if (old_named != nullptr
+                && old_named->target != reference.target) {
+                old_ambiguous_name = true;
+            } else if (old_named == nullptr) {
+                old_named = &reference;
+            }
+        }
+        const auto* const old_result
+            = old_named != nullptr && !old_ambiguous_name
+            ? old_named
+            : old_ambiguous_source ? nullptr : old_source;
+        if (old_result != result) {
+            semantic::detail::lookup_shadow_mismatch(
+                "hierarchy_compiled_occurrence.cpp:find_instance_reference: "
+                "references of the owner");
+        }
     }
-    return ambiguous_source ? nullptr : source_match;
+    return result;
 }
 
 } // namespace

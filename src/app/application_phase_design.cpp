@@ -148,11 +148,33 @@ namespace {
     }
 
     std::string selected_root_identity(
+        const BuiltProject& project,
         const SpecializationUnits& units,
         const std::string_view alias,
         const std::string_view fallback)
     {
         const auto found = units.find(alias);
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 find_if over every
+            // specialization.
+            const auto old_found = std::ranges::find_if(
+                project.design.specializations(),
+                [&](const auto& specialization) {
+                    return specialization.instance == alias;
+                });
+            const auto old_identity = old_found
+                    == project.design.specializations().end()
+                ? std::string { fallback }
+                : old_found->unit;
+            const auto new_identity = std::string {
+                found == units.end() ? fallback : found->second
+            };
+            if (old_identity != new_identity) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "application_phase_design.cpp:selected_root_identity: "
+                    "first specialization of an instance");
+            }
+        }
         return std::string { found == units.end() ? fallback : found->second };
     }
 
@@ -375,6 +397,25 @@ namespace {
             }
             return false;
         };
+        const auto checked_systemc_parent = [&](const std::string& path) {
+            const auto indexed = has_systemc_parent(path);
+            if (semantic::detail::verify_lookup_shadow()) {
+                // BD2 E2 shadow (verify only): the 2ca63ec8 any_of over
+                // every instance path.
+                const auto old_parent = std::ranges::any_of(
+                    instance_paths, [&](const auto& parent) {
+                        return parent.size() < path.size()
+                            && path.starts_with(parent)
+                            && path[parent.size()] == '.';
+                    });
+                if (old_parent != indexed) {
+                    semantic::detail::lookup_shadow_mismatch(
+                        "application_phase_design.cpp:rehydrate_systemc: "
+                        "SystemC parent instance of a path");
+                }
+            }
+            return indexed;
+        };
         std::map<std::string, std::uint64_t> new_handles_by_path;
         std::unordered_map<std::uint64_t, std::string> old_paths_by_handle;
         const auto remember = [&](const std::uint64_t handle, std::string path) {
@@ -407,7 +448,7 @@ namespace {
         }
 
         for (const auto& instance : state.systemc_instances) {
-            if (has_systemc_parent(instance.instance)) {
+            if (checked_systemc_parent(instance.instance)) {
                 continue;
             }
             const auto target = systemc_target(instance.target);
@@ -668,7 +709,7 @@ static bool publish_design_artifact_impl(
             ? project.design.roots()[index]
             : root.alias;
         metadata.roots.push_back({ alias, root.target,
-            selected_root_identity(root_units, alias, root.target) });
+            selected_root_identity(project, root_units, alias, root.target) });
     }
     // A configuration with several design cells expands one selected top to
     // one root per cell (IEEE 1800-2023 33.4.1.1).
@@ -679,7 +720,7 @@ static bool publish_design_artifact_impl(
             index < project.design.roots().size(); ++index) {
             const auto& alias = project.design.roots()[index];
             metadata.roots.push_back({ alias, root.target,
-                selected_root_identity(root_units, alias, root.target) });
+                selected_root_identity(project, root_units, alias, root.target) });
         }
     }
     if (metadata.roots.empty() && !config.project.top.empty()) {
@@ -687,7 +728,7 @@ static bool publish_design_artifact_impl(
             ? std::string { "top" }
             : project.design.roots().front();
         metadata.roots.push_back({ alias, config.project.top,
-            selected_root_identity(root_units, alias, config.project.top) });
+            selected_root_identity(project, root_units, alias, config.project.top) });
     }
     fsim::runtime::SystemVerilogUvmCheckpointProvenance uvm_provenance;
     uvm_provenance.content_identity = project.cache_key;

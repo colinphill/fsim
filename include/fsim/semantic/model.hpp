@@ -57,6 +57,25 @@ namespace detail {
     }();
     return verify;
 }
+
+// Gate BD2 E2 (owner 11-21): every whole-table loop converted to an index in
+// E1 keeps its old loop as a verify-mode shadow. Under
+// FSIM_VERIFY_LOOKUP_INDEXES=1 the site runs the old loop too and compares
+// the answers (the same results in the same order); a difference aborts and
+// names the site.
+[[nodiscard]] inline bool verify_lookup_shadow() noexcept
+{
+    return verify_dense_record_tables();
+}
+
+[[noreturn]] inline void lookup_shadow_mismatch(const char* site) noexcept
+{
+    std::fprintf(stderr,
+        "FSIM_VERIFY_LOOKUP_INDEXES: %s differs from the old whole-table "
+        "loop\n",
+        site);
+    std::abort();
+}
 } // namespace detail
 
 /// The record with `id` in a DENSE table (record `n` has id `n`): the

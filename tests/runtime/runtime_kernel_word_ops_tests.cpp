@@ -13,6 +13,8 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <vector>
+#include <string_view>
 
 namespace {
 
@@ -168,6 +170,125 @@ void logic9_equivalence()
             expect(kw::reduce(operation, value, width),
                 as_logic4(reduce_value(operation, reference), "logic9 reduce"),
                 "logic9 reduce " + std::to_string(raw));
+        }
+    }
+}
+
+// The std_logic_1164 "and", "or" and "xor" tables (std_logic_1164 body), rows
+// and columns in Logic9 order U X 0 1 Z W L H -.
+[[nodiscard]] Logic9 logic9_table(const ReductionOperator operation,
+    const Logic9 lhs, const Logic9 rhs)
+{
+    static constexpr std::string_view and_table[9] = {
+        "UU0UUU0UU", "UX0XXX0XX", "000000000", "UX01XX01X", "UX0XXX0XX",
+        "UX0XXX0XX", "000000000", "UX01XX01X", "UX0XXX0XX" };
+    static constexpr std::string_view or_table[9] = {
+        "UUU1UUU1U", "UXX1XXX1X", "UX01XX01X", "111111111", "UXX1XXX1X",
+        "UXX1XXX1X", "UX01XX01X", "111111111", "UXX1XXX1X" };
+    static constexpr std::string_view xor_table[9] = {
+        "UUUUUUUUU", "UXXXXXXXX", "UX01XX01X", "UX10XX10X", "UXXXXXXXX",
+        "UXXXXXXXX", "UX01XX01X", "UX10XX10X", "UXXXXXXXX" };
+    const auto& table = operation == ReductionOperator::bit_and ? and_table
+        : operation == ReductionOperator::bit_or               ? or_table
+                                                               : xor_table;
+    const auto symbol = table[static_cast<std::size_t>(lhs)]
+                             [static_cast<std::size_t>(rhs)];
+    return symbol == 'U' ? Logic9::u
+        : symbol == 'X'  ? Logic9::x
+        : symbol == '0'  ? Logic9::zero
+                         : Logic9::one;
+}
+
+[[nodiscard]] Logic9 logic9_fold(const ReductionOperator operation,
+    const std::vector<Logic9>& elements)
+{
+    auto result = operation == ReductionOperator::bit_and ? Logic9::one
+                                                          : Logic9::zero;
+    for (const auto element : elements) {
+        result = logic9_table(operation, result, element);
+    }
+    return result;
+}
+
+void logic9_reductions()
+{
+    // The nine-valued reductions (E2 F7) against the per-element fold of the
+    // std_logic_1164 tables: the any-width value function and the narrow
+    // kernel word form (register word plus 'U' mask).
+    static constexpr std::string_view symbols = "UX01ZWLH-";
+    constexpr std::array operations {
+        ReductionOperator::bit_and, ReductionOperator::bit_or,
+        ReductionOperator::bit_xor };
+    for (int trial = 0; trial < 20000; ++trial) {
+        const auto width = trial % 50 == 0 ? std::size_t { 0 }
+            : static_cast<std::size_t>(random_width(trial % 3 == 0 ? 200U : 64U));
+        const auto bias = random_engine() % 9U;
+        const auto spread = 1U + random_engine() % 9U;
+        std::vector<Logic9> elements(width);
+        std::string text(width, '0');
+        for (std::size_t index = 0U; index < width; ++index) {
+            const auto code = (bias + random_engine() % spread) % 9U;
+            elements[index] = static_cast<Logic9>(code);
+            // MSB first: element index 0 is the rightmost character.
+            text[width - 1U - index] = symbols[code];
+        }
+        const auto value = PackedLogic4::from_logic9_msb_string(text);
+        for (const auto operation : operations) {
+            const auto expected = logic9_fold(operation, elements);
+            const auto got = kw::reduce_logic9_value(operation, value);
+            ++checks;
+            if (got.width() != 1U || got.get_logic9(0U) != expected) {
+                fail("reduce_logic9_value " + std::to_string(
+                    static_cast<int>(operation)) + " of " + text);
+            }
+        }
+        // Narrow registers hold U, X, 0, 1 and Z: 'U' is the word X with its
+        // mask bit set.
+        if (width == 0U || width > 64U) {
+            continue;
+        }
+        kw::Word word { 0U, 0U };
+        std::uint64_t unknown = 0U;
+        std::vector<Logic9> narrow(width);
+        for (std::size_t index = 0U; index < width; ++index) {
+            const auto bit = std::uint64_t { 1 } << index;
+            switch (random_engine() % 5U) {
+            case 0U:
+                word.a |= bit;
+                word.b |= bit;
+                unknown |= bit;
+                narrow[index] = Logic9::u;
+                break;
+            case 1U:
+                word.a |= bit;
+                word.b |= bit;
+                narrow[index] = Logic9::x;
+                break;
+            case 2U:
+                narrow[index] = Logic9::zero;
+                break;
+            case 3U:
+                word.a |= bit;
+                narrow[index] = Logic9::one;
+                break;
+            default:
+                word.b |= bit;
+                narrow[index] = Logic9::z;
+                break;
+            }
+        }
+        for (const auto operation : operations) {
+            const auto expected = logic9_fold(operation, narrow);
+            const auto got = kw::reduce9(operation, word, unknown,
+                static_cast<std::uint32_t>(width));
+            const auto code = got.unknown != 0U ? Logic9::u
+                : got.value.b != 0U             ? Logic9::x
+                : got.value.a != 0U             ? Logic9::one
+                                                : Logic9::zero;
+            ++checks;
+            if (code != expected) {
+                fail("reduce9 " + std::to_string(static_cast<int>(operation)));
+            }
         }
     }
 }
@@ -465,6 +586,7 @@ int main()
 {
     binary_ops();
     logic9_equivalence();
+    logic9_reductions();
     logic9_conversions();
     unary_ops();
     shift_ops();

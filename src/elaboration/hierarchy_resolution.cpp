@@ -2212,6 +2212,21 @@ void HierarchyBuilder::finish()
                     && retained.message == diagnostic.message
                     && retained.span == diagnostic.span;
             });
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 walk over every
+            // retained diagnostic.
+            const auto old_duplicate = std::ranges::any_of(
+                unique_diagnostics, [&](const Diagnostic& retained) {
+                    return retained.code == diagnostic.code
+                        && retained.message == diagnostic.message
+                        && retained.span == diagnostic.span;
+                });
+            if (old_duplicate != duplicate) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "hierarchy_resolution.cpp:HierarchyBuilder::finish: "
+                    "duplicate diagnostic");
+            }
+        }
         if (!duplicate) {
             bucket.push_back(unique_diagnostics.size());
             unique_diagnostics.push_back(std::move(diagnostic));
@@ -2332,9 +2347,26 @@ void HierarchyBuilder::register_systemverilog_resolution_functions(
     if (compiled_ == nullptr) {
         return;
     }
-    if (!systemverilog_resolution_unit_registrations_
-             .insert(unit.id.value())
-             .second) {
+    const auto first_registration
+        = systemverilog_resolution_unit_registrations_.insert(unit.id.value())
+              .second;
+    if (semantic::detail::verify_lookup_shadow()) {
+        // BD2 E2 shadow (verify only): the 2ca63ec8 find over the vector of
+        // registered units, kept beside the set only under the flag.
+        const auto old_registered = std::ranges::find(
+            systemverilog_resolution_unit_registrations_verify_, unit.id)
+            != systemverilog_resolution_unit_registrations_verify_.end();
+        if (old_registered == first_registration) {
+            semantic::detail::lookup_shadow_mismatch(
+                "hierarchy_resolution.cpp:register_systemverilog_resolution_"
+                "functions: unit already registered");
+        }
+        if (first_registration) {
+            systemverilog_resolution_unit_registrations_verify_.push_back(
+                unit.id);
+        }
+    }
+    if (!first_registration) {
         return;
     }
     // Each nettype's function is found once, whether or not a net uses it.
@@ -2440,6 +2472,25 @@ HierarchyBuilder::systemverilog_nettype_function(
                         !holders.empty()) {
                         owner = &compiled_->systemverilog_hir
                                      .classes()[holders.front()];
+                    }
+                    if (semantic::detail::verify_lookup_shadow()) {
+                        // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
+                        const semantic::sv::ClassDeclaration* old_owner
+                            = nullptr;
+                        for (const auto& candidate :
+                            compiled_->systemverilog_hir.classes()) {
+                            if (candidate.canonical_identity
+                                == next->base->declaration_identity) {
+                                old_owner = &candidate;
+                                break;
+                            }
+                        }
+                        if (old_owner != owner) {
+                            semantic::detail::lookup_shadow_mismatch(
+                                "hierarchy_resolution.cpp:"
+                                "systemverilog_nettype_function: base class "
+                                "by identity");
+                        }
                     }
                 }
             }

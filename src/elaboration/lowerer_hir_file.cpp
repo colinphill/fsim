@@ -123,16 +123,15 @@ enum class FileProcedure : std::uint8_t {
     sread
 };
 
-// The predefined file operations of a file type (IEEE 1076-2019 5.5.2) and
-// the IEEE.STD_LOGIC_TEXTIO procedures (still a projected package): they
-// have no declaration of their own, so a call is recognized by its
-// spelling and its operands. Every STD.TEXTIO and IEEE.STD_LOGIC_1164
-// procedure is a native declaration instead (file_native_procedure).
+// The predefined file operations of a file type (IEEE 1076-2019 5.5.2): they
+// have no declaration of their own, so a call is recognized by its spelling
+// and its operands. Every STD.TEXTIO, IEEE.STD_LOGIC_1164 and Synopsys
+// IEEE.STD_LOGIC_TEXTIO procedure is a native declaration instead
+// (file_native_procedure).
 // An analyzed unit stores the predefined operation of a procedure call on the
 // Statement (Statement::predefined_operation, gate BD2 E1), so the spelling
-// is read only for HREAD, HWRITE, OREAD and OWRITE of the projected
-// IEEE.STD_LOGIC_TEXTIO (removed in BD2 E2) and for a unit analysis did not
-// type (BD2 E6).
+// is read only for a call the typing did not decide and a unit analysis did
+// not type (BD2 E6).
 [[nodiscard]] FileProcedure vhdl_file_procedure_name(
     const std::string_view name) noexcept
 {
@@ -142,10 +141,6 @@ enum class FileProcedure : std::uint8_t {
         : simple == "read" ? FileProcedure::read
         : simple == "write" ? FileProcedure::write
         : simple == "flush" ? FileProcedure::flush
-        : simple == "hread" ? FileProcedure::hread
-        : simple == "hwrite" ? FileProcedure::hwrite
-        : simple == "oread" ? FileProcedure::oread
-        : simple == "owrite" ? FileProcedure::owrite
         : simple == "file_rewind" ? FileProcedure::file_rewind
         : simple == "file_seek" ? FileProcedure::file_seek
         : simple == "file_truncate" ? FileProcedure::file_truncate
@@ -173,8 +168,10 @@ enum class FileProcedure : std::uint8_t {
 }
 
 // The native entry `declaration` denotes when it is a declaration of
-// STD.TEXTIO or IEEE.STD_LOGIC_1164, or a subprogram alias of one (the
-// TEXTIO aliases BREAD, SWRITE, HEX_READ, ...); null for any other.
+// STD.TEXTIO, IEEE.STD_LOGIC_1164 or the Synopsys IEEE.STD_LOGIC_TEXTIO (the
+// VHDL-2008 STD_LOGIC_TEXTIO declares aliases of the 1164 procedures), or a
+// subprogram alias of one (the TEXTIO aliases BREAD, SWRITE, HEX_READ, ...);
+// null for any other.
 [[nodiscard]] const semantic::VhdlNativeIntrinsic*
 file_native_declaration(const semantic::SpecializedHirUnit& unit,
     const semantic::DeclarationId declaration_id,
@@ -188,6 +185,8 @@ file_native_declaration(const semantic::SpecializedHirUnit& unit,
         return entry->package_id == semantic::VhdlNativePackage::std_textio
                 || entry->package_id
                     == semantic::VhdlNativePackage::ieee_std_logic_1164
+                || entry->package_id
+                    == semantic::VhdlNativePackage::ieee_std_logic_textio
             ? entry
             : nullptr;
     }
@@ -988,8 +987,8 @@ bool Lowerer::is_hir_vhdl_file_statement(
         return false;
     }
     // A declared callee is a file operation only when it is a native
-    // STD.TEXTIO or IEEE.STD_LOGIC_1164 procedure; every other declared
-    // procedure is ordinary VHDL, whatever its name.
+    // STD.TEXTIO, IEEE.STD_LOGIC_1164 or IEEE.STD_LOGIC_TEXTIO procedure;
+    // every other declared procedure is ordinary VHDL, whatever its name.
     if (statement->vhdl->resolved_procedure) {
         return file_native_procedure(file_native_declaration(
                    *specialized_hir_unit_,
@@ -1008,17 +1007,6 @@ bool Lowerer::is_hir_vhdl_file_statement(
         statement->vhdl->procedure.canonical.empty()
             ? statement->vhdl->procedure.spelling
             : statement->vhdl->procedure.canonical);
-    // The STD_LOGIC_TEXTIO procedures (projected) are file operations only
-    // when a declaration of that name is visible; otherwise the name
-    // denotes nothing (e.g. STD.TEXTIO HREAD before VHDL-2008, IEEE
-    // 1076-2019 16.4). Spelling kept until BD2 E2 (real STD_LOGIC_TEXTIO
-    // sources).
-    if (name == FileProcedure::hread || name == FileProcedure::hwrite
-        || name == FileProcedure::oread || name == FileProcedure::owrite) {
-        return !hir_vhdl_callable_candidates(
-            statement->vhdl->procedure, statement->vhdl->scope)
-                    .empty();
-    }
     // A call the typing did not decide (generic file types, BD2 E4) and a
     // unit analysis did not type (BD2 E6) have no stored identity: the
     // spelling decides, and predefined READ, WRITE and FLUSH take a file
@@ -3635,10 +3623,10 @@ bool Lowerer::lower_hir_vhdl_file_statement(
         return false;
     }
     const auto& call = *statement->vhdl;
-    // A declared callee is a native STD.TEXTIO or IEEE.STD_LOGIC_1164
-    // procedure (an alias such as SWRITE or BREAD denotes its target) or an
-    // ordinary procedure; the predefined file operations (IEEE 1076-2019
-    // 5.5.2) and the STD_LOGIC_TEXTIO procedures have no declaration.
+    // A declared callee is a native STD.TEXTIO, IEEE.STD_LOGIC_1164 or
+    // IEEE.STD_LOGIC_TEXTIO procedure (an alias such as SWRITE or BREAD
+    // denotes its target) or an ordinary procedure; the predefined file
+    // operations (IEEE 1076-2019 5.5.2) have no declaration.
     FileProcedure name;
     bool predefined { };
     const semantic::VhdlNativeIntrinsic* native { };
@@ -3651,15 +3639,22 @@ bool Lowerer::lower_hir_vhdl_file_statement(
         name = file_predefined_procedure(call.predefined_operation);
         predefined = true;
     } else {
-        // Spelling: HREAD, HWRITE, OREAD, OWRITE of the projected
-        // STD_LOGIC_TEXTIO (BD2 E2), a call the typing did not decide (BD2
-        // E4) and a unit analysis did not type (BD2 E6); the caller decided
+        // Spelling: a call the typing did not decide (BD2 E4) and a unit
+        // analysis did not type (BD2 E6); the caller decided
         // is_hir_vhdl_file_statement first.
         name = vhdl_file_procedure_name(call.procedure.text());
     }
     if (name == FileProcedure::none) {
         return false;
     }
+    // The Synopsys STD_LOGIC_TEXTIO procedures (its own native declarations,
+    // by identity: the VHDL-2008 package's aliases denote the 1164
+    // procedures) follow that package's body, not the 1164 or STD.TEXTIO
+    // semantics (third_party/synopsys-ieee/std_logic_textio.vhdl).
+    const bool synopsys_textio = native != nullptr
+        && native->kind == semantic::VhdlNativeKind::procedure
+        && native->package_id
+            == semantic::VhdlNativePackage::ieee_std_logic_textio;
     if (predefined
         && call.resolved_formals.size() != call.procedure_arguments.size()) {
         throw std::logic_error(
@@ -3879,6 +3874,22 @@ bool Lowerer::lower_hir_vhdl_file_statement(
         }
     };
     const auto textio_scalar_class = [&](const semantic::ExpressionId value) {
+        // A qualified expression of STD_ULOGIC or STD_LOGIC (`std_ulogic'('X')`)
+        // is a STD_ULOGIC value, not a CHARACTER literal, whatever literal it
+        // qualifies (IEEE 1076-2019 9.3.5).
+        if (const auto qualified_expression
+            = specialized_hir_unit_->find_expression(value);
+            qualified_expression && qualified_expression->vhdl != nullptr
+            && qualified_expression->vhdl->interpretation
+                == semantic::vhdl::Interpretation::qualified) {
+            if (const auto qualified_subtype
+                = hir_vhdl_expression_subtype(value)) {
+                if (const auto logic9
+                    = logic9_class(qualified_subtype->type_mark.target)) {
+                    return *logic9;
+                }
+            }
+        }
         if (hir_expression_is_string(value, hir_process_scope_)) {
             return TextioScalarClass::string;
         }
@@ -4246,7 +4257,11 @@ bool Lowerer::lower_hir_vhdl_file_statement(
                 = value_class == TextioScalarClass::logic9_scalar
                 || value_class == TextioScalarClass::logic9_vector;
             if (logic9_read) {
-                conversion.vhdl_textio = VhdlTextioRead::logic9;
+                // The Synopsys body: its own white space, vector read and
+                // digit rules (std_logic_textio.vhdl T:92-143, T:291-512).
+                conversion.vhdl_textio = synopsys_textio
+                    ? VhdlTextioRead::logic9_synopsys
+                    : VhdlTextioRead::logic9;
             }
             std::optional<RegisterId> selection_target;
             std::optional<RegisterId> selection_scan_target;
@@ -4808,6 +4823,124 @@ bool Lowerer::lower_hir_vhdl_file_statement(
                         return bit == '0' || bit == '1';
                     })) {
                     literal_bits = decoded;
+                }
+            }
+            // The Synopsys HWRITE and OWRITE of STD_ULOGIC_VECTOR and
+            // STD_LOGIC_VECTOR write TO_BITVECTOR of the value (L and 0 give
+            // 0, H and 1 give 1, every other element 0) as one hex or octal
+            // digit per 4 or 3 bits; a length that is not a multiple writes
+            // nothing (T:372-408, T:515-543, T:560-564, T:582-586, T:604-608,
+            // T:626-630).
+            if (synopsys_textio && !literal_bits
+                && textio_scalar_class(*value)
+                    == TextioScalarClass::logic9_vector) {
+                const auto vector_width
+                    = hir_expression_width(*value, hir_process_scope_);
+                const std::size_t group
+                    = name == FileProcedure::hwrite ? 4U : 3U;
+                if (vector_width && *vector_width != 0U
+                    && *vector_width
+                        <= std::numeric_limits<std::uint32_t>::max()) {
+                    if (*vector_width % group != 0U) {
+                        // T:380-384, T:523-527: assertion of the default
+                        // severity ERROR, nothing is written.
+                        const auto message = allocate_string_register();
+                        process_.operations.emplace_back(LoadStringConstant {
+                            message,
+                            std::string {
+                                name == FileProcedure::hwrite
+                                    ? "HWRITE Error: Trying to read vector "
+                                      "with an odd (non multiple of 4) "
+                                      "length"
+                                    : "OWRITE Error: Trying to read vector "
+                                      "with an odd (non multiple of 3) "
+                                      "length" } });
+                        const auto severity = load_constant(
+                            unsigned_value(
+                                static_cast<std::uint64_t>(
+                                    runtime::simir::AssertionSeverity::error),
+                                2U),
+                            frontend::ValueDomain::Bit2);
+                        process_.operations.emplace_back(StringReport {
+                            message, severity, runtime_source_location(span),
+                            true });
+                        return true;
+                    }
+                    const auto logic_value
+                        = lower_hir_expression(*value, *vector_width);
+                    if (!logic_value || !lower_dynamic_field()) {
+                        return false;
+                    }
+                    const auto element_at = [&](const std::size_t bit) {
+                        if (*vector_width == 1U) {
+                            return *logic_value;
+                        }
+                        const auto element = allocate_register(
+                            1U, frontend::ValueDomain::Logic9);
+                        process_.operations.emplace_back(Extract {
+                            element, *logic_value,
+                            static_cast<std::uint32_t>(bit), 1U });
+                        return element;
+                    };
+                    // The '1' and 'H' constants are loaded once per call
+                    // site (5 operations per element: extract, two tests,
+                    // join, select).
+                    const auto load_state = [&](const char state) {
+                        const auto literal = allocate_register(
+                            1U, frontend::ValueDomain::Logic9);
+                        process_.operations.emplace_back(LoadConstant {
+                            literal,
+                            PackedLogic4::from_logic9_msb_string(
+                                std::string(1U, state)) });
+                        return literal;
+                    };
+                    const auto one_state = load_state('1');
+                    const auto high_state = load_state('H');
+                    const auto exactly = [&](const RegisterId element,
+                                             const RegisterId literal) {
+                        const auto matched = allocate_register(
+                            1U, frontend::ValueDomain::Boolean);
+                        process_.operations.emplace_back(Binary {
+                            BinaryOperator::case_equal, matched, element,
+                            literal });
+                        return matched;
+                    };
+                    const auto bit_constant = [&](const std::uint64_t one) {
+                        const auto constant = allocate_register(
+                            1U, frontend::ValueDomain::Bit2);
+                        process_.operations.emplace_back(LoadConstant {
+                            constant, unsigned_value(one, 1U) });
+                        return constant;
+                    };
+                    const auto zero_bit = bit_constant(0U);
+                    const auto one_bit = bit_constant(1U);
+                    std::vector<RegisterId> bits(*vector_width);
+                    for (std::size_t bit { }; bit < *vector_width; ++bit) {
+                        const auto element = element_at(bit);
+                        const auto is_one = exactly(element, one_state);
+                        const auto is_high = exactly(element, high_state);
+                        const auto high = allocate_register(
+                            1U, frontend::ValueDomain::Boolean);
+                        process_.operations.emplace_back(Binary {
+                            BinaryOperator::bit_or, high, is_one, is_high });
+                        const auto mapped = allocate_register(
+                            1U, frontend::ValueDomain::Bit2);
+                        process_.operations.emplace_back(ConditionalSelect {
+                            mapped, high, one_bit, zero_bit });
+                        bits[*vector_width - bit - 1U] = mapped;
+                    }
+                    auto two_state = bits.front();
+                    if (*vector_width != 1U) {
+                        two_state = allocate_register(
+                            *vector_width, frontend::ValueDomain::Bit2);
+                        process_.operations.emplace_back(Concatenate {
+                            two_state, std::move(bits),
+                            static_cast<std::uint32_t>(*vector_width) });
+                    }
+                    return append_radix_string(two_state, *vector_width,
+                        name == FileProcedure::hwrite
+                            ? OutputFormat::hexadecimal
+                            : OutputFormat::octal);
                 }
             }
             // HWRITE and OWRITE of STD_ULOGIC_VECTOR write TO_HSTRING and

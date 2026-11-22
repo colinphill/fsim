@@ -38,17 +38,7 @@
 
 namespace fsim::app::application_detail {
 
-void materialize_vital_types(frontend::DesignUnit& unit);
-
 namespace {
-
-    struct PackageSource {
-        std::string_view name;
-        std::string_view declaration;
-        std::string_view declaration_hash;
-        std::string_view body;
-        std::string_view body_hash;
-    };
 
     struct StdPackageSource {
         std::string_view name;
@@ -57,8 +47,6 @@ namespace {
     };
 
     constexpr std::string_view kIeeePackageRevision = "ieee-p1076:1076-2019:16a012320947d378611cc7457f64ed76cb52bac4";
-    constexpr std::string_view kVitalPackageRevision = "ieee-vital:2000:fsim-clean-room-v1";
-    constexpr std::string_view kSynopsysPackageRevision = "synopsys-legacy-ieee:1990-1992:fsim-synopsys-ieee-compat-v2";
 
     constexpr std::array kStdPackages {
         StdPackageSource { "standard", "std/standard.vhdl",
@@ -196,9 +184,11 @@ namespace {
     frontend::VhdlStandard ieee_package_minimum_standard(
         const std::string_view package)
     {
+        // VITAL is served in every edition (1995 profiles in VHDL-1987,
+        // 2000 elsewhere); VITAL_Memory only exists in the 2000 revision.
         if (package == "numeric_bit" || package == "numeric_std"
             || package == "math_real" || package == "math_complex"
-            || package.starts_with("vital_")) {
+            || package == "vital_memory") {
             return frontend::VhdlStandard::Vhdl1993;
         }
         if (package == "numeric_bit_unsigned"
@@ -227,6 +217,19 @@ namespace {
         ArtifactPackage { "ieee", "numeric_std_unsigned" },
         ArtifactPackage { "ieee", "math_real" },
         ArtifactPackage { "ieee", "math_complex" },
+        ArtifactPackage { "ieee", "std_logic_textio" },
+        ArtifactPackage { "ieee", "std_logic_arith" },
+        ArtifactPackage { "ieee", "std_logic_signed" },
+        ArtifactPackage { "ieee", "std_logic_unsigned" },
+        ArtifactPackage { "ieee", "std_logic_misc" },
+        ArtifactPackage { "ieee", "fixed_float_types" },
+        ArtifactPackage { "ieee", "fixed_generic_pkg" },
+        ArtifactPackage { "ieee", "fixed_pkg" },
+        ArtifactPackage { "ieee", "float_generic_pkg" },
+        ArtifactPackage { "ieee", "float_pkg" },
+        ArtifactPackage { "ieee", "vital_timing" },
+        ArtifactPackage { "ieee", "vital_primitives" },
+        ArtifactPackage { "ieee", "vital_memory" },
     };
 
     const ArtifactPackage* artifact_package(
@@ -326,360 +329,11 @@ namespace {
         return selected;
     }
 
-    constexpr std::string_view kVitalTimingSource = R"vhdl(-- SPDX-License-Identifier: Apache-2.0
-library ieee;
-use ieee.std_logic_1164.all;
-package vital_timing is
-  -- The public clean-room interface is represented by fsim's typed intrinsic
-  -- package metadata. No third-party VITAL package body is redistributed.
-end package vital_timing;
-)vhdl";
-
-    constexpr std::string_view kVitalPrimitivesSource = R"vhdl(-- SPDX-License-Identifier: Apache-2.0
-library ieee;
-use ieee.std_logic_1164.all;
-use ieee.vital_timing.all;
-package vital_primitives is
-  -- The public clean-room interface is represented by fsim's typed intrinsic
-  -- package metadata. No third-party VITAL package body is redistributed.
-end package vital_primitives;
-)vhdl";
-
-    constexpr std::string_view kVitalMemorySource = R"vhdl(-- SPDX-License-Identifier: Apache-2.0
-library ieee;
-use ieee.std_logic_1164.all;
-use ieee.vital_timing.all;
-use ieee.vital_primitives.all;
-package vital_memory is
-  -- The public clean-room interface is represented by fsim's typed intrinsic
-  -- package metadata. No third-party VITAL package body is redistributed.
-end package vital_memory;
-)vhdl";
-
-    constexpr std::array kPackages {
-        PackageSource {
-            "std_logic_textio",
-            "ieee/std_logic_textio.vhdl",
-            "526a2e1e0a05f35ae97fb046ec90ebe8250324390aab2f3adccde73e605e3937",
-            "",
-            "" },
-        PackageSource {
-            "fixed_float_types",
-            "ieee/fixed_float_types.vhdl",
-            "649090aaf4dbb7a6bf88a6720a265aaf3be0360f449eb1462777f1c7f48c249e",
-            "",
-            "" },
-        PackageSource {
-            "fixed_generic_pkg",
-            "ieee/fixed_generic_pkg.vhdl",
-            "76f98d70b4e5e80ee4411f3b669ac44beed112b8ea0d4fb89005a7aedd20ffef",
-            "ieee/fixed_generic_pkg-body.vhdl",
-            "b5e3731985388b9e396bc7c62949775e7b13241c3b53281262947ef88cb28fad" },
-        PackageSource {
-            "fixed_pkg",
-            "ieee/fixed_pkg.vhdl",
-            "bbd601960c294aa0675a91b4576f1fcfff2d612fe911ad8cc51ca2c10b1565cd",
-            "",
-            "" },
-        PackageSource {
-            "float_generic_pkg",
-            "ieee/float_generic_pkg.vhdl",
-            "f6bdde6dcd120358d8ce51b2760bdffaebd2e5a0ab5267fe9f7433eec89451d9",
-            "ieee/float_generic_pkg-body.vhdl",
-            "093b095a30ca301968d3a3680c995fee5e59cd34b3b93bdd04bfb1e7b00002d4" },
-        PackageSource {
-            "float_pkg",
-            "ieee/float_pkg.vhdl",
-            "46e9f26610bd457184960dadb39c7d0e9fd5e15a7662414e5c3e2a79e377e05a",
-            "",
-            "" },
-    };
-
-    std::string governed_package_digest(
-        const std::string_view declaration,
-        const std::string_view body = { })
-    {
-        if (body.empty()) {
-            return std::string { declaration };
-        }
-        std::string material { "fsim-vhdl-package-sources-v1\n" };
-        material += declaration;
-        material.push_back('\n');
-        material += body;
-        return support::Sha256::hex(support::Sha256::digest(material));
-    }
-
-    const PackageSource* ieee_package_source(const std::string_view name)
-    {
-        const auto found = std::ranges::find(kPackages, name,
-            &PackageSource::name);
-        return found == kPackages.end() ? nullptr : &*found;
-    }
-
     const StdPackageSource* std_package_source(const std::string_view name)
     {
         const auto found = std::ranges::find(kStdPackages, name,
             &StdPackageSource::name);
         return found == kStdPackages.end() ? nullptr : &*found;
-    }
-
-    bool is_synopsys_package(const std::string_view package)
-    {
-        return package == "std_logic_signed" || package == "std_logic_unsigned"
-            || package == "std_logic_arith" || package == "std_logic_misc";
-    }
-
-    std::string synopsys_package_revision(
-        const std::string_view package,
-        const frontend::VhdlStandard standard)
-    {
-        return std::string { kSynopsysPackageRevision } + ":"
-            + std::string { package } + ":vhdl-"
-            + std::string { frontend::to_string(standard) };
-    }
-
-    std::string synopsys_declaration_source(const std::string_view package)
-    {
-        std::string source = "-- SPDX-License-Identifier: Apache-2.0\n"
-                             "-- fsim clean-room intrinsic declaration projection. The historical\n"
-                             "-- ieee package name is non-standard and retains explicit Synopsys\n"
-                             "-- compatibility provenance in the analyzed design unit.\n"
-                             "library ieee;\nuse ieee.std_logic_1164.all;\n";
-        if (package == "std_logic_signed" || package == "std_logic_unsigned") {
-            source += "use ieee.std_logic_arith.all;\n";
-        }
-        source += "package " + std::string { package } + " is\n"
-            + "end package " + std::string { package } + ";\n";
-        return source;
-    }
-
-    void append_profile(
-        std::vector<std::string>& profiles,
-        const std::string_view name,
-        const std::string_view left,
-        const std::string_view right,
-        const std::string_view result)
-    {
-        profiles.push_back(std::string { name } + "(" + std::string { left }
-            + "," + std::string { right } + ")->" + std::string { result });
-    }
-
-    std::vector<std::string> synopsys_declarations(
-        const std::string_view package)
-    {
-        if (package == "std_logic_arith") {
-            return { "unsigned", "signed", "small_int", "+", "-", "abs", "*",
-                "<", "<=", ">", ">=", "=", "/=", "shl", "shr",
-                "conv_integer", "conv_unsigned", "conv_signed",
-                "conv_std_logic_vector", "ext", "sxt" };
-        }
-        if (package == "std_logic_signed") {
-            return { "+", "-", "abs", "*", "<", "<=", ">", ">=", "=", "/=",
-                "shl", "shr", "conv_integer" };
-        }
-        if (package == "std_logic_unsigned") {
-            return { "+", "-", "*", "<", "<=", ">", ">=", "=", "/=", "shl",
-                "shr", "conv_integer" };
-        }
-        return { "strength", "minomax", "strength_map", "strength_map_z",
-            "drive", "sense", "std_logic_vectortobit_vector",
-            "std_ulogic_vectortobit_vector", "std_ulogictobit", "and_reduce",
-            "nand_reduce", "or_reduce", "nor_reduce", "xor_reduce",
-            "xnor_reduce", "fun_buf3s", "fun_buf3sl", "fun_mux2x1",
-            "fun_maj23", "fun_wiredx" };
-    }
-
-    std::vector<std::string> synopsys_vector_profiles(
-        const bool signed_interpretation)
-    {
-        std::vector<std::string> profiles;
-        constexpr std::array arithmetic_operands {
-            std::pair<std::string_view, std::string_view> {
-                "std_logic_vector", "std_logic_vector" },
-            std::pair<std::string_view, std::string_view> {
-                "std_logic_vector", "integer" },
-            std::pair<std::string_view, std::string_view> {
-                "integer", "std_logic_vector" },
-            std::pair<std::string_view, std::string_view> {
-                "std_logic_vector", "std_logic" },
-            std::pair<std::string_view, std::string_view> {
-                "std_logic", "std_logic_vector" },
-        };
-        for (const auto operation : { std::string_view { "+" }, std::string_view { "-" } }) {
-            for (const auto& [left, right] : arithmetic_operands) {
-                append_profile(profiles, operation, left, right, "std_logic_vector");
-            }
-        }
-        profiles.push_back("+(std_logic_vector)->std_logic_vector");
-        if (signed_interpretation) {
-            profiles.push_back("-(std_logic_vector)->std_logic_vector");
-            profiles.push_back("abs(std_logic_vector)->std_logic_vector");
-        }
-        append_profile(
-            profiles, "*", "std_logic_vector", "std_logic_vector",
-            "std_logic_vector");
-        constexpr std::array relational_operands {
-            std::pair<std::string_view, std::string_view> {
-                "std_logic_vector", "std_logic_vector" },
-            std::pair<std::string_view, std::string_view> {
-                "std_logic_vector", "integer" },
-            std::pair<std::string_view, std::string_view> {
-                "integer", "std_logic_vector" },
-        };
-        for (const auto operation : { std::string_view { "<" }, std::string_view { "<=" },
-                 std::string_view { ">" }, std::string_view { ">=" },
-                 std::string_view { "=" }, std::string_view { "/=" } }) {
-            for (const auto& [left, right] : relational_operands) {
-                append_profile(profiles, operation, left, right, "boolean");
-            }
-        }
-        append_profile(
-            profiles, "shl", "std_logic_vector", "std_logic_vector",
-            "std_logic_vector");
-        append_profile(
-            profiles, "shr", "std_logic_vector", "std_logic_vector",
-            "std_logic_vector");
-        profiles.push_back("conv_integer(std_logic_vector)->integer");
-        return profiles;
-    }
-
-    std::vector<std::string> synopsys_arith_profiles()
-    {
-        std::vector<std::string> profiles;
-        constexpr std::array arithmetic_operands {
-            std::tuple<std::string_view, std::string_view, std::string_view> {
-                "unsigned", "unsigned", "unsigned" },
-            std::tuple<std::string_view, std::string_view, std::string_view> {
-                "signed", "signed", "signed" },
-            std::tuple<std::string_view, std::string_view, std::string_view> {
-                "unsigned", "signed", "signed" },
-            std::tuple<std::string_view, std::string_view, std::string_view> {
-                "signed", "unsigned", "signed" },
-            std::tuple<std::string_view, std::string_view, std::string_view> {
-                "unsigned", "integer", "unsigned" },
-            std::tuple<std::string_view, std::string_view, std::string_view> {
-                "integer", "unsigned", "unsigned" },
-            std::tuple<std::string_view, std::string_view, std::string_view> {
-                "signed", "integer", "signed" },
-            std::tuple<std::string_view, std::string_view, std::string_view> {
-                "integer", "signed", "signed" },
-            std::tuple<std::string_view, std::string_view, std::string_view> {
-                "unsigned", "std_ulogic", "unsigned" },
-            std::tuple<std::string_view, std::string_view, std::string_view> {
-                "std_ulogic", "unsigned", "unsigned" },
-            std::tuple<std::string_view, std::string_view, std::string_view> {
-                "signed", "std_ulogic", "signed" },
-            std::tuple<std::string_view, std::string_view, std::string_view> {
-                "std_ulogic", "signed", "signed" },
-        };
-        for (const auto operation : { std::string_view { "+" }, std::string_view { "-" } }) {
-            for (const auto& [left, right, result] : arithmetic_operands) {
-                append_profile(profiles, operation, left, right, result);
-                append_profile(
-                    profiles, operation, left, right, "std_logic_vector");
-            }
-        }
-        append_strings(
-            profiles,
-            std::array<std::string, 8> { "+(unsigned)->unsigned",
-                "+(signed)->signed", "-(signed)->signed", "abs(signed)->signed",
-                "+(unsigned)->std_logic_vector", "+(signed)->std_logic_vector",
-                "-(signed)->std_logic_vector", "abs(signed)->std_logic_vector" });
-        constexpr std::array multiply_operands {
-            std::tuple<std::string_view, std::string_view, std::string_view> {
-                "unsigned", "unsigned", "unsigned" },
-            std::tuple<std::string_view, std::string_view, std::string_view> {
-                "signed", "signed", "signed" },
-            std::tuple<std::string_view, std::string_view, std::string_view> {
-                "signed", "unsigned", "signed" },
-            std::tuple<std::string_view, std::string_view, std::string_view> {
-                "unsigned", "signed", "signed" },
-        };
-        for (const auto& [left, right, result] : multiply_operands) {
-            append_profile(profiles, "*", left, right, result);
-            append_profile(profiles, "*", left, right, "std_logic_vector");
-        }
-        constexpr std::array relational_operands {
-            std::pair<std::string_view, std::string_view> { "unsigned", "unsigned" },
-            std::pair<std::string_view, std::string_view> { "signed", "signed" },
-            std::pair<std::string_view, std::string_view> { "unsigned", "signed" },
-            std::pair<std::string_view, std::string_view> { "signed", "unsigned" },
-            std::pair<std::string_view, std::string_view> { "unsigned", "integer" },
-            std::pair<std::string_view, std::string_view> { "integer", "unsigned" },
-            std::pair<std::string_view, std::string_view> { "signed", "integer" },
-            std::pair<std::string_view, std::string_view> { "integer", "signed" },
-        };
-        for (const auto operation : { std::string_view { "<" }, std::string_view { "<=" },
-                 std::string_view { ">" }, std::string_view { ">=" },
-                 std::string_view { "=" }, std::string_view { "/=" } }) {
-            for (const auto& [left, right] : relational_operands) {
-                append_profile(profiles, operation, left, right, "boolean");
-            }
-        }
-        append_strings(
-            profiles,
-            std::array<std::string, 16> { "shl(unsigned,unsigned)->unsigned",
-                "shl(signed,unsigned)->signed", "shr(unsigned,unsigned)->unsigned",
-                "shr(signed,unsigned)->signed", "conv_integer(integer)->integer",
-                "conv_integer(unsigned)->integer", "conv_integer(signed)->integer",
-                "conv_integer(std_ulogic)->small_int",
-                "conv_unsigned(integer,integer)->unsigned",
-                "conv_unsigned(unsigned,integer)->unsigned",
-                "conv_unsigned(signed,integer)->unsigned",
-                "conv_unsigned(std_ulogic,integer)->unsigned",
-                "conv_signed(integer,integer)->signed",
-                "conv_signed(unsigned,integer)->signed",
-                "conv_signed(signed,integer)->signed",
-                "conv_signed(std_ulogic,integer)->signed" });
-        append_strings(
-            profiles,
-            std::array<std::string, 6> {
-                "conv_std_logic_vector(integer,integer)->std_logic_vector",
-                "conv_std_logic_vector(unsigned,integer)->std_logic_vector",
-                "conv_std_logic_vector(signed,integer)->std_logic_vector",
-                "conv_std_logic_vector(std_ulogic,integer)->std_logic_vector",
-                "ext(std_logic_vector,integer)->std_logic_vector",
-                "sxt(std_logic_vector,integer)->std_logic_vector" });
-        return profiles;
-    }
-
-    std::vector<std::string> synopsys_misc_profiles()
-    {
-        return { "strength_map(std_ulogic,strength)->std_logic",
-            "strength_map_z(std_ulogic,strength)->std_logic",
-            "drive(std_ulogic_vector)->std_logic_vector",
-            "drive(std_logic_vector)->std_ulogic_vector",
-            "sense(std_ulogic,std_ulogic,std_ulogic,std_ulogic)->std_logic",
-            "sense(std_ulogic_vector,std_ulogic,std_ulogic,std_ulogic)->std_logic_vector",
-            "sense(std_ulogic_vector,std_ulogic,std_ulogic,std_ulogic)->std_ulogic_vector",
-            "sense(std_logic_vector,std_ulogic,std_ulogic,std_ulogic)->std_logic_vector",
-            "sense(std_logic_vector,std_ulogic,std_ulogic,std_ulogic)->std_ulogic_vector",
-            "std_logic_vectortobit_vector(std_logic_vector)->bit_vector",
-            "std_ulogic_vectortobit_vector(std_ulogic_vector)->bit_vector",
-            "std_ulogictobit(std_ulogic)->bit", "and_reduce(std_logic_vector)->ux01",
-            "nand_reduce(std_logic_vector)->ux01", "or_reduce(std_logic_vector)->ux01",
-            "nor_reduce(std_logic_vector)->ux01", "xor_reduce(std_logic_vector)->ux01",
-            "xnor_reduce(std_logic_vector)->ux01",
-            "and_reduce(std_ulogic_vector)->ux01",
-            "nand_reduce(std_ulogic_vector)->ux01",
-            "or_reduce(std_ulogic_vector)->ux01",
-            "nor_reduce(std_ulogic_vector)->ux01",
-            "xor_reduce(std_ulogic_vector)->ux01",
-            "xnor_reduce(std_ulogic_vector)->ux01" };
-    }
-
-    std::vector<std::string> synopsys_profiles(const std::string_view package)
-    {
-        if (package == "std_logic_arith") {
-            return synopsys_arith_profiles();
-        }
-        if (package == "std_logic_signed") {
-            return synopsys_vector_profiles(true);
-        }
-        if (package == "std_logic_unsigned") {
-            return synopsys_vector_profiles(false);
-        }
-        return synopsys_misc_profiles();
     }
 
     bool uses_package(
@@ -835,350 +489,6 @@ end context ieee_std_context;
         }
     }
 
-    std::optional<std::vector<frontend::DesignUnit>> projected_units(
-        const std::string_view package,
-        const std::filesystem::path& declaration_path,
-        const std::filesystem::path& body_path,
-        diagnostic::Engine& diagnostics,
-        const frontend::VhdlStandard standard,
-        const std::string_view revision = kIeeePackageRevision)
-    {
-        std::vector<frontend::DesignUnit> units;
-        std::string dependency;
-        if (package == "std_logic_textio" || package == "std_logic_arith"
-            || package == "std_logic_misc") {
-            dependency = "library ieee;\nuse ieee.std_logic_1164.all;\n";
-        } else if (package == "std_logic_signed"
-            || package == "std_logic_unsigned") {
-            dependency = "library ieee;\nuse ieee.std_logic_1164.all;\n"
-                         "use ieee.std_logic_arith.all;\n";
-        } else if (package == "fixed_generic_pkg") {
-            dependency = "library ieee;\nuse ieee.std_logic_1164.all;\n"
-                         "use ieee.numeric_std.all;\nuse ieee.math_real.all;\n"
-                         "use ieee.fixed_float_types.all;\n";
-        } else if (package == "fixed_pkg") {
-            dependency = "library ieee;\nuse ieee.fixed_generic_pkg.all;\n";
-        } else if (package == "float_generic_pkg") {
-            dependency = "library ieee;\nuse ieee.std_logic_1164.all;\n"
-                         "use ieee.numeric_std.all;\nuse ieee.math_real.all;\n"
-                         "use ieee.fixed_float_types.all;\nuse ieee.fixed_pkg.all;\n";
-        } else if (package == "float_pkg") {
-            dependency = "library ieee;\nuse ieee.float_generic_pkg.all;\n";
-        } else if (package == "vital_timing") {
-            dependency = "library ieee;\nuse ieee.std_logic_1164.all;\n";
-        } else if (package == "vital_primitives") {
-            dependency = "library ieee;\nuse ieee.std_logic_1164.all;\n"
-                         "use ieee.vital_timing.all;\n";
-        } else if (package == "vital_memory") {
-            dependency = "library ieee;\nuse ieee.std_logic_1164.all;\n"
-                         "use ieee.vital_timing.all;\n"
-                         "use ieee.vital_primitives.all;\n";
-        }
-        // The packages whose IEEE sources declare a CopyRightNotice keep it
-        // as an ordinary STRING constant (IEEE 1076-2019 G.1).
-        constexpr std::array copyright_packages {
-            std::string_view { "fixed_generic_pkg" },
-            std::string_view { "fixed_pkg" },
-            std::string_view { "float_generic_pkg" },
-            std::string_view { "float_pkg" },
-        };
-        const auto copyright = std::ranges::find(copyright_packages, package)
-                != copyright_packages.end()
-            ? std::string { "  constant CopyRightNotice : STRING :=\n"
-                            "    \"Copyright IEEE P1076 WG. Licensed Apache 2.0\";\n" }
-            : std::string { };
-        const auto declaration_projection = dependency
-            + "package " + std::string { package } + " is\n" + copyright
-            + "end " + std::string { package } + ";\n";
-        const auto body_projection = "package body " + std::string { package } + " is\n"
-            + "end " + std::string { package } + ";\n";
-        std::vector<std::pair<std::filesystem::path, std::string_view>> sources;
-        sources.emplace_back(declaration_path, declaration_projection);
-        if (!body_path.empty()) {
-            sources.emplace_back(body_path, body_projection);
-        }
-        for (const auto& [path, projection] : sources) {
-            const auto source_name = fsim::support::path_to_utf8(path);
-            constexpr std::array older_revisions {
-                frontend::VhdlStandard::Vhdl1987,
-                frontend::VhdlStandard::Vhdl1993,
-                frontend::VhdlStandard::Vhdl2000,
-                frontend::VhdlStandard::Vhdl2002,
-            };
-            for (const auto audited_standard : older_revisions) {
-                const auto audited = frontend::parse(
-                    frontend::SourceText { source_name, std::string { projection } },
-                    frontend::Language::Vhdl2008,
-                    audited_standard);
-                if (audited.ok() && audited.design.units.size() == 1U) {
-                    continue;
-                }
-                const auto* failure = audited.diagnostics.empty()
-                    ? nullptr
-                    : &audited.diagnostics.front();
-                diagnostics.error(
-                    "FSIM-FE-VHSTD-003",
-                    "internal ieee." + std::string { package }
-                        + " intrinsic projection is not declaration-compatible "
-                          "with VHDL-"
-                        + std::string { frontend::to_string(audited_standard) }
-                        + (failure == nullptr
-                                ? std::string { }
-                                : " at " + std::to_string(failure->span.begin.line)
-                                    + ":"
-                                    + std::to_string(failure->span.begin.column)
-                                    + " (" + failure->code + ")"),
-                    { source_name,
-                        { failure == nullptr
-                                ? 0U
-                                : static_cast<std::uint32_t>(failure->span.begin.line),
-                            failure == nullptr
-                                ? 0U
-                                : static_cast<std::uint32_t>(
-                                      failure->span.begin.column),
-                            failure == nullptr ? 0U : failure->span.begin.offset },
-                        { failure == nullptr
-                                ? 0U
-                                : static_cast<std::uint32_t>(failure->span.end.line),
-                            failure == nullptr
-                                ? 0U
-                                : static_cast<std::uint32_t>(failure->span.end.column),
-                            failure == nullptr ? 0U : failure->span.end.offset } });
-                return std::nullopt;
-            }
-            auto parsed = frontend::parse(
-                frontend::SourceText { source_name, std::string { projection } },
-                frontend::Language::Vhdl2008, standard);
-            if (!parsed.diagnostics.empty() || parsed.design.units.size() != 1) {
-                diagnostics.error(
-                    "FSIM-FE-VHSTD-003",
-                    "internal ieee." + std::string { package }
-                        + " intrinsic projection is invalid",
-                    { fsim::support::path_to_utf8(path), { }, { } });
-                return std::nullopt;
-            }
-            auto unit = std::move(parsed.design.units.front());
-            unit.library = "ieee";
-            unit.vhdl_predefined_environment = predefined_environment(standard, "ieee");
-            unit.standard_package_revision = std::string { revision };
-            unit.standard_package_form
-                = support::VhdlStandardPackageForm::projection;
-            if (unit.primary_name.empty() && is_synopsys_package(package)) {
-                unit.standard_package_declarations = synopsys_declarations(package);
-                unit.standard_package_operator_profiles = synopsys_profiles(package);
-            } else if (unit.primary_name.empty()
-                && package == "std_logic_textio") {
-                unit.standard_package_declarations = {
-                    "read",
-                    "write",
-                    "hread",
-                    "hwrite",
-                    "oread",
-                    "owrite",
-                };
-            } else if (unit.primary_name.empty()
-                && !frontend::vhdl_ieee_intrinsic_package_declarations(package)
-                        .empty()) {
-                unit.standard_package_declarations
-                    = frontend::vhdl_ieee_intrinsic_package_declarations(
-                        package);
-            } else if (unit.primary_name.empty() && package == "vital_timing") {
-                unit.standard_package_declarations = {
-                    "vitaltransitiontype",
-                    "vitaldelaytype",
-                    "vitaldelaytype01",
-                    "vitaldelaytype01z",
-                    "vitaldelaytype01zx",
-                    "vitaldelayarraytype",
-                    "vitaldelayarraytype01",
-                    "vitaldelayarraytype01z",
-                    "vitaldelayarraytype01zx",
-                    "vitalzerodelay",
-                    "vitalzerodelay01",
-                    "vitalzerodelay01z",
-                    "vitalzerodelay01zx",
-                    "vitaloutputmaptype",
-                    "vitalresultmaptype",
-                    "vitalresultzmaptype",
-                    "vitaldefaultoutputmap",
-                    "vitaldefaultresultmap",
-                    "vitaldefaultresultzmap",
-                    "vitaltablesymboltype",
-                    "vitaledgesymboltype",
-                    "vitaltimearrayt",
-                    "vitaltimearraypt",
-                    "vitalboolarrayt",
-                    "vitalboolarraypt",
-                    "vitallogicarraypt",
-                    "vitaltimingdatatype",
-                    "vitaltimingdatainit",
-                    "vitalperioddatatype",
-                    "vitalperioddatainit",
-                    "vitalglitchkindtype",
-                    "vitalglitchdatatype",
-                    "vitalglitchdataarraytype",
-                    "vitalskewexpectedtype",
-                    "vitalskewdatatype",
-                    "vitalskewdatainit",
-                    "vitalpathtype",
-                    "vitalpath01type",
-                    "vitalpath01ztype",
-                    "vitalpatharraytype",
-                    "vitalpatharray01type",
-                    "vitalpatharray01ztype",
-                    "vitalpathdelay",
-                    "vitalpathdelay01",
-                    "vitalpathdelay01z",
-                    "vitalwiredelay",
-                    "vitalsignaldelay",
-                    "vitalextendtofilldelay",
-                    "vitalcalcdelay",
-                    "vitalsetupholdcheck",
-                    "vitalrecoveryremovalcheck",
-                    "vitalperiodpulsecheck",
-                    "vitalinphaseskewcheck",
-                    "vitaloutphaseskewcheck",
-                    // IEEE 1076.4-2000 4.1: the level attributes.
-                    "vital_level0",
-                    "vital_level1",
-                };
-            } else if (unit.primary_name.empty()
-                && package == "vital_primitives") {
-                unit.standard_package_declarations = {
-                    "vitaltruthsymboltype",
-                    "vitalstatesymboltype",
-                    "vitaltruthtabletype",
-                    "vitalstatetabletype",
-                    "vitaldefdelay01",
-                    "vitaldefdelay01z",
-                    "vitaland",
-                    "vitalor",
-                    "vitalxor",
-                    "vitalnand",
-                    "vitalnor",
-                    "vitalxnor",
-                    "vitaland2",
-                    "vitalor2",
-                    "vitalxor2",
-                    "vitalnand2",
-                    "vitalnor2",
-                    "vitalxnor2",
-                    "vitaland3",
-                    "vitalor3",
-                    "vitalxor3",
-                    "vitalnand3",
-                    "vitalnor3",
-                    "vitalxnor3",
-                    "vitaland4",
-                    "vitalor4",
-                    "vitalxor4",
-                    "vitalnand4",
-                    "vitalnor4",
-                    "vitalxnor4",
-                    "vitalbuf",
-                    "vitalbufif0",
-                    "vitalbufif1",
-                    "vitalident",
-                    "vitalinv",
-                    "vitalinvif0",
-                    "vitalinvif1",
-                    "vitalmux",
-                    "vitalmux2",
-                    "vitalmux4",
-                    "vitalmux8",
-                    "vitaldecoder",
-                    "vitaldecoder2",
-                    "vitaldecoder4",
-                    "vitaldecoder8",
-                    "vitaltruthtable",
-                    "vitalstatetable",
-                };
-            } else if (unit.primary_name.empty() && package == "vital_memory") {
-                unit.standard_package_declarations = {
-                    "vitalmemoryarctype",
-                    "outputretainbehaviortype",
-                    "vitalmemorymsgformattype",
-                    "x01arrayt",
-                    "x01arraypt",
-                    "vitalmemoryviolationtype",
-                    "defaultnumbitspersubword",
-                    "vitalmemoryscheduledatatype",
-                    "vitalmemorytimingdatatype",
-                    "vitalperioddataarraytype",
-                    "vitalmemoryscheduledatavectortype",
-                    "vitalportstatetype",
-                    "vitalportflagtype",
-                    "vitaldefaultportflag",
-                    "vitalportflagvectortype",
-                    "memorywordtype",
-                    "memorywordptr",
-                    "memoryarraytype",
-                    "memoryarrayptrtype",
-                    "vitalmemoryarrayrectype",
-                    "vitalmemorydatatype",
-                    "vitaltimingdatavectortype",
-                    "vitalmemoryviolflagsizetype",
-                    "vitalmemorysymboltype",
-                    "vitalmemorytabletype",
-                    "vitalmemoryviolationsymboltype",
-                    "vitalmemoryviolationtabletype",
-                    "vitalporttype",
-                    "vitalcrossportmodetype",
-                    "vitaladdressvaluetype",
-                    "vitaladdressvaluevectortype",
-                    "vitalmemoryinitpathdelay",
-                    "vitalmemoryaddpathdelay",
-                    "vitalmemoryschedulepathdelay",
-                    "vitalmemorytimingdatainit",
-                    "vitalmemorysetupholdcheck",
-                    "vitalmemoryperiodpulsecheck",
-                    "vitaldeclarememory",
-                    "vitalmemorytable",
-                    "vitalmemorycrossports",
-                    "vitalmemoryviolation",
-                };
-            } else if (unit.primary_name.empty()
-                && package == "fixed_float_types") {
-                unit.standard_package_declarations = {
-                    "signed",
-                    "unsigned",
-                    "abs",
-                    "+",
-                    "-",
-                    "*",
-                    "/",
-                    "mod",
-                    "rem",
-                    "**",
-                    "=",
-                    "/=",
-                    "<",
-                    "<=",
-                    ">",
-                    ">=",
-                    "sll",
-                    "srl",
-                    "rol",
-                    "ror",
-                    "shift_left",
-                    "shift_right",
-                    "rotate_left",
-                    "rotate_right",
-                    "resize",
-                    "to_integer",
-                    "to_unsigned",
-                    "to_signed",
-                    "find_leftmost",
-                    "find_rightmost",
-                    "minimum",
-                    "maximum",
-                };
-            }
-            units.push_back(std::move(unit));
-        }
-        return units;
-    }
-
     struct GovernedPackageIdentity {
         std::string revision;
         std::string source_digest;
@@ -1216,43 +526,7 @@ end context ieee_std_context;
                 std::string { source->hash }
             };
         }
-        if (!qualified_name.starts_with("ieee.")) {
-            return std::nullopt;
-        }
-        const auto package = qualified_name.substr(5U);
-        if (const auto* source = ieee_package_source(package)) {
-            if (standard < ieee_package_minimum_standard(package)) {
-                return std::nullopt;
-            }
-            return GovernedPackageIdentity {
-                std::string { kIeeePackageRevision },
-                governed_package_digest(
-                    source->declaration_hash, source->body_hash)
-            };
-        }
-        if (is_synopsys_package(package)) {
-            const auto source = synopsys_declaration_source(package);
-            return GovernedPackageIdentity {
-                synopsys_package_revision(package, standard),
-                support::Sha256::hex(support::Sha256::digest(source))
-            };
-        }
-        const auto vital_source = package == "vital_timing"
-            ? kVitalTimingSource
-            : package == "vital_primitives"
-                ? kVitalPrimitivesSource
-                : package == "vital_memory" ? kVitalMemorySource
-                                             : std::string_view { };
-        if (vital_source.empty()) {
-            return std::nullopt;
-        }
-        if (standard < frontend::VhdlStandard::Vhdl1993) {
-            return std::nullopt;
-        }
-        return GovernedPackageIdentity {
-            std::string { kVitalPackageRevision },
-            support::Sha256::hex(support::Sha256::digest(vital_source))
-        };
+        return std::nullopt;
     }
 
 } // namespace
@@ -1440,7 +714,20 @@ void inject_vhdl_standard_libraries(
                     : name == "numeric_std"    ? numeric_std
                     : name == "numeric_std_unsigned" ? numeric_std_unsigned
                     : name == "math_real"      ? math_real
-                                               : math_complex;
+                    : name == "math_complex"   ? math_complex
+                    : name == "std_logic_textio" ? logic_textio
+                    : name == "std_logic_arith"  ? std_logic_arith
+                    : name == "std_logic_signed" ? std_logic_signed
+                    : name == "std_logic_unsigned" ? std_logic_unsigned
+                    : name == "std_logic_misc"   ? std_logic_misc
+                    : name == "fixed_float_types" ? fixed_types
+                    : name == "fixed_generic_pkg" ? fixed_generic
+                    : name == "fixed_pkg"        ? fixed_pkg || float_generic
+                    : name == "float_generic_pkg" ? float_generic
+                    : name == "float_pkg"        ? float_pkg
+                    : name == "vital_timing"     ? vital_timing
+                    : name == "vital_primitives" ? vital_primitives
+                                                 : vital_memory;
             if (!available || !requested) {
                 continue;
             }
@@ -1495,185 +782,8 @@ void inject_vhdl_standard_libraries(
     }
     std::vector<CheckedSource> sources;
     std::vector<frontend::DesignUnit> units;
-    for (const auto& package : kPackages) {
-        const bool available = standard
-            >= ieee_package_minimum_standard(package.name);
-        const bool requested = populate_complete_environment && available
-            ? true
-            : package.name == "std_logic_textio"                ? logic_textio
-            : package.name == "fixed_float_types"               ? fixed_types
-            : package.name == "fixed_generic_pkg"               ? fixed_generic
-            : package.name == "fixed_pkg"                       ? fixed_pkg || float_generic
-            : package.name == "float_generic_pkg"               ? float_generic
-                                                                : float_pkg;
-        if (!requested) {
-            continue;
-        }
-        const bool conflict = std::ranges::any_of(
-            checked.parsed.units,
-            [&](const frontend::DesignUnit& unit) {
-                return unit.language == frontend::Language::Vhdl2008
-                    && unit.kind == frontend::UnitKind::VhdlPackage
-                    && unit.library == "ieee"
-                    && unit.name == package.name;
-            });
-        if (conflict) {
-            diagnostics.error(
-                "FSIM-FE-VHSTD-004",
-                "the compiler-supplied ieee." + std::string { package.name }
-                    + " package cannot be redeclared by a project source");
-            return;
-        }
-        const auto declaration_backing_path = root / std::filesystem::path { package.declaration };
-        const auto body_backing_path = package.body.empty()
-            ? std::filesystem::path { }
-            : root / std::filesystem::path { package.body };
-        const auto declaration_path = std::filesystem::path { "fsim-standard" }
-            / std::filesystem::path { package.declaration };
-        const auto body_path = package.body.empty()
-            ? std::filesystem::path { }
-            : std::filesystem::path { "fsim-standard" }
-                / std::filesystem::path { package.body };
-        const auto declaration = checked_source_text(
-            declaration_backing_path, package.declaration_hash, diagnostics);
-        const auto body = package.body.empty()
-            ? std::optional<std::string> { std::string { } }
-            : checked_source_text(
-                  body_backing_path, package.body_hash, diagnostics);
-        if (!declaration || !body) {
-            return;
-        }
-        auto package_units = projected_units(
-            package.name, declaration_path, body_path, diagnostics, standard);
-        if (!package_units) {
-            return;
-        }
-        auto declaration_source = checked_source(
-            declaration_path, *declaration, declaration_backing_path);
-        std::optional<CheckedSource> body_source;
-        if (!package.body.empty()) {
-            body_source = checked_source(
-                body_path, *body, body_backing_path);
-        }
-        stamp_projected_unit_identities(
-            *package_units, declaration_source,
-            body_source ? &*body_source : nullptr);
-        sources.push_back(std::move(declaration_source));
-        if (body_source) {
-            sources.push_back(std::move(*body_source));
-        }
-        units.insert(
-            units.end(),
-            std::make_move_iterator(package_units->begin()),
-            std::make_move_iterator(package_units->end()));
-    }
-    const auto inject_synopsys = [&](const std::string_view package) {
-        const bool conflict = std::ranges::any_of(
-            checked.parsed.units,
-            [&](const frontend::DesignUnit& unit) {
-                return unit.language == frontend::Language::Vhdl2008
-                    && unit.kind == frontend::UnitKind::VhdlPackage
-                    && unit.library == "ieee" && unit.name == package;
-            });
-        if (conflict) {
-            diagnostics.error(
-                "FSIM-FE-VHSTD-004",
-                "the compiler-supplied non-standard Synopsys compatibility package ieee."
-                    + std::string { package }
-                    + " cannot be redeclared by a project source; remove the project "
-                      "declaration or analyze it into another logical library");
-            return false;
-        }
-        const auto path = std::filesystem::path { "fsim-standard" } / "ieee"
-            / "synopsys" / (std::string { package } + ".vhdl");
-        const auto revision = synopsys_package_revision(package, standard);
-        auto package_units = projected_units(
-            package, path, { }, diagnostics, standard, revision);
-        if (!package_units) {
-            diagnostics.error(
-                "FSIM-FE-VHSTD-006",
-                "compiler-supplied non-standard Synopsys compatibility package ieee."
-                    + std::string { package } + " is unavailable for VHDL-"
-                    + std::string { frontend::to_string(standard) }
-                    + "; select a compatible revision or remove its use clause");
-            return false;
-        }
-        const auto source_text = synopsys_declaration_source(package);
-        auto source = checked_source(path, source_text);
-        stamp_projected_unit_identities(*package_units, source);
-        sources.push_back(std::move(source));
-        units.insert(
-            units.end(),
-            std::make_move_iterator(package_units->begin()),
-            std::make_move_iterator(package_units->end()));
-        return true;
-    };
-    if ((populate_complete_environment || std_logic_arith)
-        && !inject_synopsys("std_logic_arith")) {
-        return;
-    }
-    if ((populate_complete_environment || std_logic_signed)
-        && !inject_synopsys("std_logic_signed")) {
-        return;
-    }
-    if ((populate_complete_environment || std_logic_unsigned)
-        && !inject_synopsys("std_logic_unsigned")) {
-        return;
-    }
-    if ((populate_complete_environment || std_logic_misc)
-        && !inject_synopsys("std_logic_misc")) {
-        return;
-    }
-    const auto inject_vital = [&](const std::string_view package,
-                                  const std::string_view source_text) {
-        const bool conflict = std::ranges::any_of(
-            checked.parsed.units,
-            [&](const frontend::DesignUnit& unit) {
-                return unit.language == frontend::Language::Vhdl2008
-                    && unit.kind == frontend::UnitKind::VhdlPackage
-                    && unit.library == "ieee" && unit.name == package;
-            });
-        if (conflict) {
-            diagnostics.error(
-                "FSIM-FE-VHSTD-004",
-                "the compiler-supplied ieee." + std::string { package }
-                    + " package cannot be redeclared by a project source");
-            return false;
-        }
-        const auto path = std::filesystem::path { "fsim-standard" } / "ieee"
-            / (std::string { package } + ".vhdl");
-        auto package_units = projected_units(
-            package, path, { }, diagnostics, standard, kVitalPackageRevision);
-        if (!package_units) {
-            return false;
-        }
-        for (auto& unit : *package_units) {
-            materialize_vital_types(unit);
-        }
-        auto source = checked_source(path, source_text);
-        stamp_projected_unit_identities(*package_units, source);
-        sources.push_back(std::move(source));
-        units.insert(
-            units.end(),
-            std::make_move_iterator(package_units->begin()),
-            std::make_move_iterator(package_units->end()));
-        return true;
-    };
-    if ((populate_complete_environment || vital_timing)
-        && standard >= frontend::VhdlStandard::Vhdl1993
-        && !inject_vital("vital_timing", kVitalTimingSource)) {
-        return;
-    }
-    if ((populate_complete_environment || vital_primitives)
-        && standard >= frontend::VhdlStandard::Vhdl1993
-        && !inject_vital("vital_primitives", kVitalPrimitivesSource)) {
-        return;
-    }
-    if ((populate_complete_environment || vital_memory)
-        && standard >= frontend::VhdlStandard::Vhdl1993
-        && !inject_vital("vital_memory", kVitalMemorySource)) {
-        return;
-    }
+    // The IEEE contexts below are the only compiler-supplied units still
+    // injected as source; every package is served from the artifacts.
     const auto inject_context = [&](const std::string_view context,
                                     const std::string_view source_text) {
         const bool conflict = std::ranges::any_of(
@@ -2034,9 +1144,6 @@ bool compiled_vhdl_package_dependencies_match(
                                       .substr(0, separator);
         const auto package_name = std::string_view { dependency.package }
                                       .substr(separator + 1U);
-        const auto ieee_source = library_name == "ieee"
-            ? ieee_package_source(package_name)
-            : nullptr;
         // A standard library artifact's package is identified by the
         // revision of its artifact alone.
         const bool artifact_served
@@ -2049,6 +1156,40 @@ bool compiled_vhdl_package_dependencies_match(
         std::size_t matches { };
         // BD2 E1 R2: the VHDL units whose name equals the package name
         // ignoring ASCII case (a superset of the exact compare below).
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 walk over every unit,
+            // compared with the indexed candidates under the same filter.
+            const auto passes = [&](const semantic::vhdl::Unit& unit) {
+                return unit.kind == semantic::vhdl::UnitKind::package
+                    && unit.primary_name.empty()
+                    && unit.library == library_name
+                    && unit.name == package_name
+                    && unit.standard == dependency.standard
+                    && unit.predefined_environment.identity
+                        == dependency.predefined_environment
+                    && unit.standard_package_revision == dependency.revision;
+            };
+            const auto& all_units = design.vhdl_hir.units();
+            std::vector<std::size_t> old_matches;
+            for (std::size_t position { }; position < all_units.size();
+                 ++position) {
+                if (passes(all_units[position])) {
+                    old_matches.push_back(position);
+                }
+            }
+            std::vector<std::size_t> new_matches;
+            for (const auto position :
+                design.vhdl_units_named_ignoring_case(package_name)) {
+                if (passes(all_units[position])) {
+                    new_matches.push_back(position);
+                }
+            }
+            if (old_matches != new_matches) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "application_standard_library.cpp:compiled_vhdl_package_"
+                    "dependencies_match: units of a package dependency");
+            }
+        }
         for (const auto position :
             design.vhdl_units_named_ignoring_case(package_name)) {
             const auto& unit = design.vhdl_hir.units()[position];
@@ -2080,9 +1221,8 @@ bool compiled_vhdl_package_dependencies_match(
             }
             const auto& source
                 = design.semantics.source_files()[file.value()];
-            const auto expected_source_digest = ieee_source == nullptr
-                ? std::string_view { dependency.source_digest }
-                : std::string_view { ieee_source->declaration_hash };
+            const std::string_view expected_source_digest
+                = dependency.source_digest;
             if (source.content_digest != expected_source_digest) {
                 continue;
             }

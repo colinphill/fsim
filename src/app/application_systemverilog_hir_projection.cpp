@@ -406,8 +406,23 @@ void SystemVerilogHirBuilder::apply_named_type_dimensions(
     if (found == nullptr) {
         throw std::logic_error { "missing SystemVerilog HIR declaration" };
     }
-    return hir_.mutable_declarations()[static_cast<std::size_t>(
+    auto& result = hir_.mutable_declarations()[static_cast<std::size_t>(
         found - hir_.declarations().data())];
+    if (semantic::detail::verify_lookup_shadow()) {
+        // BD2 E2 shadow (verify only): the 2ca63ec8 find_if.
+        const auto old_found = std::ranges::find_if(
+            hir_.mutable_declarations(),
+            [&](const sv::Declaration& declaration) {
+                return declaration.id == id;
+            });
+        if (old_found == hir_.mutable_declarations().end()
+            || &*old_found != &result) {
+            semantic::detail::lookup_shadow_mismatch(
+                "application_systemverilog_hir_projection.cpp:"
+                "SystemVerilogHirBuilder::declaration: declaration by id");
+        }
+    }
+    return result;
 }
 
 [[nodiscard]] semantic::TypeId SystemVerilogHirBuilder::ensure_type(
@@ -1551,12 +1566,51 @@ template <typename Input>
 [[nodiscard]] semantic::ScopeId SystemVerilogHirBuilder::coverage_scope(
     const std::string_view owner_identity) const
 {
+    // BD2 E2 shadow (verify only): the 2ca63ec8 scans, compared at each
+    // return below.
+    std::optional<semantic::ScopeId> old_scope;
+    const bool shadow = semantic::detail::verify_lookup_shadow();
+    if (shadow) {
+        const auto old_unit = std::ranges::find_if(
+            hir_.units(), [&](const sv::Unit& candidate_unit) {
+                const auto library = candidate_unit.library.empty()
+                    ? std::string_view { "work" }
+                    : std::string_view { candidate_unit.library };
+                return owner_identity
+                    == std::string { library } + "." + candidate_unit.name;
+            });
+        if (old_unit != hir_.units().end()) {
+            old_scope = old_unit->scope;
+        } else {
+            const auto old_class = std::ranges::find_if(
+                hir_.classes(), [&](const sv::ClassDeclaration& candidate) {
+                    return owner_identity == candidate.canonical_identity
+                        || owner_identity.ends_with(
+                            "." + candidate.canonical_identity);
+                });
+            if (old_class != hir_.classes().end()) {
+                old_scope = old_class->scope;
+            }
+        }
+    }
+    const auto check_shadow = [&](const semantic::ScopeId* result) {
+        if (shadow
+            && (result == nullptr
+                    ? old_scope.has_value()
+                    : (!old_scope.has_value() || *old_scope != *result))) {
+            semantic::detail::lookup_shadow_mismatch(
+                "application_systemverilog_hir_projection.cpp:"
+                "SystemVerilogHirBuilder::coverage_scope: owner scope");
+        }
+    };
     // BD2 E1 R2: the first unit whose `library.name` is the identity, from
     // the HIR unit index.
     if (const auto unit
         = model_symbols_.hir_unit_by_qualified_name(owner_identity, true);
-        unit != SystemVerilogModelSymbols::npos)
+        unit != SystemVerilogModelSymbols::npos) {
+        check_shadow(&hir_.units()[unit].scope);
         return hir_.units()[unit].scope;
+    }
     // The first class whose canonical identity is the owner identity or a
     // dotted suffix of it: the earliest position among the first class of
     // each such candidate identity.
@@ -1572,8 +1626,11 @@ template <typename Input>
         dot = owner_identity.find('.', dot + 1U)) {
         consider(owner_identity.substr(dot + 1U));
     }
-    if (first_class != SystemVerilogModelSymbols::npos)
+    if (first_class != SystemVerilogModelSymbols::npos) {
+        check_shadow(&hir_.classes()[first_class].scope);
         return hir_.classes()[first_class].scope;
+    }
+    check_shadow(nullptr);
     throw std::logic_error {
         "SystemVerilog coverage record has no semantic owner scope"
     };

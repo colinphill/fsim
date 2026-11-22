@@ -506,85 +506,6 @@ PackageInstantiation VhdlParser::parse_vhdl_package_instantiation(
     return result;
 }
 
-std::vector<std::string> vhdl_ieee_intrinsic_package_declarations(
-    const std::string_view package) {
-  // IEEE 1076-2019 G.4: the types of fixed_float_types (the vendored
-  // ieee-derived/2008/ieee/fixed_float_types.vhdl).
-  if (package == "fixed_float_types") {
-    return {
-        "fixed_round_style_type", "fixed_round", "fixed_truncate",
-        "fixed_overflow_style_type", "fixed_saturate", "fixed_wrap",
-        "round_type", "round_nearest", "round_inf", "round_neginf",
-        "round_zero",
-    };
-  }
-  if (package == "fixed_generic_pkg" || package == "fixed_pkg") {
-    // The generics and the fixed_float_types names it has always listed,
-    // then the declarations of the vendored ieee-derived/2008 text (IEEE
-    // 1076-2019 G.4, G.5).
-    return {
-        "ufixed", "sfixed", "fixed_round_style", "fixed_overflow_style",
-        "fixed_round", "fixed_truncate", "fixed_saturate", "fixed_wrap",
-        "to_ufixed", "to_sfixed", "resize", "from_string", "from_bstring",
-        "from_binary_string", "to_real", "to_integer", "shift_left",
-        "shift_right", "ufixed_high", "ufixed_low", "sfixed_high",
-        "sfixed_low", "+", "-", "*", "/", "rem", "mod", "=", "/=", "<", "<=",
-        ">", ">=", "?/=", "?<", "?<=", "?=", "?>", "?>=", "abs", "add_carry",
-        "and", "binary_read", "binary_write", "bread", "bwrite",
-        "copyrightnotice", "divide", "find_leftmost", "find_rightmost",
-        "from_hex_string", "from_hstring", "from_octal_string",
-        "from_ostring", "hex_read", "hex_write", "hread", "hwrite",
-        "is_negative", "is_x", "maximum", "minimum", "modulo", "nand", "nor",
-        "not", "octal_read", "octal_write", "or", "oread", "owrite", "read",
-        "reciprocal", "remainder", "rol", "ror", "saturate", "scalb",
-        "sfix_high", "sfix_low", "sla", "sll", "sra", "srl", "std_match",
-        "to_01", "to_binary_string", "to_bstring", "to_hex_string",
-        "to_hstring", "to_octal_string", "to_ostring", "to_sfix", "to_signed",
-        "to_slv", "to_std_logic_vector", "to_std_ulogic_vector",
-        "to_stdlogicvector", "to_stdulogicvector", "to_string", "to_sulv",
-        "to_ufix", "to_unsigned", "to_ux01", "to_x01", "to_x01z", "u_sfixed",
-        "u_ufixed", "ufix_high", "ufix_low", "unresolved_sfixed",
-        "unresolved_ufixed", "write", "xnor", "xor",
-    };
-  }
-  if (package == "float_generic_pkg" || package == "float_pkg") {
-    // The generics and the fixed_float_types names it has always listed,
-    // then the declarations of the vendored ieee-derived/2008 text (IEEE
-    // 1076-2019 G.4, G.5).
-    return {
-        "float", "unresolved_float", "float32", "valid_fpstate",
-        "float_exponent_width", "float_fraction_width", "float_round_style",
-        "float_denormalize", "float_check_error", "to_float", "to_slv",
-        "to_integer", "classfp", "finite", "isnan", "unordered",
-        "is_negative", "zerofp", "neg_zerofp", "nanfp", "qnanfp", "pos_inffp",
-        "neg_inffp", "add", "subtract", "multiply", "divide", "sqrt", "eq",
-        "ne", "lt", "le", "gt", "ge", "to_real", "abs", "resize", "+", "-",
-        "*", "/", "=", "/=", "<", "<=", ">", ">=", "?/=", "?<", "?<=", "?=",
-        "?>", "?>=", "and", "binary_read", "binary_write", "bitstoreal",
-        "bread", "break_number", "bwrite", "copyrightnotice", "copysign",
-        "dividebyp2", "find_leftmost", "find_rightmost", "float128",
-        "float64", "fphdlsynth_or_real", "from_binary_string", "from_bstring",
-        "from_hex_string", "from_hstring", "from_octal_string",
-        "from_ostring", "from_string", "hex_read", "hex_write", "hread",
-        "hwrite", "is_x", "isx", "logb", "mac", "maximum", "minimum", "mod",
-        "modulo", "nan", "nand", "neg_denormal", "neg_inf", "neg_normal",
-        "neg_zero", "nextafter", "nor", "normalize", "not", "octal_read",
-        "octal_write", "or", "oread", "owrite", "pos_denormal", "pos_inf",
-        "pos_normal", "pos_zero", "quiet_nan", "read", "realtobits",
-        "reciprocal", "rem", "remainder", "scalb", "std_match", "to_01",
-        "to_binary_string", "to_bstring", "to_float128", "to_float32",
-        "to_float64", "to_hex_string", "to_hstring", "to_octal_string",
-        "to_ostring", "to_sfixed", "to_signed", "to_std_logic_vector",
-        "to_std_ulogic_vector", "to_stdlogicvector", "to_stdulogicvector",
-        "to_string", "to_sulv", "to_ufixed", "to_unsigned", "to_ux01",
-        "to_x01", "to_x01z", "u_float", "u_float128", "u_float32",
-        "u_float64", "unresolved_float128", "unresolved_float32",
-        "unresolved_float64", "write", "xnor", "xor",
-    };
-  }
-  return { };
-}
-
 bool VhdlParser::expand_vhdl_library_package_instance() {
   auto& tokens = tokens_;
   const auto start = position();
@@ -600,7 +521,8 @@ bool VhdlParser::expand_vhdl_library_package_instance() {
       || !word(start + 2U, "is") || !word(start + 3U, "new")) {
     return false;
   }
-  const auto& instance_token = tokens[start + 1U];
+  // A copy: reading a template from the provider appends to the tokens.
+  const Token instance_token = tokens[start + 1U];
   // Template name: [library.]name.
   auto index = start + 4U;
   if (!kind(index, TokenKind::Identifier)) {
@@ -711,11 +633,13 @@ bool VhdlParser::expand_vhdl_library_package_instance() {
     return std::nullopt;
   };
   // The context clause (library and use clauses) just before a unit.
+  std::size_t template_floor {};
   const auto context_before = [&](const std::size_t unit_start) {
     auto first = unit_start;
-    while (first > 0U && kind(first - 1U, TokenKind::Semicolon)) {
+    while (first > template_floor && kind(first - 1U, TokenKind::Semicolon)) {
       auto clause = first - 1U;
-      while (clause > 0U && !kind(clause - 1U, TokenKind::Semicolon)) {
+      while (clause > template_floor
+          && !kind(clause - 1U, TokenKind::Semicolon)) {
         --clause;
       }
       if (!word(clause, "library") && !word(clause, "use")) {
@@ -742,40 +666,70 @@ bool VhdlParser::expand_vhdl_library_package_instance() {
       declaration = cursor;
     }
   }
-  // An instance of IEEE fixed_generic_pkg or float_generic_pkg with its
-  // default generics is the compiler-intrinsic package under the instance
-  // name, as ieee.fixed_pkg and ieee.float_pkg are (IEEE 1076-2019 G.4).
+  // A template of library IEEE that the parsed text does not declare is read
+  // from the standard library's source (the template provider) and appended
+  // after the parsed tokens, where the search below finds it; the appended
+  // tokens leave again before this function returns.
+  std::size_t template_tokens {};
+  std::size_t template_begin {};
+  const auto drop_template = [&] {
+    if (template_tokens != 0U) {
+      tokens.erase(
+          tokens.begin() + static_cast<std::ptrdiff_t>(template_begin),
+          tokens.begin()
+              + static_cast<std::ptrdiff_t>(template_begin + template_tokens));
+      template_tokens = 0U;
+    }
+  };
+  struct DropOnExit {
+    const decltype(drop_template)& drop;
+    ~DropOnExit() { drop(); }
+  } const drop_on_exit { drop_template };
   if (!declaration && name_parts.size() == 2U && name_parts[0] == "ieee"
-      && associations.empty()
-      && !vhdl_ieee_intrinsic_package_declarations(template_name).empty()) {
-    const auto make = [&](const TokenKind token_kind, std::string text) {
-      return Token { token_kind, std::move(text), instance_token.span, { },
-          { } };
-    };
-    const auto instance = detail::ascii_lower(instance_token.text);
-    const std::vector<Token> expanded {
-      make(TokenKind::Identifier, "package"),
-      make(TokenKind::Identifier, instance_token.text),
-      make(TokenKind::Identifier, "is"),
-      make(TokenKind::Identifier, "constant"),
-      make(TokenKind::Identifier, "CopyRightNotice"),
-      make(TokenKind::Colon, ":"),
-      make(TokenKind::Identifier, "STRING"),
-      make(TokenKind::ColonEqual, ":="),
-      make(TokenKind::StringLiteral,
-          "\"Copyright IEEE P1076 WG. Licensed Apache 2.0\""),
-      make(TokenKind::Semicolon, ";"),
-      make(TokenKind::Identifier, "end"),
-      make(TokenKind::Identifier, "package"),
-      make(TokenKind::Identifier, instance_token.text),
-      make(TokenKind::Semicolon, ";"),
-    };
-    tokens.erase(tokens.begin() + static_cast<std::ptrdiff_t>(start),
-        tokens.begin() + static_cast<std::ptrdiff_t>(end + 1U));
-    tokens.insert(tokens.begin() + static_cast<std::ptrdiff_t>(start),
-        expanded.begin(), expanded.end());
-    ieee_intrinsic_package_instances_.emplace_back(instance, template_name);
-    return true;
+      && template_provider_) {
+    if (const auto source = template_provider_->package_source(
+            "ieee", template_name, vhdl_standard_)) {
+      // The expansion's spans name the template file: the compile records
+      // it as a dependency of this source (ParseResult).
+      if (std::ranges::none_of(template_dependencies_,
+              [&](const VhdlTemplateDependency& dependency) {
+                return dependency.source_name == source->source_name;
+              })) {
+        template_dependencies_.push_back(
+            { source->source_name, source->content_digest });
+      }
+      SourceText text { source->source_name, source->text };
+      text.vhdl_psl_comments = false;
+      auto lexed = lex(std::move(text), Language::Vhdl2008, vhdl_standard_);
+      if (!lexed.ok()) {
+        return false;
+      }
+      while (!lexed.tokens.empty()
+          && lexed.tokens.back().kind == TokenKind::EndOfFile) {
+        lexed.tokens.pop_back();
+      }
+      const bool ends_with_eof = !tokens.empty()
+          && tokens.back().kind == TokenKind::EndOfFile;
+      template_begin = tokens.size() - (ends_with_eof ? 1U : 0U);
+      template_floor = template_begin;
+      template_tokens = lexed.tokens.size();
+      tokens.insert(tokens.begin() + static_cast<std::ptrdiff_t>(template_begin),
+          std::make_move_iterator(lexed.tokens.begin()),
+          std::make_move_iterator(lexed.tokens.end()));
+      for (auto cursor = template_begin;
+           cursor + 3U < template_begin + template_tokens; ++cursor) {
+        if (!word(cursor, "package")) {
+          continue;
+        }
+        if (word(cursor + 1U, "body") && word(cursor + 2U, template_name)
+            && word(cursor + 3U, "is")) {
+          body = cursor;
+        } else if (word(cursor + 1U, template_name) && word(cursor + 2U, "is")
+            && word(cursor + 3U, "generic")) {
+          declaration = cursor;
+        }
+      }
+    }
   }
   if (!declaration || !kind(*declaration + 4U, TokenKind::LeftParen)) {
     return false;
@@ -1247,12 +1201,20 @@ bool VhdlParser::expand_vhdl_library_package_instance() {
     expanded.push_back(make(TokenKind::Semicolon, ";"));
   }
   // Replace the instantiation.
+  drop_template();
   tokens.erase(tokens.begin() + static_cast<std::ptrdiff_t>(start),
       tokens.begin() + static_cast<std::ptrdiff_t>(end + 1U));
   tokens.insert(tokens.begin() + static_cast<std::ptrdiff_t>(start),
       expanded.begin(), expanded.end());
   expanded_package_instances_.push_back(
-      { start, start + expanded.size(), instance_name });
+      { start, start + expanded.size(), instance_name,
+          [&] {
+            std::string written;
+            for (const auto& part : name_parts) {
+              written += written.empty() ? part : "." + part;
+            }
+            return written;
+          }() });
   return true;
 }
 

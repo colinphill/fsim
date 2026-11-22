@@ -58,6 +58,36 @@ HierarchyBuilder::collect_compiled_systemverilog_bound_instances(
     bind_positions.erase(
         std::unique(bind_positions.begin(), bind_positions.end()),
         bind_positions.end());
+    if (semantic::detail::verify_lookup_shadow()) {
+        // BD2 E2 shadow (verify only): the 2ca63ec8 walk over every active
+        // bind. A bind whose target spelling is none of path, logical_path or
+        // the unit's name is skipped by the old tests (instance_target and
+        // scope_target are both false), so the binds the old loop went on to
+        // process are exactly those with such a spelling.
+        std::vector<std::size_t> old_positions;
+        for (std::size_t position { };
+             position < active_compiled_systemverilog_binds_.size();
+             ++position) {
+            const auto& active_bind
+                = active_compiled_systemverilog_binds_[position];
+            if (active_bind.directive == nullptr) {
+                continue;
+            }
+            const std::string_view spelling {
+                active_bind.directive->target.spelling
+            };
+            if (spelling == path || spelling == logical_path
+                || spelling == unit.name) {
+                old_positions.push_back(position);
+            }
+        }
+        if (old_positions != bind_positions) {
+            semantic::detail::lookup_shadow_mismatch(
+                "hierarchy_sv_instance_worklist.cpp:collect_compiled_"
+                "systemverilog_bound_instances: active binds by target "
+                "spelling");
+        }
+    }
     for (const auto bind_position : bind_positions) {
         const auto& active_bind = active_compiled_systemverilog_binds_[bind_position];
         if (active_bind.directive == nullptr) {

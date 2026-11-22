@@ -9516,8 +9516,15 @@ std::uint32_t Interpreter::Impl::StaticKernel::step_operation(
                 reg(op.destination, pc) = logical_binary(
                     op.operation, reg(op.lhs, pc), reg(op.rhs, pc));
             } else if constexpr (std::is_same_v<T, Reduction>) {
+                // E2 F7: a std_logic operand into a std_logic result is the
+                // nine-valued reduction (std_logic_1164-body :509-576).
                 reg(op.destination, pc)
-                    = reduce_value(op.operation, reg(op.source, pc));
+                    = kernel_word::reduces_nine_valued(op.operation)
+                        && kind_of(op.destination) == ValueKind::logic9
+                        && kind_of(op.source) == ValueKind::logic9
+                    ? kernel_word::reduce_logic9_value(
+                          op.operation, reg(op.source, pc))
+                    : reduce_value(op.operation, reg(op.source, pc));
             } else if constexpr (std::is_same_v<T, CountOnes>) {
                 // $countones and $countbits (IEEE 1800-2023 20.9).
                 reg(op.destination, pc) = count_ones_value(reg(op.source, pc));
@@ -9914,38 +9921,9 @@ std::uint32_t Interpreter::Impl::StaticKernel::step_operation(
                 (void)(this->*behavioral_operation_steps()[operation_kind_of<T>])(
                     member_index, pc);
             } else if constexpr (std::is_same_v<T, Report>) {
-                // IEEE 1076-2019 10.9: the message goes through the
-                // assertion hook (in 2019 mode, report_vhdl). On a worker
-                // the leader emits it in the replay.
-                if (replaying_ && op.severity != AssertionSeverity::failure) {
-                    return;
-                }
-                if (auto* const lane = worker_lane_;
-                    lane != nullptr && op.severity != AssertionSeverity::failure) {
-                    LaneOutput output;
-                    output.kind = LaneOutput::Kind::report;
-                    output.member = member_index;
-                    output.pc = pc;
-                    lane->outputs.push_back(std::move(output));
-                    return;
-                }
-                if (member.vhdl_2019) {
-                    report_vhdl(member_index, pc, op.message.str(), op.severity,
-                        op.source, true);
-                    return;
-                }
-                if (impl_.report_hook) {
-                    impl_.report_hook(member.process, op.message.str(),
-                        op.severity, op.source, kernel_now(),
-                        kernel_delta());
-                }
-                if (op.severity == AssertionSeverity::failure) {
-                    throw AssertionError(member.process,
-                        member.original_instruction(pc),
-                        op.message.empty() ? std::string { "report failure" }
-                                           : op.message.str(),
-                        op.severity, op.source, true);
-                }
+                // IEEE 1076-2019 10.9 (E2 K2: one implementation with
+                // KOp::string_report, run_report).
+                run_report(member_index, pc, op);
             } else if constexpr (std::is_same_v<T, CodeCoverageHit>) {
                 // The member's expanded operation carries its instance's
                 // counter; the update rules are the reference evaluator's.
@@ -10204,6 +10182,12 @@ std::uint32_t Interpreter::Impl::StaticKernel::step_operation(
                 // An interconnect delay (IEEE 1364-2005 16.2.4), as the
                 // compiled body makes it.
                 net_delay_write(member_index, pc, op, reg(op.source, pc));
+            } else if constexpr (std::is_same_v<T, VitalDelay>
+                || std::is_same_v<T, VitalTimingCheck>
+                || std::is_same_v<T, VitalMemoryDeclare>) {
+                // E2 K1: a VITAL call, as the compiled body's KOp::vital_*
+                // makes it (the shared VITAL core).
+                run_dedicated_reference(member_index, pc);
             } else {
                 fail(member_index, pc,
                     "static kernel member contains an unsupported operation");

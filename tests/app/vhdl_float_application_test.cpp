@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
+#include "fsim/semantic/vhdl_native_identity.hpp"
+#include "fsim/support/vhdl_identifier.hpp"
+#include "fsim/support/vhdl_standard_package_form.hpp"
 #include "fsim/app/application.hpp"
 #include "fsim/app/built_project.hpp"
 #include "fsim/semantic/vhdl_hir.hpp"
@@ -90,27 +93,21 @@ void verify_projection(const fsim::project::Config& config) {
   assert(!diagnostics.has_error());
   assert(checked->source_count == 1);
   assert(checked->hdl_sources.size() == 1);
-  // STD_LOGIC_1164, NUMERIC_STD and MATH_REAL (declaration and body each)
-  // come from the precompiled standard library (owner 11-19, gate BD D2),
-  // not from projected sources.
-  assert(checked->standard_sources.size() == 7);
+  // Every IEEE package the design needs (STD_LOGIC_1164, NUMERIC_STD,
+  // MATH_REAL and the fixed/float packages) comes from the precompiled
+  // standard library of the edition (gate BD2 E2), not from projected
+  // sources.
+  assert(checked->standard_sources.empty());
   for (const std::string_view package :
-       {"ieee.std_logic_1164", "ieee.numeric_std", "ieee.math_real"}) {
+       {"ieee.std_logic_1164", "ieee.numeric_std", "ieee.math_real",
+        "ieee.fixed_float_types", "ieee.fixed_generic_pkg",
+        "ieee.fixed_pkg",
+        "ieee.float_generic_pkg", "ieee.float_pkg"}) {
     assert(std::ranges::any_of(
         checked->precompiled_vhdl_package_dependencies,
         [&](const fsim::library::VhdlPackageDependency& dependency) {
           return dependency.package == package
               && dependency.revision.starts_with("fsim-stdlib:");
-        }));
-  }
-  for (const std::string_view digest : {
-           "f6bdde6dcd120358d8ce51b2760bdffaebd2e5a0ab5267fe9f7433eec89451d9",
-           "093b095a30ca301968d3a3680c995fee5e59cd34b3b93bdd04bfb1e7b00002d4",
-           "46e9f26610bd457184960dadb39c7d0e9fd5e15a7662414e5c3e2a79e377e05a"}) {
-    assert(std::ranges::any_of(
-        checked->standard_sources,
-        [&](const fsim::app::CheckedSource& source) {
-          return source.content_digest == digest;
         }));
   }
   const auto& hir = checked->vhdl_hir;
@@ -122,15 +119,19 @@ void verify_projection(const fsim::project::Config& config) {
             && unit.primary_name.empty();
       });
   assert(package != hir.units().end());
-  assert(
-      package->standard_package_revision
-      == "ieee-p1076:1076-2019:16a012320947d378611cc7457f64ed76cb52bac4");
-  assert(std::ranges::find(
-             package->standard_package_declarations, "float32")
-         != package->standard_package_declarations.end());
-  assert(std::ranges::find(
-             package->standard_package_declarations, "isnan")
-         != package->standard_package_declarations.end());
+  assert(package->standard_package_revision.starts_with("fsim-stdlib:"));
+  assert(package->standard_package_form
+         == fsim::support::VhdlStandardPackageForm::artifact);
+  // float_pkg is the IEEE instance of FLOAT_GENERIC_PKG (G.5): its declarations are the
+  // template's, native-stamped (gate BD2 E2).
+  for (const std::string_view name : {"float32", "isnan"}) {
+    assert(std::ranges::any_of(package->declarations, [&](const auto id) {
+      const auto* declaration = hir.find_declaration(id);
+      return declaration != nullptr
+          && fsim::support::ascii_lower(declaration->name) == name
+          && fsim::semantic::vhdl_native_of(*declaration) != nullptr;
+    }));
+  }
   const auto entity = std::ranges::find_if(
       hir.units(),
       [](const fsim::semantic::vhdl::Unit& unit) {
@@ -200,7 +201,7 @@ architecture rtl of float_app is
   signal infinity_bits : std_logic_vector(31 downto 0);
   signal finite_one, finite_infinity, nan_value, unordered_value : boolean;
   signal negative_value, compared : boolean;
-  signal rounded_integer : integer;
+  signal rounded_integer, saturated_integer : integer;
 begin
   one <= to_float(1, 8, 23);
   sum <= add(to_float(1, 8, 23), to_float(2, 8, 23));
@@ -220,6 +221,7 @@ begin
   negative_value <= is_negative(neg_zerofp(8, 23));
   compared <= gt(to_float(3, 8, 23), to_float(2, 8, 23));
   rounded_integer <= to_integer(divide(to_float(7, 8, 23), to_float(2, 8, 23)));
+  saturated_integer <= to_integer(pos_inffp(8, 23));
 end architecture;
 )";
     assert(output.good());
@@ -238,11 +240,9 @@ architecture rtl of float_invalid is
   signal dynamic_integer : integer;
   signal wrong_range : float(5 downto -10);
   signal dynamic_float : float(8 downto -23);
-  signal invalid_integer : integer;
 begin
   wrong_range <= to_float(1, 8, 23);
   dynamic_float <= to_float(dynamic_integer, 8, 23);
-  invalid_integer <= to_integer(pos_inffp(8, 23));
 end architecture;
 )";
     assert(output.good());
@@ -256,7 +256,8 @@ end architecture;
       "float_app.infinity_bits", "float_app.finite_one",
       "float_app.finite_infinity", "float_app.nan_value",
       "float_app.unordered_value", "float_app.negative_value",
-      "float_app.compared", "float_app.rounded_integer"};
+      "float_app.compared", "float_app.rounded_integer",
+      "float_app.saturated_integer"};
   const std::vector<std::string> expected{
       "00111111100000000000000000000000",
       "01000000010000000000000000000000",
@@ -266,11 +267,16 @@ end architecture;
       "01000000010000000000000000000000",
       "01000000000000000000000000000000",
       "01111111100000000000000000000000",
-      "01111111110000000000000000000000",
+      // qnanfp sets the fraction's LSB (float_generic_pkg-body :4963-4976).
+      "01111111100000000000000000000001",
       "10000000000000000000000000000000",
       "01111111100000000000000000000000",
-      "1", "0", "1", "1", "1", "1",
-      "00000000000000000000000000000100"};
+      // finite is TRUE only for +/-inf (float_generic_pkg-body :4905-4916,
+      // owner 11-21: the body wins over G.5.4.4).
+      "0", "1", "1", "1", "1", "1",
+      "00000000000000000000000000000100",
+      // to_integer(+inf) = INTEGER'high (body :3172-3177).
+      "01111111111111111111111111111111"};
   for (const auto optimization : {
            fsim::project::Optimization::o0,
            fsim::project::Optimization::o2}) {
@@ -288,8 +294,7 @@ end architecture;
       diagnostics);
   assert(!invalid_project);
   // A dynamic to_float operand lowers (no FSIM-ELAB-VHFLT-001).
-  for (const std::string_view code : {
-           "FSIM-ELAB-VHFLT-002", "FSIM-ELAB-VHFLT-004"}) {
+  for (const std::string_view code : {"FSIM-ELAB-VHFLT-002"}) {
     assert(std::ranges::any_of(
         diagnostics.diagnostics(),
         [&](const fsim::diagnostic::Diagnostic& diagnostic) {

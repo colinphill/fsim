@@ -587,6 +587,25 @@ void Interpreter::Impl::StaticKernel::track_unknowns(CompiledBody& body,
             const auto& inst = body.code[at];
             kinst_flow(inst, at, body, member.operations(), member.body_end, use,
                 def, also, next);
+            // E2 K2: every register a file operation writes (a scan's
+            // targets and success flag, a line read's target, a count or a
+            // status) holds a reference result, a source of the tracking as
+            // a generic instruction's result is: the helper stores its 'U'
+            // and weak elements in place (generic_store_result) instead of
+            // leaving compiled execution. A SystemVerilog file operation
+            // writes four-state values only.
+            if (member.vhdl && inst.op == KOp::file
+                && inst.x < member.operations().size()) {
+                std::vector<WrittenRegister> written;
+                operation_written_registers(member.operations()[inst.x], written);
+                for (const auto& result : written) {
+                    const auto reg = inst.y + result.reg;
+                    if (narrow(reg) && tracked[reg] == 0U) {
+                        tracked[reg] = 1U;
+                        changed = true;
+                    }
+                }
+            }
             if (!def || !narrow(*def) || tracked[*def] != 0U) {
                 continue;
             }
@@ -603,8 +622,21 @@ void Interpreter::Impl::StaticKernel::track_unknowns(CompiledBody& body,
                 source = constant_unknown(inst.offset, inst.aux) != 0U
                     || constant_weak(inst.x, inst.y) != 0U;
                 break;
+            case KOp::file:
+            case KOp::string_report:
             case KOp::generic:
+            // E2 K1: a result the operation's routine computes (a timing
+            // check's 'X', an attribute's value) may hold 'U' or weak
+            // elements, as a generic one may.
+            case KOp::vital_check:
+            case KOp::vital_memory:
+            case KOp::host_attribute:
                 source = true;
+                break;
+            // E2 F7: the nine-valued reduction gives 'U' for an element of
+            // 'U' (std_logic_1164-body :509-576).
+            case KOp::reduce:
+                source = inst.aux == reduce_nine_valued;
                 break;
             // A shift moves the 'U' and weak elements of its value with
             // their words.
@@ -646,9 +678,10 @@ void Interpreter::Impl::StaticKernel::track_unknowns(CompiledBody& body,
                 // for a pair with 'U' (IEEE 1076-2019 9.2.3), as the narrow
                 // one does (bitwise); its result is the only narrow one of
                 // a wide operation that carries a mask.
-                source = static_cast<WideFamily>(inst.offset) == WideFamily::binary
+                source = (static_cast<WideFamily>(inst.offset) == WideFamily::binary
                     && static_cast<BinaryOperator>(inst.sub)
-                        == BinaryOperator::vhdl_match_equal;
+                        == BinaryOperator::vhdl_match_equal)
+                    || wide_reduce_nine_valued(inst);
                 break;
             default:
                 source = bitwise(inst)
@@ -689,6 +722,15 @@ void Interpreter::Impl::StaticKernel::track_unknowns(CompiledBody& body,
         // A write through a dynamic index likewise (emit_store_slot_dynamic).
         case KOp::store_slot_dynamic:
         case KOp::generic:
+        // E2 K1: read and write the masks through the register file.
+        case KOp::vital_delay:
+        case KOp::vital_check:
+        case KOp::vital_memory:
+        case KOp::host_attribute:
+        // E2 K2: the helper reads and writes registers with their masks, as
+        // a generic instruction does.
+        case KOp::file:
+        case KOp::string_report:
         // Reads its source's 'U' mask itself; defines nothing.
         case KOp::net_delay:
         // A toggle counts a 'U' element as unknown, as its word holds it
@@ -727,8 +769,13 @@ void Interpreter::Impl::StaticKernel::track_unknowns(CompiledBody& body,
         case KOp::extract:
             mode = inst.sub >= 2U || reads_tracked ? u_aware : 0U;
             break;
-        // The result is the same for 'U' as for X.
+        // The nine-valued reduction reads the 'U' mask and gives its own
+        // (E2 F7).
         case KOp::reduce:
+            mode = inst.aux == reduce_nine_valued
+                ? u_aware : static_cast<std::uint8_t>(u_clear);
+            break;
+        // The result is the same for 'U' as for X.
         case KOp::logical_not:
         case KOp::logical_binary:
         case KOp::two_state:
@@ -3193,8 +3240,25 @@ void Interpreter::Impl::StaticKernel::report_mt_plan() const
                     break;
                 }
                 return "generic";
+            // E2 K2: the host's file table and report output.
+            case KOp::file:
+                return "file";
+            case KOp::string_report:
+                // A report statement is a logged effect, as it was on the
+                // generic bridge.
+                if (inst.sub == string_report_constant) {
+                    break;
+                }
+                return "string_report";
             case KOp::net_delay:
                 return "net_delay";
+            // E2 K1: the host's drivers, reports and histories.
+            case KOp::vital_delay:
+            case KOp::vital_check:
+            case KOp::vital_memory:
+                return "vital";
+            case KOp::host_attribute:
+                return "host_attribute";
             case KOp::step:
                 return "step";
             case KOp::suspend:

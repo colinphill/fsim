@@ -2887,6 +2887,30 @@ struct Interpreter::Impl : SchedulerBatchTask {
         ProcessState& process,
         InstructionIndex instruction,
         const VitalDelay& operation);
+    // E2 K1: the VITAL operations' shared core (simir_vital.cpp), called by
+    // the interpreter above and by the static kernel's KOp::vital_delay,
+    // vital_check and vital_memory helpers: the signal values and events a
+    // timing check sees, the location delays of the wire sources that
+    // changed in this delta cycle, one evaluation of a VitalDelay call from
+    // its registers, the interpreter's application of its step, and the
+    // memory of a VitalDeclareMemory with its load file read.
+    [[nodiscard]] VitalTimingCheckInputs vital_timing_inputs(
+        const VitalTimingCheck& operation);
+    [[nodiscard]] std::vector<std::array<SimulationTick, 6>>
+    vital_wire_source_delays(const VitalDelay& operation);
+    [[nodiscard]] VitalDelayStep evaluate_vital_delay_call(
+        const VitalDelay& operation,
+        VitalDelayState& state,
+        const VitalRegisterReader& read,
+        SimulationTick now);
+    void apply_vital_delay_step(
+        ProcessId process,
+        const VitalDelay& operation,
+        const VitalDelayStep& step);
+    [[nodiscard]] VitalMemoryState make_declared_vital_memory(
+        ProcessId process,
+        const VitalMemoryDeclare& operation,
+        const std::string& path);
 
     [[nodiscard]] PackedLogic4& get_register(ProcessState& process,
         RegisterId id);
@@ -4696,5 +4720,57 @@ struct Interpreter::Impl : SchedulerBatchTask {
 bind_inline_constraint_containers(
     std::span<const SystemVerilogConstraintTemplate> constraints,
     const std::function<ContainerValue(ContainerRegisterId)>& read);
+
+// E2 K2
+/// The SEVERITY_LEVEL of a computed VHDL report or assertion (IEEE 1076-2019
+/// 10.8, 10.9; StringReport::severity): the position in two known bits;
+/// none for another width or an X or Z bit.
+[[nodiscard]] inline std::optional<AssertionSeverity> vhdl_report_severity(
+    const PackedLogic4& encoded)
+{
+    if (encoded.width() != 2U || encoded.get(0) == Logic4::x
+        || encoded.get(0) == Logic4::z || encoded.get(1) == Logic4::x
+        || encoded.get(1) == Logic4::z) {
+        return std::nullopt;
+    }
+    return static_cast<AssertionSeverity>((encoded.get(0) == Logic4::one ? 1U : 0U)
+        | (encoded.get(1) == Logic4::one ? 2U : 0U));
+}
+
+/// A StringReport (IEEE 1076-2019 10.8, 10.9) with its severity register's
+/// value `encoded` and its message: the one implementation of the reference
+/// evaluator and the static kernel (KOp::string_report and the behavioral
+/// step). `invalid()` fails the run for an invalid severity (it does not
+/// return); a VHDL-2019 process reports through `report_2019(severity)`
+/// (Impl::report_vhdl); otherwise `hook(severity)` hands the message to the
+/// report hook, and a failure throws the AssertionError of `process` at
+/// `instruction` (after the hook only for a report statement).
+template <typename Invalid, typename Report2019, typename Hook>
+void run_vhdl_string_report(const StringReport& op, const PackedLogic4& encoded,
+    const std::string& message, const bool vhdl_2019, const ProcessId process,
+    const InstructionIndex instruction, Invalid&& invalid, Report2019&& report_2019,
+    Hook&& hook)
+{
+    const auto severity = vhdl_report_severity(encoded);
+    if (!severity) {
+        invalid();
+        return;
+    }
+    if (vhdl_2019) {
+        report_2019(*severity);
+        return;
+    }
+    if (*severity == AssertionSeverity::failure) {
+        if (op.standalone) {
+            hook(*severity);
+        }
+        throw AssertionError(process, instruction,
+            message.empty()
+                ? std::string { op.standalone ? "report failure" : "assertion failed" }
+                : message,
+            *severity, op.source, op.standalone);
+    }
+    hook(*severity);
+}
 
 } // namespace fsim::runtime::simir

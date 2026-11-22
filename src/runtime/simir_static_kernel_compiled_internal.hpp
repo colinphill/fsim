@@ -495,6 +495,38 @@ inline void operation_registers_of(const T& op, std::vector<RegisterId>& reads,
             for (const auto& level : op.levels) {
                 reads.push_back(level.index);
             }
+        } else if constexpr (std::is_same_v<T, VitalDelay>) {
+            // E2 K1: the registers read_vital_delay_values and
+            // read_vital_primitive_values read (KOp::vital_delay).
+            if (op.kind == VitalDelayKind::primitive) {
+                const auto& call = op.wire->primitive;
+                for (const auto& input : call.inputs) {
+                    reads.push_back(input.value);
+                    for (std::size_t slot = 0U;
+                         slot < input.delay_count && slot < input.delays.size(); ++slot) {
+                        reads.push_back(input.delays[slot]);
+                    }
+                }
+                reads.push_back(call.result_map);
+            } else {
+                reads.push_back(op.source);
+                reads.insert(reads.end(), op.default_delays.begin(),
+                    op.default_delays.end());
+                if (op.shape == VitalDelayShape::delay01z) {
+                    reads.push_back(op.output_map);
+                }
+                for (const auto& path : op.paths) {
+                    reads.push_back(path.input_change_time);
+                    reads.push_back(path.condition);
+                    reads.insert(reads.end(), path.delays.begin(), path.delays.end());
+                }
+            }
+        } else if constexpr (std::is_same_v<T, VitalTimingCheck>
+            || std::is_same_v<T, VitalMemoryDeclare>) {
+            // E2 K1: the violation flag and the memory handle
+            // (KOp::vital_check, vital_memory); the load file is a string
+            // register.
+            write = op.destination;
         }
     }
 }
@@ -833,6 +865,10 @@ inline void kinst_flow(const KInst& inst, const std::uint32_t at,
         }
         fall();
         break;
+    // E2 K2: a file operation or a computed report reads and writes the
+    // registers of its SimIR operation, as a generic instruction does.
+    case KOp::file:
+    case KOp::string_report:
     case KOp::generic: {
         operation_registers(operations[inst.x], reads, write);
         for (const auto reg : reads) {
@@ -848,6 +884,22 @@ inline void kinst_flow(const KInst& inst, const std::uint32_t at,
         use.push_back(named(inst.x));
         fall();
         break;
+    // E2 K1: the dedicated instructions read and write the operation's
+    // registers at their base, as a generic instruction does.
+    case KOp::vital_delay:
+    case KOp::vital_check:
+    case KOp::vital_memory:
+    case KOp::host_attribute: {
+        operation_registers(operations[inst.x], reads, write);
+        for (const auto reg : reads) {
+            use.push_back(named(inst.y + reg));
+        }
+        if (write) {
+            def = named(inst.y + *write);
+        }
+        fall();
+        break;
+    }
     case KOp::sva_tick: {
         // The tick reads the monitor's operands (guards, start, disabled,
         // bounds) from the register file and defines its result.

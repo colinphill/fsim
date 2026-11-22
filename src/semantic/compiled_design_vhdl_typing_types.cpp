@@ -418,12 +418,34 @@ private:
         // entries are in table order, so the front is the first type.
         const auto& design = regions_.design();
         const auto entries = design.vhdl_physical_units_declared_by(unit.id);
-        if (entries && !entries->empty()
-            && entries->front().type_position < design.vhdl_hir.types().size()) {
-            return Types::declared(
-                design.vhdl_hir.types()[entries->front().type_position].id);
+        const auto result = [&]() -> Type {
+            if (entries && !entries->empty()
+                && entries->front().type_position
+                    < design.vhdl_hir.types().size()) {
+                return Types::declared(
+                    design.vhdl_hir.types()[entries->front().type_position].id);
+            }
+            return { };
+        }();
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
+            const auto old_result = [&]() -> Type {
+                for (const auto& definition : design.vhdl_hir.types()) {
+                    for (const auto& listed : definition.physical_units) {
+                        if (listed.declaration == unit.id) {
+                            return Types::declared(definition.id);
+                        }
+                    }
+                }
+                return { };
+            }();
+            if (!(old_result == result)) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "compiled_design_vhdl_typing_types.cpp:Types::of_physical_unit: "
+                    "type listing the unit");
+            }
         }
-        return { };
+        return result;
     }
 
     const Regions& regions_;

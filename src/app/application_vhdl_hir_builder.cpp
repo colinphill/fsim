@@ -358,11 +358,39 @@ void VhdlHirBuilder::add_design(const frontend::ParsedDesign& parsed)
         found != lookups_.model_instance_by_key.end()) {
         id = found->second;
     }
+    if (semantic::detail::verify_lookup_shadow()) {
+        // BD2 E2 shadow (verify only): the 2ca63ec8 scan of the model
+        // instances (first record with the key).
+        semantic::InstanceId old_id;
+        for (const auto& instance : model_.instances()) {
+            if (instance.scope == scope && instance.source == instance_source
+                && instance.name == input.name) {
+                old_id = instance.id;
+                break;
+            }
+        }
+        if (old_id != id) {
+            semantic::detail::lookup_shadow_mismatch(
+                "application_vhdl_hir_builder.cpp:add_instance: model "
+                "instance by (scope, source, name)");
+        }
+    }
     const auto instance_origin = origin(
         instance_source, parent, input.name);
     if (!id.valid()) {
         id = model_.add_instance(scope, input.name, input.unit_name,
             instance_source, instance_origin);
+    }
+    if (semantic::detail::verify_lookup_shadow()) {
+        // BD2 E2 shadow (verify only): the 2ca63ec8 find.
+        const bool old_present = std::ranges::find(
+                                     hir_.instances(), id, &vh::Instance::id)
+            != hir_.instances().end();
+        if (old_present != (hir_.find_instance(id) != nullptr)) {
+            semantic::detail::lookup_shadow_mismatch(
+                "application_vhdl_hir_builder.cpp:add_instance: HIR "
+                "instance by id");
+        }
     }
     if (hir_.find_instance(id) != nullptr) {
         return id;
@@ -1376,6 +1404,7 @@ void VhdlHirBuilder::add_unit(
     output.standard_package_revision = input.standard_package_revision;
     output.standard_package_form = input.standard_package_form;
     output.package_instance_expansion = input.vhdl_package_instance_expansion;
+    output.package_instance_template = input.vhdl_package_instance_template;
     output.standard_package_declarations
         = input.standard_package_declarations;
     output.standard_package_operator_profiles
@@ -1603,9 +1632,23 @@ void VhdlHirBuilder::link_deferred_package_constants(
         const auto id = semantic::UnitId::from_index(
             static_cast<std::uint32_t>(index));
         const auto found = unit_position_by_id.find(id.value());
-        return found == unit_position_by_id.end()
+        const auto* const result = found == unit_position_by_id.end()
             ? nullptr
             : &hir_.units()[found->second];
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 find_if.
+            const auto old_found = std::ranges::find_if(
+                hir_.units(),
+                [&](const vh::Unit& unit) { return unit.id == id; });
+            const auto* const old_result
+                = old_found == hir_.units().end() ? nullptr : &*old_found;
+            if (old_result != result) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "application_vhdl_hir_builder.cpp:"
+                    "link_deferred_package_constants: unit by id");
+            }
+        }
+        return result;
     };
     // The package body of a package specification: the first unit that is a
     // VHDL package with primary_name == name == the specification's name in
@@ -1647,6 +1690,33 @@ void VhdlHirBuilder::link_deferred_package_constants(
         const auto body_found = body_index_by_key.find(
             { spec.library.empty() ? std::string { "work" } : spec.library,
                 spec.name });
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 find_if over the
+            // parsed units for the package body.
+            const auto old_body = std::ranges::find_if(
+                parsed.units, [&](const frontend::DesignUnit& candidate) {
+                    const auto candidate_library = candidate.library.empty()
+                        ? std::string_view { "work" }
+                        : std::string_view { candidate.library };
+                    const auto spec_library = spec.library.empty()
+                        ? std::string_view { "work" }
+                        : std::string_view { spec.library };
+                    return candidate.kind == frontend::UnitKind::VhdlPackage
+                        && candidate.primary_name == spec.name
+                        && candidate.name == spec.name
+                        && candidate_library == spec_library;
+                });
+            if ((old_body == parsed.units.end())
+                    != (body_found == body_index_by_key.end())
+                || (old_body != parsed.units.end()
+                    && static_cast<std::size_t>(std::distance(
+                           parsed.units.begin(), old_body))
+                        != body_found->second)) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "application_vhdl_hir_builder.cpp:"
+                    "link_deferred_package_constants: package body");
+            }
+        }
         if (body_found == body_index_by_key.end()) {
             continue;
         }
@@ -1713,6 +1783,18 @@ void VhdlHirBuilder::mark_foreign_subprograms()
     for (const auto id : completions) {
         // BD2 E1 R2: the indexed find (first record with the id).
         const auto* found = hir_.find_declaration(id);
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 find.
+            const auto old_found = std::ranges::find(
+                declarations, id, &vh::Declaration::id);
+            const auto* const old_result
+                = old_found == declarations.end() ? nullptr : &*old_found;
+            if (old_result != found) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "application_vhdl_hir_builder.cpp:"
+                    "mark_foreign_subprograms: declaration by id");
+            }
+        }
         if (found != nullptr && found->callable) {
             declarations[static_cast<std::size_t>(
                              found - hir_.declarations().data())]

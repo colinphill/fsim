@@ -211,6 +211,22 @@ bool vhdl_type_declaration_form(
       || form == Form::generic_type;
 }
 
+// BD2 E2 shadow (verify only): the 2ca63ec8 scope lookup, a find by id over
+// every scope.
+void scope_lookup_shadow(const CompilationWorkspace& checked,
+    const semantic::ScopeId id, const semantic::Scope* const answer) {
+  if (!semantic::detail::verify_lookup_shadow()) {
+    return;
+  }
+  const auto& scopes = checked.semantics.scopes();
+  const auto found = std::ranges::find(scopes, id, &semantic::Scope::id);
+  const auto* const old_answer = found == scopes.end() ? nullptr : &*found;
+  if (old_answer != answer) {
+    semantic::detail::lookup_shadow_mismatch(
+        "application_check.cpp:find_scope: scope by id");
+  }
+}
+
 bool vhdl_declaration_directly_visible(
     const CompilationWorkspace& checked,
     const semantic::UnitId use_unit,
@@ -218,7 +234,11 @@ bool vhdl_declaration_directly_visible(
     const semantic::DeclarationId candidate_id) {
   // BD2 E1 R2: scopes are a dense table; find_scope answers in O(1).
   const auto find_scope = [&](const semantic::ScopeId id)
-      -> const semantic::Scope* { return checked.find_scope(id); };
+      -> const semantic::Scope* {
+    const auto* const answer = checked.find_scope(id);
+    scope_lookup_shadow(checked, id, answer);
+    return answer;
+  };
   const auto candidate = checked.find_declaration(candidate_id);
   if (!candidate || candidate->vhdl == nullptr) {
     return false;
@@ -254,7 +274,11 @@ bool validate_vhdl_type_mark_visibility(
     diagnostic::Engine& diagnostics) {
   // BD2 E1 R2: scopes are a dense table; find_scope answers in O(1).
   const auto find_scope = [&](const semantic::ScopeId id)
-      -> const semantic::Scope* { return checked.find_scope(id); };
+      -> const semantic::Scope* {
+    const auto* const answer = checked.find_scope(id);
+    scope_lookup_shadow(checked, id, answer);
+    return answer;
+  };
   std::unordered_set<std::uint32_t> source_units;
   for (const auto unit : checked.source_units) {
     source_units.insert(unit.value());
@@ -1027,6 +1051,32 @@ static std::optional<CompilationWorkspace> check_project_pass(
         }
       }
     }
+    if (semantic::detail::verify_lookup_shadow()) {
+      // BD2 E2 shadow (verify only): the 2ca63ec8 forward search for the
+      // next primary unit of the same source file and key.
+      for (std::size_t earlier = 0; earlier < ordered_units.size(); ++earlier) {
+        if (!vhdl_primary(ordered_units[earlier].unit)) {
+          continue;
+        }
+        const auto key = unit_key(ordered_units[earlier].unit);
+        auto old_later = no_later;
+        for (auto later = earlier + 1U; later < ordered_units.size(); ++later) {
+          const auto& candidate = ordered_units[later].unit;
+          if (ordered_units[later].source_order
+                  != ordered_units[earlier].source_order
+              || !vhdl_primary(candidate) || unit_key(candidate) != key) {
+            continue;
+          }
+          old_later = later;
+          break;
+        }
+        if (old_later != next_primary[earlier]) {
+          semantic::detail::lookup_shadow_mismatch(
+              "application_check.cpp:check_project_pass: next primary VHDL "
+              "unit of the same source and key");
+        }
+      }
+    }
     for (std::size_t earlier = 0; earlier < ordered_units.size(); ++earlier) {
       const auto& unit = ordered_units[earlier].unit;
       if (!vhdl_primary(unit)) {
@@ -1289,6 +1339,25 @@ static std::optional<CompilationWorkspace> check_project_pass(
     // Before link and resolution: the packages' own formals resolve against
     // the hidden natives exactly as user code will see them.
     semantic::stamp_vhdl_native_intrinsics(checked, *bootstrap_standard);
+  } else {
+    // A user instance of a covered generic package (IEEE 1076-2019 4.9:
+    // `package P is new IEEE.FIXED_GENERIC_PKG generic map (...)`): its
+    // items are the template's natives (gate BD2 E2, D-d), stamped in the
+    // edition the instance was analyzed in. One pass over this compile's
+    // new units.
+    const auto& units = checked.vhdl_hir.units();
+    for (std::size_t index = 0; index < units.size(); ++index) {
+      if (units[index].package_instance_template.empty()) {
+        continue;
+      }
+      const auto standard = project::parse_vhdl_standard(units[index].standard);
+      if (!standard) {
+        throw std::logic_error { "VHDL package instance '" + units[index].name
+            + "' has no analyzed VHDL edition" };
+      }
+      semantic::stamp_vhdl_native_instance(
+          checked, index, frontend_vhdl_standard(*standard));
+    }
   }
   checked.systemverilog_hir = build_systemverilog_hir(
       checked.parsed,

@@ -551,6 +551,22 @@ void HierarchyBuilder::activate_compiled_systemverilog_defparams(
             = earlier_found == external_defparam_first_by_key_.end()
             ? nullptr
             : &external_defparams_[earlier_found->second];
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 find_if.
+            const auto old_earlier = std::ranges::find_if(external_defparams_,
+                [&](const ExternalSystemVerilogDefparam& external) {
+                    return external.source == defparam.source
+                        && external.owner_path == hierarchy_prefix;
+                });
+            const auto* const old_pointer
+                = old_earlier == external_defparams_.end() ? nullptr
+                                                           : &*old_earlier;
+            if (old_pointer != earlier) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "hierarchy_specify.cpp:activate_compiled_systemverilog_"
+                    "defparams: first external defparam by source and owner");
+            }
+        }
         if (earlier != nullptr
             && earlier->target_path != *target_path) {
             report("FSIM-ELAB-DEFPARAM-007",

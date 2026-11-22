@@ -13,6 +13,7 @@
 #include "fsim/semantic/compiled_design.hpp"
 #include "fsim/semantic/model.hpp"
 #include "fsim/semantic/vhdl_hir.hpp"
+#include "fsim/semantic/vhdl_native_intrinsics.hpp"
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -1562,8 +1563,22 @@ void validate_vhdl_package_declarations(
     if (body == units.end() && allow_missing_package_bodies) {
       continue;
     }
+    // An instance of a template whose declarations are native (IEEE
+    // 1076-2019 4.9, 16: IEEE.FIXED_GENERIC_PKG, FLOAT_GENERIC_PKG) has no
+    // body of its own: its deferred constants complete natively with the
+    // template's, as validate_and_link_vhdl_compiled_environment decides.
+    const auto& instance_template = package.vhdl_package_instance_template;
+    const auto template_dot = instance_template.find('.');
+    const bool native_instance = template_dot != std::string::npos
+        && !semantic::vhdl_native_package_items(package.vhdl_standard,
+                std::string_view { instance_template }.substr(0U, template_dot),
+                std::string_view { instance_template }.substr(template_dot + 1U))
+                .empty();
     for (const auto& declaration : package.parameters) {
       if (declaration.kind != frontend::ParameterKind::Value) {
+        continue;
+      }
+      if (native_instance && declaration.vhdl_deferred) {
         continue;
       }
       const frontend::ParameterDeclaration* completion = nullptr;

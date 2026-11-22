@@ -3,9 +3,15 @@
 // fsim_standard_library_builder: compiles one VHDL edition's standard library
 // packages (IEEE 1076-2019 16: STD.TEXTIO, STD.ENV, IEEE.STD_LOGIC_1164,
 // IEEE.NUMERIC_BIT, IEEE.NUMERIC_STD, their UNSIGNED companions,
-// IEEE.MATH_REAL, IEEE.MATH_COMPLEX) from the sources of the edition's tree
-// into the managed libraries STD and IEEE of a workspace directory (gate BD
-// build D2): <output>/.fsim/libraries/{std,ieee} hold a library.sqlite3
+// IEEE.MATH_REAL, IEEE.MATH_COMPLEX; the packages IEEE.FIXED_FLOAT_TYPES,
+// FIXED_GENERIC_PKG, FIXED_PKG, FLOAT_GENERIC_PKG and FLOAT_PKG of VHDL-2008
+// and 2019; the Synopsys packages STD_LOGIC_ARITH, STD_LOGIC_UNSIGNED,
+// STD_LOGIC_SIGNED, STD_LOGIC_MISC and STD_LOGIC_TEXTIO; the VITAL packages
+// VITAL_TIMING, VITAL_PRIMITIVES and VITAL_MEMORY) from the sources of the
+// edition's trees (third_party/ieee-derived or ieee-1076-2019,
+// third_party/synopsys-derived, fsim's clean-room VITAL declarations in
+// src/vhdl/vital) into the managed libraries STD and IEEE of a workspace
+// directory (gate BD build D2): <output>/.fsim/libraries/{std,ieee} hold a library.sqlite3
 // catalog and one .fsimobj object per design unit, the form `fsim library
 // map` reads, and <output>/standard-library.key the key they were built with.
 // The sources are copied to <output>/src/<library>/ so that the objects name
@@ -32,15 +38,19 @@
 
 #include "fsim/diagnostic/diagnostic.hpp"
 #include "fsim/cli/driver.hpp"
+#include "fsim/frontend/parser.hpp"
 #include "fsim/project/project.hpp"
 #include "fsim/semantic/vhdl_hir.hpp"
 #include "fsim/semantic/vhdl_native_intrinsics.hpp"
 #include "fsim/support/native_filesystem.hpp"
 #include "fsim/support/path.hpp"
+#include "fsim/support/sha256.hpp"
 
 #include <algorithm>
 #include <iostream>
+#include <memory>
 #include <iterator>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -65,27 +75,86 @@ constexpr Edition kEditions[] {
     { "2019", VhdlStandard::Vhdl2019 },
 };
 
-// The covered declarations, in analysis order, where the tree has them.
-// math_complex stays ordinary VHDL over math_real: its body is analyzed too.
-constexpr std::string_view kStdFiles[] {
-    "std/textio.vhdl",
-    "std/env.vhdl",
+// One source file of an edition: its path relative to the source root, and
+// whether the edition's tree may lack it (a package of a later edition).
+struct SourceFile {
+    fs::path path;
+    bool optional { };
 };
-// VHDL-2000 shares the 2002 tree; its TEXTIO is the tree's textio-2000.vhdl
-// (IEEE Std 1076-2000 14.3 READLINE has L: out LINE, owner 11-19).
-constexpr std::string_view kStdFiles2000[] {
-    "std/textio-2000.vhdl",
-};
-constexpr std::string_view kIeeeFiles[] {
-    "ieee/std_logic_1164.vhdl",
-    "ieee/numeric_bit.vhdl",
-    "ieee/numeric_std.vhdl",
-    "ieee/numeric_bit_unsigned.vhdl",
-    "ieee/numeric_std_unsigned.vhdl",
-    "ieee/math_real.vhdl",
-    "ieee/math_complex.vhdl",
-    "ieee/math_complex-body.vhdl",
-};
+
+// The covered declarations of library STD, in analysis order, where the tree
+// has them. VHDL-2000 shares the 2002 tree; its TEXTIO is the tree's
+// textio-2000.vhdl (IEEE Std 1076-2000 14.3 READLINE has L: out LINE, owner
+// 11-19).
+std::vector<SourceFile> std_sources(const VhdlStandard standard)
+{
+    const auto tree = fsim::app::standard_library_source_tree(standard) / "std";
+    if (standard == VhdlStandard::Vhdl2000) {
+        return { { tree / "textio-2000.vhdl", true } };
+    }
+    return { { tree / "textio.vhdl", true }, { tree / "env.vhdl", true } };
+}
+
+// The Synopsys packages' tree: 1987 serves 1987..2002, 2008 serves 2008 and
+// 2019 (design decision D-c).
+fs::path synopsys_tree(const VhdlStandard standard)
+{
+    return fs::path { "third_party" } / "synopsys-derived"
+        / (standard >= VhdlStandard::Vhdl2008 ? "2008" : "1987") / "ieee";
+}
+
+// The covered declarations of library IEEE, in analysis order: the edition's
+// IEEE tree (math_complex stays ordinary VHDL over math_real: its body is
+// analyzed too), the Synopsys packages after STD_LOGIC_1164 and the numeric
+// packages, the fixed and floating point packages of 2008 and 2019 (the
+// instances after their generic packages), and the VITAL packages (VITAL
+// 1995 for VHDL-1987, VITAL 2000 for every other edition; declarations only,
+// owner rule 11-21).
+std::vector<SourceFile> ieee_sources(const VhdlStandard standard)
+{
+    const auto tree = fsim::app::standard_library_source_tree(standard) / "ieee";
+    const bool ieee_2008 = standard >= VhdlStandard::Vhdl2008;
+    std::vector<SourceFile> files;
+    for (const std::string_view name : { "std_logic_1164", "numeric_bit",
+             "numeric_std", "numeric_bit_unsigned", "numeric_std_unsigned",
+             "math_real", "math_complex", "math_complex-body" }) {
+        // The tree's own packages: a later edition's are absent from an
+        // earlier tree; STD_LOGIC_1164 is in every tree.
+        files.push_back({ tree / (std::string { name } + ".vhdl"),
+            name != "std_logic_1164" });
+    }
+    const auto synopsys = synopsys_tree(standard);
+    for (const std::string_view name : { "std_logic_arith",
+             "std_logic_unsigned", "std_logic_signed", "std_logic_misc" }) {
+        files.push_back({ synopsys / (std::string { name } + ".vhdl"), false });
+    }
+    // STD_LOGIC_TEXTIO: the Synopsys package before 2008, the IEEE one
+    // (aliases of STD.TEXTIO) from 2008.
+    files.push_back({ (ieee_2008 ? tree : synopsys) / "std_logic_textio.vhdl",
+        false });
+    if (ieee_2008) {
+        for (const std::string_view name : { "fixed_float_types",
+                 "fixed_generic_pkg", "fixed_pkg", "float_generic_pkg",
+                 "float_pkg" }) {
+            files.push_back({ tree / (std::string { name } + ".vhdl"), false });
+        }
+    }
+    // VITAL 95 in the VHDL-1987 library, VITAL 2000 in every other one
+    // (owner rule 11-21); VITAL_Memory is new in 1076.4-2000.
+    const auto vital = fs::path { "src" } / "vhdl" / "vital";
+    if (standard == VhdlStandard::Vhdl1987) {
+        files.push_back({ vital / "1995" / "vital_timing.vhdl", false });
+        files.push_back({ vital / "1995" / "vital_primitives.vhdl", false });
+    } else {
+        for (const std::string_view name :
+            { "vital_timing", "vital_primitives", "vital_memory" }) {
+            files.push_back({ vital / "2000"
+                    / (std::string { name } + ".vhdl"),
+                false });
+        }
+    }
+    return files;
+}
 
 int usage(const std::string_view message)
 {
@@ -109,6 +178,50 @@ std::optional<std::string> read_bytes(const fs::path& path)
     return std::string { std::istreambuf_iterator<char> { input },
         std::istreambuf_iterator<char> { } };
 }
+
+// The source of the generic template of a package instance the build's own
+// parse expands (IEEE 1076-2019 4.9: fixed_pkg and float_pkg instantiate
+// fixed_generic_pkg and float_generic_pkg): the build's own copy under
+// <output>/src/ieee, which the same build compiles as the template package.
+// The copy is named relative to the output directory, as the objects name
+// every source.
+class BuildTemplateProvider final : public fsim::frontend::VhdlTemplateProvider {
+public:
+    BuildTemplateProvider(fs::path output, const VhdlStandard standard)
+        : output_(std::move(output))
+        , standard_(standard)
+    {
+    }
+
+    std::optional<fsim::frontend::VhdlTemplateSource> package_source(
+        const std::string_view library, const std::string_view package,
+        const VhdlStandard standard) const override
+    {
+        if (library != "ieee" || standard != standard_) {
+            return std::nullopt;
+        }
+        const auto relative = fs::path { "src" } / "ieee"
+            / (std::string { package } + ".vhdl");
+        const auto path = output_ / relative;
+        const auto bytes = read_bytes(path);
+        if (!bytes) {
+            return std::nullopt;
+        }
+        // The build copy by the path the library's compile reads it from (a
+        // source of the IEEE set), so the instance's dependency and the
+        // template package's source are one file record.
+        return fsim::frontend::VhdlTemplateSource {
+            .source_name = fsim::support::path_to_utf8(path),
+            .content_digest = fsim::support::Sha256::hex(
+                fsim::support::Sha256::digest(*bytes)),
+            .text = *bytes,
+        };
+    }
+
+private:
+    fs::path output_;
+    VhdlStandard standard_;
+};
 
 // The UVM mode (see the file comment).
 int build_uvm(const std::string_view release_text,
@@ -299,7 +412,6 @@ int main(const int argc, const char* const* const argv)
     const auto standard = edition->standard;
     const auto root = fs::absolute(fsim::support::path_from_utf8(root_text))
                           .lexically_normal();
-    const auto tree = root / fsim::app::standard_library_source_tree(standard);
 
     fsim::diagnostic::Engine diagnostics;
     const auto fail = [&](const std::string_view message) {
@@ -324,13 +436,19 @@ int main(const int argc, const char* const* const argv)
     // The sources, copied beside the libraries (a copy is rewritten only
     // when its content differs, so an unchanged tree rebuilds nothing).
     const auto copy_sources = [&](const std::string_view library,
-                                  const auto& files)
+                                  const std::vector<SourceFile>& files)
         -> std::optional<std::vector<fs::path>> {
         std::vector<fs::path> copies;
-        for (const auto file : files) {
-            const auto source = (tree / fs::path { file }).lexically_normal();
+        for (const auto& file : files) {
+            const auto source = (root / file.path).lexically_normal();
             std::error_code code;
             if (!fsim::support::native_fs::is_regular_file(source, code)) {
+                if (!file.optional) {
+                    std::cerr << "fsim_standard_library_builder: the source '"
+                              << fsim::support::path_to_utf8(source)
+                              << "' is missing\n";
+                    return std::nullopt;
+                }
                 continue;
             }
             const auto bytes = read_bytes(source);
@@ -340,7 +458,7 @@ int main(const int argc, const char* const* const argv)
                 return std::nullopt;
             }
             const auto copy = output / "src" / std::string { library }
-                / fs::path { file }.filename();
+                / file.path.filename();
             if (read_bytes(copy) != bytes) {
                 fsim::support::native_fs::create_directories(copy.parent_path(), code);
                 auto stream = fsim::support::native_fs::open_ofstream(
@@ -361,7 +479,7 @@ int main(const int argc, const char* const* const argv)
 
     // STD first: IEEE's packages use STD.TEXTIO.
     const auto compile_library = [&](const std::string_view library,
-                                     const auto& files) {
+                                     const std::vector<SourceFile>& files) {
         const auto copies = copy_sources(library, files);
         if (!copies) {
             return false;
@@ -385,12 +503,16 @@ int main(const int argc, const char* const* const argv)
             == 0
             && !diagnostics.has_error();
     };
-    if (!(standard == VhdlStandard::Vhdl2000
-                ? compile_library("std", kStdFiles2000)
-                : compile_library("std", kStdFiles))) {
+    if (!compile_library("std", std_sources(standard))) {
         return fail("compiling the library STD failed");
     }
-    if (!compile_library("ieee", kIeeeFiles)) {
+    // The instances fixed_pkg and float_pkg expand their generic templates
+    // from the build's own copies (copied before the parse starts).
+    fsim::frontend::set_vhdl_template_provider(
+        std::make_shared<const BuildTemplateProvider>(output, standard));
+    const bool ieee_compiled = compile_library("ieee", ieee_sources(standard));
+    fsim::frontend::set_vhdl_template_provider(nullptr);
+    if (!ieee_compiled) {
         return fail("compiling the library IEEE failed");
     }
 
@@ -430,6 +552,17 @@ int main(const int argc, const char* const* const argv)
     for (const auto& entry : fsim::semantic::vhdl_native_intrinsics()) {
         if ((entry.editions >> static_cast<unsigned>(standard)) & 1U) {
             ++expected;
+        }
+    }
+    // An instance of a covered template (FIXED_PKG, FLOAT_PKG) is stamped
+    // with the template's ids: its own declarations count too.
+    if (standard >= VhdlStandard::Vhdl2008) {
+        for (const std::string_view package :
+            { "fixed_generic_pkg", "float_generic_pkg" }) {
+            for (const auto id : fsim::semantic::vhdl_native_package_items(
+                     standard, "ieee", package)) {
+                expected += id == 0U ? 0U : 1U;
+            }
         }
     }
     if (stamped != expected) {

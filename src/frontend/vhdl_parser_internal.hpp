@@ -6,6 +6,8 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -146,6 +148,7 @@ private:
   bool expand_vhdl_library_package_instance();
 
   DesignUnit parse_entity(const Token &start);
+  void record_primary_use_names(const std::string &key);
 
   DesignUnit parse_vhdl_configuration(const Token &start);
 
@@ -467,12 +470,36 @@ private:
     std::size_t begin{};
     std::size_t end{};
     std::string name;
+    // The template as written, lower case ("ieee.fixed_generic_pkg").
+    std::string template_name;
   };
   std::vector<ExpandedPackageInstance> expanded_package_instances_;
-  // Design-unit-level instances of an IEEE intrinsic generic package: the
-  // instance name and the template, whose intrinsic names the unit exports.
-  std::vector<std::pair<std::string, std::string>>
-      ieee_intrinsic_package_instances_;
+  // Source of precompiled IEEE packages the parsed text does not contain:
+  // generic templates of instantiations and attribute declarations of the
+  // packages a use clause names (gate BD2 E2).
+  std::shared_ptr<const VhdlTemplateProvider> template_provider_;
+  // The selected names of the use clauses visible to the unit being parsed:
+  // those of its context clause, and those of its declarative regions as
+  // they are read (IEEE 1076-2019 12.4); reset for every library unit.
+  std::vector<std::string> context_use_names_;
+  std::vector<std::string> region_use_names_;
+  // The use-clause names (context clause and declarative region) of each
+  // primary unit parsed so far, keyed "entity:<name>" or "package:<name>": the
+  // context clause of a primary unit applies to its secondary units (IEEE
+  // 1076-2019 13.1, 12.4). `secondary_primary_key_` names the primary of the
+  // architecture or package body being parsed.
+  std::map<std::string, std::vector<std::string>> primary_use_names_;
+  std::optional<std::string> secondary_primary_key_;
+  // An attribute that a use clause makes visible: its type mark, or nullopt
+  // when no package named by a use clause declares it; `unknown` is set when
+  // a named package's declarations are not available to the parser (a
+  // package of another source file), so the specification is not decided here.
+  struct VisibleAttribute {
+    std::optional<std::string> type_mark;
+    bool unknown { };
+  };
+  [[nodiscard]] VisibleAttribute vhdl_attribute_from_use_clauses(
+      const std::string& name) const;
   // The identity of a declaration begun at `start`: its source position and
   // name, qualified by the package instance it was expanded into.
   std::string vhdl_declaration_identity(const Token &start,
@@ -537,6 +564,8 @@ private:
   std::unordered_set<std::string> vhdl_access_object_names_;
   void note_vhdl_access_object(const std::string& name, const Type& type);
   bool vhdl_profile_compatible_{true};
+  // The template files package instances were expanded from (ParseResult).
+  std::vector<VhdlTemplateDependency> template_dependencies_;
   VhdlStandard vhdl_standard_ { VhdlStandard::Vhdl2008 };
 };
 

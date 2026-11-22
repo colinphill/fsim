@@ -4,6 +4,7 @@
 #include "fsim/frontend/token.hpp"
 #include "fsim/semantic/vhdl_native_names.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <span>
 #include <string_view>
@@ -70,5 +71,12 @@ struct VhdlNativeIntrinsic {
 /// declarations and the table disagree in count, order or designator.
 void stamp_vhdl_native_intrinsics(
     CompiledDesign& design, frontend::VhdlStandard standard);
+
+/// Stamps the instance `design.vhdl_hir.units()[unit_index]` of a covered
+/// generic package (IEEE.FIXED_GENERIC_PKG, IEEE.FLOAT_GENERIC_PKG; IEEE
+/// 1076-2019 4.9) analyzed from `standard`'s sources: its items take the
+/// template's ids (gate BD2 E2, D-d). Any other unit is left alone.
+void stamp_vhdl_native_instance(CompiledDesign& design,
+    std::size_t unit_index, frontend::VhdlStandard standard);
 
 } // namespace fsim::semantic

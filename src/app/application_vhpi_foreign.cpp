@@ -125,6 +125,56 @@ constexpr vhpiIntT vhdl_version = 2019;
            });
 }
 
+// BD2 E2 shadow (verify only): the elements of `table` for which `pred`
+// holds, in table order, against the candidate list an index gave.
+template <class Table, class Element, class Pred>
+void shadow_check_list(const Table& table,
+    const std::vector<const Element*>& listed, const Pred& pred,
+    const char* const site)
+{
+    if (!semantic::detail::verify_lookup_shadow()) {
+        return;
+    }
+    std::vector<const Element*> old_list;
+    for (const auto& record : table) {
+        if (pred(record)) {
+            old_list.push_back(&record);
+        }
+    }
+    if (old_list != listed) {
+        semantic::detail::lookup_shadow_mismatch(site);
+    }
+}
+
+// BD2 E2 shadow (verify only): a record by id as 2ca63ec8 found it, the
+// dense slot and then a linear search (for the expression table, the linear
+// search alone).
+template <class Records, class Id>
+[[nodiscard]] const typename Records::value_type* shadow_old_find(
+    const Records& records, const Id id) noexcept
+{
+    if (!id.valid()) {
+        return nullptr;
+    }
+    for (const auto& record : records) {
+        if (record.id == id) {
+            return &record;
+        }
+    }
+    return nullptr;
+}
+
+template <class Result, class Records, class Id>
+[[nodiscard]] const Result* shadow_checked(const Result* const result,
+    const Records& records, const Id id, const char* const site) noexcept
+{
+    if (semantic::detail::verify_lookup_shadow()
+        && result != shadow_old_find(records, id)) {
+        semantic::detail::lookup_shadow_mismatch(site);
+    }
+    return result;
+}
+
 // The name a declaration has in VHPI (IEEE 1076-2019 15.4.3, 19.4.3): an
 // extended identifier keeps its backslashes and letter case; a basic
 // identifier is case folded.
@@ -3531,6 +3581,17 @@ private:
         const auto* const occurrence
             = occurrence_found == process_by_runtime_index_.end()
             ? nullptr : occurrence_found->second;
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 find.
+            const auto& processes = design_.processes();
+            const auto old_occurrence = std::ranges::find(processes, running,
+                &semantic::design::ProcessOccurrence::runtime_index);
+            if ((old_occurrence == processes.end() ? nullptr : &*old_occurrence)
+                != occurrence) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "application_vhpi_foreign.cpp:runs: process by runtime index");
+            }
+        }
         if (process.process == nullptr) {
             // A concurrent statement is run by the process made for it.
             if (process.is_stmt && !process.sequential
@@ -4980,7 +5041,19 @@ private:
     {
         build_hir_indexes();
         const auto found = units_by_id_.find(id.value());
-        return found == units_by_id_.end() ? nullptr : found->second;
+        const auto* const result
+            = found == units_by_id_.end() ? nullptr : found->second;
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 find.
+            const auto old_found
+                = std::ranges::find(hir_.units(), id, &vhdl::Unit::id);
+            if ((old_found == hir_.units().end() ? nullptr : &*old_found)
+                != result) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "application_vhpi_foreign.cpp:unit_for: unit by id");
+            }
+        }
+        return result;
     }
 
     [[nodiscard]] const vhdl::Unit* entity_of(const vhdl::Unit& unit) const
@@ -5109,6 +5182,26 @@ private:
     [[nodiscard]] Object* other_root(const std::string_view name)
     {
         build_design_indexes();
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 loop's match.
+            const semantic::design::InstanceOccurrence* old_match = nullptr;
+            for (const auto& instance : design_.instances()) {
+                if (!root_instance(instance) || !design_unit_instance(instance)) {
+                    continue;
+                }
+                if (same_name(design_.path(instance.path), name)) {
+                    old_match = &instance;
+                    break;
+                }
+            }
+            const auto held = design_roots_by_name_.find(lower(name));
+            if (old_match
+                != (held == design_roots_by_name_.end() ? nullptr
+                                                        : held->second)) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "application_vhpi_foreign.cpp:other_root: root instance by name");
+            }
+        }
         if (const auto found = design_roots_by_name_.find(lower(name));
             found != design_roots_by_name_.end()) {
             auto* const object = instance_object(*found->second, nullptr);
@@ -5198,6 +5291,28 @@ private:
         // parent instance there, since the statement is not an instance; a
         // root has no enclosing path.
         build_design_indexes();
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
+            std::vector<const semantic::design::InstanceOccurrence*> old_list;
+            for (const auto& instance : design_.instances()) {
+                const auto path = design_.path(instance.path);
+                const auto dot = path.rfind('.');
+                if (dot == std::string_view::npos
+                    || path.substr(0U, dot) != region.path) {
+                    continue;
+                }
+                old_list.push_back(&instance);
+            }
+            const auto held
+                = instances_by_parent_path_.find(std::string_view { region.path });
+            static const std::vector<const semantic::design::InstanceOccurrence*>
+                none;
+            if ((held == instances_by_parent_path_.end() ? none : held->second)
+                != old_list) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "application_vhpi_foreign.cpp:child_instances: instances by parent path");
+            }
+        }
         if (const auto listed
             = instances_by_parent_path_.find(std::string_view { region.path });
             listed != instances_by_parent_path_.end()) {
@@ -5530,13 +5645,15 @@ private:
     [[nodiscard]] const vhdl::Statement* hir_statement(
         const semantic::StatementId id) const
     {
-        return hir_.find_statement(id);
+        return shadow_checked(hir_.find_statement(id), hir_.statements(), id,
+            "application_vhpi_foreign.cpp:hir_statement: statement by id");
     }
 
     [[nodiscard]] const vhdl::Process* hir_process(
         const semantic::ProcessId id) const
     {
-        return hir_.find_process(id);
+        return shadow_checked(hir_.find_process(id), hir_.processes(), id,
+            "application_vhpi_foreign.cpp:hir_process: process by id");
     }
 
     // Where a statement begins, for the textual order of 19.4.2.3; what has
@@ -6194,8 +6311,9 @@ private:
         }
         if (instances != nullptr) {
             for (const auto id : *instances) {
-                if (const auto* const instance
-                    = hir_.find_instance(id)) {
+                if (const auto* const instance = shadow_checked(
+                        hir_.find_instance(id), hir_.instances(), id,
+                        "application_vhpi_foreign.cpp:instances: instance by id")) {
                     result.push_back(uninstantiated_instance(scope, *instance));
                 }
             }
@@ -6268,6 +6386,32 @@ private:
     [[nodiscard]] int standard_revision() const
     {
         if (standard_revision_) {
+            if (semantic::detail::verify_lookup_shadow()) {
+                // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
+                int old_newest { };
+                for (const auto& unit : hir_.units()) {
+                    int value { };
+                    const auto* const last
+                        = unit.standard.data() + unit.standard.size();
+                    const auto [end, failure] = std::from_chars(
+                        unit.standard.data(), last, value);
+                    if (failure != std::errc { } || end != last) {
+                        continue;
+                    }
+                    if (value < 100) {
+                        value += value < 50 ? 2000 : 1900;
+                    }
+                    old_newest = std::max(old_newest, value);
+                }
+                const int old_revision
+                    = old_newest == 0 || old_newest >= 2019 ? 2019
+                    : old_newest >= 2008 ? 2008
+                    : old_newest >= 1993 ? 1993 : 1987;
+                if (old_revision != *standard_revision_) {
+                    semantic::detail::lookup_shadow_mismatch(
+                        "application_vhpi_foreign.cpp:standard_revision: revision of the design");
+                }
+            }
             return *standard_revision_;
         }
         int newest { };
@@ -7488,7 +7632,10 @@ private:
             || !region.occurrence->source_instance || region.unit == nullptr) {
             return nullptr;
         }
-        const auto* const instance = hir_.find_instance(*region.occurrence->source_instance);
+        const auto* const instance = shadow_checked(
+            hir_.find_instance(*region.occurrence->source_instance),
+            hir_.instances(), *region.occurrence->source_instance,
+            "application_vhpi_foreign.cpp:port_map: instance by id");
         return instance != nullptr ? &instance->port_map : nullptr;
     }
 
@@ -7508,7 +7655,10 @@ private:
             || !region.occurrence->source_instance || region.unit == nullptr) {
             return nullptr;
         }
-        const auto* const instance = hir_.find_instance(*region.occurrence->source_instance);
+        const auto* const instance = shadow_checked(
+            hir_.find_instance(*region.occurrence->source_instance),
+            hir_.instances(), *region.occurrence->source_instance,
+            "application_vhpi_foreign.cpp:generic_map: instance by id");
         return instance != nullptr ? &instance->generic_map : nullptr;
     }
 
@@ -8367,6 +8517,50 @@ private:
                 && name.find('.', prefix.size()) == std::string::npos;
         };
         build_design_indexes();
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 loops.
+            std::vector<const semantic::design::ProcessOccurrence*> old_list;
+            if (owner.process != nullptr) {
+                for (const auto& occurrence : design_.processes()) {
+                    if (occurrence.source_process
+                        && occurrence.source_process->value()
+                            == owner.process->id.value()) {
+                        old_list.push_back(&occurrence);
+                    }
+                }
+            } else if (owner.statement != nullptr
+                && owner.statement->source.valid()) {
+                for (const auto& occurrence : design_.processes()) {
+                    if (occurrence.source
+                        && *occurrence.source == owner.statement->source) {
+                        old_list.push_back(&occurrence);
+                    }
+                }
+            }
+            const auto* held_list
+                = static_cast<const std::vector<
+                    const semantic::design::ProcessOccurrence*>*>(nullptr);
+            if (owner.process != nullptr) {
+                const auto held = processes_by_source_process_.find(
+                    owner.process->id.value());
+                if (held != processes_by_source_process_.end()) {
+                    held_list = &held->second;
+                }
+            } else if (owner.statement != nullptr
+                && owner.statement->source.valid()) {
+                const auto held = processes_by_source_span_.find(
+                    owner.statement->source.value());
+                if (held != processes_by_source_span_.end()) {
+                    held_list = &held->second;
+                }
+            }
+            static const std::vector<const semantic::design::ProcessOccurrence*>
+                none;
+            if ((held_list == nullptr ? none : *held_list) != old_list) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "application_vhpi_foreign.cpp:design_process_of: processes by source");
+            }
+        }
         if (owner.process != nullptr) {
             if (const auto listed
                 = processes_by_source_process_.find(owner.process->id.value());
@@ -10585,7 +10779,8 @@ private:
         }
         // Expression ids are shared across languages, so a VHDL
         // expression's position need not be its id.
-        return hir_.find_expression(id);
+        return shadow_checked(hir_.find_expression(id), expressions, id,
+            "application_vhpi_foreign.cpp:hir_expression: expression by id");
     }
 
     // An integer literal, optionally negated.
@@ -13304,7 +13499,10 @@ private:
             || !instance.occurrence->source_instance) {
             return nullptr;
         }
-        return hir_.find_instance(*instance.occurrence->source_instance);
+        return shadow_checked(
+            hir_.find_instance(*instance.occurrence->source_instance),
+            hir_.instances(), *instance.occurrence->source_instance,
+            "application_vhpi_foreign.cpp:source_instance: instance by id");
     }
 
     // The object of a declaration that a call names: the declaration in the
@@ -13343,7 +13541,19 @@ private:
     [[nodiscard]] bool is_catalog_unit(const vhdl::Unit& unit) const
     {
         sync_catalog_index();
-        return catalog_addresses_.contains(&unit);
+        const bool result = catalog_addresses_.contains(&unit);
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 any_of.
+            const bool old_result = std::ranges::any_of(
+                catalog_units_, [&](const vhdl::Unit& item) {
+                    return &item == &unit;
+                });
+            if (old_result != result) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "application_vhpi_foreign.cpp:is_catalog_unit: catalog membership");
+            }
+        }
+        return result;
     }
 
     // The relations whose targets a unit's own HIR holds: its declarations,
@@ -14272,6 +14482,19 @@ private:
                         || unit.standard == "19";
                 });
         }
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 any_of.
+            const bool old_long_integers = std::ranges::any_of(hir_.units(),
+                [](const vhdl::Unit& unit) {
+                    return unit.standard.ends_with("2019")
+                        || unit.standard.ends_with("-19")
+                        || unit.standard == "19";
+                });
+            if (old_long_integers != *long_integers_) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "application_vhpi_foreign.cpp:standard_type: long integers");
+            }
+        }
         const bool long_integers = *long_integers_;
         const auto integer_low = long_integers
             ? std::numeric_limits<std::int64_t>::min()
@@ -14753,6 +14976,47 @@ private:
             }
         }
         build_hir_indexes();
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 loop's match.
+            const vhdl::Declaration* old_match = nullptr;
+            for (const auto& unit : hir_.units()) {
+                if (unit.kind != vhdl::UnitKind::package
+                    || (!package.empty() && !same_name(unit.name, package))) {
+                    continue;
+                }
+                for (const auto id : unit.declarations) {
+                    const auto* const declaration = hir_.find_declaration(id);
+                    if (declaration != nullptr
+                        && (declaration->form == vhdl::DeclarationForm::type
+                            || declaration->form
+                                == vhdl::DeclarationForm::subtype)
+                        && same_name(declaration->name, spelling)) {
+                        old_match = declaration;
+                        break;
+                    }
+                }
+                if (old_match != nullptr) {
+                    break;
+                }
+            }
+            const vhdl::Declaration* new_match = nullptr;
+            if (const auto held = package_types_by_name_.find(lower(spelling));
+                held != package_types_by_name_.end()) {
+                for (const auto& [unit, declaration] : held->second) {
+                    if (!package.empty() && !same_name(unit->name, package)) {
+                        continue;
+                    }
+                    if (same_name(declaration->name, spelling)) {
+                        new_match = declaration;
+                        break;
+                    }
+                }
+            }
+            if (old_match != new_match) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "application_vhpi_foreign.cpp:package_type: type of package by name");
+            }
+        }
         if (const auto listed = package_types_by_name_.find(lower(spelling));
             listed != package_types_by_name_.end()) {
             for (const auto& [unit, declaration] : listed->second) {
@@ -14777,7 +15041,9 @@ private:
         if (unit.scale_factor || !unit.scale) {
             return unit.scale_factor.value_or(1);
         }
-        const auto* const expression = hir_.find_expression(*unit.scale);
+        const auto* const expression = shadow_checked(
+            hir_.find_expression(*unit.scale), hir_.expressions(), *unit.scale,
+            "application_vhpi_foreign.cpp:unit_scale: expression by id");
         if (expression == nullptr) {
             return unit.scale_factor.value_or(1);
         }
@@ -14790,8 +15056,10 @@ private:
             = std::string_view { expression->marker_argument };
         std::int64_t count { 1 };
         if (!expression->operands.empty()) {
-            const auto* const operand
-                = hir_.find_expression(expression->operands.front());
+            const auto* const operand = shadow_checked(
+                hir_.find_expression(expression->operands.front()),
+                hir_.expressions(), expression->operands.front(),
+                "application_vhpi_foreign.cpp:unit_scale: operand expression by id");
             if (operand != nullptr) {
                 std::string digits;
                 for (const auto character : operand->text) {
@@ -14817,6 +15085,29 @@ private:
         const vhdl::Declaration& declaration) const
     {
         build_hir_indexes();
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 loop's unit.
+            const vhdl::Unit* old_unit = nullptr;
+            for (const auto& unit : hir_.units()) {
+                if (unit.kind != vhdl::UnitKind::package) {
+                    continue;
+                }
+                if (std::ranges::find(unit.declarations, declaration.id)
+                    == unit.declarations.end()) {
+                    continue;
+                }
+                old_unit = &unit;
+                break;
+            }
+            const auto held
+                = package_declaration_units_.find(declaration.id.value());
+            if (old_unit
+                != (held == package_declaration_units_.end() ? nullptr
+                                                             : held->second)) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "application_vhpi_foreign.cpp:is_standard_declaration: package of declaration");
+            }
+        }
         if (const auto found = package_declaration_units_.find(declaration.id.value());
             found != package_declaration_units_.end()) {
             return same_name(found->second->library, "std")
@@ -15176,7 +15467,10 @@ private:
         if (!instance.occurrence->source_instance) {
             return false;
         }
-        const auto* const source = hir_.find_instance(*instance.occurrence->source_instance);
+        const auto* const source = shadow_checked(
+            hir_.find_instance(*instance.occurrence->source_instance),
+            hir_.instances(), *instance.occurrence->source_instance,
+            "application_vhpi_foreign.cpp:component_source: instance by id");
         if (source == nullptr || !source->component || source->configuration) {
             return false;
         }
@@ -19811,7 +20105,12 @@ private:
         static const std::vector<const vhdl::Unit*> none;
         build_hir_indexes();
         const auto found = units_by_name_.find(lower(name));
-        return found == units_by_name_.end() ? none : found->second;
+        const auto& result
+            = found == units_by_name_.end() ? none : found->second;
+        shadow_check_list(hir_.units(), result,
+            [&](const vhdl::Unit& unit) { return same_name(unit.name, name); },
+            "application_vhpi_foreign.cpp:units_named: units by name");
+        return result;
     }
     [[nodiscard]] const std::vector<const vhdl::Unit*>& units_in_library(
         const std::string_view name) const
@@ -19819,7 +20118,14 @@ private:
         static const std::vector<const vhdl::Unit*> none;
         build_hir_indexes();
         const auto found = units_by_library_.find(lower(name));
-        return found == units_by_library_.end() ? none : found->second;
+        const auto& result
+            = found == units_by_library_.end() ? none : found->second;
+        shadow_check_list(hir_.units(), result,
+            [&](const vhdl::Unit& unit) {
+                return same_name(unit.library, name);
+            },
+            "application_vhpi_foreign.cpp:units_in_library: units by library");
+        return result;
     }
     [[nodiscard]] const std::vector<const vhdl::Unit*>& units_with_primary_name(
         const std::string_view name) const
@@ -19827,7 +20133,15 @@ private:
         static const std::vector<const vhdl::Unit*> none;
         build_hir_indexes();
         const auto found = units_by_primary_name_.find(lower(name));
-        return found == units_by_primary_name_.end() ? none : found->second;
+        const auto& result
+            = found == units_by_primary_name_.end() ? none : found->second;
+        shadow_check_list(hir_.units(), result,
+            [&](const vhdl::Unit& unit) {
+                return !unit.primary_name.empty()
+                    && same_name(unit.primary_name, name);
+            },
+            "application_vhpi_foreign.cpp:units_with_primary_name: units by primary name");
+        return result;
     }
     [[nodiscard]] const std::vector<const vhdl::Unit*>& catalog_units_named(
         const std::string_view name) const
@@ -19835,7 +20149,12 @@ private:
         static const std::vector<const vhdl::Unit*> none;
         sync_catalog_index();
         const auto found = catalog_by_name_.find(lower(name));
-        return found == catalog_by_name_.end() ? none : found->second;
+        const auto& result
+            = found == catalog_by_name_.end() ? none : found->second;
+        shadow_check_list(catalog_units_, result,
+            [&](const vhdl::Unit& unit) { return same_name(unit.name, name); },
+            "application_vhpi_foreign.cpp:catalog_units_named: catalog units by name");
+        return result;
     }
     [[nodiscard]] const std::vector<const vhdl::Declaration*>&
     declarations_named(const std::string_view name) const
@@ -19843,7 +20162,14 @@ private:
         static const std::vector<const vhdl::Declaration*> none;
         build_hir_indexes();
         const auto found = declarations_by_name_.find(lower(name));
-        return found == declarations_by_name_.end() ? none : found->second;
+        const auto& result
+            = found == declarations_by_name_.end() ? none : found->second;
+        shadow_check_list(hir_.declarations(), result,
+            [&](const vhdl::Declaration& declaration) {
+                return same_name(declaration.name, name);
+            },
+            "application_vhpi_foreign.cpp:declarations_named: declarations by name");
+        return result;
     }
     // The design's process occurrences by runtime_index, by the HIR process
     // and by the source extent they were lowered from; instances by parent

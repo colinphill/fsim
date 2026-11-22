@@ -700,6 +700,41 @@ HierarchyBuilder::collect_visible_compiled_vhdl_components(
                     // BD2 E1 R2: superset by name ignoring case, old
                     // predicate unchanged, table order.
                     const auto candidate_units = compiled_->vhdl_units();
+                    if (semantic::detail::verify_lookup_shadow()) {
+                        // BD2 E2 shadow (verify only): the 2ca63ec8 walk
+                        // over every unit (before the visited-set insert,
+                        // which only the live loop below performs).
+                        const auto passes
+                            = [&](const semantic::vhdl::Unit& candidate) {
+                                  return candidate.kind
+                                      == semantic::vhdl::UnitKind::context
+                                      && library_equal(candidate.library,
+                                          context_library)
+                                      && name_equal(
+                                          candidate.name, parts.back());
+                              };
+                        std::vector<std::size_t> old_contexts;
+                        for (std::size_t position { };
+                             position < candidate_units.size(); ++position) {
+                            if (passes(candidate_units[position])) {
+                                old_contexts.push_back(position);
+                            }
+                        }
+                        std::vector<std::size_t> new_contexts;
+                        for (const auto position :
+                            compiled_->vhdl_units_named_ignoring_case(
+                                parts.back())) {
+                            if (passes(candidate_units[position])) {
+                                new_contexts.push_back(position);
+                            }
+                        }
+                        if (old_contexts != new_contexts) {
+                            semantic::detail::lookup_shadow_mismatch(
+                                "hierarchy_vhdl_associations.cpp:collect_"
+                                "visible_compiled_vhdl_components: context "
+                                "units of a context reference");
+                        }
+                    }
                     for (const auto candidate_position :
                         compiled_->vhdl_units_named_ignoring_case(
                             parts.back())) {
@@ -738,6 +773,33 @@ HierarchyBuilder::collect_visible_compiled_vhdl_components(
     // regions, and a directly visible one hides use-visible package
     // components (IEEE 1076-2008 12.3, 12.4). Lower ranks are nearer.
     std::vector<std::size_t> ranks;
+    if (semantic::detail::verify_lookup_shadow()) {
+        // BD2 E2 shadow (verify only): the 2ca63ec8 walk over every
+        // declaration, compared with the indexed candidates under the same
+        // predicate (the declarations the loop below goes on to examine).
+        std::vector<const semantic::vhdl::Declaration*> old_components;
+        for (const auto& declaration : compiled_->vhdl_hir.declarations()) {
+            if (declaration.component
+                && name_equal(declaration.name, simple_target)) {
+                old_components.push_back(&declaration);
+            }
+        }
+        std::vector<const semantic::vhdl::Declaration*> new_components;
+        for (const auto declaration_id :
+            compiled_->vhdl_declarations_named(simple_target)) {
+            const auto* declaration_record
+                = compiled_->vhdl_hir.find_declaration(declaration_id);
+            if (declaration_record != nullptr && declaration_record->component
+                && name_equal(declaration_record->name, simple_target)) {
+                new_components.push_back(declaration_record);
+            }
+        }
+        if (old_components != new_components) {
+            semantic::detail::lookup_shadow_mismatch(
+                "hierarchy_vhdl_associations.cpp:collect_visible_compiled_"
+                "vhdl_components: component declarations by name");
+        }
+    }
     // BD2 E1 R2: the declarations that can match `simple_target` (a superset
     // under 15.4), in table order; the old predicate is applied unchanged.
     for (const auto declaration_id :
@@ -757,6 +819,18 @@ HierarchyBuilder::collect_visible_compiled_vhdl_components(
             continue;
         }
         const auto* unit = semantic::find_by_id(units, scope->unit);
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 find over the units.
+            const auto old_unit
+                = std::ranges::find(units, scope->unit, &semantic::Unit::id);
+            const semantic::Unit* const old_pointer
+                = old_unit == units.end() ? nullptr : &*old_unit;
+            if (old_pointer != unit) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "hierarchy_vhdl_associations.cpp:collect_visible_compiled_"
+                    "vhdl_components: unit of a component's scope");
+            }
+        }
         if (unit == nullptr) {
             continue;
         }

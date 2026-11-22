@@ -2865,6 +2865,10 @@ private:
     // The units whose nettype functions are registered (BD2 E1 R2: a set).
     std::unordered_set<std::uint32_t>
         systemverilog_resolution_unit_registrations_;
+    // BD2 E2 (verify only): the old vector form, filled under
+    // FSIM_VERIFY_LOOKUP_INDEXES=1 to shadow the set.
+    std::vector<semantic::UnitId>
+        systemverilog_resolution_unit_registrations_verify_;
 
     struct ContainerBoundaryDriver {
         std::string path;
@@ -3016,6 +3020,28 @@ private:
                 && design_.container_object_info_[position].id == id
             ? &design_.container_object_info_[position]
             : nullptr;
+    }
+    // BD2 E2 (verify only): the 2ca63ec8 reverse find_if over the info
+    // table, compared with `found` (what container_object_info_for gave).
+    void verify_container_object_info(const ContainerObjectId id,
+        const ContainerObjectInfo* const found, const char* const site) const
+    {
+        if (!semantic::detail::verify_lookup_shadow()) {
+            return;
+        }
+        const auto old_found = std::ranges::find_if(
+            design_.container_object_info_.rbegin(),
+            design_.container_object_info_.rend(),
+            [&](const ContainerObjectInfo& candidate) {
+                return candidate.id == id;
+            });
+        const ContainerObjectInfo* const old_pointer
+            = old_found == design_.container_object_info_.rend()
+            ? nullptr
+            : &*old_found;
+        if (old_pointer != found) {
+            semantic::detail::lookup_shadow_mismatch(site);
+        }
     }
 };
 

@@ -100,7 +100,7 @@ struct VitalTimingState {
   std::optional<std::pair<SimulationTick, std::uint64_t>> seen_reference_event;
 };
 
-enum class VitalDelayKind : std::uint8_t { signal, wire, path };
+enum class VitalDelayKind : std::uint8_t { signal, wire, path, primitive };
 enum class VitalDelayShape : std::uint8_t { single, delay01, delay01z };
 enum class VitalGlitchMode : std::uint8_t {
   on_event,
@@ -113,6 +113,61 @@ struct VitalPathCandidate {
   RegisterId input_change_time{};
   RegisterId condition{};
   std::array<RegisterId, 6> delays{};
+};
+
+/// The function a concurrent VITAL logic primitive call evaluates (IEEE
+/// 1076.4-2000 13.4: VitalAND .. VitalXNOR in the vector and 2/3/4 forms,
+/// VitalBUF, VitalINV, VitalIDENT, VitalBUFIF0/1, VitalINVIF0/1,
+/// VitalMUX/2/4/8, VitalDECODER/2/4/8). Plain codes, so the artifact codec
+/// needs no enumeration range for them.
+inline constexpr std::uint8_t vital_primitive_and = 1;
+inline constexpr std::uint8_t vital_primitive_or = 2;
+inline constexpr std::uint8_t vital_primitive_xor = 3;
+inline constexpr std::uint8_t vital_primitive_nand = 4;
+inline constexpr std::uint8_t vital_primitive_nor = 5;
+inline constexpr std::uint8_t vital_primitive_xnor = 6;
+inline constexpr std::uint8_t vital_primitive_buf = 7;
+inline constexpr std::uint8_t vital_primitive_inv = 8;
+inline constexpr std::uint8_t vital_primitive_ident = 9;
+inline constexpr std::uint8_t vital_primitive_bufif0 = 10;
+inline constexpr std::uint8_t vital_primitive_bufif1 = 11;
+inline constexpr std::uint8_t vital_primitive_invif0 = 12;
+inline constexpr std::uint8_t vital_primitive_invif1 = 13;
+inline constexpr std::uint8_t vital_primitive_mux = 14;
+inline constexpr std::uint8_t vital_primitive_decoder = 15;
+
+/// One element of an input of a concurrent VITAL primitive call: the
+/// register holding its current value (one std_ulogic element), the
+/// registers of its propagation delays in VitalTransitionType order (tr01,
+/// tr10, tr0z, trz1, tr1z, trz0; `delay_count` of them are valid) and
+/// whether its first edge is taken from 'U' (an element of a vector formal:
+/// the body's LastData starts all 'U') or is its level (a scalar formal:
+/// GetEdge sees no event at initialization).
+struct VitalPrimitiveInput {
+  RegisterId value{};
+  std::array<RegisterId, 6> delays{};
+  std::uint8_t delay_count{};
+  std::uint8_t from_unknown{};
+};
+
+/// A concurrent VITAL primitive procedure call (body 13.4 :20869-24409): the
+/// inputs in the textual order of the formals, left to right inside a
+/// vector (a decoder lists Data then Enable; a mux lists Data then dSel; a
+/// 3-state buffer Data then Enable). The call's state (schedules, glitch
+/// data) lives in VitalDelayState, one per call site.
+struct VitalPrimitiveCall {
+  std::uint8_t function{};
+  /// The call's formals are vectors (VitalAND(q, Data, ...)), which changes
+  /// how the schedules of the gates are folded.
+  std::uint8_t vector_form{};
+  std::uint32_t data_count{};
+  std::uint32_t select_count{};
+  std::uint32_t output_count{1};
+  std::vector<VitalPrimitiveInput> inputs;
+  /// VitalResultMapType (4 elements) or VitalResultZMapType (5), UX01[Z]
+  /// from the left.
+  RegisterId result_map{};
+  std::uint8_t result_map_size{};
 };
 
 /// One source of a wire delay in the multiple source mode (IEEE 1076.4-2000
@@ -151,6 +206,8 @@ struct VitalWireCall {
   std::optional<std::uint32_t> output_offset;
   std::optional<std::uint32_t> input_offset;
   std::optional<std::int64_t> wire_index;
+  /// The concurrent primitive call of a VitalDelayKind::primitive call.
+  VitalPrimitiveCall primitive;
 };
 
 /// A copyable, nullable box of a VitalWireCall: reads of an empty box see an
@@ -218,6 +275,38 @@ struct VitalDelay {
   VitalWireCallBox wire;
 };
 
+/// The schedule of one input path of a primitive (body SchedType): absolute
+/// times of the output change due to an input change to 0, 1 and X and of
+/// the glitch due to a change to 0 and 1. Uninitialized variables hold
+/// TIME'LEFT.
+struct VitalPrimitiveSched {
+  std::int64_t inp0{std::numeric_limits<std::int64_t>::min()};
+  std::int64_t inp1{std::numeric_limits<std::int64_t>::min()};
+  std::int64_t inpx{std::numeric_limits<std::int64_t>::min()};
+  std::int64_t glch0{std::numeric_limits<std::int64_t>::min()};
+  std::int64_t glch1{std::numeric_limits<std::int64_t>::min()};
+};
+
+/// Body GlitchDataType of one output element.
+struct VitalPrimitiveGlitch {
+  std::int64_t sched_time{std::numeric_limits<std::int64_t>::min()};
+  std::int64_t glitch_time{std::numeric_limits<std::int64_t>::min()};
+  Logic9 sched_value{Logic9::u};
+  Logic9 current_value{Logic9::u};
+};
+
+struct VitalPrimitiveState {
+  bool started{};
+  /// The value of each input element at the previous evaluation.
+  std::vector<Logic9> last;
+  /// Two schedules per input element: the buffered and the inverted path
+  /// (the enable paths of a 3-state primitive: schd1 and schd0).
+  std::vector<VitalPrimitiveSched> sched;
+  std::vector<VitalPrimitiveGlitch> glitch;
+  /// VitalIDENT's NewValue variable (UX01Z, initially 'U').
+  Logic9 ident_value{Logic9::u};
+};
+
 struct VitalDelayState {
   bool initialized{};
   bool last_glitch{};
@@ -225,6 +314,8 @@ struct VitalDelayState {
   Logic9 scheduled_value{Logic9::u};
   SimulationTick scheduled_time{};
   SimulationTick glitch_time{};
+  /// The state of a VitalDelayKind::primitive call.
+  VitalPrimitiveState primitive;
 };
 
 /// One resource-governed VITAL memory object. Word width and depth are
@@ -612,3 +703,119 @@ struct VitalDelayRuntimeValues {
   /// minimum of the delays they select.
   std::vector<std::array<SimulationTick, 6>> source_delays;
 };
+
+// E2 K1: the semantic core of the VITAL operations, one implementation for
+// the interpreter (Interpreter::Impl::execute_vital_*) and the static
+// kernel's dedicated instructions (KOp::vital_delay, KOp::vital_check,
+// KOp::vital_memory). The core takes the operation, its per-call state, its
+// input values and the time, and returns what the call schedules and
+// reports; each engine reads the inputs from its own registers and applies
+// the result through its own signal and report paths.
+
+/// A register of the executing process (an interpreter process, or the
+/// reference-format registers of a kernel member).
+using VitalRegisterReader = std::function<const PackedLogic4&(RegisterId)>;
+
+/// One waveform a VITAL call schedules: the elements (value, delay from now)
+/// of one projected-waveform assignment of the call's output (IEEE
+/// 1076-2019 10.5.2.2), at `element` of it when the call writes one element.
+struct VitalScheduledWaveform {
+  std::vector<std::pair<Logic9, SimulationTick>> elements;
+  SimulationTick rejection{};
+  ProjectedDelayMode mode{ProjectedDelayMode::transport};
+  std::optional<std::size_t> element;
+};
+
+/// A message of a concurrent primitive call (body 13.4).
+struct VitalPrimitiveMessage {
+  std::string text;
+  AssertionSeverity severity{AssertionSeverity::warning};
+};
+
+/// What one evaluation of a VitalDelay call does: its glitch report (the
+/// operation's message and severity), the primitive's messages, then the
+/// waveforms in order. `to_mirrors`: every waveform also goes to each
+/// mirror of the call (VitalWireCall::mirrors); a primitive writes only its
+/// output.
+struct VitalDelayStep {
+  bool report{};
+  bool to_mirrors{};
+  std::vector<VitalPrimitiveMessage> messages;
+  std::vector<VitalScheduledWaveform> waveforms;
+};
+
+/// The run-time values of a signal, wire or path delay call from its
+/// registers (VitalDelayRuntimeValues without the multiple source delays,
+/// which Interpreter::Impl::vital_wire_source_delays selects).
+[[nodiscard]] VitalDelayRuntimeValues read_vital_delay_values(
+    const VitalDelay& operation, const VitalRegisterReader& read);
+
+/// VitalSignalDelay / VitalWireDelay / VitalPathDelay(01)(Z) (IEEE
+/// 1076.4-2000 body 9493-9561, 10108-10118; prose 4795-4797): one call.
+[[nodiscard]] VitalDelayStep step_vital_delay(
+    const VitalDelay& operation,
+    VitalDelayState& state,
+    const VitalDelayRuntimeValues& values,
+    SimulationTick now);
+
+/// The current input values, propagation delays (VitalTransitionType
+/// order) and result map of a concurrent primitive call.
+struct VitalPrimitiveRuntimeValues {
+  std::vector<Logic9> inputs;
+  std::vector<std::array<std::int64_t, 6>> delays;
+  std::array<Logic9, 5> result_map{Logic9::u, Logic9::x, Logic9::zero,
+      Logic9::one, Logic9::z};
+};
+
+[[nodiscard]] VitalPrimitiveRuntimeValues read_vital_primitive_values(
+    const VitalPrimitiveCall& call, const VitalRegisterReader& read);
+
+/// One evaluation of a concurrent primitive procedure call (body 13.4
+/// :20869-24409).
+[[nodiscard]] VitalDelayStep step_vital_primitive(
+    const VitalPrimitiveCall& call,
+    VitalPrimitiveState& state,
+    const VitalPrimitiveRuntimeValues& values,
+    SimulationTick now);
+
+/// The signal values a timing check call sees: the test and reference
+/// elements and the last event (time, delta) of the test, reference and
+/// trigger signals.
+struct VitalTimingCheckInputs {
+  Logic9 test{Logic9::u};
+  Logic9 reference{Logic9::u};
+  std::optional<std::pair<SimulationTick, std::uint64_t>> test_stamp;
+  std::optional<std::pair<SimulationTick, std::uint64_t>> reference_stamp;
+  std::optional<std::pair<SimulationTick, std::uint64_t>> trigger_stamp;
+};
+
+/// What one timing check call does: its result (the violation flag, 'X' or
+/// '0'), the next level of its trigger signal and the delay after which it
+/// takes it (a skew check's deadline), and whether it reports the violation
+/// (the operation's message and severity).
+struct VitalTimingCheckStep {
+  Logic9 result{Logic9::zero};
+  std::optional<Logic9> trigger_value;
+  SimulationTick trigger_delay{};
+  bool report{};
+};
+
+/// One timing check call at (now, delta): VitalSetupHoldCheck and
+/// VitalRecoveryRemovalCheck from the values they last saw (IEEE 1076.4-2000
+/// body 10355-10453, 10612-10717, over InternalTimingCheck 10177-10342), the
+/// period/pulse-width and skew checks from the signal events
+/// (evaluate_vital_timing_check).
+[[nodiscard]] VitalTimingCheckStep step_vital_timing_check(
+    const VitalTimingCheck& operation,
+    VitalTimingState& state,
+    const VitalTimingCheckInputs& inputs,
+    SimulationTick now,
+    std::uint64_t delta);
+
+/// VitalDeclareMemory: the memory of a declaration with the text of its
+/// load file (`text`; ignored for an embedded load, which uses the
+/// operation's own text). `load` says whether any text is loaded.
+[[nodiscard]] VitalMemoryState declare_vital_memory(
+    const VitalMemoryDeclare& operation,
+    bool load,
+    std::string_view text);

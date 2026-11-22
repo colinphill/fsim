@@ -1069,11 +1069,13 @@ end architecture;
           nonconforming_bodies.design,
           "vhdl:work.broken_body_top(rtl)");
   assert(!nonconforming_body_result.ok());
-  assert(has_diagnostic(
+  // The body subprograms are overloads local to the body (IEEE 1076-2019
+  // 4.8, 12.3); the declarations without a conforming body are errors.
+  assert(!has_diagnostic(
       nonconforming_body_result, "FSIM-ELAB-VHLEGAL-001"));
   assert(has_diagnostic(
       nonconforming_body_result, "FSIM-ELAB-VHLEGAL-002"));
-  assert(has_diagnostic(
+  assert(!has_diagnostic(
       nonconforming_body_result, "FSIM-ELAB-VHLEGAL-003"));
   assert(has_diagnostic(
       nonconforming_body_result, "FSIM-ELAB-VHLEGAL-004"));

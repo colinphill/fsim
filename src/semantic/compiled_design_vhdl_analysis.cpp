@@ -69,6 +69,10 @@ public:
         for (const auto label : bound_labels) {
             bound_labels_.insert(label.index());
         }
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 vector.
+            shadow_bound_labels_.assign(bound_labels.begin(), bound_labels.end());
+        }
     }
 
     [[nodiscard]] bool run(std::span<const UnitId> units)
@@ -711,7 +715,7 @@ private:
         // declaration's own text (a block with only generics is no
         // component: its generic map actuals belong to the enclosing region,
         // 11.2).
-        const auto component_region = [&](const ScopeId candidate) {
+        const auto component_region_indexed = [&](const ScopeId candidate) {
             if (const auto memo = component_regions_.find(candidate.value());
                 memo != component_regions_.end()) {
                 return memo->second;
@@ -747,6 +751,37 @@ private:
                 return sources->second.contains(nested->source.value());
             }();
             component_regions_.emplace(candidate.value(), answer);
+            return answer;
+        };
+        const auto component_region = [&](const ScopeId candidate) {
+            const bool answer = component_region_indexed(candidate);
+            if (semantic::detail::verify_lookup_shadow()) {
+                // BD2 E2 shadow (verify only): the 2ca63ec8 loop over the
+                // parent region's declared names.
+                const auto old_answer = [&] {
+                    const auto* const nested = design_.find_scope(candidate);
+                    if (nested == nullptr || !nested->parent) {
+                        return false;
+                    }
+                    const auto* const parent = regions_.find(*nested->parent);
+                    if (parent == nullptr) {
+                        return false;
+                    }
+                    return std::ranges::any_of(parent->declared, [&](const auto& entry) {
+                        return std::ranges::any_of(entry.second, [&](const DeclarationId id) {
+                            const auto view = design_.find_declaration(id);
+                            return view && view->vhdl != nullptr
+                                && view->vhdl->form == vhdl::DeclarationForm::component
+                                && view->vhdl->source == nested->source;
+                        });
+                    });
+                }();
+                if (old_answer != answer) {
+                    semantic::detail::lookup_shadow_mismatch(
+                        "compiled_design_vhdl_analysis.cpp:Analysis::scope_of_source: "
+                        "component region");
+                }
+            }
             return answer;
         };
         if (component_region(site.scope)) {
@@ -825,6 +860,27 @@ private:
                     best = &design_.vhdl_hir.units()[chosen->position];
                 }
             }
+            if (semantic::detail::verify_lookup_shadow()) {
+                // BD2 E2 shadow (verify only): the 2ca63ec8 loop over every unit.
+                const vhdl::Unit* old_best = nullptr;
+                std::uint64_t old_best_width = 0;
+                for (const auto& unit : design_.vhdl_hir.units()) {
+                    if (!unit.id.valid() || !within(unit.source)) {
+                        continue;
+                    }
+                    const auto width = regions_.end(unit.source).offset
+                        - regions_.begin(unit.source).offset;
+                    if (old_best == nullptr || width < old_best_width) {
+                        old_best = &unit;
+                        old_best_width = width;
+                    }
+                }
+                if (old_best != best) {
+                    semantic::detail::lookup_shadow_mismatch(
+                        "compiled_design_vhdl_analysis.cpp:Analysis::scope_of_source: "
+                        "smallest unit holding a position");
+                }
+            }
             if (best == nullptr) {
                 return site.scope;
             }
@@ -853,6 +909,20 @@ private:
         NameSite site = written_at;
         site.scope = scope_of_source(written_at, *written_at.name);
         vhdl::Name& name = *site.name;
+        if (semantic::detail::verify_lookup_shadow() && site.instance != nullptr
+            && !site.instance->component && !site.instance->configuration) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 find over the vector.
+            const bool old_bound = std::ranges::find(shadow_bound_labels_,
+                                       support::vhdl_symbol(site.instance->name))
+                != shadow_bound_labels_.end();
+            const bool new_bound = bound_labels_.contains(
+                support::vhdl_symbol(site.instance->name).index());
+            if (old_bound != new_bound) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "compiled_design_vhdl_analysis.cpp:Analysis::resolve: "
+                    "bound instance label");
+            }
+        }
         if (site.instance != nullptr && !site.instance->component
             && !site.instance->configuration
             && bound_labels_.contains(
@@ -1244,6 +1314,8 @@ private:
     }
 
     std::unordered_set<std::uint32_t> bound_labels_;
+    // BD2 E2 shadow (verify only): the bound labels as the 2ca63ec8 vector.
+    std::vector<support::SymbolId> shadow_bound_labels_;
     // BD2 E1 R1: scope_of_source memos, built once per run.
     // Per parent region: the source spans of its component declarations.
     mutable std::unordered_map<std::uint32_t, std::unordered_set<std::uint32_t>>

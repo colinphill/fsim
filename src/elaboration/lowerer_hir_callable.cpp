@@ -2678,9 +2678,24 @@ const semantic::sv::ClassDeclaration* hir_class_with_canonical_identity(
 {
     const auto positions
         = design.systemverilog_classes_with_identity(canonical_identity);
-    return positions.empty()
+    const auto* const result = positions.empty()
         ? nullptr
         : &design.systemverilog_hir.classes()[positions.front()];
+    if (semantic::detail::verify_lookup_shadow()) {
+        // BD2 E2 shadow (verify only): the 2ca63ec8 loop, std::ranges::find
+        // over the classes by canonical identity.
+        const auto& classes = design.systemverilog_hir.classes();
+        const auto old_found = std::ranges::find(classes, canonical_identity,
+            &semantic::sv::ClassDeclaration::canonical_identity);
+        const auto* const old_result
+            = old_found == classes.end() ? nullptr : &*old_found;
+        if (result != old_result) {
+            semantic::detail::lookup_shadow_mismatch(
+                "lowerer_hir_callable.cpp:hir_class_with_canonical_identity: "
+                "first class by canonical identity");
+        }
+    }
+    return result;
 }
 
 // BD2 E1 R1: the first class (table order) whose
@@ -2711,7 +2726,82 @@ const semantic::sv::ClassDeclaration* hir_class_with_declaration_identity(
     if (canonical_too) {
         consider(design.systemverilog_classes_with_identity(identity));
     }
-    return best ? &classes[*best] : nullptr;
+    const auto* const result = best ? &classes[*best] : nullptr;
+    if (semantic::detail::verify_lookup_shadow()) {
+        // BD2 E2 shadow (verify only): the 2ca63ec8 loops (declaration
+        // identity, optionally also canonical identity, forward declarations
+        // skipped unless forward_too).
+        const semantic::sv::ClassDeclaration* old_result = nullptr;
+        for (const auto& candidate : classes) {
+            if (!forward_too && candidate.forward_declaration) {
+                continue;
+            }
+            if (semantic::sv::class_declaration_identity(candidate) == identity
+                || (canonical_too && candidate.canonical_identity == identity)) {
+                old_result = &candidate;
+                break;
+            }
+        }
+        if (result != old_result) {
+            semantic::detail::lookup_shadow_mismatch(
+                "lowerer_hir_callable.cpp:hir_class_with_declaration_identity: "
+                "first class by declaration identity");
+        }
+    }
+    return result;
+}
+
+// BD2 E2 shadow (verify only): the classes (table order, each once) that list
+// `declaration` among their methods or properties, from the 2ca63ec8 scans.
+std::vector<std::uint32_t> hir_shadow_classes_holding_member(
+    const semantic::CompiledDesign& design,
+    const semantic::DeclarationId declaration)
+{
+    std::vector<std::uint32_t> positions;
+    std::uint32_t position { };
+    for (const auto& candidate : design.systemverilog_hir.classes()) {
+        if (std::ranges::any_of(candidate.methods,
+                [&](const semantic::sv::ClassMethod& method) {
+                    return method.declaration == declaration;
+                })
+            || std::ranges::any_of(candidate.properties,
+                [&](const semantic::sv::ClassProperty& property) {
+                    return property.declaration == declaration;
+                })) {
+            positions.push_back(position);
+        }
+        ++position;
+    }
+    return positions;
+}
+
+// BD2 E2 shadow (verify only): the classes the holder index lists for
+// `declaration`, each once, in index order.
+std::vector<std::uint32_t> hir_shadow_indexed_holders(
+    const semantic::CompiledDesign& design,
+    const semantic::DeclarationId declaration)
+{
+    std::vector<std::uint32_t> positions;
+    for (const auto& holder :
+        design.systemverilog_classes_holding_member(declaration)) {
+        if (positions.empty() || positions.back() != holder.class_position) {
+            positions.push_back(holder.class_position);
+        }
+    }
+    return positions;
+}
+
+// BD2 E2 shadow (verify only): the holder index lists exactly the classes the
+// 2ca63ec8 scans found for `declaration`, in table order. Every site that
+// walks the holders (the old loops visited all classes and tested the member
+// inside) relies on this.
+void hir_shadow_check_holders(const semantic::CompiledDesign& design,
+    const semantic::DeclarationId declaration, const char* const site)
+{
+    if (hir_shadow_classes_holding_member(design, declaration)
+        != hir_shadow_indexed_holders(design, declaration)) {
+        semantic::detail::lookup_shadow_mismatch(site);
+    }
 }
 
 // BD2 E1 R1b: whether `predicate` holds for some class (table order, each
@@ -2721,6 +2811,11 @@ template <typename Predicate>
 bool hir_any_class_holding_member(const semantic::CompiledDesign& design,
     const semantic::DeclarationId declaration, Predicate&& predicate)
 {
+    if (semantic::detail::verify_lookup_shadow()) {
+        hir_shadow_check_holders(design, declaration,
+            "lowerer_hir_callable.cpp:hir_any_class_holding_member: classes "
+            "listing the member");
+    }
     const auto& classes = design.systemverilog_hir.classes();
     std::optional<std::uint32_t> previous;
     for (const auto& holder :
@@ -2742,13 +2837,53 @@ std::optional<semantic::CompiledSystemVerilogClassMember>
 hir_first_member_holder(const semantic::CompiledDesign& design,
     const semantic::DeclarationId declaration, const bool method)
 {
+    std::optional<semantic::CompiledSystemVerilogClassMember> result;
     for (const auto& holder :
         design.systemverilog_classes_holding_member(declaration)) {
         if (holder.method == method) {
-            return holder;
+            result = holder;
+            break;
         }
     }
-    return std::nullopt;
+    if (semantic::detail::verify_lookup_shadow()) {
+        // BD2 E2 shadow (verify only): the 2ca63ec8 loops, the first class
+        // (table order) listing the declaration among its methods (or
+        // properties) and the first such member of it.
+        std::optional<std::pair<std::uint32_t, std::uint32_t>> old_result;
+        std::uint32_t class_position { };
+        for (const auto& candidate : design.systemverilog_hir.classes()) {
+            if (method) {
+                const auto found = std::ranges::find(candidate.methods,
+                    declaration, &semantic::sv::ClassMethod::declaration);
+                if (found != candidate.methods.end()) {
+                    old_result = std::pair { class_position,
+                        static_cast<std::uint32_t>(
+                            found - candidate.methods.begin()) };
+                    break;
+                }
+            } else {
+                const auto found = std::ranges::find(candidate.properties,
+                    declaration, &semantic::sv::ClassProperty::declaration);
+                if (found != candidate.properties.end()) {
+                    old_result = std::pair { class_position,
+                        static_cast<std::uint32_t>(
+                            found - candidate.properties.begin()) };
+                    break;
+                }
+            }
+            ++class_position;
+        }
+        const bool same = result.has_value() == old_result.has_value()
+            && (!result
+                || (result->class_position == old_result->first
+                    && result->member_position == old_result->second));
+        if (!same) {
+            semantic::detail::lookup_shadow_mismatch(
+                "lowerer_hir_callable.cpp:hir_first_member_holder: first "
+                "class holding the member");
+        }
+    }
+    return result;
 }
 
 // BD2 E1 R1: the SystemVerilog unit with id `id`, from the design's unit
@@ -2757,7 +2892,21 @@ const semantic::sv::Unit* hir_unit_by_id(
     const semantic::CompiledDesign& design, const semantic::UnitId id)
 {
     const auto view = design.find_unit(id);
-    return view ? view->systemverilog : nullptr;
+    const auto* const result = view ? view->systemverilog : nullptr;
+    if (semantic::detail::verify_lookup_shadow()) {
+        // BD2 E2 shadow (verify only): the 2ca63ec8 loop, std::ranges::find
+        // over the SystemVerilog units by id.
+        const auto& units = design.systemverilog_hir.units();
+        const auto found
+            = std::ranges::find(units, id, &semantic::sv::Unit::id);
+        const auto* const old_result
+            = found == units.end() ? nullptr : &*found;
+        if (result != old_result) {
+            semantic::detail::lookup_shadow_mismatch(
+                "lowerer_hir_callable.cpp:hir_unit_by_id: unit by id");
+        }
+    }
+    return result;
 }
 
 // BD2 E1 R1: the SystemVerilog declarations of `scope`, in table order.
@@ -2765,7 +2914,115 @@ std::span<const semantic::DeclarationId> hir_declarations_in_scope(
     const semantic::CompiledDesign& design, const semantic::ScopeId scope)
 {
     const auto found = design.systemverilog_declarations_in_scope(scope);
-    return found ? *found : std::span<const semantic::DeclarationId> { };
+    const auto result
+        = found ? *found : std::span<const semantic::DeclarationId> { };
+    if (semantic::detail::verify_lookup_shadow()) {
+        // BD2 E2 shadow (verify only): the 2ca63ec8 loops filtered the
+        // whole declaration table by `declaration.scope == scope`.
+        std::vector<semantic::DeclarationId> old_result;
+        for (const auto& declaration : design.systemverilog_hir.declarations()) {
+            if (declaration.scope == scope) {
+                old_result.push_back(declaration.id);
+            }
+        }
+        if (!std::ranges::equal(result, old_result)) {
+            semantic::detail::lookup_shadow_mismatch(
+                "lowerer_hir_callable.cpp:hir_declarations_in_scope: "
+                "declarations of a scope");
+        }
+    }
+    return result;
+}
+
+// BD2 E2 shadow (verify only): the declarations named `name` from the name
+// index are exactly the ones the 2ca63ec8 loops kept (`declaration.name ==
+// name` over the whole table), in table order.
+void hir_shadow_check_declarations_named(
+    const semantic::CompiledDesign& design, const std::string_view name,
+    const char* const site)
+{
+    std::vector<semantic::DeclarationId> old_result;
+    for (const auto& declaration : design.systemverilog_hir.declarations()) {
+        if (declaration.name == name) {
+            old_result.push_back(declaration.id);
+        }
+    }
+    if (!std::ranges::equal(
+            design.systemverilog_declarations_named(name), old_result)) {
+        semantic::detail::lookup_shadow_mismatch(site);
+    }
+}
+
+// BD2 E2 shadow (verify only): the expressions of the callable scope and the
+// scopes nested in it (per-scope expression index), restricted to those with a
+// specialized record whose scope is within `callable_scope`, are exactly the
+// ones the 2ca63ec8 loops kept when they walked the whole expression table, in
+// table order once sorted.
+void hir_shadow_check_scope_expressions(
+    const semantic::SpecializedHirUnit& unit,
+    const semantic::ScopeId callable_scope, const char* const site)
+{
+    const auto& design = unit.design();
+    const auto& expressions = design.systemverilog_hir.expressions();
+    const auto kept = [&](const std::uint32_t position) {
+        const auto record = unit.find_expression(expressions[position].id);
+        return record && record->systemverilog != nullptr
+            && semantic::scope_within(
+                design.semantics, record->systemverilog->scope, callable_scope);
+    };
+    std::vector<std::uint32_t> old_result;
+    for (std::uint32_t position { }; position < expressions.size();
+         ++position) {
+        if (kept(position)) {
+            old_result.push_back(position);
+        }
+    }
+    std::vector<std::uint32_t> positions;
+    std::vector<semantic::ScopeId> pending { callable_scope };
+    while (!pending.empty()) {
+        const auto scope = pending.back();
+        pending.pop_back();
+        for (const auto position :
+            design.systemverilog_expressions_in_scope(scope)) {
+            if (kept(position)) {
+                positions.push_back(position);
+            }
+        }
+        for (const auto child : design.scope_children(scope)) {
+            pending.push_back(child);
+        }
+    }
+    std::ranges::sort(positions);
+    if (positions != old_result) {
+        semantic::detail::lookup_shadow_mismatch(site);
+    }
+}
+
+// BD2 E2 shadow (verify only): the method-name index lists, ascending, every
+// class the 2ca63ec8 loops would have processed (a method called `name`, and
+// `defined` when `defined_only`); extra classes are fine, the loop bodies
+// repeat the old test.
+void hir_shadow_check_classes_with_method_named(
+    const semantic::CompiledDesign& design, const std::string_view name,
+    const bool defined_only, const std::span<const std::uint32_t> positions,
+    const char* const site)
+{
+    if (!std::ranges::is_sorted(positions)
+        || std::ranges::adjacent_find(positions) != positions.end()) {
+        semantic::detail::lookup_shadow_mismatch(site);
+    }
+    std::uint32_t position { };
+    for (const auto& candidate : design.systemverilog_hir.classes()) {
+        if (std::ranges::any_of(candidate.methods,
+                [&](const semantic::sv::ClassMethod& method) {
+                    return method.name == name
+                        && (!defined_only || method.defined);
+                })
+            && !std::ranges::binary_search(positions, position)) {
+            semantic::detail::lookup_shadow_mismatch(site);
+        }
+        ++position;
+    }
 }
 
 // BD2 E1 R1: the first class (table order) with UVM role `role`, from the
@@ -2775,12 +3032,32 @@ const semantic::sv::ClassDeclaration* hir_class_with_role(
     const bool forward_too)
 {
     const auto& classes = design.systemverilog_hir.classes();
+    const semantic::sv::ClassDeclaration* result = nullptr;
     for (const auto position : design.systemverilog_classes_with_role(role)) {
         if (forward_too || !classes[position].forward_declaration) {
-            return &classes[position];
+            result = &classes[position];
+            break;
         }
     }
-    return nullptr;
+    if (semantic::detail::verify_lookup_shadow()) {
+        // BD2 E2 shadow (verify only): the 2ca63ec8 loops, the first class
+        // (table order) with the role, forward declarations skipped unless
+        // forward_too.
+        const semantic::sv::ClassDeclaration* old_result = nullptr;
+        for (const auto& candidate : classes) {
+            if ((forward_too || !candidate.forward_declaration)
+                && candidate.uvm_role == role) {
+                old_result = &candidate;
+                break;
+            }
+        }
+        if (result != old_result) {
+            semantic::detail::lookup_shadow_mismatch(
+                "lowerer_hir_callable.cpp:hir_class_with_role: first class "
+                "with a UVM role");
+        }
+    }
+    return result;
 }
 
 // The identity of the class that declares method or property
@@ -2790,11 +3067,35 @@ std::optional<std::string> hir_method_owner_identity(
     const semantic::DeclarationId declaration)
 {
     const auto member = design.systemverilog_class_member(declaration);
-    if (!member) {
-        return std::nullopt;
+    std::optional<std::string> result;
+    if (member) {
+        result = semantic::sv::class_declaration_identity(
+            design.systemverilog_hir.classes()[member->class_position]);
     }
-    return semantic::sv::class_declaration_identity(
-        design.systemverilog_hir.classes()[member->class_position]);
+    if (semantic::detail::verify_lookup_shadow()) {
+        // BD2 E2 shadow (verify only): the 2ca63ec8 loop, the first class
+        // listing the declaration among its methods or properties.
+        std::optional<std::string> old_result;
+        for (const auto& candidate : design.systemverilog_hir.classes()) {
+            if (std::ranges::any_of(candidate.methods,
+                    [&](const semantic::sv::ClassMethod& method) {
+                        return method.declaration == declaration;
+                    })
+                || std::ranges::any_of(candidate.properties,
+                    [&](const semantic::sv::ClassProperty& property) {
+                        return property.declaration == declaration;
+                    })) {
+                old_result = semantic::sv::class_declaration_identity(candidate);
+                break;
+            }
+        }
+        if (result != old_result) {
+            semantic::detail::lookup_shadow_mismatch(
+                "lowerer_hir_callable.cpp:hir_method_owner_identity: owner "
+                "class identity");
+        }
+    }
+    return result;
 }
 
 } // namespace
@@ -3200,10 +3501,45 @@ Lowerer::hir_class_property_profile(
             = property_design.systemverilog_class_properties_with_identity(
                 selected->canonical_identity);
         if (holders.empty()) {
+            if (semantic::detail::verify_lookup_shadow()
+                && std::ranges::any_of(
+                    property_design.systemverilog_hir.classes(),
+                    [&](const semantic::sv::ClassDeclaration& old_class) {
+                        return std::ranges::find(old_class.properties,
+                                   selected->canonical_identity,
+                                   &semantic::sv::ClassProperty::
+                                       canonical_identity)
+                            != old_class.properties.end();
+                    })) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "lowerer_hir_callable.cpp:hir_class_property_profile: "
+                    "first class with a property of the identity");
+            }
             return false;
         }
         const auto& candidate = property_design.systemverilog_hir
                                     .classes()[holders.front().class_position];
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 loop, the first class
+            // (table order) with a property of the selected canonical
+            // identity.
+            const semantic::sv::ClassDeclaration* old_candidate = nullptr;
+            for (const auto& old_class :
+                property_design.systemverilog_hir.classes()) {
+                if (std::ranges::find(old_class.properties,
+                        selected->canonical_identity,
+                        &semantic::sv::ClassProperty::canonical_identity)
+                    != old_class.properties.end()) {
+                    old_candidate = &old_class;
+                    break;
+                }
+            }
+            if (old_candidate != &candidate) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "lowerer_hir_callable.cpp:hir_class_property_profile: "
+                    "first class with a property of the identity");
+            }
+        }
         return std::ranges::any_of(candidate.parameters,
             [&](const semantic::sv::ClassParameter& parameter) {
                 return parameter.type_parameter
@@ -3888,6 +4224,19 @@ std::optional<SignalId> Lowerer::hir_named_signal(
         const auto unit_view = specialized_hir_unit_->design().find_unit(
             specialized_hir_unit_->unit());
         const auto* const unit = unit_view ? unit_view->vhdl : nullptr;
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 loop, find over the
+            // VHDL units by id.
+            const auto& old_units
+                = specialized_hir_unit_->design().vhdl_hir.units();
+            const auto old_unit = std::ranges::find(old_units,
+                specialized_hir_unit_->unit(), &semantic::vhdl::Unit::id);
+            if (unit != (old_unit == old_units.end() ? nullptr : &*old_unit)) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "lowerer_hir_callable.cpp:hir_named_signal: VHDL unit by "
+                    "id");
+            }
+        }
         if (unit != nullptr
             && unit->kind == semantic::vhdl::UnitKind::architecture
             && equal_ignoring_ascii_case(
@@ -5370,6 +5719,19 @@ Lowerer::hir_hierarchical_handle_declaration(
             length, components.size() - 1U - length);
         // BD2 E1 R1: the declarations named `leaf`, in table order, from the
         // design's name index.
+        if (semantic::detail::verify_lookup_shadow()) {
+            hir_shadow_check_declarations_named(hir_design, leaf,
+                "lowerer_hir_callable.cpp:hir_hierarchical_handle_"
+                "declaration: declarations named by the leaf");
+            const auto& old_units = hir_design.systemverilog_hir.units();
+            const auto old_unit = std::ranges::find(
+                old_units, *owner_unit, &semantic::sv::Unit::id);
+            if (unit != (old_unit == old_units.end() ? nullptr : &*old_unit)) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "lowerer_hir_callable.cpp:hir_hierarchical_handle_"
+                    "declaration: unit by id");
+            }
+        }
         for (const auto candidate_id :
             hir_design.systemverilog_declarations_named(leaf)) {
             const auto* const candidate_record
@@ -7017,6 +7379,12 @@ bool Lowerer::hir_uvm_method_runs_in_host(
             }
         }
         std::ranges::sort(positions);
+        if (semantic::detail::verify_lookup_shadow()) {
+            hir_shadow_check_scope_expressions(*specialized_hir_unit_,
+                callable_scope,
+                "lowerer_hir_callable.cpp:hir_uvm_method_runs_in_host: "
+                "expressions within the callable scope");
+        }
         for (const auto position : positions) {
             const auto source_id
                 = design.systemverilog_hir.expressions()[position].id;
@@ -7738,6 +8106,7 @@ bool Lowerer::hir_design_uses_uvm_library() const
     // library roles (role index), checked with that rule.
     const auto& design = specialized_hir_unit_->design();
     const auto& classes = design.systemverilog_hir.classes();
+    const bool result = [&] {
     for (unsigned role = 1U; role <= 255U; ++role) {
         for (const auto position : design.systemverilog_classes_with_role(
                  static_cast<support::UvmRole>(role))) {
@@ -7755,6 +8124,22 @@ bool Lowerer::hir_design_uses_uvm_library() const
         }
     }
     return false;
+    }();
+    if (semantic::detail::verify_lookup_shadow()) {
+        // BD2 E2 shadow (verify only): the 2ca63ec8 loop, some non-forward
+        // class whose canonical identity has a library role.
+        const bool old_result = std::ranges::any_of(classes,
+            [&](const semantic::sv::ClassDeclaration& candidate) {
+                return !candidate.forward_declaration
+                    && hir_uvm_library_identity(candidate.canonical_identity);
+            });
+        if (result != old_result) {
+            semantic::detail::lookup_shadow_mismatch(
+                "lowerer_hir_callable.cpp:hir_design_uses_uvm_library: a "
+                "class with a library role");
+        }
+    }
+    return result;
 }
 
 std::optional<Process> Lowerer::lower_uvm_api_process(
@@ -8750,7 +9135,19 @@ bool class_method_reads_enclosing_unit_parameter(
 
     const auto& scopes = design.semantics.scopes();
     const auto find_scope = [&](const semantic::ScopeId id) {
-        return design.find_scope(id);
+        const auto* const result = design.find_scope(id);
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 loop, find over the
+            // scopes by id.
+            const auto old_scope
+                = std::ranges::find(scopes, id, &semantic::Scope::id);
+            if (result != (old_scope == scopes.end() ? nullptr : &*old_scope)) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "lowerer_hir_callable.cpp:class_method_reads_enclosing_"
+                    "unit_parameter: scope by id");
+            }
+        }
+        return result;
     };
     const auto* const class_scope = find_scope(owner->scope);
     if (class_scope == nullptr) {
@@ -8790,6 +9187,25 @@ bool class_method_reads_enclosing_unit_parameter(
             unit = candidate;
         }
     }
+    if (semantic::detail::verify_lookup_shadow()) {
+        // BD2 E2 shadow (verify only): the 2ca63ec8 loop, the first unit
+        // (table order) of module/interface/program kind whose scope is one
+        // of the owner's ancestor scopes.
+        const auto old_unit = std::ranges::find_if(units,
+            [&](const auto& candidate) {
+                return candidate.scope.valid()
+                    && std::ranges::find(owner_ancestor_scopes, candidate.scope)
+                        != owner_ancestor_scopes.end()
+                    && (candidate.kind == semantic::sv::UnitKind::module
+                        || candidate.kind == semantic::sv::UnitKind::interface
+                        || candidate.kind == semantic::sv::UnitKind::program);
+            });
+        if (unit != (old_unit == units.end() ? nullptr : &*old_unit)) {
+            semantic::detail::lookup_shadow_mismatch(
+                "lowerer_hir_callable.cpp:class_method_reads_enclosing_unit_"
+                "parameter: enclosing unit");
+        }
+    }
     if (unit == nullptr || unit < units.data()
         || unit >= units.data() + units.size()) {
         return false;
@@ -8814,11 +9230,55 @@ bool class_method_reads_enclosing_unit_parameter(
             }
         }
     }
+    if (semantic::detail::verify_lookup_shadow()) {
+        // BD2 E2 shadow (verify only): the 2ca63ec8 loop over every
+        // declaration of the design.
+        std::vector<std::uint32_t> old_parameters;
+        for (const auto& declaration : design.systemverilog_hir.declarations()) {
+            if (declaration.form != semantic::sv::DeclarationForm::parameter
+                && declaration.form
+                    != semantic::sv::DeclarationForm::local_parameter) {
+                continue;
+            }
+            if (std::ranges::find(owner_ancestor_scopes, declaration.scope)
+                == owner_ancestor_scopes.end()) {
+                continue;
+            }
+            const auto declaration_scope = find_scope(declaration.scope);
+            if (declaration_scope == nullptr
+                || declaration_scope->unit != unit->id
+                || std::ranges::any_of(design.systemverilog_hir.classes(),
+                    [&](const auto& candidate) {
+                        return candidate.scope == declaration.scope;
+                    })) {
+                continue;
+            }
+            old_parameters.push_back(declaration.id.value());
+        }
+        std::vector<std::uint32_t> new_parameters;
+        for (const auto id : owner_parameters) {
+            new_parameters.push_back(id.value());
+        }
+        std::ranges::sort(old_parameters);
+        std::ranges::sort(new_parameters);
+        new_parameters.erase(
+            std::ranges::unique(new_parameters).begin(), new_parameters.end());
+        if (old_parameters != new_parameters) {
+            semantic::detail::lookup_shadow_mismatch(
+                "lowerer_hir_callable.cpp:class_method_reads_enclosing_unit_"
+                "parameter: owner parameters");
+        }
+    }
     if (owner_parameters.empty()) {
         return false;
     }
 
     const auto callable_scope = *method_record->systemverilog->nested_scope;
+    if (semantic::detail::verify_lookup_shadow()) {
+        hir_shadow_check_scope_expressions(specialization, callable_scope,
+            "lowerer_hir_callable.cpp:class_method_reads_enclosing_unit_"
+            "parameter: expressions within the method scope");
+    }
     // BD2 E1 R1: the expressions of the method's scope and the scopes nested
     // in it, from the per-scope expression index (any match answers).
     std::vector<semantic::ScopeId> pending { callable_scope };
@@ -8871,15 +9331,39 @@ bool class_method_reads_class_value_parameter(
     // BD2 E1 R1b: a selected declaration is a class value parameter when the
     // class-parameter index names it and that parameter is not a type
     // parameter (a declaration is one parameter of the classes sharing it).
+    // BD2 E2 shadow (verify only): the 2ca63ec8 list of every non-type class
+    // parameter declaration, built once.
+    std::set<std::uint32_t> old_value_parameters;
+    if (semantic::detail::verify_lookup_shadow()) {
+        for (const auto& candidate : design.systemverilog_hir.classes()) {
+            for (const auto& parameter : candidate.parameters) {
+                if (!parameter.type_parameter) {
+                    old_value_parameters.insert(parameter.declaration.value());
+                }
+            }
+        }
+    }
     const auto is_class_value_parameter
         = [&](const semantic::DeclarationId selected) {
               const auto found = design.systemverilog_class_parameter(selected);
-              return found
+              const bool result = found
                   && !design.systemverilog_hir.classes()[found->first]
                           .parameters[found->second]
                           .type_parameter;
+              if (semantic::detail::verify_lookup_shadow()
+                  && result != old_value_parameters.contains(selected.value())) {
+                  semantic::detail::lookup_shadow_mismatch(
+                      "lowerer_hir_callable.cpp:class_method_reads_class_"
+                      "value_parameter: class value parameter");
+              }
+              return result;
           };
     const auto callable_scope = *method_record->systemverilog->nested_scope;
+    if (semantic::detail::verify_lookup_shadow()) {
+        hir_shadow_check_scope_expressions(specialization, callable_scope,
+            "lowerer_hir_callable.cpp:class_method_reads_class_value_"
+            "parameter: expressions within the method scope");
+    }
     // BD2 E1 R1: the expressions of the method's scope and the scopes nested
     // in it, from the per-scope expression index (any match answers).
     std::vector<semantic::ScopeId> pending { callable_scope };
@@ -9342,10 +9826,30 @@ Lowerer::hir_class_static_container_binding(
         if (info_position >= design_.container_object_info_.size()
             || design_.container_object_info_[info_position].id
                 != existing->second) {
+            if (semantic::detail::verify_lookup_shadow()
+                && std::ranges::find(design_.container_object_info_,
+                       existing->second, &ContainerObjectInfo::id)
+                    != design_.container_object_info_.end()) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "lowerer_hir_callable.cpp:hir_class_static_container_"
+                    "binding: container object info by id");
+            }
             return std::nullopt;
         }
         const auto info = design_.container_object_info_.begin()
             + static_cast<std::ptrdiff_t>(info_position);
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 loop, find over the
+            // container object info table by id.
+            const auto old_info = std::ranges::find(
+                design_.container_object_info_, existing->second,
+                &ContainerObjectInfo::id);
+            if (old_info != info) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "lowerer_hir_callable.cpp:hir_class_static_container_"
+                    "binding: container object info by id");
+            }
+        }
         return HirContainerObjectBinding { property->declaration, name,
             existing->second, std::nullopt, &info->type, false };
     }
@@ -10402,6 +10906,12 @@ Lowerer::hir_randomize_callback_classes(const std::string_view name) const
         design.systemverilog_classes_with_method_named(name).begin(),
         design.systemverilog_classes_with_method_named(name).end()
     };
+    if (semantic::detail::verify_lookup_shadow()) {
+        hir_shadow_check_classes_with_method_named(design, name, true,
+            named_positions,
+            "lowerer_hir_callable.cpp:hir_randomize_callback_classes: "
+            "classes with a defined method of the name");
+    }
     for (const auto named_position : named_positions) {
         const auto& candidate = classes[named_position];
         const auto method = std::ranges::find_if(candidate.methods,
@@ -11553,6 +12063,12 @@ bool Lowerer::lower_hir_class_task_call(
             write_design.systemverilog_classes_with_method_named("write").end()
         };
         std::vector<std::pair<std::size_t, HirClassOverride>> writers;
+        if (semantic::detail::verify_lookup_shadow()) {
+            hir_shadow_check_classes_with_method_named(write_design, "write",
+                false, write_positions,
+                "lowerer_hir_callable.cpp:lower_hir_class_task_call: classes "
+                "with a write method");
+        }
         for (const auto write_position : write_positions) {
             const auto& candidate = classes[write_position];
             if (hir_uvm_library_identity(
@@ -12219,6 +12735,72 @@ std::vector<Lowerer::HirClassOverride> Lowerer::hir_class_method_overrides(
                 candidate_design.systemverilog_classes_with_declaration_identity(
                     entry.first)) {
                 candidate_positions.insert(position);
+            }
+        }
+    }
+    if (semantic::detail::verify_lookup_shadow()) {
+        // BD2 E2 shadow (verify only): the 2ca63ec8 loop visited every class;
+        // every class other than the owner that the derivation tests below
+        // accept (copied unchanged) must be among the candidates.
+        std::uint32_t shadow_position { };
+        for (const auto& candidate : classes) {
+            const auto position = shadow_position++;
+            if (&candidate == owner) {
+                continue;
+            }
+            bool derived { };
+            std::set<std::string> visited;
+            for (auto* current = &candidate; current != nullptr
+                 && !current->base_declaration_identity.empty()
+                 && visited.insert(current->canonical_identity).second;) {
+                if (current->base_declaration_identity
+                    == owner->canonical_identity) {
+                    derived = true;
+                    break;
+                }
+                current = find_class(current->base_declaration_identity);
+            }
+            if (!derived) {
+                std::set<std::string> reached { candidate.canonical_identity };
+                std::vector<const semantic::sv::ClassDeclaration*> level {
+                    &candidate };
+                while (!derived && !level.empty()) {
+                    std::vector<const semantic::sv::ClassDeclaration*> next;
+                    const auto visit = [&](const std::string& identity) {
+                        if (identity.empty()
+                            || !reached.insert(identity).second) {
+                            return;
+                        }
+                        if (identity == owner->canonical_identity) {
+                            derived = true;
+                        } else if (const auto* found = find_class(identity)) {
+                            next.push_back(found);
+                        }
+                    };
+                    for (const auto* current : level) {
+                        visit(current->base_declaration_identity);
+                        for (const auto& relation :
+                            current->implemented_interfaces) {
+                            visit(relation.declaration_identity);
+                        }
+                        for (const auto& relation :
+                            current->extended_interfaces) {
+                            visit(relation.declaration_identity);
+                        }
+                    }
+                    level = std::move(next);
+                }
+            }
+            if (!derived
+                && specialization_derived.find(
+                       semantic::sv::class_declaration_identity(candidate))
+                    != specialization_derived.end()) {
+                derived = true;
+            }
+            if (derived && !candidate_positions.contains(position)) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "lowerer_hir_callable.cpp:hir_class_method_overrides: "
+                    "classes reaching the owner");
             }
         }
     }
@@ -14749,7 +15331,7 @@ Lowerer::hir_instance_callable(const std::string_view receiver,
     const auto& design = specialized_hir_unit_->design();
     const auto inactive_conditional_declarations
         = inactive_generate_declarations(*specialized_hir_unit_);
-    const auto member_of_scope = [&](
+    const auto member_of_scope_indexed = [&](
         const semantic::SpecializedHirUnit& owner,
         const std::vector<semantic::DeclarationId>& inactive_declarations,
         const auto& scope_matches) {
@@ -14802,6 +15384,62 @@ Lowerer::hir_instance_callable(const std::string_view receiver,
             selected = source_declaration.id;
         }
         return std::pair { selected, false };
+    };
+    const auto member_of_scope = [&](
+        const semantic::SpecializedHirUnit& owner,
+        const std::vector<semantic::DeclarationId>& inactive_declarations,
+        const auto& scope_matches) {
+        const auto result
+            = member_of_scope_indexed(owner, inactive_declarations, scope_matches);
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 loop over every
+            // declaration of the design.
+            std::optional<semantic::DeclarationId> selected;
+            const auto old_result = [&] {
+                const auto& scopes = owner.design().semantics.scopes();
+                for (const auto& source_declaration :
+                    owner.design().systemverilog_hir.declarations()) {
+                    if (std::ranges::find(inactive_declarations,
+                            source_declaration.id)
+                        != inactive_declarations.end()) {
+                        continue;
+                    }
+                    const auto effective
+                        = owner.find_declaration(source_declaration.id);
+                    if (!effective || effective->systemverilog == nullptr) {
+                        continue;
+                    }
+                    const auto& declaration = *effective->systemverilog;
+                    if (declaration.name != member || !declaration.callable
+                        || declaration.callable->function != function
+                        || !declaration.nested_scope
+                        || (declaration.form
+                                != semantic::sv::DeclarationForm::task
+                            && declaration.form
+                                != semantic::sv::DeclarationForm::function)) {
+                        continue;
+                    }
+                    const auto scope = std::ranges::find(
+                        scopes, declaration.scope, &semantic::Scope::id);
+                    if (!declaration.scope.valid() || scope == scopes.end()
+                        || !scope_matches(*scope)) {
+                        continue;
+                    }
+                    if (selected) {
+                        return std::pair {
+                            std::optional<semantic::DeclarationId> { }, true };
+                    }
+                    selected = source_declaration.id;
+                }
+                return std::pair { selected, false };
+            }();
+            if (result != old_result) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "lowerer_hir_callable.cpp:hir_instance_callable: member "
+                    "of scope by name");
+            }
+        }
+        return result;
     };
     // A task of a generate block of this module (`gen.t`) is local; its
     // variables are this instance's `gen.x` signals.
@@ -14875,6 +15513,33 @@ Lowerer::hir_instance_callable(const std::string_view receiver,
                         ++owner_occurrence_count;
                     }
                 }
+                if (semantic::detail::verify_lookup_shadow()) {
+                    // BD2 E2 shadow (verify only): the 2ca63ec8 loop over the
+                    // whole specialization table.
+                    const SpecializationInfo* old_occurrence { };
+                    std::size_t old_count { };
+                    for (const auto& specialization :
+                        design_.specializations_) {
+                        if (!specialization.source_unit
+                            || *specialization.source_unit != owner->unit()
+                            || hierarchy_.size()
+                                <= specialization.instance.size()
+                            || !hierarchy_.starts_with(specialization.instance)
+                            || hierarchy_[specialization.instance.size()]
+                                != '.') {
+                            continue;
+                        }
+                        old_occurrence = &specialization;
+                        ++old_count;
+                    }
+                    if (old_count != owner_occurrence_count
+                        || (old_count == 1U
+                            && old_occurrence != owner_occurrence)) {
+                        semantic::detail::lookup_shadow_mismatch(
+                            "lowerer_hir_callable.cpp:hir_instance_callable: "
+                            "owner occurrence by instance path prefix");
+                    }
+                }
                 if (owner_occurrence_count != 1U
                     || owner_occurrence == nullptr) {
                     return std::nullopt;
@@ -14946,6 +15611,22 @@ Lowerer::hir_instance_callable(const std::string_view receiver,
         // BD2 E1 R1: the first unit (table order) named `receiver`.
         const auto named_units
             = design.systemverilog_units_named(receiver);
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 loop, the first unit
+            // (table order) named `receiver`.
+            const auto& old_units = design.systemverilog_hir.units();
+            const auto old_unit = std::ranges::find(
+                old_units, receiver, &semantic::sv::Unit::name);
+            const bool same = old_unit == old_units.end()
+                ? named_units.empty()
+                : (!named_units.empty()
+                    && &old_units[named_units.front()] == &*old_unit);
+            if (!same) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "lowerer_hir_callable.cpp:hir_instance_callable: first "
+                    "unit by name");
+            }
+        }
         if (!named_units.empty()) {
             target_unit
                 = design.systemverilog_hir.units()[named_units.front()].id;
@@ -15018,6 +15699,11 @@ Lowerer::hir_instance_callable(const std::string_view receiver,
     std::optional<semantic::DeclarationId> selected;
     // BD2 E1 R1: the declarations named `member`, in table order, from the
     // design's name index.
+    if (semantic::detail::verify_lookup_shadow()) {
+        hir_shadow_check_declarations_named(design, member,
+            "lowerer_hir_callable.cpp:hir_instance_callable: declarations "
+            "named by the member");
+    }
     for (const auto declaration_id :
         design.systemverilog_declarations_named(member)) {
         const auto* const declaration_record
@@ -20406,10 +21092,22 @@ Lowerer::compute_hir_vhdl_function_call(
         if (!direct && !chosen) {
             const auto candidates = hir_vhdl_callable_resolutions(
                 *expression->vhdl->referenced_name, expression->vhdl->scope);
-            const auto found = std::ranges::find_if(candidates,
+            auto found = std::ranges::find_if(candidates,
                 [&](const HirCallableResolution& resolution) {
                     return resolution.key == stored || resolution.body == stored;
                 });
+            if (found == candidates.end()) {
+                // The typing selected a member of a generic package through
+                // an interface package or a use of the instance (6.5.5,
+                // 6.5.7.2); in the elaborated design it denotes that member's
+                // copy in the package instance (4.9): the declaration at the
+                // same ordinal of the instance expanded from that template.
+                found = std::ranges::find_if(candidates,
+                    [&](const HirCallableResolution& resolution) {
+                        return hir_vhdl_instance_counterpart(
+                            stored, resolution.key);
+                    });
+            }
             if (found != candidates.end()) {
                 chosen = *found;
             }
@@ -25231,6 +25929,21 @@ const semantic::sv::Declaration* Lowerer::hir_dpi_export_hook(
 
 bool Lowerer::hir_dpi_step_hooks_exist() const
 {
+    if (dpi_step_hooks_exist_ && semantic::detail::verify_lookup_shadow()) {
+        // BD2 E2 shadow (verify only): the 2ca63ec8 test, run on every call
+        // (any unit with a step hook), against the memoized answer.
+        const bool old_result = specialized_hir_unit_ != nullptr
+            && std::ranges::any_of(
+                specialized_hir_unit_->design().systemverilog_hir.units(),
+                [&](const semantic::sv::Unit& unit) {
+                    return hir_dpi_export_step_hook(unit.id) != nullptr;
+                });
+        if (old_result != *dpi_step_hooks_exist_) {
+            semantic::detail::lookup_shadow_mismatch(
+                "lowerer_hir_callable.cpp:hir_dpi_step_hooks_exist: memoized "
+                "step hook presence");
+        }
+    }
     if (!dpi_step_hooks_exist_) {
         dpi_step_hooks_exist_ = specialized_hir_unit_ != nullptr
             && std::ranges::any_of(
@@ -25308,6 +26021,27 @@ bool Lowerer::lower_hir_dpi_export_foreign()
             found != root_counts.end()) {
             paths.insert(paths.end(), found->second, unit.name);
         }
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 loops over the
+            // specialization table and the roots.
+            std::vector<std::string> old_paths;
+            for (const auto& specialization : design_.specializations_) {
+                if (specialization.source_unit
+                    && *specialization.source_unit == unit.id) {
+                    old_paths.push_back(specialization.instance);
+                }
+            }
+            for (const auto& root : design_.roots_) {
+                if (root == unit.name) {
+                    old_paths.push_back(root);
+                }
+            }
+            if (paths != old_paths) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "lowerer_hir_callable.cpp:lower_hir_dpi_export_foreign: "
+                    "instance paths of a unit");
+            }
+        }
         for (const auto& path : paths) {
             if (path == home || !served.insert(path).second) {
                 continue;
@@ -25375,6 +26109,27 @@ bool Lowerer::lower_hir_dpi_block_exports_foreign()
             current = &scopes[current->parent->value()];
         }
         const auto of_unit = specializations_of_unit.find(unit.value());
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 loop over the whole
+            // specialization table, the positions with this source unit.
+            std::vector<std::uint32_t> old_positions;
+            for (std::uint32_t position { };
+                 position < design_.specializations_.size(); ++position) {
+                const auto& specialization = design_.specializations_[position];
+                if (specialization.source_unit
+                    && *specialization.source_unit == unit) {
+                    old_positions.push_back(position);
+                }
+            }
+            if ((of_unit == specializations_of_unit.end()
+                    ? std::vector<std::uint32_t> { }
+                    : of_unit->second)
+                != old_positions) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "lowerer_hir_callable.cpp:lower_hir_dpi_block_exports_"
+                    "foreign: specializations of a unit");
+            }
+        }
         if (of_unit == specializations_of_unit.end()) {
             continue;
         }
@@ -26652,6 +27407,62 @@ std::optional<StringRegisterId> Lowerer::lower_hir_string_function_call(
         }
     }
     return destination;
+}
+
+bool Lowerer::hir_vhdl_instance_counterpart(
+    const semantic::DeclarationId template_member,
+    const semantic::DeclarationId instance_member) const
+{
+    const auto& design = specialized_hir_unit_->design();
+    const auto member = [&](const semantic::DeclarationId id)
+        -> std::optional<std::pair<const semantic::vhdl::Declaration*,
+            const semantic::vhdl::Unit*>> {
+        const auto view = design.find_declaration(id);
+        if (!view || view->vhdl == nullptr) {
+            return std::nullopt;
+        }
+        const auto* const unit = design.vhdl_scope_unit(view->vhdl->scope);
+        if (unit == nullptr) {
+            return std::nullopt;
+        }
+        return std::pair { view->vhdl, unit };
+    };
+    const auto source = member(template_member);
+    const auto copy = member(instance_member);
+    if (!source || !copy || !copy->second->package_instance_expansion
+        || copy->second->kind != source->second->kind
+        || copy->first->form != source->first->form) {
+        return false;
+    }
+    // The instance records its template as `library.package` (lower case,
+    // 4.9; Unit::package_instance_template); the template unit is the one
+    // with that library and primary unit name (15.4: case-insensitive).
+    const auto& written = copy->second->package_instance_template;
+    const auto& library = source->second->library;
+    const auto& name = source->second->name;
+    if (written.size() != library.size() + 1U + name.size()
+        || !support::equal_ignoring_ascii_case(
+            std::string_view { written }.substr(0, library.size()), library)
+        || written[library.size()] != '.'
+        || !support::equal_ignoring_ascii_case(
+            std::string_view { written }.substr(library.size() + 1U), name)) {
+        return false;
+    }
+    // The expansion copies the template's declarations with their written
+    // positions: the copy of a member is the instance declaration written at
+    // the member's source position (4.9).
+    const auto source_span = hir_source_span(source->first->source);
+    const auto copy_span = hir_source_span(copy->first->source);
+    const bool same = source_span.source_name == copy_span.source_name
+        && source_span.begin == copy_span.begin
+        && source_span.end == copy_span.end;
+    if (elaboration_detail::trace_lowering_failures()) {
+        std::cerr << "[fsim-hir-lower] instance-counterpart template="
+                  << template_member.value() << " copy="
+                  << instance_member.value() << " same-position=" << same
+                  << '\n';
+    }
+    return same;
 }
 
 bool Lowerer::hir_vhdl_string_comparison_operands(
@@ -28999,6 +29810,32 @@ std::optional<std::string> Lowerer::hir_vhdl_foreign_model(
         // design's per-scope index.
         const auto scope_declarations
             = design.vhdl_declarations_in_scope(scope);
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 loop over every VHDL
+            // declaration, the ones declared in `scope` in table order; the
+            // indexed ones declared in `scope` must be the same.
+            std::vector<semantic::DeclarationId> old_ids;
+            for (const auto& declaration : design.vhdl_hir.declarations()) {
+                if (declaration.scope == scope) {
+                    old_ids.push_back(declaration.id);
+                }
+            }
+            std::vector<semantic::DeclarationId> new_ids;
+            if (scope_declarations) {
+                for (const auto id : *scope_declarations) {
+                    const auto* const record
+                        = design.vhdl_hir.find_declaration(id);
+                    if (record != nullptr && record->scope == scope) {
+                        new_ids.push_back(id);
+                    }
+                }
+            }
+            if (old_ids != new_ids) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "lowerer_hir_callable.cpp:hir_vhdl_foreign_model: "
+                    "declarations of a scope");
+            }
+        }
         for (const auto candidate_id : scope_declarations
                  ? *scope_declarations
                  : std::span<const semantic::DeclarationId> { }) {
@@ -30310,6 +31147,21 @@ void Lowerer::bind_hir_instance_parameters(HirCallableFrame& frame) const
                 const auto* const declaration_scope
                     = specialized_hir_unit_->design().find_scope(
                         callable->systemverilog->scope);
+                if (semantic::detail::verify_lookup_shadow()) {
+                    // BD2 E2 shadow (verify only): the 2ca63ec8 loop, find
+                    // over the scopes by id.
+                    const auto& old_scopes
+                        = specialized_hir_unit_->design().semantics.scopes();
+                    const auto old_scope = std::ranges::find(old_scopes,
+                        callable->systemverilog->scope, &semantic::Scope::id);
+                    if (declaration_scope
+                        != (old_scope == old_scopes.end() ? nullptr
+                                                          : &*old_scope)) {
+                        semantic::detail::lookup_shadow_mismatch(
+                            "lowerer_hir_callable.cpp:bind_hir_instance_"
+                            "parameters: declaration scope by id");
+                    }
+                }
                 if (declaration_scope != nullptr
                     && declaration_scope->parent
                     && declaration_scope->name == generated_scope_name
@@ -30361,6 +31213,23 @@ void Lowerer::bind_hir_instance_parameters(HirCallableFrame& frame) const
                         const auto* const owner_scope
                             = owner->design().find_scope(
                                 effective->systemverilog->scope);
+                        if (semantic::detail::verify_lookup_shadow()) {
+                            // BD2 E2 shadow (verify only): the 2ca63ec8 loop,
+                            // find over the owner's scopes by id.
+                            const auto& old_scopes
+                                = owner->design().semantics.scopes();
+                            const auto old_scope = std::ranges::find(old_scopes,
+                                effective->systemverilog->scope,
+                                &semantic::Scope::id);
+                            if (owner_scope
+                                != (old_scope == old_scopes.end()
+                                        ? nullptr
+                                        : &*old_scope)) {
+                                semantic::detail::lookup_shadow_mismatch(
+                                    "lowerer_hir_callable.cpp:bind_hir_"
+                                    "instance_parameters: owner scope by id");
+                            }
+                        }
                         if (owner_scope == nullptr
                             || owner_scope->unit != owner->unit()
                             || !owner_scope->parent
@@ -30436,6 +31305,19 @@ void Lowerer::bind_hir_instance_parameters(HirCallableFrame& frame) const
     const auto scope = callable->systemverilog->scope;
     const auto& semantic_design = callable_owner->design();
     const auto* const scope_record = semantic_design.find_scope(scope);
+    if (semantic::detail::verify_lookup_shadow()) {
+        // BD2 E2 shadow (verify only): the 2ca63ec8 loop, find over the
+        // scopes by id.
+        const auto& old_scopes = semantic_design.semantics.scopes();
+        const auto old_scope = std::ranges::find(
+            old_scopes, scope, &semantic::Scope::id);
+        if (scope_record
+            != (old_scope == old_scopes.end() ? nullptr : &*old_scope)) {
+            semantic::detail::lookup_shadow_mismatch(
+                "lowerer_hir_callable.cpp:bind_hir_instance_parameters: "
+                "callable scope by id");
+        }
+    }
     if (scope_record == nullptr) {
         return;
     }
@@ -30462,6 +31344,43 @@ void Lowerer::bind_hir_instance_parameters(HirCallableFrame& frame) const
         collect_scope(unit->scope);
     }
     std::ranges::sort(scoped_declarations);
+    if (semantic::detail::verify_lookup_shadow()) {
+        // BD2 E2 shadow (verify only): the 2ca63ec8 loop over every
+        // declaration of the design, the ones that pass the scope/form test
+        // below; the indexed ones passing it must be the same, in order.
+        const auto passes = [&](const semantic::sv::Declaration& declaration) {
+            const bool callable_scope_parameter
+                = declaration.scope == scope
+                && (declaration.form
+                        == semantic::sv::DeclarationForm::parameter
+                    || declaration.form
+                        == semantic::sv::DeclarationForm::local_parameter);
+            const bool unit_parameter
+                = parent_generated_owner_proven
+                && declaration.scope == unit->scope
+                && declaration.form
+                    == semantic::sv::DeclarationForm::parameter;
+            return callable_scope_parameter || unit_parameter;
+        };
+        std::vector<const semantic::sv::Declaration*> old_passing;
+        for (const auto& declaration :
+            semantic_design.systemverilog_hir.declarations()) {
+            if (passes(declaration)) {
+                old_passing.push_back(&declaration);
+            }
+        }
+        std::vector<const semantic::sv::Declaration*> new_passing;
+        for (const auto* const declaration_record : scoped_declarations) {
+            if (passes(*declaration_record)) {
+                new_passing.push_back(declaration_record);
+            }
+        }
+        if (old_passing != new_passing) {
+            semantic::detail::lookup_shadow_mismatch(
+                "lowerer_hir_callable.cpp:bind_hir_instance_parameters: "
+                "scoped parameter declarations");
+        }
+    }
     for (const auto* const declaration_record : scoped_declarations) {
         const auto& declaration = *declaration_record;
         const bool callable_scope_parameter

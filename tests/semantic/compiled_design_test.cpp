@@ -11710,13 +11710,29 @@ void test_compiled_design_indexed_lookup_contract()
         == vhdl::BuiltinOperatorIdentity::ieee_std_logic_1164_not);
     assert(annotated.vhdl_linked_imports(vhdl_unit));
 
+    // A copy starts with no built lookup section (gate BD2 E2: sections
+    // are built on first use): nothing in it is stale, so it validates.
+    const auto never_built = design;
+    assert(never_built.lookup_indexes_current());
+    assert(validate_compiled_design(never_built));
+
     auto stale = design;
+    // Build the section the write below affects (vhdl_units, which holds
+    // vhdl_wide_integer) through its public accessor first: built from the
+    // tables as they are, it is current and the copy validates.
+    assert(!stale.vhdl_wide_integer());
+    assert(stale.lookup_indexes_current());
+    assert(validate_compiled_design(stale));
     stale.mutable_vhdl().mutable_units().front().standard = "2019";
     // The standard is an index key (vhdl_wide_integer): the write is
-    // reported, the indexes are stale, and the design is not validated
-    // until refreshed (gate BD2 E1).
+    // reported, the built section is stale, and the design is not
+    // validated until refreshed (gate BD2 E1).
     stale.mutable_vhdl().note_structure_changed();
+    assert(!stale.lookup_indexes_current());
     assert(!validate_compiled_design(stale));
+    // A lookup after the write is served by a section built again from the
+    // changed tables, never by the stale one (V8).
+    assert(stale.vhdl_wide_integer());
     const auto stale_systemverilog = make_specialized_hir_unit(
         stale, systemverilog_unit,
         std::span<const SpecializedHirActualIdentity> { });
@@ -12986,6 +13002,12 @@ void test_vhdl_package_member_index_contract()
     assert(absent_member.candidates.empty() && predicate_calls == 0U);
 
     auto stale = fixture.design;
+    // A copy starts with no built lookup section (gate BD2 E2: sections are
+    // built on first use). Build the section the write below affects
+    // (vhdl_units, which holds vhdl_wide_integer) through its accessor
+    // first, so the write makes a built section stale.
+    static_cast<void>(stale.vhdl_wide_integer());
+    assert(stale.lookup_indexes_current());
     stale.mutable_vhdl().mutable_units().front().standard = "2019";
     // A reported structural write (the standard keys vhdl_wide_integer):
     // the accessors answer from indexes built again, never by searching

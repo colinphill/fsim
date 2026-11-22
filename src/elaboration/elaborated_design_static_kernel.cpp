@@ -1455,7 +1455,7 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
     }
     const auto host_family_ok = [&](const ContainerObjectId object) {
         const auto found = alias_families_of_object.find(object);
-        return found == alias_families_of_object.end()
+        const bool family_ok = found == alias_families_of_object.end()
             || std::ranges::all_of(found->second,
                 [&](const RegionSignalAliasFamilyDescriptor* const family) {
                     return never_sole_writer(family->proxy)
@@ -1464,6 +1464,24 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
                                 return never_sole_writer(leaf.signal);
                             });
                 });
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
+            const bool old_ok = std::ranges::all_of(graph.signal_alias_families(),
+                [&](const auto& family) {
+                    return family.object != object
+                        || (never_sole_writer(family.proxy)
+                            && std::ranges::all_of(family.leaves,
+                                [&](const auto& leaf) {
+                                    return never_sole_writer(leaf.signal);
+                                }));
+                });
+            if (old_ok != family_ok) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "elaborated_design_static_kernel.cpp:plan_static_kernel: "
+                    "host_family_ok alias families of an object");
+            }
+        }
+        return family_ok;
     };
     const auto host_container_ok = [&](const ContainerObjectId object) {
         const auto root = slice_alias_root(object);
@@ -2836,7 +2854,8 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
             return static_kernel_host_signal(operation).has_value()
                 || static_kernel_history_query(operation).has_value()
                 || operation_holds<SvaOperation>(operation)
-                || operation_holds<EventArrayElement>(operation);
+                || operation_holds<EventArrayElement>(operation)
+                || static_kernel_vital_operation(operation);
         }
     };
     // Each candidate's touched signals are collected on the --jobs threads
@@ -2901,6 +2920,18 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
             // 15.5), as for EventTriggered.
             if (const auto* array = operation_get_if<EventArrayElement>(&operation)) {
                 for (const auto signal : array->elements) {
+                    if (signal < signal_count) {
+                        touched.push_back(signal);
+                    }
+                }
+            }
+            // A VITAL call's signals stay host signals: its kernel helper
+            // schedules through the host's drivers and reads the host's
+            // history (StaticKernel::run_vital_delay / run_vital_check).
+            {
+                std::vector<SignalId> vital;
+                static_kernel_vital_host_signals(operation, vital);
+                for (const auto signal : vital) {
                     if (signal < signal_count) {
                         touched.push_back(signal);
                     }
@@ -3675,7 +3706,8 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
     // the driving value of a split inout formal's mirror (a live driver
     // wiring, DriverWiring::mirror).
     const auto mirror_stubs_live = [&](const SignalId signal) {
-        return std::ranges::all_of(signals_[signal].vhdl_conversion_drivers,
+        const bool stubs_live = std::ranges::all_of(
+            signals_[signal].vhdl_conversion_drivers,
             [&](const auto& driver) {
                 const auto bucket = driver_wirings_by_target_stub.find(
                     { signal, driver.stub });
@@ -3685,6 +3717,24 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
                             return driver_wirings[position].live;
                         });
             });
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
+            const bool old_live = std::ranges::all_of(
+                signals_[signal].vhdl_conversion_drivers,
+                [&](const auto& driver) {
+                    return std::ranges::any_of(driver_wirings,
+                        [&](const DriverWiring& wiring) {
+                            return wiring.live && wiring.target == signal
+                                && wiring.stub == driver.stub;
+                        });
+                });
+            if (old_live != stubs_live) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "elaborated_design_static_kernel.cpp:plan_static_kernel: "
+                    "mirror_stubs_live driver wirings by (target, stub)");
+            }
+        }
+        return stubs_live;
     };
     const auto user_resolved = [&](const SignalId signal) {
         const auto& info = signals_[signal];
@@ -4386,6 +4436,31 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
         }
     }
     for (auto& wiring : wirings) {
+        if (semantic::detail::verify_lookup_shadow() && wiring.live
+            && owned[wiring.source] != 0U && owned[wiring.target] != 0U
+            && wiring.mirror != no_signal && owned[wiring.mirror] != 0U) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 loops.
+            const bool old_no_feed = std::ranges::none_of(driver_wirings,
+                [&](const DriverWiring& feed) {
+                    return feed.live && feed.mirror
+                        && feed.source == wiring.mirror;
+                });
+            const bool old_no_follow = std::ranges::none_of(wirings,
+                [&](const Wiring& follow) {
+                    return follow.live && follow.source == wiring.mirror;
+                });
+            const auto feeds = live_mirror_feeds_by_source.find(wiring.mirror);
+            const auto follows = live_wirings_by_source.find(wiring.mirror);
+            const bool no_feed = feeds == live_mirror_feeds_by_source.end()
+                || feeds->second == 0U;
+            const bool no_follow = follows == live_wirings_by_source.end()
+                || follows->second == 0U;
+            if (old_no_feed != no_feed || old_no_follow != no_follow) {
+                semantic::detail::lookup_shadow_mismatch(
+                    "elaborated_design_static_kernel.cpp:plan_static_kernel: "
+                    "live mirror feeds / live wirings by source");
+            }
+        }
         if (wiring.live
             && (owned[wiring.source] == 0U || owned[wiring.target] == 0U
                 || (wiring.mirror != no_signal
@@ -6078,6 +6153,30 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
     // tombstone and a push appends, with a position map of the live entries
     // (each signal is listed once), compacted after the fixpoint.
     {
+        std::vector<SignalId> old_outputs;
+        if (semantic::detail::verify_lookup_shadow()) {
+            // BD2 E2 shadow (verify only): the 2ca63ec8 fixpoint on a copy.
+            old_outputs = spec->boundary_outputs;
+            for (bool again = true; again;) {
+                again = false;
+                for (const auto& wiring : wirings) {
+                    if (!wiring.live || wiring.mirror == no_signal) {
+                        continue;
+                    }
+                    const auto found = std::ranges::find(
+                        old_outputs, wiring.target);
+                    if (found == old_outputs.end()) {
+                        continue;
+                    }
+                    old_outputs.erase(found);
+                    if (std::ranges::find(old_outputs, wiring.source)
+                        == old_outputs.end()) {
+                        old_outputs.push_back(wiring.source);
+                    }
+                    again = true;
+                }
+            }
+        }
         auto outputs = std::move(spec->boundary_outputs);
         std::vector<std::uint8_t> alive(outputs.size(), 1U);
         std::unordered_map<SignalId, std::size_t> position_of;
@@ -6112,6 +6211,12 @@ StaticKernelPlan ElaboratedDesign::plan_static_kernel(
             if (alive[position] != 0U) {
                 spec->boundary_outputs.push_back(outputs[position]);
             }
+        }
+        if (semantic::detail::verify_lookup_shadow()
+            && !(old_outputs == spec->boundary_outputs)) {
+            semantic::detail::lookup_shadow_mismatch(
+                "elaborated_design_static_kernel.cpp:plan_static_kernel: "
+                "boundary_outputs fixpoint order");
         }
     }
     // The kernel's wiring is the only writer of a wired formal; the program

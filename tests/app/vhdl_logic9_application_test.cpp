@@ -1821,14 +1821,14 @@ end entity;
         const auto checked = fsim::app::check_project(config, diagnostics);
         assert(checked);
         assert(!diagnostics.has_error());
-        // STD_LOGIC_1164 and TEXTIO are precompiled (owner 11-19, gate BD
-        // D2); only the projected STD_LOGIC_TEXTIO source remains.
-        assert(checked->standard_sources.size() == 1);
+        // STD_LOGIC_1164, TEXTIO (gate BD D2) and STD_LOGIC_TEXTIO (gate BD2
+        // E2) are precompiled: no source is injected.
+        assert(checked->standard_sources.empty());
         assert(std::ranges::any_of(
-            checked->standard_sources,
-            [](const fsim::app::CheckedSource& candidate) {
-                return candidate.content_digest
-                    == "526a2e1e0a05f35ae97fb046ec90ebe8250324390aab2f3adccde73e605e3937";
+            checked->precompiled_vhdl_package_dependencies,
+            [](const fsim::library::VhdlPackageDependency& dependency) {
+                return dependency.package == "ieee.std_logic_textio"
+                    && dependency.revision.starts_with("fsim-stdlib:");
             }));
         assert(std::ranges::any_of(
             checked->vhdl_hir.units(),

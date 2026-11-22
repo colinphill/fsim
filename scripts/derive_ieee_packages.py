@@ -14,6 +14,15 @@ header, so no text of an older IEEE original is ever copied.
                                                   check the subsequence rule
   derive_ieee_packages.py --root DIR --table FILE --names DIR   declared names
 
+The Synopsys packages (std_logic_arith, std_logic_unsigned, std_logic_signed,
+std_logic_misc, std_logic_textio; third_party/synopsys-ieee) are derived into
+declaration-only files by the same tool: --synopsys-root DIR --synopsys-table
+FILE --synopsys DIR (written with --out, compared with --verify).  A derived
+Synopsys file is the vendored file's text up to the end of its package
+declaration (the package body is cut, the file's own copyright statement stays
+byte for byte), minus the declarations that the rows of
+scripts/vhdl_synopsys_removals.tsv name.
+
 The functions are also used by the registered checks.
 """
 
@@ -57,6 +66,8 @@ STD_NAMES = ("env", "textio")
 NO_BODY = ("fixed_float_types", "fixed_pkg", "float_pkg", "std_logic_textio",
            "env", "textio")
 HEADER_END = "-- End of the fsim derivation header; the 2019 text follows."
+SYNOPSYS_HEADER_END = ("-- End of the fsim derivation header; the Synopsys "
+                       "text follows.")
 
 
 def library_of(package):
@@ -812,19 +823,20 @@ def sums_for(files):
 
 def split_header(data):
     text = data.decode("latin-1")
-    marker = HEADER_END + "\n"
+    marker = (HEADER_END if HEADER_END in text else SYNOPSYS_HEADER_END) + "\n"
     at = text.index(marker)
     return text[:at + len(marker)], text[at + len(marker):]
 
 
 def check_traceability(root, table, rewrites, standard, package, name,
-                       derived_bytes):
+                       derived_bytes, original_text=None, header_rows=True):
     """Problems (strings) in one derived file against its 2019 original:
     every change is inside an item a declared row names, and the header lists
     exactly the rewrite rows that apply to the file."""
     import difflib
     problems = []
-    original = (Path(root) / name).read_bytes().decode("latin-1")
+    original = original_text if original_text is not None else \
+        (Path(root) / name).read_bytes().decode("latin-1")
     header, body = split_header(derived_bytes)
     original_lines = original.split("\n")
     kept = body.split("\n")
@@ -882,6 +894,8 @@ def check_traceability(root, table, rewrites, standard, package, name,
             problems.append(
                 "lines %d-%d of the 2019 file changed outside the declared "
                 "rows" % (i1 + 1, max(i2, i1 + 1)))
+    if not header_rows:
+        return problems
     listed = re.search(r"Rewrite rows \(line numbers of the rewrites table\): "
                        r"([^\n]*)\.\n", header)
     expected = ", ".join(str(r.line) for r in edits if r.rule != "omit_file") \
@@ -895,6 +909,154 @@ def check_traceability(root, table, rewrites, standard, package, name,
             problems.append("the header lists rewrite rows that do not apply")
     del expected
     return problems
+
+
+# --------------------------------------------------------------- Synopsys
+
+# The Synopsys packages are third-party text (Copyright (c) 1990, 1991, 1992
+# Synopsys, Inc.) vendored byte for byte in third_party/synopsys-ieee.  fsim
+# compiles their package declarations into the precompiled `ieee` library
+# (the package bodies are not compiled: the subprograms are native).  Two derived
+# trees: "1987" serves VHDL-1987, 1993, 2000 and 2002 (std_logic_vector is a
+# type of std_logic elements there), "2008" serves VHDL-2008 and 2019
+# (std_logic_vector is a subtype of std_ulogic_vector, so a declaration for
+# std_ulogic_vector next to the one for std_logic_vector would be its
+# homograph, IEEE Std 1076-2019 12.3; the 2008 tree has the rows of
+# scripts/vhdl_synopsys_removals.tsv applied, and the IEEE std_logic_textio of
+# the 2008 tree replaces the Synopsys one).
+SYNOPSYS_TREES = ("1987", "2008")
+SYNOPSYS_SERVES = {"1987": ("1987", "1993", "2000", "2002"),
+                   "2008": ("2008", "2019")}
+SYNOPSYS_PACKAGES = {
+    "1987": ("std_logic_arith", "std_logic_unsigned", "std_logic_signed",
+             "std_logic_misc", "std_logic_textio"),
+    "2008": ("std_logic_arith", "std_logic_unsigned", "std_logic_signed",
+             "std_logic_misc"),
+}
+# The library-ieee analysis order of the Synopsys declaration files (each uses
+# the ones before it).
+SYNOPSYS_ORDER = ("std_logic_arith", "std_logic_unsigned", "std_logic_signed",
+                  "std_logic_misc", "std_logic_textio")
+SYNOPSYS_NOTICE = ("Copyright (c) 1990, 1991, 1992 by Synopsys, Inc.  "
+                   "All rights reserved.")
+
+
+def synopsys_declaration(text):
+    """The text of a vendored Synopsys file up to and including the line that
+    ends its first package declaration (the declaration only; the package body
+    that follows in the same file is cut)."""
+    code = [t for t in lex(text) if t[0] != "c"]
+    unit = find_unit(code)
+    if unit is None or unit[1]:
+        raise ValueError("no package declaration")
+    start_index = unit[0]
+    i = start_index
+    while i < len(code):
+        if code[i][1].lower() == "end":
+            k = i
+            while code[k][1] != ";":
+                k += 1
+            at = text.find("\n", code[k][3])
+            return text[:len(text) if at < 0 else at + 1]
+        stop, _ = scan_item(code, i)
+        i = stop + 1
+    raise ValueError("unterminated package declaration")
+
+
+def synopsys_source_name(package):
+    return package + ".vhdl"
+
+
+def synopsys_header(tree, package, name, original_bytes, removal_rows):
+    if removal_rows:
+        rows = [
+            "-- without the package body that follows it in that file and",
+            "-- without the %d declaration(s) of the rows of" %
+            len(removal_rows),
+            "-- scripts/vhdl_synopsys_removals.tsv for tree %s, package %s." % (
+                tree, package),
+        ]
+    else:
+        rows = [
+            "-- without the package body that follows it in that file (no row",
+            "-- of scripts/vhdl_synopsys_removals.tsv applies to this file).",
+        ]
+    return "\n".join([
+        "-- ----------------------------------------------------------------",
+        "-- fsim-derived Synopsys package declaration for the VHDL standards",
+        "-- %s." % ", ".join(SYNOPSYS_SERVES[tree]),
+        "--",
+        "-- This file is NOT the Synopsys original. It is the package declaration",
+        "-- of third_party/synopsys-ieee/%s (SHA-256 %s)" % (
+            name, sha256_hex(original_bytes)),
+    ] + rows + [
+        "--",
+        "-- The Synopsys file's own copyright statement follows unchanged and",
+        "-- applies to this derived work: it may be used and distributed without",
+        "-- restriction provided that the copyright statement is not removed from",
+        "-- the file and that any derivative work contains this copyright notice.",
+        SYNOPSYS_HEADER_END,
+    ]) + "\n"
+
+
+def derive_synopsys(syn_root, table, tree):
+    """({"ieee/x.vhdl": bytes}, unmatched rows, packages without a tree)."""
+    packages = SYNOPSYS_PACKAGES[tree]
+    removals = [r for r in table if r.standard == tree]
+    result = {}
+    matched = set()
+    for package in packages:
+        name = synopsys_source_name(package)
+        original = (Path(syn_root) / name).read_bytes()
+        declaration = synopsys_declaration(original.decode("latin-1"))
+        rows = [r for r in removals if r.package == package]
+        derived, used = derive_file(syn_root, declaration,
+                                    split_items(declaration), rows, [],
+                                    "decl")
+        matched.update(used)
+        applied = [r for r in rows if ("removal", id(r)) in used]
+        result["ieee/" + name] = (
+            synopsys_header(tree, package, name, original, applied) +
+            derived).encode("latin-1")
+    unmatched = [r for r in removals if ("removal", id(r)) not in matched]
+    extra = {r.package for r in removals} - set(packages)
+    return result, unmatched, extra
+
+
+def synopsys_readme_for(tree, names):
+    packages = sorted(unit_name(n) for n in names)
+    return (
+        "<!-- SPDX-License-Identifier: Apache-2.0 -->\n"
+        "# Synopsys package declarations for VHDL-%s\n\n"
+        "These files are the sources of fsim's precompiled standard library\n"
+        "artifacts for the VHDL standards %s: fsim compiles them into library\n"
+        "`ieee` at fsim build time. The package bodies are not compiled; the\n"
+        "subprograms are implemented natively and bound to these declarations.\n\n"
+        "These files are NOT the Synopsys originals. Each one is the package\n"
+        "declaration of the matching file of `third_party/synopsys-ieee` (the\n"
+        "package body that follows it in that file is cut)%s. A generated header\n"
+        "names the vendored file and its SHA-256. The Synopsys copyright statement\n"
+        "(%s)\n"
+        "follows the header unchanged in every file: the files may be used and\n"
+        "distributed without restriction provided that the statement is not\n"
+        "removed and that any derivative work contains it.\n"
+        "They are not covered by fsim's Apache-2.0 license.\n"
+        "`scripts/derive_ieee_packages.py` writes the files and the\n"
+        "`fsim.ieee-derived-*` checks reproduce them byte for byte.\n\n"
+        "%sPackages of library `ieee` (`ieee/`), in analysis order: %s.\n\n"
+        "`SHA256SUMS` records every VHDL file of this directory.\n"
+    ) % (tree, ", ".join(SYNOPSYS_SERVES[tree]),
+         (",\nand the declarations of the rows of "
+          "`scripts/vhdl_synopsys_removals.tsv` deleted" if tree == "2008"
+          else ""),
+         SYNOPSYS_NOTICE,
+         ("STD_LOGIC_VECTOR is a subtype of STD_ULOGIC_VECTOR in this standard\n"
+          "(IEEE Std 1164-2008), so the declarations for STD_ULOGIC_VECTOR that\n"
+          "the Synopsys text has next to those for STD_LOGIC_VECTOR (marked\n"
+          "`--!V08` in the text) are homographs (IEEE Std 1076-2019 12.3) and are\n"
+          "deleted. The IEEE `std_logic_textio` of `third_party/ieee-derived/2008`\n"
+          "replaces the Synopsys one.\n\n" if tree == "2008" else ""),
+         ", ".join(sorted(packages, key=SYNOPSYS_ORDER.index)))
 
 
 # ------------------------------------------------------------------ names
@@ -927,6 +1089,11 @@ def main():
     parser.add_argument("--root", required=True)
     parser.add_argument("--table", required=True)
     parser.add_argument("--rewrites", required=True)
+    parser.add_argument("--synopsys-root")
+    parser.add_argument("--synopsys-table")
+    parser.add_argument("--synopsys",
+                        help="directory of the Synopsys derived trees "
+                             "(written with --out, compared with --verify)")
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--out")
     group.add_argument("--verify")
@@ -964,6 +1131,30 @@ def main():
             elif not target.exists() or target.read_bytes() != data:
                 print("%s differs from the generator output" % target)
                 failures += 1
+    if arguments.synopsys:
+        syn_table = load_table(arguments.synopsys_table)
+        for tree in SYNOPSYS_TREES:
+            files, unmatched, extra = derive_synopsys(
+                arguments.synopsys_root, syn_table, tree)
+            for row in unmatched:
+                print("synopsys table line %d matches nothing: %s %s %s" % (
+                    row.line, row.standard, row.package, row.key))
+                failures += 1
+            for package in sorted(extra):
+                print("synopsys tree %s has rows for absent package %s" % (
+                    tree, package))
+                failures += 1
+            base = Path(arguments.synopsys) / tree
+            extras = {"README.md": synopsys_readme_for(tree, files).encode(),
+                      "SHA256SUMS": sums_for(files).encode()}
+            for name, data in list(files.items()) + list(extras.items()):
+                target = base / name
+                if arguments.out:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(data)
+                elif not target.exists() or target.read_bytes() != data:
+                    print("%s differs from the generator output" % target)
+                    failures += 1
     return 1 if failures else 0
 
 

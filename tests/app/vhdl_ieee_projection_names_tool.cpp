@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-// Prints the names fsim's projected IEEE packages declare for each VHDL
-// standard (`standard_package_declarations` of the compiler-supplied units), so
-// that the derived per-standard package sources can be compared against them
+// Prints the names the compiler-supplied IEEE packages declare for each VHDL
+// standard (the declarations of the precompiled standard library's units; no
+// package is projected from a name list any more, gate BD2 E2), so that the
+// derived per-standard package sources can be compared against them
 // (cmake/RunIeeeNameAgreement.cmake). Usage: tool WORK_DIRECTORY OUTPUT_FILE.
 #include "fsim/app/application.hpp"
 #include "fsim/app/built_project.hpp"
@@ -12,9 +13,11 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <map>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -88,18 +91,20 @@ int main(const int argc, const char* const argv[])
                        << "\tabsent\n";
                 continue;
             }
-            std::vector<std::string> names = found->standard_package_declarations;
-            std::ranges::sort(names);
-            names.erase(std::unique(names.begin(), names.end()), names.end());
-            output << "NAMES\t" << standard << '\t' << package;
-            for (const auto& name : names) {
-                output << '\t' << name;
-            }
-            output << '\n';
-            // Declarations the compiler-supplied unit holds as ordinary HIR
-            // declarations (for instance the X01 subtypes of STD_LOGIC_1164).
+            // The NAMES line is kept (empty) for the checker's format: the
+            // names of a package are its declarations below.
+            output << "NAMES\t" << standard << '\t' << package << '\n';
+            // The declarations of the compiler-supplied unit.
             const auto& hir = checked->vhdl_hir;
             std::vector<std::string> declared;
+            std::map<std::uint32_t,
+                const fsim::semantic::vhdl::TypeDefinition*> enumerations;
+            for (const auto& type : hir.types()) {
+                if (type.form == fsim::semantic::vhdl::TypeForm::enumeration
+                    && type.declaration.valid()) {
+                    enumerations.emplace(type.declaration.value(), &type);
+                }
+            }
             // Declaration ids are not positions: a precompiled standard
             // library's units keep their own ids in the linked design.
             for (const auto id : found->declarations) {
@@ -107,8 +112,30 @@ int main(const int argc, const char* const argv[])
                 if (declaration == nullptr) {
                     return 3;
                 }
+                // The generics of a package template are interface
+                // declarations of its generic clause (IEEE 1076-2019
+                // 6.5.6.2), not declarations of its declarative part (4.7).
+                if (fsim::semantic::vhdl::is_generic_formal(
+                        declaration->form)) {
+                    continue;
+                }
                 declared.push_back(
                     fsim::support::ascii_lower(declaration->name));
+                // A type declaration declares its enumeration literals
+                // (IEEE 1076-2019 5.2.2.1), which the unit's declaration
+                // list holds as children of the type. The checker compares
+                // identifier literals: character literals are not names.
+                const auto type = enumerations.find(declaration->id.value());
+                if (type == enumerations.end()) {
+                    continue;
+                }
+                for (const auto& literal : type->second->enumeration_literals) {
+                    if (!literal.spelling.empty()
+                        && literal.spelling.front() != '\'') {
+                        declared.push_back(
+                            fsim::support::ascii_lower(literal.spelling));
+                    }
+                }
             }
             std::ranges::sort(declared);
             declared.erase(

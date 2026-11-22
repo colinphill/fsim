@@ -933,8 +933,28 @@ SystemVerilogInterfaceHandleMap::paths_with_handle(
     std::lock_guard lock { mutex_ };
     catch_up_locked();
     const auto found = by_handle_.find(handle);
-    return found == by_handle_.end() ? std::vector<const std::string*> { }
-                                     : found->second;
+    auto result = found == by_handle_.end()
+        ? std::vector<const std::string*> { }
+        : found->second;
+    if (semantic::detail::verify_lookup_shadow()) {
+        // BD2 E2 shadow (verify only): the 2ca63ec8 whole-table loop; the
+        // old table order is unspecified, so the key sets are compared.
+        std::vector<const std::string*> old_paths;
+        for (const auto& entry : static_cast<const Base&>(*this)) {
+            if (entry.second == handle) {
+                old_paths.push_back(&entry.first);
+            }
+        }
+        auto sorted_new = result;
+        std::sort(old_paths.begin(), old_paths.end());
+        std::sort(sorted_new.begin(), sorted_new.end());
+        if (old_paths != sorted_new) {
+            semantic::detail::lookup_shadow_mismatch(
+                "elaborated_design.cpp:paths_with_handle: keys with a "
+                "handle");
+        }
+    }
+    return result;
 }
 
 namespace {
@@ -1712,6 +1732,25 @@ ElaboratedDesign::find_signal(
         if (const auto found = signal_by_path_.find(*path);
             found != signal_by_path_.end()) {
             return found->second;
+        }
+    }
+    if (semantic::detail::verify_lookup_shadow()) {
+        // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
+        const auto old_object = std::find_if(
+            systemc_objects_.begin(), systemc_objects_.end(),
+            [&](const SystemCNamedObjectInfo& candidate) {
+                return candidate.name == name && candidate.signal.has_value();
+            });
+        const auto new_object = systemc_signal_by_name_.find(name);
+        const bool old_found = old_object != systemc_objects_.end();
+        const bool new_found = new_object != systemc_signal_by_name_.end();
+        if (old_found != new_found
+            || (old_found
+                && old_object - systemc_objects_.begin()
+                    != static_cast<std::ptrdiff_t>(new_object->second))) {
+            semantic::detail::lookup_shadow_mismatch(
+                "elaborated_design.cpp:ElaboratedDesign::find_signal: "
+                "systemc signal by name");
         }
     }
     if (const auto object = systemc_signal_by_name_.find(name);

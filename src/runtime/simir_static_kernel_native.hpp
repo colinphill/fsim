@@ -577,6 +577,18 @@ struct StaticKernelNativeHelpers {
     /// instruction `at` against the caller's registers.
     void (*net_delay)(StaticKernelNativeFrame*, kernel_word::Word* registers,
         std::uint32_t at) { };
+    /// E2 K1: the dedicated instructions' helpers (`fsim_sk_vital_delay`,
+    /// `fsim_sk_vital_check`, `fsim_sk_vital_memory`,
+    /// `fsim_sk_host_attribute`; KOp::vital_delay, vital_check, vital_memory,
+    /// host_attribute): instruction `at` against the caller's registers.
+    void (*vital_delay)(StaticKernelNativeFrame*, kernel_word::Word* registers,
+        std::uint32_t at) { };
+    void (*vital_check)(StaticKernelNativeFrame*, kernel_word::Word* registers,
+        std::uint32_t at) { };
+    void (*vital_memory)(StaticKernelNativeFrame*, kernel_word::Word* registers,
+        std::uint32_t at) { };
+    void (*host_attribute)(StaticKernelNativeFrame*,
+        kernel_word::Word* registers, std::uint32_t at) { };
     /// A concurrent assertion's clock tick (`fsim_sk_sva_tick`,
     /// KOp::sva_tick): instruction `at` against the caller's registers.
     void (*sva_tick)(StaticKernelNativeFrame*, kernel_word::Word* registers,
@@ -739,6 +751,25 @@ struct StaticKernelNativeHelpers {
     std::array<std::uint32_t (*)(void* kernel, std::uint32_t thread, std::uint32_t pc),
         256>
         boundary_ops { };
+    // E2 K2
+    /// KOp::file by FileOp (`fsim_sk_file_<name>`, file_op_names): the
+    /// file operation of instruction `at` on the caller's register file,
+    /// one helper per operation (StaticKernel::native_file). A failure sets
+    /// the frame's status (1 an error, 2 a deoptimization, 4 two-state code
+    /// continues in its full code after the instruction).
+    std::array<void (*)(StaticKernelNativeFrame*, kernel_word::Word* registers,
+                   std::uint32_t at),
+        static_kernel_detail::file_op_count>
+        file_ops { };
+    /// `fsim_sk_string_report`: KOp::string_report of instruction `at`
+    /// (StaticKernel::native_string_report), statuses as for file_ops.
+    void (*string_report)(StaticKernelNativeFrame*, kernel_word::Word* registers,
+        std::uint32_t at) { };
+    /// `fsim_sk_report`: KOp::string_report sub string_report_constant (a
+    /// report statement, Report) of instruction `at`
+    /// (StaticKernel::native_report), statuses as for file_ops.
+    void (*report)(StaticKernelNativeFrame*, kernel_word::Word* registers,
+        std::uint32_t at) { };
 };
 // `evaluate` writes three words: the result pair and, for 'U'-aware
 // instructions, the result's 'U' mask.

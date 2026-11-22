@@ -2164,15 +2164,11 @@ void Interpreter::Impl::StaticKernel::emit_lane_output(const LaneOutput& output)
             output.newline);
         break;
     case LaneOutput::Kind::report:
-        if (member.vhdl_2019) {
-            const auto& op = operation_get<Report>(member.operations()[output.pc]);
-            report_vhdl(output.member, output.pc, op.message.str(), op.severity,
-                op.source, true);
-        } else if (impl_.report_hook) {
-            const auto& op = operation_get<Report>(member.operations()[output.pc]);
-            impl_.report_hook(member.process, op.message.str(), op.severity,
-                op.source, kernel_now(), kernel_delta());
-        }
+        // E2 K2: emit_report; a lane holds no failure
+        // (static_kernel_sequential_operation_supported).
+        emit_report(output.member, output.pc,
+            operation_get<Report>(member.operations()[output.pc]),
+            member.original_instruction(output.pc));
         break;
     case LaneOutput::Kind::net_delay:
         net_delay_write(output.member, output.pc,
@@ -2493,6 +2489,26 @@ struct Interpreter::Impl::StaticKernel::MemberFileStorage final
     std::uint32_t pc;
     StringRegisterLoan loan;
 };
+
+// E2 K2
+template <typename T>
+void Interpreter::Impl::StaticKernel::run_member_file(const std::uint32_t member_index,
+    const std::uint32_t pc, const T& op)
+{
+    // File input and output (IEEE 1800-2023 21.3, 1076-2019 5.5.2, 16.4):
+    // the reference's run_file on the member's registers, for the
+    // behavioral step and for KOp::file's helper alike. The file table, the
+    // standard streams and string objects are the host's.
+    MemberFileStorage storage { *this, member_index, pc };
+    try {
+        impl_.run_file(storage, op);
+        storage.give_back();
+    } catch (const InterpreterError&) {
+        throw;
+    } catch (const std::exception& error) {
+        fail(member_index, pc, error.what());
+    }
+}
 
 // A member thread's registers for the reference's assertion operations
 // (run_sva, run_sampled_read). A directive's monitor belongs to the thread
@@ -3894,23 +3910,8 @@ bool Interpreter::Impl::StaticKernel::behavioral_operation(
         } else if constexpr (std::is_same_v<T, Report>) {
             // A VHDL report statement (IEEE 1076-2019 10.9, 10.8), as the
             // reference evaluator emits it.
-            if (member.vhdl_2019) {
-                report_vhdl(member_index, pc, op.message.str(), op.severity,
-                    op.source, true);
-                return;
-            }
-            if (impl_.report_hook) {
-                impl_.report_hook(member.process, op.message.str(),
-                    op.severity, op.source, kernel_now(),
-                    kernel_delta());
-            }
-            if (op.severity == AssertionSeverity::failure) {
-                throw AssertionError(member.process,
-                    pc < member.origin.size() ? member.origin[pc] : pc,
-                    op.message.empty() ? std::string { "report failure" }
-                                       : op.message.str(),
-                    op.severity, op.source, true);
-            }
+            // E2 K2: one implementation with KOp::string_report (run_report).
+            run_report(member_index, pc, op);
         } else if constexpr (std::is_same_v<T, FileOpen>
             || std::is_same_v<T, FileClose>
             || std::is_same_v<T, FileWriteLiteral>
@@ -3928,15 +3929,8 @@ bool Interpreter::Impl::StaticKernel::behavioral_operation(
             // table, the standard streams and string objects are the host's;
             // a member that uses them runs on the leader, in its serial
             // place (the parallel plan treats the step as opaque).
-            MemberFileStorage storage { *this, member_index, pc };
-            try {
-                impl_.run_file(storage, op);
-                storage.give_back();
-            } catch (const InterpreterError&) {
-                throw;
-            } catch (const std::exception& error) {
-                fail(member_index, pc, error.what());
-            }
+            // E2 K2: one implementation with KOp::file (run_member_file).
+            run_member_file(member_index, pc, op);
         } else if constexpr (std::is_same_v<T, MonitorInstall>) {
             // $monitor, $strobe and their file forms (IEEE 1800-2023 21.2.2,
             // 21.2.3, 21.3.2): the host's monitor watches and prints its
@@ -4403,40 +4397,10 @@ bool Interpreter::Impl::StaticKernel::behavioral_operation(
         } else if constexpr (std::is_same_v<T, StringReport>) {
             // A VHDL report or assertion with a computed message (IEEE
             // 1076-2019 10.8, 10.9), as the reference emits it.
-            const auto& encoded = packed_register(op.severity);
-            if (encoded.width() != 2U || encoded.get(0) == Logic4::x
-                || encoded.get(0) == Logic4::z || encoded.get(1) == Logic4::x
-                || encoded.get(1) == Logic4::z) {
-                fail(member_index, pc,
-                    "VHDL severity expression produced an invalid value");
-            }
-            const auto severity = static_cast<AssertionSeverity>(
-                (encoded.get(0) == Logic4::one ? 1U : 0U)
-                | (encoded.get(1) == Logic4::one ? 2U : 0U));
-            const auto message = string_register(op.message).str();
-            if (member.vhdl_2019) {
-                report_vhdl(member_index, pc, message, severity, op.source,
-                    op.standalone);
-                return;
-            }
-            const auto delta = kernel_delta();
-            if (severity == AssertionSeverity::failure) {
-                if (op.standalone && impl_.report_hook) {
-                    impl_.report_hook(member.process, message, severity, op.source,
-                        kernel_now(), delta);
-                }
-                throw AssertionError(member.process,
-                    pc < member.origin.size() ? member.origin[pc] : pc,
-                    message.empty()
-                        ? std::string { op.standalone ? "report failure"
-                                                      : "assertion failed" }
-                        : message,
-                    severity, op.source, op.standalone);
-            }
-            if (impl_.report_hook) {
-                impl_.report_hook(member.process, message, severity, op.source,
-                    kernel_now(), delta);
-            }
+            // E2 K2: one implementation with KOp::string_report
+            // (run_string_report).
+            run_string_report(member_index, pc, op, packed_register(op.severity),
+                string_register(op.message).str());
         } else if constexpr (std::is_same_v<T, ConcatenateStrings>) {
             std::string result;
             for (const auto operand : op.operands) {
@@ -6882,6 +6846,10 @@ void Interpreter::Impl::StaticKernel::verify_thread_activation(
             role[inst.x] = 1U;
         } else if (inst.op == KOp::generic && inst.x < size) {
             role[inst.x] = inst.aux == 2U ? 3U : 2U;
+        } else if ((inst.op == KOp::file || inst.op == KOp::string_report)
+            && inst.x < size) {
+            // E2 K2: recorded as a generic instruction's operation.
+            role[inst.x] = 2U;
         } else if (inst.op == KOp::sva_tick && inst.x < size) {
             role[inst.x] = 4U;
         } else if (inst.op == KOp::sva_outcome && inst.x < size) {
@@ -8659,6 +8627,274 @@ void Interpreter::Impl::StaticKernel::activate_for_due_timer()
     if (activate()) {
         impl_.queue_next_delta(host_process_);
     }
+}
+
+// E2 K2: file operations and computed reports on the kernel's own
+// instructions (KOp::file, KOp::string_report). Each operation kind has its
+// helper (generated code calls fsim_sk_file_<name> or fsim_sk_string_report
+// directly); the helper moves the operation's registers between the
+// register file and the member's registers, runs the one implementation the
+// behavioral step runs too (run_member_file, run_string_report) and
+// records the operation for FSIM_KERNEL_VERIFY's replay as a generic
+// instruction's (the replay takes the recorded results; the output is not
+// made twice).
+
+void Interpreter::Impl::StaticKernel::run_string_report(const std::uint32_t member_index,
+    const std::uint32_t pc, const StringReport& op, const PackedLogic4& encoded,
+    const std::string& message)
+{
+    // A VHDL report or assertion with a computed message (IEEE 1076-2019
+    // 10.8, 10.9): the reference evaluator's implementation
+    // (run_vhdl_string_report), at the kernel's time.
+    const auto& member = members_[member_index];
+    run_vhdl_string_report(op, encoded, message, member.vhdl_2019, member.process,
+        pc < member.origin.size() ? member.origin[pc] : pc,
+        [&] {
+            fail(member_index, pc, "VHDL severity expression produced an invalid value");
+        },
+        [&](const AssertionSeverity severity) {
+            report_vhdl(member_index, pc, message, severity, op.source, op.standalone);
+        },
+        [&](const AssertionSeverity severity) {
+            if (impl_.report_hook) {
+                impl_.report_hook(member.process, message, severity, op.source,
+                    kernel_now(), kernel_delta());
+            }
+        });
+}
+
+template <typename T>
+bool Interpreter::Impl::StaticKernel::execute_file_operation(CompiledBody& body,
+    Word* registers, const KInst& inst, const std::uint32_t member_index,
+    const bool two_state_code)
+{
+    auto& member = members_[member_index];
+    const auto& op = operation_get<T>(member.operations()[inst.x]);
+    // The writes of the statements before reach a watching observer, as
+    // the operation step of a non-behavioral member flushes them.
+    if (member.kind != StaticKernelMemberKind::behavioral && debug_write_flag_ != 0U
+        && member.statement_start(inst.x)) [[unlikely]] {
+        flush_debug_writes();
+    }
+    // The operands, and the registers it may leave unchanged (a scan's
+    // targets) with their compiled values, so that storing every result
+    // back changes nothing it did not write.
+    auto& reads = scratch().generic_reads;
+    std::optional<RegisterId> write;
+    static_kernel_compiled_detail::operation_registers_of(op, reads, write);
+    auto& writes = scratch().generic_writes;
+    static_kernel_compiled_detail::operation_written_registers_of(op, writes);
+    generic_load_operands(body, registers, inst, member_index, reads);
+    generic_load_written(body, registers, inst, member_index, reads, writes);
+    if (shadow_ != nullptr && !shadow_->reference) {
+        shadow_note_reads(member_index, inst.x, reads);
+    }
+    run_member_file(member_index, inst.x, op);
+    if (reference_stores_reported()) [[unlikely]] {
+        // As the behavioral step reports a hooked variable's store.
+        note_reference_store(member_index, inst.x);
+    }
+    if (shadow_ != nullptr && !shadow_->reference) {
+        shadow_record_generic(member_index, inst.x, writes);
+    }
+    return generic_store_results(body, registers, inst, member_index, writes,
+        two_state_code);
+}
+
+bool Interpreter::Impl::StaticKernel::execute_file(CompiledBody& body, Word* registers,
+    const KInst& inst, const std::uint32_t member_index, const bool two_state_code)
+{
+    // The bytecode tier's step to the helper of FileOp inst.sub.
+    bool stop = false;
+    const bool known = [&]<std::size_t... F>(std::index_sequence<F...>) {
+        return ((inst.sub == F
+                    && ((stop = execute_file_operation<
+                             std::tuple_element_t<F, FileOperationTypes>>(
+                             body, registers, inst, member_index, two_state_code)),
+                        true))
+            || ...);
+    }(std::make_index_sequence<file_op_count>());
+    if (!known) {
+        fail(member_index, inst.x, "static kernel file instruction has no operation");
+    }
+    return stop;
+}
+
+template <std::size_t F>
+void Interpreter::Impl::StaticKernel::native_file(StaticKernelNativeFrame* frame,
+    Word* registers, const std::uint32_t at)
+{
+    auto& kernel = *static_cast<StaticKernel*>(frame->kernel);
+    try {
+        const auto& program = *static_cast<const CompiledBody*>(frame->program);
+        kernel.scratch().running_position = frame->position;
+        if (kernel.execute_file_operation<std::tuple_element_t<F, FileOperationTypes>>(
+                *static_cast<CompiledBody*>(frame->instance), registers, program.code[at],
+                frame->member, kernel.scratch().two_state_running)) {
+            // The template's full code continues after the instruction.
+            frame->reserved = at + 1U;
+            frame->status = 4U;
+        }
+    } catch (const KernelDeopt& deopt) {
+        kernel.scratch().pending_deopt = deopt;
+        frame->status = 2U;
+    } catch (...) {
+        kernel.scratch().native_exception = std::current_exception();
+        frame->status = 1U;
+    }
+}
+
+bool Interpreter::Impl::StaticKernel::execute_string_report(CompiledBody& body,
+    Word* registers, const KInst& inst, const std::uint32_t member_index, const bool)
+{
+    auto& member = members_[member_index];
+    const auto& op = operation_get<StringReport>(member.operations()[inst.x]);
+    // The writes of the statements before reach a watching observer, as
+    // the operation step of a non-behavioral member flushes them.
+    if (member.kind != StaticKernelMemberKind::behavioral && debug_write_flag_ != 0U
+        && member.statement_start(inst.x)) [[unlikely]] {
+        flush_debug_writes();
+    }
+    auto& reads = scratch().generic_reads;
+    reads.clear();
+    reads.push_back(op.severity);
+    generic_load_operands(body, registers, inst, member_index, reads);
+    if (shadow_ != nullptr && !shadow_->reference) {
+        shadow_note_reads(member_index, inst.x, reads);
+    }
+    if (op.severity >= member.registers.size() || op.message >= member.strings.size()) {
+        fail(member_index, inst.x, "invalid register ID");
+    }
+    run_string_report(member_index, inst.x, op, member.registers[op.severity],
+        member.strings[op.message].str());
+    if (reference_stores_reported()) [[unlikely]] {
+        note_reference_store(member_index, inst.x);
+    }
+    if (shadow_ != nullptr && !shadow_->reference) {
+        auto& writes = scratch().generic_writes;
+        writes.clear();
+        shadow_record_generic(member_index, inst.x, writes);
+    }
+    return false;
+}
+
+void Interpreter::Impl::StaticKernel::native_string_report(StaticKernelNativeFrame* frame,
+    Word* registers, const std::uint32_t at)
+{
+    auto& kernel = *static_cast<StaticKernel*>(frame->kernel);
+    try {
+        const auto& program = *static_cast<const CompiledBody*>(frame->program);
+        kernel.scratch().running_position = frame->position;
+        (void)kernel.execute_string_report(*static_cast<CompiledBody*>(frame->instance),
+            registers, program.code[at], frame->member);
+    } catch (const KernelDeopt& deopt) {
+        kernel.scratch().pending_deopt = deopt;
+        frame->status = 2U;
+    } catch (...) {
+        kernel.scratch().native_exception = std::current_exception();
+        frame->status = 1U;
+    }
+}
+
+void Interpreter::Impl::StaticKernel::emit_report(const std::uint32_t member_index,
+    const std::uint32_t pc, const Report& op, const InstructionIndex instruction)
+{
+    // IEEE 1076-2019 10.9: the message goes through the assertion hook (in
+    // 2019 mode, report_vhdl), as the reference evaluator emits it.
+    const auto& member = members_[member_index];
+    if (member.vhdl_2019) {
+        report_vhdl(member_index, pc, op.message.str(), op.severity, op.source, true);
+        return;
+    }
+    if (impl_.report_hook) {
+        impl_.report_hook(member.process, op.message.str(), op.severity, op.source,
+            kernel_now(), kernel_delta());
+    }
+    if (op.severity == AssertionSeverity::failure) {
+        throw AssertionError(member.process, instruction,
+            op.message.empty() ? std::string { "report failure" } : op.message.str(),
+            op.severity, op.source, true);
+    }
+}
+
+void Interpreter::Impl::StaticKernel::run_report(const std::uint32_t member_index,
+    const std::uint32_t pc, const Report& op)
+{
+    const auto& member = members_[member_index];
+    if (member.kind == StaticKernelMemberKind::behavioral) {
+        emit_report(member_index, pc, op,
+            pc < member.origin.size() ? member.origin[pc] : pc);
+        return;
+    }
+    // On a worker the leader emits the message in the replay.
+    if (replaying_ && op.severity != AssertionSeverity::failure) {
+        return;
+    }
+    if (auto* const lane = worker_lane_;
+        lane != nullptr && op.severity != AssertionSeverity::failure) {
+        LaneOutput output;
+        output.kind = LaneOutput::Kind::report;
+        output.member = member_index;
+        output.pc = pc;
+        lane->outputs.push_back(std::move(output));
+        return;
+    }
+    emit_report(member_index, pc, op, member.original_instruction(pc));
+}
+
+void Interpreter::Impl::StaticKernel::execute_report(const KInst& inst,
+    const std::uint32_t member_index)
+{
+    auto& member = members_[member_index];
+    if (inst.x >= member.operations().size()) {
+        fail(member_index, inst.x, "static kernel report instruction has no operation");
+    }
+    // The writes of the statements before reach a watching observer, as
+    // the operation step of a non-behavioral member flushes them.
+    if (member.kind != StaticKernelMemberKind::behavioral && debug_write_flag_ != 0U
+        && member.statement_start(inst.x)) [[unlikely]] {
+        flush_debug_writes();
+    }
+    if (shadow_ != nullptr && !shadow_->reference) {
+        auto& reads = scratch().generic_reads;
+        reads.clear();
+        shadow_note_reads(member_index, inst.x, reads);
+    }
+    run_report(member_index, inst.x, operation_get<Report>(member.operations()[inst.x]));
+    if (reference_stores_reported()) [[unlikely]] {
+        note_reference_store(member_index, inst.x);
+    }
+    if (shadow_ != nullptr && !shadow_->reference) {
+        auto& writes = scratch().generic_writes;
+        writes.clear();
+        shadow_record_generic(member_index, inst.x, writes);
+    }
+}
+
+void Interpreter::Impl::StaticKernel::native_report(StaticKernelNativeFrame* frame,
+    Word*, const std::uint32_t at)
+{
+    auto& kernel = *static_cast<StaticKernel*>(frame->kernel);
+    try {
+        const auto& program = *static_cast<const CompiledBody*>(frame->program);
+        kernel.scratch().running_position = frame->position;
+        kernel.execute_report(program.code[at], frame->member);
+    } catch (const KernelDeopt& deopt) {
+        kernel.scratch().pending_deopt = deopt;
+        frame->status = 2U;
+    } catch (...) {
+        kernel.scratch().native_exception = std::current_exception();
+        frame->status = 1U;
+    }
+}
+
+void Interpreter::Impl::StaticKernel::set_file_helpers(StaticKernelNativeHelpers& helpers)
+{
+    [&]<std::size_t... F>(std::index_sequence<F...>) {
+        ((helpers.file_ops[F] = &StaticKernel::native_file<F>), ...);
+    }(std::make_index_sequence<file_op_count>());
+    helpers.string_report = &StaticKernel::native_string_report;
+    helpers.report = &StaticKernel::native_report;
 }
 
 } // namespace fsim::runtime::simir

@@ -739,6 +739,7 @@ kernel.impl	slot_conversions_	D	derived from the artifact or rebuilt after resto
 kernel.impl	coverage_table_	D	derived: views of the run's code coverage counters, refreshed before every native run
 kernel.impl	conversion_members_	D	derived from the artifact or rebuilt after restore
 kernel.impl	conversion_queue_	S	scratch: empty at a save point (a non-empty queue refuses the save)
+kernel.impl	vital_memories_	S	VITAL memories (KOp::vital_memory) have no save form: any declared memory refuses the save with FSIM-SAVE-0011
 kernel.impl	sva_check_refs_	S	scratch: the FSIM_KERNEL_SVA_CHECK reference monitors, filled and emptied within one generated tick
 kernel.impl	conversion_queued_	S	empty or false at every save point: the save audit refuses with FSIM-SAVE-0011 when it is not
 kernel.impl	running_conversions_	S	scratch: empty at a save point (a non-empty queue refuses the save)
