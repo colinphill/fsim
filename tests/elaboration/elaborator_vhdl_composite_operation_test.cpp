@@ -67,8 +67,8 @@ begin
     Record_Different <= Left_Cell /= Right_Cell;
     Pair_Equal <= Pair_Value = (Left_Cell & Right_Cell);
     Length_Different <= Short_Value /= Long_Value;
-    Match_Equal <= Logic_Value ?= "1---";
-    Match_Different <= Logic_Value ?/= "0---";
+    Match_Equal <= (Logic_Value ?= "1---") = '1';
+    Match_Different <= (Logic_Value ?/= "0---") = '1';
     case Right_Cell.Mode is
       when Busy => Case_Result <= Pair_Value(0).Mode;
       when others => Case_Result <= Idle;
@@ -146,19 +146,19 @@ end architecture;
   reject(
       "vhdl_record_comparison_nominal.vhd", records,
       "  Result <= First = Second;",
-      "FSIM-ELAB-VHCOMPOP-001");
+      "FSIM-VHDL-TYPE-001");
   reject(
       "vhdl_record_assignment_nominal.vhd", records,
       "  First <= Second;",
-      "FSIM-ELAB-VHCOMPOP-002");
+      "FSIM-VHDL-TYPE-001");
   reject(
       "vhdl_record_conditional_nominal.vhd", records,
       "  First <= First when true else Second;",
-      "FSIM-ELAB-VHCOMPOP-002");
+      "FSIM-VHDL-TYPE-001");
   reject(
       "vhdl_record_matching.vhd", records,
       "  Result <= First ?= First;",
-      "FSIM-ELAB-VHDLMATCH-004");
+      "FSIM-VHDL-TYPE-001");
 
   constexpr std::string_view arrays = R"(
   type First_T is array (0 to 1) of bit;
@@ -169,7 +169,7 @@ end architecture;
   reject(
       "vhdl_array_comparison_nominal.vhd", arrays,
       "  Result <= First = Second;",
-      "FSIM-ELAB-VHARRAY-006");
+      "FSIM-VHDL-TYPE-001");
   reject(
       "vhdl_concat_length.vhd", arrays,
       "  First <= First & '1';",

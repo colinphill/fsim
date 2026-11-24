@@ -2847,12 +2847,12 @@ target_include_directories(
 fsim_add_foreign_conformance_test(
   vhpi-long-int vhpi foreign_vhpi_long_int.vhd foreign_vhpi_long_int.expected
   "" fsim_foreign_vhpi_long_int_plugin "" "" "" COMPILE_ARGS "--standard 2019")
-# VHDL units of different standards in one design. Units of one package
-# family (1987-2002, 2008-2019) share one STD/IEEE environment, the newest
-# standard's; a design with a VHDL-2019 unit has a 64-bit INTEGER for every
-# unit, a VHDL-2008 unit's included (IEEE 1076-2019 5.2.3.1). Families do not
-# mix (FSIM-ART-VHDEP-001): STD_LOGIC_VECTOR is a distinct type in 1993 and
-# a subtype of STD_ULOGIC_VECTOR from 2008.
+# VHDL units of different standards in one design (every edition mixes,
+# owner 11-23): each unit keeps its own edition's STD/IEEE packages, and the
+# types of those packages meet through the newest linked edition's identity
+# (1993 STD_LOGIC_VECTOR is the 2008 subtype of STD_ULOGIC_VECTOR there); a
+# design with a VHDL-2019 unit has a 64-bit INTEGER for every unit, a
+# VHDL-2008 unit's included (IEEE 1076-2019 5.2.3.1).
 add_library(fsim_foreign_vhpi_mixed_std_plugin SHARED
   foreign_vhpi_mixed_std_plugin.c)
 fsim_configure_library(fsim_foreign_vhpi_mixed_std_plugin)
@@ -2875,11 +2875,12 @@ fsim_add_foreign_conformance_test(
   vhpi-mixed-std-1987-1993 vhpi
   "foreign_vhpi_mixed_std_leaf_1987.vhd@1987|foreign_vhpi_mixed_std_top_1993.vhd@1993"
   foreign_vhpi_mixed_std_1987_1993.expected "" fsim_foreign_vhpi_mixed_std_plugin)
+# A VHDL-1993 leaf under a VHDL-2008 top (the 1987-2002 and 2008-2019
+# package sets in one design).
 fsim_add_foreign_conformance_test(
   vhpi-mixed-std-families vhpi
   "foreign_vhpi_mixed_std_leaf_2008.vhd@1993|foreign_vhpi_mixed_std_top_2008.vhd@2008"
-  foreign_vhpi_mixed_std_2008_alone.expected "" fsim_foreign_vhpi_mixed_std_plugin
-  "" "" "" ELABORATE_MESSAGE "units cannot be mixed: IEEE 1164/numeric_std changed type relations")
+  foreign_vhpi_mixed_std_2008_alone.expected "" fsim_foreign_vhpi_mixed_std_plugin)
 # A VHDL-2008 unit compiled alone still has no VHDL-2019 RANGE_DIRECTION.
 fsim_add_foreign_conformance_test(
   vhpi-mixed-std-range-direction vhpi

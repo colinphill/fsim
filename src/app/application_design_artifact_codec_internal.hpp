@@ -682,9 +682,9 @@ namespace codec_detail {
                 && value
                 <= runtime::SystemVerilogConstraintDistributionWeight::
                     AcrossRange;
-        } else if constexpr (std::same_as<T, semantic::vhdl::AnalysisExemption>) {
-            return value >= semantic::vhdl::AnalysisExemption::none
-                && value <= semantic::vhdl::AnalysisExemption::generic_type;
+        } else if constexpr (std::same_as<T, semantic::vhdl::NameEntity>) {
+            return value >= semantic::vhdl::NameEntity::none
+                && value <= semantic::vhdl::NameEntity::last;
         } else if constexpr (std::same_as<T, semantic::vhdl::AnchoredSlot>) {
             return value >= semantic::vhdl::AnchoredSlot::expression_resolved_declaration
                 && value <= semantic::vhdl::AnchoredSlot::last;
@@ -696,7 +696,7 @@ namespace codec_detail {
                 && value <= support::VhdlStandardPackageForm::projection;
         } else if constexpr (std::same_as<T, semantic::vhdl::AnchorSpace>) {
             return value >= semantic::vhdl::AnchorSpace::declarations
-                && value <= semantic::vhdl::AnchorSpace::types;
+                && value <= semantic::vhdl::AnchorSpace::scopes;
         } else if constexpr (std::same_as<T, semantic::vhdl::UnitKind>) {
             return value >= semantic::vhdl::UnitKind::entity
                 && value <= semantic::vhdl::UnitKind::psl_verification_unit;
@@ -708,7 +708,7 @@ namespace codec_detail {
                 && value <= semantic::vhdl::ObjectClass::file;
         } else if constexpr (std::same_as<T, semantic::vhdl::DeclarationForm>) {
             return value >= semantic::vhdl::DeclarationForm::type
-                && value <= semantic::vhdl::DeclarationForm::generate_parameter;
+                && value <= semantic::vhdl::DeclarationForm::package_body;
         } else if constexpr (std::same_as<T, semantic::vhdl::TypeForm>) {
             return value >= semantic::vhdl::TypeForm::unresolved
                 && value <= semantic::vhdl::TypeForm::alias;
@@ -748,7 +748,7 @@ namespace codec_detail {
             return value == semantic::vhdl::PslUnknownPolicy::false_value;
         } else if constexpr (std::same_as<T, semantic::vhdl::AssociationKind>) {
             return value >= semantic::vhdl::AssociationKind::expression
-                && value <= semantic::vhdl::AssociationKind::default_box;
+                && value <= semantic::vhdl::AssociationKind::implied;
         } else if constexpr (std::same_as<T, semantic::vhdl::BindingKind>) {
             return value >= semantic::vhdl::BindingKind::entity
                 && value <= semantic::vhdl::BindingKind::open;
@@ -779,7 +779,10 @@ namespace codec_detail {
             return value <= semantic::vhdl::Interpretation::last;
         } else if constexpr (
             std::same_as<T, semantic::vhdl::TypeIdentity::Kind>) {
-            return value <= semantic::vhdl::TypeIdentity::Kind::universal_real;
+            return value <= semantic::vhdl::TypeIdentity::Kind::last;
+        } else if constexpr (
+            std::same_as<T, support::VhdlReflectionMember>) {
+            return value <= support::VhdlReflectionMember::last;
         } else if constexpr (
             std::same_as<T, support::StandardDeclaration>) {
             return static_cast<std::size_t>(value)
@@ -1101,7 +1104,7 @@ namespace codec_detail {
                 && value <= fsim::runtime::SystemVerilogVpiValueCategory::Event;
         } else if constexpr (std::same_as<T, fsim::semantic::DeclarationKind>) {
             return value >= fsim::semantic::DeclarationKind::type
-                && value <= fsim::semantic::DeclarationKind::mode_view;
+                && value <= fsim::semantic::DeclarationKind::package;
         } else if constexpr (std::same_as<T, fsim::semantic::design::BoundaryKind>) {
             return value >= fsim::semantic::design::BoundaryKind::language_conversion
                 && value <= fsim::semantic::design::BoundaryKind::systemc_process;

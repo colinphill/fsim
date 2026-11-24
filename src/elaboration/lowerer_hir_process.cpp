@@ -2999,7 +2999,10 @@ bool Lowerer::initialize_hir_declarations(
                 initial = resize_register(
                     *initial, binding->width, binding->signed_value);
             }
-            if (binding->domain == frontend::ValueDomain::Integer
+            // An integer or two-state enumeration (positions) subtype.
+            if ((binding->domain == frontend::ValueDomain::Integer
+                    || binding->domain == frontend::ValueDomain::Bit2
+                    || binding->domain == frontend::ValueDomain::Boolean)
                 && binding->integer_range) {
                 process_.operations.emplace_back(IntegerCheck {
                     *initial,
@@ -3008,6 +3011,10 @@ bool Lowerer::initialize_hir_declarations(
                     std::max(binding->integer_range->left,
                         binding->integer_range->right),
                 });
+            }
+            if (binding->logic9_range && register_width(*initial) == 1U
+                && register_domain(*initial) == frontend::ValueDomain::Logic9) {
+                emit_hir_vhdl_logic9_check(*initial, *binding->logic9_range);
             }
             process_.operations.emplace_back(
                 CopyRegister { destination, *initial });
@@ -3585,12 +3592,11 @@ std::optional<Process> Lowerer::lower_hir_process(
             auto sensitivity_expression = sensitivity.expression;
             if ((!sensitivity_expression || !sensitivity_expression->valid())
                 && !sensitivity.signal.empty()) {
-                semantic::vhdl::Name name;
-                name.spelling = sensitivity.signal;
-                name.canonical = support::ascii_lower(sensitivity.signal);
-                const auto alias = hir_resolver()
-                    .resolve_vhdl(name, input.scope)
-                    .unique();
+                // The entry's simple name as name analysis resolved it
+                // (10.2, 11.3).
+                const auto alias = sensitivity.name && sensitivity.name->analyzed
+                    ? sensitivity.name->selected
+                    : std::nullopt;
                 const auto declaration = alias
                     ? specialized_hir_unit_->find_declaration(*alias)
                     : std::nullopt;
@@ -4121,9 +4127,23 @@ std::optional<Process> Lowerer::lower_hir_concurrent_statement(
     if (source->vhdl != nullptr) {
         description.vhdl_guarded_assignment
             = source->vhdl->guarded_assignment;
-        description.vhdl_guard = source->vhdl->guard
-            ? source->vhdl->guard
-            : enclosing_vhdl_guard;
+        // The guard of a guarded assignment (11.6): the enclosing guarded
+        // block's condition, which its implicit GUARD signal carries
+        // (11.2), else the statement's implied name GUARD as analysis
+        // resolved it; an implied GUARD analysis found no signal for is
+        // none (FSIM-ELAB-VHDLGUARD-001 below).
+        description.vhdl_guard = enclosing_vhdl_guard;
+        if (!description.vhdl_guard && source->vhdl->guard) {
+            const auto guard
+                = specialized_hir_unit_->find_expression(*source->vhdl->guard);
+            const bool unresolved_implied = source->vhdl->guarded_assignment
+                && guard && guard->vhdl != nullptr
+                && guard->vhdl->referenced_name
+                && !guard->vhdl->referenced_name->analyzed;
+            if (!unresolved_implied) {
+                description.vhdl_guard = source->vhdl->guard;
+            }
+        }
         description.vhdl_disconnection_delay
             = source->vhdl->disconnection_delay;
     }
@@ -5330,7 +5350,9 @@ bool Lowerer::lower_hir_output_actual_write(
                 : binding->signed_value);
     }
     if (!selected && !member_selection
-        && binding->domain == frontend::ValueDomain::Integer
+        && (binding->domain == frontend::ValueDomain::Integer
+            || binding->domain == frontend::ValueDomain::Bit2
+            || binding->domain == frontend::ValueDomain::Boolean)
         && binding->integer_range) {
         process_.operations.emplace_back(IntegerCheck {
             source,
@@ -5339,6 +5361,11 @@ bool Lowerer::lower_hir_output_actual_write(
             std::max(binding->integer_range->left,
                 binding->integer_range->right),
         });
+    }
+    if (!selected && !member_selection && binding->logic9_range
+        && register_width(source) == 1U
+        && register_domain(source) == frontend::ValueDomain::Logic9) {
+        emit_hir_vhdl_logic9_check(source, *binding->logic9_range);
     }
     if (constant_selection) {
         process_.operations.emplace_back(WriteUpdateSlice {
@@ -5577,9 +5604,6 @@ void Lowerer::reset_hir_process_state()
     pending_hir_callables_.clear();
     active_hir_callable_.reset();
     hir_generic_binding_frames_.clear();
-    if (base_generic_binding_frame_) {
-        hir_generic_binding_frames_.push_back(*base_generic_binding_frame_);
-    }
     string_locals_.clear();
     debug_local_names_.clear();
     debug_local_occurrences_.clear();
@@ -6523,7 +6547,9 @@ std::optional<Process> Lowerer::lower_hir_process_body_once(
         }
         if (signal.integer_range
             && (signal.source_domain == frontend::ValueDomain::Integer
-                || (signal.source_domain == frontend::ValueDomain::Bit2
+                || ((signal.source_domain == frontend::ValueDomain::Bit2
+                        || signal.source_domain
+                            == frontend::ValueDomain::Boolean)
                     && signal.enumeration_range))) {
             process_.operations.emplace_back(IntegerCheck {
                 *value,
@@ -6532,6 +6558,15 @@ std::optional<Process> Lowerer::lower_hir_process_body_once(
                 std::max(signal.integer_range->left,
                     signal.integer_range->right),
             });
+        }
+        // A nine-value formal of a narrower subtype (X01, ...): its positions.
+        if (signal.source_domain == frontend::ValueDomain::Logic9
+            && signal.enumeration_range && signal.width == 1U
+            && register_domain(*value) == frontend::ValueDomain::Logic9) {
+            emit_hir_vhdl_logic9_check(*value,
+                frontend::IntegerRange { signal.enumeration_range->left,
+                    signal.enumeration_range->right,
+                    signal.enumeration_range->descending });
         }
         if (description.input_actual_program) {
             const auto output = allocate_register(
@@ -6865,9 +6900,7 @@ std::optional<Process> Lowerer::lower_hir_process_body_once(
                 const auto actual = specialized_hir_unit_->find_expression(
                     association.value);
                 if (actual && actual->vhdl != nullptr
-                    && actual->vhdl->kind
-                        == semantic::vhdl::ExpressionKind::name
-                    && same_hir_identifier(actual->vhdl->text, "open", true)) {
+                    && semantic::vhdl::open_actual(*actual->vhdl)) {
                     continue;
                 }
                 const auto place = part_place(association);
@@ -6895,38 +6928,12 @@ std::optional<Process> Lowerer::lower_hir_process_body_once(
             return std::nullopt;
         }
     } else if (description.vhdl_guarded_assignment) {
-        // Without a guard expression, a guarded assignment is controlled by
-        // a visible signal named GUARD (IEEE 1076-2008 11.6).
+        // A guarded assignment is controlled by the signal GUARD (IEEE
+        // 1076-2019 11.6): the enclosing guarded block's guard, or the
+        // statement's implied name GUARD as analysis resolved it (an
+        // explicitly declared signal GUARD); none is looked up by its
+        // spelling (gate BD2 K3).
         std::optional<SignalId> guard_signal;
-        if (!description.vhdl_guard && !description.statements.empty()) {
-            const auto statement = specialized_hir_unit_->find_statement(
-                description.statements.front());
-            if (statement && statement->vhdl != nullptr) {
-                semantic::vhdl::Name reference;
-                reference.spelling = "guard";
-                reference.canonical = "guard";
-                const semantic::CompiledDeclarationPredicate signal_object
-                    = [](const semantic::CompiledDeclarationView& candidate) {
-                          return candidate.vhdl != nullptr
-                              && (candidate.vhdl->form
-                                      == semantic::vhdl::DeclarationForm::signal
-                                  || candidate.vhdl->form
-                                      == semantic::vhdl::DeclarationForm::port);
-                      };
-                const auto declaration
-                    = hir_resolver()
-                          .resolve_vhdl(
-                              reference, statement->vhdl->scope, signal_object)
-                          .unique();
-                const auto binding = declaration
-                    ? hir_runtime_binding(
-                          *declaration, hir_process_scope_, false)
-                    : std::nullopt;
-                if (binding && binding->signal && binding->width == 1U) {
-                    guard_signal = binding->signal;
-                }
-            }
-        }
         if (!description.vhdl_guard && !guard_signal) {
             report(
                 "FSIM-ELAB-VHDLGUARD-001",

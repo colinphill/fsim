@@ -205,34 +205,14 @@ Gathered gather(const CompiledDesign& design, const Region& region,
 }
 
 /// Whether region `outer` is `inner` or encloses it (12.1).
-bool encloses(const Regions& regions, const ScopeId outer, ScopeId inner)
+bool encloses(const Regions& regions, const ScopeId outer, const ScopeId inner)
 {
-    for (std::size_t steps = 0; steps < max_region_depth; ++steps) {
-        if (inner == outer) {
-            return true;
-        }
-        const auto* const region = regions.find(inner);
-        if (region == nullptr || !region->enclosing) {
-            return false;
-        }
-        inner = *region->enclosing;
-    }
-    return false;
+    return regions.encloses(outer, inner);
 }
 
 /// A potentially visible entity (12.4): a declaration or a primary unit,
 /// with the clause that makes it so.
 struct Potential;
-
-// Whether `region` is the region of a compiler-projected package, whose
-// members have no declarations (Region::undeclared; BD2).
-[[nodiscard]] bool projected_region(const Regions& regions, const Region& region)
-{
-    const auto unit = regions.design().find_unit(region.unit);
-    return unit && unit->vhdl != nullptr
-        && unit->vhdl->standard_package_form
-            == support::VhdlStandardPackageForm::projection;
-}
 
 struct Potential {
     const vhdl::Declaration* declaration { };
@@ -252,9 +232,16 @@ struct Potential {
     bool standard_package { };
     /// Another compiler-served package of STD itself (`use STD.REFLECTION;`).
     support::SymbolId served_package;
+    /// An entity of the compiler-served STD.REFLECTION (declaration null,
+    /// unit invalid; 2019 16.12), of the package `served_unit`.
+    std::optional<ServedEntry> served;
+    support::SymbolId served_unit;
 
     [[nodiscard]] bool overloadable_entity() const noexcept
     {
+        if (served) {
+            return served->overloadable();
+        }
         if (implicit) {
             return true;
         }
@@ -269,6 +256,10 @@ struct Potential {
 
     [[nodiscard]] bool same(const Potential& other) const noexcept
     {
+        if (served || other.served) {
+            return served && other.served && served->member == other.served->member
+                && served->implicit == other.served->implicit;
+        }
         if (implicit || other.implicit) {
             return implicit && other.implicit && declaration == other.declaration;
         }
@@ -451,20 +442,37 @@ void expand_use(const Regions& regions, const UseClause& clause,
         entry.clause = clause.source;
         out.push_back(entry);
     };
-    // The declarations of a compiler-served package of STD (16.6).
-    const auto served_entries = [&](const support::SymbolId package) {
-        const auto* const members = from == nullptr ? nullptr
-            : regions.served_members(support::vhdl_symbol("std"), package, *from);
-        if (members == nullptr) {
+    // The entities of a compiler-served package of STD (2019 16.12) named
+    // `designator`; `type`: only those a use clause naming that type of
+    // the package makes visible (12.4: the type, the operations it
+    // implicitly declares and its literals), else all.
+    const auto served_entries = [&](const support::SymbolId package,
+                                    const std::optional<support::SymbolId> type) {
+        if (from == nullptr) {
             return;
         }
-        for (const auto& [symbol, overloadable] : *members) {
-            if (symbol == designator) {
-                Potential entry;
-                entry.clause = clause.source;
-                entry.undeclared = overloadable;
-                out.push_back(entry);
+        const auto std_library = support::vhdl_symbol("std");
+        auto named_type = support::VhdlReflectionMember::none;
+        if (type) {
+            for (const auto& entry :
+                regions.served_declarations(std_library, package, *type, *from)) {
+                if (!entry.implicit) {
+                    named_type = support::vhdl_reflection_base_type(entry.member);
+                }
             }
+        }
+        for (const auto& found :
+            regions.served_declarations(std_library, package, designator, *from)) {
+            if (type && !(designator == *type)
+                && (named_type == support::VhdlReflectionMember::none
+                    || found.type != named_type)) {
+                continue;
+            }
+            Potential entry;
+            entry.clause = clause.source;
+            entry.served = found;
+            entry.served_unit = package;
+            out.push_back(entry);
         }
     };
     const auto standard_entries = [&]() {
@@ -495,7 +503,7 @@ void expand_use(const Regions& regions, const UseClause& clause,
         return;
     }
     case UseClause::Kind::all_of_library: {
-        const auto units = regions.primary_units(clause.library, designator);
+        const auto units = regions.primary_units(clause.library, designator, from);
         for (const auto unit : units) {
             unit_entry(unit);
         }
@@ -511,7 +519,7 @@ void expand_use(const Regions& regions, const UseClause& clause,
         return;
     }
     case UseClause::Kind::unit_name:
-        for (const auto unit : regions.primary_units(clause.library, designator)) {
+        for (const auto unit : regions.primary_units(clause.library, designator, from)) {
             if (unit == clause.unit) {
                 unit_entry(unit);
             }
@@ -534,12 +542,10 @@ void expand_use(const Regions& regions, const UseClause& clause,
         }
         return;
     case UseClause::Kind::served_all:
+        served_entries(clause.served, std::nullopt);
+        return;
     case UseClause::Kind::served_member:
-        if (clause.kind == UseClause::Kind::served_member
-            && !(clause.member == designator)) {
-            return;
-        }
-        served_entries(clause.served);
+        served_entries(clause.served, clause.member);
         return;
     case UseClause::Kind::served_name:
         if (designator == clause.served) {
@@ -580,12 +586,13 @@ void expand_use(const Regions& regions, const UseClause& clause,
             standard_entries();
             return;
         case Denotation::Kind::served_package:
-            served_entries(prefix.served);
+            served_entries(prefix.served,
+                all ? std::nullopt : std::optional<support::SymbolId> { last });
             return;
         case Denotation::Kind::library:
             if (all) {
                 for (const auto unit :
-                    regions.primary_units(prefix.library, designator)) {
+                    regions.primary_units(prefix.library, designator, from)) {
                     unit_entry(unit);
                 }
             }
@@ -608,76 +615,166 @@ void collect(const Regions& regions, const support::SymbolId designator,
     std::vector<const vhdl::Declaration*> direct;
     std::vector<const vhdl::Declaration*> direct_implicit;
     bool direct_undeclared = false;
+    // The non-overloadable entity without a declaration that ended the walk.
+    bool hidden_by_undeclared = false;
     std::vector<const Region*> chain;
     bool hidden_by_non_overloadable = false;
 
-    // 12.3: directly visible declarations, innermost region first.
-    ScopeId current = scope;
-    for (std::size_t steps = 0; steps < max_region_depth; ++steps) {
-        const auto* const region = regions.find(current);
-        if (region == nullptr) {
-            break;
-        }
-        chain.push_back(region);
-        // 12.3: within its own region a declaration is visible only after
-        // its end; in an enclosing region the whole region is read. A loop
-        // parameter's region declares it before the loop's statements
-        // (10.10), wherever its HIR span ends.
-        const auto* const named = design.find_scope(current);
-        const bool own = steps == 0U
-            && !(named != nullptr && named->role == ScopeRole::loop_parameters);
-        const auto gathered = gather(design, *region, designator,
-            [&](const vhdl::Declaration& declaration) {
-                return !own || in_force(declared_from(regions, declaration), at);
-            });
-        if (gathered.non_overloadable) {
-            // A non-overloadable declaration hides every outer homograph;
-            // an inner overloadable one hides it (it is their homograph).
-            if (direct.empty()) {
-                direct.push_back(gathered.declarations.front());
+    const auto* const use_scope = design.find_scope(scope);
+    // 3.4.2, 12.3: in a block configuration of a configuration declaration,
+    // a declaration whose scope includes the end of the declarative part of
+    // the block it configures (the innermost one) is visible as there:
+    // that block's regions are walked first, whole (another unit's), then
+    // the configuration's own.
+    const UnitId configuration = use_scope != nullptr ? use_scope->unit : UnitId { };
+    const auto* const configured = use_scope != nullptr
+        ? regions.configured_block(configuration, at)
+        : nullptr;
+    // A use clause written in a block configuration: in force only within
+    // the block configurations around `at` (its scope ends with the block
+    // configuration's `end for`, 12.2).
+    const auto in_block_configuration = [&](const TextPoint& point) {
+        return configured != nullptr && regions.configured_block(configuration, point) != nullptr;
+    };
+    const auto within_configured = [&](const TextPoint& point) {
+        for (const auto* block = configured; block != nullptr;
+             block = regions.configured_parent(configuration, *block)) {
+            if (point.ordered && block->begin.file == point.file
+                && block->begin.offset <= point.offset && point.offset < block->end.offset) {
+                return true;
             }
-            hidden_by_non_overloadable = true;
-            break;
         }
-        for (const auto* type : implicit_in(design, *region, designator,
-                 [&](const vhdl::Declaration& declaration) {
-                     return !own
-                         || in_force(declared_from(regions, declaration), at);
-                 })) {
-            direct_implicit.push_back(type);
-        }
-        if (const auto found = region->undeclared.find(designator.index());
-            found != region->undeclared.end()) {
-            if (!found->second) {
-                // A non-overloadable entity without a declaration (a
-                // generate parameter, GUARD, a label): like a declaration.
-                if (direct.empty() && direct_implicit.empty()
-                    && !direct_undeclared) {
-                    direct_undeclared = true;
-                }
-                hidden_by_non_overloadable = true;
-                for (const auto* declaration : gathered.declarations) {
-                    direct.push_back(declaration);
-                }
+        return false;
+    };
+
+    // 12.3: directly visible declarations, innermost region first.
+    const auto walk = [&](const ScopeId start, const bool extended) {
+        ScopeId current = start;
+        std::optional<ScopeId> previous;
+        for (std::size_t steps = 0; steps < max_region_depth; ++steps) {
+            const auto* const region = regions.find(current);
+            if (region == nullptr) {
                 break;
             }
-            direct_undeclared = true;
-        }
-        const auto inner_count = direct.size();
-        for (const auto* declaration : gathered.declarations) {
-            const bool hidden = std::any_of(direct.begin(),
-                direct.begin() + static_cast<std::ptrdiff_t>(inner_count),
-                [&](const vhdl::Declaration* inner) {
-                    return homographs(design, *inner, *declaration);
+            chain.push_back(region);
+            // 12.2, 12.3: inside one design unit the scope of a declaration is
+            // textual (from the declaration to the end of its region), so a
+            // declaration of this or of an enclosing region of the same unit is
+            // visible only after its end, also from a nested region (a
+            // subprogram body before a later declaration). The regions of
+            // another unit (an entity's for its architecture, a package's for
+            // its body, 12.2 a) f) g) i)) are read whole. A loop parameter's
+            // region declares it before the loop's statements (10.10), wherever
+            // its HIR span ends.
+            const auto* const named = design.find_scope(current);
+            const bool own = !extended
+                && !(named != nullptr && named->role == ScopeRole::loop_parameters)
+                && (steps == 0U
+                    || (named != nullptr && use_scope != nullptr
+                        && named->unit == use_scope->unit));
+            // The declaration whose own region holds the use (a subprogram
+            // body around a recursive call, a protected type or local package
+            // around its members) is visible there: its specification, which
+            // acts as its declaration (12.2), or its reserved word `is` (12.3)
+            // lies before that region.
+            const auto gathered = gather(design, *region, designator,
+                [&](const vhdl::Declaration& declaration) {
+                    return !own || in_force(declared_from(regions, declaration), at)
+                        || (previous && declaration.nested_scope == previous);
                 });
-            if (!hidden) {
-                direct.push_back(declaration);
+            if (gathered.non_overloadable) {
+                // A non-overloadable declaration hides every outer homograph;
+                // an inner overloadable one hides it (it is their homograph).
+                if (direct.empty()) {
+                    direct.push_back(gathered.declarations.front());
+                }
+                hidden_by_non_overloadable = true;
+                break;
+            }
+            for (const auto* type : implicit_in(design, *region, designator,
+                     [&](const vhdl::Declaration& declaration) {
+                         return !own
+                             || in_force(declared_from(regions, declaration), at);
+                     })) {
+                direct_implicit.push_back(type);
+            }
+            if (const auto found = region->undeclared.find(designator.index());
+                found != region->undeclared.end()) {
+                if (!found->second) {
+                    // A non-overloadable entity without a declaration (a
+                    // generate parameter, GUARD, a label): like a declaration.
+                    if (direct.empty() && direct_implicit.empty()
+                        && !direct_undeclared) {
+                        direct_undeclared = true;
+                        hidden_by_undeclared = true;
+                    }
+                    hidden_by_non_overloadable = true;
+                    for (const auto* declaration : gathered.declarations) {
+                        direct.push_back(declaration);
+                    }
+                    break;
+                }
+                direct_undeclared = true;
+            }
+            const auto inner_count = direct.size();
+            for (const auto* declaration : gathered.declarations) {
+                const bool hidden = std::any_of(direct.begin(),
+                    direct.begin() + static_cast<std::ptrdiff_t>(inner_count),
+                    [&](const vhdl::Declaration* inner) {
+                        return homographs(design, *inner, *declaration);
+                    });
+                if (!hidden) {
+                    direct.push_back(declaration);
+                }
+            }
+            if (!region->enclosing) {
+                break;
+            }
+            previous = current;
+            current = *region->enclosing;
+        }
+    };
+    if (configured != nullptr) {
+        walk(configured->block, true);
+        // 3.4.2: a declaration of the configured block that is a homograph
+        // of one a use clause in the block configuration makes potentially
+        // directly visible is not directly visible there.
+        std::vector<Potential> configuration_hits;
+        if (const auto* const own = regions.find(scope)) {
+            for (const auto& clause : own->uses) {
+                if (in_force(clause.after, at) && within_configured(clause.after)) {
+                    expand_use(regions, clause, designator, regions.unit_of(scope),
+                        configuration_hits);
+                }
             }
         }
-        if (!region->enclosing) {
-            break;
+        if (!configuration_hits.empty()) {
+            const bool non_overloadable_hit = std::ranges::any_of(configuration_hits,
+                [](const Potential& hit) { return !hit.overloadable_entity(); });
+            std::erase_if(direct, [&](const vhdl::Declaration* declaration) {
+                return std::ranges::any_of(configuration_hits, [&](const Potential& hit) {
+                    return hit.declaration != nullptr && !hit.implicit
+                        ? homographs(design, *declaration, *hit.declaration)
+                        : !hit.overloadable_entity() || !overloadable(*declaration);
+                });
+            });
+            if (non_overloadable_hit) {
+                direct_implicit.clear();
+            }
+            if (hidden_by_undeclared) {
+                direct_undeclared = false;
+                hidden_by_undeclared = false;
+            }
+            hidden_by_non_overloadable = hidden_by_undeclared
+                || std::ranges::any_of(direct, [](const vhdl::Declaration* declaration) {
+                       return !overloadable(*declaration);
+                   });
         }
-        current = *region->enclosing;
+        if (!hidden_by_non_overloadable) {
+            walk(scope, false);
+        }
+    } else {
+        walk(scope, false);
     }
 
     // 12.4: potentially visible declarations; a directly visible homograph
@@ -688,7 +785,9 @@ void collect(const Regions& regions, const support::SymbolId designator,
         const auto* const from = regions.unit_of(scope);
         for (const auto* region : chain) {
             for (const auto& clause : region->uses) {
-                if (in_force(clause.after, at)) {
+                if (in_force(clause.after, at)
+                    && (!in_block_configuration(clause.after)
+                        || within_configured(clause.after))) {
                     expand_use(regions, clause, designator, from, hits);
                 }
             }
@@ -698,8 +797,8 @@ void collect(const Regions& regions, const support::SymbolId designator,
         for (const auto& hit : hits) {
             // A directly visible declaration hides a potentially visible
             // homograph (12.4). An overloadable entity without a
-            // vhdl::Declaration (a STANDARD or implicit operation, a member
-            // of a projected package) is hidden only by a homograph of the
+            // vhdl::Declaration (a STANDARD or implicit operation) is
+            // hidden only by a homograph of the
             // same profile, which 12.5 decides.
             const bool hidden = hit.declaration != nullptr && !hit.implicit
                 ? std::any_of(direct.begin(), direct.end(),
@@ -744,14 +843,12 @@ void collect(const Regions& regions, const support::SymbolId designator,
     }
     resolution.undeclared = direct_undeclared;
     for (const auto& entry : potential) {
-        if (entry.undeclared) {
+        if (entry.served) {
+            (entry.served->implicit ? resolution.served_implicit : resolution.served)
+                .push_back(entry.served->member);
+            resolution.served_unit = entry.served_unit;
+        } else if (entry.undeclared) {
             resolution.undeclared = true;
-            if (entry.region) {
-                if (const auto* owner = regions.find(*entry.region);
-                    owner != nullptr && projected_region(regions, *owner)) {
-                    resolution.undeclared_projected = true;
-                }
-            }
         } else if (entry.standard_package) {
             resolution.standard_package = true;
         } else if (entry.served_package.valid()) {
@@ -769,7 +866,8 @@ void collect(const Regions& regions, const support::SymbolId designator,
     resolution.status = resolution.candidates.empty() && resolution.units.empty()
             && resolution.standard.empty() && resolution.implicit.empty()
             && !resolution.undeclared && !resolution.standard_package
-            && !resolution.served_package.valid()
+            && !resolution.served_package.valid() && resolution.served.empty()
+            && resolution.served_implicit.empty()
         ? Visibility::not_found
         : Visibility::found;
 }
@@ -806,7 +904,8 @@ Denotation classify(const Regions& regions,
                 return result;
             }
             if (declaration.form == vhdl::DeclarationForm::package_instance
-                || declaration.form == vhdl::DeclarationForm::generic_package) {
+                || declaration.form == vhdl::DeclarationForm::generic_package
+                || declaration.form == vhdl::DeclarationForm::package_declaration) {
                 package_scope = owner->nested_scope;
             }
         }
@@ -864,7 +963,7 @@ Resolution Lookup::member(const Denotation& prefix,
                 library = regions_.library_of(*unit);
             }
         }
-        const auto units = regions_.primary_units(library, designator);
+        const auto units = regions_.primary_units(library, designator, regions_.unit_of(from));
         if (units.empty() && regions_.standard_served()
             && library == support::vhdl_symbol("std")
             && designator == support::vhdl_symbol("standard")) {
@@ -874,8 +973,7 @@ Resolution Lookup::member(const Denotation& prefix,
             return resolution;
         }
         if (const auto* const unit = regions_.unit_of(from); units.empty()
-            && unit != nullptr
-            && regions_.served_members(library, designator, *unit) != nullptr) {
+            && unit != nullptr && regions_.served_package(library, designator, *unit)) {
             // A compiler-served package of STD (STD.REFLECTION, 16.6).
             resolution.served_package = designator;
             resolution.status = Visibility::found;
@@ -883,6 +981,8 @@ Resolution Lookup::member(const Denotation& prefix,
         }
         if (units.empty() && regions_.available_primary(library, designator)) {
             resolution.available_unit = true;
+            resolution.available_library = library;
+            resolution.available_name = designator;
             resolution.status = Visibility::found;
             return resolution;
         }
@@ -915,8 +1015,6 @@ Resolution Lookup::member(const Denotation& prefix,
                 resolution.implicit.push_back(type->id);
             }
             resolution.undeclared = region->undeclared.contains(designator.index());
-            resolution.undeclared_projected
-                = resolution.undeclared && projected_region(regions_, *region);
         }
         resolution.status = resolution.candidates.empty()
                 && resolution.implicit.empty() && !resolution.undeclared
@@ -937,14 +1035,19 @@ Resolution Lookup::member(const Denotation& prefix,
         return resolution;
     }
     case Denotation::Kind::served_package: {
+        // 8.3: a declaration of the package, or an operation one of its
+        // types implicitly declares (2019 16.12).
         const auto* const unit = regions_.unit_of(from);
-        const auto* const members = unit == nullptr ? nullptr
-            : regions_.served_members(prefix.library, prefix.served, *unit);
-        if (members != nullptr
-            && std::ranges::any_of(*members, [&](const auto& member) {
-                   return member.first == designator;
-               })) {
-            resolution.undeclared = true;
+        if (unit == nullptr) {
+            return resolution;
+        }
+        for (const auto& entry :
+            regions_.served_declarations(prefix.library, prefix.served, designator, *unit)) {
+            (entry.implicit ? resolution.served_implicit : resolution.served)
+                .push_back(entry.member);
+        }
+        if (!resolution.served.empty() || !resolution.served_implicit.empty()) {
+            resolution.served_unit = prefix.served;
             resolution.status = Visibility::found;
         }
         return resolution;
@@ -1025,7 +1128,8 @@ Denotation Lookup::denote(const support::SymbolId designator,
     // declared operation or an entity without a declaration: selected by
     // type.
     if (!resolution.standard.empty() || !resolution.implicit.empty()
-        || resolution.undeclared) {
+        || resolution.undeclared || !resolution.served.empty()
+        || !resolution.served_implicit.empty()) {
         Denotation result;
         result.kind = Denotation::Kind::object;
         return result;
@@ -1077,7 +1181,8 @@ Denotation Lookup::denote(const Resolution& resolution) const
         return result;
     }
     if (!resolution.standard.empty() || !resolution.implicit.empty()
-        || resolution.undeclared) {
+        || resolution.undeclared || !resolution.served.empty()
+        || !resolution.served_implicit.empty()) {
         // A STANDARD type, function or literal, an implicitly declared
         // operation or an entity without a declaration: what follows is
         // selected by type (8.3).
@@ -1086,6 +1191,78 @@ Denotation Lookup::denote(const Resolution& resolution) const
         return result;
     }
     return { };
+}
+
+namespace {
+
+/// Whether `region` of `unit` declares a formal generic (4.7: a package
+/// with a generic clause is an uninstantiated package; a generic clause has
+/// at least one interface element, 6.5.6.1).
+[[nodiscard]] bool declares_formal_generic(const CompiledDesign& design, const UnitId unit,
+    const ScopeId region)
+{
+    const auto* const items = design.vhdl_unit_items(unit);
+    if (items == nullptr) {
+        return false;
+    }
+    for (const auto position : items->declarations) {
+        const auto& declaration = design.vhdl_hir.declarations()[position];
+        if (declaration.scope != region) {
+            continue;
+        }
+        switch (declaration.form) {
+        case vhdl::DeclarationForm::generic_constant:
+        case vhdl::DeclarationForm::generic_type:
+        case vhdl::DeclarationForm::generic_function:
+        case vhdl::DeclarationForm::generic_procedure:
+        case vhdl::DeclarationForm::generic_package:
+            return true;
+        default:
+            break;
+        }
+    }
+    return false;
+}
+
+} // namespace
+
+std::optional<Lookup::TemplateRegion> Lookup::template_region(
+    const Denotation& denotation) const
+{
+    if (denotation.kind == Denotation::Kind::unit) {
+        // A primary package unit with a generic clause (4.7); not an
+        // entity, a package body, a package instantiation (4.9) or a
+        // package without generics.
+        const auto scope = regions_.unit_scope(denotation.unit);
+        const auto* const unit = scope ? regions_.unit_of(*scope) : nullptr;
+        if (unit == nullptr || unit->kind != vhdl::UnitKind::package
+            || !unit->primary_name.empty() || unit->package_instance
+            || !declares_formal_generic(regions_.design(), denotation.unit, *scope)) {
+            return std::nullopt;
+        }
+        return TemplateRegion { denotation.unit, *scope, std::nullopt };
+    }
+    if (denotation.kind != Denotation::Kind::region || !denotation.scope
+        || !denotation.declaration) {
+        return std::nullopt;
+    }
+    const auto view = regions_.design().find_declaration(*denotation.declaration);
+    if (!view || view->vhdl == nullptr
+        || view->vhdl->form != vhdl::DeclarationForm::package_declaration
+        || view->vhdl->nested_scope != denotation.scope) {
+        return std::nullopt;
+    }
+    const auto& scopes = regions_.design().semantics.scopes();
+    if (denotation.scope->value() >= scopes.size()) {
+        return std::nullopt;
+    }
+    const auto owner = scopes[denotation.scope->value()].unit;
+    // A package declared as a declarative item is an uninstantiated
+    // package when it has a generic clause (4.7).
+    if (!declares_formal_generic(regions_.design(), owner, *denotation.scope)) {
+        return std::nullopt;
+    }
+    return TemplateRegion { owner, *denotation.scope, denotation.declaration };
 }
 
 Denotation Lookup::template_of(const vhdl::Declaration& declaration) const
@@ -1101,22 +1278,26 @@ Denotation Lookup::template_of(const vhdl::Declaration& declaration) const
     struct Leave {
         ~Leave() { --depth; }
     } leave;
-    const auto parts = support::split_vhdl_selected_name(
-        declaration.package->template_name.text());
+    return denote_name(declaration.package->template_name, declaration.scope,
+        regions_.end(declaration.source));
+}
+
+Denotation Lookup::denote_name(const vhdl::Name& name, const ScopeId scope,
+    const TextPoint& at) const
+{
+    const auto parts = support::split_vhdl_selected_name(name.text());
     if (parts.empty()) {
         return { };
     }
-    const auto at = regions_.end(declaration.source);
     Resolution resolution;
     auto denotation = denote(support::vhdl_symbol(parts.front()),
-        declaration.scope, at, resolution);
+        scope, at, resolution);
     for (std::size_t index = 1U; index < parts.size(); ++index) {
         if (denotation.kind == Denotation::Kind::none
             || denotation.kind == Denotation::Kind::object) {
             return { };
         }
-        resolution = member(
-            denotation, support::vhdl_symbol(parts[index]), declaration.scope);
+        resolution = member(denotation, support::vhdl_symbol(parts[index]), scope);
         denotation = denote(resolution);
     }
     return denotation;

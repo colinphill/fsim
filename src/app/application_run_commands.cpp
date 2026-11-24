@@ -701,12 +701,23 @@ int run_built_project(
                   << " members=0 processes=" << design_process_count
                   << " host=" << design_process_count << '\n';
     }
-    Simulation simulation(
-        std::move(built),
-        config.run.max_deltas,
-        engine,
-        foreign ? SystemVerilogVpiRuntimeUpdates::enabled
-                    : SystemVerilogVpiRuntimeUpdates::omitted);
+    // Engine v4 computes the design's initial effective values while it
+    // builds its kernel (IEEE 1076-2008 14.7.5.2): a check failing there is
+    // a run-time error, as it is on the interpreter, which computes them in
+    // the run.
+    std::optional<Simulation> constructed;
+    try {
+        constructed.emplace(
+            std::move(built),
+            config.run.max_deltas,
+            engine,
+            foreign ? SystemVerilogVpiRuntimeUpdates::enabled
+                        : SystemVerilogVpiRuntimeUpdates::omitted);
+    } catch (const runtime::simir::InterpreterError& error) {
+        diagnostics.error("FSIM-RUN-0001", error.what());
+        return 1;
+    }
+    Simulation& simulation = *constructed;
     simulation.set_foreign_probes(foreign && config.run.foreign_probes);
     // $reset, vpi_control(vpiReset) and vhpi_control(vhpiReset) rebuild the
     // time-zero state from the design artifact (IEEE 1800-2023 D.8, 38.4;

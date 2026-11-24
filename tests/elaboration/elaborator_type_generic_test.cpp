@@ -62,9 +62,11 @@ begin
   output_value <= nested_value;
 end architecture;
 
+-- An index constraint applies only to an array type (5.3.2.2): the
+-- generic type is of the array class (VHDL-2019 6.5.3).
 entity constrained_copy is
   generic (
-    type Vector_T;
+    type Vector_T is array (natural range <>) of bit;
     Width : positive := 4
   );
   port (
@@ -81,6 +83,7 @@ end architecture;
 entity typed_copy_top is
 end entity;
 
+use work.Type_Pkg;
 architecture rtl of typed_copy_top is
   subtype Word_T is bit_vector(3 downto 0);
   type Packet_T is record
@@ -164,7 +167,8 @@ begin
     );
 end architecture;
 )",
-        fsim::frontend::Language::Vhdl2008);
+        fsim::frontend::Language::Vhdl2008,
+        fsim::frontend::VhdlStandard::Vhdl2019);
     assert(parsed.ok());
     const auto elaborated = compile_and_elaborate(
         parsed.design,
@@ -421,6 +425,7 @@ entity constrained_actual_top is
   generic (Width : positive := 4);
 end entity;
 
+use work.Constrained_Type_Pkg;
 architecture rtl of constrained_actual_top is
   type State_T is (Idle, Run);
   subtype Reverse_State_T is State_T range Run downto Idle;
@@ -662,26 +667,10 @@ architecture rtl of required_type is
 begin
 end architecture;
 
-entity constrained_type is
-  generic (type Data_T);
-  port (input_value : in Data_T(3 downto 0));
-end entity;
-architecture rtl of constrained_type is
-begin
-end architecture;
-
 entity value_only is
   generic (Count : integer);
 end entity;
 architecture rtl of value_only is
-begin
-end architecture;
-
-entity unconstrained_object is
-  generic (type Data_T);
-  port (input_value : in Data_T);
-end entity;
-architecture rtl of unconstrained_object is
 begin
 end architecture;
 
@@ -696,15 +685,9 @@ architecture rtl of invalid_type_top is
 begin
   missing: entity work.required_type(rtl)
     port map ();
-  unknown: entity work.required_type(rtl)
-    generic map (Missing_T)
-    port map ();
   value_actual: entity work.required_type(rtl)
     generic map (4)
     port map ();
-  wrong_base: entity work.constrained_type(rtl)
-    generic map (bit)
-    port map (input_value => scalar_value);
   wrong_value_kind: entity work.value_only(rtl)
     generic map (integer range 1 to 3)
     port map ();
@@ -720,9 +703,6 @@ begin
   outside_enumeration: entity work.required_type(rtl)
     generic map (Small_State_T range Idle to Stop)
     port map ();
-  unconstrained_vector: entity work.unconstrained_object(rtl)
-    generic map (bit_vector)
-    port map (input_value => scalar_value);
 end architecture;
 )",
         fsim::frontend::Language::Vhdl2008);
@@ -733,13 +713,101 @@ end architecture;
     assert(!rejected.ok());
     assert(has_diagnostic(rejected, "FSIM-ELAB-GENTYPE-001"));
     assert(has_diagnostic(rejected, "FSIM-ELAB-GENTYPE-002"));
-    assert(has_diagnostic(rejected, "FSIM-ELAB-GENTYPE-003"));
     assert(has_diagnostic(rejected, "FSIM-ELAB-GENTYPE-005"));
-    assert(has_diagnostic(rejected, "FSIM-ELAB-VHSUBTYPE-003"));
     assert(has_diagnostic(rejected, "FSIM-ELAB-VHSUBTYPE-004"));
     assert(has_diagnostic(rejected, "FSIM-ELAB-VHSUBTYPE-002"));
     assert(has_diagnostic(rejected, "FSIM-ELAB-VHENUMRANGE-003"));
-    assert(has_diagnostic(rejected, "FSIM-ELAB-VHARRAY-005"));
+
+    // An index constraint applies only to an array type (5.3.2.2, 6.3): on
+    // an unclassified generic type (6.5.3) the analysis rejects it.
+    const auto constrained_unclassified = fsim::frontend::parse_text(
+        "invalid-interface-type-generics.vhd",
+        R"(
+entity constrained_type is
+  generic (type Data_T);
+  port (input_value : in Data_T(3 downto 0));
+end entity;
+architecture rtl of constrained_type is
+begin
+end architecture;
+
+entity constrained_type_top is
+end entity;
+architecture rtl of constrained_type_top is
+  signal scalar_value : bit;
+begin
+  wrong_base: entity work.constrained_type(rtl)
+    generic map (bit)
+    port map (input_value => scalar_value);
+end architecture;
+)",
+        fsim::frontend::Language::Vhdl2008);
+    assert(constrained_unclassified.ok());
+    const auto rejected_constrained = compile_and_elaborate(
+        constrained_unclassified.design,
+        "vhdl:work.constrained_type_top(rtl)");
+    assert(!rejected_constrained.ok());
+    assert(has_diagnostic(rejected_constrained, "FSIM-VHDL-TYPE-001"));
+
+    // In the instance the port has the generic type's actual, BIT_VECTOR
+    // (6.5.3, 6.5.7.2): a BIT actual is not of its type (12.5).
+    const auto unconstrained_object = fsim::frontend::parse_text(
+        "invalid-interface-type-generics.vhd",
+        R"(
+entity unconstrained_object is
+  generic (type Data_T);
+  port (input_value : in Data_T);
+end entity;
+architecture rtl of unconstrained_object is
+begin
+end architecture;
+
+entity unconstrained_object_top is
+end entity;
+architecture rtl of unconstrained_object_top is
+  signal scalar_value : bit;
+begin
+  unconstrained_vector: entity work.unconstrained_object(rtl)
+    generic map (bit_vector)
+    port map (input_value => scalar_value);
+end architecture;
+)",
+        fsim::frontend::Language::Vhdl2008);
+    assert(unconstrained_object.ok());
+    const auto rejected_unconstrained = compile_and_elaborate(
+        unconstrained_object.design,
+        "vhdl:work.unconstrained_object_top(rtl)");
+    assert(!rejected_unconstrained.ok());
+    assert(has_diagnostic(rejected_unconstrained, "FSIM-VHDL-TYPE-001"));
+
+    // An actual naming a type that is not visible is rejected by the name
+    // analysis (IEEE 1076-2019 12.3, 12.4) before elaboration.
+    const auto unknown_type = fsim::frontend::parse_text(
+        "invalid-interface-type-generics.vhd",
+        R"(
+entity required_type is
+  generic (type Data_T);
+end entity;
+architecture rtl of required_type is
+begin
+end architecture;
+
+entity unknown_type_top is
+end entity;
+architecture rtl of unknown_type_top is
+begin
+  unknown: entity work.required_type(rtl)
+    generic map (Missing_T)
+    port map ();
+end architecture;
+)",
+        fsim::frontend::Language::Vhdl2008);
+    assert(unknown_type.ok());
+    const auto rejected_unknown = compile_and_elaborate(
+        unknown_type.design,
+        "vhdl:work.unknown_type_top(rtl)");
+    assert(!rejected_unknown.ok());
+    assert(has_diagnostic(rejected_unknown, "FSIM-VHDL-NAME-001"));
 
     auto cross_language_design = invalid.design;
     const auto systemverilog_host = fsim::frontend::parse_text(
@@ -816,7 +884,7 @@ end architecture;
         negative.design,
         "vhdl:work.numeric_bit_subtype_shadow_negative(rtl)");
     assert(!rejected.ok());
-    assert(has_diagnostic(rejected, "FSIM-ELAB-VHSUBTYPE-003"));
+    assert(has_diagnostic(rejected, "FSIM-VHDL-TYPE-001"));
 
     const auto ambiguous = fsim::frontend::parse_text(
         "numeric-bit-subtype-ambiguous-import-negative.vhd",
@@ -844,7 +912,7 @@ end architecture;
     // UNSIGNED from both numeric packages is not directly visible (IEEE
     // 1076-2019 12.4).
     assert(has_diagnostic(
-        rejected_ambiguous, "FSIM-ELAB-VHTYPE-006"));
+        rejected_ambiguous, "FSIM-VHDL-NAME-002"));
 }
 
 } // namespace fsim::tests::elaboration

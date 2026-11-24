@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "application_vhdl_hir_internal.hpp"
+#include "fsim/semantic/vhdl_standard_declaration.hpp"
 
 namespace fsim::app::application_detail {
 
@@ -115,6 +116,12 @@ namespace fsim::app::application_detail {
             ? support::StandardDeclaration::real
             : support::StandardDeclaration::integer;
         representation.analyzed = true;
+        // The row's provided type is known here; no pass derives it from a
+        // written name (gate BD2 K3).
+        if (const auto provided
+            = semantic::provided_type_of(representation.standard)) {
+            output.subtype->provided_type = *provided;
+        }
         output.subtype->written_type_mark = std::move(representation);
     }
     const auto type_id = ensure_type(
@@ -127,6 +134,20 @@ namespace fsim::app::application_detail {
         output.source,
         output.origin);
     output.declared_type = type_id;
+    // A full type declaration's own subtype denotes the type it declares
+    // (6.2, 6.3): the front end gives it this declaration's identity, which
+    // only a type registered before it (not one declared in a nested
+    // region, such as a process) let the builder bind. Bind it here, so no
+    // reader looks the identity up by spelling (gate BD2 K3).
+    if (!subtype_form && !input.vhdl_scalar_type
+        && !output.subtype->type_mark.target.valid()
+        && !output.subtype->written_type_mark
+        && output.subtype->builtin_type == vh::BuiltinTypeIdentity::none
+        && !declared_subtype.vhdl_type_declaration.empty()
+        && output.subtype->type_mark.spelling
+            == declared_subtype.vhdl_type_declaration) {
+        output.subtype->type_mark.target = type_id;
+    }
 
     vh::TypeDefinition definition;
     definition.id = type_id;

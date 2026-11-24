@@ -47,7 +47,8 @@ void VhdlHirBuilder::add_design(const frontend::ParsedDesign& parsed)
             add_unit(unit, semantic::UnitId::from_index(static_cast<std::uint32_t>(index)));
         }
     }
-    compose_vhdl_mode_views(hir_);
+    // The mode views are composed after name analysis, on the names it
+    // stores (compose_vhdl_mode_views; gate BD2 K3).
     link_deferred_package_constants(parsed);
     rebuild_overload_sets();
     mark_foreign_subprograms();
@@ -104,10 +105,6 @@ void VhdlHirBuilder::add_design(const frontend::ParsedDesign& parsed)
             *output.subtype,
             output.source,
             output.origin);
-        // BD2 E1 R2: the generic type declarations by the model type they
-        // declare (read by the 'subtype projection).
-        lookups_.generic_types_by_declared_type[output.declared_type->value()]
-            .push_back(id);
     } else if (input.kind == frontend::ParameterKind::Value) {
         output.declared_value = ensure_value(
             input.name,
@@ -185,7 +182,51 @@ void VhdlHirBuilder::add_design(const frontend::ParsedDesign& parsed)
         profile.generic_map_box = input.package_profile->generic_map_box;
         declaration(id).package = std::move(profile);
     }
+    // The anonymous parts of a classified generic type are interface types
+    // of the generic clause's region (6.5.3).
+    if (input.kind == frontend::ParameterKind::Type && declaration(id).subtype
+        && !declaration(id).subtype->unspecified_components.empty()) {
+        auto subtype = *declaration(id).subtype;
+        add_interface_type_parts(subtype, input.type, scope, declaration(id).origin);
+        declaration(id).subtype = std::move(subtype);
+    }
     return id;
+}
+
+void VhdlHirBuilder::add_interface_type_parts(vh::SubtypeIndication& owner,
+    const frontend::Type& written, const semantic::ScopeId scope,
+    const semantic::OriginId parent)
+{
+    if (!written.vhdl_unspecified
+        || written.vhdl_unspecified->component_types.size()
+            != owner.unspecified_components.size()) {
+        return;
+    }
+    for (std::size_t index = 0U; index < owner.unspecified_components.size(); ++index) {
+        auto& part = owner.unspecified_components[index];
+        const auto& written_part = written.vhdl_unspecified->component_types[index];
+        if (part.unspecified_class == vh::UnspecifiedTypeClass::none
+            || !written_part.vhdl_unspecified) {
+            continue; // a named part: its written type mark
+        }
+        add_interface_type_parts(part, written_part, scope, parent);
+        // No name: not visible (12.3); the part's mark selects it. Its span
+        // is the part's own text (`type is private`).
+        const auto part_id = add_declaration_record(scope,
+            vh::DeclarationForm::interface_type_part,
+            semantic::DeclarationKind::type, std::string { },
+            written_part.vhdl_unspecified->span, parent);
+        const auto part_type = model_.add_type(scope,
+            semantic::TypeKind::declaration, std::string { }, part.type_mark,
+            declaration(part_id).source, declaration(part_id).origin);
+        declaration(part_id).subtype = part;
+        declaration(part_id).declared_type = part_type;
+        vh::Name mark;
+        mark.selected = part_id;
+        mark.analyzed = true;
+        part.written_type_mark = std::move(mark);
+        part.type_mark.target = part_type;
+    }
 }
 
 [[nodiscard]] semantic::DeclarationId VhdlHirBuilder::add_generate_parameter(
@@ -217,6 +258,14 @@ void VhdlHirBuilder::add_design(const frontend::ParsedDesign& parsed)
     output.object_class = vh::ObjectClass::constant;
     vh::SubtypeIndication subtype;
     subtype.type_mark = type_reference(integer_type, declared_span, scope);
+    // A range the typing leaves undecided (not discrete: 11.8 makes it an
+    // error at elaboration) keeps STANDARD INTEGER as a stored STANDARD row,
+    // no written name, as a loop parameter's does (10.10).
+    vh::Name integer_mark;
+    integer_mark.standard = support::StandardDeclaration::integer;
+    integer_mark.analyzed = true;
+    subtype.written_type_mark = std::move(integer_mark);
+    subtype.provided_type = vh::ProvidedType::integer;
     subtype.domain = vh::ValueDomain::integer;
     subtype.signed_value = true;
     // No model value: the parameter has no storage; each elaborated
@@ -583,6 +632,35 @@ void VhdlHirBuilder::add_design(const frontend::ParsedDesign& parsed)
     return id;
 }
 
+[[nodiscard]] semantic::DeclarationId VhdlHirBuilder::add_local_package(
+    const frontend::DesignUnit& input,
+    const semantic::ScopeId scope,
+    const semantic::OriginId parent)
+{
+    // A package declaration or body that is a declarative item (IEEE
+    // 1076-2019 4.7, 4.8, 11.2): a declaration of this region, its generic
+    // clause and declarations in a nested region of its own (12.1).
+    const bool body = !input.primary_name.empty();
+    const auto id = add_declaration_record(
+        scope,
+        body ? vh::DeclarationForm::package_body
+             : vh::DeclarationForm::package_declaration,
+        semantic::DeclarationKind::package,
+        input.name,
+        input.span,
+        parent);
+    const auto declaration_span = declaration(id).source;
+    const auto declaration_origin = declaration(id).origin;
+    const auto package_scope = nested_scope(
+        scope, input.name, declaration_span, declaration_origin);
+    std::vector<semantic::DeclarationId> children;
+    queue_unit_declarations(input, package_scope, declaration_origin, children);
+    auto& output = declaration(id);
+    output.nested_scope = package_scope;
+    output.children = std::move(children);
+    return id;
+}
+
 [[nodiscard]] semantic::DeclarationId VhdlHirBuilder::add_attribute(
     const frontend::VhdlAttributeDeclaration& input,
     const semantic::ScopeId scope,
@@ -769,9 +847,9 @@ void VhdlHirBuilder::add_design(const frontend::ParsedDesign& parsed)
     // `f(s) => d` parses as the individual-association group of a formal
     // `f`, the same as `p(3 downto 2) => a(3 downto 2)` (IEEE 1076-2019
     // 6.5.7.1): whether `f` converts the entity port `s` is known once the
-    // linked design has the entity. The call `f(s)` the conversion lowers is
-    // built with the group, one per element whose choice is a simple name;
-    // the linker's binding-map resolution marks the association.
+    // entity is. The call `f(s)` the conversion lowers is built with the
+    // group, one per element whose choice is a simple name; name analysis
+    // marks the association.
     for (std::size_t index = 0;
          index < input.port_map.size() && index < output.port_map.size();
          ++index) {
@@ -941,6 +1019,7 @@ void VhdlHirBuilder::queue_body_declarations(
         &VhdlHirBuilder::add_component);
     queue(input.vhdl_attributes, 13, &VhdlHirBuilder::add_attribute);
     queue(input.vhdl_groups, 14, &VhdlHirBuilder::add_group);
+    queue(input.vhdl_local_packages, 15, &VhdlHirBuilder::add_local_package);
     std::stable_sort(pending.begin(), pending.end(), [](const auto& left, const auto& right) {
         return std::tuple {
             left.physical_source, left.offset, left.category, left.index
@@ -1403,8 +1482,6 @@ void VhdlHirBuilder::add_unit(
         input.vhdl_predefined_environment.attributes};
     output.standard_package_revision = input.standard_package_revision;
     output.standard_package_form = input.standard_package_form;
-    output.package_instance_expansion = input.vhdl_package_instance_expansion;
-    output.package_instance_template = input.vhdl_package_instance_template;
     output.standard_package_declarations
         = input.standard_package_declarations;
     output.standard_package_operator_profiles
@@ -1519,6 +1596,20 @@ void VhdlHirBuilder::add_unit(
         }
         output.psl_directives.push_back(std::move(converted));
     }
+    if (input.vhdl_package_instance) {
+        // A design-unit package instantiation (4.9): the profile of a local
+        // instance (add_package_instance); the unit's scope holds the copy
+        // semantic analysis makes.
+        vh::PackageProfile profile;
+        profile.template_name = name(
+            input.vhdl_package_instance->template_name,
+            input.vhdl_package_instance->span, output.scope);
+        profile.generic_map = associations(
+            input.vhdl_package_instance->generic_map, output.scope,
+            output.origin);
+        profile.generic_map_box = input.vhdl_package_instance->generic_map_box;
+        output.package_instance = std::move(profile);
+    }
     add_unit_declarations(input, output);
     add_disconnection_specifications(
         input.vhdl_disconnections,
@@ -1554,6 +1645,16 @@ void VhdlHirBuilder::add_unit_declarations(
     const frontend::DesignUnit& input,
     vh::Unit& output)
 {
+    queue_unit_declarations(
+        input, output.scope, output.origin, output.declarations);
+}
+
+void VhdlHirBuilder::queue_unit_declarations(
+    const frontend::DesignUnit& input,
+    const semantic::ScopeId scope,
+    const semantic::OriginId parent,
+    std::vector<semantic::DeclarationId>& declarations)
+{
     std::vector<Pending> pending;
     const auto queue = [&]<typename Range, typename Builder>(
                            const Range& range,
@@ -1566,8 +1667,7 @@ void VhdlHirBuilder::add_unit_declarations(
                 category,
                 index,
                 [&, item_ptr = &item, builder] {
-                    return (this->*builder)(
-                        *item_ptr, output.scope, output.origin);
+                    return (this->*builder)(*item_ptr, scope, parent);
                 } });
         }
     };
@@ -1602,6 +1702,7 @@ void VhdlHirBuilder::add_unit_declarations(
         &VhdlHirBuilder::add_component);
     queue(input.vhdl_attributes, 14, &VhdlHirBuilder::add_attribute);
     queue(input.vhdl_groups, 15, &VhdlHirBuilder::add_group);
+    queue(input.vhdl_local_packages, 16, &VhdlHirBuilder::add_local_package);
     std::stable_sort(pending.begin(), pending.end(), [](const auto& left, const auto& right) {
         return std::tuple {
             left.physical_source, left.offset, left.category, left.index
@@ -1614,7 +1715,7 @@ void VhdlHirBuilder::add_unit_declarations(
           };
     });
     for (auto& declaration_builder : pending) {
-        output.declarations.push_back(declaration_builder.build());
+        declarations.push_back(declaration_builder.build());
     }
 }
 
@@ -1809,6 +1910,11 @@ void VhdlHirBuilder::rebuild_overload_sets()
         std::vector<semantic::DeclarationId>>
         groups;
     for (const auto& declaration : hir_.declarations()) {
+        // An unnamed declaration (an anonymous interface type part, 6.5.3)
+        // has no designator: it is in no overload set (12.3).
+        if (declaration.name.empty()) {
+            continue;
+        }
         groups[{ declaration.scope,
                    support::canonical_vhdl_spelling(declaration.name) }]
             .push_back(declaration.id);

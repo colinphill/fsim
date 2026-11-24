@@ -1127,10 +1127,26 @@ end architecture;
         compile_and_elaborate(
             unsafe_integer_alias.design,
             "vhdl:work.unsafe_integer_alias(rtl)");
-    assert(!rejected_integer_alias.ok());
-    assert(has_diagnostic(
+    // A port whose subtype is narrower than its actual's is checked at run
+    // time, never rejected at elaboration (IEEE 1076-2008 14.7.3; owner
+    // 11-23): SOURCE starts at INTEGER'LEFT, outside POSITIVE, so the
+    // formal's effective value fails its check at initialization.
+    assert(rejected_integer_alias.ok());
+    assert(!has_diagnostic(
         rejected_integer_alias,
         "FSIM-ELAB-BIND-051"));
+    {
+        bool range_failure = false;
+        try {
+            auto checked = rejected_integer_alias.design->create_interpreter();
+            static_cast<void>(checked->run());
+        } catch (const fsim::runtime::simir::InterpreterError& error) {
+            range_failure = std::string_view { error.what() }.find(
+                                "subtype range check failed")
+                != std::string_view::npos;
+        }
+        assert(range_failure);
+    }
 
     const auto struct_boundary_sv =
         fsim::frontend::parse_text(

@@ -113,77 +113,6 @@ namespace {
         return enabled;
     }
 
-    // Rank syntactically simple actuals before expression trees. This only
-    // changes the order of existing applicability checks; it does not decide
-    // whether an actual matches its formal.
-    bool hir_vhdl_simple_actual_for_matching(
-        const semantic::SpecializedHirUnit& unit,
-        const semantic::ExpressionId actual_id)
-    {
-        const auto actual = unit.find_expression(actual_id);
-        if (!actual || actual->vhdl == nullptr) {
-            return false;
-        }
-        const auto& source = *actual->vhdl;
-        using Kind = semantic::vhdl::ExpressionKind;
-        if (source.kind == Kind::boolean_literal
-            || source.kind == Kind::integer_literal
-            || source.kind == Kind::logic_literal
-            || source.kind == Kind::real_literal
-            || source.kind == Kind::string_literal) {
-            return true;
-        }
-        if (source.kind != Kind::name || !source.operands.empty()
-            || !source.referenced_name
-            || !source.referenced_name->selected
-            || source.text.find_first_of(".:'") != std::string::npos
-            || source.referenced_name->spelling.find_first_of(".:")
-                != std::string::npos) {
-            return false;
-        }
-        const auto declaration = unit.find_declaration(
-            *source.referenced_name->selected);
-        if (!declaration || declaration->vhdl == nullptr) {
-            return false;
-        }
-        using Form = semantic::vhdl::DeclarationForm;
-        switch (declaration->vhdl->form) {
-        case Form::port:
-        case Form::signal:
-        case Form::constant:
-        case Form::variable:
-            return true;
-        default:
-            return false;
-        }
-    }
-
-    std::vector<std::size_t> hir_vhdl_actual_match_order(
-        const semantic::SpecializedHirUnit& unit,
-        const std::vector<semantic::ExpressionId>& actuals)
-    {
-        std::vector<std::uint8_t> cheap_actuals;
-        cheap_actuals.reserve(actuals.size());
-        for (const auto actual : actuals) {
-            cheap_actuals.push_back(
-                hir_vhdl_simple_actual_for_matching(unit, actual) ? 1U : 0U);
-        }
-
-        std::vector<std::size_t> order;
-        order.reserve(actuals.size());
-        for (std::size_t index { }; index < actuals.size(); ++index) {
-            if (cheap_actuals[index] != 0U) {
-                order.push_back(index);
-            }
-        }
-        for (std::size_t index { }; index < actuals.size(); ++index) {
-            if (cheap_actuals[index] == 0U) {
-                order.push_back(index);
-            }
-        }
-        return order;
-    }
-
     bool add_effective_subtype_cache_bytes(
         std::size_t& bytes,
         const std::size_t additional,
@@ -270,21 +199,15 @@ namespace {
                 limit)
             || !add_effective_subtype_cache_sequence(
                 bytes,
-                subtype.unspecified_component_classes.size(),
-                sizeof(semantic::vhdl::UnspecifiedTypeClass),
-                limit)
-            || !add_effective_subtype_cache_sequence(
-                bytes,
-                subtype.unspecified_component_type_marks.size(),
-                sizeof(std::string),
+                subtype.unspecified_components.size(),
+                sizeof(semantic::vhdl::SubtypeIndication),
                 limit)
             || !add_effective_subtype_cache_string(
                 bytes, subtype.unspecified_inference_identity, limit)) {
             return false;
         }
-        for (const auto& type_mark : subtype.unspecified_component_type_marks) {
-            if (!add_effective_subtype_cache_string(
-                    bytes, type_mark, limit)) {
+        for (const auto& component : subtype.unspecified_components) {
+            if (!add_effective_subtype_cache_vhdl_type(bytes, component, limit)) {
                 return false;
             }
         }
@@ -14073,31 +13996,6 @@ std::optional<semantic::ExpressionId> Lowerer::hir_generic_actual(
             return binding->expression;
         }
     }
-    // A generic of a package made visible through a generic package
-    // formal (`use p.all`) is the generic of the package instance that is
-    // that formal's actual (IEEE 1076-2008 6.5.7.2, 4.9).
-    if (expression && expression->vhdl != nullptr
-        && expression->vhdl->referenced_name) {
-        const auto formal = specialized_hir_unit_->find_declaration(*selected);
-        if (formal && formal->vhdl != nullptr
-            && semantic::vhdl::is_generic_formal(formal->vhdl->form)) {
-            const auto members = hir_resolver().resolve_vhdl_package_members(
-                *expression->vhdl->referenced_name, expression->vhdl->scope);
-            for (const auto& member : members.candidates) {
-                if (member.member != *selected || !member.package_instance) {
-                    continue;
-                }
-                const auto binding = std::ranges::find(
-                    member.generic_bindings, *selected,
-                    &HirGenericBinding::formal);
-                if (binding != member.generic_bindings.end()
-                    && binding->expression
-                    && *binding->expression != expression_id) {
-                    return binding->expression;
-                }
-            }
-        }
-    }
     const auto& actuals
         = specialized_hir_unit_->specialization().actual_identities;
     const auto actual = std::ranges::find(
@@ -14213,8 +14111,7 @@ Lowerer::hir_vhdl_type_actual(
     const auto resolver = hir_resolver();
     const auto& text = expression->vhdl->text;
     const auto scope = expression->vhdl->scope;
-    // The name's stored analysis result (12.3, 12.4); the spelling lookup
-    // serves only non-analyzed units.
+    // The name's stored analysis result (12.3, 12.4).
     // A subtype node (an allocator's subtype indication, 9.3.7) keeps its
     // mark as qualified_type_mark, as analysis resolved it.
     const auto& mark_name
@@ -14224,7 +14121,7 @@ Lowerer::hir_vhdl_type_actual(
     const auto stored_identity = mark_name
         ? resolver.stored_vhdl_type_identity(*mark_name, scope)
         : std::nullopt;
-    if (!stored_identity && resolver.vhdl_scope_analyzed(scope)) {
+    if (!stored_identity) {
         // A node without a Name (an external name's path, 8.7) names no
         // type.
         if (!mark_name) {
@@ -14253,7 +14150,7 @@ Lowerer::hir_vhdl_type_actual(
     }
     const auto identity = stored_identity
         ? *stored_identity
-        : resolver.resolve_vhdl_type_identity(text, scope);
+        : semantic::CompiledVhdlTypeIdentityResolution { };
     semantic::vhdl::SubtypeIndication result;
     result.type_mark.source = expression->vhdl->source;
     // The mark is the name as analyzed: its STANDARD row (16.3).
@@ -14318,14 +14215,6 @@ Lowerer::hir_vhdl_type_actual(
     case Scalar::none:
         break;
     }
-    if (identity.status == semantic::CompiledResolutionStatus::not_found
-        && resolver.resolve_vhdl_intrinsic_enumeration(text, scope)
-            == support::VhdlIntrinsicEnumeration::std_ulogic) {
-        result.type_mark.spelling = lowercase_vhdl_simple_name(text);
-        result.domain = semantic::vhdl::ValueDomain::logic9;
-        result.executable_width = 1U;
-        return result;
-    }
     return std::nullopt;
 }
 
@@ -14339,20 +14228,15 @@ Lowerer::lookup_hir_effective_vhdl_subtype(
         if (specialized_hir_unit_ == nullptr) {
             return std::optional<semantic::vhdl::SubtypeIndication> { };
         }
-        auto scoped_subtype = subtype;
         const auto resolver = hir_resolver();
-        if (!scoped_subtype.type_mark.target.valid()
-            && !scoped_subtype.type_mark.spelling.empty()
-            && !scoped_subtype.type_mark.builtin_declaration) {
-            if (const auto named_type = resolver.resolve_vhdl_named_type(
-                    scoped_subtype.type_mark.spelling, hir_process_scope_)) {
-                // Restoring the visible nominal type lets the resolver derive
-                // the array element domain and any constrained packed width.
-                scoped_subtype.type_mark.target = *named_type;
-            }
-        }
-        return resolver.effective_vhdl_subtype(
-            scoped_subtype, hir_process_scope_);
+        // No type mark is looked up by its spelling (gate BD2 K3). Without a
+        // target a stored mark denotes a STANDARD type, which has no model
+        // type (16.3; stored_vhdl_type_identity): a STANDARD mark, or the
+        // INTEGER storage placeholder of a loop or generate parameter, whose
+        // written mark is the parameter's type (10.10, 11.8) while the
+        // parameter's runtime binding is sized from the placeholder, so the
+        // written mark's type is not bound here either.
+        return resolver.effective_vhdl_subtype(subtype, hir_process_scope_);
     };
     if (hir_effective_vhdl_subtype_cache_depth_ == 0U) {
         fresh = resolve();
@@ -14703,7 +14587,6 @@ void Lowerer::clear_hir_vhdl_query_caches() const noexcept
     hir_vhdl_expression_subtype_cache_.clear();
     hir_vhdl_expression_subtype_cache_entries_ = 0U;
     hir_vhdl_width_cache_.clear();
-    hir_vhdl_instance_member_frames_cache_.clear();
     hir_vhdl_shape_cache_.clear();
     hir_vhdl_array_selection_cache_.clear();
     clear_hir_binding_frame_snapshots();
@@ -14732,7 +14615,6 @@ void Lowerer::clear_hir_effective_vhdl_subtype_cache() const noexcept
 void Lowerer::clear_hir_expression_resolution_cache() const noexcept
 {
     hir_expression_resolution_cache_.clear();
-    hir_vhdl_simple_name_fallback_cache_.clear();
     hir_expression_resolution_cache_entries_ = 0U;
     hir_expression_resolution_cache_bytes_ = 0U;
     hir_expression_resolution_cache_hits_ = 0U;
@@ -14830,45 +14712,12 @@ void Lowerer::clear_hir_vhdl_subtype_name_cache() const noexcept
 }
 
 std::vector<semantic::DeclarationId>
-Lowerer::hir_vhdl_package_member_candidates(
-    const semantic::vhdl::Name& name,
-    const semantic::ScopeId use_scope) const
-{
-    std::vector<semantic::DeclarationId> result;
-    if (specialized_hir_unit_ == nullptr) {
-        return result;
-    }
-    const auto resolution = hir_resolver()
-                                .resolve_vhdl_package_members(
-                                    name, use_scope);
-    result.reserve(resolution.candidates.size());
-    for (const auto& candidate : resolution.candidates) {
-        result.push_back(candidate.member);
-    }
-    std::ranges::sort(result);
-    const auto duplicate = std::ranges::unique(result);
-    result.erase(duplicate.begin(), duplicate.end());
-    return result;
-}
-
-std::vector<semantic::DeclarationId>
 Lowerer::hir_vhdl_callable_candidates(
     const semantic::vhdl::Name& name,
     const semantic::ScopeId use_scope) const
 {
     if (specialized_hir_unit_ == nullptr) {
         return vhdl_callable_candidates(name);
-    }
-    // Inside a generic unit elaborated with generic actuals the actuals'
-    // operations are candidates too (IEEE 1076-2019 5.8.3, 6.5.3), which
-    // the analysis of the uninstantiated unit did not store: the name is
-    // looked up in the instance (BD2 V4 re-analyzes instances).
-    if (name.analyzed && !hir_generic_binding_frames_.empty()) {
-        auto instance_name = name;
-        instance_name.analyzed = false;
-        return hir_resolver()
-            .resolve_vhdl_callable_candidates(instance_name, use_scope)
-            .candidates;
     }
     return hir_resolver()
         .resolve_vhdl_callable_candidates(name, use_scope)
@@ -14891,12 +14740,6 @@ Lowerer::hir_vhdl_callable_resolutions(
         return hir_resolver().resolve_vhdl_callables(name, use_scope)
             .candidates;
     }
-    // Under generic actuals the instance's candidates (see
-    // hir_vhdl_callable_candidates).
-    auto instance_name = name;
-    if (!hir_generic_binding_frames_.empty()) {
-        instance_name.analyzed = false;
-    }
     if (const auto found = hir_vhdl_callable_cache_.find(key);
         found != hir_vhdl_callable_cache_.end()) {
         for (const auto& entry : found->second) {
@@ -14908,7 +14751,7 @@ Lowerer::hir_vhdl_callable_resolutions(
     }
     const auto fallback_calls = hir_boundary_fallback_calls_;
     auto candidates = hir_resolver()
-        .resolve_vhdl_callables(instance_name, use_scope)
+        .resolve_vhdl_callables(name, use_scope)
         .candidates;
     constexpr std::size_t maximum_entries { 1U << 16U };
     if (hir_boundary_fallback_calls_ != fallback_calls
@@ -16375,7 +16218,9 @@ Lowerer::hir_vhdl_shaped_formal_profile(
 bool Lowerer::hir_vhdl_actual_lengths_fit(
     const semantic::DeclarationId callable,
     const std::span<const semantic::ExpressionId> actuals,
-    const semantic::ScopeId process_scope) const
+    const semantic::ScopeId process_scope,
+    const std::span<const std::optional<semantic::DeclarationId>>
+        conversions) const
 {
     const auto declaration = specialized_hir_unit_ != nullptr
         ? specialized_hir_unit_->find_declaration(callable)
@@ -16387,6 +16232,11 @@ bool Lowerer::hir_vhdl_actual_lengths_fit(
     const auto& formals = declaration->vhdl->callable->formals;
     for (std::size_t index = 0;
          index < formals.size() && index < actuals.size(); ++index) {
+        // The actual of a formal with a conversion (6.5.7.1) has the
+        // conversion's type, not the formal's.
+        if (index < conversions.size() && conversions[index]) {
+            continue;
+        }
         const auto formal = specialized_hir_unit_->find_declaration(
             formals[index]);
         if (!formal || formal->vhdl == nullptr || !formal->vhdl->subtype) {
@@ -16547,11 +16397,7 @@ Lowerer::bind_hir_function_actuals(
             = vhdl ? specialized_hir_unit_->find_expression(operands[index])
                    : std::nullopt;
             actual && actual->vhdl != nullptr
-            && actual->vhdl->kind == semantic::vhdl::ExpressionKind::name
-            && same_hir_identifier(actual->vhdl->text, "open", true)
-            && !(actual->vhdl->referenced_name
-                && (actual->vhdl->referenced_name->selected
-                    || !actual->vhdl->referenced_name->overloads.empty()))) {
+            && semantic::vhdl::open_actual(*actual->vhdl)) {
             opened[formal_index] = true;
             continue;
         }
@@ -17865,8 +17711,13 @@ Lowerer::hir_vhdl_function_result_proof(
             if (subtype.type_mark.spelling.empty()) {
                 return std::nullopt;
             }
-            return resolver.resolve_vhdl_named_type(
-                subtype.type_mark.spelling, declaration->vhdl->scope);
+            // The mark as analysis stored it (gate BD2 K3): a STANDARD row
+            // (16.3) has no model type.
+            if (const auto stored = resolver.stored_vhdl_type_identity(
+                    subtype, declaration->vhdl->scope)) {
+                return stored->type;
+            }
+            return std::nullopt;
         };
         const auto return_array_declaration
             = specialized_hir_unit_->find_declaration(
@@ -17875,235 +17726,113 @@ Lowerer::hir_vhdl_function_result_proof(
                 && return_array_declaration->vhdl != nullptr
             ? return_array_declaration->vhdl->scope
             : semantic::ScopeId { };
-        const auto scope_unit = [&](const semantic::ScopeId scope)
-            -> const semantic::vhdl::Unit* {
-            if (!scope.valid()) {
-                return nullptr;
-            }
-            return specialized_hir_unit_->design().vhdl_scope_unit(scope);
-        };
-        const auto has_predefined_standard_context = [&](
-            const semantic::ScopeId scope,
-            const std::string_view type_name) {
-            const auto* unit = scope_unit(scope);
-            if (unit == nullptr) {
-                return false;
-            }
-            const auto& environment = unit->predefined_environment;
-            const auto expected_identity
-                = std::string { "ieee-1076-standard:" } + unit->standard
-                + ":fsim-v3";
-            const auto includes = [](const auto& values,
-                                      const std::string_view expected) {
-                return std::ranges::any_of(values, [&](const auto& value) {
-                    return equal_ignoring_ascii_case(value, expected);
-                });
+        // A declaration of STD.STANDARD (16.3) is identified by the row
+        // analysis stored on the mark (gate BD2 K3): STANDARD has no model
+        // type, so a declared type denotes it only through a chain of
+        // unconstrained subtypes whose last mark stores the row.
+        struct StandardRow {
+            semantic::CompiledVhdlStandardScalarIdentity scalar {
+                semantic::CompiledVhdlStandardScalarIdentity::none
             };
-            return environment.identity == expected_identity
-                && includes(environment.implicit_libraries, "std")
-                && includes(environment.implicit_libraries, "work")
-                && includes(environment.implicit_packages,
-                    "std.standard.all")
-                && includes(environment.declarations, type_name);
+            semantic::CompiledVhdlStandardScalarSubtype subtype {
+                semantic::CompiledVhdlStandardScalarSubtype::none
+            };
+            semantic::vhdl::BuiltinTypeIdentity builtin {
+                semantic::vhdl::BuiltinTypeIdentity::none
+            };
         };
-        const auto is_standard_type_declaration = [&](
-            const semantic::DeclarationId id,
-            const std::string_view type_name) {
-            const auto candidate
-                = specialized_hir_unit_->find_declaration(id);
-            const auto expected_form = equal_ignoring_ascii_case(
-                    type_name, "integer")
-                ? semantic::vhdl::DeclarationForm::type
-                : semantic::vhdl::DeclarationForm::subtype;
-            if (!candidate || candidate->vhdl == nullptr
-                || candidate->vhdl->form != expected_form
-                || !equal_ignoring_ascii_case(
-                    candidate->vhdl->name, type_name)) {
+        using ScalarRow = semantic::CompiledVhdlStandardScalarIdentity;
+        using SubtypeRow = semantic::CompiledVhdlStandardScalarSubtype;
+        constexpr StandardRow integer_row { ScalarRow::integer, SubtypeRow::none };
+        constexpr StandardRow natural_row {
+            ScalarRow::integer, SubtypeRow::natural
+        };
+        constexpr StandardRow positive_row {
+            ScalarRow::integer, SubtypeRow::positive
+        };
+        constexpr StandardRow bit_vector_row {
+            ScalarRow::none, SubtypeRow::none,
+            semantic::vhdl::BuiltinTypeIdentity::std_standard_bit_vector
+        };
+        const auto stored_row_matches = [](
+            const semantic::CompiledVhdlTypeIdentityResolution& stored,
+            const StandardRow& row) {
+            if (stored.type) {
                 return false;
             }
-            const auto* owner = scope_unit(candidate->vhdl->scope);
-            return owner != nullptr
-                && owner->kind == semantic::vhdl::UnitKind::package
-                && equal_ignoring_ascii_case(owner->library, "std")
-                && equal_ignoring_ascii_case(owner->name, "standard");
+            return row.builtin != semantic::vhdl::BuiltinTypeIdentity::none
+                ? stored.builtin_type == row.builtin
+                : stored.standard_scalar_type == row.scalar
+                    && stored.standard_scalar_subtype == row.subtype;
         };
-        const auto is_standard_type_definition = [&](
-            const semantic::TypeId id,
-            const std::string_view type_name) {
-            const auto type = specialized_hir_unit_->find_type(id);
-            const auto expected_form = equal_ignoring_ascii_case(
-                    type_name, "integer")
-                ? semantic::vhdl::TypeForm::scalar
-                : semantic::vhdl::TypeForm::subtype;
-            return type && type->vhdl != nullptr
-                && type->vhdl->form == expected_form
-                && equal_ignoring_ascii_case(type->vhdl->name, type_name)
-                && is_standard_type_declaration(
-                    type->vhdl->declaration, type_name);
-        };
-        const auto exact_standard_spelling = [](
-            std::string_view spelling, const std::string_view type_name) {
-            const auto standard_name
-                = std::string { "standard." } + std::string { type_name };
-            const auto fully_qualified
-                = std::string { "std.standard." }
-                + std::string { type_name };
-            return equal_ignoring_ascii_case(spelling, type_name)
-                || equal_ignoring_ascii_case(spelling, standard_name)
-                || equal_ignoring_ascii_case(spelling, fully_qualified);
-        };
-        const auto standard_predefined_type_identity = [&](auto&& self,
-            std::optional<semantic::TypeId> type_id,
-            semantic::vhdl::Name name, const semantic::ScopeId scope,
-            const std::string_view type_name,
-            std::unordered_set<std::uint32_t>& visited_types,
-            std::unordered_set<std::uint32_t>& visited_declarations) -> bool {
-            if (!name.spelling.empty()) {
-                const auto visible = resolver.resolve_vhdl(
-                    name, scope, [](const auto&) { return true; });
-                if (const auto visible_declaration = visible.unique()) {
-                    const auto candidate
-                        = specialized_hir_unit_->find_declaration(
-                            *visible_declaration);
-                    if (!candidate || candidate->vhdl == nullptr) {
-                        return false;
-                    }
-                    if (is_standard_type_declaration(
-                            *visible_declaration, type_name)) {
-                        return !type_id
-                            || self(self, type_id, { }, scope, type_name,
-                                visited_types, visited_declarations);
-                    }
-                    if (!visited_declarations.insert(
-                            visible_declaration->value()).second) {
-                        return false;
-                    }
-                    if (candidate->vhdl->form
-                            != semantic::vhdl::DeclarationForm::type
-                        && candidate->vhdl->form
-                            != semantic::vhdl::DeclarationForm::subtype) {
-                        return false;
-                    }
-                    std::optional<semantic::TypeId> declaration_type;
-                    if (candidate->vhdl->declared_type
-                        && candidate->vhdl->declared_type->valid()) {
-                        declaration_type = *candidate->vhdl->declared_type;
-                    } else if (candidate->vhdl->subtype
-                        && candidate->vhdl->subtype->type_mark.target.valid()) {
-                        declaration_type
-                            = candidate->vhdl->subtype->type_mark.target;
-                    }
-                    if (type_id && declaration_type
-                        && *type_id != *declaration_type) {
-                        return false;
-                    }
-                    if (declaration_type) {
-                        return self(self, declaration_type, { },
-                            candidate->vhdl->scope, type_name,
-                            visited_types, visited_declarations);
-                    }
-                    if (type_id) {
-                        return false;
-                    }
-                    if (!candidate->vhdl->subtype
-                        || !candidate->vhdl->subtype->constraints.empty()
-                        || !candidate->vhdl->subtype->element_constraints.empty()) {
-                        return false;
-                    }
-                    const auto& base
-                        = candidate->vhdl->subtype->type_mark;
-                    semantic::vhdl::Name base_name;
-                    base_name.spelling = base.spelling;
-                    base_name.canonical = base.spelling;
-                    return self(self,
-                        base.target.valid()
-                            ? std::optional { base.target }
-                            : std::nullopt,
-                        std::move(base_name), candidate->vhdl->scope,
-                        type_name, visited_types, visited_declarations);
-                }
-                if (visible.status
-                        != semantic::CompiledResolutionStatus::not_found
-                    || !visible.candidates.empty()) {
+        // Follows `type_id` through unconstrained subtypes and aliases to
+        // the mark that stores the row.
+        const auto declared_type_denotes_row = [&](
+            std::optional<semantic::TypeId> type_id, const StandardRow& row) {
+            std::unordered_set<std::uint32_t> visited;
+            while (type_id && type_id->valid()
+                && visited.insert(type_id->value()).second) {
+                const auto type = specialized_hir_unit_->find_type(*type_id);
+                if (!type || type->vhdl == nullptr) {
                     return false;
                 }
-                if (type_id) {
-                    return self(self, type_id, { }, scope, type_name,
-                        visited_types, visited_declarations);
-                }
-                if (name.selected || !name.overloads.empty()
-                    || !exact_standard_spelling(name.spelling, type_name)
-                    || !has_predefined_standard_context(scope, type_name)) {
+                const auto& definition = *type->vhdl;
+                if ((definition.form != semantic::vhdl::TypeForm::subtype
+                        && definition.form != semantic::vhdl::TypeForm::alias)
+                    || definition.scalar_range
+                    || !definition.base.constraints.empty()
+                    || !definition.base.element_constraints.empty()) {
                     return false;
                 }
-                // The scoped resolver found no declaration, so this exact
-                // spelling can denote only the implicit compiler-owned
-                // STD.STANDARD type in the recorded source environment.
-                return true;
-            }
-            if (!type_id || !type_id->valid()
-                || !visited_types.insert(type_id->value()).second) {
-                return false;
-            }
-            const auto type = specialized_hir_unit_->find_type(*type_id);
-            if (!type || type->vhdl == nullptr) {
-                return false;
-            }
-            if (is_standard_type_definition(*type_id, type_name)) {
-                return true;
-            }
-            const auto& definition = *type->vhdl;
-            if ((definition.form != semantic::vhdl::TypeForm::subtype
-                    && definition.form != semantic::vhdl::TypeForm::alias)
-                || definition.scalar_range
-                || !definition.base.constraints.empty()
-                || !definition.base.element_constraints.empty()) {
-                return false;
-            }
-            const auto owner_declaration
-                = specialized_hir_unit_->find_declaration(
+                if (definition.base.type_mark.target.valid()) {
+                    type_id = definition.base.type_mark.target;
+                    continue;
+                }
+                const auto owner = specialized_hir_unit_->find_declaration(
                     definition.declaration);
-            if (!owner_declaration || owner_declaration->vhdl == nullptr) {
-                return false;
+                if (!owner || owner->vhdl == nullptr) {
+                    return false;
+                }
+                const auto stored = resolver.stored_vhdl_type_identity(
+                    definition.base, owner->vhdl->scope);
+                if (!stored) {
+                    return false;
+                }
+                if (!stored->type) {
+                    return stored_row_matches(*stored, row);
+                }
+                type_id = stored->type;
             }
-            const auto& base = definition.base.type_mark;
-            semantic::vhdl::Name base_name;
-            base_name.spelling = base.spelling;
-            base_name.canonical = base.spelling;
-            return self(self,
-                base.target.valid()
-                    ? std::optional { base.target } : std::nullopt,
-                std::move(base_name), owner_declaration->vhdl->scope,
-                type_name, visited_types, visited_declarations);
+            return false;
         };
         const auto standard_type_name_identity = [&](
             const semantic::vhdl::Name& name,
             const semantic::ScopeId scope,
-            const std::string_view type_name) {
-            auto visited_types = std::unordered_set<std::uint32_t> { };
-            auto visited_declarations
-                = std::unordered_set<std::uint32_t> { };
-            return standard_predefined_type_identity(
-                standard_predefined_type_identity, std::nullopt, name,
-                scope, type_name, visited_types, visited_declarations);
+            const StandardRow& row) {
+            const auto stored = resolver.stored_vhdl_type_identity(name, scope);
+            if (!stored) {
+                return false;
+            }
+            return stored->type
+                ? declared_type_denotes_row(stored->type, row)
+                : stored_row_matches(*stored, row);
         };
         const auto standard_subtype_identity = [&](
             const semantic::vhdl::SubtypeIndication& subtype,
             const semantic::ScopeId scope,
-            const std::string_view type_name) {
-            auto visited_types = std::unordered_set<std::uint32_t> { };
-            auto visited_declarations
-                = std::unordered_set<std::uint32_t> { };
-            semantic::vhdl::Name name;
-            name.spelling = subtype.type_mark.spelling;
-            name.canonical = subtype.type_mark.spelling;
-            return standard_predefined_type_identity(
-                standard_predefined_type_identity,
-                subtype.type_mark.target.valid()
-                    ? std::optional { subtype.type_mark.target }
-                    : std::nullopt,
-                std::move(name), scope, type_name, visited_types,
-                visited_declarations);
+            const StandardRow& row) {
+            if (subtype.type_mark.target.valid()) {
+                return declared_type_denotes_row(
+                    subtype.type_mark.target, row);
+            }
+            const auto stored
+                = resolver.stored_vhdl_type_identity(subtype, scope);
+            if (!stored) {
+                return false;
+            }
+            return stored->type
+                ? declared_type_denotes_row(stored->type, row)
+                : stored_row_matches(*stored, row);
         };
         const auto standard_natural_index = [&] {
             if (return_array->array_dimensions.size() != 1U) {
@@ -18112,7 +17841,7 @@ Lowerer::hir_vhdl_function_result_proof(
             const auto& index_name
                 = return_array->array_dimensions.front().index_subtype;
             return standard_type_name_identity(
-                index_name, return_array_scope, "natural");
+                index_name, return_array_scope, natural_row);
         };
         const auto array_definition = [&](semantic::TypeId type_id)
             -> const semantic::vhdl::TypeDefinition* {
@@ -18136,99 +17865,20 @@ Lowerer::hir_vhdl_function_result_proof(
                     semantic::vhdl::constrained_element_subtype(
                         *return_subtype, "",
                         *return_array->element_subtype));
-            const auto standard_bit_vector
-                = resolver.resolve_vhdl_named_type(
-                    "std.standard.bit_vector", declaration->vhdl->scope);
             const auto expected_element_type = expected_element
                 ? resolved_type_id(*expected_element) : std::nullopt;
-            semantic::vhdl::Name expected_element_name;
-            if (expected_element) {
-                expected_element_name.spelling
-                    = expected_element->type_mark.spelling;
-                expected_element_name.canonical
-                    = expected_element->type_mark.spelling;
-            }
-            const auto& expected_element_resolver_name = expected_element_name;
-            auto expected_element_definition_type = expected_element_type;
-            bool expected_element_is_standard_bit_vector
-                { };
-            if (expected_element
-                && !expected_element_resolver_name.spelling.empty()) {
-                const auto visible_element_type = resolver.resolve_vhdl(
-                    expected_element_resolver_name, return_array_scope,
-                    [](const auto&) { return true; });
-                if (const auto visible_declaration
-                        = visible_element_type.unique()) {
-                    const auto candidate
-                        = specialized_hir_unit_->find_declaration(
-                            *visible_declaration);
-                    const auto* owner = candidate
-                            && candidate->vhdl != nullptr
-                        ? scope_unit(candidate->vhdl->scope)
-                        : nullptr;
-                    const bool standard_bit_vector_declaration
-                        = candidate && candidate->vhdl != nullptr
-                        && candidate->vhdl->form
-                            == semantic::vhdl::DeclarationForm::type
-                        && equal_ignoring_ascii_case(
-                            candidate->vhdl->name, "bit_vector")
-                        && owner != nullptr
-                        && owner->kind
-                            == semantic::vhdl::UnitKind::package
-                        && equal_ignoring_ascii_case(owner->library, "std")
-                        && equal_ignoring_ascii_case(owner->name, "standard");
-                    if (standard_bit_vector_declaration) {
-                        const auto declared_type
-                            = candidate->vhdl->declared_type
-                                && candidate->vhdl->declared_type->valid()
-                            ? candidate->vhdl->declared_type
-                            : std::nullopt;
-                        const auto proven_type = declared_type
-                            ? declared_type : standard_bit_vector;
-                        const bool expected_type_matches
-                            = !expected_element_type
-                            || (proven_type
-                                && *expected_element_type == *proven_type);
-                        const bool target_matches
-                            = !expected_element->type_mark.target.valid()
-                            || (proven_type
-                                && expected_element->type_mark.target
-                                    == *proven_type);
-                        if (expected_type_matches && target_matches
-                            && (!declared_type || !standard_bit_vector
-                                || *declared_type == *standard_bit_vector)) {
-                            expected_element_is_standard_bit_vector = true;
-                            expected_element_definition_type = proven_type;
-                        }
-                    }
-                } else if (visible_element_type.status
-                            == semantic::CompiledResolutionStatus::not_found
-                    && visible_element_type.candidates.empty()) {
-                    const bool resolved_standard_id
-                        = expected_element_type && standard_bit_vector
-                        && *expected_element_type == *standard_bit_vector
-                        && exact_standard_spelling(
-                            expected_element_resolver_name.spelling,
-                            "bit_vector")
-                        && has_predefined_standard_context(
-                            return_array_scope, "bit_vector");
-                    const bool implicit_standard_bit_vector
-                        = !expected_element_type
-                        && !expected_element->type_mark.target.valid()
-                        && !standard_bit_vector
-                        && standard_type_name_identity(
-                            expected_element_resolver_name,
-                            return_array_scope, "bit_vector");
-                    expected_element_is_standard_bit_vector
-                        = expected_element_is_standard_bit_vector
-                        || resolved_standard_id
-                        || implicit_standard_bit_vector;
-                    if (resolved_standard_id) {
-                        expected_element_definition_type
-                            = standard_bit_vector;
-                    }
-                }
-            }
+            const auto expected_element_definition_type
+                = expected_element_type;
+            // The element's mark as analysis stored it (12.3): STANDARD's
+            // BIT_VECTOR row (16.3), which the design retains no
+            // declaration of.
+            const auto stored_element = expected_element
+                ? resolver.stored_vhdl_type_identity(
+                    *expected_element, return_array_scope)
+                : std::nullopt;
+            const bool expected_element_is_standard_bit_vector
+                = stored_element
+                && stored_row_matches(*stored_element, bit_vector_row);
             const auto expected_element_array
                 = expected_element_definition_type
                 ? array_definition(*expected_element_definition_type)
@@ -18358,9 +18008,9 @@ Lowerer::hir_vhdl_function_result_proof(
             && semantic::vhdl::positional_aggregate(*value->vhdl)) {
             const auto& index_name
                 = return_array->array_dimensions.front().index_subtype;
-            const auto standard_index_identity = [&](const std::string_view name) {
+            const auto standard_index_identity = [&](const StandardRow& row) {
                 return standard_type_name_identity(
-                    index_name, return_array_scope, name);
+                    index_name, return_array_scope, row);
             };
             const auto literal_discrete_range = [&](
                                                     const semantic::vhdl::RangeConstraint& range) {
@@ -18466,9 +18116,9 @@ Lowerer::hir_vhdl_function_result_proof(
                 return false;
             };
             const bool static_index_subtype
-                = standard_index_identity("integer")
-                || standard_index_identity("natural")
-                || standard_index_identity("positive")
+                = standard_index_identity(integer_row)
+                || standard_index_identity(natural_row)
+                || standard_index_identity(positive_row)
                 || literal_declared_index_range();
             const auto expected_element
                 = hir_effective_vhdl_subtype(
@@ -18480,7 +18130,7 @@ Lowerer::hir_vhdl_function_result_proof(
                 && expected_element->domain
                     == semantic::vhdl::ValueDomain::integer
                 && standard_subtype_identity(
-                    *expected_element, return_array_scope, "integer");
+                    *expected_element, return_array_scope, integer_row);
             const auto is_universal_integer_unary_literal
                 = [&](const semantic::vhdl::Expression& expression) {
                       if (expression.kind
@@ -18576,7 +18226,7 @@ Lowerer::hir_vhdl_function_result_proof(
                         && subtype->domain
                         == semantic::vhdl::ValueDomain::integer
                         && standard_subtype_identity(
-                            *subtype, formal->vhdl->scope, "integer");
+                            *subtype, formal->vhdl->scope, integer_row);
                 }
                 if (source.kind
                         == semantic::vhdl::ExpressionKind::binary
@@ -18640,7 +18290,7 @@ Lowerer::hir_vhdl_function_result_proof(
                             == semantic::vhdl::ValueDomain::integer
                             && standard_subtype_identity(
                                 *effective_element, element->vhdl->scope,
-                                "integer");
+                                integer_row);
                     });
             if (static_index_subtype && standard_integer_element
                 && aggregate_elements_match) {
@@ -18790,14 +18440,6 @@ Lowerer::hir_vhdl_function_result_proof(
                     ? array_definition(*nested_type_id) : nullptr;
                 const auto return_element = hir_effective_vhdl_subtype(
                     *return_array->element_subtype);
-                const auto standard_bit_vector
-                    = resolver.resolve_vhdl_named_type(
-                        "std.standard.bit_vector",
-                        declaration->vhdl->scope);
-                const auto standard_integer_vector
-                    = resolver.resolve_vhdl_named_type(
-                        "std.standard.integer_vector",
-                        declaration->vhdl->scope);
                 const bool predefined_integer_vector
                     = return_element
                     && return_element->domain
@@ -18806,15 +18448,10 @@ Lowerer::hir_vhdl_function_result_proof(
                         *specialized_hir_unit_, *return_element,
                         declaration->vhdl->scope,
                         hir_generic_binding_frames_);
-                const bool supported_nested_array
-                    = (standard_bit_vector
-                            && nested_type_id
-                            && *nested_type_id == *standard_bit_vector)
-                        || (standard_integer_vector
-                            && nested_type_id
-                            && *nested_type_id
-                                == *standard_integer_vector)
-                        || predefined_integer_vector;
+                // STANDARD's vectors have no model type (16.3), so only the
+                // predefined INTEGER_VECTOR row qualifies; a declared nested
+                // type is never STANDARD's (gate BD2 K3: no spelling).
+                const bool supported_nested_array = predefined_integer_vector;
                 bool nested_shape_valid { };
                 std::size_t element_width { };
                 if (actual_is_constrained_name && supported_nested_array
@@ -18905,7 +18542,7 @@ Lowerer::hir_vhdl_function_result_proof(
                                 != semantic::vhdl::ValueDomain::integer
                             || !standard_subtype_identity(
                                 *formal->vhdl->subtype,
-                                formal->vhdl->scope, "natural")) {
+                                formal->vhdl->scope, natural_row)) {
                             return std::nullopt;
                         }
                         const auto position = static_cast<std::size_t>(
@@ -19632,11 +19269,51 @@ Lowerer::bind_hir_vhdl_procedure_actuals(
     if (formal_conversions != nullptr) {
         formal_conversions->assign(formals.size(), std::nullopt);
     }
+    // The formal each association names, as the typing of the call decided
+    // it (4.2.2.1, 6.5.7.1; Statement::resolved_formals, parallel to the
+    // associations): positions in the stored procedure's formal list, which
+    // the list of the body that completes it conforms to (4.10).
+    const auto& decided = statement->vhdl->resolved_formals;
+    const bool typed = statement->vhdl->resolved_procedure
+        && !associations.empty() && decided.size() == associations.size();
     std::size_t positional { };
-    for (const auto& association : associations) {
+    for (std::size_t position { }; position < associations.size(); ++position) {
+        const auto& association = associations[position];
         auto formal_index = positional;
         auto actual_id = association.actual;
-        if (!association.formal) {
+        if (typed) {
+            formal_index = decided[position];
+            if (formal_index >= formals.size()) {
+                return std::nullopt;
+            }
+            if (association.conversion) {
+                // `F(f) => actual` (6.5.7.1), F as the typing decided it:
+                // the parser groups the association as an individual
+                // association of F whose one choice is f. Only an out or
+                // inout formal has a formal part conversion.
+                const auto aggregate = specialized_hir_unit_->find_expression(
+                    association.actual);
+                const auto function = association.conversion->selected
+                    ? hir_callable_resolution(*association.conversion->selected)
+                    : std::nullopt;
+                const auto formal = specialized_hir_unit_->find_declaration(
+                    formals[formal_index]);
+                if (formal_conversions == nullptr || !aggregate
+                    || aggregate->vhdl == nullptr
+                    || aggregate->vhdl->kind
+                        != semantic::vhdl::ExpressionKind::aggregate
+                    || aggregate->vhdl->associations.size() != 1U
+                    || !function || !formal || formal->vhdl == nullptr
+                    || (callable_direction(*formal)
+                            != frontend::PortDirection::Output
+                        && callable_direction(*formal)
+                            != frontend::PortDirection::Inout)) {
+                    return std::nullopt;
+                }
+                actual_id = aggregate->vhdl->associations.front().value;
+                (*formal_conversions)[formal_index] = function->body;
+            }
+        } else if (!association.formal) {
             while (formal_index < result.size()
                 && result[formal_index].valid()) {
                 ++formal_index;
@@ -19674,9 +19351,9 @@ Lowerer::bind_hir_vhdl_procedure_actuals(
             return std::nullopt;
         }
         const auto actual = specialized_hir_unit_->find_expression(actual_id);
+        // The reserved word OPEN (6.5.7.1): a name node that is no name.
         const bool open_actual = actual && actual->vhdl != nullptr
-            && actual->vhdl->kind == semantic::vhdl::ExpressionKind::name
-            && same_hir_identifier(actual->vhdl->text, "open", true);
+            && semantic::vhdl::open_actual(*actual->vhdl);
         if (open_actual) {
             const auto formal = specialized_hir_unit_->find_declaration(
                 formals[formal_index]);
@@ -19739,101 +19416,23 @@ Lowerer::hir_vhdl_predefined_string_concat_length(
         return specialized_hir_unit_->design().vhdl_scope_in_package(
             declaration->vhdl->scope, "std", "standard");
     };
-    const auto has_applicable_string_operator = [&](
-        const semantic::ExpressionId id,
-        const semantic::vhdl::Expression& source) {
-        if (!source.referenced_name) {
-            return false;
-        }
-        auto candidates = hir_vhdl_callable_resolutions(
-            *source.referenced_name, source.scope);
-        if (source.referenced_name->selected) {
-            const auto selected = hir_callable_resolution(
-                *source.referenced_name->selected);
-            if (!selected) {
-                // A retained predefined operator may not have a callable
-                // body in this specialized HIR view. Its exact owning
-                // package is still enough to distinguish it from a user
-                // overload; other unresolved selections remain fail-closed.
-                if (!is_standard_operator(
-                        *source.referenced_name->selected)) {
-                    return true;
-                }
-            }
-            if (selected
-                && std::ranges::none_of(candidates, [&](const auto& candidate) {
-                    return candidate.key == selected->key
-                        && candidate.body == selected->body;
-                })) {
-                candidates.push_back(*selected);
-            }
-        }
-        for (const auto& resolution : candidates) {
-            if (is_standard_operator(resolution.body)) {
-                continue;
-            }
-            hir_generic_binding_frames_.push_back(
-                resolution.generic_bindings);
-            const PopBackGuard generic_scope { hir_generic_binding_frames_ };
-            const auto declaration = specialized_hir_unit_->find_declaration(
-                resolution.body);
-            const auto actuals = bind_hir_function_actuals(
-                id, resolution.body);
-            if (!declaration || declaration->vhdl == nullptr
-                || !declaration->vhdl->callable
-                || !declaration->vhdl->callable->function
-                || !declaration->vhdl->nested_scope || !actuals) {
-                continue;
-            }
-            const auto& formals = declaration->vhdl->callable->formals;
-            if (formals.size() != actuals->size()) {
-                continue;
-            }
-            HirVhdlOverloadInference inference;
-            bool compatible = true;
-            const auto actual_order = hir_vhdl_actual_match_order(
-                *specialized_hir_unit_, *actuals);
-            for (const auto index : actual_order) {
-                compatible = hir_vhdl_actual_matches_formal(
-                    resolution, formals[index],
-                    *declaration->vhdl->nested_scope, (*actuals)[index],
-                    process_scope, inference);
-                if (!compatible) {
-                    break;
-                }
-            }
-            const auto& callable = *declaration->vhdl->callable;
-            const auto return_subtype = callable.return_type
-                ? callable.return_type : declaration->vhdl->subtype;
-            const auto result_subtype = return_subtype
-                ? hir_resolver()
-                      .effective_vhdl_subtype(
-                          *return_subtype, declaration->vhdl->scope)
-                : std::nullopt;
-            if (compatible
-                && (!result_subtype
-                    || (result_subtype->domain
-                            == semantic::vhdl::ValueDomain::string
-                        && hir_vhdl_predefined_string_type(*result_subtype)))) {
-                // Only a known different result type rules out this user
-                // overload in the enclosing STRING context. An unresolved
-                // result cannot prove that predefined concatenation applies.
-                return true;
-            }
-        }
-        return false;
+    // The typing's stored 12.5 decision: a user "&" it selected is called;
+    // the predefined concatenation (9.2.5) has no declaration in the design
+    // (predefined_operation), or is STD.STANDARD's own.
+    const auto user_operator = [&](const semantic::vhdl::Expression& source) {
+        return source.resolved_declaration
+            && !is_standard_operator(*source.resolved_declaration);
     };
-    const auto is_predefined_concat = [&](const semantic::ExpressionId id,
-                                          const semantic::vhdl::Expression& source) {
+    const auto is_predefined_concat = [&](const semantic::vhdl::Expression& source) {
         if (!is_concat(source) || source.operands.empty()
             || (source.kind == Kind::binary && source.operands.size() != 2U)) {
             return false;
         }
-        return !has_applicable_string_operator(id, source);
+        return !user_operator(source);
     };
     const auto root = specialized_hir_unit_->find_expression(expression_id);
     if (!root || root->vhdl == nullptr
-        || !is_predefined_concat(expression_id, *root->vhdl)) {
+        || !is_predefined_concat(*root->vhdl)) {
         return std::nullopt;
     }
     if (predefined_operator != nullptr) {
@@ -19901,7 +19500,7 @@ Lowerer::hir_vhdl_predefined_string_concat_length(
         const auto& source = *expression->vhdl;
         std::optional<std::size_t> result;
         if (is_concat(source)) {
-            if (is_predefined_concat(id, source)) {
+            if (is_predefined_concat(source)) {
                 std::size_t length { };
                 bool valid = true;
                 for (const auto operand : source.operands) {
@@ -20031,877 +19630,18 @@ bool Lowerer::hir_vhdl_is_predefined_string_concat(
     return predefined_operator;
 }
 
-bool Lowerer::hir_vhdl_actual_matches_formal(
-    const HirCallableResolution& resolution,
-    const semantic::DeclarationId formal_id,
-    const semantic::ScopeId callable_scope,
-    const semantic::ExpressionId actual_id,
-    const semantic::ScopeId process_scope,
-    HirVhdlOverloadInference& inference) const
-{
-    const auto base_type = [&](const semantic::TypeId candidate_type) {
-        return semantic::vhdl_root_type(*specialized_hir_unit_, candidate_type);
-    };
-    const auto generic_type = [&](const semantic::TypeId candidate_type) {
-        const auto root = base_type(candidate_type);
-        const auto definition = root.valid()
-            ? specialized_hir_unit_->find_type(root)
-            : std::nullopt;
-        const auto generic_declaration = definition
-                && definition->vhdl != nullptr
-            ? specialized_hir_unit_->find_declaration(
-                  definition->vhdl->declaration)
-            : std::nullopt;
-        return generic_declaration
-            && generic_declaration->vhdl != nullptr
-            && generic_declaration->vhdl->form
-                == semantic::vhdl::DeclarationForm::generic_type;
-    };
-    // A generic type of an instance denotes its actual type (IEEE 1076-2008
-    // 6.5.3, 6.5.6.2): its base type when this call's instance or an
-    // enclosing one binds it, otherwise an open type matching any actual.
-    const auto bound_generic_base = [&](const semantic::TypeId candidate_type)
-        -> std::optional<semantic::TypeId> {
-        auto current = base_type(candidate_type);
-        bool bound_once { };
-        // An actual that is itself a generic type (`t => t` in a generic
-        // body, or an enclosing instance's formal) denotes what binds that.
-        // A formal bound to a formal can close a cycle: stop on a type seen.
-        std::set<std::uint32_t> visited_generic_types;
-        while (generic_type(current)
-               && visited_generic_types.insert(current.value()).second) {
-            const auto definition = specialized_hir_unit_->find_type(current);
-            if (!definition || definition->vhdl == nullptr) {
-                break;
-            }
-            const auto declaration = definition->vhdl->declaration;
-            const semantic::CompiledActualBinding* bound { };
-            const auto find = [&](const semantic::CompiledBindingFrame& frame) {
-                const auto found = std::ranges::find(frame, declaration,
-                    &semantic::CompiledActualBinding::formal);
-                if (found != frame.end() && found->vhdl_type) {
-                    bound = &*found;
-                }
-            };
-            find(resolution.generic_bindings);
-            for (auto frame = hir_generic_binding_frames_.rbegin();
-                 bound == nullptr
-                 && frame != hir_generic_binding_frames_.rend();
-                 ++frame) {
-                find(*frame);
-            }
-            if (bound == nullptr) {
-                break;
-            }
-            const auto actual = hir_effective_vhdl_subtype(*bound->vhdl_type)
-                                    .value_or(*bound->vhdl_type);
-            if (!actual.type_mark.target.valid()) {
-                break;
-            }
-            const auto next = base_type(actual.type_mark.target);
-            bound_once = true;
-            if (next == current) {
-                break;
-            }
-            current = next;
-        }
-        return bound_once ? std::optional { current } : std::nullopt;
-    };
-    const auto generic_types_match = [&](const semantic::TypeId formal_type,
-                                         const semantic::TypeId actual_type) {
-        const bool formal_generic = generic_type(formal_type);
-        const bool actual_generic = generic_type(actual_type);
-        if (!formal_generic && !actual_generic) {
-            return false;
-        }
-        const auto formal_base = formal_generic
-            ? bound_generic_base(formal_type)
-            : std::optional { base_type(formal_type) };
-        const auto actual_base = actual_generic
-            ? bound_generic_base(actual_type)
-            : std::optional { base_type(actual_type) };
-        return !formal_base || !actual_base || *formal_base == *actual_base;
-    };
-    const auto formal_declaration
-        = specialized_hir_unit_->find_declaration(formal_id);
-    const auto formal_subtype = formal_declaration
-            && formal_declaration->vhdl != nullptr
-            && formal_declaration->vhdl->subtype
-        ? hir_effective_vhdl_subtype(*formal_declaration->vhdl->subtype)
-        : std::nullopt;
-    // A protected-type formal takes an object of the same protected type
-    // (IEEE 1076-2008 4.2.2.1, 5.6.1).
-    if (const auto* formal_protected = formal_subtype
-            ? hir_vhdl_subtype_protected_type(*formal_subtype)
-            : nullptr) {
-        auto actual_subtype = hir_vhdl_expression_subtype(actual_id);
-        if (actual_subtype) {
-            if (auto effective = hir_effective_vhdl_subtype(*actual_subtype)) {
-                actual_subtype = std::move(effective);
-            }
-        }
-        const auto* actual_protected = actual_subtype
-            ? hir_vhdl_subtype_protected_type(*actual_subtype)
-            : nullptr;
-        return actual_protected != nullptr
-            && (actual_protected == formal_protected
-                || equal_ignoring_ascii_case(
-                    actual_protected->name, formal_protected->name));
-    }
-    // An access-type formal takes a value of its own access type, never
-    // one of a distinct access type designating another type (IEEE
-    // 1076-2019 5.4.1, 12.5).
-    if (const auto* formal_access = formal_subtype
-            ? hir_vhdl_access_type_definition(*formal_subtype)
-            : nullptr;
-        formal_access != nullptr && formal_access->declaration.valid()) {
-        auto actual_subtype = hir_vhdl_expression_subtype(actual_id);
-        if (actual_subtype) {
-            if (auto effective = hir_effective_vhdl_subtype(*actual_subtype)) {
-                actual_subtype = std::move(effective);
-            }
-        }
-        const auto* actual_access = actual_subtype
-            ? hir_vhdl_access_type_definition(*actual_subtype)
-            : nullptr;
-        if (actual_access != nullptr && actual_access->declaration.valid()
-            && actual_access->declaration != formal_access->declaration) {
-            return false;
-        }
-    }
-    // STD.REFLECTION's mirror types are distinct access types (IEEE
-    // 1076-2019 16.12): a RECORD_VALUE_MIRROR is not a VALUE_MIRROR.
-    if (formal_subtype && !formal_subtype->type_mark.target.valid()) {
-        constexpr std::string_view reflection_prefix {
-            "std.reflection."
-        };
-        // A mirror type is a predefined type the tool supplies in package
-        // STD.REFLECTION.
-        const auto reflection_mark
-            = [&](const semantic::TypeReference& mark) {
-            return mark.builtin_declaration
-                && mark.spelling.size() > reflection_prefix.size()
-                && equal_ignoring_ascii_case(
-                    std::string_view { mark.spelling }.substr(
-                        0U, reflection_prefix.size()),
-                    reflection_prefix);
-        };
-        const auto& formal_mark = formal_subtype->type_mark.spelling;
-        if (reflection_mark(formal_subtype->type_mark)) {
-            auto actual_subtype = hir_vhdl_expression_subtype(actual_id);
-            if (actual_subtype) {
-                if (auto effective
-                    = hir_effective_vhdl_subtype(*actual_subtype)) {
-                    actual_subtype = std::move(effective);
-                }
-            }
-            if (actual_subtype
-                && reflection_mark(actual_subtype->type_mark)
-                && !equal_ignoring_ascii_case(
-                    actual_subtype->type_mark.spelling, formal_mark)) {
-                return false;
-            }
-        }
-    }
-    // STD.TEXTIO.LINE is an access-to-STRING type, but it is not a STRING
-    // array. Preserve its nominal access identity before applying STRING's
-    // array-profile check to values such as ordinary quoted literals.
-    const auto is_standard_textio_line_subtype =
-        [&](const semantic::vhdl::SubtypeIndication& subtype) {
-            if (specialized_hir_unit_ == nullptr
-                || subtype.domain != semantic::vhdl::ValueDomain::string
-                || !subtype.type_mark.resolved()) {
-                return false;
-            }
-            const auto* entry = semantic::vhdl_native_type_of(
-                *specialized_hir_unit_, subtype.type_mark.target);
-            return entry != nullptr
-                && entry->package_id
-                    == semantic::VhdlNativePackage::std_textio
-                && entry->name == semantic::VhdlNativeName::line;
-        };
-    if (formal_subtype
-        && is_standard_textio_line_subtype(*formal_subtype)) {
-        const auto actual_subtype = hir_vhdl_expression_subtype(actual_id);
-        return actual_subtype
-            && is_standard_textio_line_subtype(*actual_subtype);
-    }
-    // STRING and REAL formals accept exactly the actuals of their type,
-    // including literals of that type (IEEE 1076-2008 9.3.2).
-    if (vhdl_string_formal(formal_id)
-        || (formal_subtype
-            && formal_subtype->domain == semantic::vhdl::ValueDomain::string)) {
-        const auto predefined_concat_length
-            = formal_subtype
-                    && hir_vhdl_predefined_string_type(*formal_subtype)
-            ? hir_vhdl_predefined_string_concat_length(
-                  actual_id, process_scope)
-            : std::nullopt;
-        if (predefined_concat_length) {
-            // This is an exact profile proof from the concatenation's
-            // character/string operands and visible operator candidates.
-            // Prefer it to a stale or partially retained selected subtype.
-            return true;
-        }
-        const auto actual_expression
-            = specialized_hir_unit_->find_expression(actual_id);
-        const bool contextual_character_aggregate = actual_expression
-            && actual_expression->vhdl != nullptr
-            && actual_expression->vhdl->kind
-                == semantic::vhdl::ExpressionKind::aggregate
-            && !actual_expression->vhdl->associations.empty()
-            && std::ranges::all_of(
-                actual_expression->vhdl->associations,
-                [&](const semantic::vhdl::AggregateAssociation& association) {
-                    return association.positional()
-                        && hir_vhdl_character_expression(association.value);
-                });
-        const bool contextual_string_literal = actual_expression
-            && actual_expression->vhdl != nullptr
-            && actual_expression->vhdl->kind
-                == semantic::vhdl::ExpressionKind::string_literal;
-        if (contextual_string_literal || !formal_subtype) {
-            return hir_expression_is_string(actual_id, process_scope);
-        }
-        auto string_actual_subtype
-            = hir_vhdl_expression_subtype(actual_id);
-        if (!string_actual_subtype && actual_expression
-            && actual_expression->vhdl != nullptr
-            && actual_expression->vhdl->kind
-                == semantic::vhdl::ExpressionKind::name) {
-            // Plain object names can have a precise declaration subtype even
-            // when the expression-subtype helper cannot recover one from HIR.
-            // Use that retained type identity before applying the contextual
-            // STRING-expression fallback below.
-            const auto actual_declaration
-                = hir_referenced_declaration(actual_id);
-            const auto declaration = actual_declaration
-                ? specialized_hir_unit_->find_declaration(
-                      *actual_declaration)
-                : std::nullopt;
-            if (declaration && declaration->vhdl != nullptr) {
-                if (declaration->vhdl->callable
-                    && declaration->vhdl->callable->return_type) {
-                    string_actual_subtype
-                        = *declaration->vhdl->callable->return_type;
-                } else if (declaration->vhdl->subtype) {
-                    string_actual_subtype = *declaration->vhdl->subtype;
-                }
-            }
-            if (!string_actual_subtype
-                && (!actual_declaration
-                    || (declaration && declaration->vhdl != nullptr
-                        && declaration->vhdl->form
-                            == semantic::vhdl::DeclarationForm::function))) {
-                // A parameterless function name is a function call in VHDL
-                // (IEEE 1076-2008 9.3.4), even though its HIR node is a name.
-                // Resolve its callable profile instead of treating the
-                // absent object declaration as an untyped string expression.
-                if (const auto actual_call = resolve_hir_vhdl_function_call(
-                        actual_id, process_scope, 0U)) {
-                    hir_generic_binding_frames_.push_back(
-                        actual_call->generic_bindings);
-                    const PopBackGuard actual_call_scope {
-                        hir_generic_binding_frames_
-                    };
-                    const auto function
-                        = specialized_hir_unit_->find_declaration(
-                            actual_call->body);
-                    if (function && function->vhdl != nullptr) {
-                        const auto& profile = function->vhdl->callable;
-                        if (profile && profile->return_type) {
-                            string_actual_subtype
-                                = *profile->return_type;
-                        } else if (function->vhdl->subtype) {
-                            string_actual_subtype
-                                = *function->vhdl->subtype;
-                        }
-                    }
-                }
-            }
-        }
-        if (!string_actual_subtype) {
-            // Computed STRING expressions such as concatenations may have no
-            // retained subtype. Their expression-level STRING proof is only
-            // applicable to the predefined STRING formal; a user-defined
-            // character array has a distinct nominal type.
-            return hir_vhdl_predefined_string_type(*formal_subtype)
-                && (hir_expression_is_string(actual_id, process_scope)
-                    || contextual_character_aggregate
-                    || predefined_concat_length.has_value());
-        }
-        const auto effective_string_actual_subtype
-            = hir_effective_vhdl_subtype(*string_actual_subtype);
-        if (!effective_string_actual_subtype
-            || effective_string_actual_subtype->domain
-                != semantic::vhdl::ValueDomain::string) {
-            return false;
-        }
-        const bool same_nominal_string
-            = formal_subtype->type_mark.target.valid()
-            && effective_string_actual_subtype->type_mark.target.valid()
-            && base_type(formal_subtype->type_mark.target)
-                == base_type(
-                    effective_string_actual_subtype->type_mark.target);
-        return same_nominal_string
-            || (hir_vhdl_predefined_string_type(*formal_subtype)
-                && hir_vhdl_predefined_string_type(
-                    *effective_string_actual_subtype));
-    }
-    const bool real_formal = formal_subtype
-        && hir_vhdl_subtype_is_real(*formal_subtype);
-    if (real_formal || hir_vhdl_expression_is_real(actual_id)) {
-        return real_formal && hir_vhdl_expression_is_real(actual_id);
-    }
-    const auto formal = hir_callable_formal_binding(
-        formal_id, callable_scope, actual_id, process_scope);
-    if (!formal) {
-        return false;
-    }
-    auto actual_width = hir_expression_width(actual_id, process_scope);
-    auto actual_domain = hir_expression_domain(actual_id, process_scope);
-    const auto actual = specialized_hir_unit_->find_expression(actual_id);
-    const auto actual_kind = actual && actual->vhdl != nullptr
-        ? std::optional { actual->vhdl->kind }
-        : std::nullopt;
-    const bool aggregate_actual
-        = actual_kind == semantic::vhdl::ExpressionKind::aggregate;
-    // Aggregates and string and character literals take their type from
-    // the formal.
-    const bool context_dependent_actual = aggregate_actual
-        || actual_kind == semantic::vhdl::ExpressionKind::string_literal
-        || actual_kind == semantic::vhdl::ExpressionKind::logic_literal;
-    const auto formal_array_family = formal_subtype
-        ? hir_vhdl_array_type_family(*formal_subtype)
-        : std::nullopt;
-    const bool formal_record_context = formal_subtype
-        && formal_subtype->type_mark.target.valid()
-        && [&] {
-               const auto definition = specialized_hir_unit_->find_type(
-                   base_type(formal_subtype->type_mark.target));
-               return definition && definition->vhdl != nullptr
-                   && definition->vhdl->form
-                       == semantic::vhdl::TypeForm::record;
-           }();
-    const bool unspecified_formal = formal_subtype
-        && formal_subtype->unspecified_class
-            != semantic::vhdl::UnspecifiedTypeClass::none;
-    if ((aggregate_actual
-            && formal_subtype && !formal_array_family
-            && !formal_record_context && !unspecified_formal)
-        || (actual_kind
-                == semantic::vhdl::ExpressionKind::string_literal
-            && formal_subtype && !formal_array_family
-            && formal_subtype->domain
-                != semantic::vhdl::ValueDomain::string
-            && !unspecified_formal)) {
-        // Context supplies a type for aggregates and string literals, but it
-        // cannot turn an array aggregate into a scalar operand (or a string
-        // literal into a scalar one). Keep these obvious profile mismatches
-        // out of user-operator applicability checks.
-        return false;
-    }
-    if (context_dependent_actual) {
-        actual_width = formal->width;
-        if (actual_kind
-                == semantic::vhdl::ExpressionKind::string_literal
-            && formal_subtype) {
-            // Keep the literal's positional CHARACTER-array extent when the
-            // formal is a user array of predefined CHARACTER. In particular,
-            // a constrained formal must still reject a literal with the
-            // wrong number of elements.
-            if (const auto contextual_width = hir_expression_width(
-                    actual_id, process_scope, &*formal_subtype)) {
-                actual_width = *contextual_width;
-            }
-        }
-        actual_domain = formal->domain;
-    }
-    // An abstract literal without a unit is not of a physical type
-    // (IEEE 1076-2008 9.3.2). Folded time literals keep their nominal TIME
-    // type.
-    if ((actual_kind == semantic::vhdl::ExpressionKind::integer_literal
-            || actual_kind == semantic::vhdl::ExpressionKind::real_literal)
-        && actual->vhdl->nominal_type.empty() && formal_subtype) {
-        const auto mark = lowercase_ascii_copy(
-            simple_name_of(formal_subtype->type_mark.spelling));
-        if (support::is_vhdl_time_type_name(mark)) {
-            return false;
-        }
-    }
-    // A character literal belongs to a character type: BIT for '0' and
-    // '1', STD_ULOGIC for its nine values; never to BOOLEAN, an integer
-    // type or an array type (IEEE 1076-2008 9.3.2).
-    if (actual_kind == semantic::vhdl::ExpressionKind::logic_literal
-        && actual->vhdl->text.size() == 3U
-        && actual->vhdl->text.front() == '\'') {
-        const auto value = static_cast<char>(std::toupper(
-            static_cast<unsigned char>(actual->vhdl->text[1])));
-        const bool array_formal = formal_subtype
-            && hir_vhdl_array_type_family(*formal_subtype);
-        const bool fits = !array_formal
-            && formal->domain != frontend::ValueDomain::Boolean
-            && formal->domain != frontend::ValueDomain::Integer
-            && (formal->width != 1U
-                || (formal->domain == frontend::ValueDomain::Bit2
-                        ? value == '0' || value == '1'
-                        : formal->domain != frontend::ValueDomain::Logic9
-                            || std::string_view { "UX01ZWLH-" }.find(value)
-                                != std::string_view::npos));
-        if (!fits) {
-            return false;
-        }
-    }
-    if (!actual_width || !actual_domain) {
-        const auto nested = resolve_hir_vhdl_function_call(
-            actual_id, process_scope, formal->width);
-        if (nested) {
-            hir_generic_binding_frames_.push_back(nested->generic_bindings);
-            const PopBackGuard nested_scope_guard {
-                hir_generic_binding_frames_
-            };
-            if (const auto nested_type = hir_callable_type(
-                    nested->body, formal->width)) {
-                actual_width = nested_type->width;
-                actual_domain = nested_type->domain;
-            }
-        }
-    }
-    auto actual_subtype = hir_vhdl_expression_subtype(actual_id);
-    if (actual && actual->vhdl != nullptr
-        && actual->vhdl->kind
-            == semantic::vhdl::ExpressionKind::slice
-        && actual->vhdl->operands.size() == 3U
-        && actual->vhdl->range_direction != semantic::vhdl::WrittenRangeDirection::none) {
-        // A slice of a named object can retain its exact bounds and packed
-        // width even when the generic expression-subtype query has no
-        // selected subtype for the plain object name. Recover the declared
-        // array identity from that object, then apply the slice's own range
-        // before overload compatibility is decided. This preserves
-        // nominal-array and constrained-shape checks instead of accepting a
-        // same-width value from an unrelated array type.
-        const auto prefix_id = actual->vhdl->operands.front();
-        const auto prefix = specialized_hir_unit_->find_expression(prefix_id);
-        const auto target = prefix && prefix->vhdl != nullptr
-                && prefix->vhdl->kind
-                    == semantic::vhdl::ExpressionKind::name
-            ? hir_target_declaration(prefix_id)
-            : std::nullopt;
-        const auto object = target
-            ? specialized_hir_unit_->find_declaration(*target)
-            : std::nullopt;
-        using Form = semantic::vhdl::DeclarationForm;
-        const bool object_declaration = object && object->vhdl != nullptr
-            && (semantic::vhdl::is_value_object_form(object->vhdl->form)
-                || object->vhdl->form == Form::alias)
-            && object->vhdl->subtype;
-        auto selected_subtype = object_declaration
-            ? hir_effective_vhdl_subtype(*object->vhdl->subtype)
-            : std::nullopt;
-        const auto base_width = object_declaration
-            ? hir_expression_width(prefix_id, process_scope)
-            : std::nullopt;
-        const auto base_range = object_declaration
-            ? hir_expression_range(prefix_id, process_scope)
-            : std::nullopt;
-        const auto selected_left = hir_constant_integer(
-            actual->vhdl->operands[1]);
-        const auto selected_right = hir_constant_integer(
-            actual->vhdl->operands[2]);
-        const auto array_index_constraint_count = selected_subtype
-            ? std::ranges::count_if(
-                  selected_subtype->constraints,
-                  [](const semantic::vhdl::RangeConstraint& candidate) {
-                      return candidate.kind
-                          == semantic::vhdl::RangeKind::array_index;
-                  })
-            : 0;
-        const auto array_type_id = selected_subtype
-                && selected_subtype->type_mark.target.valid()
-            ? std::optional<semantic::TypeId> {
-                  base_type(selected_subtype->type_mark.target)
-              }
-            : std::nullopt;
-        const auto array_type = array_type_id && array_type_id->valid()
-            ? specialized_hir_unit_->find_type(*array_type_id)
-            : std::nullopt;
-        const auto array_family = selected_subtype
-            ? hir_vhdl_array_type_family(*selected_subtype)
-            : std::nullopt;
-        // A subtype of a predefined vector can end at a retained subtype
-        // whose builtin base has no TypeId. User-defined array families
-        // still require their concrete rank-one array definition.
-        const bool predefined_vector = array_family
-            && !array_family->starts_with("type:");
-        const bool rank_one = array_index_constraint_count == 1
-            && (predefined_vector
-                || (array_type && array_type->vhdl != nullptr
-                    && array_type->vhdl->form
-                        == semantic::vhdl::TypeForm::array
-                    && array_type->vhdl->array_dimensions.size() == 1U));
-        if (selected_subtype && base_width && *base_width != 0U
-            && base_range && selected_left && selected_right && rank_one
-            && array_family) {
-            const auto base_distance
-                = index_distance(base_range->left, base_range->right);
-            const auto selected_distance
-                = index_distance(*selected_left, *selected_right);
-            const bool base_nonnull
-                = base_range->descending
-                ? base_range->left >= base_range->right
-                : base_range->left <= base_range->right;
-            const bool selected_descending
-                = actual->vhdl->range_direction == semantic::vhdl::WrittenRangeDirection::downto;
-            const bool selected_nonnull = selected_descending
-                ? *selected_left >= *selected_right
-                : *selected_left <= *selected_right;
-            const auto base_count = base_distance + 1U;
-            const auto selected_count = selected_distance + 1U;
-            const auto within_base = [&](const std::int64_t bound) {
-                return bound
-                        >= std::min(base_range->left, base_range->right)
-                    && bound
-                        <= std::max(base_range->left, base_range->right);
-            };
-            const bool range_matches = base_nonnull && selected_nonnull
-                && base_distance
-                    != std::numeric_limits<std::uint64_t>::max()
-                && selected_distance
-                    != std::numeric_limits<std::uint64_t>::max()
-                && selected_count != 0U
-                && base_count != 0U
-                && base_count != std::numeric_limits<std::uint64_t>::max()
-                && base_count
-                    <= std::numeric_limits<std::size_t>::max()
-                && selected_count
-                    <= std::numeric_limits<std::size_t>::max()
-                && selected_descending == base_range->descending
-                && within_base(*selected_left)
-                && within_base(*selected_right)
-                && *base_width % base_count == 0U;
-            if (range_matches) {
-                const auto element_width = *base_width
-                    / static_cast<std::size_t>(base_count);
-                if (element_width != 0U
-                    && selected_count
-                        <= std::numeric_limits<std::size_t>::max()
-                            / element_width) {
-                    auto range = std::ranges::find_if(
-                        selected_subtype->constraints,
-                        [](const semantic::vhdl::RangeConstraint& candidate) {
-                            return candidate.kind
-                                == semantic::vhdl::RangeKind::array_index;
-                        });
-                    if (range != selected_subtype->constraints.end()) {
-                        range->left = *selected_left;
-                        range->right = *selected_right;
-                        range->left_expression
-                            = actual->vhdl->operands[1];
-                        range->right_expression
-                            = actual->vhdl->operands[2];
-                        range->descending = selected_descending;
-                        range->direction_from_bounds = false;
-                        range->null = false;
-                        range->source = actual->vhdl->source;
-                        selected_subtype->unconstrained = false;
-                        selected_subtype->executable_width
-                            = selected_count * element_width;
-                        actual_subtype = std::move(selected_subtype);
-                    }
-                }
-            }
-        }
-    }
-    bool actual_is_function_name { };
-    if (!actual_subtype
-        && actual_kind == semantic::vhdl::ExpressionKind::name) {
-        const auto actual_declaration
-            = hir_referenced_declaration(actual_id);
-        const auto declaration = actual_declaration
-            ? specialized_hir_unit_->find_declaration(
-                  *actual_declaration)
-            : std::nullopt;
-        if (declaration && declaration->vhdl != nullptr
-            && declaration->vhdl->callable
-            && declaration->vhdl->callable->function) {
-            actual_is_function_name = true;
-            const auto& profile = declaration->vhdl->callable;
-            if (profile->return_type) {
-                actual_subtype = *profile->return_type;
-            } else if (declaration->vhdl->subtype) {
-                actual_subtype = *declaration->vhdl->subtype;
-            }
-        }
-    }
-    if (actual_subtype && actual_subtype->unconstrained) {
-        if (const auto shape = hir_vhdl_function_result_shape(
-                actual_id, process_scope)) {
-            // A function actual keeps its nominal return type, but its
-            // instantiated result bounds replace the type's placeholder.
-            semantic::vhdl::RangeConstraint range;
-            range.kind = semantic::vhdl::RangeKind::array_index;
-            range.left = shape->range.left;
-            range.right = shape->range.right;
-            range.descending = shape->range.descending;
-            actual_subtype->constraints = { std::move(range) };
-            actual_subtype->executable_width = shape->width;
-            actual_subtype->unconstrained = false;
-        }
-    }
-    const auto effective_actual_subtype = actual_subtype
-        ? hir_effective_vhdl_subtype(*actual_subtype)
-        : std::nullopt;
-    if (formal_subtype
-        && formal_subtype->unspecified_class
-            != semantic::vhdl::UnspecifiedTypeClass::none) {
-        inference.uses_unspecified_type = true;
-        const auto& inference_identity
-            = formal_subtype->unspecified_inference_identity;
-        if (!inference_identity.empty() && effective_actual_subtype) {
-            const auto actual_identity
-                = effective_actual_subtype->type_mark.target.valid()
-                ? "type:"
-                    + std::to_string(
-                        base_type(effective_actual_subtype->type_mark.target)
-                            .value())
-                : "profile:"
-                    + std::to_string(static_cast<unsigned>(
-                        effective_actual_subtype->domain))
-                    + ":"
-                    + std::to_string(
-                        effective_actual_subtype->executable_width.value_or(
-                            0U));
-            const auto [found, inserted] = inference.actual_types.emplace(
-                inference_identity, actual_identity);
-            if (!inserted && found->second != actual_identity) {
-                return false;
-            }
-        }
-    }
-    if (effective_actual_subtype && !context_dependent_actual) {
-        const auto effective_width = effective_actual_subtype->executable_width
-            ? effective_actual_subtype->executable_width
-            : effective_actual_subtype->domain
-                    == semantic::vhdl::ValueDomain::integer
-                && effective_actual_subtype->integer_storage_width != 0U
-            ? std::optional<std::uint64_t> {
-                  effective_actual_subtype->integer_storage_width
-              }
-            : std::nullopt;
-        if (effective_width
-            && *effective_width <= std::numeric_limits<std::size_t>::max()) {
-            actual_width = static_cast<std::size_t>(*effective_width);
-        }
-        const bool actual_is_array
-            = hir_vhdl_array_type_family(*effective_actual_subtype)
-                .has_value();
-        const auto actual_standard_identity = actual_is_array
-            ? hir_vhdl_standard_array_builtin_type(
-                  *specialized_hir_unit_, *effective_actual_subtype,
-                  actual && actual->vhdl != nullptr
-                      ? actual->vhdl->scope : process_scope,
-                  hir_generic_binding_frames_)
-            : semantic::vhdl::BuiltinTypeIdentity::none;
-        const auto standard_storage_domain
-            = standard_array_storage_domain(actual_standard_identity);
-        if (standard_storage_domain
-            && *standard_storage_domain != frontend::ValueDomain::String) {
-            actual_domain = standard_storage_domain;
-        } else if (effective_actual_subtype->domain
-                != semantic::vhdl::ValueDomain::unknown) {
-            actual_domain = callable_vhdl_domain(
-                effective_actual_subtype->domain);
-        }
-    }
-    const auto same_nominal_array = formal_subtype
-        && effective_actual_subtype
-        && hir_vhdl_same_nominal_array_type(
-            *formal_subtype, *effective_actual_subtype, process_scope);
-    // A TypeId-backed wide-element array keeps its semantic element domain
-    // (for example INTEGER) in the subtype, while its packed callable value
-    // can use the Bit2 register domain. The exact rank-one nominal identity
-    // above proves that this is a representation-domain difference for the
-    // same VHDL array type, not a conversion between distinct array types.
-    const bool same_nominal_packed_array_domain
-        = same_nominal_array
-        && formal->domain == frontend::ValueDomain::Bit2
-        && actual_domain
-        && *actual_domain == frontend::ValueDomain::Integer;
-    const auto record_type_identity = [&](const auto& subtype)
-        -> std::optional<semantic::TypeId> {
-        if (!subtype || !subtype->type_mark.target.valid()) {
-            return std::nullopt;
-        }
-        const auto identity = base_type(subtype->type_mark.target);
-        const auto definition = identity.valid()
-            ? specialized_hir_unit_->find_type(identity)
-            : std::nullopt;
-        return definition && definition->vhdl != nullptr
-                && definition->vhdl->form
-                    == semantic::vhdl::TypeForm::record
-            ? std::optional { identity }
-            : std::nullopt;
-    };
-    const auto formal_record_identity = record_type_identity(formal_subtype);
-    const auto actual_record_identity
-        = record_type_identity(effective_actual_subtype);
-    const bool formal_record = formal_record_identity.has_value();
-    // Overload resolution compares base types (IEEE 1076-2008 12.5). A record
-    // actual of the formal's own record type matches whatever storage domain
-    // its subtype carries; a generic package's record whose elements have a
-    // generic type takes the instance's element domain only in the formal.
-    const bool same_nominal_record = formal_record
-        && actual_record_identity
-        && *actual_record_identity == *formal_record_identity;
-    const bool domain_matches
-        = (actual_domain && *actual_domain == formal->domain)
-        || same_nominal_packed_array_domain
-        || same_nominal_record;
-    // Packed domain and width do not make a scalar physical value applicable
-    // to a record overload. Record actuals need exact nominal identity; an
-    // aggregate is the sole context-typed exception and is validated against
-    // the formal record's element types by the aggregate path.
-    const bool record_profile_matches = !formal_record
-        || aggregate_actual
-        || (actual_record_identity
-            && *actual_record_identity == *formal_record_identity);
-    // The standard numeric and logic functions return integer, logic,
-    // Boolean or array values, never a physical one (IEEE 1076-2019 16.7,
-    // 16.8), even where their result has no retained subtype.
-    if (!effective_actual_subtype && formal_subtype
-        && hir_vhdl_standard_function_profile(actual_id)) {
-        const auto root = formal_subtype->type_mark.target.valid()
-            ? specialized_hir_unit_->find_type(
-                  base_type(formal_subtype->type_mark.target))
-            : std::nullopt;
-        if (support::is_vhdl_time_type_name(lowercase_ascii_copy(
-                simple_name_of(formal_subtype->type_mark.spelling)))
-            || (root && root->vhdl != nullptr
-                && root->vhdl->form == semantic::vhdl::TypeForm::physical)) {
-            return false;
-        }
-    }
-    const auto same_nominal_type = context_dependent_actual
-        || !formal_subtype || !effective_actual_subtype
-        || !formal_subtype->type_mark.target.valid()
-        || !effective_actual_subtype->type_mark.target.valid()
-        || base_type(formal_subtype->type_mark.target)
-            == base_type(effective_actual_subtype->type_mark.target)
-        || same_nominal_array
-        || (!resolution.generic_bindings.empty()
-            && generic_types_match(formal_subtype->type_mark.target,
-                effective_actual_subtype->type_mark.target));
-    const bool unresolved_function_array_profile = actual_is_function_name
-        && formal_subtype
-        && hir_vhdl_array_type_family(*formal_subtype).has_value()
-        && !effective_actual_subtype;
-    const auto array_shapes_match = same_nominal_array
-            && !formal_subtype->unconstrained
-            && !formal_subtype->constraints.empty()
-        ? hir_resolver().vhdl_array_lengths_match(
-              *formal_subtype,
-              formal_declaration->vhdl->scope,
-              *effective_actual_subtype,
-              actual && actual->vhdl != nullptr
-                  ? actual->vhdl->scope
-                  : process_scope)
-        : std::optional<bool> { };
-    // A string literal has as many elements as characters (IEEE 1076-2019
-    // 9.3.2); it does not belong to a constrained formal of another length
-    // (4.2.2.1), whatever its nominal type.
-    const bool constrained_literal_actual = actual_kind
-            == semantic::vhdl::ExpressionKind::string_literal
-        && formal_subtype && !formal_subtype->unconstrained
-        && !formal_subtype->constraints.empty();
-    const bool rejects_actual
-        = !actual_width || !actual_domain || !domain_matches
-        || !same_nominal_type
-        || !record_profile_matches
-        || unresolved_function_array_profile
-        || (array_shapes_match && !*array_shapes_match)
-        || (formal->domain != frontend::ValueDomain::Integer
-            && *actual_width != formal->width
-            && (!same_nominal_array || constrained_literal_actual))
-        || (formal_record && !aggregate_actual
-            && *actual_width != formal->width);
-    if (rejects_actual) {
-        return false;
-    }
-    // Array actuals must belong to the formal's array type; a scalar BIT or
-    // STD_ULOGIC value is not an array.
-    if (formal_subtype && !context_dependent_actual) {
-        const auto formal_family = hir_vhdl_array_type_family(*formal_subtype);
-        const auto actual_family = actual_subtype
-            ? hir_vhdl_array_type_family(*actual_subtype)
-            : std::nullopt;
-        const auto scalar_name = actual_subtype
-            ? std::string_view { actual_subtype->type_mark.spelling }
-            : std::string_view { };
-        const bool scalar_logic_actual = actual_subtype
-            && actual_subtype->constraints.empty()
-            && ((actual_subtype->type_mark.resolved()
-                    && semantic::vhdl_native_logic9(*specialized_hir_unit_,
-                        actual_subtype->type_mark.target))
-                || scalar_name == "bit");
-        // A record value is not an array (IEEE 1076-2008 5.3.1).
-        if ((formal_family && actual_family && *formal_family != *actual_family)
-            || (formal_family && !actual_family && scalar_logic_actual)
-            || (formal_family && actual_record_identity)
-            || (actual_family && !formal_family
-                && formal_subtype->unspecified_class
-                    == semantic::vhdl::UnspecifiedTypeClass::none)) {
-            return false;
-        }
-    }
-    return true;
-}
-
-bool Lowerer::hir_vhdl_overload_profile_applies(
-    const semantic::ExpressionId expression_id,
-    const semantic::DeclarationId callable) const
-{
-    const auto resolution = hir_callable_resolution(callable);
-    if (!resolution) {
-        return true;
-    }
-    hir_generic_binding_frames_.push_back(resolution->generic_bindings);
-    const PopBackGuard generic_scope { hir_generic_binding_frames_ };
-    const auto declaration = specialized_hir_unit_->find_declaration(
-        resolution->body);
-    if (!declaration || declaration->vhdl == nullptr
-        || !declaration->vhdl->callable
-        || !declaration->vhdl->nested_scope) {
-        return true;
-    }
-    const auto actuals = bind_hir_function_actuals(
-        expression_id, resolution->body);
-    const auto& formals = declaration->vhdl->callable->formals;
-    if (!actuals || actuals->size() != formals.size()) {
-        return false;
-    }
-    HirVhdlOverloadInference inference;
-    return std::ranges::all_of(
-        hir_vhdl_actual_match_order(*specialized_hir_unit_, *actuals),
-        [&](const std::size_t index) {
-            return hir_vhdl_actual_matches_formal(*resolution,
-                formals[index], *declaration->vhdl->nested_scope,
-                (*actuals)[index], hir_process_scope_, inference);
-        });
-}
-
-// Overload resolution of a call depends on its actuals' subtypes, the
-// context width, the scopes and the generic bindings (IEEE 1076-2008 12.5).
+// A call's callee is the one the typing of its analyzed unit stored (IEEE
+// 1076-2019 12.5), reached under the scopes and generic bindings.
 // A native subprogram of a precompiled standard package has no body to
 // lower as a call: fsim implements it on its own paths (operators, TEXTIO,
 // NUMERIC_STD conversions, ...), which find it by hir_vhdl_native_callee.
 std::optional<Lowerer::HirCallableResolution>
 Lowerer::native_filtered_hir_vhdl_function_call(
     const semantic::ExpressionId expression_id,
-    const semantic::ScopeId process_scope,
-    const std::size_t contextual_width) const
+    const semantic::ScopeId process_scope) const
 {
     auto result = compute_hir_vhdl_function_call(
-        expression_id, process_scope, contextual_width);
+        expression_id, process_scope);
     if (result) {
         const auto body = specialized_hir_unit_->find_declaration(result->body);
         if (body && body->vhdl != nullptr
@@ -20923,13 +19663,13 @@ Lowerer::resolve_hir_vhdl_function_call(
     }
     if (!hir_vhdl_expression_subtype_cacheable()) {
         return native_filtered_hir_vhdl_function_call(
-            expression_id, process_scope, contextual_width);
+            expression_id, process_scope);
     }
     const auto scope = hir_process_scope_;
     const auto frames = hir_binding_frames_state();
     if (!frames) {
         return native_filtered_hir_vhdl_function_call(
-            expression_id, process_scope, contextual_width);
+            expression_id, process_scope);
     }
     if (const auto found
         = hir_vhdl_function_call_cache_.find(expression_id.value());
@@ -20945,7 +19685,7 @@ Lowerer::resolve_hir_vhdl_function_call(
     }
     const auto fallback_calls = hir_boundary_fallback_calls_;
     auto result = native_filtered_hir_vhdl_function_call(
-        expression_id, process_scope, contextual_width);
+        expression_id, process_scope);
     constexpr std::size_t maximum_entries { 1U << 16U };
     if (hir_boundary_fallback_calls_ != fallback_calls
         || hir_vhdl_function_call_cache_entries_ >= maximum_entries
@@ -20966,8 +19706,7 @@ Lowerer::resolve_hir_vhdl_function_call(
 std::optional<Lowerer::HirCallableResolution>
 Lowerer::compute_hir_vhdl_function_call(
     const semantic::ExpressionId expression_id,
-    const semantic::ScopeId process_scope,
-    const std::size_t contextual_width) const
+    const semantic::ScopeId process_scope) const
 {
     const auto expression = specialized_hir_unit_->find_expression(
         expression_id);
@@ -20990,378 +19729,180 @@ Lowerer::compute_hir_vhdl_function_call(
         return std::nullopt;
     }
 
-    // An arithmetic operator typed without a selected declaration is the
-    // predefined operator: no user overload accepts it in its context
-    // (9.2.6, 12.5).
-    if (expression->vhdl->kind == semantic::vhdl::ExpressionKind::binary
-        && expression->vhdl->type && !expression->vhdl->resolved_declaration) {
-        const auto op = lowercase_ascii_copy(expression->vhdl->text);
-        if (op == "+" || op == "-" || op == "*" || op == "/" || op == "mod"
-            || op == "rem" || op == "**") {
-            return std::nullopt;
-        }
-    }
     // An analyzed unit's call is the declaration compile-time typing stored
     // (IEEE 1076-2019 12.5): the one path, with no width-keyed applicability
-    // matching and no contextual fallback. A predefined operation has no
-    // declaration: the predefined operator is used.
-    // A call inside a generic unit elaborated with generic actuals denotes
-    // the actual's operation (IEEE 1076-2019 5.8.3, 6.5.3): the binding
-    // frames decide it (BD2 V4 re-analyzes instances).
-    const bool analyzed_unit
-        = hir_resolver().vhdl_scope_analyzed(expression->vhdl->scope)
-        && hir_generic_binding_frames_.empty();
-    if (analyzed_unit && !expression->vhdl->resolved_declaration
-        && expression->vhdl->predefined_operation
-            != semantic::vhdl::PredefinedOperation::none) {
+    // matching and no contextual fallback. A meaning without a declaration
+    // calls no subprogram declared in the design: a predefined operation
+    // (predefined_operation), a STANDARD function such as "abs" or TO_STRING
+    // (resolved_standard, 16.3), an allocator, a conversion or a type mark;
+    // its own lowering applies it.
+    // Generic actuals are substituted at analysis (4.4/4.9 copies) or by
+    // the design entity's specialization (6.5.6, 6.5.7.2): a stored result
+    // is the 12.5 result everywhere (gate BD2 K4).
+    if (!expression->vhdl->resolved_declaration) {
         return std::nullopt;
     }
-    // A STANDARD type or subtype name (a conversion's mark) is no callable:
-    // the analyzed name stores it (12.3, 16.3).
-    if (analyzed_unit && !expression->vhdl->resolved_declaration
-        && expression->vhdl->referenced_name->analyzed
-        && expression->vhdl->referenced_name->standard
-            != support::StandardDeclaration::none) {
+    // `f(i)` that the typing read as `f()(i)` (an index interpretation
+    // with f as its callee, 8.4, 4.2.2.1) calls f without actuals: it is
+    // resolved only as that call (hir_vhdl_defaulted_calls_), and a call
+    // the typing read with its actuals is never re-read without them.
+    if ((expression->vhdl->interpretation
+            == semantic::vhdl::Interpretation::index)
+        != hir_vhdl_defaulted_calls_.contains(expression_id.value())) {
         return std::nullopt;
     }
-    if (analyzed_unit && expression->vhdl->resolved_declaration) {
-        const auto stored = *expression->vhdl->resolved_declaration;
-        // A native operator of a precompiled standard package is lowered by
-        // the operator lowering, never as a call (see below).
-        if (expression->vhdl->kind == semantic::vhdl::ExpressionKind::unary
-            || expression->vhdl->kind == semantic::vhdl::ExpressionKind::binary) {
-            const auto declaration = specialized_hir_unit_->find_declaration(stored);
-            if (declaration && declaration->vhdl != nullptr
-                && semantic::vhdl_native_of(*declaration->vhdl) != nullptr) {
-                return std::nullopt;
-            }
-        }
-        // A subprogram of a generic package is reached through its
-        // instance's generic environment, which the candidates carry (4.9;
-        // BD2 V4 re-analyzes instances). A sibling call in a generic
-        // package body is elaborated under binding frames (not here).
-        const auto direct = [&] {
-            const auto declaration = specialized_hir_unit_->find_declaration(stored);
-            const auto* scope = declaration && declaration->vhdl != nullptr
-                ? specialized_hir_unit_->design().find_scope(declaration->vhdl->scope)
-                : nullptr;
-            const auto owner = scope != nullptr
-                ? specialized_hir_unit_->design().find_unit(scope->unit)
-                : std::nullopt;
-            if (!owner || owner->vhdl == nullptr) {
-                return false;
-            }
-            using Kind = semantic::vhdl::UnitKind;
-            if (owner->vhdl->kind != Kind::package) {
-                return true;
-            }
-            using Form = semantic::vhdl::DeclarationForm;
-            return std::ranges::none_of(owner->vhdl->declarations,
-                [&](const semantic::DeclarationId id) {
-                    const auto member = specialized_hir_unit_->find_declaration(id);
-                    if (!member || member->vhdl == nullptr) {
-                        return false;
-                    }
-                    const auto form = member->vhdl->form;
-                    return form == Form::generic_constant || form == Form::generic_type
-                        || form == Form::generic_function || form == Form::generic_procedure
-                        || form == Form::generic_package;
-                });
-        }();
-        auto chosen = direct ? hir_callable_resolution(stored) : std::nullopt;
-        // `obj.m(...)`: the stored name selects the object (8.3) and the
-        // typing the method; the method's resolution through the object
-        // carries the generic actuals of the instance declaring its
-        // protected type (4.9, 5.6.2).
-        const auto& called = *expression->vhdl->referenced_name;
-        if (called.analyzed && called.selected && called.selected_parts != 0U) {
-            const auto object = specialized_hir_unit_->find_declaration(*called.selected);
-            if (object && object->vhdl != nullptr && !object->vhdl->callable
-                && object->vhdl->form != semantic::vhdl::DeclarationForm::alias) {
-                const auto methods = hir_vhdl_protected_method_resolutions(
-                    called, expression->vhdl->scope, true);
-                const auto method = std::ranges::find_if(methods,
-                    [&](const HirCallableResolution& resolution) {
-                        return resolution.key == stored || resolution.body == stored;
-                    });
-                if (method != methods.end()) {
-                    chosen = *method;
-                }
-            }
-        }
-        if (!direct && !chosen) {
-            const auto candidates = hir_vhdl_callable_resolutions(
-                *expression->vhdl->referenced_name, expression->vhdl->scope);
-            auto found = std::ranges::find_if(candidates,
-                [&](const HirCallableResolution& resolution) {
-                    return resolution.key == stored || resolution.body == stored;
-                });
-            if (found == candidates.end()) {
-                // The typing selected a member of a generic package through
-                // an interface package or a use of the instance (6.5.5,
-                // 6.5.7.2); in the elaborated design it denotes that member's
-                // copy in the package instance (4.9): the declaration at the
-                // same ordinal of the instance expanded from that template.
-                found = std::ranges::find_if(candidates,
-                    [&](const HirCallableResolution& resolution) {
-                        return hir_vhdl_instance_counterpart(
-                            stored, resolution.key);
-                    });
-            }
-            if (found != candidates.end()) {
-                chosen = *found;
-            }
-        }
-        if (!chosen) {
-            return std::nullopt;
-        }
-        // The chosen subprogram's formals constrain the actuals (an actual
-        // whose length differs from a constrained formal's is an error,
-        // 14.3.x / 5.3.2.2): such a call is reported, not lowered.
-        if (const auto actuals
-            = bind_hir_function_actuals(expression_id, chosen->body);
-            actuals
-            && !hir_vhdl_actual_lengths_fit(
-                chosen->body, *actuals, process_scope)) {
-            return std::nullopt;
-        }
-        return chosen;
-    }
-    auto candidates = hir_vhdl_callable_resolutions(
-        *expression->vhdl->referenced_name,
-        expression->vhdl->scope);
-    // A native operator of a precompiled standard package (STD_LOGIC_1164
-    // "and", NUMERIC_STD "+", ...) is lowered by fsim's operator lowering,
-    // never as a call: it is no candidate here (and matching each of them
-    // against every operand made nested operator chains exponential).
+    const auto stored = *expression->vhdl->resolved_declaration;
+    // A native operator of a precompiled standard package is lowered by
+    // the operator lowering, never as a call.
     if (expression->vhdl->kind == semantic::vhdl::ExpressionKind::unary
         || expression->vhdl->kind == semantic::vhdl::ExpressionKind::binary) {
-        std::erase_if(candidates, [&](const HirCallableResolution& candidate) {
-            const auto declaration = specialized_hir_unit_->find_declaration(
-                candidate.body.valid() ? candidate.body : candidate.key);
-            return declaration && declaration->vhdl != nullptr
-                && semantic::vhdl_native_of(*declaration->vhdl) != nullptr;
-        });
-    }
-    if (candidates.empty()) {
-        const auto& call = *expression->vhdl;
-        if (!call.referenced_name->analyzed
-            && call.interpretation != semantic::vhdl::Interpretation::none) {
-            // An operator or attribute call: name analysis stores no name
-            // for it, the typing decided it (12.5). Declarations of a
-            // protected type are not visible outside it (12.3), so only a
-            // method alias the typing selected reaches a method (6.6.3).
-            const auto decided_view = call.resolved_declaration
-                ? specialized_hir_unit_->find_declaration(
-                      *call.resolved_declaration)
-                : std::nullopt;
-            const auto* decided = decided_view ? decided_view->vhdl : nullptr;
-            if (decided != nullptr
-                && decided->form == semantic::vhdl::DeclarationForm::alias
-                && decided->alias_signature && decided->alias_target) {
-                auto alias_name = *call.referenced_name;
-                alias_name.selected = *call.resolved_declaration;
-                alias_name.overloads.clear();
-                alias_name.analyzed = true;
-                candidates = hir_vhdl_protected_method_resolutions(
-                    alias_name, call.scope, true);
-            }
-        } else if (call.kind != semantic::vhdl::ExpressionKind::unary
-            && call.kind != semantic::vhdl::ExpressionKind::binary) {
-            // An infix operator with no visible candidate denotes no method:
-            // a method alias would be a visible candidate itself (12.3).
-            candidates = hir_vhdl_protected_method_resolutions(
-                *call.referenced_name, call.scope, true);
-        }
-    }
-    // A relation the type resolution typed BOOLEAN is not a user overload
-    // returning another type (IEEE 1076-2008 9.2.3, 12.5).
-    if (expression->vhdl->kind == semantic::vhdl::ExpressionKind::binary
-        && semantic::vhdl_standard_type_is(
-            expression->vhdl->type, support::StandardDeclaration::boolean)
-        && (expression->vhdl->text == "=" || expression->vhdl->text == "/="
-            || expression->vhdl->text == "<" || expression->vhdl->text == "<="
-            || expression->vhdl->text == ">"
-            || expression->vhdl->text == ">=")) {
-        const auto resolver = hir_resolver();
-        std::erase_if(candidates, [&](const HirCallableResolution& candidate) {
-            const auto declaration = specialized_hir_unit_->find_declaration(
-                candidate.body.valid() ? candidate.body : candidate.key);
-            if (!declaration || declaration->vhdl == nullptr
-                || !declaration->vhdl->callable) {
-                return false;
-            }
-            const auto& source = *declaration->vhdl;
-            const auto return_subtype = source.callable->return_type
-                ? source.callable->return_type
-                : source.subtype;
-            const auto subtype = return_subtype
-                ? resolver.effective_vhdl_subtype(
-                      *return_subtype, source.scope)
-                : std::nullopt;
-            return subtype
-                && subtype->domain != semantic::vhdl::ValueDomain::boolean
-                && subtype->domain != semantic::vhdl::ValueDomain::unknown;
-        });
-        if (candidates.empty()) {
+        const auto declaration = specialized_hir_unit_->find_declaration(stored);
+        if (declaration && declaration->vhdl != nullptr
+            && semantic::vhdl_native_of(*declaration->vhdl) != nullptr) {
             return std::nullopt;
         }
     }
-    // Width-keyed overload matching: serves only non-analyzed units
-    // (generic-package instance expansions, unanalyzed links), BD2 V4.
-    std::optional<HirCallableResolution> checker_resolution;
-    const auto& referenced_name = *expression->vhdl->referenced_name;
-    if (referenced_name.selected) {
-        checker_resolution = hir_callable_resolution(
-            *referenced_name.selected);
-    }
-    if (!checker_resolution
-        && expression->vhdl->kind != semantic::vhdl::ExpressionKind::unary
-        && expression->vhdl->kind != semantic::vhdl::ExpressionKind::binary) {
-        // Operator reference queries use this profile matcher themselves;
-        // only ordinary calls need the declaration-resolution fallback.
-        if (const auto referenced
-            = hir_referenced_declaration(expression_id)) {
-            checker_resolution = hir_callable_resolution(*referenced);
-        }
-    }
-    const bool linked_package_call
-        = expression->vhdl->kind
-                == semantic::vhdl::ExpressionKind::call
-        && candidates.size() == 1U
-        && candidates.front().package_instance.has_value();
-    const bool checker_selected_generic_call
-        = expression->vhdl->kind
-                == semantic::vhdl::ExpressionKind::call
-        && checker_resolution
-        && !checker_resolution->generic_bindings.empty();
-    std::optional<HirCallableResolution> selected;
-    std::optional<HirCallableResolution> contextual_fallback;
-    std::vector<HirCallableResolution> applicable;
-    bool ambiguous { };
-    for (const auto& resolution : candidates) {
-        hir_generic_binding_frames_.push_back(
-            resolution.generic_bindings);
-        const PopBackGuard generic_scope { hir_generic_binding_frames_ };
-        const auto declaration = specialized_hir_unit_->find_declaration(
-            resolution.body);
-        const auto type = hir_callable_type(
-            resolution.body, contextual_width);
-        const auto actuals = bind_hir_function_actuals(
-            expression_id, resolution.body);
-        const auto unconstrained_result = [&]() {
-            if (!declaration || declaration->vhdl == nullptr) {
-                return std::optional<semantic::vhdl::SubtypeIndication> { };
-            }
-            const auto& callable = declaration->vhdl->callable;
-            if (callable && callable->return_type) {
-                return hir_effective_vhdl_subtype(
-                    *callable->return_type);
-            }
-            return declaration->vhdl->subtype
-                ? hir_effective_vhdl_subtype(*declaration->vhdl->subtype)
-                : std::optional<semantic::vhdl::SubtypeIndication> { };
-        }();
-        // A result whose bounds come from the call's actuals or context has
-        // no width of its own here; overload resolution still decides it by
-        // profile (IEEE 1076-2008 12.5).
-        const bool context_dependent_result = unconstrained_result
-            && hir_vhdl_context_sized(*unconstrained_result);
-        if (!declaration || declaration->vhdl == nullptr
-            || !declaration->vhdl->callable
-            || !declaration->vhdl->callable->function
-            || !declaration->vhdl->nested_scope || !actuals
-            || (!type && !context_dependent_result)) {
-            continue;
-        }
-
-        const auto scope = *declaration->vhdl->nested_scope;
-        const auto& formals = declaration->vhdl->callable->formals;
-        HirVhdlOverloadInference inference;
-        bool compatible = formals.size() == actuals->size();
-        const auto actual_order = hir_vhdl_actual_match_order(
-            *specialized_hir_unit_, *actuals);
-        for (const auto index : actual_order) {
-            if (!compatible) {
-                break;
-            }
-            compatible = hir_vhdl_actual_matches_formal(resolution,
-                formals[index], scope, (*actuals)[index], process_scope,
-                inference);
-        }
-        if (inference.uses_unspecified_type
-            && !expression->vhdl->unspecified_type_inference_unique) {
-            compatible = false;
-        }
-        if (!compatible) {
-            continue;
-        }
-        applicable.push_back(resolution);
-        auto& destination = !type || contextual_width == 0U
-                || type->width == contextual_width
-            ? selected
-            : contextual_fallback;
-        // One subprogram visible both as a generic package's declaration and
-        // through an instance of it is not a homograph of itself (IEEE
-        // 1076-2008 12.3); the instance's view carries its generic actuals.
-        if (destination && destination->body == resolution.body
-            && (destination->key == resolution.key
-                || destination->generic_bindings.empty()
-                || resolution.generic_bindings.empty())) {
-            if (destination->generic_bindings.empty()) {
-                destination = resolution;
-            }
-            continue;
-        }
-        if (destination) {
-            ambiguous = true;
-            continue;
-        }
-        destination = resolution;
-    }
-    // The design's context-typed resolution (IEEE 1076-2008 12.5) selects
-    // among the overloads whose profiles match the actuals, and decides a
-    // call whose actuals this width-keyed match rejects by type.
-    if (const auto& stored = expression->vhdl->resolved_declaration) {
-        const auto& pool = applicable.empty() ? candidates : applicable;
-        const auto chosen = std::ranges::find_if(pool,
-            [&](const HirCallableResolution& resolution) {
-                return resolution.key == *stored
-                    || resolution.body == *stored;
-            });
-        const auto actuals = chosen != pool.end() && applicable.empty()
-            ? bind_hir_function_actuals(expression_id, chosen->body)
+    // A subprogram of a generic package is reached through its
+    // instance's generic environment, which the candidates carry (4.9;
+    // BD2 V4 re-analyzes instances). A sibling call in a generic
+    // package body is elaborated under binding frames (not here).
+    const auto direct = [&] {
+        const auto declaration = specialized_hir_unit_->find_declaration(stored);
+        const auto* scope = declaration && declaration->vhdl != nullptr
+            ? specialized_hir_unit_->design().find_scope(declaration->vhdl->scope)
+            : nullptr;
+        const auto owner = scope != nullptr
+            ? specialized_hir_unit_->design().find_unit(scope->unit)
             : std::nullopt;
-        if (chosen != pool.end()
-            && (!applicable.empty()
-                || (actuals
-                    && hir_vhdl_actual_lengths_fit(
-                        chosen->body, *actuals, process_scope)))) {
-            return *chosen;
+        if (!owner || owner->vhdl == nullptr) {
+            return false;
+        }
+        using Kind = semantic::vhdl::UnitKind;
+        if (owner->vhdl->kind != Kind::package) {
+            return true;
+        }
+        using Form = semantic::vhdl::DeclarationForm;
+        return std::ranges::none_of(owner->vhdl->declarations,
+            [&](const semantic::DeclarationId id) {
+                const auto member = specialized_hir_unit_->find_declaration(id);
+                if (!member || member->vhdl == nullptr) {
+                    return false;
+                }
+                const auto form = member->vhdl->form;
+                return form == Form::generic_constant || form == Form::generic_type
+                    || form == Form::generic_function || form == Form::generic_procedure
+                    || form == Form::generic_package;
+            });
+    }();
+    auto chosen = direct ? hir_callable_resolution(stored) : std::nullopt;
+    // `obj.m(...)`: the stored name selects the object (8.3) and the
+    // typing the method; the method's resolution through the object
+    // carries the generic actuals of the instance declaring its
+    // protected type (4.9, 5.6.2).
+    // A method alias (6.6.3, `alias val is pt.value [return integer];`)
+    // denotes the method of its target's object: the name selects the
+    // alias, the typing stored the method.
+    const auto& called = *expression->vhdl->referenced_name;
+    if (called.analyzed && called.selected) {
+        const auto object = specialized_hir_unit_->find_declaration(*called.selected);
+        const bool method_alias = object && object->vhdl != nullptr
+            && object->vhdl->form == semantic::vhdl::DeclarationForm::alias
+            && object->vhdl->alias_signature && object->vhdl->alias_target;
+        const bool object_prefix = called.selected_parts != 0U && object
+            && object->vhdl != nullptr && !object->vhdl->callable
+            && object->vhdl->form != semantic::vhdl::DeclarationForm::alias;
+        if (method_alias || object_prefix) {
+            if (auto method = hir_vhdl_stored_candidate(
+                    hir_vhdl_protected_method_resolutions(
+                        called, expression->vhdl->scope, true),
+                    stored, true)) {
+                chosen = std::move(method);
+            }
         }
     }
-    if (ambiguous) {
+    if (!direct && !chosen) {
+        // The stored callee of a name through an instance is the
+        // instance's copy member (4.9, Declaration::instance_origin): it
+        // is itself a candidate, no counterpart step maps a template
+        // member to it.
+        const auto candidates = hir_vhdl_callable_resolutions(
+            called, expression->vhdl->scope);
+        const auto found = std::ranges::find_if(candidates,
+            [&](const HirCallableResolution& resolution) {
+                return resolution.key == stored || resolution.body == stored;
+            });
+        if (found != candidates.end()) {
+            chosen = *found;
+        }
+    }
+    if (!chosen) {
         return std::nullopt;
     }
-    if (selected) {
-        return selected;
+    // The chosen subprogram's formals constrain the actuals (an actual
+    // whose length differs from a constrained formal's is an error,
+    // 14.3.x / 5.3.2.2): such a call is reported, not lowered.
+    if (const auto actuals
+        = bind_hir_function_actuals(expression_id, chosen->body);
+        actuals
+        && !hir_vhdl_actual_lengths_fit(
+            chosen->body, *actuals, process_scope)) {
+        return std::nullopt;
     }
-    if (contextual_fallback) {
-        return contextual_fallback;
+    return chosen;
+}
+
+std::optional<Lowerer::HirCallableResolution>
+Lowerer::hir_vhdl_stored_candidate(
+    const std::span<const HirCallableResolution> candidates,
+    const semantic::DeclarationId stored,
+    const bool protected_methods) const
+{
+    // The stored subprogram itself.
+    if (const auto found = std::ranges::find_if(candidates,
+            [&](const HirCallableResolution& resolution) {
+                return resolution.key == stored || resolution.body == stored;
+            });
+        found != candidates.end()) {
+        return *found;
     }
-    // A unique instantiated-package resolution or checker-selected generic
-    // call is authoritative after HIR relocation. Its binding frame already
-    // captures specialization identity, so incomplete residual nominal
-    // metadata must not turn the resolved call into an overload diagnostic.
-    // Operators still require a matching profile: a sole visible user
-    // overload can be inapplicable, in which case lowering must continue with
-    // the predefined operator.
-    if (checker_selected_generic_call) {
-        return checker_resolution;
+    // A 4.9 copy of it: the instance body copy made at link time of a
+    // template subprogram the typing stored (Declaration::instance_origin).
+    const auto copy_of_stored = [&](const HirCallableResolution& resolution) {
+        for (const auto id : { resolution.key, resolution.body }) {
+            const auto copy = specialized_hir_unit_->find_declaration(id);
+            if (copy && copy->vhdl != nullptr
+                && copy->vhdl->instance_origin == stored) {
+                return true;
+            }
+        }
+        return false;
+    };
+    if (const auto found = std::ranges::find_if(candidates, copy_of_stored);
+        found != candidates.end()) {
+        return *found;
     }
-    return linked_package_call
-        ? std::optional { candidates.front() }
-        : std::nullopt;
+    if (!protected_methods) {
+        return std::nullopt;
+    }
+    // The typing stores a method's declaration in the protected type
+    // declaration; the body that executes is the subprogram body of the
+    // protected type body that completes it (5.6.3): same designator,
+    // conforming profile (4.10).
+    const auto declared = specialized_hir_unit_->find_declaration(stored);
+    if (!declared || declared->vhdl == nullptr || !declared->vhdl->callable) {
+        return std::nullopt;
+    }
+    const auto designator = support::vhdl_symbol(declared->vhdl->name);
+    const auto resolver = hir_resolver();
+    const auto found = std::ranges::find_if(candidates,
+        [&](const HirCallableResolution& resolution) {
+            const auto body = specialized_hir_unit_->find_declaration(resolution.body);
+            return body && body->vhdl != nullptr
+                && support::vhdl_symbol(body->vhdl->name) == designator
+                && resolver.vhdl_callable_profile_matches(
+                    stored, resolution.body, true);
+        });
+    return found != candidates.end() ? std::optional { *found } : std::nullopt;
 }
 
 std::optional<Lowerer::HirCallableResolution>
@@ -21379,124 +19920,72 @@ Lowerer::resolve_hir_vhdl_procedure_call(
             != semantic::vhdl::StatementKind::procedure_call) {
         return std::nullopt;
     }
-
-    auto candidates = hir_vhdl_callable_resolutions(
-        statement->vhdl->procedure, statement->vhdl->scope);
-    if (candidates.empty()) {
-        candidates = hir_vhdl_protected_method_resolutions(
-            statement->vhdl->procedure, statement->vhdl->scope, false);
-    }
-    std::optional<HirCallableResolution> checker_resolution;
-    if (statement->vhdl->procedure.selected) {
-        checker_resolution = hir_callable_resolution(
-            *statement->vhdl->procedure.selected);
-    }
-    const bool linked_package_call = candidates.size() == 1U
-        && candidates.front().package_instance.has_value();
-    const bool checker_selected_generic_call = checker_resolution
-        && !checker_resolution->generic_bindings.empty();
-    std::optional<HirCallableResolution> selected;
-    std::vector<HirCallableResolution> applicable;
-    bool ambiguous { };
-    for (const auto& resolution : candidates) {
-        hir_generic_binding_frames_.push_back(
-            resolution.generic_bindings);
-        const PopBackGuard generic_scope { hir_generic_binding_frames_ };
-        const auto declaration = specialized_hir_unit_->find_declaration(
-            resolution.body);
-        std::vector<std::optional<semantic::DeclarationId>> conversions;
-        const auto actuals = bind_hir_vhdl_procedure_actuals(
-            statement_id, resolution.body, &conversions);
-        if (!declaration || declaration->vhdl == nullptr
-            || !declaration->vhdl->callable
-            || declaration->vhdl->callable->function
-            || !declaration->vhdl->nested_scope || !actuals) {
-            continue;
-        }
-
-        const auto scope = *declaration->vhdl->nested_scope;
-        const auto& formals = declaration->vhdl->callable->formals;
-        HirVhdlOverloadInference inference;
-        bool compatible = formals.size() == actuals->size();
-        for (std::size_t index { };
-            compatible && index < formals.size(); ++index) {
-            // A converted formal's actual has the conversion's type.
-            if (conversions[index]) {
-                continue;
-            }
-            const bool matched = hir_vhdl_actual_matches_formal(resolution,
-                formals[index], scope, (*actuals)[index], process_scope,
-                inference);
-            compatible = matched;
-        }
-        if (!compatible) {
-            continue;
-        }
-        applicable.push_back(resolution);
-        // The same procedure seen through its generic package and an
-        // instance of it is one declaration (IEEE 1076-2008 12.3).
-        if (selected && selected->body == resolution.body
-            && (selected->key == resolution.key
-                || selected->generic_bindings.empty()
-                || resolution.generic_bindings.empty())) {
-            if (selected->generic_bindings.empty()) {
-                selected = resolution;
-            }
-            continue;
-        }
-        if (selected) {
-            ambiguous = true;
-            continue;
-        }
-        selected = resolution;
-    }
-    // The design's context-typed resolution (IEEE 1076-2008 12.5) selects
-    // among the profile matches, and decides a call whose actuals this
-    // width-keyed match rejects by type.
-    if (const auto& stored = statement->vhdl->resolved_procedure) {
-        const auto& pool = applicable.empty() ? candidates : applicable;
-        const auto chosen = std::ranges::find_if(pool,
-            [&](const HirCallableResolution& resolution) {
-                return resolution.key == *stored
-                    || resolution.body == *stored;
-            });
-        std::vector<std::optional<semantic::DeclarationId>> conversions;
-        const auto actuals = chosen != pool.end() && applicable.empty()
-            ? bind_hir_vhdl_procedure_actuals(
-                  statement_id, chosen->body, &conversions)
-            : std::nullopt;
-        if (chosen != pool.end()
-            && (!applicable.empty()
-                || (actuals
-                    && hir_vhdl_actual_lengths_fit(
-                        chosen->body, *actuals, process_scope)))) {
-            return *chosen;
-        }
-        // A procedure of a native standard package (STD.TEXTIO WRITE, also
-        // through the 2008 alias SWRITE [LINE, STRING, SIDE, WIDTH]) has no
-        // lowered body to bind actuals to (gate BD D2): the stored 12.5
-        // choice decides it, also for an actual such as `"a" & s` that
-        // only its context types (9.3.2, 9.2.5).
-        if (applicable.empty() && chosen != pool.end()) {
-            const auto declaration = specialized_hir_unit_->find_declaration(*stored);
-            if (declaration && declaration->vhdl != nullptr
-                && semantic::vhdl_native_of(*declaration->vhdl) != nullptr) {
-                return *chosen;
-            }
-        }
-    }
-    if (ambiguous) {
+    // An analyzed unit's call is the procedure compile-time typing stored
+    // (IEEE 1076-2019 12.5), as for a function call: no width-keyed
+    // applicability matching. An implicit operation (5.4.3 DEALLOCATE,
+    // 5.5.2 file operations: Statement::predefined_operation) has no
+    // declaration; its own lowering applies it.
+    if (!statement->vhdl->resolved_procedure) {
         return std::nullopt;
     }
-    if (selected) {
-        return selected;
+    const auto stored = *statement->vhdl->resolved_procedure;
+    // The stored procedure among the name's visible procedures, or among
+    // the methods of the protected object the name selects (5.6.2): a
+    // method name (`pt.increment`, 5.6.2) or a method alias (6.6.3,
+    // `alias inc is pt.increment [];`) calls the method of its object:
+    // the name selects the object or the alias, the typing the method.
+    const auto& called = statement->vhdl->procedure;
+    bool method { };
+    if (called.analyzed && called.selected) {
+        const auto named = specialized_hir_unit_->find_declaration(*called.selected);
+        using Form = semantic::vhdl::DeclarationForm;
+        method = named && named->vhdl != nullptr
+            && ((named->vhdl->form == Form::alias && named->vhdl->alias_signature
+                    && named->vhdl->alias_target)
+                || (called.selected_parts != 0U && !named->vhdl->callable
+                    && named->vhdl->form != Form::alias));
     }
-    if (checker_selected_generic_call) {
-        return checker_resolution;
+    const auto methods = [&] {
+        return hir_vhdl_stored_candidate(
+            hir_vhdl_protected_method_resolutions(
+                called, statement->vhdl->scope, false),
+            stored, true);
+    };
+    auto chosen = method ? methods() : std::nullopt;
+    if (!chosen) {
+        chosen = hir_vhdl_stored_candidate(
+            hir_vhdl_callable_resolutions(called, statement->vhdl->scope),
+            stored, true);
     }
-    return linked_package_call
-        ? std::optional { candidates.front() }
-        : std::nullopt;
+    if (!chosen && !method) {
+        chosen = methods();
+    }
+    if (!chosen) {
+        return std::nullopt;
+    }
+    // A procedure of a native standard package (STD.TEXTIO WRITE, also
+    // through the 2008 alias SWRITE [LINE, STRING, SIDE, WIDTH]) has no
+    // lowered body to bind actuals to (gate BD D2): the stored 12.5
+    // choice decides it, also for an actual such as `"a" & s` that only
+    // its context types (9.3.2, 9.2.5).
+    if (const auto declaration = specialized_hir_unit_->find_declaration(stored);
+        declaration && declaration->vhdl != nullptr
+        && semantic::vhdl_native_of(*declaration->vhdl) != nullptr) {
+        return chosen;
+    }
+    // The chosen procedure's formals constrain the actuals (an actual
+    // whose length differs from a constrained formal's is an error,
+    // 14.3.x / 5.3.2.2): such a call is reported, not lowered. The actual
+    // of a formal with a conversion (6.5.7.1) has the conversion's type.
+    std::vector<std::optional<semantic::DeclarationId>> conversions;
+    const auto actuals = bind_hir_vhdl_procedure_actuals(
+        statement_id, chosen->body, &conversions);
+    if (!actuals
+        || !hir_vhdl_actual_lengths_fit(
+            chosen->body, *actuals, process_scope, conversions)) {
+        return std::nullopt;
+    }
+    return chosen;
 }
 
 const semantic::sv::DpiDeclaration* Lowerer::hir_dpi_import(
@@ -23957,14 +22446,6 @@ report(
             (*actuals)[index], hir_process_scope_);
         const auto actual_domain = hir_expression_domain(
             (*actuals)[index], hir_process_scope_);
-        HirVhdlOverloadInference signal_inference;
-        const bool compatible_profile = hir_vhdl_actual_matches_formal(
-            *resolution,
-            formals[index],
-            *scope,
-            (*actuals)[index],
-            hir_process_scope_,
-            signal_inference);
         const auto actual_ranges = std::ranges::find_if(
             vhdl_actual_ranges,
             [index](const auto& candidate) {
@@ -24018,7 +22499,6 @@ report(
             && binding->signal
             && formal_subtype
             && actual_subtype
-            && compatible_profile
             && actual_width_matches_binding
             && actual_domain
             && actual_domain_matches_binding
@@ -24128,12 +22608,6 @@ report(
     }
     append_hir_generic_binding_key(
         callable_key, resolution->generic_bindings);
-    const auto generic_environment
-        = hir_vhdl_generic_environment(resolution->generic_bindings);
-    for (const auto& environment : generic_environment) {
-        callable_key += "|environment";
-        append_hir_generic_binding_key(callable_key, environment);
-    }
     if (lexical_parent) {
         callable_key += "|lexical-parent:";
         append_decimal(callable_key, *lexical_parent);
@@ -24255,7 +22729,6 @@ report(
         }
         frame.formals = formals;
         frame.generic_bindings = resolution->generic_bindings;
-        frame.generic_environment = generic_environment;
         bind_hir_instance_parameters(frame);
         const auto debug_declaration
             = specialized_hir_unit_->find_declaration(resolution->key);
@@ -26941,12 +25414,6 @@ std::optional<StringRegisterId> Lowerer::lower_hir_string_function_call(
     }
     append_hir_generic_binding_key(
         callable_key_text, resolution->generic_bindings);
-    const auto generic_environment
-        = hir_vhdl_generic_environment(resolution->generic_bindings);
-    for (const auto& environment : generic_environment) {
-        callable_key_text += "|environment";
-        append_hir_generic_binding_key(callable_key_text, environment);
-    }
     if (lexical_parent) {
         callable_key_text += "|lexical-parent:"
             + std::to_string(*lexical_parent);
@@ -27012,7 +25479,6 @@ std::optional<StringRegisterId> Lowerer::lower_hir_string_function_call(
         frame.type = *type;
         frame.formals = formals;
         frame.generic_bindings = resolution->generic_bindings;
-        frame.generic_environment = generic_environment;
         const auto profile_declaration
             = specialized_hir_unit_->find_declaration(resolution->key);
         if (resolution->key != resolution->body
@@ -27409,62 +25875,6 @@ std::optional<StringRegisterId> Lowerer::lower_hir_string_function_call(
     return destination;
 }
 
-bool Lowerer::hir_vhdl_instance_counterpart(
-    const semantic::DeclarationId template_member,
-    const semantic::DeclarationId instance_member) const
-{
-    const auto& design = specialized_hir_unit_->design();
-    const auto member = [&](const semantic::DeclarationId id)
-        -> std::optional<std::pair<const semantic::vhdl::Declaration*,
-            const semantic::vhdl::Unit*>> {
-        const auto view = design.find_declaration(id);
-        if (!view || view->vhdl == nullptr) {
-            return std::nullopt;
-        }
-        const auto* const unit = design.vhdl_scope_unit(view->vhdl->scope);
-        if (unit == nullptr) {
-            return std::nullopt;
-        }
-        return std::pair { view->vhdl, unit };
-    };
-    const auto source = member(template_member);
-    const auto copy = member(instance_member);
-    if (!source || !copy || !copy->second->package_instance_expansion
-        || copy->second->kind != source->second->kind
-        || copy->first->form != source->first->form) {
-        return false;
-    }
-    // The instance records its template as `library.package` (lower case,
-    // 4.9; Unit::package_instance_template); the template unit is the one
-    // with that library and primary unit name (15.4: case-insensitive).
-    const auto& written = copy->second->package_instance_template;
-    const auto& library = source->second->library;
-    const auto& name = source->second->name;
-    if (written.size() != library.size() + 1U + name.size()
-        || !support::equal_ignoring_ascii_case(
-            std::string_view { written }.substr(0, library.size()), library)
-        || written[library.size()] != '.'
-        || !support::equal_ignoring_ascii_case(
-            std::string_view { written }.substr(library.size() + 1U), name)) {
-        return false;
-    }
-    // The expansion copies the template's declarations with their written
-    // positions: the copy of a member is the instance declaration written at
-    // the member's source position (4.9).
-    const auto source_span = hir_source_span(source->first->source);
-    const auto copy_span = hir_source_span(copy->first->source);
-    const bool same = source_span.source_name == copy_span.source_name
-        && source_span.begin == copy_span.begin
-        && source_span.end == copy_span.end;
-    if (elaboration_detail::trace_lowering_failures()) {
-        std::cerr << "[fsim-hir-lower] instance-counterpart template="
-                  << template_member.value() << " copy="
-                  << instance_member.value() << " same-position=" << same
-                  << '\n';
-    }
-    return same;
-}
-
 bool Lowerer::hir_vhdl_string_comparison_operands(
     const semantic::ExpressionId left,
     const semantic::ExpressionId right) const
@@ -27592,9 +26002,14 @@ frontend::VhdlSimulatorApi Lowerer::hir_vhdl_simulator_api(
         const std::array one { *source.resolved_declaration };
         return std_env_candidates_api(*specialized_hir_unit_, one);
     }
+    // A synthesized node (null, an allocator, a qualified expression, a
+    // record member, ...) and an attribute name (16.2) are no calls of a
+    // function: their names, if any, are no callees.
     if ((source.kind != semantic::vhdl::ExpressionKind::name
             && source.kind != semantic::vhdl::ExpressionKind::call)
-        || !source.referenced_name) {
+        || !source.referenced_name
+        || source.marker != support::ExpressionMarker::none
+        || semantic::vhdl::attribute_name_node(source)) {
         return frontend::VhdlSimulatorApi::none;
     }
     // A name the analysis selected (12.3): a non-overloadable STD.ENV
@@ -28698,12 +27113,6 @@ bool Lowerer::lower_hir_vhdl_procedure_call(
     }
     append_hir_generic_binding_key(
         callable_key_text, resolution->generic_bindings);
-    const auto generic_environment
-        = hir_vhdl_generic_environment(resolution->generic_bindings);
-    for (const auto& environment : generic_environment) {
-        callable_key_text += "|environment";
-        append_hir_generic_binding_key(callable_key_text, environment);
-    }
     if (lexical_parent) {
         callable_key_text += "|lexical-parent:"
             + std::to_string(*lexical_parent);
@@ -28741,7 +27150,6 @@ bool Lowerer::lower_hir_vhdl_procedure_call(
         };
         frame.formals = formals;
         frame.generic_bindings = resolution->generic_bindings;
-        frame.generic_environment = generic_environment;
         const auto profile_declaration
             = specialized_hir_unit_->find_declaration(resolution->key);
         if (resolution->key != resolution->body
@@ -29428,6 +27836,65 @@ bool Lowerer::lower_hir_callable_return(
     return true;
 }
 
+std::optional<frontend::IntegerRange> Lowerer::hir_vhdl_logic9_range(
+    const semantic::vhdl::SubtypeIndication& effective) const
+{
+    if (effective.domain != semantic::vhdl::ValueDomain::logic9) {
+        return std::nullopt;
+    }
+    for (const auto& constraint : effective.constraints) {
+        if (constraint.kind != semantic::vhdl::RangeKind::enumeration
+            && constraint.kind != semantic::vhdl::RangeKind::discrete) {
+            continue;
+        }
+        const auto left = hir_range_left(constraint);
+        const auto right = hir_range_right(constraint);
+        if (!left || !right) {
+            return std::nullopt;
+        }
+        const auto dont_care = static_cast<std::int64_t>(runtime::Logic9::dont_care);
+        if (std::min(*left, *right) <= 0 && std::max(*left, *right) >= dont_care) {
+            return std::nullopt; // every value
+        }
+        return frontend::IntegerRange { *left, *right, constraint.descending };
+    }
+    return std::nullopt;
+}
+
+void Lowerer::emit_hir_vhdl_logic9_check(
+    const RegisterId value, const frontend::IntegerRange& range)
+{
+    const auto lower = std::max<std::int64_t>(0, std::min(range.left, range.right));
+    const auto upper = std::min<std::int64_t>(
+        static_cast<std::int64_t>(runtime::Logic9::dont_care),
+        std::max(range.left, range.right));
+    std::optional<RegisterId> member;
+    for (auto position = lower; position <= upper; ++position) {
+        const auto literal = allocate_register(1U, frontend::ValueDomain::Logic9);
+        process_.operations.emplace_back(LoadConstant {
+            literal,
+            PackedLogic4::from_logic9_msb_string(std::string(1U,
+                runtime::to_char(static_cast<runtime::Logic9>(position)))),
+        });
+        const auto equal = allocate_register(1U, frontend::ValueDomain::Bit2);
+        process_.operations.emplace_back(Binary {
+            BinaryOperator::case_equal, equal, value, literal });
+        if (member) {
+            const auto either = allocate_register(1U, frontend::ValueDomain::Bit2);
+            process_.operations.emplace_back(Binary {
+                BinaryOperator::bit_or, either, *member, equal });
+            member = either;
+        } else {
+            member = equal;
+        }
+    }
+    if (!member) {
+        member = load_constant(unsigned_value(0U, 1U), frontend::ValueDomain::Bit2);
+    }
+    // The check of the existing scalar subtype path: 1 is a member.
+    process_.operations.emplace_back(IntegerCheck { *member, 1, 1 });
+}
+
 bool Lowerer::emit_hir_callable_scalar_range_check(
     const semantic::DeclarationId formal,
     const semantic::ScopeId callable_scope,
@@ -29455,6 +27922,41 @@ bool Lowerer::emit_hir_callable_scalar_range_check(
                 + declaration->vhdl->name + "' for its entry range check",
             span);
         return false;
+    }
+    // A nine-value scalar formal of a narrower subtype (X01, ...): its
+    // values (10.5.2.1 for parameters, 4.2.2.1).
+    if (subtype->domain == semantic::vhdl::ValueDomain::logic9) {
+        if (register_width(value) == 1U
+            && register_domain(value) == frontend::ValueDomain::Logic9) {
+            if (const auto positions = hir_vhdl_logic9_range(*subtype)) {
+                emit_hir_vhdl_logic9_check(value, *positions);
+            }
+        }
+        return true;
+    }
+    // A two-state enumeration formal (BIT, BOOLEAN, CHARACTER, a declared
+    // enumeration type) holds its position: a static constraint is checked
+    // like an integer range.
+    if (subtype->domain == semantic::vhdl::ValueDomain::bit2
+        || subtype->domain == semantic::vhdl::ValueDomain::boolean) {
+        const auto width = register_width(value);
+        if (width == 0U || width > 63U) {
+            return true;
+        }
+        for (const auto& constraint : subtype->constraints) {
+            if (constraint.kind != semantic::vhdl::RangeKind::enumeration
+                && constraint.kind != semantic::vhdl::RangeKind::discrete) {
+                continue;
+            }
+            const auto left = hir_range_left(constraint);
+            const auto right = hir_range_right(constraint);
+            if (left && right) {
+                process_.operations.emplace_back(IntegerCheck {
+                    value, std::min(*left, *right), std::max(*left, *right) });
+            }
+            break;
+        }
+        return true;
     }
     if (subtype->domain != semantic::vhdl::ValueDomain::integer) {
         return true;
@@ -30059,9 +28561,6 @@ bool Lowerer::lower_hir_callable_body(const std::size_t callable_index)
             { declaration->systemverilog->name, local_scope_.size() });
     }
     const SizeRestoreGuard generic_scope { hir_generic_binding_frames_ };
-    for (const auto& environment : initial_frame->generic_environment) {
-        hir_generic_binding_frames_.push_back(environment);
-    }
     // An unconstrained formal has its actual's subtype in the body (IEEE
     // 1076-2008 4.2.2.2), so names such as `d.msg'range` and constraints
     // written with them resolve against this invocation's shapes.
@@ -31408,61 +29907,6 @@ void Lowerer::bind_hir_instance_parameters(HirCallableFrame& frame) const
                 declaration.id, *value);
         }
     }
-}
-
-std::vector<semantic::CompiledBindingFrame>
-Lowerer::hir_vhdl_generic_environment(
-    const semantic::CompiledBindingFrame& bindings) const
-{
-    if (specialized_hir_unit_ == nullptr || hir_generic_binding_frames_.empty()) {
-        return { };
-    }
-    // An actual naming a generic of the enclosing instance (IEEE 1076-2008
-    // 4.9, 6.5.6.2), also within an expression (`m => n + 1`), is bound by
-    // an active frame, not by the callee's own.
-    const auto bound_generic = [&](const semantic::DeclarationId named) {
-        const auto declaration = specialized_hir_unit_->find_declaration(named);
-        if (!declaration || declaration->vhdl == nullptr
-            || !semantic::vhdl::is_generic_formal(declaration->vhdl->form)) {
-            return false;
-        }
-        return std::ranges::any_of(hir_generic_binding_frames_,
-            [&](const semantic::CompiledBindingFrame& frame) {
-                return std::ranges::any_of(frame,
-                    [&](const HirGenericBinding& outer) {
-                        return outer.formal == named;
-                    });
-            });
-    };
-    const auto names_bound_generic_in = [&](const auto& self,
-                                            const semantic::ExpressionId id,
-                                            const std::size_t depth) -> bool {
-        const auto expression = specialized_hir_unit_->find_expression(id);
-        if (!expression || expression->vhdl == nullptr) {
-            return false;
-        }
-        if (expression->vhdl->referenced_name
-            && expression->vhdl->referenced_name->selected
-            && bound_generic(*expression->vhdl->referenced_name->selected)) {
-            return true;
-        }
-        return std::ranges::any_of(expression->vhdl->operands,
-            [&](const semantic::ExpressionId operand) {
-                return support::with_stack([&] { return self(self, operand, depth + 1U); });
-            });
-    };
-    const auto names_bound_generic = [&](const HirGenericBinding& binding) {
-        if (binding.actual_declaration) {
-            return bound_generic(*binding.actual_declaration);
-        }
-        return binding.expression
-            && names_bound_generic_in(
-                names_bound_generic_in, *binding.expression, 0U);
-    };
-    if (std::ranges::none_of(bindings, names_bound_generic)) {
-        return { };
-    }
-    return hir_generic_binding_frames_;
 }
 
 std::optional<Lowerer::HirRuntimeBinding>

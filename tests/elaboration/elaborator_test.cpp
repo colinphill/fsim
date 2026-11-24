@@ -11,6 +11,11 @@
 #include <stdlib.h>
 #include <string_view>
 #include <utility>
+#include <vector>
+#if !defined(_WIN32)
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -61,6 +66,12 @@ int main()
     const auto* selected = std::getenv("FSIM_ELABORATION_TEST");
     const bool progress
         = std::getenv("FSIM_ELABORATION_TEST_PROGRESS") != nullptr;
+    // FSIM_ELABORATION_KEEP_GOING=1 (POSIX): each test runs in its own
+    // child process, so a failing assertion does not hide the tests after
+    // it; every failure is listed at the end.
+    const bool keep_going
+        = std::getenv("FSIM_ELABORATION_KEEP_GOING") != nullptr;
+    std::vector<std::string_view> failed;
     std::size_t executed { };
     const auto run = [&](const std::string_view name, const auto function) {
         if (selected == nullptr || name == selected) {
@@ -68,6 +79,25 @@ int main()
             if (progress) {
                 std::cerr << "fsim-elaboration-test: " << name << std::endl;
             }
+#if !defined(_WIN32)
+            if (keep_going) {
+                std::cout.flush();
+                std::cerr.flush();
+                const auto child = ::fork();
+                if (child == 0) {
+                    function();
+                    std::cout.flush();
+                    std::cerr.flush();
+                    ::_exit(0);
+                }
+                int status { };
+                if (child < 0 || ::waitpid(child, &status, 0) != child
+                    || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+                    failed.push_back(name);
+                }
+                return;
+            }
+#endif
             function();
         }
     };
@@ -166,6 +196,13 @@ int main()
     if (executed == 0U) {
         std::cerr << "unknown elaboration test filter: " << selected << '\n';
         return 2;
+    }
+    if (!failed.empty()) {
+        for (const auto name : failed) {
+            std::cerr << "FAILED elaboration test: " << name << '\n';
+        }
+        std::cerr << failed.size() << " of " << executed << " elaboration tests failed\n";
+        return 1;
     }
     std::cout << "elaborator tests passed\n";
 }

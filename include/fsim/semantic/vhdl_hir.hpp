@@ -9,6 +9,7 @@
 #include "fsim/support/vhdl_standard_package_form.hpp"
 #include "fsim/support/vhdl_formal_conversion.hpp"
 #include "fsim/support/vhdl_identifier.hpp"
+#include "fsim/support/vhdl_reflection_declarations.hpp"
 #include "fsim/support/vhdl_standard_declaration.hpp"
 
 #include <array>
@@ -20,6 +21,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace fsim::semantic::vhdl {
@@ -91,6 +93,22 @@ enum class DeclarationForm : std::uint8_t {
     /// 1076-2019 11.8); its value is the elaborated iteration's
     /// (GenerateRegion::parameter).
     generate_parameter,
+    /// An anonymous part of a classified interface type (IEEE 1076-2019
+    /// 6.5.3: `type is private` written as an index, element or designated
+    /// type of an array, access or file generic type, 5.8.8-5.8.10): an
+    /// interface type of the generic clause's region without a name (not
+    /// visible, 12.3), bound by the corresponding part of the generic
+    /// type's actual (6.5.7.2). Never a formal of the generic clause.
+    interface_type_part,
+    /// A package declaration that is a declarative item (IEEE 1076-2019
+    /// 4.7: of a package, package body, block or generate statement, 11.2,
+    /// 11.8): a declaration of the enclosing region; `nested_scope` is its
+    /// own declarative region, `children` its generics and declarations.
+    /// A generic one is an uninstantiated package (4.9 template).
+    package_declaration,
+    /// The package body of such a package (4.8), in the region of the
+    /// enclosing package body; `nested_scope` and `children` as above.
+    package_body,
 };
 
 enum class TypeForm : std::uint8_t {
@@ -190,6 +208,12 @@ enum class AssociationKind : std::uint8_t {
     type,
     open,
     default_box,
+    /// Made by analysis for a formal generic subprogram the generic map of
+    /// a component or entity instantiation leaves unassociated (or
+    /// associates with `<>`): its expression denotes the subprogram the
+    /// formal's default denotes at the instantiation (6.5.6.2), with the
+    /// stored result of an explicit actual (gate BD2 K4 C4b).
+    implied,
 };
 
 enum class BindingKind : std::uint8_t {
@@ -328,25 +352,28 @@ enum class DelayMechanism : std::uint8_t {
 /// A source-level name plus the semantic declarations visible for it.
 /// `canonical` is lower-case for ordinary VHDL identifiers and preserves
 /// extended/character-literal spelling.
-/// Why a Name's stored result may be incomplete by design (owner 11-20):
-/// names through package instances and members of compiler-projected
-/// packages are analyzed by gate BD2 (V4); an elaboration site reading
-/// such a name by spelling is recorded residue, not an internal error.
-enum class AnalysisExemption : std::uint8_t {
+/// The named entity name analysis resolved a name to when it is no
+/// declaration a Name holds in `selected` / `overloads` / `standard` (IEEE
+/// 1076-2019 12.3, 13.1, 13.2; gate BD2 K1). Set with `analyzed` false.
+enum class NameEntity : std::uint8_t {
+    /// A declaration result (`analyzed`), or the name is not analyzed.
     none,
-    /// The name selects through a package instance or generic package
-    /// (4.9, 6.5.5) or into the declarations of an instance's expansion.
-    package_instance,
-    /// The name denotes a member of a compiler-projected package
-    /// (Unit::standard_package_form projection).
-    projected_package,
-    /// Analysis resolved the name to an entity with no HIR declaration: a
-    /// design unit, a library, STD.STANDARD itself, a member of a served
-    /// package, a label (12.3); the elaboration reads it from the name.
-    no_declaration,
-    /// The name selects a generic type (6.5.3): `selected` is the generic;
-    /// its actual is bound by the elaboration's binding frames (BD2 V4).
-    generic_type,
+    /// A logical library (13.2): `entity_library`.
+    library,
+    /// A library unit (13.1): `entity_library`.`entity_unit`; also a
+    /// primary unit of another VHDL edition the design has no HIR of.
+    library_unit,
+    /// The compiler-served package STD.STANDARD itself (16.3).
+    standard_package,
+    /// A compiler-served package of STD other than STANDARD, or one of its
+    /// members (16.6 STD.REFLECTION): `entity_unit` is the package.
+    served,
+    /// An entity implicitly declared without a HIR declaration: a
+    /// statement label (11.1) or generate parameter (11.8).
+    undeclared,
+    /// The simple name of an enclosing named construct (8.3): `construct`.
+    construct,
+    last = construct,
 };
 
 /// The kind of named construct a label or enclosing-construct name denotes
@@ -380,6 +407,34 @@ struct ConstructDenotation {
     bool operator==(const ConstructDenotation&) const = default;
 };
 
+/// A predefined operation that a type declaration implicitly declares (IEEE
+/// 1076-2019 5.2.6, 5.3.2.4, 5.4.3, 5.5.2, 5.6, 5.7, 9.2): the operation
+/// alone; its operand and result types are those of the expression and its
+/// operands (Expression::type), e.g. `concatenate` covers the array-array,
+/// array-element, element-array and element-element forms, a logical
+/// operator with one operand is the reduction (9.2.2, 2008).
+enum class PredefinedOperation : std::uint8_t {
+    none,
+    eq, ne, lt, le, gt, ge,
+    match_eq, match_ne, match_lt, match_le, match_gt, match_ge,
+    logical_and, logical_or, logical_nand, logical_nor, logical_xor,
+    logical_xnor, logical_not,
+    add, subtract, multiply, divide, modulus, remainder, power, absolute,
+    identity, negation,
+    concatenate,
+    shift_sll, shift_srl, shift_sla, shift_sra, shift_rol, shift_ror,
+    condition,
+    minimum, maximum, to_string,
+    deallocate,
+    file_open, file_close, read, write, endfile, flush, file_rewind,
+    file_seek, file_truncate, file_state, file_mode, file_position,
+    file_size, file_canseek,
+    /// FILE_OPEN(STATUS, F, EXTERNAL_NAME, OPEN_KIND) (5.5.2), the
+    /// procedure whose first formal is the status (gate BD2 E1).
+    file_open_status,
+    last = file_open_status,
+};
+
 struct Name {
     std::string spelling;
     std::string canonical;
@@ -398,10 +453,19 @@ struct Name {
     /// Compile-time name analysis resolved the name by visibility (12.3,
     /// 12.4; gate BD D3/D6'): `selected`, `overloads` and `standard` are then
     /// the complete result, empty when only STANDARD overloads or implicit
-    /// operations (which have no declaration) are visible.
+    /// operations (which have no declaration) are visible; an alias target
+    /// that denotes one implicit operation holds it in `predefined_operation`
+    /// (6.6.3). The name an expression writes is analyzed too once typing
+    /// interprets it (12.5): `selected` is then the declaration its
+    /// interpretation chose, the one element of `overloads`.
     bool analyzed { };
-    /// Set by name analysis when the result is incomplete by design.
-    AnalysisExemption exemption { AnalysisExemption::none };
+    /// The entity a name analysis resolved to when it is no declaration
+    /// (a library, library unit, served package, label); none otherwise.
+    NameEntity entity { NameEntity::none };
+    /// entity library / library_unit: the logical library; library_unit
+    /// and served: the unit's simple name.
+    support::SymbolId entity_library;
+    support::SymbolId entity_unit;
     /// The number of leading parts of a selected name the stored result
     /// denotes when it is an object prefix and the rest selects elements or
     /// members by its type (8.3, 8.4: `r.f`, `pt.method`); 0 when the
@@ -413,6 +477,20 @@ struct Name {
     /// by name analysis; construct_parts 0 = the name denotes none.
     ConstructDenotation construct { };
     std::uint8_t construct_parts { };
+    /// The implicitly declared operation (5.2.6, 5.3.2.4, 5.4.3, 5.5.2, 5.6,
+    /// 5.7, 9.2) an analyzed subprogram alias target denotes, which has no
+    /// declaration (gate BD2 K4): the one operation the alias's signature
+    /// selects (6.6.3), or the predefined operation that is the actual of a
+    /// formal generic subprogram the 4.9 copy aliases (6.5.6.2). Its operand
+    /// and result types are the alias signature's. Set with `analyzed`, no
+    /// `selected` or `overloads`; none for any other name (a call's operation
+    /// is Expression::predefined_operation, a STANDARD function `standard`).
+    PredefinedOperation predefined_operation { PredefinedOperation::none };
+    /// entity served: the declaration of the compiler-served package the
+    /// name denotes (2019 16.12: a STD.REFLECTION type, subtype, alias or
+    /// TYPE_CLASS literal), which has no HIR declaration; none when the
+    /// name denotes the package itself or visibility gives several.
+    support::VhdlReflectionMember served_member { support::VhdlReflectionMember::none };
 
     /// The canonical text, or the source spelling when there is none.
     [[nodiscard]] std::string_view text() const noexcept
@@ -426,10 +504,14 @@ struct Name {
         return spelling == other.spelling && canonical == other.canonical
             && source == other.source && selected == other.selected
             && overloads == other.overloads && standard == other.standard
-            && analyzed == other.analyzed && exemption == other.exemption
+            && analyzed == other.analyzed && entity == other.entity
+            && entity_library == other.entity_library
+            && entity_unit == other.entity_unit
             && selected_parts == other.selected_parts
             && construct == other.construct
-            && construct_parts == other.construct_parts;
+            && construct_parts == other.construct_parts
+            && predefined_operation == other.predefined_operation
+            && served_member == other.served_member;
     }
 };
 
@@ -532,44 +614,22 @@ struct TypeIdentity {
         /// The anonymous universal types (5.2.3.1, 5.2.5.1, 9.3.6).
         universal_integer,
         universal_real,
+        /// A type of the compiler-served STD.REFLECTION (2019 16.12):
+        /// `served` is its row (INDEX, INDEX_VECTOR, TYPE_CLASS, a mirror
+        /// access or protected type; never a subtype or the alias).
+        served,
+        last = served,
     };
     Kind kind { Kind::none };
     TypeId declared;
     support::StandardDeclaration standard { support::StandardDeclaration::none };
+    support::VhdlReflectionMember served { support::VhdlReflectionMember::none };
 
     [[nodiscard]] explicit operator bool() const noexcept
     {
         return kind != Kind::none;
     }
     bool operator==(const TypeIdentity&) const = default;
-};
-
-/// A predefined operation that a type declaration implicitly declares (IEEE
-/// 1076-2019 5.2.6, 5.3.2.4, 5.4.3, 5.5.2, 5.6, 5.7, 9.2): the operation
-/// alone; its operand and result types are those of the expression and its
-/// operands (Expression::type), e.g. `concatenate` covers the array-array,
-/// array-element, element-array and element-element forms, a logical
-/// operator with one operand is the reduction (9.2.2, 2008).
-enum class PredefinedOperation : std::uint8_t {
-    none,
-    eq, ne, lt, le, gt, ge,
-    match_eq, match_ne, match_lt, match_le, match_gt, match_ge,
-    logical_and, logical_or, logical_nand, logical_nor, logical_xor,
-    logical_xnor, logical_not,
-    add, subtract, multiply, divide, modulus, remainder, power, absolute,
-    identity, negation,
-    concatenate,
-    shift_sll, shift_srl, shift_sla, shift_sra, shift_rol, shift_ror,
-    condition,
-    minimum, maximum, to_string,
-    deallocate,
-    file_open, file_close, read, write, endfile, flush, file_rewind,
-    file_seek, file_truncate, file_state, file_mode, file_position,
-    file_size, file_canseek,
-    /// FILE_OPEN(STATUS, F, EXTERNAL_NAME, OPEN_KIND) (5.5.2), the
-    /// procedure whose first formal is the status (gate BD2 E1).
-    file_open_status,
-    last = file_open_status,
 };
 
 /// What a typed expression node is (12.5, 8.x, 9.3): a `call` node of the
@@ -672,6 +732,14 @@ struct AggregateAssociation {
     SourceSpanId source;
     // A synthesized choice; the spelling is empty then.
     support::ExpressionMarker choice_marker { support::ExpressionMarker::none };
+    /// In a group of the individual associations of a block's record port
+    /// (marker vhdl_formal_subelements, IEEE 1076-2019 6.5.7.1), the
+    /// position among the record type's elements of the element the
+    /// formal part `f.e` selects: the choice's simple name resolved by the
+    /// formal's record type at analysis (8.3, 15.4), never by visibility;
+    /// a nested group's choices by its element's record type. Unset
+    /// elsewhere and when the choice selects no element (gate BD2 K3).
+    std::optional<std::uint32_t> record_element;
 
     /// A positional element association has no choices.
     [[nodiscard]] bool positional() const noexcept
@@ -772,6 +840,12 @@ struct Expression {
     PredefinedOperation predefined_operation { PredefinedOperation::none };
     std::optional<PredefinedAttribute> predefined_attribute;
     std::vector<std::uint32_t> resolved_formals;
+    /// The method of a compiler-served STD.REFLECTION protected type (2019
+    /// 16.12, 5.6.2) a function call or name interprets as (typing, 12.5):
+    /// its row of support::vhdl_reflection_methods, which has no
+    /// declaration. The receiver is referenced_name->selected (the mirror
+    /// object, selected_parts > 0). Unset for any other node.
+    std::optional<std::uint16_t> served_method;
 };
 
 struct DelayValue {
@@ -942,8 +1016,14 @@ struct SubtypeIndication {
     UnspecifiedTypeClass unspecified_class {
         UnspecifiedTypeClass::none
     };
-    std::vector<UnspecifiedTypeClass> unspecified_component_classes;
-    std::vector<std::string> unspecified_component_type_marks;
+    /// The parts of an array, access or file interface type (IEEE
+    /// 1076-2019 6.5.3, 5.8.8-5.8.10), in order: the index subtypes of an
+    /// array, then its element subtype; the designated subtype of an
+    /// access type; the element subtype of a file type. A named part has
+    /// its written type mark (analyzed like any, 12.3); an anonymous part
+    /// (`type is private`) has its class and, in a generic clause, a mark
+    /// selecting its interface_type_part declaration.
+    std::vector<SubtypeIndication> unspecified_components;
     std::size_t unspecified_array_index_count { };
     std::string unspecified_inference_identity;
     BuiltinTypeIdentity builtin_type { BuiltinTypeIdentity::none };
@@ -959,8 +1039,7 @@ struct SubtypeIndication {
     [[nodiscard]] bool has_unspecified_parts() const noexcept
     {
         return unspecified_class != UnspecifiedTypeClass::none
-            || !unspecified_component_classes.empty()
-            || !unspecified_component_type_marks.empty()
+            || !unspecified_components.empty()
             || unspecified_array_index_count != 0U
             || !unspecified_inference_identity.empty();
     }
@@ -977,6 +1056,30 @@ struct SubtypeIndication {
 // Whether a subprogram designator is an operator symbol (IEEE 1076-2008
 // 4.2.1, 9.2), with or without its string-literal quotes.
 [[nodiscard]] bool operator_designator(std::string_view name);
+
+// Whether `expression` is an attribute name (IEEE 1076-2019 16.2) in the
+// front end's form: a call node whose text, and name, is the attribute
+// designator written with its tick (`'designator`; operand 0 the prefix).
+// The designator is no name resolved by visibility (12.3): no declaration
+// has it, so it is never looked up (gate BD2 K3).
+[[nodiscard]] inline bool attribute_name_node(const Expression& expression) noexcept
+{
+    return expression.kind == ExpressionKind::call && !expression.text.empty()
+        && expression.text.front() == '\'';
+}
+
+/// Whether a node is the reserved word OPEN written as an actual (6.5.7.1)
+/// in a subprogram call's parameter association list or in the
+/// subelement associations of one formal: the parser makes it a name node
+/// that is not a name (frontend Expression::vhdl_not_a_name), so it carries
+/// no referenced name and no marker. A port or generic map's OPEN is
+/// AssociationKind::open instead.
+[[nodiscard]] inline bool open_actual(const Expression& expression) noexcept
+{
+    return expression.kind == ExpressionKind::name
+        && !expression.referenced_name
+        && expression.marker == support::ExpressionMarker::none;
+}
 
 struct RecordElement {
     std::string name;
@@ -1153,7 +1256,16 @@ enum class ModeViewCompositionState : std::uint8_t {
 };
 
 struct ModeViewElement {
+    // The record element designator (IEEE 1076-2019 6.5.2): a simple name
+    // of an element of the view's record subtype, resolved by that type,
+    // not by visibility.
     Name element;
+    // The position in TypeDefinition::record_elements of the view's record
+    // type of the element the designator denotes, decided by name analysis
+    // (resolve_mode_view_designators; gate BD2 K3); none when it denotes
+    // no element of that type. Readers index by it, never by the
+    // designator's spelling; a packed record layout keeps the same order.
+    std::optional<std::uint32_t> record_element;
     ModeViewElementForm form { ModeViewElementForm::direction };
     Direction direction { Direction::unknown };
     std::optional<Name> referenced_view;
@@ -1234,6 +1346,10 @@ struct Declaration {
     // (IEEE 1076-2019 5.4.2): the incomplete declaration's source, from which
     // the type is visible (12.3).
     std::optional<SourceSpanId> incomplete_source;
+    // A declaration of a generic-mapped package copy (4.9): the declaration
+    // of the uninstantiated package (or of its body) it was copied from; its
+    // meaning is that of this template declaration (gate BD2 E3).
+    std::optional<DeclarationId> instance_origin;
     std::vector<DeclarationId> children;
     std::vector<StatementId> statements;
     // A guarded signal's kind: 1 for bus, 2 for register (6.4.2.3).
@@ -1494,8 +1610,10 @@ standard_array_builtin_type_identity(
     return BuiltinTypeIdentity::none;
 }
 
-/// Which table of the target unit's items an anchor indexes.
-enum class AnchorSpace : std::uint8_t { declarations, types };
+/// Which table of the target unit's items an anchor indexes; `scopes` is
+/// the unit's scopes in preorder from the unit's own scope (children in
+/// table order, CompiledDesign::scope_children).
+enum class AnchorSpace : std::uint8_t { declarations, types, scopes };
 
 /// A reference from an analyzed unit into another library unit (owner
 /// 11-19): the unit named as 13.1/13.2 name it (logical library, primary
@@ -1575,8 +1693,71 @@ enum class AnchoredSlot : std::uint8_t {
     instance_generic_conversion_selected,
     /// The same of port map association `part`.
     instance_port_conversion_selected,
-    last = instance_port_conversion_selected,
+    /// The template declaration a generic-mapped package copy declaration
+    /// was made from (Declaration::instance_origin, 4.9; gate BD2 E3).
+    declaration_instance_origin,
+    /// The selected function of the analyzed resolution function name
+    /// (SubtypeIndication::resolution_function, 6.3) of a declaration's
+    /// subtype indication (subtype_part); part 0.
+    declaration_resolution_selected,
+    /// Overload `part` (its position in Name::overloads) of that name.
+    declaration_resolution_overload,
+    /// The same of a type definition's subtype indication; part = which one
+    /// (vhdl::type_indication_part).
+    type_resolution_selected,
+    /// Overload of that name; part = resolution_overload_part(indication
+    /// part, overload position).
+    type_resolution_overload,
+    /// A declaration's nested region in another unit (AnchorSpace::scopes):
+    /// the actual instance's region a formal package copy denotes (6.5.5).
+    declaration_nested_scope,
+    /// A declaration's model type in another unit (a formal package copy's
+    /// generic type keeps its template's interface type, 6.5.5/6.5.3).
+    declaration_declared_type,
+    /// The model type a declaration's subtype indication part denotes
+    /// (SubtypeIndication::type_mark.target, 6.3) in another unit; part as
+    /// declaration_subtype_mark_selected. Stored as decided, never inferred
+    /// from the written mark (a loop parameter's representation mark is not
+    /// its written type, 10.10).
+    declaration_subtype_mark_target,
+    /// The same of a type definition's subtype indication; part as
+    /// type_subtype_mark_selected.
+    type_subtype_mark_target,
+    /// The formal generic of the bound entity the analyzed formal of
+    /// generic map association `entry` of the binding indication of the
+    /// unit's component configuration `ordinal` selects (7.3.2.2, 12.3 m);
+    /// item 0 (the unit itself), part = binding_part(ordinal, entry), the
+    /// component configurations numbered as
+    /// for_each_component_configuration visits them.
+    binding_generic_formal_selected,
+    /// The same of port map association `entry` (12.3 n).
+    binding_port_formal_selected,
+    /// The conversion function of the formal part `f(s)` of port map
+    /// association `entry` (Association::conversion, 6.5.7.1); part as
+    /// binding_port_formal_selected.
+    binding_port_conversion_selected,
+    /// The component declaration the analyzed component name of the unit's
+    /// component configuration `part` selects (3.4.3, 7.3.1); item 0.
+    configuration_component_selected,
+    last = configuration_component_selected,
 };
+
+/// The part of a binding_*_selected slot: the component configuration's
+/// ordinal (high 16 bits) and the association's position in its map.
+inline constexpr std::uint32_t binding_part_limit = 0xFFFFU;
+[[nodiscard]] constexpr std::uint32_t binding_part(
+    const std::uint32_t ordinal, const std::uint32_t entry) noexcept
+{
+    return (ordinal << 16U) | entry;
+}
+[[nodiscard]] constexpr std::uint32_t binding_part_ordinal(const std::uint32_t part) noexcept
+{
+    return part >> 16U;
+}
+[[nodiscard]] constexpr std::uint32_t binding_part_entry(const std::uint32_t part) noexcept
+{
+    return part & 0xFFFFU;
+}
 
 /// The subtype indications of a type definition an anchored
 /// type_subtype_mark_selected names: base (a subtype or alias), element,
@@ -1585,6 +1766,23 @@ inline constexpr std::uint32_t base_indication_part = 0U;
 inline constexpr std::uint32_t element_indication_part = 1U;
 inline constexpr std::uint32_t designated_indication_part = 2U;
 inline constexpr std::uint32_t record_element_part = 3U;
+/// The part of a type_resolution_overload slot: the type definition's
+/// subtype indication (low 16 bits: overload position).
+[[nodiscard]] constexpr std::uint32_t resolution_overload_part(
+    const std::uint32_t indication, const std::uint32_t overload) noexcept
+{
+    return (indication << 16U) | overload;
+}
+[[nodiscard]] constexpr std::uint32_t resolution_overload_indication(
+    const std::uint32_t part) noexcept
+{
+    return part >> 16U;
+}
+[[nodiscard]] constexpr std::uint32_t resolution_overload_position(
+    const std::uint32_t part) noexcept
+{
+    return part & 0xFFFFU;
+}
 inline constexpr std::uint32_t subtype_part = 0U;
 inline constexpr std::uint32_t return_part = 1U;
 inline constexpr std::uint32_t alias_result_part = 2U;
@@ -1592,6 +1790,37 @@ inline constexpr std::uint32_t alias_parameter_part = 3U;
 /// The subtype indication of an attribute declaration (7.2); above every
 /// alias signature parameter part.
 inline constexpr std::uint32_t attribute_part = 0xFFFFFFFFU;
+/// Part i (preorder, interface_part) of the declaration's subtype
+/// indication's interface type parts (6.5.3), at subtype_component_part +
+/// i; above every alias signature parameter part, below attribute_part.
+inline constexpr std::uint32_t subtype_component_part = 0x40000000U;
+
+/// The interface type part (IEEE 1076-2019 6.5.3) of `owner` at preorder
+/// position `index` (a part, then its own parts); null past the last.
+[[nodiscard]] inline const SubtypeIndication* interface_part(
+    const SubtypeIndication& owner, std::uint32_t index) noexcept
+{
+    const auto walk = [](const auto& self, const SubtypeIndication& from,
+                          std::uint32_t& remaining) -> const SubtypeIndication* {
+        for (const auto& part : from.unspecified_components) {
+            if (remaining == 0U) {
+                return &part;
+            }
+            --remaining;
+            if (const auto* const found = self(self, part, remaining)) {
+                return found;
+            }
+        }
+        return nullptr;
+    };
+    return walk(walk, owner, index);
+}
+[[nodiscard]] inline SubtypeIndication* interface_part(
+    SubtypeIndication& owner, const std::uint32_t index) noexcept
+{
+    return const_cast<SubtypeIndication*>(
+        interface_part(std::as_const(owner), index));
+}
 
 /// Slot `slot` of the owning unit's item `item` (its ordinal in the unit's
 /// items), resolved again at every link instead of kept: its target is in
@@ -1649,13 +1878,11 @@ struct Unit {
     support::VhdlStandardPackageForm standard_package_form { };
     std::vector<std::string> standard_package_declarations;
     std::vector<std::string> standard_package_operator_profiles;
-    // A package or body expanded from a design-unit package instantiation
-    // (4.9): compile-time name analysis leaves its copied names to BD2's
-    // re-analysis of instances (V4).
-    bool package_instance_expansion { };
-    // The instantiated template as written, lower case, library-qualified
-    // ("ieee.fixed_generic_pkg"); empty for other units (gate BD2 E2).
-    std::string package_instance_template;
+    // A design-unit package instantiation `package X is new G generic map
+    // (...)` (4.9): the uninstantiated package and the generic map; the
+    // unit's scope holds the generic-mapped copy compile-time analysis makes
+    // (gate BD2 E3).
+    std::optional<PackageProfile> package_instance;
     // False when parsing retained a recovery node for syntax unavailable in
     // this unit's selected VHDL revision. Such HIR is inspectable and
     // serializable, but elaboration must not make it executable.
@@ -1670,6 +1897,38 @@ struct Unit {
     // Its slots that every link resolves again (RecomputedSlot).
     std::vector<RecomputedSlot> recomputed;
 };
+
+/// Visits the component configurations of `unit` in preorder with their
+/// ordinal: its configuration specifications, then those of its
+/// configuration declaration's block configuration (a component
+/// configuration before the items of its own block configuration, 3.4.3;
+/// a block configuration's components before its nested blocks, 3.4.2).
+/// The numbering of the anchored binding slots.
+template <typename UnitType, typename Visit>
+void for_each_component_configuration(UnitType& unit, const Visit& visit)
+{
+    std::uint32_t ordinal { };
+    const auto block = [&](const auto& self, auto& configuration) -> void {
+        for (auto& item : configuration.components) {
+            visit(ordinal++, item);
+            if (item.block_configuration) {
+                self(self, *item.block_configuration);
+            }
+        }
+        for (auto& nested : configuration.blocks) {
+            self(self, nested);
+        }
+    };
+    for (auto& item : unit.component_configurations) {
+        visit(ordinal++, item);
+        if (item.block_configuration) {
+            block(block, *item.block_configuration);
+        }
+    }
+    if (unit.configuration) {
+        block(block, *unit.configuration);
+    }
+}
 
 /// Whether an aggregate has element associations that are all positional.
 // A constant-class `in` interface object, whose value a call cannot
@@ -1699,6 +1958,15 @@ struct Unit {
         || form == DeclarationForm::constant
         || form == DeclarationForm::generic_constant
         || form == DeclarationForm::port;
+}
+
+// An interface type: a generic type or an anonymous part of a classified
+// one (IEEE 1076-2019 6.5.3).
+[[nodiscard]] constexpr bool is_interface_type(
+    const DeclarationForm form) noexcept
+{
+    return form == DeclarationForm::generic_type
+        || form == DeclarationForm::interface_type_part;
 }
 
 // A generic constant, type, function, procedure or package: an interface

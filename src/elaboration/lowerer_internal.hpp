@@ -1006,12 +1006,6 @@ public:
         package_container_object_ = other.package_container_object_;
         package_string_object_ = other.package_string_object_;
     }
-    // Binds generics, such as a package instance's generic map, for every
-    // process lowered next (IEEE 1076-2008 4.9, 6.5.6.2).
-    void set_base_generic_binding_frame(semantic::CompiledBindingFrame frame)
-    {
-        base_generic_binding_frame_ = std::move(frame);
-    }
     // Materializes a SystemVerilog package unpacked-array variable as a
     // design-global container object on its first use.
     using PackageContainerObject = std::function<
@@ -1133,13 +1127,6 @@ private:
     mutable std::map<semantic::ExpressionId,
         std::vector<HirExpressionResolutionCacheEntry>>
         hir_expression_resolution_cache_;
-    // The declarations hir_referenced_declaration finds for VHDL simple
-    // names the resolver leaves unresolved, by expression and binding-frame
-    // state; cleared with hir_expression_resolution_cache_.
-    mutable std::unordered_map<std::uint32_t,
-        std::vector<std::pair<std::size_t,
-            std::optional<semantic::DeclarationId>>>>
-        hir_vhdl_simple_name_fallback_cache_;
     mutable std::unordered_map<std::string,
         std::vector<HirVhdlCallableCacheEntry>>
         hir_vhdl_callable_cache_;
@@ -1355,8 +1342,6 @@ private:
 
     [[nodiscard]] frontend::SourceSpan hir_source_span(
         semantic::SourceSpanId source) const;
-    [[nodiscard]] bool hir_vhdl_active_package_constant(
-        semantic::ExpressionId expression) const;
     // Whether a SystemVerilog expression calls a user task or function or a
     // class method: such a call runs where its expression is evaluated in
     // procedural code (IEEE 1800-2023 13.4.3, 9.4.1), so the expression is
@@ -2406,18 +2391,6 @@ private:
         semantic::ExpressionId expression,
         semantic::ScopeId process_scope,
         const semantic::vhdl::SubtypeIndication* vhdl_array_context = nullptr) const;
-    // Pushes onto hir_generic_binding_frames_ the generics of the package
-    // instance a selected name reads through (`inst.c.e`, IEEE 1076-2008
-    // 4.9): the first prefix, or the whole name, that resolves to a
-    // constant of a package instance. The caller restores the frames.
-    void push_hir_vhdl_instance_member_frames(
-        const semantic::vhdl::Expression& expression) const;
-    // The generics push_hir_vhdl_instance_member_frames pushes for an
-    // expression; empty when it pushes none. The resolution depends only
-    // on the name and its scope.
-    mutable std::unordered_map<const semantic::vhdl::Expression*,
-        std::optional<semantic::CompiledBindingFrame>>
-        hir_vhdl_instance_member_frames_cache_;
     [[nodiscard]] std::optional<std::size_t> compute_hir_expression_width(
         semantic::ExpressionId expression,
         semantic::ScopeId process_scope,
@@ -2478,6 +2451,9 @@ private:
     // declaration reached, in which each base was resolved.
     struct HirVhdlSubtypeChain {
         std::string_view spelling;
+        // The indication whose mark ends the chain (the input or a
+        // subtype's base), for the mark's stored identity.
+        const semantic::vhdl::SubtypeIndication* terminal { };
         semantic::vhdl::BuiltinTypeIdentity builtin {
             semantic::vhdl::BuiltinTypeIdentity::none
         };
@@ -2663,11 +2639,6 @@ private:
         const semantic::vhdl::Declaration& variable);
     [[nodiscard]] std::string hir_vhdl_local_protected_key(
         semantic::DeclarationId declaration) const;
-    // The active frames a callable's generic bindings depend on: those
-    // binding a generic of an enclosing instance that an actual names.
-    [[nodiscard]] std::vector<semantic::CompiledBindingFrame>
-    hir_vhdl_generic_environment(
-        const semantic::CompiledBindingFrame& bindings) const;
     void load_hir_vhdl_protected_caches(
         std::span<const HirVhdlProtectedMember> members,
         std::optional<RegisterId> receiver = std::nullopt);
@@ -2737,11 +2708,6 @@ private:
         }
         return resolver;
     }
-    // The type a VHDL type mark spelling denotes when looked up from
-    // `scope`, for type marks the HIR left unresolved.
-    [[nodiscard]] std::optional<semantic::TypeId> hir_vhdl_type_of_spelling(
-        std::string_view spelling, semantic::ScopeId scope,
-        const semantic::vhdl::Name* written = nullptr) const;
     // The CHARACTER code of a VHDL character literal lowered self-determined
     // or in an 8-bit context: a non-logic character, a CHARACTER control
     // name (NUL), or a logic character ('0') whose context is CHARACTER.
@@ -2828,9 +2794,6 @@ private:
     // The VHDL callables whose nested scope is `scope`.
     [[nodiscard]] std::span<const semantic::DeclarationId>
     hir_vhdl_callables_by_nested_scope(semantic::ScopeId scope) const;
-    // The design's VHDL package instantiation declarations.
-    [[nodiscard]] std::span<const semantic::DeclarationId>
-    hir_vhdl_package_instances() const;
     VhdlLoweringIndex* shared_vhdl_lowering_index_ { };
     mutable VhdlLoweringIndex local_vhdl_lowering_index_;
     [[nodiscard]] std::optional<std::size_t>
@@ -3110,10 +3073,11 @@ private:
     // The lower-case designator of that native entry ("to_ufixed", "add");
     // empty for another callee. Derived from the identity, never matched.
     // 'INSTANCE_NAME of the package instance that declares the native
-    // callee of `expression` (IEEE 1076-2019 16.2.5 package-based path,
-    // `:library:package:`; inside an instance the template's name denotes
-    // the instance, 4.9); empty when the callee is not a native declaration
-    // of a package instance.
+    // callee of `expression` (IEEE 1076-2019 16.2.5; inside an instance the
+    // template's name denotes the instance, 4.9): a library-level instance's
+    // package-based path `:library:package:`, a local instance's full path
+    // to the instance (`:entity(arch):instance:`); empty when the callee is
+    // not a native declaration of a package instance.
     [[nodiscard]] std::string hir_vhdl_template_instance_path(
         semantic::ExpressionId expression) const;
     [[nodiscard]] std::string hir_vhdl_template_name(
@@ -3964,6 +3928,12 @@ private:
     [[nodiscard]] std::optional<StringRegisterId>
     lower_hir_vhdl_reflection_string_expression(
         semantic::ExpressionId expression);
+    // The image (16.2.2, 5.7) of a value whose stored type is an
+    // enumeration type of STD.REFLECTION (TYPE_CLASS; 2019 16.12): its
+    // literal; none for a value of any other type.
+    [[nodiscard]] std::optional<StringRegisterId>
+    lower_hir_vhdl_reflection_image(
+        semantic::ExpressionId value, bool image_quotes);
     [[nodiscard]] bool is_hir_vhdl_access_expression(
         semantic::ExpressionId expression) const;
     // Loads the heaps of the access types of the shared variables this
@@ -4047,12 +4017,6 @@ private:
         std::size_t width { };
         std::int64_t scale { };
     };
-    [[nodiscard]] bool hir_vhdl_literal_typed(
-        const semantic::vhdl::Expression& literal) const;
-    [[nodiscard]] std::optional<HirVhdlPhysicalUnit> hir_vhdl_physical_unit(
-        std::string_view unit_name,
-        std::size_t expected_width,
-        semantic::ScopeId source_scope) const;
     // The unit `unit_name` of the physical literal `literal` (or unit name
     // used as a value) by what typing stored on it (5.2.4, 12.5): its type
     // and declared unit, or the STANDARD TIME row. None when nothing fits.
@@ -4294,16 +4258,6 @@ private:
     // operand (no declaration, 5.2.6); nullopt otherwise.
     [[nodiscard]] std::optional<semantic::VhdlNativeName>
     hir_vhdl_edge_function(semantic::ExpressionId expression) const;
-    // The package instance through which an object of a generic package
-    // was last named (`p2.s`), by the object's template declaration.
-    // hir_runtime_binding binds the template object to that instance's own
-    // object (IEEE 1076-2008 4.9); see vhdl_package_object_key.
-    mutable std::unordered_map<std::uint32_t,
-        std::vector<semantic::DeclarationId>>
-        hir_package_object_instances_;
-    void select_hir_package_object_instance(
-        semantic::ExpressionId expression,
-        semantic::DeclarationId declaration) const;
     [[nodiscard]] std::optional<semantic::DeclarationId>
     hir_vhdl_type_declaration(
         semantic::ExpressionId expression) const;
@@ -4312,10 +4266,6 @@ private:
         semantic::CompiledVhdlCallableResolution;
     [[nodiscard]] std::optional<semantic::DeclarationId>
     hir_actual_declaration(semantic::DeclarationId formal) const;
-    [[nodiscard]] std::vector<semantic::DeclarationId>
-    hir_vhdl_package_member_candidates(
-        const semantic::vhdl::Name& name,
-        semantic::ScopeId use_scope) const;
     [[nodiscard]] std::vector<semantic::DeclarationId>
     hir_vhdl_callable_candidates(
         const semantic::vhdl::Name& name,
@@ -4358,6 +4308,10 @@ private:
         frontend::ValueDomain domain { frontend::ValueDomain::Unknown };
         bool signed_value { };
         std::optional<frontend::IntegerRange> integer_range;
+        // The positions of a nine-value scalar subtype narrower than
+        // STD_ULOGIC (X01, UX01, ...): its values are checked on assignment
+        // (IEEE 1076-2008 10.5.2.1, 10.6.2.1).
+        std::optional<frontend::IntegerRange> logic9_range;
         std::optional<RegisterId> local;
         std::optional<SignalId> signal;
         // A selected signal formal reads one subrange of the root signal.
@@ -4949,6 +4903,13 @@ private:
         semantic::DeclarationId formal,
         semantic::ScopeId callable_scope,
         RegisterId value);
+    // The positions (STD_ULOGIC'POS) of the nine-value scalar subtype
+    // `effective` when it is narrower than STD_ULOGIC; nullopt otherwise.
+    [[nodiscard]] std::optional<frontend::IntegerRange> hir_vhdl_logic9_range(
+        const semantic::vhdl::SubtypeIndication& effective) const;
+    // A run-time check that nine-value scalar `value` is one of the values
+    // at positions `range` (5.2.2.1; failure is the subtype check failure).
+    void emit_hir_vhdl_logic9_check(RegisterId value, const frontend::IntegerRange& range);
     enum class HirStringBindingKind : std::uint8_t {
         local,
         object,
@@ -5497,17 +5458,17 @@ private:
         semantic::ExpressionId expression,
         semantic::ScopeId process_scope,
         std::size_t contextual_width) const;
+    // The callee the typing of the call's analyzed unit stored (IEEE
+    // 1076-2019 12.5); the context width does not enter it.
     [[nodiscard]] std::optional<HirCallableResolution>
     compute_hir_vhdl_function_call(
         semantic::ExpressionId expression,
-        semantic::ScopeId process_scope,
-        std::size_t contextual_width) const;
+        semantic::ScopeId process_scope) const;
     // compute_hir_vhdl_function_call, less a native callee (no body).
     [[nodiscard]] std::optional<HirCallableResolution>
     native_filtered_hir_vhdl_function_call(
         semantic::ExpressionId expression,
-        semantic::ScopeId process_scope,
-        std::size_t contextual_width) const;
+        semantic::ScopeId process_scope) const;
     // resolve_hir_vhdl_function_call results, kept with
     // hir_vhdl_expression_subtype's and under its conditions.
     struct HirVhdlFunctionCallCacheEntry {
@@ -5526,27 +5487,15 @@ private:
     resolve_hir_vhdl_procedure_call(
         semantic::StatementId statement,
         semantic::ScopeId process_scope) const;
-    // The unspecified formal types (VHDL-2019 6.5.2) an overload candidate
-    // infers from its actuals; one identity per inference name.
-    struct HirVhdlOverloadInference {
-        bool uses_unspecified_type { };
-        std::unordered_map<std::string, std::string> actual_types;
-    };
-    // Whether `actual` may be associated with `formal` of the overload
-    // candidate `resolution` (IEEE 1076-2008 4.5.3, 12.5).
-    [[nodiscard]] bool hir_vhdl_actual_matches_formal(
-        const HirCallableResolution& resolution,
-        semantic::DeclarationId formal,
-        semantic::ScopeId callable_scope,
-        semantic::ExpressionId actual,
-        semantic::ScopeId process_scope,
-        HirVhdlOverloadInference& inference) const;
-    // Whether the call's actuals match the parameter profile of `callable`
-    // (IEEE 1076-2008 4.5.3); an implicitly declared operation of the same
-    // designator remains visible beside a user overload (12.3).
-    [[nodiscard]] bool hir_vhdl_overload_profile_applies(
-        semantic::ExpressionId expression,
-        semantic::DeclarationId callable) const;
+    // The resolution among `candidates` that denotes the callee the typing
+    // of a call stored (IEEE 1076-2019 12.5): that subprogram, a 4.9 copy
+    // of it, or, with `protected_methods`, the protected type body's
+    // subprogram that completes the stored method declaration (5.6.3).
+    [[nodiscard]] std::optional<HirCallableResolution>
+    hir_vhdl_stored_candidate(
+        std::span<const HirCallableResolution> candidates,
+        semantic::DeclarationId stored,
+        bool protected_methods) const;
     [[nodiscard]] std::optional<std::vector<semantic::ExpressionId>>
     bind_hir_function_actuals(
         semantic::ExpressionId expression,
@@ -5905,23 +5854,20 @@ private:
         std::vector<std::optional<semantic::DeclarationId>>* formal_conversions
         = nullptr) const;
     // Whether no actual of known width differs from the width of its
-    // constrained array formal (IEEE 1076-2008 4.2.2.1, 14.6).
+    // constrained array formal (IEEE 1076-2008 4.2.2.1, 14.6). A formal
+    // with a conversion in `conversions` (6.5.7.1) is not checked.
     [[nodiscard]] bool hir_vhdl_actual_lengths_fit(
         semantic::DeclarationId callable,
         std::span<const semantic::ExpressionId> actuals,
-        semantic::ScopeId process_scope) const;
+        semantic::ScopeId process_scope,
+        std::span<const std::optional<semantic::DeclarationId>> conversions
+        = { }) const;
     /// The STD.ENV spelling (`std.env.stop`) of a simple procedure name
     /// that a use clause imports from STD.ENV and no declaration overloads.
     // The STD.ENV operation an expression names, including a simple name
     // made visible by `use std.env.all` (IEEE 1076-2019 16.5).
     // Both operands of a VHDL `=` or `/=` are STRING; FILE_LINE takes its
     // STRING overload beside a STRING operand (IEEE 1076-2019 16.5).
-    // Whether `instance_member` is the copy of generic-package member
-    // `template_member` in a package instance expanded from that template
-    // (4.9): the instance declaration written at the member's position.
-    [[nodiscard]] bool hir_vhdl_instance_counterpart(
-        semantic::DeclarationId template_member,
-        semantic::DeclarationId instance_member) const;
     [[nodiscard]] bool hir_vhdl_string_comparison_operands(
         semantic::ExpressionId left, semantic::ExpressionId right) const;
     [[nodiscard]] frontend::VhdlSimulatorApi hir_vhdl_simulator_api(
@@ -6773,7 +6719,6 @@ private:
         std::vector<HirGenericBinding> generic_bindings;
         // The frames binding the enclosing instance generics that
         // generic_bindings name (`t => t` in a generic package body).
-        std::vector<semantic::CompiledBindingFrame> generic_environment;
         std::vector<std::pair<semantic::DeclarationId, std::int64_t>>
             static_integer_bindings;
         // Type parameters this frame binds to class handles (8.25), by
@@ -7070,11 +7015,12 @@ private:
     mutable std::vector<std::vector<HirCasePatternBinding>>
         hir_case_pattern_binding_frames_;
     mutable HirGenericBindingFrames hir_generic_binding_frames_;
+    // Index of the actual package instances' copies by origin (W4), built on
+    // first use.
     // The instance path the fixed/float native reports of the call being
     // lowered are prefixed with (hir_vhdl_template_instance_path), set for
     // the duration of that call.
     std::string hir_vhdl_native_report_prefix_;
-    std::optional<semantic::CompiledBindingFrame> base_generic_binding_frame_;
     mutable std::unordered_set<std::uint32_t>
         hir_vhdl_function_shape_frames_;
     // Expressions whose width hir_expression_width is taking from a record

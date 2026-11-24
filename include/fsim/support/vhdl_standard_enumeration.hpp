@@ -10,6 +10,7 @@
 #include <string_view>
 
 #include "fsim/support/vhdl_identifier.hpp"
+#include "fsim/support/vhdl_standard_declaration.hpp"
 
 // The enumeration types of STD.STANDARD the compiler provides natively rather
 // than from a package declaration (IEEE 1076-2019 16.3): one table that the
@@ -73,6 +74,26 @@ find_vhdl_standard_enumeration(std::string_view name) noexcept
     return nullptr;
 }
 
+/// The natively provided STD.STANDARD enumeration the type declaration `row`
+/// (16.3) is, or null for any other row: the type's identity is its row,
+/// never its spelling.
+[[nodiscard]] constexpr const VhdlStandardEnumeration*
+vhdl_standard_enumeration_of(const StandardDeclaration row) noexcept
+{
+    const auto& types = vhdl_standard_enumeration_detail::types;
+    switch (row) {
+    case StandardDeclaration::severity_level: return &types[0];
+    case StandardDeclaration::file_open_kind: return &types[1];
+    case StandardDeclaration::file_open_status: return &types[2];
+    case StandardDeclaration::range_direction: return &types[3];
+    default: return nullptr;
+    }
+}
+static_assert(vhdl_standard_enumeration_detail::types[0].name == "severity_level"
+    && vhdl_standard_enumeration_detail::types[1].name == "file_open_kind"
+    && vhdl_standard_enumeration_detail::types[2].name == "file_open_status"
+    && vhdl_standard_enumeration_detail::types[3].name == "range_direction");
+
 /// The position of a literal within its type, when the literal belongs to a
 /// natively provided STD.STANDARD enumeration.
 [[nodiscard]] constexpr std::optional<std::int64_t>
@@ -121,7 +142,7 @@ inline constexpr std::array<std::string_view, 32U> character_controls {
 /// the key it derives from the declaration of BOOLEAN, BIT, CHARACTER,
 /// STD_ULOGIC or its subtype STD_LOGIC, retained or provided by the compiler.
 /// Never a source spelling, whose meaning only name resolution decides
-/// (CompiledDesignResolver::resolve_vhdl_intrinsic_enumeration).
+/// (as analysis stores it on the name, 16.7).
 [[nodiscard]] constexpr std::optional<VhdlIntrinsicEnumeration>
 find_vhdl_intrinsic_enumeration(const std::string_view identity) noexcept
 {

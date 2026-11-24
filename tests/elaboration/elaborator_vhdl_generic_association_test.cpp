@@ -154,8 +154,10 @@ end architecture;
     const auto dynamic_result = compile_and_elaborate(
         dynamic, "vhdl:work.association_top(rtl)");
     assert(!dynamic_result.ok());
+    // The analysis rejects the undeclared name before elaboration
+    // (IEEE 1076-2019 12.3).
     assert(has_diagnostic(
-        dynamic_result, "FSIM-ELAB-GENERIC-004"));
+        dynamic_result, "FSIM-VHDL-NAME-001"));
 
     const auto packed_fixture = frontend::parse_text(
         "packed_generic_function_actual.vhd",

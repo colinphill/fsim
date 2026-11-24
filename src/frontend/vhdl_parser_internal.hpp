@@ -99,6 +99,9 @@ private:
   void analyze_vhdl_psl(ParsedDesign &design);
 
   DesignUnit parse_package(const Token &start, bool body = false);
+  // A package declaration or body that is a declarative item (IEEE
+  // 1076-2008 4.7, 4.8, 11.2, 11.8) of the unit being parsed.
+  DesignUnit parse_local_vhdl_package(const Token &start, bool body);
 
   void parse_package_constant(DesignUnit &unit, const Token &start, bool body);
 
@@ -140,12 +143,10 @@ private:
       instances.push_back(std::move(instance));
     }
   }
-  // Expands a design-unit-level `package p is new g generic map (...)` whose
-  // template is declared in the same design file into an ordinary package
-  // and body (IEEE 1076-2008 4.9): constant and type generics become
-  // constant and subtype declarations. Returns false, leaving the tokens
-  // unchanged, for any other form.
-  bool expand_vhdl_library_package_instance();
+  // Parses a design-unit package instantiation `package p is new [lib.]g
+  // generic map (...);` after its `package` token (IEEE 1076-2019 4.9, 13.1):
+  // an instance unit carrying the template name and generic map.
+  DesignUnit parse_vhdl_library_package_instance(const Token &start);
 
   DesignUnit parse_entity(const Token &start);
   void record_primary_use_names(const std::string &key);
@@ -461,23 +462,6 @@ private:
   std::unordered_map<std::string, TypeDeclarationKind> vhdl_named_type_kinds_;
   // Package declarations and bodies declared in a package declarative region
   // (IEEE 1076-2008 4.7, 4.8), emitted as units after their enclosing unit.
-  std::vector<DesignUnit> nested_package_units_;
-  // Token ranges [begin, end) expanded from design-unit-level package
-  // instances, with the instance name. Their tokens keep the template's
-  // spans, so declaration identities also name the instance: each instance
-  // declares distinct types (IEEE 1076-2008 4.9).
-  struct ExpandedPackageInstance {
-    std::size_t begin{};
-    std::size_t end{};
-    std::string name;
-    // The template as written, lower case ("ieee.fixed_generic_pkg").
-    std::string template_name;
-  };
-  std::vector<ExpandedPackageInstance> expanded_package_instances_;
-  // Source of precompiled IEEE packages the parsed text does not contain:
-  // generic templates of instantiations and attribute declarations of the
-  // packages a use clause names (gate BD2 E2).
-  std::shared_ptr<const VhdlTemplateProvider> template_provider_;
   // The selected names of the use clauses visible to the unit being parsed:
   // those of its context clause, and those of its declarative regions as
   // they are read (IEEE 1076-2019 12.4); reset for every library unit.
@@ -501,7 +485,7 @@ private:
   [[nodiscard]] VisibleAttribute vhdl_attribute_from_use_clauses(
       const std::string& name) const;
   // The identity of a declaration begun at `start`: its source position and
-  // name, qualified by the package instance it was expanded into.
+  // name.
   std::string vhdl_declaration_identity(const Token &start,
                                         std::string_view name) const;
   std::vector<std::string> sequential_loop_labels_;
@@ -564,8 +548,6 @@ private:
   std::unordered_set<std::string> vhdl_access_object_names_;
   void note_vhdl_access_object(const std::string& name, const Type& type);
   bool vhdl_profile_compatible_{true};
-  // The template files package instances were expanded from (ParseResult).
-  std::vector<VhdlTemplateDependency> template_dependencies_;
   VhdlStandard vhdl_standard_ { VhdlStandard::Vhdl2008 };
 };
 

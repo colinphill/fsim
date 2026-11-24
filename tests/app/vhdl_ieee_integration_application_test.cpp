@@ -1512,6 +1512,29 @@ end architecture;
         }
         assert(found);
     };
+    const auto expect_vital_accepted = [&](const std::string_view declaration,
+                                           const std::string_view assignment) {
+        std::ofstream output { architecture };
+        output << "context work.ieee_all;\n"
+                  "architecture rtl of ieee_integration is\n  "
+               << declaration
+               << "\nbegin\n  " << assignment
+               << "\nend architecture;\n";
+        assert(output.good());
+        output.close();
+        fsim::diagnostic::Engine diagnostics;
+        const auto accepted = fsim::app::build_project(
+            make_config(
+                directory.path, sources, fsim::project::Optimization::o0),
+            diagnostics);
+        if (!accepted) {
+            std::cerr << "expected acceptance of: " << assignment << '\n';
+            for (const auto& diagnostic : diagnostics.diagnostics()) {
+                std::cerr << diagnostic.code << ": " << diagnostic.message << '\n';
+            }
+        }
+        assert(accepted);
+    };
     expect_vital_failure(
         "signal invalid : std_logic;", "invalid <= VitalBUF;",
         "FSIM-ELAB-VITAL-003");
@@ -1532,10 +1555,12 @@ end architecture;
         "invalid <= VitalTruthTable((('Q', '1'), ('0', '0')), \"0\");",
         // 'Q' is no VitalTruthSymbolType literal: compile-time typing.
         "FSIM-VHDL-TYPE-001");
-    expect_vital_failure(
+    // 'Z' is no input symbol of a truth table: a run-time error of the body
+    // (VitalError ErrInpSym, result 'X'; IEEE 1076.4-2000 13.4), not an
+    // elaboration one; compliance fixture e3_vital_truth_table_symbol.
+    expect_vital_accepted(
         "signal invalid : std_logic;",
-        "invalid <= VitalTruthTable((('Z', '1'), ('0', '0')), \"0\");",
-        "FSIM-ELAB-VITAL-009");
+        "invalid <= VitalTruthTable((('Z', '1'), ('0', '0')), \"0\");");
     expect_vital_failure(
         "signal table_value : VitalTruthTableType(0 to 0, 0 to 1); "
         "signal invalid : std_logic;",
@@ -1569,7 +1594,11 @@ end architecture;
         "variable timing_data : VitalPeriodDataType := VitalPeriodDataInit; "
         "begin VitalPeriodPulseCheck(Violation => violation_signal, "
         "PeriodData => timing_data, TestSignal => test_signal); end process;",
-        "FSIM-ELAB-VITAL-012");
+        // A signal actual of the variable formal Violation (6.5.7.1): a
+        // compile-time association error. FSIM-ELAB-VITAL-012 (a variable
+        // actual the native check cannot write) is pinned by
+        // compliance/elaboration_errors/vital_shared_variable_violation.vhd.
+        "FSIM-VHDL-ASSOC-001");
     expect_vital_failure(
         "signal test_signal : std_logic; signal ref_signal : std_logic;",
         "checker : process(test_signal, ref_signal) "
@@ -1588,7 +1617,10 @@ end architecture;
         "PreviousDataIn => previous, StateTable => (('0', '1')), "
         "DataIn => data_in); end process;",
         "FSIM-ELAB-VITAL-015");
-    expect_vital_failure(
+    // 'Z' is no input symbol of a state table: a run-time error of the body
+    // (VitalError ErrInpSym from StateMatch; IEEE 1076.4-2000 13.4), not an
+    // elaboration one; compliance fixture e3_vital_state_table_symbol.
+    expect_vital_accepted(
         "signal data_in : std_logic_vector(0 downto 0);",
         "checker : process(data_in) "
         "variable result_value : std_logic := '0'; "
@@ -1596,6 +1628,17 @@ end architecture;
         "begin VitalStateTable(Result => result_value, "
         "PreviousDataIn => previous, StateTable => "
         "(('Z', '-', '1'), ('-', '-', 'S')), "
+        "DataIn => data_in); end process;");
+    // A symbol that is no static literal (a signal's value) is not lowered.
+    expect_vital_failure(
+        "signal data_in : std_logic_vector(0 downto 0); "
+        "signal symbol : VitalStateSymbolType := '1';",
+        "checker : process(data_in) "
+        "variable result_value : std_logic := '0'; "
+        "variable previous : std_logic_vector(0 downto 0) := \"X\"; "
+        "begin VitalStateTable(Result => result_value, "
+        "PreviousDataIn => previous, StateTable => "
+        "((symbol, '-', '1'), ('-', '-', 'S')), "
         "DataIn => data_in); end process;",
         "FSIM-ELAB-VITAL-016");
     expect_vital_failure(
@@ -1609,7 +1652,10 @@ end architecture;
         // A BIT_VECTOR PreviousDataIn fits no VitalStateTable: compile-time
         // typing (12.5).
         "FSIM-VHDL-TYPE-001");
-    expect_vital_failure(
+    // PreviousDataIn shorter than DataIn: a run-time error of the body
+    // (VitalError ErrVctLng, Result all 'X'; IEEE 1076.4-2000 13.4), not an
+    // elaboration one; compliance fixture e3_vital_state_table_length.
+    expect_vital_accepted(
         "signal data_in : std_logic_vector(1 downto 0);",
         "checker : process(data_in) "
         "variable result_value : std_logic := '0'; "
@@ -1617,8 +1663,7 @@ end architecture;
         "begin VitalStateTable(Result => result_value, "
         "PreviousDataIn => previous, StateTable => "
         "(('-', '-', '-', '1'), ('1', '1', '-', '0')), "
-        "DataIn => data_in); end process;",
-        "FSIM-ELAB-VITAL-014");
+        "DataIn => data_in); end process;");
     std::cout
         << "FSIM-VHDL-OLDER-ENVIRONMENT-PASS "
            "revisions=1987/1993/2000/2002 "

@@ -88,6 +88,13 @@ HierarchyBuilder::validate_compiled_vhdl_subprograms(
                   }
                   const auto& template_name
                       = declaration->vhdl->package->template_name;
+                  // Compile-time analysis of the instantiation's unit chose
+                  // the uninstantiated subprogram of its kind or reported
+                  // the name (4.4; NAME-001/002); only a unit not analyzed
+                  // is checked here.
+                  const bool analyzed_template
+                      = resolver.vhdl_scope_analyzed(declaration->vhdl->scope);
+                  if (!analyzed_template) {
                   // `function f is new f ...` names its template, not the
                   // instance it declares; an expanded name selects it from
                   // its package (IEEE 1076-2008 4.4, 8.3).
@@ -162,6 +169,7 @@ HierarchyBuilder::validate_compiled_vhdl_subprograms(
                           declaration->vhdl->source);
                       generic_callables_valid = false;
                       continue;
+                  }
                   }
                   const auto callable
                       = resolver.resolve_vhdl_callable(declaration_id)

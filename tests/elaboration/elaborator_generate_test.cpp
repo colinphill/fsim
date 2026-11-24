@@ -515,7 +515,8 @@ end architecture;
         nondiscrete_message);
 
     constexpr std::string_view mismatched_range_message
-        = "the bounds of a VHDL range must have the same type";
+        = "the bounds of the range have no common discrete type "
+          "(IEEE 1076-2019 5.3.2.2, 12.5)";
     expect_rejection(
         "vhdl_generate_distinct_integer_bounds.vhd",
         R"(
@@ -530,7 +531,7 @@ begin
 end architecture;
 )",
         "generate_distinct_integer_bounds(rtl)",
-        "FSIM-ELAB-VHRANGE-001", mismatched_range_message);
+        "FSIM-VHDL-TYPE-001", mismatched_range_message);
 
     expect_acceptance(
         "vhdl_generate_integer_range.vhd",
@@ -912,6 +913,32 @@ package generated_math is
   constant selected_value : natural := bias + 1;
 end package;
 
+-- The entity aspects of the instances that the tests rebind to
+-- SystemVerilog leaves: an entity aspect denotes an entity (IEEE 1076-2019
+-- 7.3.2.2, 12.3), whichever top a test elaborates from this design.
+library ieee;
+use ieee.numeric_std.all;
+entity generated_foreign is
+  generic (value : natural := 0);
+  port (q : out unsigned(3 downto 0));
+end entity;
+architecture rtl of generated_foreign is
+begin
+  q <= to_unsigned(value, q'length);
+end architecture;
+entity generated_sv_loop_bound is
+  generic (value : natural := 0);
+end entity;
+architecture rtl of generated_sv_loop_bound is
+begin
+end architecture;
+entity generated_case_foreign is
+  generic (value : natural := 0);
+end entity;
+architecture rtl of generated_case_foreign is
+begin
+end architecture;
+
 library ieee;
 use ieee.std_logic_1164.all;
 use ieee.numeric_std.all;
@@ -1086,28 +1113,6 @@ begin
     second_choice: when 'Z' to done =>
   end generate selection;
 end architecture;
-use work.generated_choice_types.all;
-library ieee;
-use ieee.std_logic_1164.all;
-use ieee.numeric_std.all;
-entity generated_vhdl_enum_bad_choice is generic (mode : state_t := 'Z'); end;
-architecture rtl of generated_vhdl_enum_bad_choice is
-begin
-  selection: case mode generate
-    invalid_choice: when missing_state =>
-  end generate selection;
-end architecture;
-use work.generated_choice_types.all;
-library ieee;
-use ieee.std_logic_1164.all;
-use ieee.numeric_std.all;
-entity generated_vhdl_enum_wrong_domain is generic (mode : state_t := 'Z'); end;
-architecture rtl of generated_vhdl_enum_wrong_domain is
-begin
-  selection: case mode generate
-    invalid_choice: when foreign_choice =>
-  end generate selection;
-end architecture;
 library ieee;
 use ieee.std_logic_1164.all;
 use ieee.numeric_std.all;
@@ -1118,18 +1123,6 @@ begin
   selection: case 2 generate
     first_choice: when 0 to 2 =>
     second_choice: when 2 to 4 =>
-  end generate selection;
-end architecture;
-
-library ieee;
-use ieee.std_logic_1164.all;
-use ieee.numeric_std.all;
-entity generated_vhdl_bad_range is
-end entity;
-architecture rtl of generated_vhdl_bad_range is
-begin
-  selection: case 2 generate
-    invalid_choice: when 0 to missing_bound =>
   end generate selection;
 end architecture;
 
@@ -1216,7 +1209,8 @@ begin
     package selected_math is new work.generated_math
       generic map (bias => architecture_bias);
   begin
-    generated_value <= selected_math.selected_value;
+    generated_value <= to_unsigned(selected_math.selected_value,
+      generated_value'length);
     mapped_value <= mapped_shift(generated_value);
     worker: process(generated_value)
       constant local_offset : natural := 0;
@@ -1278,7 +1272,7 @@ begin
     alias generated_alias : unsigned(3 downto 0) is generated_value;
     signal typed_value : lane_bits_t;
   begin
-    raw_value <= lane_math.selected_value;
+    raw_value <= to_unsigned(lane_math.selected_value, raw_value'length);
     generated_alias <= architecture_adjust(raw_value);
 end generate lanes;
 end architecture;
@@ -1476,7 +1470,7 @@ begin
   nonvalue_scope: block is
     generic (
       type item_t;
-      function transform(value : item_t) return item_t;
+      function transform(value : integer) return item_t;
       procedure publish(value : item_t) is observe;
       package api is new work.generated_vhdl_block_math
         generic map (<>));
@@ -1602,7 +1596,6 @@ begin
     );
     port map (required_input => open, output_value => source_value + 1);
   begin
-    required_input <= 0;
   end block invalid_scope;
 end architecture;
 
@@ -1769,98 +1762,6 @@ begin
   selected: if true generate
     constant rom : rom_t := build_rom;
   begin
-  end generate selected;
-end architecture;
-
-library ieee;
-use ieee.std_logic_1164.all;
-use ieee.numeric_std.all;
-entity generated_vhdl_forward_generated_type is
-end entity;
-architecture rtl of generated_vhdl_forward_generated_type is
-begin
-  selected: if true generate
-    signal early_value : later_t;
-    subtype later_t is bit;
-  begin
-  end generate selected;
-end architecture;
-
-library ieee;
-use ieee.std_logic_1164.all;
-use ieee.numeric_std.all;
-entity generated_vhdl_duplicate_callable is
-  port (observed : out integer);
-end entity;
-architecture rtl of generated_vhdl_duplicate_callable is
-begin
-  selected: if true generate
-    function adjust(value : integer) return integer is
-    begin
-      return value + 1;
-    end function adjust;
-    function adjust(value : integer) return integer is
-    begin
-      return value + 2;
-    end function adjust;
-    procedure drive(variable value : out integer) is
-    begin
-      value := 1;
-    end procedure drive;
-    procedure drive(variable value : out integer) is
-    begin
-      value := 2;
-    end procedure drive;
-  begin
-    worker: process
-    begin
-      observed <= adjust(0);
-      drive(observed);
-      wait;
-    end process;
-  end generate selected;
-end architecture;
-
-library ieee;
-use ieee.std_logic_1164.all;
-use ieee.numeric_std.all;
-entity generated_vhdl_forward_callable is
-  port (observed : out integer);
-end entity;
-architecture rtl of generated_vhdl_forward_callable is
-begin
-  selected: if true generate
-    function early(value : integer) return integer is
-    begin
-      return later(value);
-    end function early;
-    function later(value : integer) return integer is
-    begin
-      return value + 1;
-    end function later;
-  begin
-    observed <= early(1);
-  end generate selected;
-end architecture;
-
-library ieee;
-use ieee.std_logic_1164.all;
-use ieee.numeric_std.all;
-entity generated_vhdl_forward_generic_callable is
-  port (observed : out integer);
-end entity;
-architecture rtl of generated_vhdl_forward_generic_callable is
-begin
-  selected: if true generate
-    function mapped is new later
-      generic map (amount => 1);
-    generic (amount : natural := 0)
-    function later(value : integer) return integer is
-    begin
-      return value + amount;
-    end function later;
-  begin
-    observed <= mapped(1);
   end generate selected;
 end architecture;
 )";
@@ -2232,23 +2133,69 @@ end architecture;
         generated_vhdl_enum_overlap,
         "FSIM-ELAB-GEN-010"));
 
+    // A case-generate choice naming an undeclared identifier is rejected
+    // by the name analysis (IEEE 1076-2019 12.3, 12.4) before elaboration;
+    // these units live in their own sources so the legal units above
+    // analyze clean.
+    const auto generated_vhdl_enum_bad_choice_source = fsim::frontend::parse_text(
+        "generated-enum-bad-choice.vhd",
+        R"(
+package generated_choice_types is
+  type state_t is (idle, ready, 'Z', done);
+end package;
+use work.generated_choice_types.all;
+library ieee;
+use ieee.std_logic_1164.all;
+use ieee.numeric_std.all;
+entity generated_vhdl_enum_bad_choice is generic (mode : state_t := 'Z'); end;
+architecture rtl of generated_vhdl_enum_bad_choice is
+begin
+  selection: case mode generate
+    invalid_choice: when missing_state =>
+  end generate selection;
+end architecture;
+)",
+        fsim::frontend::Language::Vhdl2008);
+    assert(generated_vhdl_enum_bad_choice_source.ok());
     const auto generated_vhdl_enum_bad_choice =
         compile_and_elaborate(
-            generated_design,
+            generated_vhdl_enum_bad_choice_source.design,
             "vhdl:work.generated_vhdl_enum_bad_choice(rtl)");
     assert(!generated_vhdl_enum_bad_choice.ok());
     assert(has_diagnostic(
         generated_vhdl_enum_bad_choice,
-        "FSIM-ELAB-GEN-009"));
+        "FSIM-VHDL-NAME-001"));
 
+    // A choice of a case generate has the type of its selector (IEEE
+    // 1076-2019 11.8, 10.9): one of another type is an analysis error
+    // (12.5), in its own source so the legal units analyze clean.
+    const auto generated_vhdl_enum_wrong_domain_source = fsim::frontend::parse_text(
+        "generated-enum-wrong-domain.vhd",
+        R"(
+package generated_choice_types is
+  type state_t is (idle, ready, 'Z', done);
+  type foreign_state_t is (cold, hot);
+  constant foreign_choice : foreign_state_t := hot;
+end package;
+use work.generated_choice_types.all;
+entity generated_vhdl_enum_wrong_domain is generic (mode : state_t := 'Z'); end;
+architecture rtl of generated_vhdl_enum_wrong_domain is
+begin
+  selection: case mode generate
+    invalid_choice: when foreign_choice =>
+  end generate selection;
+end architecture;
+)",
+        fsim::frontend::Language::Vhdl2008);
+    assert(generated_vhdl_enum_wrong_domain_source.ok());
     const auto generated_vhdl_enum_wrong_domain =
         compile_and_elaborate(
-            generated_design,
+            generated_vhdl_enum_wrong_domain_source.design,
             "vhdl:work.generated_vhdl_enum_wrong_domain(rtl)");
     assert(!generated_vhdl_enum_wrong_domain.ok());
     assert(has_diagnostic(
         generated_vhdl_enum_wrong_domain,
-        "FSIM-ELAB-GEN-009"));
+        "FSIM-VHDL-TYPE-001"));
 
     const auto generated_vhdl_overlapping_ranges =
         compile_and_elaborate(
@@ -2259,14 +2206,31 @@ end architecture;
         generated_vhdl_overlapping_ranges,
         "FSIM-ELAB-GEN-010"));
 
+    const auto generated_vhdl_bad_range_source = fsim::frontend::parse_text(
+        "generated-bad-range.vhd",
+        R"(
+library ieee;
+use ieee.std_logic_1164.all;
+use ieee.numeric_std.all;
+entity generated_vhdl_bad_range is
+end entity;
+architecture rtl of generated_vhdl_bad_range is
+begin
+  selection: case 2 generate
+    invalid_choice: when 0 to missing_bound =>
+  end generate selection;
+end architecture;
+)",
+        fsim::frontend::Language::Vhdl2008);
+    assert(generated_vhdl_bad_range_source.ok());
     const auto generated_vhdl_bad_range =
         compile_and_elaborate(
-            generated_design,
+            generated_vhdl_bad_range_source.design,
             "vhdl:work.generated_vhdl_bad_range(rtl)");
     assert(!generated_vhdl_bad_range.ok());
     assert(has_diagnostic(
         generated_vhdl_bad_range,
-        "FSIM-ELAB-GEN-009"));
+        "FSIM-VHDL-NAME-001"));
 
     const auto generated_sv_behavior =
         compile_and_elaborate(

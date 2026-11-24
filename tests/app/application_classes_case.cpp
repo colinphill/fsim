@@ -6,7 +6,9 @@
 int main() {
   fsim::test::ApplicationTestFixture fixture;
   fixture.test_hir_first_class_visibility();
-  fixture.test_class_simulation_integration();
+  // The native cache, artifact and multiple-root parts run as their own
+  // CTest cases (fsim.application.classes_*).
+  fixture.test_class_simulation_engines();
   std::cout << "application class integration tests passed\n";
   return 0;
 }

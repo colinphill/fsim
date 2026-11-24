@@ -390,7 +390,11 @@ architecture rtl of local_provider is
   generic (
     type item_t;
     amount : integer := 2;
-    function apply(value : item_t) return item_t)
+    function apply(value : item_t) return item_t;
+    -- An unclassified generic type has only "=" and "/=" (IEEE 1076-2019
+    -- 6.5.3, 5.8.2): the "+" the body applies is a formal whose box default
+    -- is the "+" visible at the instantiation (6.5.6.2).
+    function "+"(left : item_t; right : integer) return item_t is <>)
   function mapped(value : item_t) return item_t is
   begin
     return apply(value) + amount;
@@ -406,7 +410,8 @@ architecture rtl of local_provider is
     type item_t;
     amount : integer := 3;
     function apply(value : item_t) return item_t;
-    procedure publish(value : item_t))
+    procedure publish(value : item_t);
+    function "+"(left : item_t; right : integer) return item_t is <>)
   procedure mapped_update(variable value : inout item_t) is
   begin
     value := apply(value) + amount;

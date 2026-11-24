@@ -179,7 +179,7 @@ begin
   Value <= Missing_T'(1);
 end architecture;
 )",
-      "FSIM-ELAB-VHQUAL-001");
+      "FSIM-VHDL-NAME-001");
   reject(
       "vhdl_qualified_indefinite.vhd",
       R"(
@@ -191,7 +191,7 @@ begin
   Value <= Bits_T'("1");
 end architecture;
 )",
-      "FSIM-ELAB-VHQUAL-002");
+      "FSIM-VHDL-TYPE-001");
   reject(
       "vhdl_qualified_nominal.vhd",
       R"(
@@ -205,7 +205,7 @@ begin
   Value <= First_T'(Source);
 end architecture;
 )",
-      "FSIM-ELAB-VHQUAL-003");
+      "FSIM-VHDL-TYPE-001");
   reject(
       "vhdl_qualified_width.vhd",
       R"(
@@ -216,7 +216,7 @@ begin
   Value <= bit'("1010");
 end architecture;
 )",
-      "FSIM-ELAB-VHQUAL-003");
+      "FSIM-VHDL-TYPE-001");
   reject(
       "vhdl_qualified_string_extent.vhd",
       R"(
@@ -241,7 +241,7 @@ begin
   Value <= Second_T'(Second_0);
 end architecture;
 )",
-      "FSIM-ELAB-VHQUAL-004");
+      "FSIM-VHDL-TYPE-001");
   reject(
       "vhdl_qualified_literal_domain.vhd",
       R"(
@@ -265,7 +265,7 @@ begin
   Value <= bit(Source);
 end architecture;
 )",
-      "FSIM-ELAB-VHCONV-003");
+      "FSIM-VHDL-TYPE-001");
   reject(
       "vhdl_conversion_nominal.vhd",
       R"(
@@ -279,7 +279,7 @@ begin
   Value <= First_T(Source);
 end architecture;
 )",
-      "FSIM-ELAB-VHCONV-003");
+      "FSIM-VHDL-TYPE-001");
   // Converting between index directions or bounds of one array type is
   // legal; only the lengths must match (IEEE 1076-2008 9.3.6).
   reject(
@@ -294,7 +294,7 @@ begin
   Value <= Bits_T(Source);
 end architecture;
 )",
-      "FSIM-ELAB-VHCONV-002");
+      "FSIM-VHDL-TYPE-001");
   reject(
       "vhdl_conversion_context.vhd",
       R"(
@@ -307,7 +307,7 @@ begin
   Value <= Second_T(Second_0);
 end architecture;
 )",
-      "FSIM-ELAB-VHCONV-004");
+      "FSIM-VHDL-TYPE-001");
   reject(
       "vhdl_qualified_record_nominal.vhd",
       R"(
@@ -321,7 +321,7 @@ begin
   Value <= First_T'(Source);
 end architecture;
 )",
-      "FSIM-ELAB-VHQUAL-003");
+      "FSIM-VHDL-TYPE-001");
   reject(
       "vhdl_conversion_record_nominal.vhd",
       R"(
@@ -351,7 +351,7 @@ begin
   Value <= One_T(Source);
 end architecture;
 )",
-      "FSIM-ELAB-VHCONV-003");
+      "FSIM-VHDL-TYPE-001");
   reject(
       "vhdl_conversion_width.vhd",
       R"(
@@ -382,7 +382,7 @@ begin
   Value <= Bits_T(Source);
 end architecture;
 )",
-      "FSIM-ELAB-VHCONV-003");
+      "FSIM-VHDL-TYPE-001");
 
   const auto reject_static_or_runtime = [](
       const std::string_view filename,

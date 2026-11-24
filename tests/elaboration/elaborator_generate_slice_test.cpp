@@ -156,40 +156,155 @@ void test_generate_slice_and_case_closure(
           return diagnostic.code == "FSIM-ELAB-GEN-012";
         }));
 
-    const auto forward_generated_type =
-        compile_and_elaborate(
-            generated_design,
-            "vhdl:work.generated_vhdl_forward_generated_type(rtl)");
+    // Generate-region declarations follow the analysis rules (IEEE
+    // 1076-2019 12.2, 12.3): a type or subprogram named before its
+    // declaration is not visible (NAME-001), and calls of two homograph
+    // subprograms of one region are ambiguous (12.5, TYPE-002). Each unit is
+    // its own design: analysis rejects the design that holds it.
+    const auto analyzed_alone = [](const std::string_view source_name,
+                                   const std::string_view text,
+                                   const std::string_view top) {
+        auto parsed = fsim::frontend::parse_text(
+            source_name, text, fsim::frontend::Language::Vhdl2008);
+        assert(parsed.ok());
+        return compile_and_elaborate(parsed.design, top);
+    };
+    const auto has_analysis_error = [](const auto& result,
+                                       const std::string_view code,
+                                       const std::string_view name) {
+        return std::any_of(
+            result.diagnostics.begin(), result.diagnostics.end(),
+            [&](const auto& diagnostic) {
+                return diagnostic.code == code
+                    && diagnostic.message.find(name) != std::string::npos;
+            });
+    };
+
+    const auto forward_generated_type = analyzed_alone(
+        "generated-forward-type.vhd",
+        R"(
+library ieee;
+use ieee.std_logic_1164.all;
+use ieee.numeric_std.all;
+entity generated_vhdl_forward_generated_type is
+end entity;
+architecture rtl of generated_vhdl_forward_generated_type is
+begin
+  selected: if true generate
+    signal early_value : later_t;
+    subtype later_t is bit;
+  begin
+  end generate selected;
+end architecture;
+)",
+        "vhdl:work.generated_vhdl_forward_generated_type(rtl)");
     assert(!forward_generated_type.ok());
-    assert(has_diagnostic(
-        forward_generated_type, "FSIM-ELAB-VHTYPE-006"));
+    assert(has_analysis_error(
+        forward_generated_type, "FSIM-VHDL-NAME-001", "'later_t'"));
 
-    const auto duplicate_generated_callable =
-        compile_and_elaborate(
-            generated_design,
-            "vhdl:work.generated_vhdl_duplicate_callable(rtl)");
+    const auto duplicate_generated_callable = analyzed_alone(
+        "generated-duplicate-callable.vhd",
+        R"(
+library ieee;
+use ieee.std_logic_1164.all;
+use ieee.numeric_std.all;
+entity generated_vhdl_duplicate_callable is
+  port (observed : out integer);
+end entity;
+architecture rtl of generated_vhdl_duplicate_callable is
+begin
+  selected: if true generate
+    function adjust(value : integer) return integer is
+    begin
+      return value + 1;
+    end function adjust;
+    function adjust(value : integer) return integer is
+    begin
+      return value + 2;
+    end function adjust;
+    procedure drive(variable value : out integer) is
+    begin
+      value := 1;
+    end procedure drive;
+    procedure drive(variable value : out integer) is
+    begin
+      value := 2;
+    end procedure drive;
+  begin
+    worker: process
+    begin
+      observed <= adjust(0);
+      drive(observed);
+      wait;
+    end process;
+  end generate selected;
+end architecture;
+)",
+        "vhdl:work.generated_vhdl_duplicate_callable(rtl)");
     assert(!duplicate_generated_callable.ok());
-    assert(has_diagnostic(
-        duplicate_generated_callable, "FSIM-ELAB-VHOVER-003"));
-    assert(has_diagnostic(
-        duplicate_generated_callable, "FSIM-ELAB-VHOVER-006"));
+    assert(has_analysis_error(
+        duplicate_generated_callable, "FSIM-VHDL-TYPE-002", "'adjust'"));
+    assert(has_analysis_error(
+        duplicate_generated_callable, "FSIM-VHDL-TYPE-002", "'drive'"));
 
-    const auto forward_generated_callable =
-        compile_and_elaborate(
-            generated_design,
-            "vhdl:work.generated_vhdl_forward_callable(rtl)");
+    const auto forward_generated_callable = analyzed_alone(
+        "generated-forward-callable.vhd",
+        R"(
+library ieee;
+use ieee.std_logic_1164.all;
+use ieee.numeric_std.all;
+entity generated_vhdl_forward_callable is
+  port (observed : out integer);
+end entity;
+architecture rtl of generated_vhdl_forward_callable is
+begin
+  selected: if true generate
+    function early(value : integer) return integer is
+    begin
+      return later(value);
+    end function early;
+    function later(value : integer) return integer is
+    begin
+      return value + 1;
+    end function later;
+  begin
+    observed <= early(1);
+  end generate selected;
+end architecture;
+)",
+        "vhdl:work.generated_vhdl_forward_callable(rtl)");
     assert(!forward_generated_callable.ok());
-    assert(has_diagnostic(
-        forward_generated_callable, "FSIM-ELAB-VHNAME-001"));
+    assert(has_analysis_error(
+        forward_generated_callable, "FSIM-VHDL-NAME-001", "'later'"));
 
-    const auto forward_generated_generic_callable =
-        compile_and_elaborate(
-            generated_design,
-            "vhdl:work.generated_vhdl_forward_generic_callable(rtl)");
+    const auto forward_generated_generic_callable = analyzed_alone(
+        "generated-forward-generic-callable.vhd",
+        R"(
+library ieee;
+use ieee.std_logic_1164.all;
+use ieee.numeric_std.all;
+entity generated_vhdl_forward_generic_callable is
+  port (observed : out integer);
+end entity;
+architecture rtl of generated_vhdl_forward_generic_callable is
+begin
+  selected: if true generate
+    function mapped is new later
+      generic map (amount => 1);
+    generic (amount : natural := 0)
+    function later(value : integer) return integer is
+    begin
+      return value + amount;
+    end function later;
+  begin
+    observed <= mapped(1);
+  end generate selected;
+end architecture;
+)",
+        "vhdl:work.generated_vhdl_forward_generic_callable(rtl)");
     assert(!forward_generated_generic_callable.ok());
-    assert(has_diagnostic(
-        forward_generated_generic_callable,
-        "FSIM-ELAB-VHGSUB-001"));
+    assert(has_analysis_error(
+        forward_generated_generic_callable, "FSIM-VHDL-NAME-001", "'later'"));
 
     auto unevaluable_generate_design = generated_design;
     const auto unevaluable_unit = std::find_if(

@@ -1240,7 +1240,7 @@ end architecture;
       "vhdl:work.strict_domain_vhdl_parent(rtl)");
   assert(!rejected_strict_domain.ok());
   assert(has_diagnostic(
-      rejected_strict_domain, "FSIM-ELAB-BIND-019"));
+      rejected_strict_domain, "FSIM-VHDL-TYPE-001"));
 }
 
 }  // namespace fsim::tests::elaboration

@@ -20,6 +20,7 @@
 #include "fsim/semantic/model.hpp"
 #include "fsim/semantic/systemverilog_hir.hpp"
 #include "fsim/semantic/vhdl_hir.hpp"
+#include "fsim/semantic/vhdl_subtype_marks.hpp"
 
 #include <cstdlib>
 #include <iostream>
@@ -2271,6 +2272,9 @@ end architecture;
         declaration.subtype.emplace();
         declaration.subtype->type_mark.source = entity_source;
         declaration.subtype->type_mark.spelling = "bit";
+        // As analysis stores it: the written mark denotes STANDARD.BIT.
+        semantic::vhdl::set_standard_mark(
+            *declaration.subtype, support::StandardDeclaration::bit);
         declaration.subtype->provided_type = semantic::vhdl::ProvidedType::bit;
         declaration.subtype->domain = semantic::vhdl::ValueDomain::bit2;
         declaration.subtype->executable_width = 1U;
@@ -2296,6 +2300,7 @@ end architecture;
         expression.referenced_name->canonical = name;
         expression.referenced_name->source = statement_source;
         expression.referenced_name->selected = selected;
+        expression.referenced_name->analyzed = true;
         vhdl.mutable_expressions().push_back(std::move(expression));
         return id;
     };
@@ -2340,6 +2345,8 @@ end architecture;
     entity_record.source = entity_source;
     entity_record.origin = entity_origin;
     entity_record.declarations = { a, q };
+    // The direct HIR is lowered as analysis leaves it (gate BD D3/D4).
+    entity_record.analyzed = true;
     vhdl.mutable_units().push_back(std::move(entity_record));
     semantic::vhdl::Unit architecture_record;
     architecture_record.id = architecture;
@@ -2351,6 +2358,7 @@ end architecture;
     architecture_record.source = architecture_source;
     architecture_record.origin = architecture_origin;
     architecture_record.processes.push_back(process);
+    architecture_record.analyzed = true;
     vhdl.mutable_units().push_back(std::move(architecture_record));
 
     semantic::CompiledDesign compiled {
@@ -2489,6 +2497,11 @@ end architecture;
             std::move(variant), "FSIM-ELAB-078");
     }
 
+    // Analysis stores every name's denotation (gate BD D3, K1): a name of an
+    // analyzed unit without its stored selection is an internal error, never
+    // resolved by spelling at elaboration (K3). The homograph case the
+    // spelling path reported (FSIM-ELAB-HIR-001) is a compile-time error
+    // (FSIM-VHDL-SEM-002, fixture analysis_errors/k3_duplicate_port.vhd).
     auto unselected_compiled = compiled;
     for (auto& expression :
         unselected_compiled.vhdl_hir.mutable_expressions()) {
@@ -2497,41 +2510,17 @@ end architecture;
         }
     }
     assert(unselected_compiled.valid());
-    auto unselected_result = elaborate_compiled(
-        unselected_compiled,
-        "vhdl:work.hir_direct_vhdl(rtl)",
-        "hir_direct_vhdl");
-    assert(unselected_result.ok() && unselected_result.design);
-    assert(std::ranges::any_of(
-        unselected_result.design->processes().front().operations,
-        is_vhdl_signal_write));
-
-    auto ambiguous_compiled = unselected_compiled;
-    const auto duplicate_q = ambiguous_compiled.semantics.add_declaration(
-        entity_scope,
-        semantic::DeclarationKind::port,
-        "q",
-        entity_source,
-        entity_origin);
-    const auto original_q = ambiguous_compiled.find_declaration(q);
-    assert(original_q && original_q->vhdl != nullptr);
-    auto duplicate_q_record = *original_q->vhdl;
-    duplicate_q_record.id = duplicate_q;
-    ambiguous_compiled.vhdl_hir.mutable_declarations().push_back(
-        std::move(duplicate_q_record));
-    const auto mutable_entity = std::ranges::find(
-        ambiguous_compiled.vhdl_hir.mutable_units(),
-        entity,
-        &semantic::vhdl::Unit::id);
-    assert(mutable_entity
-        != ambiguous_compiled.vhdl_hir.mutable_units().end());
-    mutable_entity->declarations.push_back(duplicate_q);
-    assert(ambiguous_compiled.valid());
-    const auto ambiguous_result = elaborate_compiled(
-        ambiguous_compiled,
-        "vhdl:work.hir_direct_vhdl(rtl)",
-        "hir_direct_vhdl");
-    assert(has_diagnostic(ambiguous_result, "FSIM-ELAB-HIR-001"));
+    bool unselected_rejected = false;
+    try {
+        const auto unselected_result = elaborate_compiled(
+            unselected_compiled,
+            "vhdl:work.hir_direct_vhdl(rtl)",
+            "hir_direct_vhdl");
+        unselected_rejected = !unselected_result.ok();
+    } catch (const std::logic_error&) {
+        unselected_rejected = true;
+    }
+    assert(unselected_rejected);
 
     auto constant_compiled = compiled;
     const auto constant_literal
@@ -2564,6 +2553,8 @@ end architecture;
     constant_record.subtype.emplace();
     constant_record.subtype->type_mark.source = architecture_source;
     constant_record.subtype->type_mark.spelling = "bit";
+    semantic::vhdl::set_standard_mark(
+        *constant_record.subtype, support::StandardDeclaration::bit);
     constant_record.subtype->provided_type = semantic::vhdl::ProvidedType::bit;
     constant_record.subtype->domain = semantic::vhdl::ValueDomain::bit2;
     constant_record.subtype->executable_width = 1U;
@@ -2584,6 +2575,7 @@ end architecture;
     constant_name_record.referenced_name->canonical = "next_value";
     constant_name_record.referenced_name->source = statement_source;
     constant_name_record.referenced_name->selected = constant;
+    constant_name_record.referenced_name->analyzed = true;
     constant_compiled.vhdl_hir.mutable_expressions().push_back(
         std::move(constant_name_record));
     constant_compiled.vhdl_hir.mutable_statements().front().value
@@ -2646,6 +2638,8 @@ end architecture;
     semantic::vhdl::SubtypeIndication bit_subtype;
     bit_subtype.type_mark.source = process_source;
     bit_subtype.type_mark.spelling = "bit";
+    semantic::vhdl::set_standard_mark(
+        bit_subtype, support::StandardDeclaration::bit);
     bit_subtype.provided_type = semantic::vhdl::ProvidedType::bit;
     bit_subtype.domain = semantic::vhdl::ValueDomain::bit2;
     bit_subtype.executable_width = 1U;
@@ -2677,6 +2671,7 @@ end architecture;
     formal_expression_record.referenced_name->canonical = "x";
     formal_expression_record.referenced_name->source = statement_source;
     formal_expression_record.referenced_name->selected = formal;
+    formal_expression_record.referenced_name->analyzed = true;
     callable_compiled.vhdl_hir.mutable_expressions().push_back(
         std::move(formal_expression_record));
     const auto return_statement
@@ -2731,6 +2726,12 @@ end architecture;
     call.referenced_name->canonical = "identity";
     call.referenced_name->source = statement_source;
     call.referenced_name->selected = function;
+    call.referenced_name->analyzed = true;
+    // What the typing of an analyzed unit stores for the call (IEEE
+    // 1076-2019 12.5): the callee, and the formal of its one actual.
+    call.interpretation = semantic::vhdl::Interpretation::function_call;
+    call.resolved_declaration = function;
+    call.resolved_formals = { 0U };
     callable_compiled.vhdl_hir.mutable_expressions().push_back(call);
     callable_compiled.vhdl_hir.mutable_statements().front().value = call.id;
     assert(callable_compiled.valid());
@@ -2901,6 +2902,8 @@ end architecture;
             != dynamic_compiled.vhdl_hir.mutable_declarations().end());
         assert(found->subtype);
         found->subtype->type_mark.spelling = "bit_vector";
+        semantic::vhdl::set_standard_mark(
+            *found->subtype, support::StandardDeclaration::bit_vector);
         // This direct-HIR fixture bypasses the application environment
         // stamping and projection phase, so retain the compiler-owned
         // identity that projection assigns after resolving visible
@@ -2954,6 +2957,8 @@ end architecture;
     index_declaration_record.subtype.emplace();
     index_declaration_record.subtype->type_mark.source = process_source;
     index_declaration_record.subtype->type_mark.spelling = "integer";
+    semantic::vhdl::set_standard_mark(*index_declaration_record.subtype,
+        support::StandardDeclaration::integer);
     index_declaration_record.subtype->provided_type
         = semantic::vhdl::ProvidedType::integer;
     index_declaration_record.subtype->domain
@@ -2979,6 +2984,7 @@ end architecture;
     index_name_record.referenced_name->canonical = "selected_index";
     index_name_record.referenced_name->source = statement_source;
     index_name_record.referenced_name->selected = index_declaration;
+    index_name_record.referenced_name->analyzed = true;
     dynamic_compiled.vhdl_hir.mutable_expressions().push_back(
         std::move(index_name_record));
     const auto add_dynamic_index = [&](const semantic::ExpressionId object) {

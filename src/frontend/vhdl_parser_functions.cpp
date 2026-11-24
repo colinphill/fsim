@@ -142,7 +142,7 @@ void VhdlParser::parse_vhdl_subprogram_generic_map(
       "a positional generic subprogram association cannot follow a named "
       "association",
       "'>' in default generic subprogram association",
-      "FSIM-VHDL-PARSE-200", false });
+      "FSIM-VHDL-PARSE-200", true });  // `open` actual: the formal's default (6.5.7.2)
   expect(
       TokenKind::RightParen,
       "')' after generic subprogram associations",

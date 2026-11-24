@@ -257,55 +257,6 @@ std::filesystem::path standard_library_artifact_directory()
     return support::path_from_utf8(FSIM_STANDARD_LIBRARY_BUILD_DIR);
 }
 
-namespace {
-
-// Serves IEEE package declarations from the source copies the standard
-// library builder keeps beside each edition's libraries.
-class InstalledTemplateProvider final : public frontend::VhdlTemplateProvider {
-public:
-    std::optional<frontend::VhdlTemplateSource> package_source(
-        const std::string_view library, const std::string_view package,
-        const frontend::VhdlStandard standard) const override
-    {
-        if (library != "ieee") {
-            return std::nullopt;
-        }
-        const auto relative = std::filesystem::path { "src" } / "ieee"
-            / (std::string { package } + ".vhdl");
-        const auto path = standard_library_artifact_directory()
-            / standard_library_edition_directory_name(standard) / relative;
-        auto input = support::native_fs::open_ifstream(path, std::ios::binary);
-        if (!input) {
-            return std::nullopt;
-        }
-        std::string text { std::istreambuf_iterator<char> { input },
-            std::istreambuf_iterator<char> { } };
-        if (input.bad()) {
-            return std::nullopt;
-        }
-        // The file read, by its own path and digest: the compile records it
-        // as a dependency of the source whose instance it expands.
-        auto digest = support::Sha256::hex(support::Sha256::digest(text));
-        return frontend::VhdlTemplateSource {
-            .source_name = support::path_to_utf8(path),
-            .content_digest = std::move(digest),
-            .text = std::move(text),
-        };
-    }
-};
-
-} // namespace
-
-void ensure_standard_library_template_provider()
-{
-    static std::mutex mutex;
-    const std::lock_guard lock { mutex };
-    if (frontend::vhdl_template_provider() == nullptr) {
-        frontend::set_vhdl_template_provider(
-            std::make_shared<const InstalledTemplateProvider>());
-    }
-}
-
 std::vector<StandardLibraryLocation> standard_library_locations()
 {
     std::vector<StandardLibraryLocation> result;

@@ -9,12 +9,14 @@
 #include "fsim/support/vhdl_standard_enumeration.hpp"
 
 #include <algorithm>
+#include <map>
 #include <set>
 #include <cstddef>
 #include <cstdint>
 #include <string>
 #include <string_view>
 #include <initializer_list>
+#include <iterator>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -187,7 +189,10 @@ namespace {
 // so it is named.
 [[nodiscard]] bool declares_name(const vhdl::Declaration& d) noexcept
 {
-    return d.form != vhdl::DeclarationForm::attribute_specification;
+    // A package body declares no name (4.8): its region extends the
+    // package declaration's (12.1 d).
+    return d.form != vhdl::DeclarationForm::attribute_specification
+        && d.form != vhdl::DeclarationForm::package_body;
 }
 
 [[nodiscard]] support::SymbolId library_symbol_of(const vhdl::Unit& unit)
@@ -277,6 +282,30 @@ struct Regions::State {
     std::vector<support::SymbolId> libraries;
     std::vector<std::vector<support::SymbolId>> implicit_libraries;
     std::unordered_map<std::uint64_t, std::vector<UnitId>> primaries;
+    /// The primaries of the keys holding compiler-served units of several
+    /// editions (every edition mixes, owner 11-23), by edition: the user
+    /// units and that edition's compiler-served unit. A unit sees by name
+    /// only its own edition's compiler-served copy.
+    std::unordered_map<std::uint64_t, std::map<std::string, std::vector<UnitId>, std::less<>>>
+        edition_primaries;
+
+    /// The primary units of (library, name) a unit of edition `standard`
+    /// sees: every one but the compiler-served units of other editions.
+    [[nodiscard]] std::span<const UnitId> primaries_of(const std::uint64_t key,
+        const std::string_view standard) const
+    {
+        const auto found = primaries.find(key);
+        if (found == primaries.end()) {
+            return { };
+        }
+        if (const auto split = edition_primaries.find(key);
+            split != edition_primaries.end()) {
+            if (const auto own = split->second.find(standard); own != split->second.end()) {
+                return own->second;
+            }
+        }
+        return found->second;
+    }
     /// By the value of an enclosing package unit's id: the library units the
     /// parser made of the package declarations nested in its text (4.7).
     std::unordered_map<std::uint32_t, std::vector<UnitId>> nested_packages;
@@ -290,10 +319,31 @@ struct Regions::State {
     std::unordered_set<std::uint64_t> available;
     /// Secondary units whose primary unit the design has no HIR of.
     std::unordered_set<std::uint32_t> missing_primary;
+    /// By package unit id value: its package body unit (12.1 d).
+    std::unordered_map<std::uint32_t, UnitId> package_bodies;
+    /// By (entity unit id << 32 | architecture simple-name symbol index): the
+    /// architecture body of that entity with that name (13.1), the first in
+    /// unit order (a block configuration names it, 3.4.2).
+    std::unordered_map<std::uint64_t, UnitId> architectures;
+    /// By configuration unit id value: its block configurations whose
+    /// configured block analysis found (3.4.2), ordered by their start.
+    std::unordered_map<std::uint32_t, std::vector<ConfiguredBlock>> configured_blocks;
+    /// The package body (declaration) of each package declaration that is
+    /// a declarative item (4.7, 4.8), by the package declaration's id.
+    std::unordered_map<std::uint32_t, DeclarationId> local_package_bodies;
+    /// The protected type declaration of each protected type body (5.6.3),
+    /// by the body's declaration id.
+    std::unordered_map<std::uint32_t, DeclarationId> protected_types_of_bodies;
+    /// The regions of package declarations that are declarative items with
+    /// a generic clause (uninstantiated packages, 4.9) and of their bodies.
+    std::unordered_set<std::uint32_t> generic_local_package_regions;
     /// STD.REFLECTION's declarations (2019 16.6) and whether the design
     /// holds a unit of it (then it is an ordinary package).
     support::SymbolId reflection_symbol { support::vhdl_symbol("reflection") };
-    std::vector<std::pair<support::SymbolId, bool>> reflection_members;
+    /// By designator symbol: the entities of STD.REFLECTION it names
+    /// (Regions::served_declarations), built on first use.
+    mutable std::unordered_map<std::uint32_t, std::vector<ServedEntry>> reflection_entries;
+    mutable bool reflection_built { };
     bool reflection_unit { };
     /// Whether the design holds a STD.STANDARD package unit; when not, the
     /// compiler serves it (16.3) and `standard_tables` are its declarations.
@@ -440,34 +490,18 @@ struct Regions::State {
             at_end ? record.end.offset : record.begin.offset, true };
     }
 
-    // The primary units of (library, name) accepted by `accept`; when several
-    // remain (one design holds the units of several standards' libraries)
-    // those analyzed under `standard` are preferred.
+    // The primary units of (library, name) accepted by `accept` that a unit
+    // of edition `standard` sees (primaries_of).
     template <typename Accept>
     [[nodiscard]] std::vector<const vhdl::Unit*> pick(
         const support::SymbolId library, const support::SymbolId name,
         const std::string& standard, Accept accept) const
     {
         std::vector<const vhdl::Unit*> result;
-        const auto found = primaries.find(key_of(library, name));
-        if (found == primaries.end()) {
-            return result;
-        }
-        for (const auto id : found->second) {
+        for (const auto id : primaries_of(key_of(library, name), standard)) {
             const auto* unit = unit_by_id(id);
             if (unit != nullptr && accept(*unit)) {
                 result.push_back(unit);
-            }
-        }
-        if (result.size() > 1U) {
-            std::vector<const vhdl::Unit*> same;
-            for (const auto* unit : result) {
-                if (unit->standard == standard) {
-                    same.push_back(unit);
-                }
-            }
-            if (!same.empty()) {
-                result = std::move(same);
             }
         }
         return result;
@@ -675,8 +709,11 @@ struct Regions::State {
                     }
                     expanding.push_back(context->id);
                     const auto context_library = library_of(*context);
+                    // The items stand as if written in `owner` (13.4):
+                    // its edition picks the compiler-served units they name;
+                    // WORK still denotes the context's library.
                     for (const auto& inner : context->context) {
-                        add_item(target, inner, *context, context_library,
+                        add_item(target, inner, owner, context_library,
                             after, source, expanding);
                     }
                     expanding.pop_back();
@@ -997,6 +1034,31 @@ struct Regions::State {
             primaries[key_of(library, support::vhdl_symbol(unit.name))]
                 .push_back(unit.id);
         }
+        for (const auto& [key, ids] : primaries) {
+            if (ids.size() < 2U) {
+                continue;
+            }
+            std::map<std::string, std::vector<UnitId>, std::less<>> editions;
+            for (const auto id : ids) {
+                const auto* const unit = unit_by_id(id);
+                if (unit != nullptr && !unit->standard_package_revision.empty()) {
+                    editions.try_emplace(unit->standard);
+                }
+            }
+            if (editions.size() < 2U) {
+                continue;
+            }
+            for (auto& [standard, visible] : editions) {
+                for (const auto id : ids) {
+                    const auto* const unit = unit_by_id(id);
+                    if (unit == nullptr || unit->standard_package_revision.empty()
+                        || unit->standard == standard) {
+                        visible.push_back(id);
+                    }
+                }
+            }
+            edition_primaries.emplace(key, std::move(editions));
+        }
 
         // One region per VHDL scope; the scopes of every unit, for placing
         // its context items.
@@ -1040,6 +1102,15 @@ struct Regions::State {
                 });
             if (!primary.empty()) {
                 region->enclosing = primary.front()->scope;
+                if (body) {
+                    package_bodies.try_emplace(primary.front()->id.value(), unit.id);
+                } else {
+                    architectures.try_emplace(
+                        (static_cast<std::uint64_t>(primary.front()->id.value()) << 32U)
+                            | static_cast<std::uint64_t>(
+                                unit_symbol(unit.name, unit.extended_name).index()),
+                        unit.id);
+                }
             } else {
                 missing_primary.insert(unit.id.value());
             }
@@ -1096,11 +1167,86 @@ struct Regions::State {
             }
         }
 
+        // 5.8.2 (1076-2019): an unclassified or private interface type of
+        // a generic clause has the implicitly defined "=" and "/=" (and a
+        // scalar class the operations of its class, 5.8.3-5.8.7).
+        for (const auto& declaration : source_design.vhdl_hir.declarations()) {
+            const auto* const generic_region = vhdl::is_interface_type(declaration.form)
+                ? region_of(declaration.scope) : nullptr;
+            const auto* const generic_unit = generic_region == nullptr
+                ? nullptr : unit_by_id(generic_region->unit);
+            if (generic_unit == nullptr) {
+                continue;
+            }
+            // 5.8.3-5.8.7: a scalar class has the operations of the types
+            // of its class.
+            using Class = vhdl::UnspecifiedTypeClass;
+            const auto type_class = declaration.subtype
+                ? declaration.subtype->unspecified_class : Class::none;
+            std::optional<vhdl::TypeForm> form;
+            switch (type_class) {
+            case Class::none:
+            case Class::private_type:
+                break;
+            case Class::integer:
+            case Class::floating:
+                form = vhdl::TypeForm::scalar;
+                break;
+            case Class::physical:
+                form = vhdl::TypeForm::physical;
+                break;
+            case Class::scalar:
+            case Class::discrete:
+                form = vhdl::TypeForm::enumeration;
+                break;
+            case Class::file:
+                form = vhdl::TypeForm::file; // 5.8.10
+                break;
+            case Class::array: {
+                // 5.8.8: "=", "/="; "&" of a one-dimensional and ordering,
+                // MINIMUM, MAXIMUM of a scalar array type (the typing gives
+                // each its profile when the type has it).
+                auto* region = region_of(declaration.scope);
+                if (region == nullptr) {
+                    continue;
+                }
+                for (const std::string_view designator : { "=", "/=", "&", "<", "<=", ">",
+                         ">=", "minimum", "maximum" }) {
+                    region->implicit[support::vhdl_symbol(designator).index()]
+                        .push_back(declaration.id);
+                }
+                continue;
+            }
+            default:
+                continue;
+            }
+            auto* region = region_of(declaration.scope);
+            if (region == nullptr) {
+                continue;
+            }
+            if (!form) {
+                for (const std::string_view designator : { std::string_view { "=" },
+                         std::string_view { "/=" } }) {
+                    region->implicit[support::vhdl_symbol(designator).index()]
+                        .push_back(declaration.id);
+                }
+                continue;
+            }
+            const auto standard = project::parse_vhdl_standard(generic_unit->standard);
+            if (!standard) {
+                continue;
+            }
+            for (const auto designator : implicit_designators(*form, standard_year(*standard), false)) {
+                region->implicit[support::vhdl_symbol(designator).index()]
+                    .push_back(declaration.id);
+            }
+        }
+
         // 5.4.3, 6.5.3: an interface type that is an access type (`type T is
         // access ...`, 2019) has the operations of an access type, which a
         // generic type has no type definition to declare.
         for (const auto& declaration : source_design.vhdl_hir.declarations()) {
-            if (declaration.form != vhdl::DeclarationForm::generic_type
+            if (!vhdl::is_interface_type(declaration.form)
                 || !declaration.subtype
                 || declaration.subtype->unspecified_class
                     != vhdl::UnspecifiedTypeClass::access) {
@@ -1364,6 +1510,102 @@ struct Regions::State {
         }
 
         merge_protected_regions(source_design);
+        merge_local_package_regions(source_design);
+    }
+
+    // 12.1 d: a package body that is a declarative item (4.8) extends the
+    // region of its package declaration, the package declaration of the same
+    // designator in the region the body is in or one that region extends.
+    void merge_local_package_regions(const CompiledDesign& source_design)
+    {
+        const auto generic = [&](const vhdl::Declaration& package) {
+            using Form = vhdl::DeclarationForm;
+            return std::ranges::any_of(package.children, [&](const DeclarationId id) {
+                const auto view = source_design.find_declaration(id);
+                return view && view->vhdl != nullptr
+                    && (view->vhdl->form == Form::generic_constant
+                        || view->vhdl->form == Form::generic_type
+                        || view->vhdl->form == Form::generic_function
+                        || view->vhdl->form == Form::generic_procedure
+                        || view->vhdl->form == Form::generic_package);
+            });
+        };
+        for (const auto& body : source_design.vhdl_hir.declarations()) {
+            if (body.form == vhdl::DeclarationForm::package_declaration && body.nested_scope
+                && generic(body)) {
+                generic_local_package_regions.insert(body.nested_scope->value());
+            }
+        }
+        for (const auto& body : source_design.vhdl_hir.declarations()) {
+            if (body.form != vhdl::DeclarationForm::package_body || !body.nested_scope) {
+                continue;
+            }
+            auto* const target = region_of(*body.nested_scope);
+            const auto symbol = declaration_symbol(body);
+            if (target == nullptr || !symbol.valid()) {
+                continue;
+            }
+            const vhdl::Declaration* package = nullptr;
+            std::optional<ScopeId> scope = body.scope;
+            for (std::size_t steps { }; scope && steps < 256U && package == nullptr;
+                 ++steps) {
+                const auto* const region = region_of(*scope);
+                if (region == nullptr) {
+                    break;
+                }
+                if (const auto found = region->declared.find(symbol.index());
+                    found != region->declared.end()) {
+                    for (const auto id : found->second) {
+                        const auto view = source_design.find_declaration(id);
+                        if (view && view->vhdl != nullptr
+                            && view->vhdl->form == vhdl::DeclarationForm::package_declaration
+                            && view->vhdl->nested_scope) {
+                            package = view->vhdl;
+                            break;
+                        }
+                    }
+                }
+                scope = region->enclosing;
+            }
+            if (package == nullptr) {
+                continue;
+            }
+            local_package_bodies.try_emplace(package->id.value(), body.id);
+            if (generic_local_package_regions.contains(package->nested_scope->value())) {
+                generic_local_package_regions.insert(body.nested_scope->value());
+            }
+            const auto* const declaration_region = region_of(*package->nested_scope);
+            if (declaration_region != nullptr && declaration_region != target) {
+                extend_region(*target, *declaration_region);
+            }
+        }
+    }
+
+    // The body region `target` takes the entries of the declaration region
+    // it extends ahead of its own (12.1).
+    static void extend_region(Region& target, const Region& declaration_region)
+    {
+        const auto prepend = [](auto& into, const auto& from) {
+            for (const auto& [key, ids] : from) {
+                auto& merged = into[key];
+                std::vector<DeclarationId> front;
+                for (const auto id : ids) {
+                    if (std::ranges::find(merged, id) == merged.end()) {
+                        front.push_back(id);
+                    }
+                }
+                merged.insert(merged.begin(), front.begin(), front.end());
+            }
+        };
+        prepend(target.declared, declaration_region.declared);
+        prepend(target.implicit, declaration_region.implicit);
+        for (const auto& [key, overloadable] : declaration_region.undeclared) {
+            target.undeclared.emplace(key, overloadable);
+        }
+        target.uses.insert(target.uses.begin(),
+            declaration_region.uses.begin(), declaration_region.uses.end());
+        target.libraries.insert(target.libraries.begin(),
+            declaration_region.libraries.begin(), declaration_region.libraries.end());
     }
 
     // 12.1 (2019 o): a protected type declaration and its body form one
@@ -1411,6 +1653,8 @@ struct Regions::State {
                             && type->form == vhdl::TypeForm::protected_type) {
                             declaration_region
                                 = region_of(*view->vhdl->nested_scope);
+                            protected_types_of_bodies.insert_or_assign(
+                                body->vhdl->id.value(), view->vhdl->id);
                             break;
                         }
                     }
@@ -1420,28 +1664,7 @@ struct Regions::State {
             if (declaration_region == nullptr || declaration_region == target) {
                 continue;
             }
-            const auto prepend = [](auto& into, const auto& from) {
-                for (const auto& [key, ids] : from) {
-                    auto& merged = into[key];
-                    std::vector<DeclarationId> front;
-                    for (const auto id : ids) {
-                        if (std::ranges::find(merged, id) == merged.end()) {
-                            front.push_back(id);
-                        }
-                    }
-                    merged.insert(merged.begin(), front.begin(), front.end());
-                }
-            };
-            prepend(target->declared, declaration_region->declared);
-            prepend(target->implicit, declaration_region->implicit);
-            for (const auto& [key, overloadable] : declaration_region->undeclared) {
-                target->undeclared.emplace(key, overloadable);
-            }
-            target->uses.insert(target->uses.begin(),
-                declaration_region->uses.begin(), declaration_region->uses.end());
-            target->libraries.insert(target->libraries.begin(),
-                declaration_region->libraries.begin(),
-                declaration_region->libraries.end());
+            extend_region(*target, *declaration_region);
         }
     }
 };
@@ -1456,23 +1679,52 @@ Regions::Regions(const CompiledDesign& design,
     }
 }
 
-const std::vector<std::pair<support::SymbolId, bool>>* Regions::served_members(
-    const support::SymbolId library, const support::SymbolId name,
+bool Regions::served_package(const support::SymbolId library, const support::SymbolId name,
     const vhdl::Unit& from) const
 {
     const auto standard = project::parse_vhdl_standard(from.standard);
-    if (state_->reflection_unit || !(library == state_->std_library)
-        || !(name == state_->reflection_symbol) || !standard
-        || *standard != project::VhdlStandard::vhdl_2019) {
-        return nullptr;
+    return !state_->reflection_unit && library == state_->std_library
+        && name == state_->reflection_symbol && standard
+        && *standard == project::VhdlStandard::vhdl_2019;
+}
+
+std::span<const ServedEntry> Regions::served_declarations(const support::SymbolId library,
+    const support::SymbolId name, const support::SymbolId designator,
+    const vhdl::Unit& from) const
+{
+    if (!served_package(library, name, from)) {
+        return { };
     }
-    if (state_->reflection_members.empty()) {
-        for (const auto& entry : support::vhdl_reflection_declarations) {
-            state_->reflection_members.emplace_back(
-                support::vhdl_symbol(entry.designator), entry.overloadable);
+    if (!state_->reflection_built) {
+        state_->reflection_built = true;
+        auto& entries = state_->reflection_entries;
+        for (const auto& row : support::vhdl_reflection_declarations) {
+            ServedEntry entry;
+            entry.member = row.member;
+            if (row.kind == support::VhdlReflectionKind::literal) {
+                entry.type = row.related;
+            }
+            entries[support::vhdl_symbol(row.designator).index()].push_back(entry);
+            // 12.4: the operations a type implicitly declares are declared
+            // in the package with it (5.2.6, 5.3.2.4, 5.4.3).
+            if (row.kind != support::VhdlReflectionKind::type) {
+                continue;
+            }
+            for (const auto designated :
+                support::vhdl_reflection_implicit_designators(row.type_class)) {
+                ServedEntry operation;
+                operation.member = row.member;
+                operation.implicit = true;
+                operation.type = row.member;
+                entries[support::vhdl_symbol(designated).index()].push_back(operation);
+            }
         }
     }
-    return &state_->reflection_members;
+    const auto found = state_->reflection_entries.find(designator.index());
+    if (found == state_->reflection_entries.end()) {
+        return { };
+    }
+    return found->second;
 }
 
 bool Regions::primary_missing(const UnitId unit) const
@@ -1487,6 +1739,158 @@ bool Regions::available_primary(
 }
 
 Regions::~Regions() = default;
+
+bool Regions::instance_copy(const ScopeId scope) const noexcept
+{
+    return state_->design->vhdl_copy_region(scope).has_value();
+}
+
+std::optional<DeclarationId> Regions::protected_type_of_body(
+    const DeclarationId body) const noexcept
+{
+    const auto found = state_->protected_types_of_bodies.find(body.value());
+    if (found == state_->protected_types_of_bodies.end()) {
+        return std::nullopt;
+    }
+    return found->second;
+}
+
+const std::unordered_map<std::uint32_t, DeclarationId>&
+Regions::local_package_bodies() const noexcept
+{
+    return state_->local_package_bodies;
+}
+
+bool Regions::encloses(const ScopeId outer, ScopeId inner) const noexcept
+{
+    for (std::size_t steps = 0; steps < 4096U; ++steps) {
+        if (inner == outer) {
+            return true;
+        }
+        const auto* const region = find(inner);
+        if (region == nullptr || !region->enclosing) {
+            return false;
+        }
+        inner = *region->enclosing;
+    }
+    return false;
+}
+
+bool Regions::generic_local_package(const ScopeId scope) const noexcept
+{
+    return state_->generic_local_package_regions.contains(scope.value());
+}
+
+std::optional<DeclarationId> Regions::local_package_body(
+    const DeclarationId package) const noexcept
+{
+    const auto found = state_->local_package_bodies.find(package.value());
+    if (found == state_->local_package_bodies.end()) {
+        return std::nullopt;
+    }
+    return found->second;
+}
+
+std::optional<UnitId> Regions::architecture(
+    const UnitId entity, const support::SymbolId name) const noexcept
+{
+    const auto found = state_->architectures.find(
+        (static_cast<std::uint64_t>(entity.value()) << 32U)
+        | static_cast<std::uint64_t>(name.index()));
+    if (found == state_->architectures.end()) {
+        return std::nullopt;
+    }
+    return found->second;
+}
+
+namespace {
+
+// The innermost of `blocks` (ordered by start, each nested in its parent)
+// whose text contains `at`: the last one starting at or before `at`, then
+// its enclosing block configurations.
+const ConfiguredBlock* innermost_configured(
+    const std::vector<ConfiguredBlock>& blocks, const TextPoint& at) noexcept
+{
+    if (!at.ordered) {
+        return nullptr;
+    }
+    const auto after = std::upper_bound(blocks.begin(), blocks.end(), at.offset,
+        [](const std::uint64_t offset, const ConfiguredBlock& block) {
+            return offset < block.begin.offset;
+        });
+    if (after == blocks.begin()) {
+        return nullptr;
+    }
+    const ConfiguredBlock* block = &*std::prev(after);
+    while (block != nullptr) {
+        if (block->begin.file == at.file && block->begin.offset <= at.offset
+            && at.offset < block->end.offset) {
+            return block;
+        }
+        block = block->parent ? &blocks[*block->parent] : nullptr;
+    }
+    return nullptr;
+}
+
+} // namespace
+
+void Regions::configure_block(const UnitId configuration, const TextPoint& begin,
+    const TextPoint& end, const ScopeId block)
+{
+    if (!begin.ordered || !end.ordered || !(begin.file == end.file)) {
+        return;
+    }
+    auto& blocks = state_->configured_blocks[configuration.value()];
+    const auto at = std::lower_bound(blocks.begin(), blocks.end(), begin.offset,
+        [](const ConfiguredBlock& entry, const std::uint64_t offset) {
+            return entry.begin.offset < offset;
+        });
+    if (at != blocks.end() && at->begin.offset == begin.offset) {
+        return; // resolved again (another walk of the unit)
+    }
+    if (at != blocks.end()) {
+        return; // not in source order: left unregistered
+    }
+    const auto* const parent = innermost_configured(blocks, begin);
+    ConfiguredBlock entry { begin, end, block, std::nullopt };
+    if (parent != nullptr) {
+        entry.parent = static_cast<std::uint32_t>(parent - blocks.data());
+    }
+    blocks.push_back(entry);
+}
+
+const ConfiguredBlock* Regions::configured_block(
+    const UnitId configuration, const TextPoint& at) const noexcept
+{
+    if (state_->configured_blocks.empty()) {
+        return nullptr;
+    }
+    const auto found = state_->configured_blocks.find(configuration.value());
+    return found == state_->configured_blocks.end()
+        ? nullptr
+        : innermost_configured(found->second, at);
+}
+
+const ConfiguredBlock* Regions::configured_parent(
+    const UnitId configuration, const ConfiguredBlock& block) const noexcept
+{
+    if (!block.parent) {
+        return nullptr;
+    }
+    const auto found = state_->configured_blocks.find(configuration.value());
+    return found == state_->configured_blocks.end() || *block.parent >= found->second.size()
+        ? nullptr
+        : &found->second[*block.parent];
+}
+
+std::optional<UnitId> Regions::package_body(const UnitId package) const noexcept
+{
+    const auto found = state_->package_bodies.find(package.value());
+    if (found == state_->package_bodies.end()) {
+        return std::nullopt;
+    }
+    return found->second;
+}
 
 const Region* Regions::find(const ScopeId scope) const noexcept
 {
@@ -1508,14 +1912,11 @@ support::SymbolId Regions::library_of(const vhdl::Unit& unit) const noexcept
     return state_->library_of(unit);
 }
 
-std::span<const UnitId> Regions::primary_units(
-    const support::SymbolId library, const support::SymbolId name) const
+std::span<const UnitId> Regions::primary_units(const support::SymbolId library,
+    const support::SymbolId name, const vhdl::Unit* const from) const
 {
-    const auto found = state_->primaries.find(key_of(library, name));
-    if (found == state_->primaries.end()) {
-        return { };
-    }
-    return found->second;
+    return state_->primaries_of(key_of(library, name),
+        from == nullptr ? std::string_view { } : std::string_view { from->standard });
 }
 
 ScopeId Regions::innermost_scope(

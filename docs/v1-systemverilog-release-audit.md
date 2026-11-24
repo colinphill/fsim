@@ -87,7 +87,7 @@ The exact SHA-256 identities are:
 
 - clause/integration inventory: `63c3ee3cf3fff9b89bb479588f14cf2aac09ebff8efe04e813cec4b0c537f02a`;
 - literal-width inventory: `901413abe4140d853af991ca9980188d611d4cf7f7dfefab213e98ff3d8c8db4`;
-- release closure: `4ccd3d31c50b5e1c656c57f6072e3701c9c75a2e0a042276eb5243555352425f`.
+- release closure: `67a4e112656231c72d0504f261738f3968a113d83fdc951497d91da729660cef`.
 
 The synchronized static baseline is 2,461 production diagnostics, 1,020 bounded
 C/C++ sources, 1,205 SPDX-owned files, and 379 authored test/control files.

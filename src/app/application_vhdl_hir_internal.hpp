@@ -70,6 +70,12 @@ private:
         const frontend::SourceSpan& span,
         const semantic::ScopeId scope);
 
+    // A name an expression writes, as written: name analysis and typing
+    // decide what it denotes (K3; no same-scope pre-selection).
+    [[nodiscard]] vh::Name written_name(
+        const std::string_view spelling,
+        const frontend::SourceSpan& span);
+
     [[nodiscard]] std::optional<semantic::ExpressionId> expression(
         const frontend::Expression& value,
         const semantic::ScopeId scope,
@@ -314,6 +320,11 @@ private:
         const frontend::ParameterDeclaration& input,
         const semantic::ScopeId scope,
         const semantic::OriginId parent);
+    // Declares each anonymous part of `owner` (IEEE 1076-2019 6.5.3) as an
+    // interface_type_part of `scope` and gives the part a mark selecting it.
+    void add_interface_type_parts(vh::SubtypeIndication& owner,
+        const frontend::Type& written, semantic::ScopeId scope,
+        semantic::OriginId parent);
 
     [[nodiscard]] semantic::DeclarationId add_signal(
         const frontend::SignalDeclaration& input,
@@ -402,6 +413,11 @@ private:
 
     [[nodiscard]] semantic::DeclarationId add_package_instance(
         const frontend::PackageInstantiation& input,
+        const semantic::ScopeId scope,
+        const semantic::OriginId parent);
+
+    [[nodiscard]] semantic::DeclarationId add_local_package(
+        const frontend::DesignUnit& input,
         const semantic::ScopeId scope,
         const semantic::OriginId parent);
 
@@ -512,6 +528,12 @@ private:
         const frontend::DesignUnit& input,
         vh::Unit& output);
 
+    void queue_unit_declarations(
+        const frontend::DesignUnit& input,
+        const semantic::ScopeId scope,
+        const semantic::OriginId parent,
+        std::vector<semantic::DeclarationId>& declarations);
+
     void link_deferred_package_constants(
         const frontend::ParsedDesign& parsed);
 
@@ -584,12 +606,6 @@ private:
         std::unordered_map<std::string, PositionList> hir_declarations_by_name;
         std::unordered_map<LookupKey, PositionList, LookupKeyHash>
             hir_declarations_by_scope_name;
-        std::size_t hir_types { };
-        std::unordered_map<std::string, PositionList> hir_types_by_name;
-        // generic type declarations by the model type they declare, in
-        // registration order (see register_generic_type)
-        std::unordered_map<std::uint32_t, std::vector<semantic::DeclarationId>>
-            generic_types_by_declared_type;
     };
     mutable LocalLookups lookups_;
     void catch_up_model_types() const;
@@ -597,7 +613,6 @@ private:
     void catch_up_model_instances() const;
     void catch_up_hir_units() const;
     void catch_up_hir_declarations() const;
-    void catch_up_hir_types() const;
         [[nodiscard]] const PositionList& positions_or_empty(
         const std::unordered_map<std::string, PositionList>& map,
         const std::string& key) const noexcept

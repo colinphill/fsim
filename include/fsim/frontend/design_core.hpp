@@ -512,6 +512,9 @@ struct VhdlUnspecifiedTypeInfo {
     VhdlUnspecifiedTypeClass type_class { VhdlUnspecifiedTypeClass::None };
     std::vector<Type> component_types;
     std::size_t array_index_count { };
+    // An array profile whose indexes are index subtype definitions
+    // (`T range <>`, IEEE 1076-2019 6.5.3.2): an unconstrained array type.
+    bool unconstrained { };
     std::string inference_identity;
     SourceSpan span;
 };

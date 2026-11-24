@@ -4,7 +4,7 @@
 # `fsim elaborate` of its top to fail with the diagnostic code, and the
 # text, named on the fixture's first two lines:
 #
-#   // fsim-expect: <code> top=<module> [stage=compile]
+#   // fsim-expect: <code> top=<module> [stage=compile] [std=<year>]
 #   // fsim-expect-text: <text the diagnostic must contain>
 #
 # With stage=compile the error belongs to `fsim compile` (a check the
@@ -29,6 +29,10 @@ set(compile_stage FALSE)
 if(first MATCHES " stage=compile")
   set(compile_stage TRUE)
 endif()
+set(standard_args)
+if(first MATCHES " std=([0-9]+)")
+  set(standard_args --standard "${CMAKE_MATCH_1}")
+endif()
 set(expected_text "")
 list(LENGTH header header_lines)
 if(header_lines GREATER 1)
@@ -47,7 +51,7 @@ file(MAKE_DIRECTORY "${workspace}")
 file(COPY_FILE "${FSIM_FIXTURE}" "${workspace}/${fixture_file}")
 
 execute_process(
-  COMMAND "${FSIM_EXECUTABLE}" compile -q "${fixture_file}"
+  COMMAND "${FSIM_EXECUTABLE}" compile -q ${standard_args} "${fixture_file}"
   WORKING_DIRECTORY "${workspace}"
   RESULT_VARIABLE result
   OUTPUT_VARIABLE output

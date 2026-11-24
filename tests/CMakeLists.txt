@@ -60,7 +60,7 @@ add_executable(
   semantic/semantic_model_test.cpp
 )
 fsim_configure_test(fsim_semantic_tests)
-target_link_libraries(fsim_semantic_tests PRIVATE fsim_semantic)
+target_link_libraries(fsim_semantic_tests PRIVATE fsim_semantic fsim_base)
 fsim_register_simple_test(
   fsim.semantic
   fsim_semantic_tests
@@ -4849,6 +4849,19 @@ if(TARGET fsim_application)
       0 classes app/application_classes_case.cpp
       fsim.application.classes
       class uvm artifact llvm debug cache)
+    # The class integration runs as parallel parts: the engines (above),
+    # the native cache, the artifacts with the relocated library, and the
+    # multiple roots; app/application_test.cpp dispatches each by name.
+    foreach(class_part IN ITEMS native_cache artifacts multiple_roots)
+      add_test(
+        NAME fsim.application.classes_${class_part}
+        COMMAND fsim_application_tests classes_${class_part}
+      )
+      set_tests_properties(
+        fsim.application.classes_${class_part}
+        PROPERTIES LABELS "class;uvm;artifact;llvm;debug;cache"
+      )
+    endforeach()
     fsim_add_application_case(
       0 class_hir_failure_routes
       app/application_class_hir_failure_routes_case.cpp
@@ -6741,6 +6754,9 @@ fsim_require_fixture_witnesses(
   fsim.application.vpi
   fsim.application.artifact_phases
   fsim.application.classes
+  fsim.application.classes_native_cache
+  fsim.application.classes_artifacts
+  fsim.application.classes_multiple_roots
   fsim.application.expressions
   fsim.application.sv_containers
   fsim.application.assertions
@@ -6890,7 +6906,8 @@ endif()
 # diagnostic code, top and required text named in its header.
 if(TARGET fsim)
   file(GLOB elaboration_error_fixtures CONFIGURE_DEPENDS
-    "${PROJECT_SOURCE_DIR}/tests/fixtures/compliance/elaboration_errors/*.sv")
+    "${PROJECT_SOURCE_DIR}/tests/fixtures/compliance/elaboration_errors/*.sv"
+    "${PROJECT_SOURCE_DIR}/tests/fixtures/compliance/elaboration_errors/*.vhd")
   foreach(elaboration_error_fixture IN LISTS elaboration_error_fixtures)
     get_filename_component(elaboration_error_name
       "${elaboration_error_fixture}" NAME_WE)
@@ -10200,6 +10217,12 @@ fsim_add_sdf_vital_case(error-too-few-values "cells.vhd;tb_path.vhd"
 fsim_add_sdf_vital_case(error-illegal-identifier "cells.vhd;tb_path.vhd"
   "bad_name_30.sdf" tb_path tb_path ""
   ELABORATE_MESSAGE "FSIM-SDF-VITAL-001")
+# A generic of the size of a VitalDelayType01 that is a user record of two
+# TIME values takes no SDF delay: only VITAL delay types do (FSIM-SDF-VITAL-003;
+# IEEE 1076.4-2000 5.1.1, 9.1).
+fsim_add_sdf_vital_case(error-not-vital-type "cells_record.vhd;tb_path.vhd"
+  "record_30.sdf" tb_path tb_path ""
+  ELABORATE_MESSAGE "FSIM-SDF-VITAL-003")
 # A VITAL model that a SystemVerilog module instantiates directly: its output
 # port is a standard-logic signal that a SystemVerilog net carries.
 fsim_add_sdf_vital_case(direct-from-systemverilog

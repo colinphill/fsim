@@ -10,9 +10,26 @@
 #include <iostream>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace fsim::tests::elaboration {
+
+namespace {
+
+// True when a diagnostic with `code` quotes `text` (the name or operator the
+// analysis message reports) in its message.
+template <typename Result>
+bool has_diagnostic_quoting(
+    const Result& result, std::string_view code, std::string_view text) {
+    return std::ranges::any_of(result.diagnostics, [&](const auto& diagnostic) {
+        return std::string_view { diagnostic.code } == code
+            && std::string_view { diagnostic.message }.find(text)
+                != std::string_view::npos;
+    });
+}
+
+}  // namespace
 
 void test_vhdl_callable_overloads() {
     for (const auto* element : { "boolean", "bit" }) {
@@ -38,7 +55,7 @@ void test_vhdl_callable_overloads() {
             const auto elaborated = compile_and_elaborate(
                 parsed.design, "vhdl:work.multidimensional_logical(rtl)");
             assert(!elaborated.ok());
-            assert(has_diagnostic(elaborated, "FSIM-ELAB-VHOPER-001"));
+            assert(has_diagnostic(elaborated, "FSIM-VHDL-TYPE-001"));
 
             auto with_inapplicable_operator = source;
             const auto declaration_at = with_inapplicable_operator.find(
@@ -56,7 +73,7 @@ void test_vhdl_callable_overloads() {
             const auto shadowed_result = compile_and_elaborate(
                 shadowed.design, "vhdl:work.multidimensional_logical(rtl)");
             assert(!shadowed_result.ok());
-            assert(has_diagnostic(shadowed_result, "FSIM-ELAB-VHOPER-001"));
+            assert(has_diagnostic(shadowed_result, "FSIM-VHDL-TYPE-001"));
         }
     }
 
@@ -87,7 +104,7 @@ end;
     const auto logical_result_elaboration = compile_and_elaborate(
         logical_result_type.design, "vhdl:work.logical_result_type(rtl)");
     assert(!logical_result_elaboration.ok());
-    assert(has_diagnostic(logical_result_elaboration, "FSIM-ELAB-VHARRAY-006"));
+    assert(has_diagnostic(logical_result_elaboration, "FSIM-VHDL-TYPE-001"));
 
     const auto unconstrained_result = frontend::parse_text(
         "vhdl_unconstrained_function_result.vhd",
@@ -652,6 +669,7 @@ entity callable_overload_top is
     nested_boolean : out boolean);
 end entity;
 
+use work.overload_pkg;
 use work.overload_pkg.all;
 architecture rtl of callable_overload_top is
   function choose_local(value : integer) return integer is
@@ -1029,10 +1047,10 @@ end architecture;
           imported_homographs.design,
           "vhdl:work.imported_homographs(rtl)");
   assert(!imported_homograph_result.ok());
-  assert(has_diagnostic(
-      imported_homograph_result, "FSIM-ELAB-VHOVER-001"));
-  assert(has_diagnostic(
-      imported_homograph_result, "FSIM-ELAB-VHOVER-004"));
+  assert(has_diagnostic_quoting(
+      imported_homograph_result, "FSIM-VHDL-TYPE-002", "'same'"));
+  assert(has_diagnostic_quoting(
+      imported_homograph_result, "FSIM-VHDL-TYPE-002", "'same_store'"));
   assert(!has_diagnostic(
       imported_homograph_result, "FSIM-ELAB-VHOVER-003"));
   assert(!has_diagnostic(
@@ -1094,13 +1112,6 @@ package body mismatched_constant is
   constant value : boolean := true;
 end package body;
 
-package redeclared_constant is
-  constant value : integer := 1;
-end package;
-package body redeclared_constant is
-  constant value : integer := 2;
-end package body;
-
 entity missing_constant_top is end entity;
 use work.missing_constant.all;
 architecture rtl of missing_constant_top is begin end architecture;
@@ -1108,10 +1119,6 @@ architecture rtl of missing_constant_top is begin end architecture;
 entity mismatched_constant_top is end entity;
 use work.mismatched_constant.all;
 architecture rtl of mismatched_constant_top is begin end architecture;
-
-entity redeclared_constant_top is end entity;
-use work.redeclared_constant.all;
-architecture rtl of redeclared_constant_top is begin end architecture;
 )",
       fsim::frontend::Language::Vhdl2008);
   assert(deferred_constants.ok());
@@ -1121,15 +1128,36 @@ architecture rtl of redeclared_constant_top is begin end architecture;
   const auto mismatched_constant_result = compile_and_elaborate(
       deferred_constants.design,
       "vhdl:work.mismatched_constant_top(rtl)");
-  const auto redeclared_constant_result = compile_and_elaborate(
-      deferred_constants.design,
-      "vhdl:work.redeclared_constant_top(rtl)");
   assert(has_diagnostic(
       missing_constant_result, "FSIM-ELAB-VHLEGAL-010"));
   assert(has_diagnostic(
       mismatched_constant_result, "FSIM-ELAB-VHLEGAL-011"));
-  assert(has_diagnostic(
-      redeclared_constant_result, "FSIM-ELAB-VHLEGAL-012"));
+
+  // A full constant declaration in the body of a package whose declaration
+  // already declares the constant is a homograph (IEEE 1076-2019 12.3);
+  // its own source, so the other units analyze clean.
+  const auto redeclared_constant = fsim::frontend::parse_text(
+      "vhdl-redeclared-package-constant.vhd",
+      R"(
+package redeclared_constant is
+  constant value : integer := 1;
+end package;
+package body redeclared_constant is
+  constant value : integer := 2;
+end package body;
+
+entity redeclared_constant_top is end entity;
+use work.redeclared_constant.all;
+architecture rtl of redeclared_constant_top is begin end architecture;
+)",
+      fsim::frontend::Language::Vhdl2008);
+  assert(redeclared_constant.ok());
+  const auto redeclared_constant_result = compile_and_elaborate(
+      redeclared_constant.design,
+      "vhdl:work.redeclared_constant_top(rtl)");
+  assert(!redeclared_constant_result.ok());
+  assert(has_diagnostic_quoting(
+      redeclared_constant_result, "FSIM-VHDL-NAME-004", "'value'"));
 
   const auto purity = fsim::frontend::parse_text(
       "vhdl-pure-function-legality.vhd",
@@ -1208,10 +1236,10 @@ end architecture;
           default_legality.design,
           "vhdl:work.default_legality(rtl)");
   assert(!default_legality_result.ok());
-  assert(has_diagnostic(
-      default_legality_result, "FSIM-ELAB-VHLEGAL-007"));
-  assert(has_diagnostic(
-      default_legality_result, "FSIM-ELAB-VHLEGAL-008"));
+  assert(has_diagnostic_quoting(
+      default_legality_result, "FSIM-VHDL-TYPE-001", "'true'"));
+  assert(has_diagnostic_quoting(
+      default_legality_result, "FSIM-VHDL-TYPE-001", "'false'"));
 
   const auto resolution_legality = fsim::frontend::parse_text(
       "vhdl-resolution-function-legality.vhd",
@@ -1238,11 +1266,9 @@ architecture rtl of resolution_legality is
   begin
     return values(0) and values(1);
   end function;
-  subtype missing_bit is absent bit;
   subtype wrong_bit is wrong_profile bit;
   subtype unsupported_bit is unsupported bit;
   subtype ambiguous_bit is ambiguous bit;
-  signal missing_value : missing_bit;
   signal wrong_value : wrong_bit;
   signal unsupported_value : unsupported_bit;
   signal ambiguous_value : ambiguous_bit;
@@ -1258,9 +1284,6 @@ end architecture;
   assert(!resolution_legality_result.ok());
   assert(has_diagnostic(
       resolution_legality_result,
-      "FSIM-ELAB-VHRESOLVE-001"));
-  assert(has_diagnostic(
-      resolution_legality_result,
       "FSIM-ELAB-VHRESOLVE-002"));
   assert(has_diagnostic(
       resolution_legality_result,
@@ -1272,6 +1295,29 @@ end architecture;
                  return diagnostic.code == "FSIM-ELAB-VHRESOLVE-002";
              })
       >= 2);
+
+  // A resolution function name that denotes nothing (IEEE 1076-2019 6.3,
+  // 12.4); its own source, so the other resolution checks analyze clean.
+  const auto missing_resolution = fsim::frontend::parse_text(
+      "vhdl-resolution-function-missing.vhd",
+      R"(
+entity resolution_missing is
+end entity;
+architecture rtl of resolution_missing is
+  subtype missing_bit is absent bit;
+  signal missing_value : missing_bit;
+begin
+end architecture;
+)",
+      fsim::frontend::Language::Vhdl2008);
+  assert(missing_resolution.ok());
+  const auto missing_resolution_result =
+      compile_and_elaborate(
+          missing_resolution.design,
+          "vhdl:work.resolution_missing(rtl)");
+  assert(!missing_resolution_result.ok());
+  assert(has_diagnostic_quoting(
+      missing_resolution_result, "FSIM-VHDL-NAME-001", "'absent'"));
 
   const auto no_match = fsim::frontend::parse_text(
       "vhdl-callable-overload-no-match.vhd",
@@ -1304,10 +1350,10 @@ end architecture;
   const auto no_match_result = compile_and_elaborate(
       no_match.design, "vhdl:work.callable_no_match(rtl)");
   assert(!no_match_result.ok());
-  assert(has_diagnostic(
-      no_match_result, "FSIM-ELAB-VHOVER-002"));
-  assert(has_diagnostic(
-      no_match_result, "FSIM-ELAB-VHOVER-005"));
+  assert(has_diagnostic_quoting(
+      no_match_result, "FSIM-VHDL-TYPE-001", "'convert'"));
+  assert(has_diagnostic_quoting(
+      no_match_result, "FSIM-VHDL-TYPE-001", "'store'"));
 
   const auto wrong_nominal_boolean_array = frontend::parse_text(
       "vhdl_callable_wrong_nominal_boolean_array.vhd",
@@ -1337,8 +1383,8 @@ end architecture;
       wrong_nominal_boolean_array.design,
       "vhdl:work.callable_wrong_nominal_boolean_array(rtl)");
   assert(!wrong_nominal_boolean_array_result.ok());
-  assert(has_diagnostic(
-      wrong_nominal_boolean_array_result, "FSIM-ELAB-VHOVER-005"));
+  assert(has_diagnostic_quoting(
+      wrong_nominal_boolean_array_result, "FSIM-VHDL-TYPE-001", "'consume'"));
 
   const auto ambiguous_character_array_literal = fsim::frontend::parse_text(
       "vhdl-character-array-literal-ambiguous.vhd",
@@ -1368,9 +1414,9 @@ end architecture;
       "vhdl:work.character_array_literal_ambiguous(rtl)");
   assert(!ambiguous_character_array_literal_result.ok());
   // The string literal fits both overloads' formals (IEEE 1076-2019 9.3.2,
-  // 12.5), reported before overload resolution.
-  assert(has_diagnostic(ambiguous_character_array_literal_result,
-      "FSIM-ELAB-VHENUM-004"));
+  // 12.5): the call is ambiguous.
+  assert(has_diagnostic_quoting(ambiguous_character_array_literal_result,
+      "FSIM-VHDL-TYPE-002", "'classify'"));
 
   const auto wrong_character_array_function_profile = fsim::frontend::parse_text(
       "vhdl-character-array-function-profile.vhd",
@@ -1400,8 +1446,8 @@ end architecture;
       = compile_and_elaborate(wrong_character_array_function_profile.design,
           "vhdl:work.character_array_function_profile(rtl)");
   assert(!wrong_character_array_function_profile_result.ok());
-  assert(has_diagnostic(wrong_character_array_function_profile_result,
-      "FSIM-ELAB-VHOVER-002"));
+  assert(has_diagnostic_quoting(wrong_character_array_function_profile_result,
+      "FSIM-VHDL-TYPE-001", "'classify'"));
 
   const auto wrong_character_array_literal_length = fsim::frontend::parse_text(
       "vhdl-character-array-literal-length.vhd",
@@ -1473,8 +1519,8 @@ end architecture;
   const auto wrong_arity_result = compile_and_elaborate(
       wrong_arity.design, "vhdl:work.callable_wrong_arity(rtl)");
   assert(!wrong_arity_result.ok());
-  assert(has_diagnostic(
-      wrong_arity_result, "FSIM-ELAB-VHOVER-002"));
+  assert(has_diagnostic_quoting(
+      wrong_arity_result, "FSIM-VHDL-TYPE-001", "'convert'"));
 
   const auto predefined_operator = fsim::frontend::parse_text(
       "vhdl-predefined-operator-fallback.vhd",
@@ -1580,10 +1626,10 @@ end architecture;
   const auto ambiguous_result = compile_and_elaborate(
       ambiguous.design, "vhdl:work.callable_ambiguous(rtl)");
   assert(!ambiguous_result.ok());
-  assert(has_diagnostic(
-      ambiguous_result, "FSIM-ELAB-VHOVER-001"));
-  assert(has_diagnostic(
-      ambiguous_result, "FSIM-ELAB-VHOVER-004"));
+  assert(has_diagnostic_quoting(
+      ambiguous_result, "FSIM-VHDL-TYPE-002", "'inspect'"));
+  assert(has_diagnostic_quoting(
+      ambiguous_result, "FSIM-VHDL-TYPE-002", "'observe'"));
 
   const auto fixed_result_profile = frontend::parse_text(
       "vhdl-callable-fixed-result-profile.vhd",
@@ -1673,15 +1719,15 @@ end architecture;
       "vhdl:work.callable_result_only_ambiguous(rtl)");
   if (result_only_ambiguous_result.ok()
       || !has_diagnostic(
-          result_only_ambiguous_result, "FSIM-ELAB-VHOVER-001")) {
+          result_only_ambiguous_result, "FSIM-VHDL-TYPE-002")) {
     for (const auto& diagnostic : result_only_ambiguous_result.diagnostics) {
       std::cerr << diagnostic.code << ": "
                 << diagnostic.message << '\n';
     }
   }
   assert(!result_only_ambiguous_result.ok());
-  assert(has_diagnostic(
-      result_only_ambiguous_result, "FSIM-ELAB-VHOVER-001"));
+  assert(has_diagnostic_quoting(
+      result_only_ambiguous_result, "FSIM-VHDL-TYPE-002", "'classify'"));
 
   const auto duplicate = fsim::frontend::parse_text(
       "vhdl-callable-overload-duplicate.vhd",
@@ -1846,7 +1892,7 @@ end architecture;
       "vhdl:work.mapped_homographs(rtl)");
   if (mapped_homograph_result.ok()
       || !has_diagnostic(
-          mapped_homograph_result, "FSIM-ELAB-VHOVER-001")) {
+          mapped_homograph_result, "FSIM-VHDL-TYPE-002")) {
     for (const auto& diagnostic : mapped_homograph_result.diagnostics) {
       std::cerr << diagnostic.code << ": "
                 << diagnostic.message << '\n';
@@ -1854,7 +1900,7 @@ end architecture;
   }
   assert(!mapped_homograph_result.ok());
   assert(has_diagnostic(
-      mapped_homograph_result, "FSIM-ELAB-VHOVER-001"));
+      mapped_homograph_result, "FSIM-VHDL-TYPE-002"));
   assert(!has_diagnostic(
       mapped_homograph_result, "FSIM-ELAB-VHOVER-003"));
 
@@ -1882,16 +1928,13 @@ architecture rtl of overload_name_legality is
   begin
     return 2;
   end function;
-  signal missing_result : integer;
   signal context_result : integer;
   signal aggregate_result : integer;
 begin
-  missing_result <= missing_function(1);
   context_result <= only_procedure(1);
   aggregate_result <= aggregate_choice((others => '1'));
   process
   begin
-    missing_procedure(1);
     only_function(1);
     wait;
   end process;
@@ -1903,12 +1946,45 @@ end architecture;
       name_legality.design,
       "vhdl:work.overload_name_legality(rtl)");
   assert(!name_legality_result.ok());
-  assert(has_diagnostic(
-      name_legality_result, "FSIM-ELAB-VHNAME-001"));
-  assert(has_diagnostic(
-      name_legality_result, "FSIM-ELAB-VHPROC-014"));
-  assert(has_diagnostic(
-      name_legality_result, "FSIM-ELAB-VHOVER-001"));
+  for (const auto& [code, name] : {
+           std::pair { "FSIM-VHDL-TYPE-001", "'only_procedure'" },
+           std::pair { "FSIM-VHDL-TYPE-001", "'only_function'" },
+           std::pair { "FSIM-VHDL-TYPE-002", "'aggregate_choice'" } }) {
+    assert(std::ranges::any_of(
+        name_legality_result.diagnostics,
+        [code, name](const auto& diagnostic) {
+          return diagnostic.code == code
+              && diagnostic.message.find(name) != std::string::npos;
+        }));
+  }
+
+  // Names that denote no subprogram (IEEE 1076-2019 12.4); their own
+  // source, so the callable-kind and aggregate checks above analyze clean.
+  const auto missing_names = fsim::frontend::parse_text(
+      "vhdl-overload-name-missing.vhd",
+      R"(
+entity overload_name_missing is
+end entity;
+architecture rtl of overload_name_missing is
+  signal missing_result : integer;
+begin
+  missing_result <= missing_function(1);
+  process
+  begin
+    missing_procedure(1);
+    wait;
+  end process;
+end architecture;
+)",
+      fsim::frontend::Language::Vhdl2008);
+  assert(missing_names.ok());
+  const auto missing_names_result = compile_and_elaborate(
+      missing_names.design, "vhdl:work.overload_name_missing(rtl)");
+  assert(!missing_names_result.ok());
+  assert(has_diagnostic_quoting(
+      missing_names_result, "FSIM-VHDL-NAME-001", "'missing_function'"));
+  assert(has_diagnostic_quoting(
+      missing_names_result, "FSIM-VHDL-NAME-001", "'missing_procedure'"));
 
   const auto static_legality = fsim::frontend::parse_text(
       "vhdl-static-overload-legality.vhd",
@@ -1995,7 +2071,7 @@ end architecture;
   // literal itself (IEEE 1076-2019 9.3.2): TO_X01 has BIT_VECTOR and
   // STD_ULOGIC_VECTOR overloads, so `to_x01("01XZ")` is ambiguous (12.5)
   // whatever the characters, in a generate condition; the
-  // qualified expression names the type.
+  // qualified expression names the type.  Each in its own source.
   const auto ambiguous_string = frontend::parse_text(
       "ambiguous_string_literal.vhd",
       R"(
@@ -2008,7 +2084,16 @@ begin
     process begin wait; end process;
   end generate;
 end architecture;
-
+)",
+      frontend::Language::Vhdl2008);
+  assert(ambiguous_string.ok());
+  const auto ambiguous_generate = compile_and_elaborate(
+      ambiguous_string.design, "vhdl:work.ambiguous_string_generate(rtl)");
+  assert(!ambiguous_generate.ok());
+  assert(has_diagnostic(ambiguous_generate, "FSIM-VHDL-TYPE-002"));
+  const auto qualified_string = frontend::parse_text(
+      "qualified_string_literal.vhd",
+      R"(
 library ieee;
 use ieee.std_logic_1164.all;
 entity qualified_string_generate is end entity;
@@ -2020,13 +2105,9 @@ begin
 end architecture;
 )",
       frontend::Language::Vhdl2008);
-  assert(ambiguous_string.ok());
-  const auto ambiguous_generate = compile_and_elaborate(
-      ambiguous_string.design, "vhdl:work.ambiguous_string_generate(rtl)");
-  assert(!ambiguous_generate.ok());
-  assert(has_diagnostic(ambiguous_generate, "FSIM-ELAB-VHENUM-004"));
+  assert(qualified_string.ok());
   const auto qualified_generate = compile_and_elaborate(
-      ambiguous_string.design, "vhdl:work.qualified_string_generate(rtl)");
+      qualified_string.design, "vhdl:work.qualified_string_generate(rtl)");
   assert(qualified_generate.ok());
 }
 

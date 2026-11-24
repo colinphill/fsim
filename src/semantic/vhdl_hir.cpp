@@ -118,40 +118,10 @@ void widen_associations(std::vector<Association>& associations)
 
 void unify_mixed_standards(Hir& hir, const std::string_view newest_standard)
 {
-    // The predefined environment of the newest standard, from any unit
-    // analyzed under it.
-    const PredefinedEnvironment* newest_environment { };
-    for (const auto& unit : hir.units()) {
-        if (unit.standard == newest_standard
-            && unit.standard_package_revision.empty()
-            && !unit.predefined_environment.identity.empty()) {
-            newest_environment = &unit.predefined_environment;
-            break;
-        }
-    }
-    if (newest_environment == nullptr) {
-        for (const auto& unit : hir.units()) {
-            if (unit.standard == newest_standard
-                && !unit.predefined_environment.identity.empty()) {
-                newest_environment = &unit.predefined_environment;
-                break;
-            }
-        }
-    }
-    if (newest_environment != nullptr) {
-        const auto environment = *newest_environment;
-        for (auto& unit : hir.mutable_units()) {
-            if (unit.standard_package_revision.empty()
-                || unit.standard == newest_standard) {
-                continue;
-            }
-            const auto working_library
-                = unit.predefined_environment.working_library;
-            unit.standard = std::string { newest_standard };
-            unit.predefined_environment = environment;
-            unit.predefined_environment.working_library = working_library;
-        }
-    }
+    // Every unit keeps its own edition's compiler packages (owner 11-23);
+    // with a VHDL-2019 unit linked, INTEGER is stored in 64 bits for all
+    // (IEEE 1076-2019 5.2.3.1): an older edition's INTEGER is its range
+    // within the 2019 INTEGER.
     if (newest_standard != "2019") {
         return;
     }

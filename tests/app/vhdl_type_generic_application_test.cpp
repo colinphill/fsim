@@ -273,7 +273,7 @@ package mode_view_types is
   end view producer;
   alias consumer is producer'converse;
   view pair_view of pair_t is
-    left, right : view producer;
+    right, left : view producer;
   end view pair_view;
   view bus_view of bus_t is
     pair : view pair_view;
@@ -354,6 +354,11 @@ architecture rtl of mode_view_hir_top is begin end architecture;
   assert(producer->mode_view->elements[0].subtype);
   assert(producer->mode_view->elements[0].subtype->type_mark.spelling
       == "bit");
+  // IEEE 1076-2019 6.5.2: each designator's record element, by position in
+  // the record type, as analysis resolved it (gate BD2 K3).
+  assert(producer->mode_view->elements[0].record_element == 0U);
+  assert(producer->mode_view->elements[1].record_element == 1U);
+  assert(producer->mode_view->elements[2].record_element == 2U);
   assert(consumer->form
       == fsim::semantic::vhdl::DeclarationForm::mode_view);
   assert(consumer->mode_view);
@@ -420,12 +425,19 @@ architecture rtl of mode_view_hir_top is begin end architecture;
       && pair_view->mode_view->composition
           == fsim::semantic::vhdl::ModeViewCompositionState::complete);
   assert(pair_view->mode_view->elements.size() == 2);
-  const auto& pair_left = pair_view->mode_view->elements.front();
-  assert(pair_left.subtype
-      && pair_left.subtype->type_mark.spelling == "lane_subtype_t");
-  assert(pair_left.elements.size() == 3);
-  assert(pair_left.elements[0].element.canonical == "valid");
-  assert(pair_left.elements[0].direction
+  // The view lists `right` before `left`: each designator keeps the
+  // position of its own element of pair_t.
+  assert(pair_view->mode_view->elements[0].element.canonical == "right"
+      && pair_view->mode_view->elements[0].record_element == 1U);
+  assert(pair_view->mode_view->elements[1].element.canonical == "left"
+      && pair_view->mode_view->elements[1].record_element == 0U);
+  const auto& pair_right = pair_view->mode_view->elements.front();
+  assert(pair_right.subtype
+      && pair_right.subtype->type_mark.spelling == "lane_subtype_t");
+  assert(pair_right.elements.size() == 3);
+  assert(pair_right.elements[0].element.canonical == "valid");
+  assert(pair_right.elements[0].record_element == 0U);
+  assert(pair_right.elements[0].direction
       == fsim::semantic::vhdl::Direction::output);
 
   assert(bus_view->mode_view

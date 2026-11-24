@@ -209,7 +209,6 @@ are no longer emitted.
 | `FSIM-SEM-0001` | error | Source analysis or build normalization produced an internally invalid owning semantic projection. |
 | `FSIM-SEM-0002` | error | Compiled-HIR normalization found invalid dependency, ownership, or residual-expression metadata. |
 | `FSIM-SEM-0003` | error | Compiled-HIR exclusion or cross-input linking failed before elaboration. |
-| `FSIM-SEM-0004` | error | With FSIM_VERIFY_VHDL_ANALYSIS=1, a link found that the stored compile-time analysis of a VHDL unit differs from a fresh resolution (test-only verifier). |
 | `FSIM-FE-CU-0001` | warning | A VHDL source set requested Verilog-style compilation-unit grouping; VHDL files remain independent analysis units. |
 | `FSIM-FE-STANDARD-001` | error | One physical root or included dependency is consumed under incompatible Verilog/SystemVerilog standard revisions. |
 | `FSIM-FE-STANDARD-002` | error | A Verilog/SystemVerilog design-unit identity is reanalyzed under a different standard revision. |
@@ -735,7 +734,6 @@ backannotation. See [SDF support](sdf.md) for the format and API contract.
 | `FSIM-VHDL-PARSE-189` | error | An interface package declaration is missing its `generic map` aspect. |
 | `FSIM-VHDL-PARSE-190` | error | A local package instantiation is missing `is`. |
 | `FSIM-VHDL-PARSE-191` | error | A local package instantiation is missing `new`. |
-| `FSIM-VHDL-PARSE-192` | error | A local package instantiation is missing its `generic map` aspect. |
 | `FSIM-VHDL-PARSE-193` | error | A local package instantiation is missing its terminating semicolon. |
 | `FSIM-VHDL-PARSE-194` | error | A generic subprogram instantiation is missing `is`. |
 | `FSIM-VHDL-PARSE-195` | error | A generic subprogram instantiation is missing `new`. |
@@ -876,13 +874,18 @@ backannotation. See [SDF support](sdf.md) for the format and API contract.
 
 | Code | Severity | Meaning |
 |---|---|---|
-| `FSIM-VHDL-NAME-001` | error | A VHDL name has no visible declaration at its site (IEEE 1076-2019 12.3, 12.4). |
-| `FSIM-VHDL-NAME-002` | error | A VHDL name is ambiguous: potentially visible through more than one use clause (IEEE 1076-2019 12.4). |
+| `FSIM-VHDL-INST-001` | error | The uninstantiated package of a VHDL package instantiation is not analyzed before the instantiation (IEEE 1076-2019 13.5: design units are analyzed in order; a package declared earlier in a block or generate declarative part of the same unit counts as preceding). |
+| `FSIM-VHDL-INST-002` | error | A VHDL package instantiation's generic map leaves a formal generic without an actual or default, or gives an actual that does not fit the formal (IEEE 1076-2019 4.9, 6.5.6, 6.5.7.2). |
+| `FSIM-VHDL-INST-003` | error | The generic map of a VHDL package instantiation names no formal generic of the uninstantiated package or associates one formal twice (IEEE 1076-2019 6.5.7.2). |
+| `FSIM-VHDL-NAME-001` | error | A VHDL name has no visible declaration at its site, or the signature of a subprogram or enumeration literal alias matches no subprogram or literal its name denotes (IEEE 1076-2019 12.3, 12.4, 6.6.3). |
+| `FSIM-VHDL-NAME-002` | error | A VHDL name is ambiguous: potentially visible through more than one use clause (IEEE 1076-2019 12.4), or the signature of an alias matches more than one subprogram or literal (6.6.3). |
 | `FSIM-VHDL-NAME-003` | error | The prefix of a VHDL expanded name has no member with the selected designator (IEEE 1076-2019 8.3). |
 | `FSIM-VHDL-NAME-004` | error | Two declarations immediately within the same VHDL declarative region are homographs and at least one is not overloadable (IEEE 1076-2019 12.3; an architecture or package body extends its primary unit's region, 12.1). |
 | `FSIM-VHDL-TYPE-001` | error | No interpretation of a VHDL expression (operator, function call, literal, attribute, conversion) has the type its complete context requires (IEEE 1076-2019 9.3, 12.5). |
 | `FSIM-VHDL-TYPE-002` | error | More than one interpretation of a VHDL expression fits its complete context (IEEE 1076-2019 12.5). |
 | `FSIM-VHDL-TYPE-003` | error | The type of a VHDL string literal, aggregate, null literal or allocator is not determined by its context (IEEE 1076-2019 9.3.2, 9.3.3.1, 9.3.6). |
+| `FSIM-VHDL-TYPE-004` | error | A VHDL call names an uninstantiated subprogram outside its own body (IEEE 1076-2019 4.2.1). |
+| `FSIM-VHDL-ASSOC-001` | error | The actual associated with a formal parameter of class variable in a VHDL subprogram call is not a variable (IEEE 1076-2019 4.2.2.2, 6.5.7.1). |
 | `FSIM-VHDL-LOOP-001` | error | A VHDL exit or next statement without a loop label is not within a loop statement (IEEE 1076-2019 10.11, 10.12). |
 | `FSIM-VHDL-SEM-002` | error | Duplicate port declaration. |
 | `FSIM-VHDL-SEM-003` | error | Duplicate signal declaration. |
@@ -2591,14 +2594,14 @@ scheduler.
 | `FSIM-ELAB-VITAL-006` | error | A VITAL delay function has an unsupported, unconstrained, or incompatible delay profile or cannot recover its TIME element type. |
 | `FSIM-ELAB-VITAL-007` | error | A VITAL mux or decoder has null, incompatible, non-power-of-two, or select-space-exceeding dimensions, or a VITAL primitive call has an actual whose length differs from its constrained array formal. |
 | `FSIM-ELAB-VITAL-008` | error | A VITAL truth table is dynamic, empty, dimensionally inconsistent, or lacks a concrete input/result layout. |
-| `FSIM-ELAB-VITAL-009` | error | A VITAL truth-table row contains a symbol that is illegal in its input or output portion. |
+| `FSIM-ELAB-VITAL-009` | error | A VITAL truth-table row symbol is not a static `VitalTruthSymbolType` literal (an illegal symbol is a run-time error of the body, IEEE 1076.4-2000 13.4). |
 | `FSIM-ELAB-VITAL-010` | error | A VITAL timing-check call has a missing, excessive, duplicate, unknown, or misplaced actual. |
 | `FSIM-ELAB-VITAL-011` | error | A VITAL timing-check limit, delay, Boolean, edge, string, or severity actual is not locally static or lies outside its legal profile. |
 | `FSIM-ELAB-VITAL-012` | error | A VITAL timing-check violation, state, signal, or trigger actual is not a compatible writable scalar, vector, or record object. |
 | `FSIM-ELAB-VITAL-013` | error | A `VitalStateTable` call has a missing, excessive, duplicate, unknown, or misplaced actual. |
 | `FSIM-ELAB-VITAL-014` | error | A `VitalStateTable` result, previous-input, or data actual is not a compatible writable standard-logic object with a concrete profile. |
 | `FSIM-ELAB-VITAL-015` | error | A `VitalStateTable` table, row width, state count, or static dimension is empty, dynamic, or inconsistent with its selected profile. |
-| `FSIM-ELAB-VITAL-016` | error | A `VitalStateTable` row contains a symbol that is illegal in its input, present-state, or output portion. |
+| `FSIM-ELAB-VITAL-016` | error | A `VitalStateTable` row symbol is not a static `VitalStateSymbolType` literal (an illegal symbol is a run-time error of the body, IEEE 1076.4-2000 13.4). |
 | `FSIM-ELAB-VITAL-017` | error | A VITAL signal, wire, or path-delay call has an excessive, duplicate, unknown, or misplaced actual. |
 | `FSIM-ELAB-VITAL-018` | error | A VITAL path-delay mode, Boolean control, output name, severity, or related static control actual is invalid. |
 | `FSIM-ELAB-VITAL-019` | error | A VITAL delay output/input signal, `OutTemp`, or writable `VitalGlitchDataType` variable has an incompatible scalar or nominal profile. |

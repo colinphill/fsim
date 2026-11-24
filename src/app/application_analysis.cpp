@@ -999,26 +999,11 @@ ParsedSnapshot parse_group_snapshot(const ParseGroup& group)  {
   frontend::SourceText parse_source {
       fsim::support::path_to_utf8(input.path), std::move(text) };
   parse_source.vhdl_psl_comments = group.vhdl_psl_comments;
-  if (group.language == frontend::Language::Vhdl2008) {
-      // Design-unit instances of the precompiled IEEE generic packages
-      // expand their template from the edition's library sources (4.9).
-      fsim::app::ensure_standard_library_template_provider();
-  }
   snapshot.result = identifiers.empty()
       ? frontend::parse(
             std::move(parse_source), input.language, input.vhdl_standard)
       : frontend::parse_vhdl(
             std::move(parse_source), input.vhdl_standard, identifiers);
-  // A package instance expanded from a standard-library template file: the
-  // source depends on that file as on an included one (its spans name it),
-  // so the file is recorded with its digest and keys the compilation unit.
-  for (const auto& dependency : snapshot.result.vhdl_template_dependencies) {
-      source.dependencies.push_back({
-          fsim::support::path_from_utf8(dependency.source_name),
-          dependency.content_digest, input.standard_revision });
-      key.add("template-dependency", dependency.source_name);
-      key.add("template-content", dependency.content_digest);
-  }
   source.compilation_unit_digest = key.finish();
   for (auto& unit : snapshot.result.design.units) {
       add_unit_file_to_digest(unit, group.base_directory);

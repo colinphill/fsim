@@ -14,6 +14,7 @@
 #include <vector>
 #include <cstdint>
 #include <span>
+#include <stdexcept>
 #include <string>
 
 namespace fsim::tests::elaboration {
@@ -21,8 +22,15 @@ namespace fsim::tests::elaboration {
 // Parser-owned inputs remain convenient for mutation-oriented elaboration
 // tests. This test-only helper compiles its value-owned syntax workspace,
 // destroys that workspace, and only then enters the production HIR API.
+// The analysis errors of a test design (`fsim compile` would stop there).
+struct TestDesignAnalysisError : std::runtime_error {
+    explicit TestDesignAnalysisError(std::vector<fsim::elaboration::Diagnostic> errors);
+    std::vector<fsim::elaboration::Diagnostic> diagnostics;
+};
+
 [[nodiscard]] semantic::CompiledDesign compile_test_design(
-    frontend::ParsedDesign parsed);
+    frontend::ParsedDesign parsed,
+    std::span<const fsim::elaboration::Binding> bindings = { });
 
 // Sets FSIM_MERGE_CONSTANT_DRIVERS for later elaborations.
 void set_merge_constant_drivers(bool enabled);

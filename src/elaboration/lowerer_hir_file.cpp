@@ -272,9 +272,8 @@ file_native_declaration(const semantic::SpecializedHirUnit& unit,
 
 // The predefined file function an expression applies (IEEE 1076-2019 5.5.2):
 // ENDFILE, the impure FILE_OPEN function, or one of the VHDL-2019 state and
-// position functions. An analyzed unit stores the operation on the
-// expression (Expression::predefined_operation, gate BD2 E1); the spelling
-// is read only for a unit analysis did not type (BD2 E6).
+// position functions. Analysis stores the operation on the expression
+// (Expression::predefined_operation, gate BD2 E1).
 struct VhdlFileFunction {
     bool endfile { };
     bool file_open { };
@@ -283,7 +282,6 @@ struct VhdlFileFunction {
 
 [[nodiscard]] VhdlFileFunction vhdl_file_function(
     const semantic::vhdl::Expression& expression,
-    [[maybe_unused]] const bool analyzed,
     const std::string_view simple) noexcept
 {
     using Operation = semantic::vhdl::PredefinedOperation;
@@ -532,7 +530,6 @@ bool Lowerer::is_hir_vhdl_file_call(
             && native->name == semantic::VhdlNativeName::endline;
     }
     const auto function = vhdl_file_function(*expression->vhdl,
-        hir_resolver().vhdl_scope_analyzed(expression->vhdl->scope),
         vhdl_simple_name(name));
     if (function.endfile) {
         return true;
@@ -580,9 +577,7 @@ Lowerer::hir_vhdl_file_call_type(
         ? std::string_view { expression->vhdl->text }
         : std::string_view { };
     const auto function = expression && expression->vhdl != nullptr
-        ? vhdl_file_function(*expression->vhdl,
-              hir_resolver().vhdl_scope_analyzed(expression->vhdl->scope),
-              vhdl_simple_name(name))
+        ? vhdl_file_function(*expression->vhdl, vhdl_simple_name(name))
         : VhdlFileFunction { };
     const auto kind = function.position;
     if (hir_vhdl_native_callee(expression_id) != nullptr) {
@@ -790,9 +785,7 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_file_call(
         return empty;
     }
     const auto function = expression && expression->vhdl != nullptr
-        ? vhdl_file_function(*expression->vhdl,
-              hir_resolver().vhdl_scope_analyzed(expression->vhdl->scope),
-              vhdl_simple_name(name))
+        ? vhdl_file_function(*expression->vhdl, vhdl_simple_name(name))
         : VhdlFileFunction { };
     if (expression && expression->vhdl != nullptr
         && !expression->vhdl->operands.empty()

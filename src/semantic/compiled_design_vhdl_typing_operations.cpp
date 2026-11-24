@@ -201,7 +201,10 @@ const Symbols& symbols()
 /// wanted one.
 struct Emitter {
     const Types& types;
-    const vhdl::Declaration& declaration;
+    /// The type declaration that declares the operations; invalid for a
+    /// type of the compiler-served STD.REFLECTION (2019 16.12), which has
+    /// none (Profile::served then names the type).
+    DeclarationId declaration;
     sd::SymbolId wanted;
     std::uint16_t year;
     Type type;
@@ -226,7 +229,10 @@ struct Emitter {
         defaults.resize(parameters.size());
         Profile profile;
         profile.source = Profile::Source::implicit;
-        profile.declaration = declaration.id;
+        profile.declaration = declaration;
+        if (type.kind == Type::Kind::served) {
+            profile.served = type.served;
+        }
         profile.operation = operation;
         profile.parameters = std::move(parameters);
         profile.formal_names = std::move(names);
@@ -297,7 +303,7 @@ bool unconstrained_subtype(const Types& types, const vhdl::SubtypeIndication& su
         // A STANDARD array type (STRING, BIT_VECTOR, ...) is unconstrained.
         return true;
     }
-    const auto record = types.regions().design().find_type(subtype.type_mark.target);
+    const auto record = types.design().find_type(subtype.type_mark.target);
     if (!record || record->vhdl == nullptr) {
         throw std::logic_error("file element subtype has no type definition");
     }
@@ -371,7 +377,7 @@ void scalar_operations(Emitter& e, const TypeClass c)
     // (BIT's are STANDARD rows; STD_LOGIC_1164 declares "??" itself);
     // STD_ULOGIC is identified natively, never by name.
     if (e.since(2008U) && c == TypeClass::enumeration && t.kind == Type::Kind::declared
-        && vhdl_native_logic9(e.types.regions().design(), t.declared)) {
+        && vhdl_native_logic9(e.types.design(), t.declared)) {
         const Designated matching[] = { { s.match_eq, Op::match_eq },
             { s.match_ne, Op::match_ne }, { s.match_lt, Op::match_lt },
             { s.match_le, Op::match_le }, { s.match_gt, Op::match_gt },
@@ -477,7 +483,7 @@ void array_operations(Emitter& e)
     // or STD_ULOGIC (the latter identified natively, never by name).
     if (e.since(2008U)) {
         const bool std_ulogic = element.kind == Type::Kind::declared
-            && vhdl_native_logic9(types.regions().design(), element.declared);
+            && vhdl_native_logic9(types.design(), element.declared);
         if (element == bit || std_ulogic) {
             e.add(s.match_eq, Op::match_eq, { a, a }, element);
             e.add(s.match_ne, Op::match_ne, { a, a }, element);
@@ -498,7 +504,7 @@ void file_operations(Emitter& e)
     if (ft.kind != Type::Kind::declared) {
         throw std::logic_error("file type is not a declared type");
     }
-    const auto record = types.regions().design().find_type(ft.declared);
+    const auto record = types.design().find_type(ft.declared);
     if (!record || record->vhdl == nullptr || !record->vhdl->element_subtype) {
         throw std::logic_error("file type has no element subtype");
     }
@@ -570,7 +576,7 @@ Profile Operations::of_declaration(const vhdl::Declaration& declaration) const
     if (!declaration.callable) {
         throw std::logic_error("declaration is no subprogram or enumeration literal");
     }
-    const auto& design = types_.regions().design();
+    const auto& design = types_.design();
     for (const auto formal_id : declaration.callable->formals) {
         const auto view = design.find_declaration(formal_id);
         if (!view || view->vhdl == nullptr) {
@@ -613,11 +619,94 @@ Profile Operations::of_standard(const sd::StandardDeclaration function) const
 std::vector<Profile> Operations::implicit(const vhdl::Declaration& type_declaration,
     const sd::SymbolId designator, const std::uint16_t year) const
 {
-    const Type type = types_.of_type_declaration(type_declaration);
+    return implicit_of(types_.of_type_declaration(type_declaration), type_declaration.id,
+        designator, year);
+}
+
+std::vector<Profile> Operations::implicit_served(const sd::VhdlReflectionMember type,
+    const sd::SymbolId designator, const std::uint16_t year) const
+{
+    return implicit_of(Types::served(type), DeclarationId { }, designator, year);
+}
+
+std::vector<Profile> Operations::served_methods(const sd::VhdlReflectionMember owner,
+    const sd::SymbolId designator) const
+{
+    // By (protected type, designator symbol): the rows of the methods,
+    // built once from the table (16.12).
+    static const auto table = [] {
+        std::unordered_map<std::uint64_t, std::vector<std::uint16_t>> rows;
+        for (std::size_t row { }; row < sd::vhdl_reflection_methods.size(); ++row) {
+            const auto& method = sd::vhdl_reflection_methods[row];
+            const auto key = (static_cast<std::uint64_t>(method.owner) << 32U)
+                | sd::vhdl_symbol(method.designator).index();
+            rows[key].push_back(static_cast<std::uint16_t>(row));
+        }
+        return rows;
+    }();
+    std::vector<Profile> result;
+    const auto found = table.find((static_cast<std::uint64_t>(owner) << 32U) | designator.index());
+    if (found == table.end()) {
+        return result;
+    }
+    for (const auto row : found->second) {
+        const auto& method = sd::vhdl_reflection_methods[row];
+        Profile profile;
+        profile.source = Profile::Source::served;
+        profile.served = owner;
+        profile.served_method = row;
+        for (std::size_t index { }; index < method.parameter_count; ++index) {
+            const auto& parameter = method.parameters[index];
+            profile.parameters.push_back(types_.of_served_mark(parameter.type));
+            profile.formal_names.push_back(sd::vhdl_symbol(parameter.name));
+            profile.defaults.push_back(parameter.has_default);
+        }
+        profile.result = types_.of_served_mark(method.result);
+        result.push_back(std::move(profile));
+    }
+    return result;
+}
+
+std::vector<Profile> Operations::implicit_of(const Type& type, const DeclarationId owner,
+    const sd::SymbolId designator, const std::uint16_t year) const
+{
     const auto c = types_.class_of(type);
-    Emitter e { types_, type_declaration, designator, year, type, symbols(), { } };
+    Emitter e { types_, owner, designator, year, type, symbols(), { } };
     const auto& s = e.s;
     const Type boolean = std_type(sd::StandardDeclaration::boolean);
+
+    // 5.8.2 (1076-2019): an unclassified or private interface type has the
+    // implicitly defined equality and inequality. An access interface type
+    // has the operations of an access type, DEALLOCATE among them (5.4.3,
+    // 5.8.9, 6.5.3; D8 ruling): the general access case below.
+    if (types_.interface_declaration(type) != nullptr && c == TypeClass::none) {
+        e.add(s.eq, Op::eq, { type, type }, boolean);
+        e.add(s.ne, Op::ne, { type, type }, boolean);
+        return std::move(e.out);
+    }
+    // 5.8.8: an array interface type has "=" and "/="; "&" when it is one-
+    // dimensional; ordering, MINIMUM and MAXIMUM when its element is scalar.
+    if (types_.interface_declaration(type) != nullptr && c == TypeClass::array) {
+        e.add(s.eq, Op::eq, { type, type }, boolean);
+        e.add(s.ne, Op::ne, { type, type }, boolean);
+        const Type element = types_.element(type);
+        if (types_.dimensions(type) == 1U && element) {
+            e.add(s.concat, Op::concatenate, { type, type }, type);
+            e.add(s.concat, Op::concatenate, { type, element }, type);
+            e.add(s.concat, Op::concatenate, { element, type }, type);
+            e.add(s.concat, Op::concatenate, { element, element }, type);
+        }
+        if (element && scalar_class(types_.class_of(element))) {
+            const Designated ordering[] = { { s.lt, Op::lt }, { s.le, Op::le },
+                { s.gt, Op::gt }, { s.ge, Op::ge } };
+            for (const auto& [designator, op] : ordering) {
+                e.add(designator, op, { type, type }, boolean);
+            }
+            e.add(s.minimum, Op::minimum, { type, type }, type, { s.l, s.r });
+            e.add(s.maximum, Op::maximum, { type, type }, type, { s.l, s.r });
+        }
+        return std::move(e.out);
+    }
 
     switch (c) {
     case TypeClass::enumeration:

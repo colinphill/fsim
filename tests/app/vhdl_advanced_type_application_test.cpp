@@ -878,7 +878,9 @@ begin
     Left_Value := Enum_Type.left;
     State := Done;
     Class_Code <= Type_Class'pos(Type_View.get_type_class);
-    Literal_Count <= Enum_Type.length;
+    -- 16.12: LENGTH, DIMENSIONS, UNITS_LENGTH and UNIT_INDEX return INDEX
+    -- or a subtype of it, a type of its own: converted to INTEGER (9.3.6).
+    Literal_Count <= integer(Enum_Type.length);
     Snapshot_Pos <= Enum_Value.pos;
     Left_Pos <= Left_Value.pos;
     Is_Ascending <= Enum_Type.ascending;
@@ -898,7 +900,7 @@ begin
     Value_View := Pair_Value'reflect;
     Record_Value := Value_View.to_record;
     Record_Type := Record_Value.get_subtype_mirror;
-    Record_Length <= Record_Type.length;
+    Record_Length <= integer(Record_Type.length);
     Value_View := Record_Value.get("first");
     Integer_Value := Value_View.to_integer;
     Record_First <= Integer_Value.value;
@@ -907,7 +909,7 @@ begin
     Value_View := Values'reflect;
     Array_Value := Value_View.to_array;
     Array_Type := Array_Value.get_subtype_mirror;
-    Array_Dimensions <= Array_Type.dimensions;
+    Array_Dimensions <= integer(Array_Type.dimensions);
     Value_View := Array_Value.get(2);
     Integer_Value := Value_View.to_integer;
     Array_Second <= Integer_Value.value;
@@ -924,8 +926,8 @@ begin
     Value_View := Distance'reflect;
     Physical_Value := Value_View.to_physical;
     Physical_Type := Physical_Value.get_subtype_mirror;
-    Physical_Units <= Physical_Type.units_length;
-    Physical_Unit <= Physical_Value.unit_index;
+    Physical_Units <= integer(Physical_Type.units_length);
+    Physical_Unit <= integer(Physical_Value.unit_index);
     Value_View := Real_Value'reflect;
     Floating_Class <= Type_Class'pos(Value_View.get_value_class);
     Type_View := Guard_T'reflect;

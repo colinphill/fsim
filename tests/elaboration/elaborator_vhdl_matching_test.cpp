@@ -84,13 +84,12 @@ end architecture;
       rejected_overlap, "FSIM-ELAB-VHDLMATCH-003"));
 
   const auto integer_selector = fsim::frontend::parse_text(
-      "vhdl_matching_integer.vhd",
+      "vhdl_matching_integer_case.vhd",
       R"(
-entity vhdl_matching_integer is end entity;
-architecture rtl of vhdl_matching_integer is begin
+entity vhdl_matching_integer_case is end entity;
+architecture rtl of vhdl_matching_integer_case is begin
   process begin
     case? 1 is when 1 => null; when others => null; end case?;
-    if 1 ?= 1 then null; end if;
   end process;
 end architecture;
 )",
@@ -98,12 +97,30 @@ end architecture;
   assert(integer_selector.ok());
   const auto rejected_integer = compile_and_elaborate(
       integer_selector.design,
-      "vhdl:work.vhdl_matching_integer(rtl)");
+      "vhdl:work.vhdl_matching_integer_case(rtl)");
   assert(!rejected_integer.ok());
   assert(has_diagnostic(
       rejected_integer, "FSIM-ELAB-VHDLMATCH-001"));
-  assert(has_diagnostic(
-      rejected_integer, "FSIM-ELAB-VHDLMATCH-004"));
+
+  // Analysis (IEEE 1076-2019 9.2.3, 12.5) rejects "?=" on two
+  // universal_integer operands before elaboration sees it.
+  const auto integer_match = fsim::frontend::parse_text(
+      "vhdl_matching_integer.vhd",
+      R"(
+entity vhdl_matching_integer is end entity;
+architecture rtl of vhdl_matching_integer is begin
+  process begin
+    if 1 ?= 1 then null; end if;
+  end process;
+end architecture;
+)",
+      fsim::frontend::Language::Vhdl2008);
+  assert(integer_match.ok());
+  const auto rejected_match = compile_and_elaborate(
+      integer_match.design,
+      "vhdl:work.vhdl_matching_integer(rtl)");
+  assert(!rejected_match.ok());
+  assert(has_diagnostic(rejected_match, "FSIM-VHDL-TYPE-001"));
 }
 
 }  // namespace fsim::tests::elaboration

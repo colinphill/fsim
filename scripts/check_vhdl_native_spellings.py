@@ -124,8 +124,7 @@ RE_QUALIFIED = re.compile(
 # is read with it (update when a site is found or retired).
 NOT_COUNTED = (
     "Named constants: a native spelling bound to a constant counts once at"
-    " its definition (compiled_design_vhdl_resolution.cpp native key"
-    " vocabulary; hierarchy_packages.cpp native_logic_resolver_designator,"
+    " its definition (hierarchy_packages.cpp native_logic_resolver_designator,"
     " the bind-config resolver keyword).",
     "Frontend (src/frontend, not scanned): pre-resolution Logic9 domain hints"
     " for std_logic*/signed/unsigned/fixed/float marks; the simulator-API"
@@ -146,10 +145,8 @@ NOT_COUNTED = (
 #   compiled_design_specialization.cpp "ieee.std_logic_1164.std_*logic_vector"
 #     and "signed"/"unsigned": profile/hash identity text of a type already
 #     identified;
-#   vhdl_scope_in_package(...) with variable arguments (resolver use-clause
-#     type operators, projected-member loop): generic package membership;
-#   lowerer_hir_capability.cpp vhdl_builtin_package_member_imported("std",
-#     "reflection", ...): STD.REFLECTION, not one of the 8 packages.
+#   vhdl_scope_in_package(...) with variable arguments: generic package
+#     membership.
 # Package predicates; a hit whose argument window names STD.STANDARD is a
 # keeper and is not counted.
 PREDICATE_NAMES = ("vhdl_scope_in_package", "is_package")
@@ -176,10 +173,10 @@ CEILINGS: dict[str, int] = {
     "src/app/application_vhdl_analysis.cpp": 3,
     "src/app/application_vhdl_executable_hir.cpp": 4,
     "src/app/application_vhdl_hir_projection.cpp": 2,
-    "src/elaboration/hierarchy_packages.cpp": 15,
+    "src/elaboration/hierarchy_packages.cpp": 13,
     "src/elaboration/hierarchy_resolution.cpp": 5,
     "src/elaboration/lowerer_hir_callable.cpp": 4,
-    "src/elaboration/lowerer_hir_capability.cpp": 12,
+    "src/elaboration/lowerer_hir_capability.cpp": 9,
     "src/elaboration/lowerer_hir_expression.cpp": 2,
     "src/elaboration/lowerer_hir_file.cpp": 3,
     "src/elaboration/lowerer_hir_statement.cpp": 2,
@@ -190,11 +187,10 @@ CEILINGS: dict[str, int] = {
     "src/elaboration/lowerer_hir_vhdl_vital_delay.cpp": 2,
     "src/elaboration/lowerer_hir_vhdl_vital_state.cpp": 2,
     "src/elaboration/lowerer_hir_vhdl_vital_timing.cpp": 8,
-    "src/elaboration/vhdl_hir_type_validation.cpp": 7,
+    "src/elaboration/vhdl_hir_type_validation.cpp": 2,
     "src/semantic/compiled_design.cpp": 2,
-    "src/semantic/compiled_design_resolver.cpp": 18,
+    "src/semantic/compiled_design_resolver.cpp": 2,
     "src/semantic/compiled_design_specialization.cpp": 10,
-    "src/semantic/compiled_design_vhdl_resolution.cpp": 8,
 }
 
 

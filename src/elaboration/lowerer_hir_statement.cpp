@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+#include "fsim/semantic/vhdl_subtype_marks.hpp"
 #include "lowerer_internal.hpp"
 #include "fsim/support/process_method.hpp"
 #include "fsim/support/stack_growth.hpp"
@@ -1384,23 +1385,6 @@ namespace {
         const auto index = static_cast<std::size_t>(kind);
         return index < names.size() ? names[index] : "unknown";
     }
-
-} // namespace
-
-namespace {
-
-// A synthesized indication of a STD.STANDARD type carries the row it denotes,
-// as the analysis stores it for a written mark (12.4, 16.3).
-void hir_statement_set_standard_mark(semantic::vhdl::SubtypeIndication& subtype,
-    const support::StandardDeclaration row)
-{
-    semantic::vhdl::Name mark;
-    mark.spelling = subtype.type_mark.spelling;
-    mark.canonical = subtype.type_mark.spelling;
-    mark.standard = row;
-    mark.analyzed = true;
-    subtype.written_type_mark = std::move(mark);
-}
 
 } // namespace
 
@@ -5764,7 +5748,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                                          const std::uint64_t width) {
                         element.type_mark.spelling = std::string { scalar };
                         if (row != support::StandardDeclaration::none) {
-                            hir_statement_set_standard_mark(element, row);
+                            semantic::vhdl::set_standard_mark(element, row);
                         }
                         element.domain = domain;
                         element.executable_width = width;
@@ -14456,9 +14440,27 @@ bool Lowerer::lower_hir_statement_unsuspended(
                       if (!target_root || !source_root) {
                           return assignment_rejected(__LINE__);
                       }
-                      if (target_root->first != source_root->first
-                          || target_root->second
-                              != source_root->second) {
+                      // Every edition mixes (owner 11-23): root types of
+                      // two editions meet in the newer one.
+                      const auto same_root = target_root->second == source_root->second
+                          || specialized_hir_unit_->design().vhdl_same_root_across_editions(
+                              target_root->second, source_root->second,
+                              [&](semantic::TypeId type) -> std::optional<semantic::TypeId> {
+                                  std::unordered_set<std::uint32_t> visited;
+                                  while (type.valid() && visited.insert(type.value()).second) {
+                                      const auto found = specialized_hir_unit_->find_type(type);
+                                      if (!found || found->vhdl == nullptr) {
+                                          return std::nullopt;
+                                      }
+                                      if (found->vhdl->form != semantic::vhdl::TypeForm::subtype
+                                          && found->vhdl->form != semantic::vhdl::TypeForm::alias) {
+                                          return type;
+                                      }
+                                      type = found->vhdl->base.type_mark.target;
+                                  }
+                                  return std::nullopt;
+                              });
+                      if (target_root->first != source_root->first || !same_root) {
                           if (elaboration_detail::trace_lowering_failures()) {
                               const auto name = [&](const semantic::TypeId id) {
                                   const auto type
@@ -15085,34 +15087,9 @@ bool Lowerer::lower_hir_statement_unsuspended(
             }
             return load_constant(std::move(bits), binding->domain);
         }();
-        // A target of a package instance reads that instance's generics
-        // (IEEE 1076-2008 4.9): the type formals of the target's subtype
-        // denote the instance's actuals while an aggregate value takes its
-        // type from the target.
-        struct InstanceGenericScope {
-            HirGenericBindingFrames& frames;
-            bool active { };
-            ~InstanceGenericScope()
-            {
-                if (active) {
-                    frames.pop_back();
-                }
-            }
-        };
-        InstanceGenericScope instance_generics { hir_generic_binding_frames_ };
-        if (vhdl_aggregate && target_expression->vhdl != nullptr
-            && target_expression->vhdl->referenced_name) {
-            const auto instance_member = hir_resolver()
-                .resolve_vhdl_package_members(
-                    *target_expression->vhdl->referenced_name,
-                    target_expression->vhdl->scope)
-                .unique();
-            if (instance_member && !instance_member->generic_bindings.empty()) {
-                hir_generic_binding_frames_.push_back(
-                    instance_member->generic_bindings);
-                instance_generics.active = true;
-            }
-        }
+        // A target of a package instance is the instance's 4.9 copy
+        // analysis selected (gate BD2 K3): its subtype names the
+        // instance's actuals, with no generic environment to bind.
         auto lowered = disconnected_value
             ? disconnected_value
             : byte_array_string
@@ -15267,6 +15244,12 @@ bool Lowerer::lower_hir_statement_unsuspended(
                 std::max(binding->integer_range->left,
                     binding->integer_range->right),
             });
+        }
+        // A nine-value scalar target of a narrower subtype (X01, ...).
+        if (!target_is_selected && !member_width && binding->logic9_range
+            && register_width(*lowered) == 1U
+            && register_domain(*lowered) == frontend::ValueDomain::Logic9) {
+            emit_hir_vhdl_logic9_check(*lowered, *binding->logic9_range);
         }
         // IEEE 1076-2008 10.5.2.1 and 10.6.2.1: a REAL value assigned to a
         // whole object must belong to the target's subtype; infinities and
@@ -16609,13 +16592,6 @@ bool Lowerer::lower_hir_statement_unsuspended(
                 if (stored->type && stored->type->valid()) {
                     selector_array_type_id = *stored->type;
                 }
-            } else if (const auto declared = hir_vhdl_type_of_spelling(
-                           selector_subtype->type_mark.spelling,
-                           selector_scope,
-                           selector_subtype->written_type_mark
-                               ? &*selector_subtype->written_type_mark
-                               : nullptr)) {
-                selector_array_type_id = *declared;
             }
         }
         std::unordered_set<std::uint32_t> visited_selector_types;
@@ -17370,22 +17346,6 @@ bool Lowerer::lower_hir_statement_unsuspended(
                             == semantic::vhdl::BuiltinTypeIdentity::
                                 std_standard_bit_vector;
                 };
-                const auto resolver
-                    = hir_resolver();
-                const auto same_vhdl_identifier = [](
-                    const std::string_view left,
-                    const std::string_view right) {
-                    if (left.size() != right.size()) {
-                        return false;
-                    }
-                    return std::ranges::equal(
-                        left, right, [](const char lhs, const char rhs) {
-                            return std::tolower(
-                                       static_cast<unsigned char>(lhs))
-                                == std::tolower(
-                                    static_cast<unsigned char>(rhs));
-                        });
-                };
                 const auto package_owner_matches = [&](
                     const semantic::DeclarationId declaration_id,
                     const std::string_view library,
@@ -17747,268 +17707,27 @@ bool Lowerer::lower_hir_statement_unsuspended(
                                 && *selector_domain
                                     == frontend::ValueDomain::Bit2
                                 && selector_width) {
-                                const auto standard_bit_vector
-                                    = resolver.resolve_vhdl_named_type(
-                                        "std.standard.bit_vector",
-                                        selector_scope);
-                                // BD2 E1 R2: scope ids are dense.
-                                const auto* selector_scope_record
-                                    = specialized_hir_unit_->design()
-                                          .find_scope(selector_scope);
-                                if (semantic::detail::verify_lookup_shadow()) {
-                                    // BD2 E2 shadow (verify only): the
-                                    // 2ca63ec8 find over the scope table.
-                                    const auto& old_scopes
-                                        = specialized_hir_unit_->design()
-                                              .semantics.scopes();
-                                    const auto old_record = std::ranges::find(
-                                        old_scopes, selector_scope,
-                                        &semantic::Scope::id);
-                                    const auto* const old_result
-                                        = old_record != old_scopes.end()
-                                        ? &*old_record : nullptr;
-                                    if (old_result != selector_scope_record) {
-                                        semantic::detail::
-                                            lookup_shadow_mismatch(
-                                                "lowerer_hir_statement.cpp:"
-                                                "lower_hir_statement_"
-                                                "unsuspended: selector scope "
-                                                "by id");
-                                    }
-                                }
-                                const auto selector_unit
-                                    = selector_scope_record != nullptr
-                                        ? specialized_hir_unit_->design()
-                                              .find_unit(
-                                                  selector_scope_record->unit)
-                                        : std::nullopt;
-                                const auto has_predefined_standard_context
-                                    = [&](const std::string_view type_name) {
-                                          if (!selector_unit
-                                              || selector_unit->vhdl == nullptr) {
-                                              return false;
-                                          }
-                                          const auto& environment
-                                              = selector_unit->vhdl
-                                                    ->predefined_environment;
-                                          const auto expected_identity
-                                              = std::string {
-                                                    "ieee-1076-standard:" }
-                                              + selector_unit->vhdl->standard
-                                              + ":fsim-v3";
-                                          const auto includes = [&](
-                                              const auto& values,
-                                              const std::string_view expected) {
-                                              return std::ranges::any_of(
-                                                  values,
-                                                  [&](const auto& value) {
-                                                      return same_vhdl_identifier(
-                                                          value, expected);
-                                                  });
-                                          };
-                                          return environment.identity
-                                                  == expected_identity
-                                              && includes(
-                                                  environment.implicit_libraries,
-                                                  "std")
-                                              && includes(
-                                                  environment.implicit_libraries,
-                                                  "work")
-                                              && includes(
-                                                  environment.implicit_packages,
-                                                  "std.standard.all")
-                                              && includes(
-                                                  environment.declarations,
-                                                  "bit_vector")
-                                              && includes(
-                                                  environment.declarations,
-                                                  type_name);
-                                      };
-                                const auto declarations_are_standard_owned
-                                    = [&](const std::string_view type_name) {
-                                          const auto declarations
-                                              = specialized_hir_unit_->design()
-                                                    .vhdl_type_declarations_named(
-                                                        type_name);
-                                          return declarations
-                                              && std::ranges::all_of(
-                                                  *declarations,
-                                                  [&](const auto declaration) {
-                                                      return package_owner_matches(
-                                                          declaration, "std",
-                                                          "standard");
-                                                  });
-                                      };
-                                const auto no_visible_nonstandard_declaration
-                                    = [&](const std::string_view name,
-                                          const semantic::ScopeId scope) {
-                                          semantic::vhdl::Name lookup;
-                                          lookup.spelling = std::string { name };
-                                          lookup.canonical = lookup.spelling;
-                                          const auto visible
-                                              = resolver.resolve_vhdl(
-                                                  lookup, scope);
-                                          if (visible.status
-                                                  == semantic::CompiledResolutionStatus::not_found) {
-                                              return visible.candidates.empty();
-                                          }
-                                          return visible.status
-                                                  == semantic::CompiledResolutionStatus::unique
-                                              && visible.candidates.size() == 1U
-                                              && package_owner_matches(
-                                                  visible.candidates.front(),
-                                                  "std", "standard");
-                                      };
-                                const auto exact_standard_type_spelling
-                                    = [&](std::string_view spelling,
-                                          const std::string_view type_name) {
-                                          const auto standard_name
-                                              = std::string { "standard." }
-                                              + std::string { type_name };
-                                          const auto fully_qualified
-                                              = std::string { "std.standard." }
-                                              + std::string { type_name };
-                                          return same_vhdl_identifier(
-                                                     spelling, type_name)
-                                              || same_vhdl_identifier(
-                                                  spelling, standard_name)
-                                              || same_vhdl_identifier(
-                                                  spelling, fully_qualified);
-                                      };
-                                const auto standard_natural_type_id = [&] (
-                                    const semantic::TypeId type_id) {
-                                    const auto type
-                                        = specialized_hir_unit_->find_type(
-                                            type_id);
-                                    return type && type->vhdl != nullptr
-                                        && type->vhdl->form
-                                            == semantic::vhdl::TypeForm::subtype
-                                        && same_vhdl_identifier(
-                                            type->vhdl->name, "natural")
-                                        && package_owner_matches(
-                                            type->vhdl->declaration, "std",
-                                            "standard");
-                                };
-                                const auto standard_natural_index_name = [&] (
-                                    const semantic::vhdl::Name& index_name,
-                                    const semantic::ScopeId index_scope) {
-                                    if (index_name.spelling.empty()
-                                        || !has_predefined_standard_context(
-                                            "natural")
-                                        || !declarations_are_standard_owned(
-                                            "natural")
-                                        || !no_visible_nonstandard_declaration(
-                                            index_name.spelling, index_scope)) {
-                                        return false;
-                                    }
-                                    const auto index_type
-                                        = resolver.resolve_vhdl_named_type(
-                                            index_name.spelling, index_scope);
-                                    const auto standard_natural
-                                        = resolver.resolve_vhdl_named_type(
-                                            "std.standard.natural",
-                                            index_scope);
-                                    if (index_type && standard_natural) {
-                                        return *index_type == *standard_natural;
-                                    }
-                                    if (index_type
-                                        && specialized_hir_unit_->find_type(
-                                            *index_type)) {
-                                        return standard_natural_type_id(
-                                            *index_type);
-                                    }
-                                    // Standard BIT_VECTOR's sole index subtype
-                                    // is NATURAL. When the optional standard
-                                    // package TypeDefinition is absent, retain
-                                    // that contract only for its exact type
-                                    // spelling in the recorded compiler-owned
-                                    // standard environment, after the all-unit
-                                    // declaration scan above excluded shadows.
-                                    return exact_standard_type_spelling(
-                                        index_name.spelling, "natural");
-                                };
-                                bool standard_natural_index
-                                    = has_predefined_standard_context(
-                                          "natural")
-                                    && declarations_are_standard_owned(
-                                        "natural")
-                                    && no_visible_nonstandard_declaration(
-                                        "natural", selector_scope);
-                                if (selector_character_array_definition
-                                    != nullptr) {
-                                    const auto& definition
-                                        = *selector_character_array_definition;
-                                    const auto declaration
-                                        = specialized_hir_unit_->find_declaration(
-                                            definition.declaration);
-                                    const auto index_scope
-                                        = declaration
-                                                && declaration->vhdl != nullptr
-                                            ? declaration->vhdl->scope
-                                            : selector_scope;
-                                    standard_natural_index
-                                        = definition.form
-                                                == semantic::vhdl::TypeForm::array
-                                        && definition.array_dimensions.size()
-                                            == 1U
-                                        && definition.element_subtype
-                                        && definition.element_subtype->domain
-                                            == semantic::vhdl::ValueDomain::bit2
-                                        && same_vhdl_identifier(
-                                            definition.name, "bit_vector")
-                                        && package_owner_matches(
-                                            definition.declaration, "std",
-                                            "standard")
-                                        && standard_natural_index_name(
-                                            definition.array_dimensions.front()
-                                                .index_subtype,
-                                            index_scope);
-                                }
+                                // STANDARD's BIT_VECTOR (16.3), whose
+                                // index subtype is NATURAL, as analysis
+                                // stored the selector's type mark: by its
+                                // row, never by a spelling or a visibility
+                                // probe (gate BD2 K3).
                                 semantic::vhdl::SubtypeIndication
                                     standard_bit_vector_subtype;
                                 standard_bit_vector_subtype.type_mark.spelling
                                     = "std.standard.bit_vector";
-                                // The mark denotes the STANDARD row (16.3), as
-                                // the analysis stores a written one.
-                                {
-                                    semantic::vhdl::Name mark;
-                                    mark.spelling = standard_bit_vector_subtype
-                                                        .type_mark.spelling;
-                                    mark.canonical = mark.spelling;
-                                    mark.standard = support::StandardDeclaration::
-                                        bit_vector;
-                                    mark.analyzed = true;
-                                    standard_bit_vector_subtype.written_type_mark
-                                        = std::move(mark);
-                                }
-                                if (standard_bit_vector) {
-                                    standard_bit_vector_subtype.type_mark.target
-                                        = *standard_bit_vector;
-                                }
+                                semantic::vhdl::set_standard_mark(
+                                    standard_bit_vector_subtype,
+                                    support::StandardDeclaration::bit_vector);
                                 standard_bit_vector_subtype.domain
                                     = semantic::vhdl::ValueDomain::bit2;
                                 const bool exact_bit_vector_identity
                                     = *selector_domain
                                         == frontend::ValueDomain::Bit2
-                                    && has_predefined_standard_context(
-                                        "natural")
-                                    && declarations_are_standard_owned(
-                                        "bit_vector")
-                                    && declarations_are_standard_owned(
-                                        "natural")
-                                    && no_visible_nonstandard_declaration(
-                                        "bit_vector", selector_scope)
-                                    && no_visible_nonstandard_declaration(
-                                        "natural", selector_scope)
                                     && hir_vhdl_same_nominal_array_type(
                                         *selector_subtype,
                                         standard_bit_vector_subtype,
-                                        selector_scope)
-                                    && (!standard_bit_vector
-                                        || !selector_array_type_id.valid()
-                                        || selector_array_type_id
-                                            == *standard_bit_vector)
-                                    && standard_natural_index;
+                                        selector_scope);
                                 const auto segment_bits = [&](const auto id)
                                     -> std::optional<std::string> {
                                     const auto reject = [](
@@ -21185,13 +20904,13 @@ bool Lowerer::lower_hir_statement_unsuspended(
                         };
                         auto type_id = prefix_subtype->type_mark.target;
                         if (!type_id.valid()) {
-                            const auto type_name = std::string_view {
-                                prefix_subtype->type_mark.spelling
-                            };
-                            if (!type_name.empty()) {
-                                type_id = hir_resolver()
-                                              .resolve_vhdl_named_type(type_name, prefix_scope)
-                                              .value_or(semantic::TypeId { });
+                            // The mark as analysis stored it (gate BD2
+                            // K3): a STANDARD row (16.3) has no model type.
+                            if (const auto stored
+                                = hir_resolver().stored_vhdl_type_identity(
+                                    *prefix_subtype, prefix_scope);
+                                stored && stored->type) {
+                                type_id = *stored->type;
                             }
                         }
                         const auto* array_definition

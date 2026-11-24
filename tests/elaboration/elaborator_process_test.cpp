@@ -2177,7 +2177,7 @@ end architecture;
             unknown_wait.design,
             "vhdl:work.unknown_wait(rtl)");
     assert(!rejected_unknown_wait.ok());
-    assert(has_diagnostic(rejected_unknown_wait, "FSIM-ELAB-059"));
+    assert(has_diagnostic(rejected_unknown_wait, "FSIM-VHDL-NAME-001"));
 
     const auto vector_edge_wait = fsim::frontend::parse_text(
         "vector_edge_wait.sv",

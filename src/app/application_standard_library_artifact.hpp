@@ -53,13 +53,6 @@ standard_library_artifact_editions() noexcept;
 [[nodiscard]] std::filesystem::path standard_library_source_tree(
     frontend::VhdlStandard standard);
 
-/// Installs, when no VHDL template provider is installed, the provider that
-/// serves IEEE package declarations (generic package templates expanded by
-/// design-unit package instantiations, attribute declarations named through
-/// use clauses) from the precompiled libraries' source copies of the parsed
-/// unit's edition (gate BD2 E2, IEEE 1076-2019 4.9). Idempotent.
-void ensure_standard_library_template_provider();
-
 /// The directory name of `standard`'s precompiled libraries (vhdl-2008).
 [[nodiscard]] std::string standard_library_edition_directory_name(
     frontend::VhdlStandard standard);

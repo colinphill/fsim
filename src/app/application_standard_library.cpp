@@ -621,7 +621,7 @@ void inject_vhdl_standard_libraries(
                 return;
             }
             checked.standard_sources.push_back(checked_source(
-                std::filesystem::path { "fsim-standard" }
+                std::filesystem::path { "fsim-standard" } / "2019"
                     / std::filesystem::path { package.path },
                 *source, backing_path));
         }
@@ -800,7 +800,8 @@ void inject_vhdl_standard_libraries(
                     + " context cannot be redeclared by a project source");
             return false;
         }
-        const auto path = std::filesystem::path { "fsim-standard" } / "ieee"
+        const auto path = std::filesystem::path { "fsim-standard" }
+            / std::string { frontend::to_string(standard) } / "ieee"
             / (std::string { context } + ".vhdl");
         const auto source_name = fsim::support::path_to_utf8(path);
         auto parsed = frontend::parse(
@@ -994,25 +995,6 @@ bool validate_vhdl_package_dependencies(
     return true;
 }
 
-std::string vhdl_mixed_family_message(
-    const std::string_view first, const std::string_view second)
-{
-    return "VHDL-" + std::string { first } + " and VHDL-"
-        + std::string { second }
-        + " units cannot be mixed: IEEE 1164/numeric_std changed type "
-          "relations between the 1987\u20132002 and 2008\u20132019 package "
-          "families; recompile with standards from one family";
-}
-
-int vhdl_package_family(const std::string_view standard) noexcept
-{
-    if (standard == "1987" || standard == "1993" || standard == "2000"
-        || standard == "2002") {
-        return 1;
-    }
-    return standard == "2008" || standard == "2019" ? 2 : 0;
-}
-
 std::optional<VhdlMixedEnvironmentPlan> plan_vhdl_mixed_environment(
     const std::span<const VhdlObjectEnvironment> objects,
     diagnostic::Engine& diagnostics)
@@ -1027,12 +1009,9 @@ std::optional<VhdlMixedEnvironmentPlan> plan_vhdl_mixed_environment(
             first = object.standard;
             continue;
         }
-        if (vhdl_package_family(object.standard)
-            != vhdl_package_family(first)) {
-            diagnostics.error("FSIM-ART-VHDEP-001",
-                vhdl_mixed_family_message(first, object.standard));
-            return std::nullopt;
-        }
+        // Every edition mixes (owner 11-23): each object keeps its own
+        // edition's compiler packages; types of compiler-served packages
+        // meet through their canonical (newest edition's) identity.
         if (object.standard != first) {
             plan.mixed = true;
         }
@@ -1068,33 +1047,23 @@ std::optional<VhdlMixedEnvironmentPlan> plan_vhdl_mixed_environment(
         }
     }
     plan.newest = newest;
-    std::map<std::string, std::pair<const library::VhdlPackageDependency*,
-        std::string>> chosen;
+    // A compiler package of one edition is the same copy in every object
+    // of that edition (one revision, one source digest).
+    std::map<std::string, const library::VhdlPackageDependency*> chosen;
     for (std::size_t index { }; index < objects.size(); ++index) {
         for (const auto& dependency : objects[index].dependencies) {
-            auto key = support::ascii_lower(dependency.package);
-            const auto found = chosen.find(key);
-            if (found == chosen.end()) {
-                chosen.emplace(key, std::pair { &dependency,
-                    objects[index].standard });
-                plan.winner.emplace(std::move(key), index);
-                continue;
-            }
-            // A package of a standard library artifact is identified by its
-            // artifact's revision, which names its edition: the copies of
-            // the editions of one family differ, and each object's copy was
-            // checked against the one this build provides for its standard
-            // (validate_vhdl_package_dependencies).
             const auto dot = dependency.package.find('.');
             const bool artifact_package_dependency = dot != std::string::npos
                 && artifact_package(
                        support::ascii_lower(dependency.package.substr(0U, dot)),
                        support::ascii_lower(dependency.package.substr(dot + 1U)))
                     != nullptr;
-            if (!artifact_package_dependency
-                && (found->second.first->revision != dependency.revision
-                    || found->second.first->source_digest
-                        != dependency.source_digest)) {
+            const auto [found, inserted] = chosen.try_emplace(
+                objects[index].standard + '\0' + support::ascii_lower(dependency.package),
+                &dependency);
+            if (!inserted && !artifact_package_dependency
+                && (found->second->revision != dependency.revision
+                    || found->second->source_digest != dependency.source_digest)) {
                 diagnostics.error(
                     "FSIM-ART-VHDEP-001",
                     "workspace objects contain incompatible compiler-supplied "
@@ -1102,11 +1071,6 @@ std::optional<VhdlMixedEnvironmentPlan> plan_vhdl_mixed_environment(
                         + "' (different revision or source digest); "
                           "recompile them with this fsim build");
                 return std::nullopt;
-            }
-            if (objects[index].standard > found->second.second) {
-                found->second = std::pair { &dependency,
-                    objects[index].standard };
-                plan.winner[key] = index;
             }
         }
     }

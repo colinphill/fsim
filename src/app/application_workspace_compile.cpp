@@ -56,7 +56,12 @@ namespace {
         const project::SourceSet& sources)
     {
         if (sources.language == project::Language::vhdl) {
-            return unit.language == "vhdl" && unit.standard == sources.standard;
+            // Every edition mixes (owner 11-23): units of this edition and
+            // older ones are the compile's environment. A newer edition's
+            // unit stays only available: a unit never depends on a user unit
+            // of a newer edition (FSIM-FE-VHORDER-011). Four-digit years
+            // order as text.
+            return unit.language == "vhdl" && unit.standard <= sources.standard;
         }
         if (sources.language == project::Language::verilog
             || sources.language == project::Language::system_verilog) {

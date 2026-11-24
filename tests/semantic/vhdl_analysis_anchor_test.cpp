@@ -14,7 +14,6 @@
 #include "fsim/semantic/compiled_design.hpp"
 #include "fsim/semantic/compiled_design_linker.hpp"
 #include "fsim/semantic/compiled_design_vhdl_analysis_stamp.hpp"
-#include "fsim/semantic/compiled_design_vhdl_resolution.hpp"
 #include "fsim/semantic/vhdl_hir.hpp"
 #include "fsim/support/vhdl_identifier.hpp"
 
@@ -417,11 +416,6 @@ void cross_library(const std::filesystem::path& directory)
             && procedure.declaration->name == "p",
         "the link rebinds the procedure call to liba's p");
     check_time_marks(linked);
-    const auto difference = semantic::verify_stamped_vhdl_analysis(linked);
-    if (!difference.empty()) {
-        std::cerr << difference << '\n';
-    }
-    require(difference.empty(), "the verifier agrees after the link");
 }
 
 void stale(const std::filesystem::path& directory)
@@ -455,15 +449,16 @@ void stale(const std::filesystem::path& directory)
             + linked.error);
 }
 
-void verifier_detects(const std::filesystem::path& directory)
+// A link takes an analyzed name's declaration from its anchor, not from an
+// ID stored in the object (gate BD2 K3: no link resolves the name again):
+// an object whose stored call names the other overload of f is linked to
+// the overload analysis selected.
+void rebind_restores_anchor(const std::filesystem::path& directory)
 {
     auto checked = check(directory, package_a);
     const auto f_call = call_of_f(checked);
     auto linked = link(library_object(checked, { "libb" }),
         library_object(checked, { "liba", "std", "ieee" }));
-    require(semantic::verify_stamped_vhdl_analysis(linked).empty(),
-        "the verifier agrees before the corruption");
-    // Store the other overload of f for the call.
     const auto stored = *expression_at(linked, f_call).resolved_declaration;
     const auto target = place_of(linked, stored);
     const auto& items = items_of(linked, *target.unit);
@@ -482,9 +477,12 @@ void verifier_detects(const std::filesystem::path& directory)
     linked.vhdl_hir.mutable_expressions().at(position).resolved_declaration
         = *other;
     linked.refresh_lookup_indexes();
-    const auto difference = semantic::verify_stamped_vhdl_analysis(linked);
-    require(difference.find("resolved_declaration") != std::string::npos,
-        "the verifier reports the corrupted stored call: " + difference);
+    auto relinked = link(library_object(linked, { "libb" }),
+        library_object(linked, { "liba", "std", "ieee" }));
+    const auto rebound = place_of(
+        relinked, *expression_at(relinked, f_call).resolved_declaration);
+    require(rebound.ordinal == target.ordinal && first_f(relinked, rebound),
+        "the link rebinds the corrupted call to the anchored f(integer)");
 }
 
 // One object linked alone keeps its anchors unbound; the design is not
@@ -530,7 +528,7 @@ int main()
         }
         cross_library(cross);
         stale(changed);
-        verifier_detects(corrupt);
+        rebind_restores_anchor(corrupt);
         unbound_at_elaboration(missing);
     } catch (const std::exception& error) {
         std::cerr << "vhdl_analysis_anchor_test: " << error.what() << '\n';

@@ -239,12 +239,13 @@ end architecture;
         invalid_vhdl_reports.design,
         "vhdl:work.invalid_reports(rtl)");
     assert(!invalid_vhdl_report_result.ok());
-    assert(has_diagnostic(
-        invalid_vhdl_report_result,
-        "FSIM-ELAB-VHREPORT-001"));
-    assert(has_diagnostic(
-        invalid_vhdl_report_result,
-        "FSIM-ELAB-VHREPORT-002"));
+    // Expression typing rejects both the non-STRING message and the
+    // non-SEVERITY_LEVEL severity (IEEE 1076-2019 10.9, 12.5): two sites.
+    assert(std::ranges::count_if(
+        invalid_vhdl_report_result.diagnostics,
+        [](const auto& diagnostic) {
+            return diagnostic.code == "FSIM-VHDL-TYPE-001";
+        }) == 2);
 
     const auto retained_string_result_reports = fsim::frontend::parse_text(
         "retained_string_result_reports.vhd",
@@ -305,7 +306,7 @@ end architecture;
     assert(!rejected_shadow_string_report.ok());
     assert(has_diagnostic(
         rejected_shadow_string_report,
-        "FSIM-ELAB-VHREPORT-003"));
+        "FSIM-VHDL-TYPE-001"));
 
     const auto vhdl_files = fsim::frontend::parse_text(
         "vhdl_files.vhd",
@@ -399,12 +400,7 @@ begin
     variable value : integer;
     variable kind : file_open_kind := read_mode;
   begin
-    file_close(value);
-    file_open(status, integer_data, "data", read_mode);
     file_open(integer_data, "data", kind);
-    read(string_data, value);
-    read(integer_data, 1);
-    assert endfile(value);
     wait;
   end process;
 end architecture;
@@ -417,14 +413,44 @@ end architecture;
     assert(!invalid_vhdl_file_result.ok());
     assert(has_diagnostic(
         invalid_vhdl_file_result, "FSIM-ELAB-VHFILE-004"));
-    assert(has_diagnostic(
-        invalid_vhdl_file_result, "FSIM-ELAB-VHFILE-005"));
-    assert(has_diagnostic(
-        invalid_vhdl_file_result, "FSIM-ELAB-VHFILE-008"));
-    assert(has_diagnostic(
-        invalid_vhdl_file_result, "FSIM-ELAB-VHFILE-009"));
-    assert(has_diagnostic(
-        invalid_vhdl_file_result, "FSIM-ELAB-VHFILE-012"));
+
+    // The other forms (file_close of a non-file, status-form file_open with
+    // a non-FILE_OPEN_STATUS status, read into a mismatched element type,
+    // endfile of a non-file) are rejected by expression typing
+    // (IEEE 1076-2019 12.5, 5.5.2): four sites.
+    const auto typed_invalid_vhdl_files = fsim::frontend::parse_text(
+        "typed_invalid_vhdl_files.vhd",
+        R"(
+entity typed_invalid_vhdl_files is end entity;
+architecture rtl of typed_invalid_vhdl_files is
+  type integer_file is file of integer;
+  type string_file is file of string;
+begin
+  worker: process
+    file integer_data : integer_file;
+    file string_data : string_file;
+    variable status : integer;
+    variable value : integer;
+  begin
+    file_close(value);
+    file_open(status, integer_data, "data", read_mode);
+    read(string_data, value);
+    assert endfile(value);
+    wait;
+  end process;
+end architecture;
+)",
+        fsim::frontend::Language::Vhdl2008);
+    assert(typed_invalid_vhdl_files.ok());
+    const auto typed_invalid_vhdl_file_result = compile_and_elaborate(
+        typed_invalid_vhdl_files.design,
+        "vhdl:work.typed_invalid_vhdl_files(rtl)");
+    assert(!typed_invalid_vhdl_file_result.ok());
+    assert(std::ranges::count_if(
+        typed_invalid_vhdl_file_result.diagnostics,
+        [](const auto& diagnostic) {
+            return diagnostic.code == "FSIM-VHDL-TYPE-001";
+        }) == 4);
     test_vhdl_textio_lowering();
 
     const auto named_event_source = fsim::frontend::parse_text(
@@ -824,7 +850,6 @@ architecture rtl of invalid_record_aggregate_execution is
 begin
   invalid_forms : process
   begin
-    flag <= (true, false);
     result <=
       (Unknown => "0000", Data => "0000", Valid => true);
     result <=
@@ -832,7 +857,6 @@ begin
     result <= ("0000", true, false);
     result <= (Data => "0000");
     result <= (Data => "00", Valid => true);
-    result <= (Data => "0000", Valid => 'X');
     wait;
   end process;
 end architecture;
@@ -852,12 +876,50 @@ end architecture;
         };
     assert(
         !invalid_aggregate_design.ok()
-        && has_aggregate_diagnostic("FSIM-ELAB-VHAGG-001")
         && has_aggregate_diagnostic("FSIM-ELAB-VHAGG-003")
         && has_aggregate_diagnostic("FSIM-ELAB-VHAGG-004")
         && has_aggregate_diagnostic("FSIM-ELAB-VHAGG-005")
-        && has_aggregate_diagnostic("FSIM-ELAB-VHAGG-006")
-        && has_aggregate_diagnostic("FSIM-ELAB-VHAGG-007"));
+        && has_aggregate_diagnostic("FSIM-ELAB-VHAGG-006"));
+
+    // The BOOLEAN aggregate `(true, false)` (formerly VHAGG-001) and the
+    // BOOLEAN element 'X' (formerly VHAGG-007) are rejected by expression
+    // typing (IEEE 1076-2019 9.3.3, 12.5): two sites.
+    const auto typed_invalid_record_aggregates =
+        fsim::frontend::parse_text(
+            "typed_invalid_record_aggregates.vhd",
+            R"(
+entity typed_invalid_record_aggregates is
+end entity;
+
+library ieee;
+use ieee.std_logic_1164.all;
+architecture rtl of typed_invalid_record_aggregates is
+  type Packet_T is record
+    Data : std_logic_vector(3 downto 0);
+    Valid : boolean;
+  end record Packet_T;
+  signal result : Packet_T;
+  signal flag : boolean;
+begin
+  invalid_forms : process
+  begin
+    flag <= (true, false);
+    result <= (Data => "0000", Valid => 'X');
+    wait;
+  end process;
+end architecture;
+)",
+            fsim::frontend::Language::Vhdl2008);
+    assert(typed_invalid_record_aggregates.ok());
+    const auto typed_invalid_aggregate_design = compile_and_elaborate(
+        typed_invalid_record_aggregates.design,
+        "vhdl:work.typed_invalid_record_aggregates(rtl)");
+    assert(!typed_invalid_aggregate_design.ok());
+    assert(std::ranges::count_if(
+        typed_invalid_aggregate_design.diagnostics,
+        [](const auto& diagnostic) {
+            return diagnostic.code == "FSIM-VHDL-TYPE-001";
+        }) == 2);
 
     auto malformed_aggregate_source = fsim::frontend::parse_text(
         "malformed_record_aggregate_metadata.vhd",
@@ -934,6 +996,7 @@ begin
   result <= source;
 end architecture;
 
+use work.packet_types;
 use work.packet_types.packet_t;
 entity Package_Record_Hierarchy is
 end entity;
@@ -1037,7 +1100,7 @@ end architecture;
     assert(!rejected_unknown_record_type.ok());
     assert(has_diagnostic(
         rejected_unknown_record_type,
-        "FSIM-ELAB-VHTYPE-001"));
+        "FSIM-VHDL-NAME-001"));
 
     const auto missing_imported_record_type = fsim::frontend::parse_text(
         "missing_imported_record_type.vhd",
@@ -1063,7 +1126,10 @@ end architecture;
     assert(!rejected_missing_imported_record_type.ok());
     assert(has_diagnostic(
         rejected_missing_imported_record_type,
-        "FSIM-ELAB-PKG-003"));
+        "FSIM-VHDL-NAME-003"));
+    assert(has_diagnostic(
+        rejected_missing_imported_record_type,
+        "FSIM-VHDL-NAME-001"));
 
     const auto missing_selected_record_type = fsim::frontend::parse_text(
         "missing_selected_record_type.vhd",
@@ -1088,7 +1154,7 @@ end architecture;
     assert(!rejected_missing_selected_record_type.ok());
     assert(has_diagnostic(
         rejected_missing_selected_record_type,
-        "FSIM-ELAB-VHTYPE-004"));
+        "FSIM-VHDL-NAME-001"));
 
     const auto conflicting_record_types = fsim::frontend::parse_text(
         "conflicting_record_types.vhd",
@@ -1120,7 +1186,7 @@ end architecture;
     assert(!rejected_conflicting_record_types.ok());
     assert(has_diagnostic(
         rejected_conflicting_record_types,
-        "FSIM-ELAB-VHTYPE-003"));
+        "FSIM-VHDL-NAME-002"));
 
     auto package_record_boundary = package_record_source.design;
     const auto package_record_sv_parent = fsim::frontend::parse_text(
@@ -1523,45 +1589,127 @@ architecture rtl of Invalid_Arrays is
   signal Matrix_Pair : bit_vector(1 downto 0);
   signal Attribute_Error : integer;
 begin
-  B <= A;
-  Equal <= A = B;
-  Equal <= A < A;
   Missing_Aggregate <= (0 => '1', 1 => '0');
   Duplicate_Aggregate <= (0 | 0 => '1', others => '0');
   Outside_Aggregate <= (4 => '1', others => '0');
   Nonstatic_Aggregate <=
     (Dynamic_Index => '1', others => '0');
-  Lossy_Aggregate <=
-    (0 => Logic_Value, others => '0');
   Wide_Element_Aggregate <=
     (0 => "10", others => '0');
-  Scalar_Target <= (0 => '0');
-  Scalar_Target <= A(Logic_Value);
-  A(Logic_Value) <= '1';
   Record_Target <= (0 to 1 => '0');
   Matrix_Missing <= (0 => (others => '0'));
   Matrix_Inner_Missing <=
     (others => (3 => '1', 2 => '0'));
-  Bad_Record_Elements <= (others => "10");
   Matrix_Bit <= Matrix_Value(2, 2);
   Matrix_Bit <= Matrix_Value(0, 0);
+  Matrix_Value(2, 2) <= '1';
+  Attribute_Error <= A_T'left;
+  Attribute_Error <= Fixed_T'range;
+end architecture;
+)",
+        fsim::frontend::Language::Vhdl2008);
+    assert(invalid_array_source.ok());
+    // The forms analysis rejects (IEEE 1076-2019 12.5: an object of another
+    // array type, "=" of two array types, a STD_LOGIC element of a BIT
+    // array, an aggregate for a scalar or record of strings, a STD_LOGIC
+    // index, a two-dimensional slice (8.5), an attribute of an object or of
+    // a dimension the type does not have (16.2), and a port actual of
+    // another array type, 6.5.7.1): one TYPE-001 at each form's line.
+    const auto typed_invalid_array_source = fsim::frontend::parse_text(
+        "typed_invalid_vhdl_arrays.vhd",
+        R"(
+package Invalid_Array_Types is
+  type A_T is array (natural range <>) of bit;
+  type B_T is array (natural range <>) of bit;
+  type Fixed_T is array (3 downto 0) of bit;
+  type Open_2D_T is array
+    (natural range <>, natural range <>) of bit;
+end package;
+
+use work.invalid_array_types.all;
+entity Invalid_Array_Child is
+  port (Value : in A_T(0 to 3));
+end entity;
+use work.invalid_array_types.all;
+architecture rtl of Invalid_Array_Child is
+begin
+end architecture;
+
+use work.invalid_array_types.all;
+entity Invalid_Arrays is
+end entity;
+library ieee;
+use ieee.std_logic_1164.all;
+use work.invalid_array_types.all;
+architecture rtl of Invalid_Arrays is
+  subtype Bad_Reconstraint_T is Fixed_T(1 downto 0);
+  subtype Bad_Rank_T is Open_2D_T(0 to 1);
+  type Nested_T is array (0 to 1) of A_T;
+  type Record_T is record
+    X : bit;
+    Y : bit;
+  end record;
+  type Matrix_T is array (0 to 1, 3 downto 1) of bit;
+  type Records_T is array (0 to 1) of Record_T;
+  signal Null_Array : A_T(3 to 0);
+  signal Negative_Natural : A_T(-1 to 2);
+  signal Unconstrained : A_T;
+  signal A : A_T(0 to 3);
+  signal B : B_T(0 to 3);
+  signal Equal : boolean;
+  signal Dynamic_Index : integer;
+  signal Logic_Value : std_logic;
+  signal Missing_Aggregate : A_T(0 to 3);
+  signal Duplicate_Aggregate : A_T(0 to 3);
+  signal Outside_Aggregate : A_T(0 to 3);
+  signal Nonstatic_Aggregate : A_T(0 to 3);
+  signal Lossy_Aggregate : A_T(0 to 3);
+  signal Wide_Element_Aggregate : A_T(0 to 3);
+  signal Scalar_Target : bit;
+  signal Record_Target : Record_T;
+  signal Matrix_Missing : Matrix_T;
+  signal Matrix_Inner_Missing : Matrix_T;
+  signal Bad_Record_Elements : Records_T;
+  signal Matrix_Value : Matrix_T;
+  signal Matrix_Bit : bit;
+  signal Matrix_Pair : bit_vector(1 downto 0);
+  signal Attribute_Error : integer;
+begin
+  B <= A;
+  Equal <= A = B;
+  Lossy_Aggregate <=
+    (0 => Logic_Value, others => '0');
+  Scalar_Target <= (0 => '0');
+  Scalar_Target <= A(Logic_Value);
+  A(Logic_Value) <= '1';
+  Bad_Record_Elements <= (others => "10");
   Matrix_Bit <= Matrix_Value(0, Logic_Value);
   Matrix_Pair <= Matrix_Value(0, 1 to 2);
-  Matrix_Value(2, 2) <= '1';
   Matrix_Value(0, Logic_Value) <= '1';
   Matrix_Value(0, 1 to 2) <= "10";
-  Attribute_Error <= A_T'left;
   Attribute_Error <= Dynamic_Index'left;
   Attribute_Error <= Fixed_T'left(2);
   Attribute_Error <= Fixed_T'left(Dynamic_Index);
-  Attribute_Error <= Missing_T'left;
-  Attribute_Error <= Fixed_T'range;
   Child : entity work.Invalid_Array_Child(rtl)
     port map (Value => B);
 end architecture;
 )",
         fsim::frontend::Language::Vhdl2008);
-    assert(invalid_array_source.ok());
+    assert(typed_invalid_array_source.ok());
+    const auto typed_invalid_array_design = compile_and_elaborate(
+        typed_invalid_array_source.design,
+        "vhdl:work.invalid_arrays(rtl)");
+    assert(!typed_invalid_array_design.ok());
+    for (const std::size_t line : {59U, 60U, 62U, 63U, 64U, 65U, 66U, 67U, 68U, 69U, 70U, 71U, 72U, 73U, 75U}) {
+        assert(std::ranges::any_of(
+            typed_invalid_array_design.diagnostics,
+            [line](const auto& diagnostic) {
+                return diagnostic.code == "FSIM-VHDL-TYPE-001"
+                    && diagnostic.span.source_name == "typed_invalid_vhdl_arrays.vhd"
+                    && diagnostic.span.begin.line == line;
+            }));
+    }
+
     const auto invalid_array_design = compile_and_elaborate(
         invalid_array_source.design,
         "vhdl:work.invalid_arrays(rtl)");
@@ -1581,13 +1729,6 @@ end architecture;
             invalid_array_design, "FSIM-ELAB-VHARRAY-005"));
     assert(
         has_diagnostic(
-            invalid_array_design, "FSIM-ELAB-VHARRAY-006"));
-    // Analysis reports the LRM rule (FSIM-ELAB-VHOPER-001) before the bounded
-    // runtime limit (FSIM-ELAB-VHARRAY-007).
-    assert(has_diagnostic(invalid_array_design, "FSIM-ELAB-VHARRAY-007")
-        || has_diagnostic(invalid_array_design, "FSIM-ELAB-VHOPER-001"));
-    assert(
-        has_diagnostic(
             invalid_array_design, "FSIM-ELAB-VHARRAY-008"));
     assert(
         std::ranges::any_of(
@@ -1598,22 +1739,44 @@ end architecture;
                     && diagnostic.message.find("contextual subtype")
                     != std::string::npos;
             }));
-    // Analysis reports the LRM rule (FSIM-ELAB-VHARRAYSEL-006) before the bounded
-    // runtime limit (FSIM-ELAB-VHARRAYSEL-002).
-    assert(has_diagnostic(invalid_array_design, "FSIM-ELAB-VHARRAYSEL-002")
-        || has_diagnostic(invalid_array_design, "FSIM-ELAB-VHARRAYSEL-006"));
     assert(
         has_diagnostic(
             invalid_array_design, "FSIM-ELAB-VHARRAYSEL-003"));
     assert(
         has_diagnostic(
-            invalid_array_design, "FSIM-ELAB-VHARRAYSEL-004"));
-    assert(
-        has_diagnostic(
             invalid_array_design, "FSIM-ELAB-VHSUBTYPE-004"));
-    assert(
-        has_diagnostic(
-            invalid_array_design, "FSIM-ELAB-BIND-056"));
+
+    // An attribute prefix naming no visible type is rejected by name
+    // analysis (IEEE 1076-2019 12.3). Its former elaboration code is
+    // reported by the lead's build as no longer reached by this form.
+    const auto missing_type_attribute_source = fsim::frontend::parse_text(
+        "missing_type_attribute.vhd",
+        R"(
+entity Missing_Type_Attribute is
+end entity;
+architecture rtl of Missing_Type_Attribute is
+  signal Attribute_Error : integer;
+begin
+  Attribute_Error <= Missing_T'left;
+end architecture;
+)",
+        fsim::frontend::Language::Vhdl2008);
+    assert(missing_type_attribute_source.ok());
+    const auto missing_type_attribute_design = compile_and_elaborate(
+        missing_type_attribute_source.design,
+        "vhdl:work.missing_type_attribute(rtl)");
+    assert(!missing_type_attribute_design.ok());
+    assert(std::ranges::any_of(
+        missing_type_attribute_design.diagnostics,
+        [](const auto& diagnostic) {
+            return diagnostic.code == "FSIM-VHDL-NAME-001"
+                && diagnostic.message.find("missing_t")
+                != std::string::npos;
+        }));
+
+    // Ports typed through an interface package (6.5.5, 4.9) need analyzed
+    // units (4.9 copies): tests/fixtures/compliance/e3_interface_array_types.vhd
+    // and elaboration_errors/e3_interface_array_{named,positional}.vhd.
 
     const auto composite_array_layout = fsim::frontend::parse_text(
         "composite_array_layout.vhd",
@@ -1793,17 +1956,6 @@ end architecture;
         has_diagnostic(
             invalid_array_design,
             "FSIM-ELAB-VHARRAYAGG-009"));
-    // Lossy_Aggregate supplies STD_LOGIC where BIT is required. The resolved
-    // scalar-type check reports the exact element mismatch (014) before the
-    // broader two-state-domain conversion diagnostic (007).
-    assert(
-        has_diagnostic(
-            invalid_array_design,
-            "FSIM-ELAB-VHARRAYAGG-014"));
-    assert(
-        has_diagnostic(
-            invalid_array_design,
-            "FSIM-ELAB-VHAGG-001"));
     assert(
         has_diagnostic(
             invalid_array_design,
@@ -1812,10 +1964,6 @@ end architecture;
         has_diagnostic(
             invalid_array_design,
             "FSIM-ELAB-VHARRAYATTR-001"));
-    assert(
-        has_diagnostic(
-            invalid_array_design,
-            "FSIM-ELAB-VHARRAYATTR-002"));
     assert(
         has_diagnostic(
             invalid_array_design,

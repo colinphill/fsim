@@ -76,6 +76,7 @@ namespace detail {
         site);
     std::abort();
 }
+
 } // namespace detail
 
 /// The record with `id` in a DENSE table (record `n` has id `n`): the
@@ -478,6 +479,9 @@ enum class DeclarationKind : std::uint8_t {
     group,
     // Appended to preserve the durable values of existing declaration kinds.
     mode_view,
+    // A VHDL package declaration or body that is a declarative item (IEEE
+    // 1076-2019 4.7, 4.8).
+    package,
 };
 
 struct TypeReference {

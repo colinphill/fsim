@@ -64,7 +64,7 @@ end architecture;
   assert(!wrong_index_design.ok());
   assert(std::ranges::any_of(wrong_index_design.diagnostics,
       [](const auto& diagnostic) {
-        return diagnostic.code == "FSIM-ELAB-VHARRAYSEL-006";
+        return diagnostic.code == "FSIM-VHDL-TYPE-001";
       }));
 
   const auto source = fsim::frontend::parse_text(
@@ -252,7 +252,19 @@ architecture Rtl of Bad_Direction is
 begin
   Result <= Value(Left_Bound downto Right_Bound);
 end architecture;
+)",
+      fsim::frontend::Language::Vhdl2008);
+  assert(invalid.ok());
+  const auto bad_direction = compile_and_elaborate(
+      invalid.design, "vhdl:work.bad_direction(rtl)");
+  assert(!bad_direction.ok());
+  assert(has_diagnostic(bad_direction, "FSIM-ELAB-VHSLICE-001"));
 
+  // The bound of the wrong type is rejected by expression analysis
+  // (IEEE 1076-2019 12.5), so it lives in its own design.
+  const auto invalid_bound = fsim::frontend::parse_text(
+      "invalid_dynamic_slice_bound.vhd",
+      R"(
 library ieee;
 use ieee.std_logic_1164.all;
 
@@ -266,15 +278,11 @@ begin
 end architecture;
 )",
       fsim::frontend::Language::Vhdl2008);
-  assert(invalid.ok());
-  const auto bad_direction = compile_and_elaborate(
-      invalid.design, "vhdl:work.bad_direction(rtl)");
-  assert(!bad_direction.ok());
-  assert(has_diagnostic(bad_direction, "FSIM-ELAB-VHSLICE-001"));
+  assert(invalid_bound.ok());
   const auto bad_bound = compile_and_elaborate(
-      invalid.design, "vhdl:work.bad_bound(rtl)");
+      invalid_bound.design, "vhdl:work.bad_bound(rtl)");
   assert(!bad_bound.ok());
-  assert(has_diagnostic(bad_bound, "FSIM-ELAB-VHSLICE-002"));
+  assert(has_diagnostic(bad_bound, "FSIM-VHDL-TYPE-001"));
 
   const auto malformed = fsim::frontend::parse_text(
       "malformed_dynamic_slice.vhd",

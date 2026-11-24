@@ -19,6 +19,7 @@
 #include "fsim/semantic/compiled_design_vhdl_analysis.hpp"
 #include "fsim/semantic/vhdl_hir.hpp"
 #include "fsim/support/symbol.hpp"
+#include "fsim/support/vhdl_reflection_declarations.hpp"
 #include "fsim/support/vhdl_standard_declaration.hpp"
 
 #include <cstdint>
@@ -104,6 +105,17 @@ struct UseClause {
 };
 
 /// A declarative region (12.1) as a symbol table.
+/// A block configuration of a configuration declaration whose configured
+/// block analysis found (3.4.2): the text it spans, the region of the block
+/// it configures, and the block configuration it is nested in (an index
+/// into its unit's list), whose text encloses it.
+struct ConfiguredBlock {
+    TextPoint begin;
+    TextPoint end;
+    ScopeId block;
+    std::optional<std::uint32_t> parent;
+};
+
 struct Region {
     ScopeId scope;
     /// The region immediately enclosing this one (12.1): the parent scope;
@@ -155,6 +167,23 @@ struct StandardEntry {
     }
 };
 
+/// An entity of the compiler-served STD.REFLECTION (2019 16.12) a
+/// designator names: one of its declarations (`member`), or an operation
+/// the type `member` implicitly declares (`implicit`; 5.2.6, 5.3.2.4,
+/// 5.4.3). `type` is the type whose use clause (`use STD.REFLECTION.T;`,
+/// 12.4) also makes the entity visible: the declaring type of an implicit
+/// operation, a literal's enumeration type; none for another declaration.
+struct ServedEntry {
+    support::VhdlReflectionMember member { support::VhdlReflectionMember::none };
+    bool implicit { };
+    support::VhdlReflectionMember type { support::VhdlReflectionMember::none };
+    /// 12.3: implicit operations and enumeration literals are overloadable.
+    [[nodiscard]] bool overloadable() const noexcept
+    {
+        return implicit || support::vhdl_reflection_declaration(member).overloadable;
+    }
+};
+
 /// Every declarative region of a design (regions.cpp). Built once, eagerly,
 /// from vhdl_hir declarations, Model scopes and Unit::context; read-only
 /// afterwards.
@@ -166,13 +195,18 @@ public:
     Regions(const Regions&) = delete;
     Regions& operator=(const Regions&) = delete;
 
-    /// The declarations (designator symbol, overloadable) of the package
-    /// `name` of library `library` that the compiler serves for the unit
-    /// `from` (STD.REFLECTION in VHDL-2019, when the design has no unit of
-    /// it), or nullptr.
-    [[nodiscard]] const std::vector<std::pair<support::SymbolId, bool>>*
-    served_members(support::SymbolId library, support::SymbolId name,
+    /// Whether the package `name` of library `library` is compiler-served
+    /// for the unit `from` (STD.REFLECTION in VHDL-2019, when the design
+    /// has no unit of it; 16.12).
+    [[nodiscard]] bool served_package(support::SymbolId library, support::SymbolId name,
         const vhdl::Unit& from) const;
+    /// The entities named `designator` of the compiler-served package
+    /// `name` of library `library` for the unit `from` (O(1)): its
+    /// declaration of that designator, and the types of it that implicitly
+    /// declare an operation of that designator (12.4); empty when the
+    /// package is not served for `from` or declares none.
+    [[nodiscard]] std::span<const ServedEntry> served_declarations(support::SymbolId library,
+        support::SymbolId name, support::SymbolId designator, const vhdl::Unit& from) const;
 
     /// Whether `library` holds the primary unit `name` that the design has
     /// no HIR of (VhdlAvailablePrimary).
@@ -184,6 +218,55 @@ public:
     /// denote the primary's declarations, so they are resolved when linked.
     [[nodiscard]] bool primary_missing(UnitId unit) const;
 
+    /// Whether `scope` belongs to a 4.9 copy region (the design's persisted
+    /// copy index, CompiledDesign::vhdl_copy_region): its names and
+    /// expressions keep the template's analysis results and are not
+    /// analyzed again.
+    [[nodiscard]] bool instance_copy(ScopeId scope) const noexcept;
+    /// The package body unit of the package unit `package` (12.1 d).
+    [[nodiscard]] std::optional<UnitId> package_body(UnitId package) const noexcept;
+    /// 3.4.2, 12.3: records that the block configuration spanning [begin,
+    /// end) of configuration declaration `configuration` configures the
+    /// block whose region is `block`. Registered in source order as the
+    /// block specifications are resolved (outer before inner); a block
+    /// configuration registered already is kept.
+    void configure_block(UnitId configuration, const TextPoint& begin,
+        const TextPoint& end, ScopeId block);
+    /// The innermost registered block configuration of `configuration`
+    /// whose text contains `at`, or nullptr (O(log n) plus its nesting).
+    [[nodiscard]] const ConfiguredBlock* configured_block(
+        UnitId configuration, const TextPoint& at) const noexcept;
+    /// The block configuration `block` (of `configuration`) is nested in,
+    /// or nullptr.
+    [[nodiscard]] const ConfiguredBlock* configured_parent(
+        UnitId configuration, const ConfiguredBlock& block) const noexcept;
+    /// The architecture body named `name` (a simple name's symbol) of the
+    /// entity unit `entity` (13.1; the block specification of a block
+    /// configuration, 3.4.2), or none.
+    [[nodiscard]] std::optional<UnitId> architecture(
+        UnitId entity, support::SymbolId name) const noexcept;
+    /// The package body of a package declaration that is a declarative
+    /// item (4.7, 4.8), or none.
+    [[nodiscard]] std::optional<DeclarationId> local_package_body(
+        DeclarationId package) const noexcept;
+    /// Whether `scope` is the region of a generic package declaration that
+    /// is a declarative item (an uninstantiated package, 4.9) or its body.
+    [[nodiscard]] bool generic_local_package(ScopeId scope) const noexcept;
+    /// Whether the region `outer` is `inner` or encloses it, by the chain
+    /// of enclosing regions (12.1: a secondary unit's region extends its
+    /// primary unit's).
+    [[nodiscard]] bool encloses(ScopeId outer, ScopeId inner) const noexcept;
+    /// The protected type declaration a protected type body completes
+    /// (5.6.3: the declaration of its designator in the body's region or a
+    /// region it extends, 12.1), by the body's declaration; none when no
+    /// such declaration is visible.
+    [[nodiscard]] std::optional<DeclarationId> protected_type_of_body(
+        DeclarationId body) const noexcept;
+    /// Every package declaration that is a declarative item and has a
+    /// body: package declaration id -> its package body declaration.
+    [[nodiscard]] const std::unordered_map<std::uint32_t, DeclarationId>&
+    local_package_bodies() const noexcept;
+
     /// The region of `scope`, or nullptr when the scope is not VHDL.
     [[nodiscard]] const Region* find(ScopeId scope) const noexcept;
     /// The design unit whose text `scope` belongs to, or nullptr.
@@ -191,9 +274,11 @@ public:
     /// The library logical name of `unit` (WORK denotes it, 13.2).
     [[nodiscard]] support::SymbolId library_of(const vhdl::Unit& unit) const noexcept;
     /// The primary units of library `library` named `name` (13.1): entity,
-    /// package, configuration, context, package instance declarations.
+    /// package, configuration, context, package instance declarations; of the
+    /// compiler-served units only those of `from`'s edition when the design
+    /// holds several editions' (owner 11-23).
     [[nodiscard]] std::span<const UnitId> primary_units(
-        support::SymbolId library, support::SymbolId name) const;
+        support::SymbolId library, support::SymbolId name, const vhdl::Unit* from) const;
     /// The scope a primary unit's declarations are declared in.
     [[nodiscard]] std::optional<ScopeId> unit_scope(UnitId unit) const noexcept;
     /// The innermost scope of `unit` whose text contains `span` (a
@@ -259,13 +344,21 @@ struct Resolution {
     bool standard_package { };
     /// found: the name denotes entities of Region::undeclared.
     bool undeclared { };
-    /// ... of a compiler-projected package's region (BD2).
-    bool undeclared_projected { };
-    /// found: the name denotes a primary unit the design has no HIR of.
+    /// found: the name denotes a primary unit the design has no HIR of
+    /// (another VHDL edition's unit, 13.1): `available_library`.`available_name`.
     bool available_unit { };
+    support::SymbolId available_library;
+    support::SymbolId available_name;
     /// found: the name denotes this compiler-served package of STD (when
-    /// valid; Regions::served_members).
+    /// valid; Regions::served_declarations).
     support::SymbolId served_package;
+    /// found: declarations of the compiler-served STD.REFLECTION the name
+    /// denotes (no vhdl::Declaration exists for them; 2019 16.12), and
+    /// its types whose implicitly declared operations have the designator
+    /// (overloadable); `served_unit` is the package's simple name.
+    std::vector<support::VhdlReflectionMember> served;
+    std::vector<support::VhdlReflectionMember> served_implicit;
+    support::SymbolId served_unit;
     /// found: type declarations whose implicitly declared operations have
     /// the designator (Region::implicit); overloadable.
     std::vector<DeclarationId> implicit;
@@ -285,7 +378,7 @@ struct Denotation {
         /// Regions::standard_declarations.
         standard_package,
         /// A compiler-served package of STD other than STANDARD (`served`):
-        /// its declarations are Regions::served_members.
+        /// its declarations are Regions::served_declarations.
         served_package,
         /// A named construct enclosing the name (process, block, generate,
         /// subprogram, loop label) or a package instance / generic package:
@@ -339,6 +432,32 @@ public:
     /// next selection of a selected name.
     [[nodiscard]] Denotation denote(const Resolution& resolution) const;
 
+    /// What the uninstantiated package name of a package instantiation or
+    /// interface package `declaration` denotes (4.9, 6.5.5).
+    [[nodiscard]] Denotation instance_template(
+        const vhdl::Declaration& declaration) const
+    {
+        return template_of(declaration);
+    }
+
+    /// What the simple or expanded name `name`, written at `at` in `scope`,
+    /// denotes by visibility and selection (8.3, 12.3, 12.4).
+    [[nodiscard]] Denotation denote_name(const vhdl::Name& name, ScopeId scope,
+        const TextPoint& at) const;
+
+    /// The region of an uninstantiated package a denotation names (4.9):
+    /// a primary package unit's scope, or the nested region of a package
+    /// declaration that is a declarative item (4.7), held by the unit that
+    /// owns that region. None for anything else.
+    struct TemplateRegion {
+        UnitId unit;
+        ScopeId scope;
+        /// The package declaration of a declarative-item template.
+        std::optional<DeclarationId> declaration;
+    };
+    [[nodiscard]] std::optional<TemplateRegion> template_region(
+        const Denotation& denotation) const;
+
 private:
     /// What an interface package `declaration` (6.5.5, no region of its
     /// own) denotes: the region of its generic package template.
@@ -371,11 +490,44 @@ enum class NameRole : std::uint8_t {
     /// 6.5.7.2); only a type or subtype found by visibility is stored,
     /// without an error when nothing is found.
     binding_type_actual,
+    /// A choice of an aggregate written as a simple name (9.3.3): an
+    /// element simple name of a record aggregate (selected by the
+    /// aggregate's type, which typing decides) or a name of an array
+    /// aggregate's choice (a constant, literal or discrete subtype, 12.3).
+    /// Resolved by visibility without an error; only a result found is
+    /// stored.
+    aggregate_choice,
+    /// The mode view name of a view-based interface (IEEE 1076-2019
+    /// 6.5.2): a mode view declaration visible at the interface (12.3,
+    /// 12.4). Resolved by visibility without the visibility errors; a name
+    /// that is not visible, is ambiguous or denotes no mode view is
+    /// FSIM-VHDL-SEM-109, reported from that resolution (the interface is
+    /// NameSite::declaration). Only a mode view found is stored.
+    mode_view,
     /// The component name of a configuration specification (7.3.1): a
     /// component visible where the specification is written, which is the
     /// innermost region containing it (the HIR lists block specifications
     /// at the unit).
     specification_component,
+    /// The block specification of a block configuration of a configuration
+    /// declaration (3.4.2): an architecture of the entity the enclosing
+    /// item configures (3.4.1, 3.4.3), or the label of a block or generate
+    /// statement of the enclosing block (NameSite::within). Another unit's
+    /// region: nothing is stored on the name; the region is given back
+    /// through NameSite::region.
+    block_specification,
+    /// The component name of a component configuration of a configuration
+    /// declaration (3.4.3, 7.3.1): a component declaration visible at the
+    /// end of the declarative part of the configured block, whose region is
+    /// NameSite::scope.
+    configuration_component,
+    /// The implied name GUARD of a guarded assignment (11.6; the HIR keeps
+    /// it as the statement's guard): resolved by visibility at the
+    /// statement without an error; only a signal found is stored (a
+    /// guarded block's implicit GUARD, 11.2, or an explicitly declared
+    /// signal GUARD). Nothing stored: no GUARD signal is visible, which
+    /// elaboration reports (FSIM-ELAB-VHDLGUARD-001).
+    implicit_guard,
 };
 
 /// One visibility-resolved name and the site it is resolved at (a Name
@@ -386,6 +538,35 @@ struct NameSite {
     NameRole role { NameRole::ordinary };
     /// The instantiation whose target `name` is (unit_reference only).
     vhdl::Instance* instance { };
+    /// The subtype indication whose written type mark `name` is.
+    vhdl::SubtypeIndication* indication { };
+    /// The declaration whose own subtype indication `indication` is (not a
+    /// part of it, nor a profile's or a type definition's indication); the
+    /// view-based interface whose mode view name `name` is (mode_view).
+    std::optional<DeclarationId> declaration;
+    /// The generic map of the package instantiation whose uninstantiated
+    /// package `name` is (4.9): its formal designators are bound in that
+    /// package's generic clause once `name` resolves.
+    std::vector<vhdl::Association>* generic_map { };
+    /// The binding indication whose entity aspect `name` is (unit_reference
+    /// only): its named formals are bound to the entity's formal generics
+    /// and ports once `name` resolves (12.3 m, n).
+    vhdl::BindingIndication* binding { };
+    /// Set by the resolution: the region the name denotes for the walk (a
+    /// block_specification's block; the entity scope of a binding's entity
+    /// aspect).
+    std::optional<ScopeId>* region { };
+    /// block_specification: the region of the enclosing block, or of the
+    /// entity whose architecture is named; none for the outermost block
+    /// configuration of a configuration declaration (its entity's).
+    std::optional<ScopeId> within;
+    /// block_specification: the text of its block configuration, registered
+    /// with the block it configures (Regions::configure_block, 3.4.2).
+    SourceSpanId configured_text;
+    /// A name in the actual part of a binding indication's association: the
+    /// component region whose local generics and ports are visible by
+    /// selection there (12.3 k, l), hiding any directly visible homograph.
+    std::optional<ScopeId> locals;
 };
 
 /// Every visibility-resolved Name of `unit` (walk.cpp): its expressions
@@ -399,12 +580,32 @@ struct NameSite {
 void visit_names(vhdl::Hir& hir, const vhdl::Unit& unit,
     const std::function<void(const NameSite&)>& visit);
 
+/// IEEE 1076-2019 16.2.2, 16.2.3 (object_subtype.cpp): every subtype
+/// indication of `unit` whose analyzed written type mark denotes an object
+/// (or a record element of one, 8.3) becomes that object's subtype, an
+/// index range the object's subtype leaves open constrained by the
+/// object's own range (O'LEFT(d), O'RIGHT(d)), keeping its subtype
+/// attribute; its written mark becomes the object's. Run after name
+/// analysis, before typing.
+void complete_vhdl_object_subtypes(CompiledDesign& design, UnitId unit);
+
+/// Every visibility-resolved Name of the declaration `id` and its profile
+/// (a package instantiation: its uninstantiated package name and generic
+/// map actuals, 4.9).
+void visit_declaration_names(vhdl::Hir& hir, DeclarationId id,
+    const std::function<void(const NameSite&)>& visit);
+
 /// As above, also setting Statement::loop_target of every exit and next
 /// statement of `unit` (10.11, 10.12); the statements whose label names no
-/// enclosing loop are appended to `unresolved_loop_controls`.
+/// enclosing loop are appended to `unresolved_loop_controls`. After the
+/// actuals of a configuration specification's binding indication are
+/// resolved, `move_scope` (when given) is called with each actual that is
+/// a simple name of a local of the component and the component's region,
+/// the region it is read in (7.3.2.2, 12.3 k, l).
 void visit_names(vhdl::Hir& hir, const vhdl::Unit& unit,
     const std::function<void(const NameSite&)>& visit,
-    std::vector<StatementId>& unresolved_loop_controls);
+    std::vector<StatementId>& unresolved_loop_controls,
+    const std::function<void(ExpressionId, ScopeId)>* move_scope = nullptr);
 
 /// The simple names of a selected name's text (`a.b.c`, `P."+"`,
 /// `\ext.id\.x`), each interned with support::vhdl_symbol; empty for a

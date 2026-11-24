@@ -422,14 +422,60 @@ bool load_required_mapped_libraries(
         }
     }
 
+    // A VHDL secondary unit depends on its primary unit in its own library
+    // (IEEE 1076-2019 13.5): when the compile does not hold that primary
+    // unit, a mapped library of the secondary unit is required.
+    const auto unit_library = [](const frontend::DesignUnit& unit) {
+        return unit.library.empty() ? std::string { "work" } : unit.library;
+    };
+    const auto identifier = [](const std::string_view name, const bool extended) {
+        // The symbol's in-process index: a lookup key only.
+        return support::vhdl_symbol(
+            support::encode_vhdl_identifier(name, extended)).index();
+    };
+    std::set<std::pair<std::string, std::uint32_t>> local_primaries;
+    for (const auto& unit : checked.parsed.units) {
+        if (unit.kind == frontend::UnitKind::VhdlEntity
+            || (unit.kind == frontend::UnitKind::VhdlPackage
+                && unit.primary_name.empty())) {
+            local_primaries.emplace(unit_library(unit),
+                identifier(unit.name, unit.vhdl_extended_name));
+        }
+    }
+    for (const auto& unit : checked.parsed.units) {
+        std::optional<std::uint32_t> primary;
+        if (unit.kind == frontend::UnitKind::VhdlArchitecture
+            || unit.kind == frontend::UnitKind::VhdlConfiguration) {
+            primary = identifier(
+                unit.primary_name, unit.vhdl_extended_primary_name);
+        } else if (unit.kind == frontend::UnitKind::VhdlPackage
+            && !unit.primary_name.empty()) {
+            primary = identifier(unit.name, unit.vhdl_extended_name);
+        }
+        if (!primary) {
+            continue;
+        }
+        auto library_name = unit_library(unit);
+        if (mappings.contains(library_name)
+            && !local_primaries.contains({ library_name, *primary })) {
+            required.insert(std::move(library_name));
+        }
+    }
+
     enum class State { loading,
         loaded };
     std::map<std::string, State> states;
     std::set<std::string> mapped_udp_keys;
     std::set<std::string> mapped_unit_keys;
-    std::vector<library::VhdlPackageDependency> vhdl_dependency_identity;
-    std::optional<semantic::CompiledDesign> vhdl_dependency_bundle;
-    std::optional<std::string> vhdl_dependency_bundle_bytes;
+    // The compiler packages the mapped libraries carry, one set per edition
+    // (every edition mixes, owner 11-23): the libraries of one edition carry
+    // the same set.
+    struct VhdlDependencyEnvironment {
+        std::vector<library::VhdlPackageDependency> identity;
+        semantic::CompiledDesign bundle;
+        std::string bytes;
+    };
+    std::map<std::string, VhdlDependencyEnvironment> vhdl_dependency_environments;
     // The standard of a dependency set (its packages' one standard), empty
     // when they name none or several.
     const auto dependency_standard
@@ -443,30 +489,6 @@ bool load_required_mapped_libraries(
                   }
               }
               return standard;
-          };
-    // Two dependency sets name the same packages, each at one revision and
-    // source, whatever standard each was analyzed with. A package of a
-    // standard library artifact has a revision per edition (it names the
-    // edition and the digest of its sources): the editions of one family
-    // differ there, and the mapped libraries are each checked against this
-    // build's revisions (validate_vhdl_package_dependencies).
-    const auto same_packages
-        = [](const std::span<const library::VhdlPackageDependency> left,
-              const std::span<const library::VhdlPackageDependency> right) {
-              return std::ranges::equal(left, right,
-                  [](const auto& first, const auto& second) {
-                      if (support::ascii_lower(first.package)
-                          != support::ascii_lower(second.package)) {
-                          return false;
-                      }
-                      if (is_standard_library_package_revision(first.revision)
-                          && is_standard_library_package_revision(
-                              second.revision)) {
-                          return true;
-                      }
-                      return first.revision == second.revision
-                          && first.source_digest == second.source_digest;
-                  });
           };
     const auto load_one = [&](const auto& self, const std::string& library_name)
         -> bool {
@@ -670,21 +692,23 @@ bool load_required_mapped_libraries(
                 }
                 for (const auto& context : owner.vhdl_context) {
                     for (const auto& selected : context.selected_names) {
-                        // Standards of one package family mix.
+                        // Every edition mixes (owner 11-23), but a unit never
+                        // depends on a user library of a newer edition: the
+                        // older edition has no meaning for its types.
+                        // Four-digit years order as text.
+                        const auto owner_standard
+                            = std::string { frontend::to_string(owner.vhdl_standard) };
+                        const auto mapped_standard
+                            = std::string { frontend::to_string(*mapped_vhdl_standard) };
                         if (selected.starts_with(library_name + ".")
-                            && vhdl_package_family(
-                                   frontend::to_string(owner.vhdl_standard))
-                                != vhdl_package_family(frontend::to_string(
-                                    *mapped_vhdl_standard))) {
+                            && owner_standard < mapped_standard) {
                             diagnostics.error(
                                 "FSIM-FE-VHORDER-011",
                                 "mapped VHDL library '" + library_name
-                                    + "': "
-                                    + vhdl_mixed_family_message(
-                                        frontend::to_string(
-                                            *mapped_vhdl_standard),
-                                        frontend::to_string(
-                                            owner.vhdl_standard)),
+                                    + "' was analyzed as VHDL-" + mapped_standard
+                                    + "; a VHDL-" + owner_standard
+                                    + " unit cannot depend on a unit of a newer "
+                                      "edition",
                                 span(context.span));
                         }
                     }
@@ -933,67 +957,21 @@ bool load_required_mapped_libraries(
             if (!dependency_bytes) {
                 return false;
             }
-            const auto incompatible_environment
-                = !vhdl_dependency_identity.empty()
-                && (metadata->vhdl_package_dependencies
-                        != vhdl_dependency_identity
-                    || *dependency_bytes
-                        != *vhdl_dependency_bundle_bytes);
-            // Libraries of standards in one package family share one package
-            // set, the newest standard's, when each package is the same
-            // revision and source (as for workspace objects).
             const auto standard = dependency_standard(
                 metadata->vhdl_package_dependencies);
-            const auto held = dependency_standard(vhdl_dependency_identity);
-            const bool family_mix = incompatible_environment
-                && !standard.empty() && !held.empty() && standard != held
-                && vhdl_package_family(standard) != 0
-                && vhdl_package_family(standard) == vhdl_package_family(held)
-                && same_packages(metadata->vhdl_package_dependencies,
-                    vhdl_dependency_identity);
-            if (incompatible_environment && !family_mix) {
+            const auto [held, first] = vhdl_dependency_environments.try_emplace(standard);
+            if (first) {
+                held->second.identity = metadata->vhdl_package_dependencies;
+                held->second.bundle = std::move(*dependencies.design);
+                held->second.bytes = std::move(*dependency_bytes);
+            } else if (metadata->vhdl_package_dependencies != held->second.identity
+                || *dependency_bytes != held->second.bytes) {
                 diagnostics.error(
                     "FSIM-ART-VHDEP-001",
-                    !standard.empty() && !held.empty()
-                            && vhdl_package_family(standard)
-                                != vhdl_package_family(held)
-                        ? vhdl_mixed_family_message(held, standard)
-                        : "mapped libraries select incompatible "
-                          "compiler-supplied VHDL package environments; "
-                          "regenerate every .fsimlib with one VHDL standard "
-                          "and this fsim build");
+                    "mapped libraries select incompatible "
+                    "compiler-supplied VHDL package environments; "
+                    "regenerate every .fsimlib with this fsim build");
                 return false;
-            }
-            if (family_mix) {
-                // One copy of every package survives: the newest standard's.
-                // The units analyzed against the dropped copy are resolved
-                // again at the link.
-                const bool incoming_wins = standard > held;
-                std::vector<std::string> dropped;
-                for (const auto& dependency : incoming_wins
-                         ? vhdl_dependency_identity
-                         : metadata->vhdl_package_dependencies) {
-                    dropped.push_back(
-                        support::ascii_lower(dependency.package));
-                }
-                if (incoming_wins) {
-                    for (auto& earlier : checked.mapped_compiled_designs) {
-                        semantic::unstamp_vhdl_units_anchored_to(
-                            earlier, dropped);
-                    }
-                } else {
-                    semantic::unstamp_vhdl_units_anchored_to(
-                        *primary_bundle.design, dropped);
-                }
-            }
-            if (vhdl_dependency_identity.empty()
-                || (family_mix && standard > held)) {
-                vhdl_dependency_identity
-                    = metadata->vhdl_package_dependencies;
-                vhdl_dependency_bundle_bytes
-                    = std::move(*dependency_bytes);
-                vhdl_dependency_bundle
-                    = std::move(*dependencies.design);
             }
         }
         checked.mapped_compiled_designs.push_back(
@@ -1017,6 +995,9 @@ bool load_required_mapped_libraries(
                 provenance.systemc_sources.push_back(std::move(*path));
             }
         }
+        for (const auto& entry : metadata->units) {
+            checked.mapped_unit_availability.push_back({ library_name, entry });
+        }
         checked.mapped_libraries.push_back(std::move(provenance));
         states[library_name] = State::loaded;
         return true;
@@ -1027,9 +1008,8 @@ bool load_required_mapped_libraries(
             return false;
         }
     }
-    if (vhdl_dependency_bundle) {
-        checked.mapped_compiled_designs.push_back(
-            std::move(*vhdl_dependency_bundle));
+    for (auto& [standard, environment] : vhdl_dependency_environments) {
+        checked.mapped_compiled_designs.push_back(std::move(environment.bundle));
     }
     return true;
 }

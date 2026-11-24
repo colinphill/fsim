@@ -1430,8 +1430,8 @@ end architecture;
     }
     std::ranges::sort(source_paths);
     assert((source_paths == std::vector<std::string> {
-        "fsim-standard/std/reflection.vhdl",
-        "fsim-standard/std/standard.vhdl",
+        "fsim-standard/2019/std/reflection.vhdl",
+        "fsim-standard/2019/std/standard.vhdl",
     }));
     std::vector<std::string> precompiled;
     for (const auto& dependency :

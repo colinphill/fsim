@@ -79,6 +79,7 @@ void validate_out_access_prefix_read(
     if (!prefix || prefix->vhdl == nullptr
         || prefix->vhdl->kind != vh::ExpressionKind::name
         || !prefix->vhdl->referenced_name
+        || !prefix->vhdl->referenced_name->analyzed
         || !prefix->vhdl->referenced_name->selected) {
         return;
     }
@@ -268,9 +269,14 @@ class AnalysisOrderValidator {
              : std::string_view { unit.library };
          const auto key = primary_key(
              library, vhdl_identifier_key(unit.name, unit.extended_name));
+         // A compiler-served unit is one per edition, each unit served its
+         // own (owner 11-23): no edition is recorded for it.
+         const auto standard = unit.standard_package_revision.empty()
+             ? unit.standard
+             : std::string { };
          switch (unit.kind) {
          case semantic::vhdl::UnitKind::entity:
-             entities_.insert_or_assign(key, unit.standard);
+             entities_.insert_or_assign(key, standard);
              break;
          case semantic::vhdl::UnitKind::architecture:
              architectures_.insert_or_assign(
@@ -279,21 +285,21 @@ class AnalysisOrderValidator {
                      vhdl_identifier_key(
                          unit.primary_name, unit.extended_primary_name),
                      vhdl_identifier_key(unit.name, unit.extended_name)),
-                 unit.standard);
+                 standard);
              break;
          case semantic::vhdl::UnitKind::package:
              if (unit.primary_name.empty()) {
-                 packages_.insert_or_assign(key, unit.standard);
+                 packages_.insert_or_assign(key, standard);
              }
              break;
          case semantic::vhdl::UnitKind::context:
              contexts_.insert_or_assign(
                  primary_key(library, support::encode_vhdl_identifier(
                      unit.name, unit.extended_name)),
-                 unit.standard);
+                 standard);
              break;
          case semantic::vhdl::UnitKind::configuration:
-             configurations_.insert_or_assign(key, unit.standard);
+             configurations_.insert_or_assign(key, standard);
              break;
          case semantic::vhdl::UnitKind::psl_verification_unit:
              break;
@@ -319,25 +325,61 @@ class AnalysisOrderValidator {
          if (found == index.end()) {
              return false;
          }
-         // Units of the standards of one package family mix; the families
-         // differ in IEEE 1164/numeric_std type relations.
-         const auto owner_standard = frontend::to_string(owner.vhdl_standard);
-         if (vhdl_package_family(found->second)
-             != vhdl_package_family(owner_standard)) {
+         // Every edition mixes (owner 11-23), but a unit never depends on a
+         // user unit of a newer edition: the older edition has no meaning
+         // for its types. Four-digit years order as text.
+         const auto owner_standard = std::string { frontend::to_string(owner.vhdl_standard) };
+         if (!found->second.empty() && owner_standard < found->second) {
              report(
                  "FSIM-FE-VHORDER-011",
-                 "VHDL " + std::string { kind } + " '" + key + "': "
-                     + vhdl_mixed_family_message(found->second, owner_standard),
+                 "VHDL " + std::string { kind } + " '" + key + "' was analyzed as VHDL-"
+                     + found->second + "; a VHDL-" + owner_standard
+                     + " unit cannot depend on a unit of a newer edition",
                  source);
          }
          return true;
      }
+
+  // Whether `prefix` of a use clause denotes a library (13.2): WORK, a
+  // library named by a library clause of the unit, or a library holding
+  // units. Any other prefix is a name the region declares (a local package
+  // instance, 4.9 / 12.4: `use I.all` or `use I."+"`), resolved by name
+  // analysis, not by these ordering checks.
+  bool names_library(const DesignUnit& unit, const std::string_view prefix) const {
+    const auto canonical
+        = support::canonical_vhdl_spelling(std::string { prefix });
+    if (canonical == "work") {
+      return true;
+    }
+    for (const auto& item : unit.vhdl_context) {
+      if (item.kind != frontend::VhdlContextItemKind::LibraryClause) {
+        continue;
+      }
+      for (const auto& library : item.selected_names) {
+        if (support::canonical_vhdl_spelling(library) == canonical) {
+          return true;
+        }
+      }
+    }
+    const auto key = canonical + '\n';
+    const auto holds = [&](const RevisionIndex& index) {
+      const auto found = index.lower_bound(key);
+      return found != index.end() && found->first.starts_with(key);
+    };
+    return holds(packages_) || holds(entities_) || holds(contexts_)
+        || holds(configurations_);
+  }
 
   void validate_context(const DesignUnit& unit) {
     const auto owner_library = library_of(unit);
     for (const auto& item : unit.vhdl_context) {
       for (const auto& selected_name : item.selected_names) {
         const auto parts = support::split_vhdl_selected_name(selected_name);
+        if (item.kind == frontend::VhdlContextItemKind::UseClause
+            && parts.size() >= 2 && parts[0] != "ieee" && parts[0] != "std"
+            && !names_library(unit, parts[0])) {
+          continue;
+        }
         if (item.kind == frontend::VhdlContextItemKind::UseClause
             && parts.size() == 3) {
           if (parts[0] == "ieee" || parts[0] == "std") {
@@ -1244,106 +1286,6 @@ void validate_vhdl_simulator_api(
   }
 }
 
-void validate_vhdl_mode_view_interfaces(
-    const std::span<const frontend::DesignUnit> units,
-    diagnostic::Engine& diagnostics) {
-  const auto is_view = [](const auto& declaration) {
-    return declaration.declaration_kind
-        == frontend::TypeDeclarationKind::VhdlModeView;
-  };
-  const auto package = [&](const std::string_view library,
-                           const std::string_view name) {
-    return std::ranges::find_if(
-        units,
-        [&](const frontend::DesignUnit& candidate) {
-          return candidate.kind == frontend::UnitKind::VhdlPackage
-              && candidate.primary_name.empty()
-              && library_of(candidate) == library
-              && candidate.name == name;
-        });
-  };
-  const auto visible_count = [&](const frontend::DesignUnit& unit,
-                                 const std::string_view view_name)
-      -> std::size_t {
-    const auto parts = support::split_vhdl_selected_name(view_name);
-    const auto owner_library = library_of(unit);
-    const auto package_has_view = [&](const std::string_view library,
-                                      const std::string_view package_name,
-                                      const std::string_view name) {
-      const auto found = package(
-          selected_library(library, owner_library), package_name);
-      return found != units.end()
-          && std::ranges::any_of(
-              found->type_aliases,
-              [&](const auto& declaration) {
-                return is_view(declaration) && declaration.name == name;
-              });
-    };
-    if (parts.size() == 2) {
-      return package_has_view(owner_library, parts[0], parts[1]) ? 1U : 0U;
-    }
-    if (parts.size() == 3) {
-      return package_has_view(parts[0], parts[1], parts[2]) ? 1U : 0U;
-    }
-    if (parts.size() != 1) {
-      return 0U;
-    }
-    std::size_t count = static_cast<std::size_t>(
-        std::ranges::count_if(
-            unit.type_aliases,
-            [&](const auto& declaration) {
-              return is_view(declaration)
-                  && declaration.name == parts.front();
-            }));
-    for (const auto& item : unit.vhdl_context) {
-      if (item.kind != frontend::VhdlContextItemKind::UseClause) {
-        continue;
-      }
-      for (const auto& selected : item.selected_names) {
-        const auto imported = support::split_vhdl_selected_name(selected);
-        if (imported.size() == 3
-            && (imported[2] == "all" || imported[2] == parts.front())
-            && package_has_view(imported[0], imported[1], parts.front())) {
-          ++count;
-        }
-      }
-    }
-    return count;
-  };
-  const auto validate = [&](const frontend::DesignUnit& unit,
-                            const auto& port) {
-    if (!port.vhdl_mode_view) {
-      return;
-    }
-    const auto count = visible_count(unit, port.vhdl_mode_view->view);
-    if (count == 1U) {
-      return;
-    }
-    diagnostics.error(
-        "FSIM-VHDL-SEM-109",
-        count == 0U
-            ? "mode view '" + port.vhdl_mode_view->view
-                + "' is not visible for interface '" + port.name + "'"
-            : "mode view '" + port.vhdl_mode_view->view
-                + "' is visible from multiple packages for interface '"
-                + port.name + "'",
-        span(port.vhdl_mode_view->span));
-  };
-  for (const auto& unit : units) {
-    if (unit.language != frontend::Language::Vhdl2008) {
-      continue;
-    }
-    for (const auto& port : unit.ports) {
-      validate(unit, port);
-    }
-    for (const auto& component : unit.vhdl_component_declarations) {
-      for (const auto& port : component.ports) {
-        validate(unit, port);
-      }
-    }
-  }
-}
-
 void validate_vhdl_package_body_subprograms(
     const std::span<const frontend::DesignUnit> units,
     diagnostic::Engine& diagnostics) {
@@ -1563,22 +1505,11 @@ void validate_vhdl_package_declarations(
     if (body == units.end() && allow_missing_package_bodies) {
       continue;
     }
-    // An instance of a template whose declarations are native (IEEE
-    // 1076-2019 4.9, 16: IEEE.FIXED_GENERIC_PKG, FLOAT_GENERIC_PKG) has no
-    // body of its own: its deferred constants complete natively with the
-    // template's, as validate_and_link_vhdl_compiled_environment decides.
-    const auto& instance_template = package.vhdl_package_instance_template;
-    const auto template_dot = instance_template.find('.');
-    const bool native_instance = template_dot != std::string::npos
-        && !semantic::vhdl_native_package_items(package.vhdl_standard,
-                std::string_view { instance_template }.substr(0U, template_dot),
-                std::string_view { instance_template }.substr(template_dot + 1U))
-                .empty();
+    // A design-unit package instance (4.9) declares nothing at this level:
+    // its copies of the template's deferred constants are completed by the
+    // template's body in semantic analysis.
     for (const auto& declaration : package.parameters) {
       if (declaration.kind != frontend::ParameterKind::Value) {
-        continue;
-      }
-      if (native_instance && declaration.vhdl_deferred) {
         continue;
       }
       const frontend::ParameterDeclaration* completion = nullptr;

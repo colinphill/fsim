@@ -27,37 +27,41 @@ const semantic::vhdl::TypeDefinition* hir_vhdl_named_type(
     const semantic::vhdl::SubtypeIndication& subtype,
     const semantic::vhdl::TypeForm required)
 {
-    const auto named_type = [&](std::string_view spelling)
-        -> const semantic::vhdl::TypeDefinition* {
-        spelling = simple_name_of(spelling);
-        if (spelling.empty()) {
-            return nullptr;
+    // The type an indication's written mark selects, as analysis stored it
+    // (IEEE 1076-2019 12.3, 12.4); none for a STANDARD row (16.3), which has
+    // no model type, or an unresolved mark. Never the mark's spelling.
+    const auto stored_type = [&](const semantic::vhdl::SubtypeIndication& indication) {
+        const auto& mark = indication.written_type_mark;
+        if (!mark || !mark->analyzed || !mark->selected || mark->selected_parts != 0U) {
+            return semantic::TypeId { };
         }
-        const auto named = unit.vhdl_types_named(spelling);
-        return named.size() == 1U ? named.front() : nullptr;
+        const auto declaration = unit.find_declaration(*mark->selected);
+        return declaration && declaration->vhdl != nullptr
+                && declaration->vhdl->declared_type
+            ? *declaration->vhdl->declared_type
+            : semantic::TypeId { };
     };
 
+    const semantic::vhdl::SubtypeIndication* current = &subtype;
     auto type_id = subtype.type_mark.target;
-    auto spelling = std::string_view { subtype.type_mark.spelling };
     std::unordered_set<std::uint32_t> visited;
     while (true) {
         if (!type_id.valid()) {
-            const auto candidate = named_type(spelling);
-            if (candidate == nullptr) {
+            type_id = stored_type(*current);
+            if (!type_id.valid()) {
                 return nullptr;
             }
-            type_id = candidate->id;
         }
         if (!visited.insert(type_id.value()).second) {
             return nullptr;
         }
         const auto type = unit.find_type(type_id);
         if (!type || type->vhdl == nullptr) {
-            const auto candidate = named_type(spelling);
-            if (candidate == nullptr || candidate->id == type_id) {
+            const auto stored = stored_type(*current);
+            if (!stored.valid() || stored == type_id) {
                 return nullptr;
             }
-            type_id = candidate->id;
+            type_id = stored;
             continue;
         }
         if (type->vhdl->form == required) {
@@ -67,7 +71,7 @@ const semantic::vhdl::TypeDefinition* hir_vhdl_named_type(
             && type->vhdl->form != semantic::vhdl::TypeForm::alias) {
             return nullptr;
         }
-        spelling = type->vhdl->base.type_mark.spelling;
+        current = &type->vhdl->base;
         type_id = type->vhdl->base.type_mark.target;
     }
 }
@@ -94,18 +98,16 @@ semantic::CompiledVhdlTypeIdentityResolution stored_subtype_type_identity(
     if (auto stored = resolver.stored_vhdl_type_identity(subtype, scope)) {
         return *stored;
     }
-    if (resolver.vhdl_scope_analyzed(scope)) {
-        if (subtype.written_type_mark) {
-            semantic::note_vhdl_unstored_name("stored_subtype_type_identity",
-                *subtype.written_type_mark, scope);
-        } else {
-            semantic::note_vhdl_unstored_reference(
-                "stored_subtype_type_identity", subtype.type_mark.spelling,
-                scope);
-        }
+    if (subtype.written_type_mark) {
+        semantic::note_vhdl_unstored_name("stored_subtype_type_identity",
+            *subtype.written_type_mark, scope);
+    } else {
+        semantic::note_vhdl_unstored_reference(
+            "stored_subtype_type_identity", subtype.type_mark.spelling,
+            scope);
     }
-    return resolver.resolve_vhdl_type_identity(
-        subtype.type_mark.spelling, scope);
+    // Gate BD2 K3: never the mark's spelling.
+    return { };
 }
 
 // The type of an allocator's or qualified expression's subtype marker (marker
@@ -123,11 +125,9 @@ semantic::CompiledVhdlTypeIdentityResolution marker_type_identity(
             return *stored;
         }
     }
-    if (resolver.vhdl_scope_analyzed(scope)) {
-        semantic::note_vhdl_unstored_reference(
-            "marker_type_identity", mark, scope);
-    }
-    return resolver.resolve_vhdl_type_identity(mark, scope);
+    semantic::note_vhdl_unstored_reference(
+        "marker_type_identity", mark, scope);
+    return { };
 }
 
 // The width and scale in its primary unit of unit `unit_name` of physical
@@ -3267,92 +3267,6 @@ bool Lowerer::is_hir_vhdl_physical_expression(
         && expression->vhdl->marker == support::ExpressionMarker::vhdl_physical;
 }
 
-std::optional<Lowerer::HirVhdlPhysicalUnit> Lowerer::hir_vhdl_physical_unit(
-    const std::string_view unit_name,
-    const std::size_t expected_width,
-    const semantic::ScopeId source_scope) const
-{
-    // The scale of a unit of a physical type in its primary unit, and the
-    // type's width (IEEE 1076-2008 5.2.4). Without an expected width the
-    // unit selects its type. Resolve the unit in the source expression's
-    // lexical scope before using its type-specific scale.
-    if (!source_scope.valid()) {
-        return std::nullopt;
-    }
-    const auto resolver = hir_resolver();
-    if (resolver.vhdl_scope_analyzed(source_scope)) {
-        // A physical literal's unit is a synthesized node, selected by the
-        // literal's type (5.2.4), so no name is stored for it: the caller's
-        // Expression::type is the stored form (needs a signature carrying
-        // the expression).
-        semantic::note_vhdl_unstored_reference(
-            "hir_vhdl_physical_unit", unit_name, source_scope);
-    }
-    semantic::vhdl::Name name;
-    name.spelling = std::string { unit_name };
-    name.canonical = name.spelling;
-    const auto selected_resolution = resolver.resolve_vhdl(
-        name, source_scope,
-        [&](const semantic::CompiledDeclarationView& candidate) {
-            return candidate.vhdl != nullptr && std::ranges::any_of(
-                specialized_hir_unit_->vhdl_physical_units_declared_by(
-                    candidate.vhdl->id),
-                [&](const semantic::SpecializedHirUnit::VhdlTypeMember& member) {
-                    return member.type->form
-                            == semantic::vhdl::TypeForm::physical
-                        && equal_ignoring_ascii_case(
-                            member.type->physical_units[member.position].name,
-                            unit_name);
-            });
-        });
-    const auto selected_unit = selected_resolution.unique();
-    if (!selected_unit) {
-        if (selected_resolution.status
-                != semantic::CompiledResolutionStatus::not_found
-            || resolver.resolve_vhdl(
-                    name, source_scope,
-                    [](const semantic::CompiledDeclarationView&) {
-                        return true;
-                    }).status
-                != semantic::CompiledResolutionStatus::not_found) {
-            return std::nullopt;
-        }
-        const auto builtin_unit = std::ranges::find(
-            elaboration_detail::vhdl_time_units, unit_name,
-            &std::pair<std::string_view, std::uint64_t>::first);
-        if (builtin_unit != elaboration_detail::vhdl_time_units.end()
-            && (expected_width == 0U || expected_width == 64U)) {
-            return HirVhdlPhysicalUnit {
-                64U, static_cast<std::int64_t>(builtin_unit->second) };
-        }
-        return std::nullopt;
-    }
-    std::optional<semantic::TypeId> selected_type;
-    for (const auto& member :
-        specialized_hir_unit_->vhdl_physical_units_declared_by(
-            *selected_unit)) {
-        if (member.type->form != semantic::vhdl::TypeForm::physical) {
-            continue;
-        }
-        if (selected_type && *selected_type != member.type->id) {
-            return std::nullopt;
-        }
-        selected_type = member.type->id;
-    }
-    if (!selected_type) {
-        return std::nullopt;
-    }
-    if (!selected_type) {
-        return std::nullopt;
-    }
-    if (const auto found = physical_unit_in_type(
-            *specialized_hir_unit_, *selected_type, unit_name,
-            expected_width)) {
-        return HirVhdlPhysicalUnit { found->first, found->second };
-    }
-    return std::nullopt;
-}
-
 std::optional<Lowerer::HirVhdlPhysicalUnit>
 Lowerer::hir_vhdl_stored_physical_unit(
     const semantic::vhdl::Expression& literal,
@@ -3380,16 +3294,6 @@ Lowerer::hir_vhdl_stored_physical_unit(
     return std::nullopt;
 }
 
-// Whether compile-time typing stored the type of a literal of an analyzed
-// unit (12.5): its physical unit is then read from that type alone.
-bool Lowerer::hir_vhdl_literal_typed(
-    const semantic::vhdl::Expression& literal) const
-{
-    return (literal.type.kind != semantic::vhdl::TypeIdentity::Kind::none
-               || literal.resolved_standard != support::StandardDeclaration::none)
-        && hir_resolver().vhdl_scope_analyzed(literal.scope);
-}
-
 std::optional<RegisterId> Lowerer::lower_hir_vhdl_physical_expression(
     const semantic::ExpressionId expression_id,
     const std::size_t expected_width)
@@ -3411,11 +3315,8 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_physical_expression(
     const auto stored_unit = hir_vhdl_stored_physical_unit(
         *expression->vhdl, unit_name, expected_width);
     // The stored type is the whole answer (a unit of another width does
-    // not fit, 5.2.4); the lookup serves units analysis did not type.
-    const auto unit = stored_unit ? stored_unit
-        : hir_vhdl_literal_typed(*expression->vhdl) ? std::nullopt
-        : hir_vhdl_physical_unit(
-              unit_name, expected_width, expression->vhdl->scope);
+    // not fit, 5.2.4).
+    const auto& unit = stored_unit;
     std::optional<std::int64_t> value;
     const auto magnitude_expression = specialized_hir_unit_->find_expression(
         expression->vhdl->operands.front());

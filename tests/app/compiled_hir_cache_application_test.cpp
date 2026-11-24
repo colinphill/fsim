@@ -2688,9 +2688,11 @@ architecture rtl of split_object_handoff is
 begin
   drive_result : process
   begin
-    result <= input_value;
+    -- payload_t and bit_vector are distinct, closely related array
+    -- types: each assignment converts (IEEE 1076-2019 9.3.6).
+    result <= payload_t(input_value);
     wait for 1 ns;
-    output_value <= result;
+    output_value <= bit_vector(result);
     wait;
   end process drive_result;
 end architecture rtl;
@@ -2710,49 +2712,42 @@ end architecture rtl;
         fsim::diagnostic::print_text(std::cerr, entity_diagnostics);
     }
     assert(entity_published && !entity_diagnostics.has_error());
+    // An architecture is analyzed with its entity, in the compile or its
+    // environment (IEEE 1076-2019 13.5; owner 11-23): compiled alone it is
+    // refused at compile, never left for the link to analyze.
     fsim::diagnostic::Engine architecture_diagnostics;
     const auto architecture_published = fsim::app::compile_artifact(
         architecture_config, architecture_object,
         architecture_diagnostics);
-    if (!architecture_published || architecture_diagnostics.has_error()) {
-        fsim::diagnostic::print_text(
-            std::cerr, architecture_diagnostics);
-    }
-    assert(architecture_published && !architecture_diagnostics.has_error());
-    auto incompatible_architecture_config = architecture_config;
-    incompatible_architecture_config.project.name
-        = "split-vhdl-architecture-vhdl93";
-    incompatible_architecture_config.source_sets.front().standard = "1993";
-    incompatible_architecture_config.build.cache_path
-        = directory / "split-architecture-vhdl93-cache";
-    fsim::diagnostic::Engine incompatible_publish_diagnostics;
-    const auto incompatible_architecture_published
-        = fsim::app::compile_artifact(
-            incompatible_architecture_config,
-            incompatible_architecture_object,
-            incompatible_publish_diagnostics);
-    if (!incompatible_architecture_published
-        || incompatible_publish_diagnostics.has_error()) {
-        fsim::diagnostic::print_text(
-            std::cerr, incompatible_publish_diagnostics);
-    }
-    assert(incompatible_architecture_published);
-    assert(!incompatible_publish_diagnostics.has_error());
+    assert(!architecture_published);
+    assert(has_diagnostic_message(architecture_diagnostics,
+        "FSIM-FE-VHORDER-001",
+        "VHDL entity 'work.split_object_handoff' must be analyzed before "
+        "architecture 'rtl'"));
     assert_parser_independent_object(entity_object);
-    assert_parser_independent_object(architecture_object);
-    assert_parser_independent_object(incompatible_architecture_object);
 
-    const std::array incompatible_objects {
-        entity_object, incompatible_architecture_object
-    };
-    fsim::diagnostic::Engine incompatible_link_diagnostics;
-    assert(!fsim::app::load_objects(
-        incompatible_objects, incompatible_link_diagnostics));
-    assert(has_diagnostic_message(
-        incompatible_link_diagnostics,
-        "FSIM-ART-VHDEP-001",
-        "units cannot be mixed: IEEE 1164/numeric_std changed type "
-        "relations between the 1987"));
+    // With the entity's library in its environment the architecture is
+    // analyzed against it and published as its own object (owner 11-23:
+    // the split handoff stays covered).
+    const auto entity_library = directory / "split-entity.fsimlib";
+    fsim::diagnostic::Engine entity_library_diagnostics;
+    assert(fsim::app::export_library(
+        entity_config, "work", entity_library, entity_library_diagnostics));
+    assert(!entity_library_diagnostics.has_error());
+    architecture_config.library_mappings.push_back(
+        { "work", entity_library });
+    fsim::diagnostic::Engine mapped_architecture_diagnostics;
+    const auto mapped_architecture_published = fsim::app::compile_artifact(
+        architecture_config, architecture_object,
+        mapped_architecture_diagnostics);
+    if (!mapped_architecture_published
+        || mapped_architecture_diagnostics.has_error()) {
+        fsim::diagnostic::print_text(
+            std::cerr, mapped_architecture_diagnostics);
+    }
+    assert(mapped_architecture_published
+        && !mapped_architecture_diagnostics.has_error());
+    assert_parser_independent_object(architecture_object);
 
     fsim::diagnostic::Engine entity_metadata_diagnostics;
     const auto entity_metadata = fsim::artifact::load_object_metadata(
@@ -2772,29 +2767,6 @@ end architecture rtl;
     assert(architecture_metadata->units.front().name == "rtl");
     assert(architecture_metadata->units.front().primary_name
         == "split_object_handoff");
-
-    const std::array architecture_only { architecture_object };
-    fsim::diagnostic::Engine unresolved_diagnostics;
-    auto unresolved = fsim::app::load_objects(
-        architecture_only, unresolved_diagnostics);
-    assert(unresolved && !unresolved_diagnostics.has_error());
-    const auto unresolved_architecture = std::ranges::find_if(
-        unresolved->vhdl_hir.units(), [](const auto& unit) {
-            return unit.kind
-                    == fsim::semantic::vhdl::UnitKind::architecture
-                && unit.primary_name == "split_object_handoff"
-                && unit.name == "rtl";
-        });
-    assert(unresolved_architecture != unresolved->vhdl_hir.units().end());
-    assert(std::ranges::any_of(
-        unresolved->references(), [&](const auto& reference) {
-            return reference.kind
-                    == fsim::semantic::CompiledReferenceKind::entity
-                && reference.owner == unresolved_architecture->id
-                && reference.library == "work"
-                && reference.name == "split_object_handoff"
-                && !reference.target;
-        }));
 
     const auto link_with_architecture_profile = [&](
         const std::string_view standard,
@@ -2959,6 +2931,46 @@ end architecture rtl;
     assert(interpreter->signal_value(*input).to_msb_string() == "1010");
     assert(interpreter->signal_value(*result).to_msb_string() == "1010");
     assert(interpreter->signal_value(*output).to_msb_string() == "1010");
+
+    // Objects of the 1993 and 2008 editions mix (owner 11-23): each keeps its
+    // own edition's packages; a complete VHDL-1993 design beside the 2008
+    // entity links.
+    const auto vhdl93_source = directory / "split_vhdl93_design.vhd";
+    write_file(vhdl93_source, R"(
+entity split_object_handoff_93 is
+  port (output_value : out bit_vector(3 downto 0));
+end entity split_object_handoff_93;
+architecture rtl of split_object_handoff_93 is
+begin
+  output_value <= "1010";
+end architecture rtl;
+)");
+    auto incompatible_config = vhdl_object_config(
+        directory, vhdl93_source, directory / "split-vhdl93-cache",
+        "split-vhdl93-design");
+    incompatible_config.source_sets.front().standard = "1993";
+    fsim::diagnostic::Engine incompatible_publish_diagnostics;
+    const auto incompatible_published = fsim::app::compile_artifact(
+        incompatible_config, incompatible_architecture_object,
+        incompatible_publish_diagnostics);
+    if (!incompatible_published
+        || incompatible_publish_diagnostics.has_error()) {
+        fsim::diagnostic::print_text(
+            std::cerr, incompatible_publish_diagnostics);
+    }
+    assert(incompatible_published);
+    assert(!incompatible_publish_diagnostics.has_error());
+    assert_parser_independent_object(incompatible_architecture_object);
+    const std::array incompatible_objects {
+        entity_object, incompatible_architecture_object
+    };
+    fsim::diagnostic::Engine mixed_link_diagnostics;
+    const auto mixed = fsim::app::load_objects(
+        incompatible_objects, mixed_link_diagnostics);
+    if (!mixed || mixed_link_diagnostics.has_error()) {
+        fsim::diagnostic::print_text(std::cerr, mixed_link_diagnostics);
+    }
+    assert(mixed && mixed->valid() && !mixed_link_diagnostics.has_error());
 }
 
 void run_shared_vhdl_object_dependency_test(
@@ -3184,7 +3196,7 @@ int main()
 
     static_assert(
         fsim::app::application_detail::compiled_hir_cache_producer_revision
-        == 17U);
+        == 28U);
     fsim::compiler::CacheKeyBuilder current_producer;
     fsim::app::application_detail::add_compiled_hir_cache_key_identity(
         current_producer);

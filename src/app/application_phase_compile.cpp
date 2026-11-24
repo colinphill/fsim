@@ -150,6 +150,13 @@ bool publish_workspace_object(
   metadata.default_timescale = source_set.default_timescale;
   metadata.vhdl_package_dependencies =
       application_detail::vhdl_package_dependencies(checked);
+  // The object's units depend on their own edition's compiler packages; the
+  // compile environment's objects of older editions (every edition mixes,
+  // owner 11-23) record theirs.
+  std::erase_if(metadata.vhdl_package_dependencies,
+      [&](const library::VhdlPackageDependency& dependency) {
+        return dependency.standard != metadata.standard;
+      });
   const auto object_reference = [&](const std::filesystem::path& path) {
     return source_reference(path, config.base_directory, diagnostics);
   };
@@ -343,7 +350,42 @@ bool compile_object(const project::Config& config,
     if (!workspace) {
         return false;
     }
+    // The compile's own units, before the workspace is released.
+    const auto source_units = workspace->source_units;
     auto checked = release_compiled_project(std::move(*workspace));
+    // A compile into a mapped library (its other units served by the
+    // mapping, IEEE 1076-2019 13.5): the object holds the compile's own units
+    // of that library and records its own sources only.
+    std::vector<std::string> mapped_targets;
+    for (const auto& mapped : checked.mapped_libraries) {
+        if (mapped.library == config.source_sets.front().library) {
+            mapped_targets.push_back(mapped.library);
+        }
+    }
+    std::optional<std::vector<std::filesystem::path>> own_roots;
+    if (!mapped_targets.empty()) {
+        auto own = semantic::exclude_compiled_libraries(
+            checked, mapped_targets, source_units);
+        if (!own.ok()) {
+            diagnostics.error("FSIM-ART-0004", own.error);
+            return false;
+        }
+        static_cast<semantic::CompiledDesign&>(checked) = std::move(*own.design);
+        std::set<std::filesystem::path> files;
+        for (const auto& file : config.source_sets.front().files) {
+            files.insert((file.is_absolute() ? file : config.base_directory / file)
+                    .lexically_normal());
+        }
+        own_roots.emplace();
+        for (const auto& source : checked.hdl_sources) {
+            const auto path = (source.path.is_absolute()
+                    ? source.path : config.base_directory / source.path)
+                .lexically_normal();
+            if (files.contains(path)) {
+                own_roots->push_back(source.path);
+            }
+        }
+    }
     std::vector<std::string> libraries { config.source_sets.front().library };
     for (const auto& dependency : vhdl_package_dependencies(checked)) {
         const auto library = dependency.package.substr(0, dependency.package.find('.'));
@@ -357,7 +399,7 @@ bool compile_object(const project::Config& config,
         return false;
     }
     return publish_workspace_object(config, checked, std::move(*projected.design),
-        destination, diagnostics);
+        destination, diagnostics, own_roots ? &*own_roots : nullptr);
 }
 
 int handle_compile(

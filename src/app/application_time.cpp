@@ -526,11 +526,16 @@ std::optional<std::uint64_t> implicit_vhdl_time_unit(
     const semantic::CompiledDesign& compiled,
     const semantic::vhdl::Expression& expression)
 {
+    (void)compiled;
+    // A unit name alone is a physical literal of one unit (5.2.4.1): typing
+    // decided it denotes a unit of STD.STANDARD.TIME (12.5); the unit's
+    // value is that declaration's in TIME's unit table (16.3).
+    using Interpretation = semantic::vhdl::Interpretation;
+    using TypeKind = semantic::vhdl::TypeIdentity::Kind;
     if (expression.kind != semantic::vhdl::ExpressionKind::name
-        || !expression.scope.valid()
-        || expression.scope.value() >= compiled.semantics.scopes().size()
-        || (expression.referenced_name
-            && expression.referenced_name->selected)) {
+        || expression.interpretation != Interpretation::physical_literal
+        || expression.type.kind != TypeKind::standard
+        || expression.type.standard != support::StandardDeclaration::time) {
         return std::nullopt;
     }
     auto spelling = expression.text;
@@ -538,20 +543,7 @@ std::optional<std::uint64_t> implicit_vhdl_time_unit(
         [](const unsigned char character) {
             return static_cast<char>(std::tolower(character));
         });
-    const auto factor = spelling == "s"
-        ? std::nullopt : unit_femtoseconds(spelling);
-    if (!factor) {
-        return std::nullopt;
-    }
-    const semantic::CompiledDesignResolver resolver {
-        compiled, compiled.semantics.scopes()[expression.scope.value()].unit
-    };
-    semantic::vhdl::Name name;
-    name.spelling = spelling;
-    name.canonical = spelling;
-    return resolver.resolve_vhdl(name, expression.scope).status
-            == semantic::CompiledResolutionStatus::not_found
-        ? factor : std::nullopt;
+    return spelling == "s" ? std::nullopt : unit_femtoseconds(spelling);
 }
 
 } // namespace

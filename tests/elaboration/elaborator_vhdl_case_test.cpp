@@ -92,10 +92,6 @@ begin
     case enabled is
       when true => null;
     end case;
-    case enabled is
-      when 0 => null;
-      when others => null;
-    end case;
     case selector is
       when 0 to bound => null;
       when others => null;
@@ -114,6 +110,32 @@ end architecture;
   assert(has_diagnostic(rejected, "FSIM-ELAB-VHDLCASE-003"));
   assert(has_diagnostic(rejected, "FSIM-ELAB-VHDLCASE-004"));
   assert(has_diagnostic(rejected, "FSIM-ELAB-VHDLCASE-005"));
+
+  // A choice of the wrong type is rejected by expression analysis
+  // (IEEE 1076-2019 12.5, 10.9), so it lives in its own design.
+  const auto invalid_type = fsim::frontend::parse_text(
+      "vhdl_invalid_case.vhd",
+      R"(
+entity vhdl_invalid_case is end entity;
+architecture rtl of vhdl_invalid_case is
+begin
+  process
+    variable enabled : boolean := false;
+  begin
+    case enabled is
+      when 0 => null;
+      when others => null;
+    end case;
+    wait;
+  end process;
+end architecture;
+)",
+      fsim::frontend::Language::Vhdl2008);
+  assert(invalid_type.ok());
+  const auto invalid_type_rejected = compile_and_elaborate(
+      invalid_type.design, "vhdl:work.vhdl_invalid_case(rtl)");
+  assert(!invalid_type_rejected.ok());
+  assert(has_diagnostic(invalid_type_rejected, "FSIM-VHDL-TYPE-001"));
 
   const auto packed_vector = fsim::frontend::parse_text(
       "vhdl_packed_vector_case.vhd",
@@ -526,7 +548,7 @@ end architecture;
       "vhdl:work.vhdl_packed_array_case_nominal_mismatch(rtl)");
   assert(!packed_array_nominal_rejected.ok());
   assert(has_diagnostic(
-      packed_array_nominal_rejected, "FSIM-ELAB-VHDLCASE-001"));
+      packed_array_nominal_rejected, "FSIM-VHDL-TYPE-001"));
 
   const auto packed_array_dynamic_choice = fsim::frontend::parse_text(
       "vhdl_packed_array_case_dynamic_choice.vhd",
@@ -672,7 +694,7 @@ end architecture;
   assert(!packed_array_shadow_to_unsigned_rejected.ok());
   assert(has_diagnostic(
       packed_array_shadow_to_unsigned_rejected,
-      "FSIM-ELAB-VHDLCASE-001"));
+      "FSIM-VHDL-TYPE-001"));
 
   const auto packed_array_numeric_bit_conversion = fsim::frontend::parse_text(
       "vhdl_packed_array_case_numeric_bit_conversion.vhd",
@@ -706,7 +728,7 @@ end architecture;
   assert(!packed_array_numeric_bit_conversion_rejected.ok());
   assert(has_diagnostic(
       packed_array_numeric_bit_conversion_rejected,
-      "FSIM-ELAB-VHDLCASE-001"));
+      "FSIM-VHDL-TYPE-001"));
 
   const auto packed_array_dynamic_numeric_size = fsim::frontend::parse_text(
       "vhdl_packed_array_case_dynamic_numeric_size.vhd",
@@ -774,7 +796,7 @@ end architecture;
       "vhdl:work.vhdl_packed_array_case_shadow_unsigned(rtl)");
   assert(!packed_array_shadow_unsigned_rejected.ok());
   assert(has_diagnostic(
-      packed_array_shadow_unsigned_rejected, "FSIM-ELAB-VHDLCASE-001"));
+      packed_array_shadow_unsigned_rejected, "FSIM-VHDL-TYPE-001"));
 
   const auto packed_array_shadow_bit_vector = fsim::frontend::parse_text(
       "vhdl_packed_array_case_shadow_bit_vector.vhd",
@@ -807,7 +829,7 @@ end architecture;
       "vhdl:work.vhdl_packed_array_case_shadow_bit_vector(rtl)");
   assert(!packed_array_shadow_bit_vector_rejected.ok());
   assert(has_diagnostic(
-      packed_array_shadow_bit_vector_rejected, "FSIM-ELAB-VHDLCASE-001"));
+      packed_array_shadow_bit_vector_rejected, "FSIM-VHDL-TYPE-001"));
 
   const auto packed_array_shadow_unresolved_unsigned
       = fsim::frontend::parse_text(
@@ -843,7 +865,7 @@ end architecture;
   assert(!packed_array_shadow_unresolved_unsigned_rejected.ok());
   assert(has_diagnostic(
       packed_array_shadow_unresolved_unsigned_rejected,
-      "FSIM-ELAB-VHDLCASE-001"));
+      "FSIM-VHDL-TYPE-001"));
 
   const auto packed_array_duplicate = fsim::frontend::parse_text(
       "vhdl_packed_array_case_duplicate.vhd",
@@ -947,7 +969,7 @@ end architecture;
       "vhdl:work.vhdl_enum_loop_foreign_choice(rtl)");
   if (enum_loop_foreign_choice_rejected.ok()
       || !has_diagnostic(
-          enum_loop_foreign_choice_rejected, "FSIM-ELAB-VHDLCASE-001")) {
+          enum_loop_foreign_choice_rejected, "FSIM-VHDL-TYPE-001")) {
     for (const auto& diagnostic
          : enum_loop_foreign_choice_rejected.diagnostics) {
       std::cerr << diagnostic.code << ": " << diagnostic.message << '\n';
@@ -955,7 +977,7 @@ end architecture;
   }
   assert(!enum_loop_foreign_choice_rejected.ok());
   assert(has_diagnostic(
-      enum_loop_foreign_choice_rejected, "FSIM-ELAB-VHDLCASE-001"));
+      enum_loop_foreign_choice_rejected, "FSIM-VHDL-TYPE-001"));
 
   const auto character_arrays = fsim::frontend::parse_text(
       "vhdl_character_array_case.vhd",
@@ -1023,17 +1045,12 @@ entity vhdl_invalid_character_array_case is end entity;
 architecture rtl of vhdl_invalid_character_array_case is
   type scal_t is array (1 to 2) of character;
   type other_t is array (1 to 2) of character;
-  constant other_value : other_t := "TH";
 begin
   process
     variable selector : scal_t := "TH";
   begin
     case selector is
       when "T" => null;
-      when others => null;
-    end case;
-    case selector is
-      when other_value => null;
       when others => null;
     end case;
     case selector is
@@ -1055,13 +1072,42 @@ end architecture;
       "vhdl:work.vhdl_invalid_character_array_case(rtl)");
   assert(!invalid_character_arrays_elaborated.ok());
   assert(has_diagnostic(
-      invalid_character_arrays_elaborated, "FSIM-ELAB-VHDLCASE-001"));
-  assert(has_diagnostic(
       invalid_character_arrays_elaborated, "FSIM-ELAB-VHDLCASE-002"));
   assert(has_diagnostic(
       invalid_character_arrays_elaborated, "FSIM-ELAB-VHDLCASE-003"));
   assert(has_diagnostic(
       invalid_character_arrays_elaborated, "FSIM-ELAB-VHDLCASE-005"));
+
+  // A choice of another array type is rejected by expression analysis
+  // (IEEE 1076-2019 12.5, 10.9), so it lives in its own design.
+  const auto foreign_character_array = fsim::frontend::parse_text(
+      "vhdl_invalid_character_array_case.vhd",
+      R"(
+entity vhdl_invalid_character_array_case is end entity;
+architecture rtl of vhdl_invalid_character_array_case is
+  type scal_t is array (1 to 2) of character;
+  type other_t is array (1 to 2) of character;
+  constant other_value : other_t := "TH";
+begin
+  process
+    variable selector : scal_t := "TH";
+  begin
+    case selector is
+      when other_value => null;
+      when others => null;
+    end case;
+    wait;
+  end process;
+end architecture;
+)",
+      fsim::frontend::Language::Vhdl2008);
+  assert(foreign_character_array.ok());
+  const auto foreign_character_array_rejected = compile_and_elaborate(
+      foreign_character_array.design,
+      "vhdl:work.vhdl_invalid_character_array_case(rtl)");
+  assert(!foreign_character_array_rejected.ok());
+  assert(has_diagnostic(
+      foreign_character_array_rejected, "FSIM-VHDL-TYPE-001"));
 
   const auto restricted_character_with_others = fsim::frontend::parse_text(
       "vhdl_restricted_character_case_with_others.vhd",

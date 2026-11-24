@@ -5,6 +5,7 @@
 // elements and record elements below it. A shape is composed from the object
 // an expression names (its declared subtype, the actual a formal or port takes
 // its bounds from, an alias's object) and the selections applied to it.
+#include "fsim/semantic/vhdl_subtype_marks.hpp"
 #include "lowerer_internal.hpp"
 
 #include <limits>
@@ -161,20 +162,6 @@ std::optional<Lowerer::HirVhdlShape> Lowerer::hir_vhdl_subtype_shape(
 {
     if (specialized_hir_unit_ == nullptr) {
         return std::nullopt;
-    }
-    // A subtype that a package instance declares reads that instance's
-    // generics (IEEE 1076-2008 4.9).
-    const SizeRestoreGuard instance_frames { hir_generic_binding_frames_ };
-    if (declared.type_mark.spelling.find('.') != std::string::npos) {
-        semantic::vhdl::Name mark;
-        mark.spelling = declared.type_mark.spelling;
-        if (const auto member
-            = hir_resolver().resolve_vhdl_package_members(mark, scope)
-                  .unique();
-            member && member->package_instance
-            && !member->generic_bindings.empty()) {
-            hir_generic_binding_frames_.push_back(member->generic_bindings);
-        }
     }
     const auto subtype = hir_effective_vhdl_subtype(declared).value_or(declared);
     // The number of index ranges: the array type's dimensions, one for a
@@ -886,12 +873,7 @@ Lowerer::hir_vhdl_concatenation_subtype(
                 type->vhdl->declaration);
             declaration && declaration->vhdl != nullptr) {
             array->type_mark.spelling = declaration->vhdl->name;
-            semantic::vhdl::Name root_mark;
-            root_mark.spelling = declaration->vhdl->name;
-            root_mark.canonical = declaration->vhdl->name;
-            root_mark.selected = type->vhdl->declaration;
-            root_mark.analyzed = true;
-            array->written_type_mark = std::move(root_mark);
+            semantic::vhdl::set_declared_mark(*array, type->vhdl->declaration);
         }
     }
     std::erase_if(array->constraints, [](const RangeConstraint& range) {

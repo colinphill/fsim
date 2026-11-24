@@ -273,17 +273,22 @@ bool Lowerer::lower_hir_vhdl_vital_state_table_call(
 
     std::optional<RegisterId> previous_register;
     auto previous_width = data_width;
+    // PreviousDataIn shorter than DataIn is the run-time error ErrVctLng of
+    // the body (IEEE 1076.4-2000 VitalStateTable, :17813-17818), not a
+    // static one: ERROR "VitalStateTable: Vector (array) lengths not equal.
+    // PreviousDataIn<DataIn" and Result becomes all 'X'.
+    bool previous_too_short { };
     if (variable_profile) {
         const auto previous_binding = binding(*previous_expression, true);
         if (!previous_binding || !previous_binding->local
-            || previous_binding->domain != frontend::ValueDomain::Logic9
-            || previous_binding->width < data_width) {
+            || previous_binding->domain != frontend::ValueDomain::Logic9) {
             report("FSIM-ELAB-VITAL-014",
                 "VitalStateTable PreviousDataIn must be a writable "
-                "standard-logic vector at least as wide as DataIn",
+                "standard-logic vector",
                 hir_expression_span(*previous_expression, statement_span));
             return true;
         }
+        previous_too_short = previous_binding->width < data_width;
         previous_register = previous_binding->local;
         previous_width = previous_binding->width;
     } else if (data_width != 0U) {
@@ -293,6 +298,24 @@ bool Lowerer::lower_hir_vhdl_vital_state_table_call(
             SignalLastValue { *previous_register, *data_signal });
     }
     if (!valid) {
+        return true;
+    }
+    if (previous_too_short) {
+        const auto never = load_constant(unsigned_value(0U, 1U),
+            frontend::ValueDomain::Boolean);
+        process_.operations.emplace_back(Assert { never,
+            InternedString { std::string {
+                "VitalStateTable: Vector (array) lengths not equal. "
+                "PreviousDataIn<DataIn" } },
+            AssertionSeverity::error, runtime_source_location(statement_span) });
+        const auto unknown = allocate_register(
+            result_width, frontend::ValueDomain::Logic9);
+        runtime::PackedLogic4 packed(result_width);
+        packed.fill(runtime::Logic9::x);
+        process_.operations.emplace_back(
+            LoadConstant { unknown, std::move(packed) });
+        process_.operations.emplace_back(
+            CopyRegister { result_register, unknown });
         return true;
     }
 
@@ -440,11 +463,23 @@ bool Lowerer::lower_hir_vhdl_vital_state_table_call(
     // symbol, and the whole result is 'X' (:19045-19075). Rows in table order
     // are matched first-to-last, so the error is raised only when this row is
     // the one that matched (no earlier row matched).
-    struct OutputError {
+    // An input column holding 'Z' (ValidStateTableInput) or a present-state
+    // column holding a symbol other than X, 0, 1, -, B (ValidStateTableState)
+    // is the run-time error ErrInpSym / ErrStaSym of StateMatch
+    // (:18980-19017): ERROR "VitalStateTable: Illegal symbol in the input
+    // portion of a Truth/State table." / "... in the state portion of a State
+    // table." with the symbol, raised when the search reaches that column
+    // (every earlier column of the row matched, no earlier row matched). The
+    // row then does not match and the search goes on with the next row
+    // (StateTableLookUp exits RowLoop before testing Err, :19095-19098).
+    struct RowErrors {
         RegisterId row_match;
-        char symbol { };
+        char bad_output { };
+        std::optional<RegisterId> symbol_reached;
+        char bad_symbol { };
+        bool state_symbol { };
     };
-    std::vector<OutputError> output_errors;  // in reverse table order
+    std::vector<RowErrors> rows;  // in reverse table order
     for (auto row_id = table->vhdl->operands.rbegin();
          row_id != table->vhdl->operands.rend(); ++row_id) {
         const auto row = specialized_hir_unit_->find_expression(*row_id);
@@ -461,6 +496,7 @@ bool Lowerer::lower_hir_vhdl_vital_state_table_call(
             return true;
         }
         auto row_match = bool_constant(true);
+        RowErrors errors;
         for (std::size_t column { }; column < data_width; ++column) {
             const auto symbol_expression
                 = specialized_hir_unit_->find_expression(
@@ -469,10 +505,15 @@ bool Lowerer::lower_hir_vhdl_vital_state_table_call(
                     && symbol_expression->vhdl != nullptr
                 ? vital_state_symbol(*symbol_expression->vhdl)
                 : std::nullopt;
-            if (!symbol || *symbol == 'Z') {
+            if (symbol && *symbol == 'Z') {
+                errors.symbol_reached = row_match;
+                errors.bad_symbol = 'Z';
+                break;
+            }
+            if (!symbol) {
                 report("FSIM-ELAB-VITAL-016",
-                    "a VitalStateTable input column contains an invalid state "
-                    "symbol",
+                    "a VitalStateTable input column symbol must be a static "
+                    "VitalStateSymbolType literal",
                     hir_expression_span(
                         row->vhdl->operands[column], statement_span));
                 return true;
@@ -490,7 +531,8 @@ bool Lowerer::lower_hir_vhdl_vital_state_table_call(
             }
             row_match = both(row_match, *matched);
         }
-        for (std::size_t column { }; column < num_states; ++column) {
+        for (std::size_t column { };
+             column < num_states && !errors.symbol_reached; ++column) {
             const auto table_column = data_width + column;
             const auto symbol_expression
                 = specialized_hir_unit_->find_expression(
@@ -499,19 +541,29 @@ bool Lowerer::lower_hir_vhdl_vital_state_table_call(
                     && symbol_expression->vhdl != nullptr
                 ? vital_state_symbol(*symbol_expression->vhdl)
                 : std::nullopt;
+            if (symbol && *symbol != 'X' && *symbol != '0' && *symbol != '1'
+                && *symbol != '-' && *symbol != 'B') {
+                errors.symbol_reached = row_match;
+                errors.bad_symbol = *symbol;
+                errors.state_symbol = true;
+                break;
+            }
             const auto current = bit(result_register, result_width, column);
             const auto matched = symbol
                 ? symbol_match(*symbol, current, current, true)
                 : std::nullopt;
             if (!matched) {
                 report("FSIM-ELAB-VITAL-016",
-                    "a VitalStateTable present-state column requires X, 0, 1, "
-                    "-, or B",
+                    "a VitalStateTable present-state column requires a static "
+                    "VitalStateSymbolType literal",
                     hir_expression_span(
                         row->vhdl->operands[table_column], statement_span));
                 return true;
             }
             row_match = both(row_match, *matched);
+        }
+        if (errors.symbol_reached) {
+            row_match = bool_constant(false);
         }
         // The first illegal output symbol, the rightmost column first (k = 0
         // is the last column of the row, body :19062-19070).
@@ -539,9 +591,9 @@ bool Lowerer::lower_hir_vhdl_vital_state_table_call(
                 bad_output = *symbol;
             }
         }
-        if (bad_output != 0) {
-            output_errors.push_back({ row_match, bad_output });
-        }
+        errors.row_match = row_match;
+        errors.bad_output = bad_output;
+        rows.push_back(errors);
         for (std::size_t output { }; output < result_width; ++output) {
             const auto table_column = data_width + num_states + output;
             const auto symbol_expression
@@ -589,20 +641,36 @@ bool Lowerer::lower_hir_vhdl_vital_state_table_call(
     {
         // Forward table order: a row's error is raised when it matches and no
         // earlier row did.
+        // Every row counts: a valid row that matched ends the search too.
         auto earlier_matched = bool_constant(false);
-        for (auto error = output_errors.rbegin();
-             error != output_errors.rend(); ++error) {
-            const auto selected = both(error->row_match,
-                inverted(earlier_matched));
-            process_.operations.emplace_back(Assert {
-                inverted(selected),
-                InternedString { std::string {
-                    "VitalStateTable: Illegal symbol in the output portion "
-                    "of a Truth/State table." }
-                    + error->symbol },
-                AssertionSeverity::error,
-                runtime_source_location(statement_span) });
-            earlier_matched = either(earlier_matched, error->row_match);
+        for (auto row = rows.rbegin(); row != rows.rend(); ++row) {
+            if (row->symbol_reached) {
+                const auto selected = both(*row->symbol_reached,
+                    inverted(earlier_matched));
+                process_.operations.emplace_back(Assert {
+                    inverted(selected),
+                    InternedString { std::string { row->state_symbol
+                            ? "VitalStateTable: Illegal symbol in the state "
+                              "portion of a State table."
+                            : "VitalStateTable: Illegal symbol in the input "
+                              "portion of a Truth/State table." }
+                        + row->bad_symbol },
+                    AssertionSeverity::error,
+                    runtime_source_location(statement_span) });
+            }
+            if (row->bad_output != 0) {
+                const auto selected = both(row->row_match,
+                    inverted(earlier_matched));
+                process_.operations.emplace_back(Assert {
+                    inverted(selected),
+                    InternedString { std::string {
+                        "VitalStateTable: Illegal symbol in the output portion "
+                        "of a Truth/State table." }
+                        + row->bad_output },
+                    AssertionSeverity::error,
+                    runtime_source_location(statement_span) });
+            }
+            earlier_matched = either(earlier_matched, row->row_match);
         }
     }
     auto evaluated = outputs.front();

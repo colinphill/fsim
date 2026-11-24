@@ -109,9 +109,6 @@ struct VhdlLoweringIndex {
     std::optional<std::unordered_map<std::uint32_t,
         std::vector<semantic::DeclarationId>>>
         callables_by_nested_scope;
-    /// The package instantiation declarations, in declaration order
-    /// (IEEE 1076-2008 4.9).
-    std::optional<std::vector<semantic::DeclarationId>> package_instances;
     /// Positions in the HIR declarations of the shared variables with a
     /// declared subtype (IEEE 1076-2008 6.4.2.4).
     std::optional<std::vector<std::size_t>> shared_variables;
@@ -137,12 +134,6 @@ struct VhdlLoweringIndex {
         std::unordered_set<std::uint32_t> protected_methods;
         /// Whether the design has a unit of the IEEE VITAL packages.
         bool vital_unit { };
-        /// The entities by lowercase name (the first in HIR order wins) with
-        /// the position of each, and the lengths of those names (BD2 E1 R1b).
-        std::unordered_map<std::string,
-            std::pair<std::size_t, const semantic::vhdl::Unit*>>
-            entities_by_name;
-        std::set<std::size_t> entity_name_lengths;
     };
     std::optional<ValidationFacts> validation_facts;
 

@@ -755,25 +755,31 @@ begin
 end architecture;
 )");
     assert(family.find("FSIM-FE-VHORDER-011") == std::string::npos);
-    // The 1987-2002 and 2008-2019 families do not mix.
+    // Every edition mixes (owner 11-23): a VHDL-2019 unit uses VHDL-1993
+    // ones ...
     compile_source("ancient.vhd", "vhdl", "1993", R"(
 package ancient_values is
   constant base : integer := 3;
 end package;
 entity ancient_entity is end entity;
 )");
-    const auto incompatible = compile_source("incompatible.vhd", "vhdl", "2019", R"(
+    const auto newer_of_ancient = compile_source("newer_of_ancient.vhd", "vhdl", "2019", R"(
 use work.ancient_values.all;
-entity incompatible_package is end entity;
-architecture incompatible_architecture of ancient_entity is
+entity newer_of_ancient_package is end entity;
+architecture newer_of_ancient_architecture of ancient_entity is
 begin
 end architecture;
+)");
+    assert(newer_of_ancient.find("FSIM-FE-VHORDER-011") == std::string::npos);
+    // ... but a unit never depends on a user unit of a newer edition.
+    const auto incompatible = compile_source("incompatible.vhd", "vhdl", "1993", R"(
+use work.modern_values.all;
+entity incompatible_package is end entity;
 )",
         false);
     assert(incompatible.find("FSIM-FE-VHORDER-011") != std::string::npos);
     assert(incompatible.find("VHDL package") != std::string::npos);
-    assert(incompatible.find("VHDL entity") != std::string::npos);
-    assert(incompatible.find("cannot be mixed") != std::string::npos);
+    assert(incompatible.find("newer edition") != std::string::npos);
     const auto replaced = compile_source("legacy.vhd", "vhdl", "2019", R"(
 use work.legacy_values.all;
 entity replacement is end entity;
@@ -892,6 +898,443 @@ architecture rtl of \ctx_target\ is begin end architecture;
         && extended_top->vhdl->extended_primary_name);
 }
 
+// Every edition mixes by canonical types (owner 11-23): a VHDL-2008 design
+// uses a VHDL-1993 package (constant, function, record of STD_LOGIC_VECTOR
+// and UNSIGNED) and instantiates a VHDL-1993 entity with such ports, from the
+// same workspace and from the 1993 library mapped into another workspace.
+void test_mixed_edition_canonical_types(const std::filesystem::path& directory)
+{
+    struct RestoreDirectory {
+        std::filesystem::path previous { std::filesystem::current_path() };
+        ~RestoreDirectory()
+        {
+            std::error_code error;
+            std::filesystem::current_path(previous, error);
+        }
+    } restore;
+    const auto run = [](const std::vector<std::string>& arguments) {
+        std::vector<const char*> raw;
+        for (const auto& argument : arguments) {
+            raw.push_back(argument.c_str());
+        }
+        std::istringstream input;
+        std::ostringstream output;
+        std::ostringstream error;
+        const auto status = fsim::cli::run(static_cast<int>(raw.size()), raw.data(),
+            fsim::app::make_cli_services(input), output, error);
+        return std::pair { status, output.str() + error.str() };
+    };
+    const auto write = [](const std::string& name, const std::string_view text) {
+        std::ofstream output(name);
+        output << text;
+        assert(output.good());
+    };
+    const std::string_view older = R"(
+library ieee;
+use ieee.std_logic_1164.all;
+use ieee.numeric_std.all;
+package p93 is
+  constant k : std_logic_vector(3 downto 0) := "1010";
+  function inc(x : std_logic_vector) return std_logic_vector;
+  type rec is record
+    v : std_logic_vector(3 downto 0);
+    n : unsigned(3 downto 0);
+  end record;
+end package;
+package body p93 is
+  function inc(x : std_logic_vector) return std_logic_vector is
+  begin
+    return std_logic_vector(unsigned(x) + 1);
+  end function;
+end package body;
+library ieee;
+use ieee.std_logic_1164.all;
+use ieee.numeric_std.all;
+entity leaf93 is
+  port (a : in std_logic_vector(3 downto 0); u : in unsigned(3 downto 0);
+        y : out std_logic_vector(3 downto 0); z : out unsigned(3 downto 0));
+end entity;
+architecture rtl of leaf93 is
+begin
+  y <= not a;
+  z <= u + 1;
+end architecture;
+)";
+    const auto newer = [](const std::string_view library) {
+        return std::string { R"(
+library ieee;
+use ieee.std_logic_1164.all;
+use ieee.numeric_std.all;
+library )" } + std::string { library } + ";\nuse " + std::string { library } + R"(.p93.all;
+entity top08 is end entity;
+architecture a of top08 is
+  signal s : std_ulogic_vector(3 downto 0);
+  signal v : std_logic_vector(3 downto 0) := "0011";
+  signal y : std_logic_vector(3 downto 0);
+  signal u : unsigned(3 downto 0) := "0101";
+  signal z : unsigned(3 downto 0);
+  signal r : rec;
+begin
+  s <= inc(k);
+  r.v <= k and v;
+  r.n <= u;
+  leaf : entity )" + std::string { library } + R"(.leaf93 port map (a => v, u => u, y => y, z => z);
+  process begin
+    wait for 1 ns;
+    assert s = "1011" report "s " & to_string(s) severity failure;
+    assert y = "1100" report "y " & to_string(y) severity failure;
+    assert z = "0110" report "z " & to_string(z) severity failure;
+    assert r.v = "0010" severity failure;
+    assert r.n = "0101" severity failure;
+    report "MIXED-EDITION-PASS";
+    wait;
+  end process;
+end architecture;
+)";
+    };
+    const auto simulate_top = [&](const std::string& library) {
+        write("top08.vhd", newer(library));
+        const auto compiled = run({ "fsim", "compile", "--quiet", "--standard", "2008", "top08.vhd" });
+        if (compiled.first != 0) {
+            std::cerr << compiled.second;
+        }
+        assert(compiled.first == 0);
+        const auto elaborated = run({ "fsim", "elaborate", "--quiet", "--top", "top08" });
+        if (elaborated.first != 0) {
+            std::cerr << elaborated.second;
+        }
+        assert(elaborated.first == 0);
+        const auto simulated = run({ "fsim", "simulate" });
+        if (simulated.first != 0
+            || simulated.second.find("MIXED-EDITION-PASS") == std::string::npos) {
+            std::cerr << simulated.second;
+        }
+        assert(simulated.first == 0);
+        assert(simulated.second.find("MIXED-EDITION-PASS") != std::string::npos);
+    };
+
+    // The same workspace.
+    const auto same = directory / "mixed-edition-same";
+    std::filesystem::create_directory(same);
+    std::filesystem::current_path(same);
+    write("p93.vhd", older);
+    assert(run({ "fsim", "compile", "--quiet", "--standard", "1993", "--library", "lib93", "p93.vhd" }).first == 0);
+    simulate_top("lib93");
+
+    // The 1993 library mapped into another workspace.
+    const auto mapped = directory / "mixed-edition-mapped";
+    std::filesystem::create_directory(mapped);
+    std::filesystem::current_path(mapped);
+    const auto mapped_library = (same / ".fsim" / "libraries" / "lib93").string();
+    assert(run({ "fsim", "library", "map", "lib93", mapped_library }).first == 0);
+    simulate_top("lib93");
+
+    // Types of one edition keep their own relations in a mixed design: a
+    // VHDL-1993 component port of STD_ULOGIC_VECTOR bound to a VHDL-1993
+    // entity port of STD_LOGIC_VECTOR (distinct types in 1993) is rejected
+    // under a VHDL-2008 top too.
+    const auto strict = directory / "mixed-edition-strict-1993";
+    std::filesystem::create_directory(strict);
+    std::filesystem::current_path(strict);
+    write("l.vhd", R"(
+library ieee; use ieee.std_logic_1164.all;
+entity leaf is port (a : in std_logic_vector(1 downto 0)); end leaf;
+architecture a of leaf is begin end a;
+)");
+    write("t.vhd", R"(
+library ieee; use ieee.std_logic_1164.all;
+entity t93 is end t93;
+architecture a of t93 is
+  component leaf port (a : in std_ulogic_vector(1 downto 0)); end component;
+  signal s : std_ulogic_vector(1 downto 0);
+begin
+  u : leaf port map (a => s);
+end a;
+)");
+    write("top.vhd", R"(
+entity top08 is end entity;
+architecture a of top08 is begin u : entity work.t93; end architecture;
+)");
+    assert(run({ "fsim", "compile", "--quiet", "--standard", "1993", "l.vhd", "t.vhd" }).first == 0);
+    assert(run({ "fsim", "compile", "--quiet", "--standard", "2008", "top.vhd" }).first == 0);
+    const auto late = run({ "fsim", "elaborate", "--quiet", "--top", "top08" });
+    if (late.second.find("FSIM-ELAB-VHCOMP-007") == std::string::npos) {
+        std::cerr << late.second;
+    }
+    assert(late.first != 0);
+    assert(late.second.find("FSIM-ELAB-VHCOMP-007") != std::string::npos);
+
+    // A VHDL-1987 file parameter (an interface object of a file type) cannot
+    // cross editions (rule 6); the package's other subprograms can.
+    const auto files = directory / "mixed-edition-1987-files";
+    std::filesystem::create_directory(files);
+    std::filesystem::current_path(files);
+    write("f87.vhd", R"(
+package f87 is
+  type intfile is file of integer;
+  procedure put(f : out intfile; v : integer);
+  procedure plain(v : integer);
+end f87;
+package body f87 is
+  procedure put(f : out intfile; v : integer) is begin write(f, v); end;
+  procedure plain(v : integer) is begin end;
+end f87;
+)");
+    assert(run({ "fsim", "compile", "--quiet", "--standard", "1987", "f87.vhd" }).first == 0);
+    const auto caller = [](const bool file_call) {
+        return std::string { R"(
+use work.f87.all;
+entity u93 is end entity;
+architecture a of u93 is
+begin
+  process
+    file f : intfile open write_mode is "x.bin";
+  begin
+)" } + (file_call ? "    put(f, 1);\n" : "") + R"(    plain(2);
+    wait;
+  end process;
+end architecture;
+)";
+    };
+    write("u93.vhd", caller(true));
+    const auto rejected = run({ "fsim", "compile", "--quiet", "--standard", "1993", "u93.vhd" });
+    assert(rejected.first != 0);
+    assert(rejected.second.find("FSIM-FE-VHORDER-011") != std::string::npos);
+    assert(rejected.second.find("VHDL-1987 file parameter") != std::string::npos);
+    write("u93.vhd", caller(false));
+    const auto accepted = run({ "fsim", "compile", "--quiet", "--standard", "1993", "u93.vhd" });
+    if (accepted.first != 0) {
+        std::cerr << accepted.second;
+    }
+    assert(accepted.first == 0);
+}
+
+// A value assigned to an object of an enumeration subtype belongs to the
+// subtype (IEEE 1076-2008 10.5.2.1, 10.6.2.1, 4.2.2.1): a nine-value X01
+// variable, signal and parameter reject 'Z' on both engines; a VHDL-1987
+// CHARACTER (NUL to DEL, owner 11-23 rule 3) rejects CHARACTER'VAL(200)
+// from a VHDL-1993 caller and accepts 'A'.
+void test_enumeration_subtype_checks(const std::filesystem::path& directory)
+{
+    struct RestoreDirectory {
+        std::filesystem::path previous { std::filesystem::current_path() };
+        ~RestoreDirectory()
+        {
+            std::error_code error;
+            std::filesystem::current_path(previous, error);
+        }
+    } restore;
+    const auto run = [](const std::vector<std::string>& arguments) {
+        std::vector<const char*> raw;
+        for (const auto& argument : arguments) {
+            raw.push_back(argument.c_str());
+        }
+        std::istringstream input;
+        std::ostringstream output;
+        std::ostringstream error;
+        const auto status = fsim::cli::run(static_cast<int>(raw.size()), raw.data(),
+            fsim::app::make_cli_services(input), output, error);
+        return std::pair { status, output.str() + error.str() };
+    };
+    const auto write = [](const std::string& name, const std::string_view text) {
+        std::ofstream output(name);
+        output << text;
+        assert(output.good());
+    };
+    const auto expect = [&](const std::string& top, const bool passes) {
+        assert(run({ "fsim", "elaborate", "--quiet", "--top", top }).first == 0);
+        for (const std::string engine : { "v4", "interpreter" }) {
+            const auto simulated = run({ "fsim", "simulate", "--engine", engine });
+            const bool reached = simulated.second.find("SUBTYPE-REACHED") != std::string::npos;
+            const bool failed = simulated.second.find("subtype range check failed") != std::string::npos;
+            if (reached != passes || failed == passes) {
+                std::cerr << top << ' ' << engine << ": " << simulated.second;
+            }
+            assert(reached == passes);
+            assert(failed != passes);
+        }
+    };
+
+    const auto x01 = directory / "enumeration-subtype-x01";
+    std::filesystem::create_directory(x01);
+    std::filesystem::current_path(x01);
+    const std::vector<std::pair<std::string, std::string>> cases {
+        { "x01_variable", R"(
+  process
+    variable x : X01;
+    variable z : std_ulogic := 'Z';
+  begin
+    x := z;
+    report "SUBTYPE-REACHED";
+    wait;
+  end process;
+)" },
+        { "x01_signal", R"(
+  signal x : X01;
+  signal z : std_ulogic := 'Z';
+begin
+  process begin
+    wait for 1 ns;
+    x <= z;
+    wait for 1 ns;
+    report "SUBTYPE-REACHED";
+    wait;
+  end process;
+)" },
+        { "x01_parameter", R"(
+  procedure p(v : X01) is begin end;
+begin
+  process
+    variable z : std_ulogic := 'Z';
+  begin
+    p(z);
+    report "SUBTYPE-REACHED";
+    wait;
+  end process;
+)" },
+    };
+    for (const auto& [name, body] : cases) {
+        const bool declarations = body.find("\nbegin\n") != std::string::npos;
+        write(name + ".vhd", "library ieee; use ieee.std_logic_1164.all;\nentity " + name
+                + " is end entity;\narchitecture a of " + name + " is\n"
+                + (declarations ? "" : "begin\n") + body + "end architecture;\n");
+        assert(run({ "fsim", "compile", "--quiet", "--standard", "2008", name + ".vhd" }).first == 0);
+        expect(name, false);
+    }
+
+    const auto character = directory / "enumeration-subtype-1987-character";
+    std::filesystem::create_directory(character);
+    std::filesystem::current_path(character);
+    write("c87.vhd", R"(
+package c87 is
+  procedure take(c : character);
+end c87;
+package body c87 is
+  procedure take(c : character) is
+    variable v : character;
+  begin
+    v := c;
+  end;
+end c87;
+)");
+    assert(run({ "fsim", "compile", "--quiet", "--standard", "1987", "c87.vhd" }).first == 0);
+    for (const auto& [name, value, passes] : {
+             std::tuple { std::string { "high" }, std::string { "character'val(200)" }, false },
+             std::tuple { std::string { "low" }, std::string { "'A'" }, true } }) {
+        const auto top = "t93_" + name;
+        write(top + ".vhd", "use work.c87.all;\nentity " + top + " is end " + top
+                + ";\narchitecture a of " + top + " is\nbegin\n  process\n  begin\n    take("
+                + value + ");\n    report \"SUBTYPE-REACHED\";\n    wait;\n  end process;\nend a;\n");
+        assert(run({ "fsim", "compile", "--quiet", "--standard", "1993", top + ".vhd" }).first == 0);
+        expect(top, passes);
+    }
+
+    // Ports (owner 11-23): a formal whose subtype is narrower than its
+    // actual's is checked at run time in the direction values cross it
+    // (14.7.3), never rejected at elaboration; the 1987 CHARACTER port the
+    // same way from a 1993 design.
+    write("leaf87.vhd", R"(
+entity leaf87 is
+  port (p : in character);
+end leaf87;
+architecture a of leaf87 is
+begin
+  process
+  begin
+    wait for 1 ns;
+    assert false report "SUBTYPE-REACHED" severity note;
+    wait;
+  end process;
+end a;
+)");
+    assert(run({ "fsim", "compile", "--quiet", "--standard", "1987", "leaf87.vhd" }).first == 0);
+    for (const auto& [name, value, passes] : {
+             std::tuple { std::string { "high" }, std::string { "character'val(200)" }, false },
+             std::tuple { std::string { "low" }, std::string { "'A'" }, true } }) {
+        const auto top = "p93_" + name;
+        write(top + ".vhd", "entity " + top + " is end " + top + ";\narchitecture a of " + top
+                + " is\n  signal s : character := " + value
+                + ";\nbegin\n  l : entity work.leaf87 port map (s);\nend a;\n");
+        assert(run({ "fsim", "compile", "--quiet", "--standard", "1993", top + ".vhd" }).first == 0);
+        expect(top, passes);
+    }
+
+    const auto ports = directory / "enumeration-subtype-ports";
+    std::filesystem::create_directory(ports);
+    std::filesystem::current_path(ports);
+    struct PortCase {
+        std::string name;
+        std::string formal;
+        std::string actual;
+        std::string leaf;
+        bool passes;
+    };
+    const std::vector<PortCase> port_cases {
+        { "x01_in_z", "p : in X01", "signal s : std_ulogic := 'Z'", "", false },
+        { "x01_in_one", "p : in X01", "signal s : std_ulogic := '1'", "", true },
+        { "x01_out_z", "p : out std_ulogic", "signal s : X01", "p <= 'Z' after 1 ns;", false },
+        { "natural_in_negative", "p : in natural", "signal s : integer := -1", "", false },
+        { "natural_in_five", "p : in natural", "signal s : integer := 5", "", true },
+    };
+    for (const auto& port : port_cases) {
+        write(port.name + ".vhd", "library ieee; use ieee.std_logic_1164.all;\nentity "
+                + port.name + "_leaf is port (" + port.formal + "); end entity;\narchitecture a of "
+                + port.name + "_leaf is\nbegin\n  " + port.leaf
+                + "\nend architecture;\nlibrary ieee; use ieee.std_logic_1164.all;\nentity "
+                + port.name + " is end entity;\narchitecture a of " + port.name + " is\n  "
+                + port.actual + ";\nbegin\n  l : entity work." + port.name
+                + "_leaf port map (s);\n  process\n  begin\n    wait for 2 ns;\n"
+                  "    report \"SUBTYPE-REACHED\";\n    wait;\n  end process;\nend architecture;\n");
+        assert(run({ "fsim", "compile", "--quiet", "--standard", "2008", port.name + ".vhd" }).first == 0);
+        expect(port.name, port.passes);
+    }
+    // A checked input port takes its actual's value in the same delta as a
+    // port that aliases its actual (14.7.3.3).
+    write("x01_delta.vhd", R"(library ieee; use ieee.std_logic_1164.all;
+entity x01_delta_leaf is port (p : in X01; seen : out natural := 0); end entity;
+architecture a of x01_delta_leaf is
+begin
+  process
+  begin
+    wait for 1 ns;
+    for i in 1 to 5 loop
+      wait for 0 ns;
+      if p = '1' then
+        seen <= i;
+        exit;
+      end if;
+    end loop;
+    wait;
+  end process;
+end architecture;
+library ieee; use ieee.std_logic_1164.all;
+entity x01_delta is end entity;
+architecture a of x01_delta is
+  signal s : std_ulogic := '0';
+  signal seen : natural;
+begin
+  l : entity work.x01_delta_leaf port map (s, seen);
+  process
+  begin
+    wait for 1 ns;
+    s <= '1';
+    wait for 2 ns;
+    report "SEEN " & integer'image(seen);
+    wait;
+  end process;
+end architecture;
+)");
+    assert(run({ "fsim", "compile", "--quiet", "--standard", "2008", "x01_delta.vhd" }).first == 0);
+    assert(run({ "fsim", "elaborate", "--quiet", "--top", "x01_delta" }).first == 0);
+    for (const std::string engine : { "v4", "interpreter" }) {
+        const auto simulated = run({ "fsim", "simulate", "--engine", engine });
+        if (simulated.second.find("SEEN 1") == std::string::npos) {
+            std::cerr << "x01_delta " << engine << ": " << simulated.second;
+        }
+        assert(simulated.second.find("SEEN 1") != std::string::npos);
+    }
+}
+
 } // namespace
 
 int main()
@@ -906,6 +1349,8 @@ int main()
     test_compiled_body_conformance(directory.path);
     test_missing_workspace_entity(directory.path);
     test_workspace_compile_environment_isolation(directory.path);
+    test_mixed_edition_canonical_types(directory.path);
+    test_enumeration_subtype_checks(directory.path);
     test_vhdl_identifier_forms_survive_compiled_metadata_round_trip(
         directory.path);
 }

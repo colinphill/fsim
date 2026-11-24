@@ -114,6 +114,14 @@ class ApplicationTestFixture {
   void test_class_hir_failure_routes();
   void test_class_hir_report_exceptions();
   void test_class_simulation_integration();
+  // The parts of test_class_simulation_integration, each its own CTest
+  // case (fsim.application.classes, classes_native_cache,
+  // classes_artifacts, classes_multiple_roots).
+  fsim::project::Config class_simulation_config();
+  void test_class_simulation_engines();
+  void test_class_native_cache();
+  void test_class_artifacts();
+  void test_class_multiple_roots();
   void test_specialization_and_packages();
   void test_mixed_language_and_generate();
   void test_multiple_roots();

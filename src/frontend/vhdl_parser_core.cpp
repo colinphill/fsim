@@ -139,38 +139,8 @@ void record_vhdl_spellings(
 
 }  // namespace
 
-namespace {
-
-std::mutex& template_provider_mutex()
-{
-    static std::mutex mutex;
-    return mutex;
-}
-
-std::shared_ptr<const VhdlTemplateProvider>& template_provider_slot()
-{
-    static std::shared_ptr<const VhdlTemplateProvider> provider;
-    return provider;
-}
-
-}  // namespace
-
-void set_vhdl_template_provider(
-    std::shared_ptr<const VhdlTemplateProvider> provider)
-{
-    const std::lock_guard lock { template_provider_mutex() };
-    template_provider_slot() = std::move(provider);
-}
-
-std::shared_ptr<const VhdlTemplateProvider> vhdl_template_provider()
-{
-    const std::lock_guard lock { template_provider_mutex() };
-    return template_provider_slot();
-}
-
 VhdlParser::VhdlParser(LexResult lexed, const VhdlStandard standard)
     : ParserBase(std::move(lexed.tokens), std::move(lexed.diagnostics))
-    , template_provider_(vhdl_template_provider())
     , vhdl_standard_(standard)
 {
     move_vhdl_generic_subprogram_headers(tokens_);
@@ -188,17 +158,6 @@ ParseResult VhdlParser::run()
             std::make_move_iterator(pending_context.end()));
         pending_context.clear();
     };
-    // Package templates declared in a block or generate declarative part
-    // follow the design unit that contains them (IEEE 1076-2008 11.2).
-    const auto append_nested_packages
-        = [&](const std::vector<VhdlContextItem>& context) {
-              for (auto& nested : nested_package_units_) {
-                  nested.vhdl_context.insert(nested.vhdl_context.begin(),
-                      context.begin(), context.end());
-                  design.units.push_back(std::move(nested));
-              }
-              nested_package_units_.clear();
-          };
     while (!at_end()) {
         numeric_bit_context_ = std::ranges::any_of(pending_context, [](const VhdlContextItem& item) {
             return item.kind == VhdlContextItemKind::UseClause && std::ranges::any_of(item.selected_names, [](const std::string_view name) {
@@ -255,59 +214,37 @@ ParseResult VhdlParser::run()
                 pending_context.push_back(std::move(*item));
             }
         } else if (match_keyword("entity", true)) {
-            const auto context = pending_context;
             auto unit = parse_entity(previous());
             record_primary_use_names("entity:" + unit.name);
             attach_context(unit);
             design.units.push_back(std::move(unit));
-            append_nested_packages(context);
         } else if (match_keyword("architecture", true)) {
-            const auto context = pending_context;
             auto unit = parse_architecture(previous());
             attach_context(unit);
             design.units.push_back(std::move(unit));
-            append_nested_packages(context);
         } else if (match_keyword("configuration", true)) {
             auto unit = parse_vhdl_configuration(previous());
             attach_context(unit);
             design.units.push_back(std::move(unit));
-        } else if (keyword("package", 0, true) && keyword("new", 3, true)
-            && expand_vhdl_library_package_instance()) {
-            // The instance was expanded in place into a package and body.
-            continue;
         } else if (match_keyword("package", true)) {
             const auto start = previous();
-            const auto start_index = position() - 1U;
-            const auto expansion = std::ranges::find_if(
-                expanded_package_instances_, [&](const auto& instance) {
-                    return start_index >= instance.begin
-                        && start_index < instance.end;
-                });
-            const auto expanded = expansion != expanded_package_instances_.end();
-            const std::string instance_template
-                = expanded ? expansion->template_name : std::string { };
-            const auto context = pending_context;
             if (match_keyword("body", true)) {
                 auto unit = parse_package(start, true);
-                unit.vhdl_package_instance_expansion = expanded;
-                unit.vhdl_package_instance_template = instance_template;
+                attach_context(unit);
+                design.units.push_back(std::move(unit));
+            } else if (keyword("new", 2, true)) {
+                // A design-unit package instantiation (IEEE 1076-2019 4.9,
+                // 13.1): an instance unit, no declarations of its own.
+                auto unit = parse_vhdl_library_package_instance(start);
+                record_primary_use_names("package:" + unit.name);
                 attach_context(unit);
                 design.units.push_back(std::move(unit));
             } else {
                 auto unit = parse_package(start);
                 record_primary_use_names("package:" + unit.name);
-                unit.vhdl_package_instance_expansion = expanded;
-                unit.vhdl_package_instance_template = instance_template;
                 attach_context(unit);
                 design.units.push_back(std::move(unit));
             }
-            // Nested packages follow their enclosing unit, with its context.
-            for (auto& nested : nested_package_units_) {
-                nested.vhdl_context.insert(nested.vhdl_context.begin(),
-                    context.begin(), context.end());
-                design.units.push_back(std::move(nested));
-            }
-            nested_package_units_.clear();
         } else {
             const auto unexpected = advance();
             error(unexpected, "FSIM-VHDL-UNSUPPORTED-001",
@@ -370,8 +307,7 @@ ParseResult VhdlParser::run()
         }
     }
     design.vhdl_profile_compatible = vhdl_profile_compatible_;
-    return ParseResult { std::move(design), std::move(diagnostics_),
-        std::move(template_dependencies_) };
+    return ParseResult { std::move(design), std::move(diagnostics_) };
 }
 
 void VhdlParser::record_primary_use_names(const std::string& key)
@@ -597,6 +533,38 @@ DesignUnit VhdlParser::parse_context_declaration(const Token& start)
     return unit;
 }
 
+DesignUnit VhdlParser::parse_local_vhdl_package(const Token& start, const bool body)
+{
+    // A local package is a declarative item of the unit being parsed, not a
+    // design unit: the state the parser keeps for that unit (named types,
+    // the secondary unit key, use clauses of nested declarative parts,
+    // implicit subprogram instances of calls) stays the unit's.
+    auto saved_types = vhdl_named_types_;
+    auto saved_kinds = vhdl_named_type_kinds_;
+    auto saved_key = secondary_primary_key_;
+    auto saved_context = std::move(deferred_context_items_);
+    auto saved_functions = std::move(pending_call_function_instances_);
+    auto saved_procedures = std::move(pending_call_procedure_instances_);
+    deferred_context_items_.clear();
+    pending_call_function_instances_.clear();
+    pending_call_procedure_instances_.clear();
+    auto nested = parse_package(start, body);
+    vhdl_named_types_ = std::move(saved_types);
+    vhdl_named_type_kinds_ = std::move(saved_kinds);
+    secondary_primary_key_ = std::move(saved_key);
+    pending_call_function_instances_ = std::move(saved_functions);
+    pending_call_procedure_instances_ = std::move(saved_procedures);
+    // Its use clauses (of its own declarative part and of the subprograms
+    // in it) are the enclosing unit's context items: the analysis places
+    // each in the innermost region whose span holds it (12.4).
+    deferred_context_items_ = std::move(saved_context);
+    for (auto& item : nested.vhdl_context) {
+        deferred_context_items_.push_back(std::move(item));
+    }
+    nested.vhdl_context.clear();
+    return nested;
+}
+
 DesignUnit VhdlParser::parse_package(const Token& start, const bool body)
 {
     vhdl_named_types_.clear();
@@ -695,24 +663,8 @@ DesignUnit VhdlParser::parse_package(const Token& start, const bool body)
             // (IEEE 1076-2008 4.7, 4.8; earlier standards forbid it).
             const auto nested_start = advance();
             const bool nested_body = match_keyword("body", true);
-            auto saved_types = vhdl_named_types_;
-            auto saved_kinds = vhdl_named_type_kinds_;
-            auto nested = parse_package(nested_start, nested_body);
-            vhdl_named_types_ = std::move(saved_types);
-            vhdl_named_type_kinds_ = std::move(saved_kinds);
-            VhdlContextItem library;
-            library.kind = VhdlContextItemKind::LibraryClause;
-            library.selected_names.push_back("work");
-            library.span = nested_start.span;
-            VhdlContextItem enclosing;
-            enclosing.kind = VhdlContextItemKind::UseClause;
-            enclosing.selected_names.push_back("work." + unit.name);
-            enclosing.selected_names.push_back(
-                "work." + unit.name + ".all");
-            enclosing.span = nested_start.span;
-            nested.vhdl_context.insert(nested.vhdl_context.begin(),
-                { std::move(library), std::move(enclosing) });
-            nested_package_units_.push_back(std::move(nested));
+            unit.vhdl_local_packages.push_back(
+                parse_local_vhdl_package(nested_start, nested_body));
         } else if (match(TokenKind::PslDirective)) {
             error(previous(), "FSIM-VHDL-PSL-009",
                 "a PSL directive is not legal in a package declarative region");
@@ -1326,17 +1278,29 @@ Type VhdlParser::parse_vhdl_unspecified_type(const Token &start) {
     };
     const auto named_incomplete_type = [&]() {
         const auto first = expect_identifier("incomplete type mark");
+        // The type mark as written (6.3); an extended identifier keeps its
+        // written form (15.4.3).
+        const auto written_part = [&](const std::string& text) {
+            return text.starts_with('\\') ? text : vhdl_name(text);
+        };
         Type component;
         component.spelling = vhdl_name(first.text);
+        component.vhdl_written_type_mark = written_part(first.text);
         while (match(TokenKind::Dot)) {
             const auto selected = expect_identifier("selected incomplete type mark");
             component.spelling += '.';
             component.spelling += vhdl_name(selected.text);
+            component.vhdl_written_type_mark += '.';
+            component.vhdl_written_type_mark += written_part(selected.text);
         }
         component.named_type = component.spelling;
         component.named_type_span = cover(first.span, previous().span);
+        component.vhdl_written_type_mark_span = component.named_type_span;
+        // `T range <>`: an index subtype definition, so the array interface
+        // type is unconstrained (6.5.3.2, 5.3.2.1).
         if (match_keyword("range", true)) {
             accept_box("incomplete index subtype");
+            info->unconstrained = true;
         }
         return component;
     };

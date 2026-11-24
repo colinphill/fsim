@@ -1924,6 +1924,32 @@ ElaboratedDesign::create_interpreter(
     return interpreter;
 }
 
+namespace {
+
+    // A run-time error of the static kernel's initialization, naming its
+    // process as a run's error does (the kernel computes the design's
+    // initial effective values as it is installed, IEEE 1076-2008 14.7.5.2).
+    class KernelInitializationError final
+        : public runtime::simir::InterpreterError {
+    public:
+        KernelInitializationError(const runtime::simir::InterpreterError& cause,
+            const std::string_view process_name)
+            : InterpreterError(cause)
+            , text_(std::string { cause.what() } + "; process '"
+                  + std::string { process_name } + "'")
+        {
+        }
+        [[nodiscard]] const char* what() const noexcept override
+        {
+            return text_.c_str();
+        }
+
+    private:
+        std::string text_;
+    };
+
+} // namespace
+
 std::unique_ptr<runtime::simir::Interpreter>
 ElaboratedDesign::create_interpreter(
     const runtime::SchedulerOptions options,
@@ -1933,6 +1959,8 @@ ElaboratedDesign::create_interpreter(
     if (plan.disabled || !plan.spec) {
         throw std::invalid_argument("static kernel plan is empty");
     }
+    // The design's own processes (an error of the kernel's host has none).
+    const auto design_processes = process_count();
     // A design without members (hosted processes or commit programs only):
     // the kernel's host is a process of its own, added after the design's
     // processes (plan_static_kernel).
@@ -1975,8 +2003,18 @@ ElaboratedDesign::create_interpreter(
         spec.host_original = std::move(fused_sink_originals_.at(0));
     }
     fused_sink_originals_.clear();
-    runtime::simir::InterpreterProgramAccess::install_static_kernel(
-        *interpreter, std::move(spec));
+    try {
+        runtime::simir::InterpreterProgramAccess::install_static_kernel(
+            *interpreter, std::move(spec));
+    } catch (const KernelInitializationError&) {
+        throw;
+    } catch (const runtime::simir::InterpreterError& error) {
+        if (error.process() >= design_processes) {
+            throw;
+        }
+        throw KernelInitializationError { error,
+            interpreter->process_program(error.process()).name };
+    }
     return interpreter;
 }
 

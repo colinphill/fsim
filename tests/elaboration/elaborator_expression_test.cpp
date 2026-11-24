@@ -207,7 +207,7 @@ end architecture;
         "vhdl:work.vhdl_mismatched_case(rtl)");
     assert(!rejected_vhdl_case.ok());
     assert(has_diagnostic(
-        rejected_vhdl_case, "FSIM-ELAB-VHDLCASE-001"));
+        rejected_vhdl_case, "FSIM-VHDL-TYPE-001"));
 
     const auto conditional_process = fsim::frontend::parse_text(
         "conditional_process.sv",
@@ -632,9 +632,9 @@ architecture rtl of vhdl_power is
   signal negative_base : signed(7 downto 0);
   signal zero_exponent : unsigned(7 downto 0);
 begin
-  positive <= "00000011" ** 4;
-  negative_base <= "11111110" ** 3;
-  zero_exponent <= "00000111" ** 0;
+  positive <= to_unsigned(3 ** 4, 8);
+  negative_base <= to_signed((-2) ** 3, 8);
+  zero_exponent <= to_unsigned(7 ** 0, 8);
 end architecture;
 )",
         fsim::frontend::Language::Vhdl2008);
@@ -693,7 +693,7 @@ end architecture;
         "vhdl:work.invalid_vhdl_power(rtl)");
     assert(!rejected_vhdl_power.ok());
     assert(has_diagnostic(
-        rejected_vhdl_power, "FSIM-ELAB-091"));
+        rejected_vhdl_power, "FSIM-VHDL-TYPE-001"));
     assert(!has_diagnostic(
         rejected_vhdl_power, "FSIM-ELAB-VHSUBTYPE-003"));
 
@@ -829,7 +829,7 @@ end architecture;
     assert(!rejected_mismatched_vhdl_2019_conditional.ok());
     assert(has_diagnostic(
         rejected_mismatched_vhdl_2019_conditional,
-        "FSIM-ELAB-VHCOND-002"));
+        "FSIM-VHDL-TYPE-001"));
 
     const auto invalid_vhdl_2019_condition =
         fsim::frontend::parse_text(
@@ -853,7 +853,7 @@ end architecture;
     assert(!rejected_invalid_vhdl_2019_condition.ok());
     assert(has_diagnostic(
         rejected_invalid_vhdl_2019_condition,
-        "FSIM-ELAB-VHCOND-003"));
+        "FSIM-VHDL-TYPE-001"));
 
     const auto signedness_casts = fsim::frontend::parse_text(
         "signedness_casts.sv",
@@ -2126,16 +2126,21 @@ use ieee.std_logic_1164.all;
 use ieee.numeric_std.all;
 architecture rtl of vhdl_attribute_negative is
   signal source : std_logic;
-  signal duration : signed(63 downto 0);
+  signal delay_time : time := 1 ns;
+  signal bus_value : std_logic_vector(3 downto 0);
   signal flag : boolean;
   signal value : std_logic;
+  signal toggled : bit;
 begin
   invalid: process
+    variable index : integer := 1;
   begin
-    flag <= source'stable(-1);
-    flag <= source'quiet(duration);
-    flag <= source'transaction(1);
-    value <= source'delayed(-1);
+    -- A negative duration (16.2.3), a nonstatic duration, and a prefix
+    -- that is not a static signal name (16.2.4).
+    flag <= source'stable(-1 ns);
+    flag <= source'quiet(delay_time);
+    toggled <= bus_value(index)'transaction;
+    value <= source'delayed(-1 ns);
     value <= source'driving_value;
     wait;
   end process;
@@ -2155,6 +2160,45 @@ end architecture;
              "FSIM-ELAB-VHATTR-007" }) {
         assert(has_diagnostic(rejected_vhdl_attributes, code));
     }
+
+    // Analysis (IEEE 1076-2019 12.5) rejects the four mistyped attribute
+    // arguments: these forms live in a source of their own.
+    const auto vhdl_attribute_typed = fsim::frontend::parse_text(
+        "vhdl_attribute_negative.vhd",
+        R"(
+library ieee;
+use ieee.std_logic_1164.all;
+use ieee.numeric_std.all;
+entity vhdl_attribute_negative is
+end entity;
+
+library ieee;
+use ieee.std_logic_1164.all;
+use ieee.numeric_std.all;
+architecture rtl of vhdl_attribute_negative is
+  signal source : std_logic;
+  signal duration : signed(63 downto 0);
+  signal flag : boolean;
+  signal value : std_logic;
+begin
+  invalid: process
+  begin
+    flag <= source'stable(-1);
+    flag <= source'quiet(duration);
+    flag <= source'transaction(1);
+    value <= source'delayed(-1);
+    wait;
+  end process;
+end architecture;
+)",
+        fsim::frontend::Language::Vhdl2008);
+    assert(vhdl_attribute_typed.ok());
+    const auto rejected_vhdl_attribute_typed = compile_and_elaborate(
+        vhdl_attribute_typed.design,
+        "vhdl:work.vhdl_attribute_negative(rtl)");
+    assert(!rejected_vhdl_attribute_typed.ok());
+    assert(has_diagnostic(
+        rejected_vhdl_attribute_typed, "FSIM-VHDL-TYPE-001"));
 
     const auto vhdl_alias_driver = fsim::frontend::parse_text(
         "vhdl_driving_value_alias.vhd",

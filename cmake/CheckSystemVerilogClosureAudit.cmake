@@ -136,6 +136,7 @@ set(FSIM_EXPECTED_TESTS
   fsim.application.artifact_phases
   fsim.application.assertions
   fsim.application.classes
+  fsim.application.classes_artifacts
   fsim.application.expressions
   fsim.application.sv_containers
   fsim.application.systemverilog_hir

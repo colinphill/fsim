@@ -1445,7 +1445,14 @@ endmodule
 
 void ApplicationTestFixture::test_class_simulation_integration()
 {
-    std::cerr << "application classes: configure\n";
+    test_class_simulation_engines();
+    test_class_native_cache();
+    test_class_artifacts();
+    test_class_multiple_roots();
+}
+
+fsim::project::Config ApplicationTestFixture::class_simulation_config()
+{
     auto config = base_config();
     config.project.name = "class-simulation-integration";
     config.project.top = "sv:work.class_top";
@@ -1461,6 +1468,29 @@ void ApplicationTestFixture::test_class_simulation_integration()
     // library roles; the source set itself declares no uvm_pkg.
     sources.uvm_release = fsim::project::SystemVerilogUvmRelease::uvm_1_2;
     config.source_sets.push_back(std::move(sources));
+    return config;
+}
+
+void ApplicationTestFixture::test_class_simulation_engines()
+{
+    std::cerr << "application classes: configure\n";
+    const auto config = class_simulation_config();
+
+    // Every engine, and every fresh context an engine's checks start, runs
+    // the one design this configuration builds: it is built once and each
+    // use takes its own copy.
+    std::cerr << "application classes: build\n";
+    fsim::diagnostic::Engine build_diagnostics;
+    const auto shared_build = fsim::app::build_project(config, build_diagnostics);
+    if (!shared_build) {
+        for (const auto& diagnostic : build_diagnostics.diagnostics()) {
+            std::cerr << diagnostic.code << ": " << diagnostic.message << '\n';
+        }
+    }
+    assert(shared_build && !build_diagnostics.has_error());
+    const auto copy_build = [&] {
+        return std::optional<fsim::app::BuiltProject> { *shared_build };
+    };
 
     using EngineSnapshot = std::tuple<std::uint64_t, std::uint64_t, std::uint64_t,
         std::uint64_t, std::uint64_t, std::uint64_t,
@@ -1475,7 +1505,7 @@ void ApplicationTestFixture::test_class_simulation_integration()
         std::cerr << "application classes: engine " << static_cast<unsigned>(engine)
                   << " build\n";
         fsim::diagnostic::Engine diagnostics;
-        auto built = fsim::app::build_project(config, diagnostics);
+        auto built = copy_build();
         if (!built) {
             for (const auto& diagnostic : diagnostics.diagnostics()) {
                 std::cerr << diagnostic.code << ": " << diagnostic.message << '\n';
@@ -1649,7 +1679,7 @@ void ApplicationTestFixture::test_class_simulation_integration()
         }
         if (engine == fsim::app::SimulationEngine::interpreter) {
             fsim::diagnostic::Engine stale_debug_diagnostics;
-            auto stale_debug_project = fsim::app::build_project(config, stale_debug_diagnostics);
+            auto stale_debug_project = copy_build();
             assert(stale_debug_project && !stale_debug_diagnostics.has_error());
             fsim::app::Simulation stale_debug_simulation(
                 std::move(*stale_debug_project), config.run.max_deltas,
@@ -1693,7 +1723,7 @@ void ApplicationTestFixture::test_class_simulation_integration()
             const auto wait_specialization
                 = wait_component->specialization_identity;
             fsim::diagnostic::Engine wait_diagnostics;
-            auto wait_project = fsim::app::build_project(config, wait_diagnostics);
+            auto wait_project = copy_build();
             assert(wait_project && !wait_diagnostics.has_error());
             fsim::app::Simulation wait_simulation(
                 std::move(*wait_project), config.run.max_deltas, engine);
@@ -2490,7 +2520,7 @@ void ApplicationTestFixture::test_class_simulation_integration()
         if (engine == fsim::app::SimulationEngine::interpreter) {
             const auto make_fresh_context = [&]() {
                 fsim::diagnostic::Engine peer_diagnostics;
-                auto peer_project = fsim::app::build_project(config, peer_diagnostics);
+                auto peer_project = copy_build();
                 assert(peer_project && !peer_diagnostics.has_error());
                 return fsim::app::Simulation(std::move(*peer_project),
                     config.run.max_deltas,
@@ -3211,7 +3241,11 @@ void ApplicationTestFixture::test_class_simulation_integration()
     assert(portable_uvm_snapshots.size() == 3 && std::ranges::all_of(portable_uvm_snapshots | std::views::drop(1), [&](const auto& snapshot) {
         return snapshot == portable_uvm_snapshots.front();
     }));
+}
 
+void ApplicationTestFixture::test_class_native_cache()
+{
+    const auto config = class_simulation_config();
     auto cache_config = config;
     std::cerr << "application classes: native cache\n";
     cache_config.project.name = "class-native-cache";
@@ -3257,7 +3291,11 @@ void ApplicationTestFixture::test_class_simulation_integration()
             std::ios::binary | std::ios::trunc);
         restored_output << original_source;
     }
+}
 
+void ApplicationTestFixture::test_class_artifacts()
+{
+    const auto config = class_simulation_config();
     const auto object = directory / "class-object.fsimobj";
     std::cerr << "application classes: artifacts\n";
     const auto library = directory / "class-library.fsimlib";
@@ -3518,6 +3556,13 @@ void ApplicationTestFixture::test_class_simulation_integration()
     const auto mapped_property = mapped_simulation.find_signal("class_top.source_property");
     assert(mapped_property && mapped_simulation.read_signal(*mapped_property).low_word().aval == 18);
 
+    // The design source the artifact checks hid is restored.
+    std::filesystem::rename(hidden_source, class_source);
+}
+
+void ApplicationTestFixture::test_class_multiple_roots()
+{
+    const auto config = class_simulation_config();
     auto multiple = config;
     std::cerr << "application classes: multiple roots\n";
     multiple.project.name = "multi-root-class-simulation";
@@ -3525,17 +3570,20 @@ void ApplicationTestFixture::test_class_simulation_integration()
     multiple.project.tops = { { "sv:work.class_root_a", "left" },
         { "sv:work.class_root_b", "right" } };
     multiple.build.cache_path = directory / "multi-root-class-cache";
-    multiple.source_sets.front().files = { hidden_source };
+    multiple.source_sets.front().files = { class_source };
+    // The three engines run the one design this configuration builds.
+    fsim::diagnostic::Engine multiple_diagnostics;
+    const auto multiple_build = fsim::app::build_project(multiple, multiple_diagnostics);
+    if (!multiple_build) {
+        for (const auto& diagnostic : multiple_diagnostics.diagnostics()) {
+            std::cerr << diagnostic.code << ": " << diagnostic.message << '\n';
+        }
+    }
+    assert(multiple_build);
     for (const auto engine : { fsim::app::SimulationEngine::interpreter,
              fsim::app::SimulationEngine::compiled,
              fsim::app::SimulationEngine::debug }) {
-        fsim::diagnostic::Engine multiple_diagnostics;
-        auto multiple_project = fsim::app::build_project(multiple, multiple_diagnostics);
-        if (!multiple_project) {
-            for (const auto& diagnostic : multiple_diagnostics.diagnostics()) {
-                std::cerr << diagnostic.code << ": " << diagnostic.message << '\n';
-            }
-        }
+        auto multiple_project = std::optional<fsim::app::BuiltProject> { *multiple_build };
         assert(multiple_project);
         assert((multiple_project->design.roots() == std::vector<std::string> { "left", "right" }));
         fsim::app::Simulation multiple_simulation(std::move(*multiple_project),

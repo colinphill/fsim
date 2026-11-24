@@ -95,6 +95,21 @@ int fsim_application_case_systemc_matrix_event_channels() {
       &fsim::test::ApplicationTestFixture::test_systemc_matrix_event_channels);
 }
 
+int fsim_application_case_classes_native_cache() {
+  return run_application_case("class native cache",
+      &fsim::test::ApplicationTestFixture::test_class_native_cache);
+}
+
+int fsim_application_case_classes_artifacts() {
+  return run_application_case("class artifacts and relocated library",
+      &fsim::test::ApplicationTestFixture::test_class_artifacts);
+}
+
+int fsim_application_case_classes_multiple_roots() {
+  return run_application_case("class multiple roots",
+      &fsim::test::ApplicationTestFixture::test_class_multiple_roots);
+}
+
 int fsim_application_case_systemc_matrix_scheduling() {
   return run_application_case("systemc matrix scheduling",
       &fsim::test::ApplicationTestFixture::test_systemc_scheduling_matrix);

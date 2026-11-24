@@ -81,9 +81,11 @@ private:
 class Walker {
 public:
     Walker(vhdl::Hir& hir, const std::function<void(const NameSite&)>& visit,
-        std::vector<StatementId>* unresolved_loop_controls = nullptr)
+        std::vector<StatementId>* unresolved_loop_controls = nullptr,
+        const std::function<void(ExpressionId, ScopeId)>* move_scope = nullptr)
         : visit_(visit)
         , unresolved_loop_controls_(unresolved_loop_controls)
+        , move_scope_(move_scope)
         , units_(hir.mutable_units(), hir, nullptr)
         , declarations_(hir.mutable_declarations(), hir, &vhdl::Hir::find_declaration)
         , types_(hir.mutable_types(), hir, &vhdl::Hir::find_type)
@@ -93,6 +95,9 @@ public:
         , instances_(hir.mutable_instances(), hir, &vhdl::Hir::find_instance)
     {
     }
+
+    /// One declaration and its profile (visit_declaration_names).
+    void walk_declaration(const DeclarationId id) { declaration(id); }
 
     void walk(const vhdl::Unit& unit)
     {
@@ -147,6 +152,13 @@ public:
                 emit(name, scope, NameRole::use_clause);
             }
         }
+        // A design-unit package instantiation (4.9): the uninstantiated
+        // package name and the generic map actuals, in the unit's context.
+        if (owner->package_instance) {
+            emit_template(owner->package_instance->template_name,
+                owner->package_instance->generic_map, scope);
+            associations(owner->package_instance->generic_map, scope);
+        }
         for (const auto id : owner->declarations) {
             declaration(id);
         }
@@ -166,10 +178,15 @@ public:
             generate(region);
         }
         for (auto& component : owner->component_configurations) {
-            specification(component, scope);
+            specification(component, scope,
+                owner->kind == vhdl::UnitKind::architecture);
         }
         if (owner->configuration) {
-            block_configuration(*owner->configuration, scope);
+            if (owner->kind == vhdl::UnitKind::configuration) {
+                configured_block(*owner->configuration, scope, std::nullopt);
+            } else {
+                block_configuration(*owner->configuration, scope);
+            }
         }
     }
 
@@ -219,7 +236,22 @@ private:
         if (name.text().empty()) {
             return;
         }
-        visit_(NameSite { &name, scope_override_.value_or(scope), role });
+        NameSite site { &name, scope_override_.value_or(scope), role };
+        site.locals = binding_locals_;
+        visit_(site);
+    }
+
+    /// The uninstantiated package of a package instantiation, with the
+    /// generic map whose formals it binds (4.9, 6.5.7.1).
+    void emit_template(vhdl::Name& name, std::vector<vhdl::Association>& map,
+        const ScopeId scope)
+    {
+        if (name.text().empty()) {
+            return;
+        }
+        NameSite site { &name, scope_override_.value_or(scope), NameRole::ordinary };
+        site.generic_map = &map;
+        visit_(site);
     }
 
     void emit(std::optional<vhdl::Name>& name, const ScopeId scope,
@@ -280,16 +312,24 @@ private:
                 for (const auto choice : association.choices) {
                     // A choice that is a plain name (kind name, no operand)
                     // may be a record element (AggregateAssociation::
-                    // choice_spelling, 9.3.3.3) or a constant of an array
-                    // aggregate; the HIR does not tell them apart without
-                    // the aggregate's type, so it is context-resolved.
+                    // choice_spelling, 9.3.3.3) or a constant, literal or
+                    // subtype of an array aggregate; the HIR does not tell
+                    // them apart without the aggregate's type. It is
+                    // resolved by visibility without an error (role
+                    // aggregate_choice); typing makes an element simple
+                    // name of a record aggregate denote the element.
                     // Every other choice (range, call, expression) is an
                     // expression whose names are visited.
-                    const auto* const node_choice = expressions_.find(choice);
+                    auto* const node_choice = expressions_.find(choice);
                     const bool plain_name = node_choice != nullptr
                         && node_choice->kind == vhdl::ExpressionKind::name
                         && node_choice->operands.empty();
                     expression(choice, plain_name);
+                    if (plain_name
+                        && node_choice->marker == support::ExpressionMarker::none) {
+                        emit(node_choice->referenced_name, node_choice->scope,
+                            NameRole::aggregate_choice);
+                    }
                 }
             }
             expression(association.value);
@@ -314,8 +354,17 @@ private:
             // indication of an allocator `new T` (9.3.7) or of an external
             // name (8.7) carries its mark as written only: analysis makes it
             // the node's qualified_type_mark, resolved by visibility.
-            if (!node.qualified_type_mark && !node.referenced_name
-                && !node.marker_argument.empty()) {
+            // A subtype node's referenced_name is not its mark (the front
+            // end gives the node no name text). The mark is always stored in
+            // qualified_type_mark (the one record readers consume), so the
+            // result never depends on whether a link pass made one before.
+            const bool subtype_node
+                = node.marker == support::ExpressionMarker::vhdl_subtype;
+            if (!node.qualified_type_mark && !subtype_node
+                && node.referenced_name && !node.referenced_name->text().empty()) {
+                node.qualified_type_mark = *node.referenced_name;
+            }
+            if (!node.qualified_type_mark && !node.marker_argument.empty()) {
                 vhdl::Name mark;
                 mark.spelling = node.marker_argument;
                 mark.canonical = mark.spelling;
@@ -354,12 +403,23 @@ private:
                 emit(node.referenced_name, node.scope, NameRole::ordinary);
             }
             break;
+        case vhdl::ExpressionKind::unary:
+        case vhdl::ExpressionKind::binary:
+            // `work.P."-"(v)`: a function call through an expanded name
+            // whose suffix is an operator symbol (8.3, 4.5.2), which the
+            // front end keeps as an operator node. Its written name is
+            // resolved by visibility like any expanded name; a plain
+            // operator `a - b` has a one-part name typing decides (9.2).
+            if (node.referenced_name
+                && selected_parts(*node.referenced_name).size() > 1U) {
+                emit(node.referenced_name, node.scope, NameRole::ordinary);
+            }
+            break;
         default:
-            // Operators (unary, binary, concatenation: the predefined
-            // operations of a type), character literals (logic_literal),
-            // index and slice nodes (their prefix is operand 0, an ordinary
-            // name node) and literals carry no visibility-resolved Name of
-            // their own.
+            // Operators (concatenation: the predefined operations of a
+            // type), character literals (logic_literal), index and slice
+            // nodes (their prefix is operand 0, an ordinary name node) and
+            // literals carry no visibility-resolved Name of their own.
             break;
         }
     }
@@ -405,7 +465,16 @@ private:
 
     void subtype(vhdl::SubtypeIndication& value, const ScopeId scope)
     {
-        emit(value.written_type_mark, scope, NameRole::ordinary);
+        // Only the outermost indication is the declaration's own.
+        const auto owner = std::exchange(subtype_owner_, std::nullopt);
+        if (value.written_type_mark && !value.written_type_mark->text().empty()) {
+            NameSite site { &*value.written_type_mark, scope_override_.value_or(scope),
+                NameRole::ordinary };
+            site.indication = &value;
+            site.declaration = owner;
+            site.locals = binding_locals_;
+            visit_(site);
+        }
         emit(value.resolution_function, scope, NameRole::ordinary);
         expression(value.predefined_attribute_dimension);
         for (const auto& constraint : value.constraints) {
@@ -415,6 +484,11 @@ private:
             for (const auto& constraint : element.constraints) {
                 range(constraint);
             }
+        }
+        // The named parts of an array, access or file interface type
+        // (6.5.3); an anonymous part's mark selects its declaration.
+        for (auto& part : value.unspecified_components) {
+            subtype(part, scope);
         }
     }
 
@@ -473,7 +547,12 @@ private:
         if (!seen_types_.insert(id.value()).second) {
             return;
         }
-        subtype(record->base, scope);
+        // A protected type body's base is the protected type it completes,
+        // stored by Analysis::link_protected_bodies (5.6.3), not a name of
+        // the text.
+        if (record->form != vhdl::TypeForm::protected_body) {
+            subtype(record->base, scope);
+        }
         for (auto& dimension : record->array_dimensions) {
             emit(dimension.index_subtype, scope, NameRole::ordinary);
             if (dimension.constraint) {
@@ -510,7 +589,9 @@ private:
             return;
         }
         const auto scope = node->scope;
+        subtype_owner_ = id;
         subtype(node->subtype, scope);
+        subtype_owner_.reset();
         subtype(node->default_type, scope);
         expression(node->initializer);
         // VHDL-1987 has no file open kind expression (its file declaration
@@ -548,7 +629,7 @@ private:
             }
         }
         if (node->package) {
-            emit(node->package->template_name, scope, NameRole::ordinary);
+            emit_template(node->package->template_name, node->package->generic_map, scope);
             associations(node->package->generic_map, scope);
         }
         if (node->attribute) {
@@ -577,7 +658,15 @@ private:
             emit(node->mode_view->converse_of, scope, NameRole::ordinary);
         }
         if (node->interface_view) {
-            emit(node->interface_view->view, scope, NameRole::ordinary);
+            // The mode view name of a view-based interface (6.5.2), with the
+            // interface it is reported for.
+            if (!node->interface_view->view.text().empty()) {
+                NameSite site { &node->interface_view->view,
+                    scope_override_.value_or(scope), NameRole::mode_view };
+                site.declaration = node->id;
+                site.locals = binding_locals_;
+                visit_(site);
+            }
             mode_view_elements(node->interface_view->elements, scope);
         }
         for (const auto child : node->children) {
@@ -618,6 +707,16 @@ private:
         expression(node->condition);
         expression(node->loop_initial);
         expression(node->loop_limit);
+        if (node->guarded_assignment && node->guard) {
+            // The implied name GUARD of a guarded assignment (11.6): a
+            // signal GUARD visible at the statement, or none (elaboration
+            // then reports the assignment).
+            if (auto* const guard = expressions_.find(*node->guard);
+                guard != nullptr && seen_expressions_.insert(guard->id.value()).second
+                && guard->kind == vhdl::ExpressionKind::name) {
+                emit(guard->referenced_name, guard->scope, NameRole::implicit_guard);
+            }
+        }
         expression(node->guard);
         expression(node->report);
         expression(node->severity);
@@ -750,7 +849,8 @@ private:
     // actuals of the binding's maps are expressions read in the component's
     // region, where its local generics and ports are visible (7.3.2.2,
     // 7.3.2.3) as well as the names visible at the specification.
-    void specification(vhdl::ComponentConfiguration& value, const ScopeId scope)
+    void specification(vhdl::ComponentConfiguration& value, const ScopeId scope,
+        const bool architecture)
     {
         emit(value.component, scope, NameRole::specification_component);
         const auto* const component = value.component.selected
@@ -762,22 +862,31 @@ private:
             return;
         }
         auto& binding = value.binding;
-        emit(binding.entity, scope, NameRole::unit_reference);
+        const auto entity = bound_entity(binding, scope);
         emit(binding.configuration, scope, NameRole::unit_reference);
-        const auto actuals = [&](std::vector<vhdl::Association>& map) {
+        // The values of a formal conversion's group (`f(s) => d`) are actual
+        // parts too: the locals `d` (6.5.7.1, 12.3 k, l); children() skips
+        // the group's choices, which are formal parts.
+        const auto actuals = [&](std::vector<vhdl::Association>& map, const bool ports) {
             for (auto& association : map) {
-                if (association.formal_conversion
-                    || association.kind != vhdl::AssociationKind::expression) {
+                if (association.kind != vhdl::AssociationKind::expression) {
                     continue;
                 }
                 const auto saved = scope_override_;
                 scope_override_ = *component->nested_scope;
                 expression(association.expression);
                 scope_override_ = saved;
+                // A binding of an entity (7.3.2.2) in an architecture: the
+                // locals its actuals name are read in the component's
+                // region, which becomes their scope.
+                if (entity && architecture && move_scope_ != nullptr
+                    && association.expression) {
+                    move_local_scopes(*association.expression, *component, ports);
+                }
             }
         };
-        actuals(binding.generic_map);
-        actuals(binding.port_map);
+        actuals(binding.generic_map, false);
+        actuals(binding.port_map, true);
         for (auto& association : binding.port_map) {
             for (const auto id : association.formal_conversion_calls) {
                 auto* const call = expressions_.find(id);
@@ -791,6 +900,38 @@ private:
         }
     }
 
+    // 12.3 k, l: an actual part that is a simple name denoting a local
+    // generic (generic map) or port (port map) of `component` is read in the
+    // component's declarative region; move_scope_ makes that region its
+    // scope. Other actuals are searched through their operands and
+    // association values; the choices of an individual-association group
+    // are formal parts and keep their scope (6.5.7.1).
+    void move_local_scopes(const ExpressionId id, const vhdl::Declaration& component,
+        const bool ports)
+    {
+        const auto* const node = expressions_.find(id);
+        if (node == nullptr) {
+            return;
+        }
+        if (node->kind == vhdl::ExpressionKind::name && node->referenced_name
+            && node->referenced_name->analyzed && node->referenced_name->selected
+            && selected_parts(*node->referenced_name).size() == 1U) {
+            const auto* const local = declarations_.find(*node->referenced_name->selected);
+            if (local != nullptr && local->scope == *component.nested_scope
+                && (ports ? local->form == vhdl::DeclarationForm::port
+                          : vhdl::is_generic_formal(local->form))) {
+                (*move_scope_)(id, *component.nested_scope);
+                return;
+            }
+        }
+        for (const auto operand : node->operands) {
+            move_local_scopes(operand, component, ports);
+        }
+        for (const auto& association : node->associations) {
+            move_local_scopes(association.value, component, ports);
+        }
+    }
+
     void binding(vhdl::BindingIndication& value, const ScopeId scope)
     {
         // The architecture of a binding indication is a string: its name is
@@ -799,10 +940,10 @@ private:
         emit(value.entity, scope, NameRole::unit_reference);
         emit(value.configuration, scope, NameRole::unit_reference);
         // The actuals of a binding indication's maps are the local generics
-        // and ports of the component (7.3.2.2, 7.3.2.3): resolved against
-        // the component declaration when the binding is linked, not by
-        // visibility at the configuration. The function of a formal
-        // conversion f(s) is a name visible here (6.5.7.1).
+        // and ports of the component (7.3.2.2, 7.3.2.3), not visible at the
+        // configuration: without the component (this walk's fallback) they
+        // stay unresolved. The function of a formal conversion f(s) is a
+        // name visible here (6.5.7.1).
         for (auto& association : value.generic_map) {
             if (association.expression) {
                 auto* const actual = expressions_.find(*association.expression);
@@ -827,6 +968,119 @@ private:
                 if (call != nullptr && call->referenced_name) {
                     emit(*call->referenced_name, scope, NameRole::conversion_function);
                 }
+            }
+        }
+    }
+
+    // The entity aspect of a binding indication (7.3.2.1): the entity is
+    // resolved as a unit reference and its formal generics and ports bind
+    // the named formals of the binding's maps (12.3 m, n); the entity's
+    // scope is given back, none when the aspect names no entity.
+    std::optional<ScopeId> bound_entity(vhdl::BindingIndication& binding, const ScopeId scope)
+    {
+        std::optional<ScopeId> entity;
+        if (binding.entity.text().empty()) {
+            return entity;
+        }
+        NameSite site { &binding.entity, scope_override_.value_or(scope),
+            NameRole::unit_reference };
+        site.binding = &binding;
+        site.region = &entity;
+        visit_(site);
+        return entity;
+    }
+
+    // A block configuration of a configuration declaration (3.4.2): its
+    // block specification denotes the block it configures (`within`: the
+    // enclosing block, or the entity whose architecture it names; none for
+    // the outermost, the configuration's entity's architecture). When the
+    // block is not found here (its unit is not in the design, or a label
+    // this analysis does not index), the items are walked as before and
+    // their binding maps' locals stay unresolved.
+    void configured_block(vhdl::BlockConfiguration& value, const ScopeId scope,
+        const std::optional<ScopeId> within)
+    {
+        std::optional<ScopeId> region;
+        if (!value.block.text().empty()) {
+            NameSite site { &value.block, scope, NameRole::block_specification };
+            site.within = within;
+            site.configured_text = value.source;
+            site.region = &region;
+            visit_(site);
+        }
+        if (!region) {
+            block_configuration(value, scope);
+            return;
+        }
+        for (auto& component : value.components) {
+            configured_component(component, scope, *region);
+        }
+        for (auto& nested : value.blocks) {
+            configured_block(nested, scope, region);
+        }
+    }
+
+    // A component configuration of a configuration declaration (3.4.3): the
+    // component name denotes a component declaration visible at the end of
+    // the configured block's declarative part (7.3.1); the binding
+    // indication's entity aspect binds its named formals (12.3 m, n); in
+    // the actual part of each association the component's local generics
+    // and ports are visible by selection (12.3 k, l), other names as
+    // visible at the configuration declaration. A nested block
+    // configuration configures the bound entity's architecture (3.4.3).
+    void configured_component(vhdl::ComponentConfiguration& value, const ScopeId scope,
+        const ScopeId block)
+    {
+        std::optional<ScopeId> locals;
+        if (!value.component.text().empty()) {
+            visit_(NameSite { &value.component, block, NameRole::configuration_component });
+            const auto* const component = value.component.analyzed && value.component.selected
+                ? declarations_.find(*value.component.selected)
+                : nullptr;
+            if (component != nullptr && component->form == vhdl::DeclarationForm::component
+                && component->nested_scope) {
+                locals = *component->nested_scope;
+            }
+        }
+        if (!locals) {
+            component_configuration(value, scope);
+            return;
+        }
+        auto& binding = value.binding;
+        const auto entity = bound_entity(binding, scope);
+        emit(binding.configuration, scope, NameRole::unit_reference);
+        const auto saved = binding_locals_;
+        binding_locals_ = locals;
+        for (auto* const map : { &binding.generic_map, &binding.port_map }) {
+            for (auto& association : *map) {
+                if (association.type) {
+                    subtype(*association.type, scope);
+                }
+                // The choices of a group of individually associated formal
+                // subelements (6.5.7.1) are formal parts: children() skips
+                // them and visits the actuals.
+                if (association.kind == vhdl::AssociationKind::expression) {
+                    expression(association.expression);
+                }
+            }
+        }
+        binding_locals_ = saved;
+        // The function of a formal conversion f(s) is a name visible at the
+        // binding indication (6.5.7.1); whether `f` converts is decided with
+        // the entity's ports (resolve_binding_formals).
+        for (auto& association : binding.port_map) {
+            for (const auto id : association.formal_conversion_calls) {
+                auto* const call = expressions_.find(id);
+                if (call != nullptr && call->referenced_name) {
+                    emit(*call->referenced_name, scope, NameRole::conversion_function);
+                }
+            }
+        }
+        if (value.block_configuration) {
+            if (entity) {
+                configured_block(*value.block_configuration, scope, entity);
+            } else {
+                block_configuration(*value.block_configuration, scope);
             }
         }
     }
@@ -858,10 +1112,19 @@ private:
 
     const std::function<void(const NameSite&)>& visit_;
     std::vector<StatementId>* unresolved_loop_controls_ { };
+    // Moves an expression to the region its names are read in (visit_names).
+    const std::function<void(ExpressionId, ScopeId)>* move_scope_ { };
     std::vector<LoopEntry> loops_;
     // The region a configuration specification's binding actuals are read
     // in (the component's, 7.3.2.2).
     std::optional<ScopeId> scope_override_;
+    // The component region whose locals are visible by selection in the
+    // actual part being walked (12.3 k, l; a configuration declaration's
+    // binding indication).
+    std::optional<ScopeId> binding_locals_;
+    // The declaration whose own subtype indication is walked next
+    // (NameSite::declaration).
+    std::optional<DeclarationId> subtype_owner_;
     Table<vhdl::Unit, UnitId> units_;
     Table<vhdl::Declaration, DeclarationId> declarations_;
     Table<vhdl::TypeDefinition, TypeId> types_;
@@ -900,10 +1163,18 @@ void visit_names(vhdl::Hir& hir, const vhdl::Unit& unit,
 
 void visit_names(vhdl::Hir& hir, const vhdl::Unit& unit,
     const std::function<void(const NameSite&)>& visit,
-    std::vector<StatementId>& unresolved_loop_controls)
+    std::vector<StatementId>& unresolved_loop_controls,
+    const std::function<void(ExpressionId, ScopeId)>* move_scope)
 {
-    Walker walker { hir, visit, &unresolved_loop_controls };
+    Walker walker { hir, visit, &unresolved_loop_controls, move_scope };
     walker.walk(unit);
+}
+
+void visit_declaration_names(vhdl::Hir& hir, const DeclarationId id,
+    const std::function<void(const NameSite&)>& visit)
+{
+    Walker walker { hir, visit };
+    walker.walk_declaration(id);
 }
 
 std::vector<support::SymbolId> selected_parts(const vhdl::Name& name)

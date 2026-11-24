@@ -47,6 +47,21 @@ namespace codec_detail {
         }
     }
 
+    inline bool valid_mode_view_record_elements(
+        const std::vector<semantic::vhdl::ModeViewElement>& elements)
+    {
+        std::vector<bool> covered(elements.size());
+        for (const auto& element : elements) {
+            if (!element.record_element
+                || *element.record_element >= covered.size()
+                || covered[*element.record_element]) {
+                return false;
+            }
+            covered[*element.record_element] = true;
+        }
+        return true;
+    }
+
     template <typename T>
     bool valid_vhdl_hir_links(
         const T& value,
@@ -73,6 +88,45 @@ namespace codec_detail {
         }
         if constexpr (std::same_as<Value, semantic::sv::SvaMarker>) {
             if (!support::sva_outcome_valid(value.kind, value.outcome)) {
+                return false;
+            }
+        }
+        // A composed mode view names each element of its record type once
+        // (IEEE 1076-2019 6.5.2): its elements' record element positions
+        // (ModeViewElement::record_element) are below the number of
+        // elements and distinct; a nested view's elements are a composed
+        // view's.
+        if constexpr (std::same_as<Value, semantic::vhdl::ModeViewProfile>
+            || std::same_as<Value, semantic::vhdl::ModeViewInterfaceProfile>) {
+            if (value.composition
+                    == semantic::vhdl::ModeViewCompositionState::complete
+                && !valid_mode_view_record_elements(value.elements)) {
+                return false;
+            }
+        }
+        if constexpr (std::same_as<Value, semantic::vhdl::ModeViewElement>) {
+            if (!value.elements.empty()
+                && !valid_mode_view_record_elements(value.elements)) {
+                return false;
+            }
+        }
+        // A typed STD.REFLECTION method call (2019 16.12) names a row of
+        // the served method table.
+        if constexpr (std::same_as<Value, semantic::vhdl::Expression>) {
+            if (value.served_method
+                && support::vhdl_reflection_method(*value.served_method)
+                    == nullptr) {
+                return false;
+            }
+            // A record element position is stored only in a group of the
+            // individual associations of a record formal (6.5.7.1).
+            if ((value.kind != semantic::vhdl::ExpressionKind::aggregate
+                    || value.marker
+                        != support::ExpressionMarker::vhdl_formal_subelements)
+                && std::ranges::any_of(value.associations,
+                    [](const semantic::vhdl::AggregateAssociation& association) {
+                        return association.record_element.has_value();
+                    })) {
                 return false;
             }
         }

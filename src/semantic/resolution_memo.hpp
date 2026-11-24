@@ -41,43 +41,6 @@ struct ResolutionMemo {
     std::unordered_map<std::uint32_t, std::vector<std::string>>
         iteration_variant_names;
 
-    struct SpellingHash {
-        using is_transparent = void;
-
-        [[nodiscard]] std::size_t operator()(
-            const std::string_view spelling) const noexcept
-        {
-            return std::hash<std::string_view> { }(spelling);
-        }
-    };
-
-    struct TypeIdentity {
-        std::vector<CompiledBindingFrame> binding_frames;
-        CompiledVhdlTypeIdentityResolution result;
-    };
-
-    /// Binding contexts kept for one spelling in one scope.
-    static constexpr std::size_t maximum_type_identity_contexts { 16U };
-
-    /// CompiledDesignResolver::resolve_vhdl_type_identity results, by owner
-    /// scope and spelling, for each binding context.
-    std::unordered_map<std::uint32_t,
-        std::unordered_map<std::string, std::vector<TypeIdentity>,
-            SpellingHash, std::equal_to<>>>
-        type_identities;
-
-    struct ProvidedType {
-        std::vector<CompiledBindingFrame> binding_frames;
-        CompiledVhdlProvidedType result { };
-    };
-
-    /// CompiledDesignResolver::resolve_vhdl_provided_type results, by use
-    /// scope and spelling, for each binding context (as type_identities).
-    std::unordered_map<std::uint32_t,
-        std::unordered_map<std::string, std::vector<ProvidedType>,
-            SpellingHash, std::equal_to<>>>
-        provided_types;
-
     struct EffectiveSubtype {
         ScopeId scope;
         vhdl::SubtypeIndication input;

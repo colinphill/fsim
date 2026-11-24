@@ -26,6 +26,9 @@ set(FSIM_WITNESSES
   fsim.application.vpi
   fsim.application.artifact_phases
   fsim.application.classes
+  fsim.application.classes_native_cache
+  fsim.application.classes_artifacts
+  fsim.application.classes_multiple_roots
   fsim.application.expressions
   fsim.application.sv_containers
   fsim.application.assertions

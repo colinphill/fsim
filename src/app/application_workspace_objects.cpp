@@ -252,15 +252,11 @@ struct CompilerEnvironment {
     // it alone supplies the shared packages.
     std::optional<std::filesystem::path> provider;
     std::vector<library::VhdlPackageDependency> provided;
-    // VHDL objects of more than one standard of one package family share
-    // one package set (see plan_vhdl_mixed_environment): `newest` is the
-    // standard it is restamped with, `winner` names the object that
-    // supplies each package, and `contexts` the compiler contexts already
-    // supplied.
+    // VHDL objects of more than one standard (see
+    // plan_vhdl_mixed_environment): each keeps its own edition's packages;
+    // `newest` is the newest standard present.
     bool mixed { };
     std::string newest;
-    std::map<std::string, std::filesystem::path> winner;
-    std::set<std::string> contexts;
 };
 
 // The compiler-supplied packages an object carries (projected packages):
@@ -283,7 +279,6 @@ std::optional<std::vector<std::string>> select_compiler_environment(
     const artifact::ObjectMetadata& metadata,
     const semantic::CompiledDesign& design,
     CompilerEnvironment& environment,
-    std::vector<std::string>& omitted,
     diagnostic::Engine& diagnostics)
 {
     // Objects of different standards were checked against each other (one
@@ -311,16 +306,8 @@ std::optional<std::vector<std::string>> select_compiler_environment(
         return libraries;
     }
     if (environment.mixed) {
-        // Every object projects its compiler libraries, less the packages
-        // another object's (newer-standard) copy supplies.
-        for (const auto& dependency : carried) {
-            const auto key = support::ascii_lower(dependency.package);
-            const auto winner = environment.winner.find(key);
-            if (winner != environment.winner.end()
-                && winner->second != metadata_path) {
-                omitted.push_back(key);
-            }
-        }
+        // Every object projects its own edition's compiler libraries; the
+        // link keeps one copy per edition (owner 11-23).
         return libraries;
     }
     // An object whose packages are a subset of the provider's uses the
@@ -558,10 +545,6 @@ std::optional<CompilationWorkspace> load_workspace_objects(
             if (plan->mixed) {
                 environment.mixed = true;
                 environment.newest = plan->newest;
-                for (const auto& [package, index] : plan->winner) {
-                    environment.winner.emplace(
-                        package, environment_paths[index]);
-                }
                 sets.clear();
             }
         }
@@ -604,10 +587,8 @@ std::optional<CompilationWorkspace> load_workspace_objects(
         if (!selected) {
             return std::nullopt;
         }
-        std::vector<std::string> omitted;
         const auto libraries = select_compiler_environment(
-            selection.path, *metadata, *input, environment, omitted,
-            diagnostics);
+            selection.path, *metadata, *input, environment, diagnostics);
         if (!libraries) {
             return std::nullopt;
         }
@@ -617,34 +598,6 @@ std::optional<CompilationWorkspace> load_workspace_objects(
             diagnostics.error(std::string { workspace_object_diagnostic },
                 "cannot project managed object selection: " + projected.error);
             return std::nullopt;
-        }
-        if (environment.mixed) {
-            // A compiler context (IEEE_STD_CONTEXT) names no dependency:
-            // the first object to carry one supplies it.
-            for (const auto& unit : projected.design->vhdl_units()) {
-                if (unit.kind != semantic::vhdl::UnitKind::context
-                    || unit.standard_package_revision.empty()) {
-                    continue;
-                }
-                const auto key = support::ascii_lower(
-                    unit.library + "." + unit.name);
-                if (!environment.contexts.insert(key).second) {
-                    omitted.push_back(key);
-                }
-            }
-            if (!omitted.empty()) {
-                auto reduced = semantic::extract_compiled_without_vhdl_packages(
-                    *projected.design, omitted);
-                if (!reduced.ok()) {
-                    diagnostics.error(std::string { workspace_object_diagnostic },
-                        "cannot project managed compiler package environment: "
-                            + reduced.error);
-                    return std::nullopt;
-                }
-                projected = std::move(reduced);
-                semantic::unstamp_vhdl_units_anchored_to(
-                    *projected.design, omitted);
-            }
         }
         // The precompiled STD/IEEE packages the object was compiled
         // against (recorded at compile; never embedded). Objects of STD and
@@ -663,22 +616,10 @@ std::optional<CompilationWorkspace> load_workspace_objects(
                         diagnostics)) {
                     return std::nullopt;
                 }
-                const auto edition = environment.mixed
-                    ? environment.newest
-                    : precompiled.front().standard;
-                std::vector<std::string> anchored;
+                // Each object is served its own edition's packages; the
+                // editions coexist in the design (owner 11-23).
                 for (const auto& dependency : precompiled) {
-                    precompiled_packages[edition].insert(dependency.package);
-                    if (dependency.standard != edition) {
-                        anchored.push_back(dependency.package);
-                    }
-                }
-                if (!anchored.empty()) {
-                    // Another edition's packages serve this object (one
-                    // package set per family, newest standard): its stored
-                    // references into them are resolved again.
-                    semantic::unstamp_vhdl_units_anchored_to(
-                        *projected.design, anchored);
+                    precompiled_packages[dependency.standard].insert(dependency.package);
                 }
             }
         }

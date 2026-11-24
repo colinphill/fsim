@@ -183,8 +183,7 @@ private:
             return nullptr;
         }
         const auto& name = *expression.referenced_name;
-        if (!name.analyzed || name.exemption != vh::AnalysisExemption::none
-            || !name.selected || name.overloads.size() > 1U) {
+        if (!name.analyzed || !name.selected || name.overloads.size() > 1U) {
             return nullptr;
         }
         const auto found = spec_.find_declaration(*name.selected);

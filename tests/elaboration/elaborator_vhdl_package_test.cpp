@@ -105,7 +105,7 @@ entity service_leaf is
       generic map (<>));
 end entity;
 architecture rtl of service_leaf is
-  signal input_value : integer;
+  signal input_value : api.exported_type;
 begin
   process(input_value)
     variable result : api.exported_type;
@@ -273,14 +273,6 @@ package incomplete_template is
   generic (value : integer := 1);
   function missing(value : integer) return integer;
 end package;
-package duplicate_template is
-  generic (value : integer := 1);
-  constant item : integer := value;
-end package;
-package duplicate_template is
-  generic (value : integer := 2);
-  constant item : integer := value;
-end package;
 use work.cycle_helper.all;
 package cycle_template is
   generic (value : integer := 1);
@@ -313,11 +305,7 @@ architecture rtl of invalid_top is
     generic map (value => 2);
   package wrong_map is new work.first_template
     generic map (value => 2);
-  package unspecialized is new work.nongeneric
-    generic map (<>);
   package incomplete is new work.incomplete_template
-    generic map (<>);
-  package ambiguous is new work.duplicate_template
     generic map (<>);
   package cyclic is new work.cycle_template
     generic map (value => 1);
@@ -329,23 +317,14 @@ begin
   wrong_template_instance: entity work.package_target(rtl)
     generic map (wrong_template)
     port map ();
-  invisible_instance: entity work.package_target(rtl)
-    generic map (absent)
-    port map ();
   wrong_kind_instance: entity work.package_target(rtl)
     generic map (wrong_kind)
     port map ();
   expression_instance: entity work.package_target(rtl)
     generic map (1)
     port map ();
-  scoped_instance: entity work.package_target(rtl)
-    generic map (generated.actual)
-    port map ();
   incompatible_instance: entity work.fixed_target(rtl)
     generic map (required => wrong_map)
-    port map ();
-  unspecialized_actual: entity work.package_target(rtl)
-    generic map (required => first_template)
     port map ();
 end architecture;
 )",
@@ -357,25 +336,118 @@ end architecture;
     assert(has_diagnostic(
         invalid_result, "FSIM-ELAB-VHPKG-003"));
     assert(has_diagnostic(
-        invalid_result, "FSIM-ELAB-VHPKG-005"));
-    assert(has_diagnostic(
         invalid_result, "FSIM-ELAB-VHPKG-006"));
     assert(has_diagnostic(
         invalid_result, "FSIM-ELAB-VHPKG-007"));
     assert(has_diagnostic(
         invalid_result, "FSIM-ELAB-VHPKG-008"));
     assert(has_diagnostic(
-        invalid_result, "FSIM-ELAB-VHPKG-011"));
-    assert(has_diagnostic(
         invalid_result, "FSIM-ELAB-VHPKG-010"));
     assert(has_diagnostic(
-        invalid_result, "FSIM-ELAB-VHPKG-012"));
-    assert(has_diagnostic(
-        invalid_result, "FSIM-ELAB-VHPKG-013"));
-    assert(has_diagnostic(
-        invalid_result, "FSIM-ELAB-VHPKG-014"));
-    assert(has_diagnostic(
         invalid_result, "FSIM-ELAB-PKG-007"));
+
+    const auto nongeneric_template = fsim::frontend::parse_text(
+        "invalid-package-nongeneric-template.vhd",
+        R"(
+package nongeneric is
+  constant item : integer := 1;
+end package;
+entity invalid_top is
+end entity;
+architecture rtl of invalid_top is
+  package unspecialized is new work.nongeneric;
+begin
+end architecture;
+)",
+        fsim::frontend::Language::Vhdl2008);
+    assert(nongeneric_template.ok());
+    const auto nongeneric_template_result = compile_and_elaborate(
+        nongeneric_template.design, "vhdl:work.invalid_top(rtl)");
+    assert(!nongeneric_template_result.ok());
+    assert(std::ranges::any_of(
+        nongeneric_template_result.diagnostics,
+        [](const auto& diagnostic) {
+            return diagnostic.code == "FSIM-VHDL-NAME-001"
+                && diagnostic.message.find("'work.nongeneric'")
+                    != std::string::npos;
+        }));
+
+    // An actual that is not visible (absent), a name through an undeclared
+    // prefix (generated.actual) and a template name that only an expanded
+    // name denotes (first_template, 12.4: `work.first_template` is not made
+    // directly visible) denote nothing: analysis rejects them (12.3).
+    const auto unresolved_actuals = fsim::frontend::parse_text(
+        "invalid-package-actuals-names.vhd",
+        R"(
+package first_template is
+  generic (value : integer := 1);
+  constant item : integer := value;
+end package;
+entity package_target is
+  generic (
+    package required is new work.first_template
+      generic map (<>));
+end entity;
+architecture rtl of package_target is
+begin
+end architecture;
+entity invalid_top is
+end entity;
+architecture rtl of invalid_top is
+begin
+  invisible_instance: entity work.package_target(rtl)
+    generic map (absent)
+    port map ();
+  scoped_instance: entity work.package_target(rtl)
+    generic map (generated.actual)
+    port map ();
+  unspecialized_actual: entity work.package_target(rtl)
+    generic map (required => first_template)
+    port map ();
+end architecture;
+)",
+        fsim::frontend::Language::Vhdl2008);
+    assert(unresolved_actuals.ok());
+    const auto unresolved_result = compile_and_elaborate(
+        unresolved_actuals.design, "vhdl:work.invalid_top(rtl)");
+    assert(!unresolved_result.ok());
+    for (const auto* name : {"'absent'", "'generated'", "'first_template'"}) {
+        assert(std::ranges::any_of(
+            unresolved_result.diagnostics,
+            [name](const auto& diagnostic) {
+                return diagnostic.code == "FSIM-VHDL-NAME-001"
+                    && diagnostic.message.find(name) != std::string::npos;
+            }));
+    }
+
+    // Two homonymous templates are ambiguous names, rejected by the name
+    // analysis (IEEE 1076-2019 12.3, 12.4) before elaboration.
+    const auto ambiguous = fsim::frontend::parse_text(
+        "invalid-package-actuals.vhd",
+        R"(
+package duplicate_template is
+  generic (value : integer := 1);
+  constant item : integer := value;
+end package;
+package duplicate_template is
+  generic (value : integer := 2);
+  constant item : integer := value;
+end package;
+entity ambiguous_top is
+end entity;
+architecture rtl of ambiguous_top is
+  package ambiguous is new work.duplicate_template
+    generic map (<>);
+begin
+end architecture;
+)",
+        fsim::frontend::Language::Vhdl2008);
+    assert(ambiguous.ok());
+    const auto ambiguous_result = compile_and_elaborate(
+        ambiguous.design, "vhdl:work.ambiguous_top(rtl)");
+    assert(!ambiguous_result.ok());
+    assert(has_diagnostic(
+        ambiguous_result, "FSIM-VHDL-NAME-002"));
 
     auto cross_language_parent = fsim::frontend::parse_text(
         "cross-language-package.sv",

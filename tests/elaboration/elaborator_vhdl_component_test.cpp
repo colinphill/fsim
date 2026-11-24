@@ -183,10 +183,14 @@ end architecture;
 )",
         "vhdl:work.invalid_packed_generic_top(rtl)");
     assert(!invalid_packed_generics.ok());
-    assert(has_diagnostic(
-        invalid_packed_generics, "FSIM-ELAB-GENERIC-004"));
-    assert(has_diagnostic(
-        invalid_packed_generics, "FSIM-ELAB-GENERIC-008"));
+    // The analysis rejects both actuals (the 'X' element and the
+    // integer literal) against the bit_vector formal before
+    // elaboration (IEEE 1076-2019 12.5).
+    assert(std::ranges::count_if(
+        invalid_packed_generics.diagnostics,
+        [](const auto& diagnostic) {
+            return diagnostic.code == "FSIM-VHDL-TYPE-001";
+        }) == 2);
 
     auto visible_profiles = fsim::frontend::parse_text(
         "visible_component_profiles.vhd",
@@ -805,8 +809,9 @@ end architecture;
 )",
         "vhdl:work.hidden_sibling_top(rtl)");
     assert(!hidden_sibling.ok());
+    // The analysis finds no visible declaration (IEEE 1076-2019 12.3).
     assert(has_diagnostic(
-        hidden_sibling, "FSIM-ELAB-VHCOMP-001"));
+        hidden_sibling, "FSIM-VHDL-NAME-001"));
 
     const auto unmatched_overload = elaborate_vhdl_component_text(
         "unmatched_component_overload.vhd",
@@ -833,10 +838,11 @@ end architecture;
 )",
         "vhdl:work.unmatched_overload_top(rtl)");
     // One component (components are not overloadable, 12.3): the
-    // std_logic actual of the INTEGER port is a type mismatch.
+    // std_logic actual of the INTEGER port is a type mismatch, found where
+    // the positional actual is typed by its formal (6.5.7.1, 12.5).
     assert(!unmatched_overload.ok());
     assert(has_diagnostic(
-        unmatched_overload, "FSIM-ELAB-BIND-019"));
+        unmatched_overload, "FSIM-VHDL-TYPE-001"));
 
     const auto ambiguous_packages = elaborate_vhdl_component_text(
         "ambiguous_package_components.vhd",
@@ -869,8 +875,10 @@ end architecture;
 )",
         "vhdl:work.ambiguous_package_top(rtl)");
     assert(!ambiguous_packages.ok());
+    // Homographs made potentially visible by two use clauses are not
+    // directly visible (IEEE 1076-2019 12.4).
     assert(has_diagnostic(
-        ambiguous_packages, "FSIM-ELAB-VHCOMP-002"));
+        ambiguous_packages, "FSIM-VHDL-NAME-002"));
 
     const auto nominal_profile_mismatch = elaborate_vhdl_component_text(
         "composite_component_nominal_mismatch.vhd",
@@ -949,9 +957,11 @@ begin
 end architecture;
 )",
         "vhdl:work.nominal_actual_top(rtl)");
+    // The positional actual is typed by its formal (6.5.7.1, 12.5): a
+    // record type of another name is a type mismatch at analysis.
     assert(!nominal_actual_mismatch.ok());
     assert(has_diagnostic(
-        nominal_actual_mismatch, "FSIM-ELAB-BIND-057"));
+        nominal_actual_mismatch, "FSIM-VHDL-TYPE-001"));
 
     const auto unconstrained_array_component_ports
         = elaborate_vhdl_component_text(
@@ -1129,6 +1139,7 @@ package component_default_types is
   type packet_t is record
     value : std_logic_vector(3 downto 0);
   end record;
+  constant default_packet : packet_t := (value => "0000");
 end package;
 use work.component_default_types.all;
 entity composite_default_leaf is
@@ -1174,12 +1185,10 @@ end architecture;
 )",
         "vhdl:work.missing_component_type_top(rtl)");
     assert(!missing_component_type.ok());
-    // The undeclared port type is reported by the name check
-    // (VHTYPE-006) or, failing that, by elaboration (VHTYPE-001).
+    // The undeclared port type is reported by the analysis
+    // (IEEE 1076-2019 12.3).
     assert(has_diagnostic(
-               missing_component_type, "FSIM-ELAB-VHTYPE-001")
-        || has_diagnostic(
-            missing_component_type, "FSIM-ELAB-VHTYPE-006"));
+        missing_component_type, "FSIM-VHDL-NAME-001"));
 
     const auto missing_nonvalue_default = elaborate_vhdl_component_text(
         "component_missing_nonvalue_default.vhd",
@@ -1275,7 +1284,7 @@ end architecture;
     assert(!wrong_nonvalue_kind.ok());
     assert(has_diagnostic(
         wrong_nonvalue_kind,
-        "FSIM-ELAB-GENTYPE-003"));
+        "FSIM-ELAB-GENTYPE-002"));
 
     const auto missing_package_actual = elaborate_vhdl_component_text(
         "component_missing_package_actual.vhd",
@@ -1366,7 +1375,7 @@ end architecture;
         "vhdl:work.missing_component_declaration(rtl)");
     assert(!missing_declaration.ok());
     assert(has_diagnostic(
-        missing_declaration, "FSIM-ELAB-VHCOMP-001"));
+        missing_declaration, "FSIM-VHDL-NAME-001"));
 
     auto duplicate_hir = fsim::frontend::parse_text(
         "duplicate_component_hir.vhd",
@@ -1394,8 +1403,10 @@ end architecture;
         duplicate_hir.design,
         "vhdl:work.duplicate_component_top(rtl)");
     assert(!duplicate_result.ok());
+    // Two components of one name in one declarative region are
+    // homographs (IEEE 1076-2019 12.3).
     assert(has_diagnostic(
-        duplicate_result, "FSIM-ELAB-VHCOMP-002"));
+        duplicate_result, "FSIM-VHDL-NAME-004"));
 
     const auto missing_target = elaborate_vhdl_component_text(
         "missing_component_target.vhd",
@@ -1443,7 +1454,7 @@ end architecture;
     assert(!package_name_does_not_import_member.ok());
     assert(has_diagnostic(
         package_name_does_not_import_member,
-        "FSIM-ELAB-VHCOMP-001"));
+        "FSIM-VHDL-NAME-001"));
 
     const auto all_does_not_expose_selected_prefix =
         elaborate_vhdl_component_text(
@@ -1471,7 +1482,7 @@ end architecture;
     assert(!all_does_not_expose_selected_prefix.ok());
     assert(has_diagnostic(
         all_does_not_expose_selected_prefix,
-        "FSIM-ELAB-VHCOMP-001"));
+        "FSIM-VHDL-NAME-001"));
 
     const auto most_recent_architecture = elaborate_vhdl_component_text(
         "most_recent_component_architecture.vhd",
@@ -1825,8 +1836,10 @@ end architecture;
 )",
         "vhdl:work.qualified_top(rtl)");
     assert(!mismatched_qualification.ok());
+    // The qualified expression's operand does not match the
+    // qualifying type mark (IEEE 1076-2019 9.3.5, 12.5).
     assert(has_diagnostic(
-        mismatched_qualification, "FSIM-ELAB-VHPORT-001"));
+        mismatched_qualification, "FSIM-VHDL-TYPE-001"));
 
     const auto invalid_output_expression = elaborate_vhdl_component_text(
         "invalid_output_expression.vhd",
@@ -2120,8 +2133,10 @@ end architecture;
 )",
         "vhdl:work.block_boolean_array_nominal_mismatch(sim)");
     assert(!incompatible_boolean_array.ok());
+    // The actual's type differs from the formal's: an analysis error
+    // (IEEE 1076-2019 6.5.7.2, 12.5), decided by typing at compile.
     assert(has_diagnostic(
-        incompatible_boolean_array, "FSIM-ELAB-VHBLOCK-001"));
+        incompatible_boolean_array, "FSIM-VHDL-TYPE-001"));
 
     const auto incompatible_boolean_element = elaborate_vhdl_component_text(
         "block_boolean_array_element_mismatch.vhd",
@@ -2146,8 +2161,10 @@ end architecture;
 )",
         "vhdl:work.block_boolean_array_element_mismatch(sim)");
     assert(!incompatible_boolean_element.ok());
+    // BIT_V actuals for a BOOLEAN_V formal: a type error at analysis
+    // (IEEE 1076-2019 6.5.7.2, 12.5).
     assert(has_diagnostic(
-        incompatible_boolean_element, "FSIM-ELAB-VHBLOCK-001"));
+        incompatible_boolean_element, "FSIM-VHDL-TYPE-001"));
 
     const auto incompatible_boolean_length = elaborate_vhdl_component_text(
         "block_boolean_array_length_mismatch.vhd",

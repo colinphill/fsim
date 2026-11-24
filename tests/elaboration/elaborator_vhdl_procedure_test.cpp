@@ -276,9 +276,6 @@ begin
   expression_actual: entity work.required_leaf(rtl)
     generic map (selected => 1)
     port map ();
-  invisible_actual: entity work.required_leaf(rtl)
-    generic map (selected => absent)
-    port map ();
   profile_actual: entity work.required_leaf(rtl)
     generic map (selected => wrong_profile)
     port map ();
@@ -287,9 +284,6 @@ begin
     port map ();
   undefined_binding: entity work.required_leaf(rtl)
     generic map (selected => declared)
-    port map ();
-  generated_binding: entity work.required_leaf(rtl)
-    generic map (selected => generated.actual)
     port map ();
   ambiguous_default: entity work.default_leaf(rtl)
     port map ();
@@ -310,8 +304,42 @@ end architecture;
         invalid_result, "FSIM-ELAB-VHPROC-007"));
     assert(has_diagnostic(
         invalid_result, "FSIM-ELAB-VHPROC-008"));
+
+    // An actual naming no visible declaration, or a selected name whose
+    // prefix is not visible, is rejected by the name analysis (IEEE
+    // 1076-2019 12.3, 12.4) before elaboration.
+    const auto unresolved = fsim::frontend::parse_text(
+        "invalid-procedure-actuals.vhd",
+        R"(
+entity required_leaf is
+  generic (
+    procedure selected(
+      source : in integer;
+      variable destination : out integer));
+end entity;
+architecture rtl of required_leaf is
+begin
+end architecture;
+
+entity unresolved_top is
+end entity;
+architecture rtl of unresolved_top is
+begin
+  invisible_actual: entity work.required_leaf(rtl)
+    generic map (selected => absent)
+    port map ();
+  generated_binding: entity work.required_leaf(rtl)
+    generic map (selected => generated.actual)
+    port map ();
+end architecture;
+)",
+        fsim::frontend::Language::Vhdl2008);
+    assert(unresolved.ok());
+    const auto unresolved_result = compile_and_elaborate(
+        unresolved.design, "vhdl:work.unresolved_top(rtl)");
+    assert(!unresolved_result.ok());
     assert(has_diagnostic(
-        invalid_result, "FSIM-ELAB-VHPROC-012"));
+        unresolved_result, "FSIM-VHDL-NAME-001"));
 
     const auto illegal_call = fsim::frontend::parse_text(
         "illegal-procedure-call.vhd",
@@ -430,7 +458,7 @@ end architecture;
         "vhdl:work.variable_in_slice_wrong_nominal_type(sim)");
     assert(!wrong_slice_nominal_type_result.ok());
     assert(has_diagnostic(
-        wrong_slice_nominal_type_result, "FSIM-ELAB-VHOVER-005"));
+        wrong_slice_nominal_type_result, "FSIM-VHDL-TYPE-001"));
 
     const auto null_slice = fsim::frontend::parse_text(
         "variable-in-null-slice.vhd",

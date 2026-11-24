@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: Apache-2.0
+# Reports the package body issues by design for this fixture's cases (exact lines;
+# run_compliance.cmake requires each and fails on any other error report).
+31:10: error[FSIM-HDL-REPORT]: VitalTruthTable: Illegal symbol in the input portion of a Truth/State table.Z
+33:10: error[FSIM-HDL-REPORT]: VitalTruthTable: Illegal symbol in the input portion of a Truth/State table.Z
+39:10: error[FSIM-HDL-REPORT]: VitalTruthTable: Illegal symbol in the input portion of a Truth/State table.Z
+45:10: error[FSIM-HDL-REPORT]: VitalTruthTable: Illegal symbol in the input portion of a Truth/State table.Z

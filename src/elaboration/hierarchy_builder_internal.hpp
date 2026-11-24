@@ -831,8 +831,6 @@ private:
         const semantic::vhdl::Declaration& declaration);
     // The value of `expression` computed by running it at elaboration, as
     // the initial value of `destination`; nullopt when it cannot run.
-    // `generic_bindings` binds the generics of a package instance whose
-    // member the expression belongs to.
     // Runs `process`, a one-shot program lowered against the design's
     // signals, in `interpreter` with the objects elaborated so far, and keeps
     // the shared-variable state it leaves. Returns the interpreter's id of
@@ -865,8 +863,7 @@ private:
         const std::string& path,
         SignalMap& signals,
         ReadOnlySignalSet& read_only_signals,
-        ContainerMap& container_objects,
-        const semantic::CompiledBindingFrame* generic_bindings = nullptr);
+        ContainerMap& container_objects);
     // An INTEGER-valued expression (an index bound) folded, or else run at
     // elaboration in a scratch signal of `width` bits.
     std::optional<std::int64_t> evaluate_compiled_vhdl_integer(
@@ -877,8 +874,7 @@ private:
         SignalMap& signals,
         ReadOnlySignalSet& read_only_signals,
         ContainerMap& container_objects,
-        frontend::ValueDomain domain = frontend::ValueDomain::Integer,
-        const semantic::CompiledBindingFrame* generic_bindings = nullptr);
+        frontend::ValueDomain domain = frontend::ValueDomain::Integer);
     // A composite VHDL constant whose elements are not single logic values,
     // materialized as a read-only signal named `name` holding its static
     // value; nullopt when the constant keeps the folding paths.
@@ -978,20 +974,34 @@ private:
         const semantic::SpecializedHirUnit& specialization,
         SignalMap& signals,
         ContainerMap& container_objects);
-    // A package instance declared in a design unit has its own signals and
-    // shared variables (IEEE 1076-2008 4.9, 14.4.2.1): each is materialized
-    // under the instance's path with the instance's generics and bound as
-    // vhdl_package_object_key(instance, name). `declarations` are those of
-    // one declarative region: a design unit or a block or generate
-    // statement (IEEE 1076-2008 11.2, 11.8, 4.9); `library` is the library
-    // of the design unit that contains the region.
-    bool materialize_compiled_vhdl_local_package_objects(
+    // The copies of the package instantiations declared directly in a block
+    // or generate region (`declarations`): their objects are the region's
+    // own, named below `path`, bound by the copy declaration. Those of a
+    // design unit's instantiations are materialized with its declarations.
+    bool materialize_compiled_vhdl_region_package_copies(
         const semantic::SpecializedHirUnit& specialization,
         const std::string& path,
         std::span<const semantic::DeclarationId> declarations,
-        std::string_view library,
         SignalMap& signals,
-        ContainerMap& container_objects);
+        ContainerMap& container_objects,
+        std::string_view standard,
+        std::string_view compatibility_profile);
+
+    // A declaration of the generic-mapped package copies (IEEE 1076-2019
+    // 4.9) of `instances` (outermost first), declared in the region at
+    // `path`: its objects are that instance's own, named below
+    // `path.<instance>...` and bound by the copy declaration
+    // (vhdl_package_object_key(declaration.id, name)), since every instance
+    // of the template declares the same names.
+    bool materialize_compiled_vhdl_instance_copy_declaration(
+        const semantic::SpecializedHirUnit& specialization,
+        const std::string& path,
+        std::span<const semantic::vhdl::Declaration* const> instances,
+        SignalMap& signals,
+        ContainerMap& container_objects,
+        std::string_view standard,
+        std::string_view compatibility_profile,
+        const semantic::vhdl::Declaration& declaration);
 
     // The routes of a mode-view port `formal` (signal `formal_signal`)
     // associated part by part with whole signals, `actual` being the
@@ -1113,6 +1123,15 @@ private:
     // their driving values.
     void read_vhdl_formal_driving_values(
         Process& process, std::vector<SignalId>* sources = nullptr);
+    // Gives `actual` a check of `range` for the values a port boundary
+    // passes (see vhdl_port_check_signals_); false when the check could
+    // not be lowered.
+    bool install_compiled_vhdl_port_check(Lowerer& lowerer,
+        const semantic::SpecializedHirUnit& actual_specialization,
+        semantic::ExpressionId actual_expression, SignalId actual,
+        const frontend::IntegerRange& range, const std::string& path,
+        const std::optional<semantic::vhdl::SubtypeIndication>& context,
+        const semantic::vhdl::Unit& owner);
     bool lower_compiled_vhdl_input_conversion(Lowerer& lowerer,
         const semantic::SpecializedHirUnit& specialization,
         semantic::ExpressionId actual, SignalId destination,
@@ -1235,9 +1254,7 @@ private:
     bool compiled_vhdl_component_subtype_compatible(
         const semantic::vhdl::Declaration& candidate,
         const semantic::vhdl::Declaration& entity_formal,
-        const semantic::vhdl::ComponentProfile& component_profile,
         bool profile_interface,
-        const semantic::vhdl::Unit* target_entity,
         const semantic::SpecializedHirUnit& working_specialization) const;
 
     bool compiled_vhdl_component_profile_matches(
@@ -1247,7 +1264,6 @@ private:
             entity_generics,
         const std::vector<const semantic::vhdl::Declaration*>& entity_ports,
         const semantic::vhdl::Instance& record,
-        const semantic::vhdl::Unit* target_entity,
         const semantic::SpecializedHirUnit& working_specialization) const;
 
     struct CompiledVhdlComponentCandidateSelection {
@@ -2777,6 +2793,9 @@ private:
     struct PackageObjectBindings {
         SignalMap signals;
         ContainerMap containers;
+        // Objects of a generic-mapped package copy in the package (4.9):
+        // bound by this declaration (vhdl_package_object_key).
+        std::optional<semantic::DeclarationId> copy;
     };
     std::optional<std::vector<semantic::DeclarationId>>
         vhdl_package_objects_;
@@ -2825,6 +2844,20 @@ private:
         std::vector<VhdlResolverSegment> segments;
     };
     std::map<SignalId, PendingVhdlResolver> vhdl_function_resolvers_;
+    // A scalar port whose subtype's range is not alias-safe for its
+    // association's direction stays its actual's signal; the values the
+    // boundary passes are checked by a check signal (no readers) whose
+    // port conversion reads the actual in each update phase and checks the
+    // range the boundary requires: the formal's for values passed in, the
+    // actual's for values passed out (IEEE 1076-2008 14.7.3; owner 11-23:
+    // a run-time check, never a rejection). One per actual and range; the
+    // checks are ordinary conversions, no per-write kernel hook.
+    std::unordered_set<SignalId> vhdl_port_check_signals_;
+    std::map<std::tuple<SignalId, std::int64_t, std::int64_t, bool>, SignalId>
+        vhdl_port_check_of_;
+    // The boundaries (child path, formal) given such a check: their port
+    // validation reports no static range error.
+    std::unordered_set<std::string> vhdl_checked_port_boundaries_;
     // The anchor of the shared variable each VHDL variable port (keyed by
     // its lowercase instance path and name) denotes.
     std::unordered_map<std::string, ContainerObjectId>

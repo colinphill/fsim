@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+#include "fsim/semantic/vhdl_subtype_marks.hpp"
 #include "fsim/semantic/compiled_design_specialization.hpp"
 #include "fsim/support/stack_growth.hpp"
 #include "fsim/support/symbol.hpp"
@@ -17,6 +18,7 @@
 #include "fsim/semantic/vhdl_native_intrinsics.hpp"
 #include "fsim/semantic/vhdl_standard_declaration.hpp"
 #include "resolution_memo.hpp"
+#include "compiled_design_vhdl_instantiation.hpp"
 #include "../diagnostic/thread_cpu_clock.hpp"
 #include "integral_identity_memo.hpp"
 
@@ -2039,8 +2041,6 @@ class HirIntegralEvaluator {
         failed,
     };
 
-    using VhdlPackageSelection = CompiledVhdlPackageMember;
-
 public:
     [[nodiscard]] const SpecializedHirUnit& unit() const noexcept
     {
@@ -2052,16 +2052,15 @@ public:
     // a source declaration of the same name.
     // The compiler-provided type a type mark denotes where it is written
     // (12.3, 12.4, 16.3): from the name analysis stored on the mark when
-    // `stored` carries a result, else by its spelling.
+    // `stored` carries a result (gate BD2 K3: never by its spelling).
     [[nodiscard]] vhdl::ProvidedType vhdl_provided_type_of_mark(
-        const vhdl::Expression& node, const std::string_view mark,
+        const vhdl::Expression& node, [[maybe_unused]] const std::string_view mark,
         const ScopeId scope, const vhdl::Name* stored) const
     {
         using Provided = vhdl::ProvidedType;
         using SD = support::StandardDeclaration;
         const CompiledDesignResolver resolver { unit_ };
-        if (stored != nullptr && stored->analyzed
-            && resolver.vhdl_scope_analyzed(scope)) {
+        if (stored != nullptr && stored->analyzed) {
             switch (stored->standard) {
             case SD::integer: return Provided::integer;
             case SD::natural: return Provided::natural;
@@ -2087,7 +2086,8 @@ public:
             // or slice name) is no type mark, whatever its designator.
             return vhdl_conversion_provided_type(node, resolver);
         }
-        return resolver.resolve_vhdl_provided_type(mark, scope);
+        // Gate BD2 K3: never the mark's spelling.
+        return Provided::none;
     }
 
     // The provided type a type conversion or qualified expression node is
@@ -2444,10 +2444,14 @@ public:
         auto constant_id = name.referenced_name
             ? name.referenced_name->selected
             : std::nullopt;
+        // A name analysis resolved to an entity without a declaration (a
+        // library unit such as a package instance named as a generic-map
+        // actual, 6.5.7.2) denotes no record constant.
+        if (!constant_id && name.referenced_name
+            && name.referenced_name->entity != vhdl::NameEntity::none) {
+            return std::nullopt;
+        }
         if (!constant_id) {
-            // A name analysis stored with a recorded exemption (a library
-            // unit such as a package instance named as a generic-map
-            // actual, 6.5.7.2) is no unstored reference.
             if (name.referenced_name) {
                 note_unstored_name(
                     "specialization::evaluate_vhdl_record_constant_element",
@@ -2580,7 +2584,10 @@ public:
                 if (view->vhdl->kind != vhdl::ExpressionKind::name) {
                     return true;
                 }
-                if (!view->vhdl->referenced_name) {
+                // A synthesized node (an OTHERS choice, 9.3.3.1, is a
+                // reserved word) writes no name resolved by visibility.
+                if (!view->vhdl->referenced_name
+                    || view->vhdl->marker != support::ExpressionMarker::none) {
                     return false;
                 }
                 const auto& name = *view->vhdl->referenced_name;
@@ -2588,12 +2595,11 @@ public:
                 if (name.selected) {
                     candidates.push_back(*name.selected);
                 }
+                // The name's stored result (12.3; gate BD2 K3): the
+                // resolver reads it, never the name's spelling.
                 if (candidates.empty() && !name.analyzed) {
-                    vhdl::Name unresolved;
-                    unresolved.spelling = view->vhdl->text;
                     candidates = CompiledDesignResolver { unit_ }
-                                     .resolve_vhdl(unresolved,
-                                         view->vhdl->scope)
+                                     .resolve_vhdl(name, view->vhdl->scope)
                                      .candidates;
                 }
                 return !candidates.empty()
@@ -2694,9 +2700,7 @@ public:
                     // a declared artifact function, found above.
                     if (!callee.selected && callee.overloads.empty()
                         && prefix->vhdl->kind == vhdl::ExpressionKind::call
-                        && callee.analyzed
-                        && callee.exemption
-                            == vhdl::AnalysisExemption::none) {
+                        && callee.analyzed) {
                         return true;
                     }
                 }
@@ -4776,8 +4780,7 @@ private:
         std::optional<DeclarationId> stored_object;
         std::size_t stored_dot = std::string_view::npos;
         const bool stored = name.referenced_name
-            && name.referenced_name->analyzed
-            && resolver.vhdl_scope_analyzed(name.scope);
+            && name.referenced_name->analyzed;
         if (stored && name.referenced_name->selected) {
             const auto object
                 = unit_.find_declaration(*name.referenced_name->selected);
@@ -5114,20 +5117,8 @@ private:
         if (declaration.subtype) {
             return declaration.subtype;
         }
-        if (!declaration.declared_type) {
-            return std::nullopt;
-        }
-        vhdl::SubtypeIndication subtype;
-        subtype.type_mark.target = *declaration.declared_type;
-        subtype.type_mark.spelling = declaration.name;
         // The declaration denotes its own type (6.2, 6.3).
-        vhdl::Name written;
-        written.spelling = declaration.name;
-        written.canonical = declaration.name;
-        written.selected = declaration.id;
-        written.analyzed = true;
-        subtype.written_type_mark = std::move(written);
-        return subtype;
+        return vhdl::declared_subtype(declaration);
     }
 
     [[nodiscard]] std::optional<vhdl::SubtypeIndication>
@@ -6076,7 +6067,7 @@ private:
         }
 
         const auto resolver = CompiledDesignResolver { unit_ };
-        const auto name = vhdl_operator_name(expression);
+        const auto name = resolver.stored_vhdl_operator_name(expression);
         const auto visible = resolver.resolve_vhdl_callables(
             name, expression.scope);
         if (visible.candidates.empty()) {
@@ -6446,12 +6437,9 @@ private:
                     || effective->type_mark.spelling.empty()) {
                     return false;
                 }
-                const auto stored = resolver.stored_vhdl_type_identity(
-                    *effective, expression.scope);
-                const auto identity = stored
-                    ? *stored
-                    : resolver.resolve_vhdl_type_identity(
-                          effective->type_mark.spelling, expression.scope);
+                const auto identity = resolver.stored_vhdl_type_identity(
+                    *effective, expression.scope)
+                                          .value_or(CompiledVhdlTypeIdentityResolution { });
                 return !identity.type
                     && identity.standard_scalar_type
                     != CompiledVhdlStandardScalarIdentity::none;
@@ -6594,6 +6582,11 @@ private:
             if (auto selected = evaluate_vhdl_selected_value(source)) {
                 return selected;
             }
+        }
+        // An OTHERS choice (9.3.3.1) is a reserved word, no value.
+        if (source.kind == Kind::name
+            && source.marker == support::ExpressionMarker::vhdl_others_choice) {
+            return std::nullopt;
         }
         if (source.kind == Kind::name) {
             // A generate parameter (11.8) the name selects by its stored
@@ -7240,20 +7233,7 @@ private:
             && record.callable->return_type) {
             return record.callable->return_type;
         }
-        if (record.declared_type) {
-            vhdl::SubtypeIndication subtype;
-            subtype.type_mark.target = *record.declared_type;
-            subtype.type_mark.spelling = record.name;
-            subtype.type_mark.source = record.source;
-            vhdl::Name written;
-            written.spelling = record.name;
-            written.canonical = record.name;
-            written.selected = record.id;
-            written.analyzed = true;
-            subtype.written_type_mark = std::move(written);
-            return subtype;
-        }
-        return std::nullopt;
+        return vhdl::declared_subtype(record);
     }
 
     [[nodiscard]] std::optional<VhdlNumericStdIntegerProfile>
@@ -7272,115 +7252,68 @@ private:
                 })) {
             return fail();
         }
-        const auto& name = *expression.referenced_name;
-        const auto resolver = CompiledDesignResolver { unit_ };
-        const auto resolutions = resolver.resolve_vhdl_callables(
-            name, expression.scope);
-        // NUMERIC_STD's TO_INTEGER by the native identity of the declarations
+        // NUMERIC_STD's TO_INTEGER by the native identity of the declaration
         // the call denotes (gate BD D2; IEEE 1076-2019 16.8.5).
-        const auto is_standard_candidate = [&](const auto& candidate) {
-            return vhdl_numeric_std_callable(
-                candidate.key, VhdlNativeName::to_integer);
-        };
         recognized = vhdl_numeric_std_call(expression)
             == VhdlNativeName::to_integer;
         if (!recognized) {
             return fail();
         }
-        const auto operand = vhdl_expression_subtype(
-            expression.operands.front());
-
-        if (resolutions.candidates.size() != 2U
-            || !std::ranges::all_of(
-                resolutions.candidates, is_standard_candidate)) {
+        // Typing selected the overload the operand's type decides (12.5,
+        // gate BD2 K3; resolved_declaration, else the name's unique
+        // selection): its formal gives the signedness and its result the
+        // integer width. Without a selection (an operand of no type is
+        // ambiguous, and typing rejects it) nothing folds.
+        const auto& name = *expression.referenced_name;
+        const auto chosen = expression.resolved_declaration
+            ? expression.resolved_declaration
+            : name.selected;
+        if (!chosen || !vhdl_numeric_std_callable(
+                *chosen, VhdlNativeName::to_integer)) {
             return fail();
         }
-        if (name.selected) {
-            if (std::ranges::count_if(
-                    resolutions.candidates, [&](const auto& candidate) {
-                      return candidate.key == *name.selected
-                          || candidate.body == *name.selected;
-                  }) != 1) {
-                return fail();
-            }
-        } else if (name.overloads.size()
-                != resolutions.candidates.size()
-            || std::ranges::any_of(name.overloads,
-                [&](const DeclarationId declaration) {
-                    return std::ranges::none_of(
-                        resolutions.candidates,
-                        [&](const auto& candidate) {
-                            return candidate.key == declaration
-                                || candidate.body == declaration;
-                        });
-                })) {
+        // The profile is the specification's (a native subprogram has no
+        // VHDL body).
+        const auto callable = unit_.find_declaration(*chosen);
+        if (!callable || callable->vhdl == nullptr
+            || !callable->vhdl->callable
+            || !callable->vhdl->callable->function
+            || !callable->vhdl->callable->pure
+            || callable->vhdl->callable->formals.size() != 1U
+            || !callable->vhdl->callable->return_type) {
             return fail();
         }
-
-        const auto actual_signed = operand
-            ? vhdl_numeric_std_vector_signedness(*operand, expression.scope)
+        const auto formal = unit_.find_declaration(
+            callable->vhdl->callable->formals.front());
+        const auto formal_subtype = formal && formal->vhdl != nullptr
+            ? vhdl_declaration_subtype(*formal->vhdl)
             : std::nullopt;
-        if (!actual_signed) {
+        const auto formal_signed = formal_subtype
+            ? vhdl_numeric_std_vector_signedness(
+                  *formal_subtype, formal->vhdl->scope)
+            : std::nullopt;
+        if (!formal_signed) {
             return fail();
         }
-        std::optional<VhdlNumericStdIntegerProfile> matching_profile;
-        bool saw_signed { };
-        bool saw_unsigned { };
-        for (const auto& candidate : resolutions.candidates) {
-            // The profile is the specification's (a native subprogram has
-            // no VHDL body).
-            const auto callable = unit_.find_declaration(candidate.key);
-            if (!callable || callable->vhdl == nullptr
-                || !callable->vhdl->callable
-                || !callable->vhdl->callable->function
-                  || !callable->vhdl->callable->pure
-                  || callable->vhdl->callable->formals.size() != 1U
-                  || !callable->vhdl->callable->return_type) {
-                return fail();
-            }
-            const auto formal = unit_.find_declaration(
-                callable->vhdl->callable->formals.front());
-            const auto formal_subtype = formal && formal->vhdl != nullptr
-                ? vhdl_declaration_subtype(*formal->vhdl)
-                : std::nullopt;
-            const auto formal_signed = formal_subtype
-                ? vhdl_numeric_std_vector_signedness(
-                      *formal_subtype, formal->vhdl->scope)
-                : std::nullopt;
-            if (!formal_signed || (*formal_signed && saw_signed)
-                || (!*formal_signed && saw_unsigned)) {
-                return fail();
-            }
-            saw_signed = saw_signed || *formal_signed;
-            saw_unsigned = saw_unsigned || !*formal_signed;
-            const auto result_subtype = resolver.effective_vhdl_subtype(
-                *callable->vhdl->callable->return_type,
-                callable->vhdl->scope);
-            if (!result_subtype
-                || result_subtype->domain != vhdl::ValueDomain::integer) {
-                return fail();
-            }
-            const auto integer_width = result_subtype->integer_storage_width
-                    != 0U
-                ? static_cast<std::size_t>(
-                      result_subtype->integer_storage_width)
-                : result_subtype->executable_width
-                ? static_cast<std::size_t>(
-                      *result_subtype->executable_width)
-                : 0U;
-            if (integer_width < 2U || integer_width > 64U) {
-                return fail();
-            }
-            if (*formal_signed == *actual_signed) {
-                matching_profile = VhdlNumericStdIntegerProfile {
-                    *formal_signed, integer_width
-                };
-            }
-        }
-        if (!saw_signed || !saw_unsigned || !matching_profile) {
+        const auto result_subtype = CompiledDesignResolver { unit_ }
+                                        .effective_vhdl_subtype(
+                                            *callable->vhdl->callable
+                                                 ->return_type,
+                                            callable->vhdl->scope);
+        if (!result_subtype
+            || result_subtype->domain != vhdl::ValueDomain::integer) {
             return fail();
         }
-        return matching_profile;
+        const auto integer_width = result_subtype->integer_storage_width
+                != 0U
+            ? static_cast<std::size_t>(result_subtype->integer_storage_width)
+            : result_subtype->executable_width
+            ? static_cast<std::size_t>(*result_subtype->executable_width)
+            : 0U;
+        if (integer_width < 2U || integer_width > 64U) {
+            return fail();
+        }
+        return VhdlNumericStdIntegerProfile { *formal_signed, integer_width };
     }
 
     [[nodiscard]] std::optional<std::int64_t>
@@ -7776,6 +7709,25 @@ private:
                         }
                     }
                 }
+            }
+        }
+        // STD.STANDARD MINIMUM / MAXIMUM of INTEGER or universal_integer
+        // (16.3, 2008+), the row compile-time typing selected (12.5).
+        {
+            using SD = support::StandardDeclaration;
+            const auto row = expression.resolved_standard;
+            const bool minimum = row == SD::minimum_integer_integer
+                || row == SD::minimum_universal_integer_universal_integer;
+            const bool maximum = row == SD::maximum_integer_integer
+                || row == SD::maximum_universal_integer_universal_integer;
+            if ((minimum || maximum) && expression.operands.size() == 2U) {
+                const auto left = vhdl_integer_expression(expression.operands[0U]);
+                const auto right = vhdl_integer_expression(expression.operands[1U]);
+                if (!left || !right) {
+                    return std::nullopt;
+                }
+                return vhdl_integer_value(minimum ? std::min(*left, *right)
+                                                  : std::max(*left, *right));
             }
         }
         if (const auto separator = name.find_last_of(".:");
@@ -9000,128 +8952,14 @@ private:
                 return stored;
             }
         }
-        if (!view->vhdl->referenced_name
-            && CompiledDesignResolver { unit_ }.vhdl_scope_analyzed(
-                view->vhdl->scope)) {
-            // A node without a Name (a literal, 9.3.2; a STANDARD literal,
-            // function or unit 12.5 typed; a conditional expression `?:`,
-            // 9.3.8) names no declaration of the design beyond the stored
-            // resolved_declaration read above.
-            return std::nullopt;
-        }
-        if (!view->vhdl->referenced_name) {
-            note_unstored_spelling(
-                "specialization::resolve_vhdl_expression_declaration",
-                view->vhdl->text, view->vhdl->scope);
-        }
-        auto name = view->vhdl->referenced_name
-            ? *view->vhdl->referenced_name
-            : vhdl::Name { };
-        if (name.spelling.empty()) {
-            name.spelling = view->vhdl->text;
-        }
-        if (name.canonical.empty()) {
-            name.canonical = name.spelling;
-        }
-        name.source = view->vhdl->source;
-        const CompiledDesignResolver resolver { unit_ };
-        const auto local = resolver.resolve_vhdl(
-            name, view->vhdl->scope, predicate);
-        if (local.status != CompiledResolutionStatus::not_found) {
-            const auto unique = local.unique();
-            return unique
-                    && !character_literal_fits_context(*view->vhdl, *unique)
-                ? std::nullopt
-                : unique;
-        }
-
-        // A configuration block for an architecture can use names declared
-        // in that architecture (IEEE 1076-2008 3.4.1, 3.4.2). Its retained
-        // expression scope is the configuration unit, so resolve an
-        // otherwise-unresolved name in the selected architecture's scope.
-        // The architecture must already be present in this compiled design;
-        // this fallback does not synthesize declarations or relax linking.
-        const auto source_scope = view->vhdl->scope;
-        const auto& scopes = unit_.design().semantics.scopes();
-        if (!source_scope.valid() || source_scope.value() >= scopes.size()) {
-            return std::nullopt;
-        }
-        const auto& scope_record = scopes[source_scope.value()];
-        if (scope_record.id != source_scope) {
-            return std::nullopt;
-        }
-        const auto owner = unit_.design().find_unit(scope_record.unit);
-        if (!owner || owner->identity == nullptr || owner->vhdl == nullptr
-            || owner->identity->kind != UnitKind::vhdl_configuration
-            || !owner->vhdl->configuration
-            || owner->vhdl->primary_name.empty()) {
-            return std::nullopt;
-        }
-        const auto root_map_contains_expression = [&](
-            const std::vector<vhdl::Association>& associations) {
-            for (const auto& association : associations) {
-                if (!association.expression) {
-                    continue;
-                }
-                std::vector<ExpressionId> pending {
-                    *association.expression
-                };
-                std::unordered_set<std::uint32_t> visited;
-                while (!pending.empty()) {
-                    const auto current = pending.back();
-                    pending.pop_back();
-                    if (!current.valid()) {
-                        continue;
-                    }
-                    if (current == expression) {
-                        return true;
-                    }
-                    if (!visited.insert(current.value()).second) {
-                        continue;
-                    }
-                    const auto current_view
-                        = unit_.find_expression(current);
-                    if (!current_view || current_view->vhdl == nullptr) {
-                        continue;
-                    }
-                    pending.insert(pending.end(),
-                        current_view->vhdl->operands.begin(),
-                        current_view->vhdl->operands.end());
-                }
-            }
-            return false;
-        };
-        const bool in_root_component_map = std::ranges::any_of(
-            owner->vhdl->configuration->components,
-            [&](const vhdl::ComponentConfiguration& component) {
-                return root_map_contains_expression(
-                           component.binding.generic_map)
-                    || root_map_contains_expression(
-                           component.binding.port_map);
-            });
-        if (!in_root_component_map) {
-            // Nested component configurations and nested block rules have a
-            // different configured architecture/block scope. They require a
-            // recursive configuration path lookup and must not inherit the
-            // configuration declaration's root architecture by accident.
-            return std::nullopt;
-        }
-        const auto& architecture_name
-            = owner->vhdl->configuration->block.spelling;
-        if (architecture_name.empty()) {
-            return std::nullopt;
-        }
-        const auto architecture = unit_.design().find_unit(
-            UnitKind::vhdl_architecture, owner->identity->library,
-            owner->vhdl->primary_name, architecture_name);
-        if (!architecture || architecture->vhdl == nullptr) {
-            return std::nullopt;
-        }
-        const auto in_architecture = resolver.resolve_vhdl(
-            name, architecture->vhdl->scope, predicate);
-        return in_architecture.status == CompiledResolutionStatus::not_found
-            ? std::nullopt
-            : in_architecture.unique();
+        // Nothing else is stored: a node without a Name (a literal, 9.3.2; a
+        // STANDARD literal, function or unit 12.5 typed; a conditional
+        // expression `?:`, 9.3.8) names no declaration of the design beyond
+        // resolved_declaration, and a Name's whole 12.3 result (including a
+        // configuration block's names, 3.4.2) is what analysis stored, read
+        // by resolve_expression_name above. No spelling is looked up (gate
+        // BD2 K3): a name analysis did not resolve names nothing.
+        return std::nullopt;
     }
 
     [[nodiscard]] std::optional<DeclarationId> find_actual_declaration(
@@ -9257,68 +9095,6 @@ private:
             return finish(false);
         }
         return finish(std::nullopt);
-    }
-
-    [[nodiscard]] bool push_vhdl_package_frame(
-        const VhdlPackageSelection& selection)
-    {
-        if (!selection.package_instance) {
-            return true;
-        }
-        call_frames_.push_back(CallFrame {
-            *selection.package_instance, { }, { }, { }, { }, std::nullopt,
-            std::nullopt, std::nullopt });
-        for (const auto& binding : selection.generic_bindings) {
-            const auto declaration = unit_.find_declaration(binding.formal);
-            if (!declaration || declaration->vhdl == nullptr) {
-                call_frames_.pop_back();
-                return false;
-            }
-            if (declaration->vhdl->form
-                == vhdl::DeclarationForm::generic_constant) {
-                if (!binding.expression) {
-                    call_frames_.pop_back();
-                    return false;
-                }
-                const auto value = evaluate(*binding.expression);
-                auto string_value
-                    = evaluate_string(*binding.expression);
-                call_frames_.back().values.emplace(
-                    binding.formal, value);
-                call_frames_.back().string_values.emplace(
-                    binding.formal, std::move(string_value));
-            }
-        }
-        return true;
-    }
-
-    [[nodiscard]] std::optional<std::int64_t>
-    evaluate_vhdl_package_member(const VhdlPackageSelection& selection)
-    {
-        if (!selection.package_instance) {
-            return evaluate_declaration(selection.member);
-        }
-        if (!push_vhdl_package_frame(selection)) {
-            return std::nullopt;
-        }
-        const auto result = evaluate_declaration(selection.member);
-        call_frames_.pop_back();
-        return result;
-    }
-
-    [[nodiscard]] std::optional<std::string>
-    evaluate_vhdl_package_string_member(
-        const VhdlPackageSelection& selection)
-    {
-        if (!selection.package_instance) {
-            return evaluate_string_declaration(selection.member);
-        }
-        if (!push_vhdl_package_frame(selection)) {
-            return std::nullopt;
-        }
-        const auto result = evaluate_string_declaration(selection.member);
-        call_frames_.pop_back();
-        return result;
     }
 
     [[nodiscard]] std::optional<std::int64_t>
@@ -12347,7 +12123,12 @@ private:
             }
         }
         const auto resolved = [&]() -> std::optional<DeclarationId> {
-            if (!expression.referenced_name) {
+            // A synthesized node (a qualified expression, null, ...) and an
+            // attribute name (16.2) call no function: their names, if any,
+            // denote no callee (gate BD2 K3).
+            if (!expression.referenced_name
+                || expression.marker != support::ExpressionMarker::none
+                || vhdl::attribute_name_node(expression)) {
                 return std::nullopt;
             }
             const auto candidate = CompiledDesignResolver { unit_ }
@@ -12995,43 +12776,12 @@ private:
                     = declaration->vhdl->name;
             }
         }
-        // A member of a package instance is constrained by that instance's
-        // generics (IEEE 1076-2008 4.9).
-        const auto instance_member = declaration_id
-                && prefix->vhdl->referenced_name
-            ? CompiledDesignResolver { unit_ }
-                  .resolve_vhdl_package_members(
-                      *prefix->vhdl->referenced_name, prefix->vhdl->scope,
-                      attribute_prefix)
-                  .unique()
-            : std::nullopt;
-        const bool instance_frame = instance_member
-            && instance_member->package_instance
-            && instance_member->member == *declaration_id
-            && !instance_member->generic_bindings.empty();
-        if (instance_frame && !push_vhdl_package_frame(*instance_member)) {
-            return std::nullopt;
-        }
-        struct InstanceFrameGuard {
-            std::vector<CallFrame>& frames;
-            bool active;
-            ~InstanceFrameGuard()
-            {
-                if (active) {
-                    frames.pop_back();
-                }
-            }
-        } instance_frame_guard { call_frames_, instance_frame };
+        // A member of a package instance is the instance's 4.9 copy, which
+        // analysis selected (gate BD2 K3): its subtype names the instance's
+        // actuals, with no generic environment to bind.
         if (effective_subtype) {
-            const std::array instance_bindings {
-                instance_frame ? instance_member->generic_bindings
-                               : CompiledBindingFrame { }
-            };
             effective_subtype = CompiledDesignResolver { unit_,
-                instance_frame
-                    ? std::span<const CompiledBindingFrame> {
-                          instance_bindings }
-                    : std::span<const CompiledBindingFrame> { } }
+                std::span<const CompiledBindingFrame> { } }
                 .effective_vhdl_subtype(
                     *effective_subtype, expression.scope);
         }
@@ -13640,9 +13390,7 @@ private:
                 ? CompiledVhdlTypeIdentityResolution { }
                 : stored_identity
                 ? *stored_identity
-                : stored_builtin
-                ? CompiledVhdlTypeIdentityResolution { }
-                : resolver.resolve_vhdl_type_identity(mark, mark_scope);
+                : CompiledVhdlTypeIdentityResolution { };
             using Scalar = CompiledVhdlStandardScalarIdentity;
             using ScalarSubtype = CompiledVhdlStandardScalarSubtype;
             const auto scalar = identity.type ? Scalar::none
@@ -14281,23 +14029,15 @@ private:
                               && vhdl_evaluable_value_form(
                                   candidate.vhdl->form);
                       };
-                const CompiledDesignResolver resolver { unit_ };
                 const auto declaration = named_declaration(
                     detail::ResolutionMemo::NamedDeclaration::evaluable_value,
                     expression.id, value_declaration);
                 if (declaration) {
-                    if (expression.referenced_name) {
-                        const auto& reference
-                            = *expression.referenced_name;
-                        const auto package
-                            = resolver.resolve_vhdl_package_members(
-                                          reference, expression.scope,
-                                          value_declaration)
-                                  .unique();
-                        if (package && package->member == *declaration) {
-                            return evaluate_vhdl_package_member(*package);
-                        }
-                    }
+                    // A member of a package is held by no call frame or
+                    // generic binding, so it has its declaration's value; a
+                    // member of a package instance is the instance's 4.9 copy
+                    // analysis selected (gate BD2 K3), whose initializer
+                    // names the instance's actuals.
                     for (auto frame = call_frames_.rbegin();
                         frame != call_frames_.rend(); ++frame) {
                         if (const auto value = frame->values.find(
@@ -15158,25 +14898,14 @@ private:
                               && vhdl_evaluable_value_form(
                                   candidate.vhdl->form);
                       };
-                const CompiledDesignResolver resolver { unit_ };
                 const auto declaration = named_declaration(
                     detail::ResolutionMemo::NamedDeclaration::evaluable_value,
                     expression.id, value_declaration);
                 if (!declaration) {
                     return std::nullopt;
                 }
-                if (expression.referenced_name) {
-                    const auto& reference = *expression.referenced_name;
-                    const auto package
-                        = resolver.resolve_vhdl_package_members(
-                                      reference, expression.scope,
-                                      value_declaration)
-                              .unique();
-                    if (package && package->member == *declaration) {
-                        return evaluate_vhdl_package_string_member(
-                            *package);
-                    }
-                }
+                // A member of a package instance is the instance's 4.9 copy
+                // analysis selected (gate BD2 K3).
                 return evaluate_string_declaration(*declaration);
             }
             if (expression.referenced_name) {
@@ -15659,8 +15388,8 @@ private:
             note_unstored_spelling("specialization::vhdl_subtype_intrinsic",
                 current->type_mark.spelling, scope);
         }
-        return resolver.resolve_vhdl_intrinsic_enumeration(
-            current->type_mark.spelling, scope);
+        // Gate BD2 K3: no mark is looked up by its spelling.
+        return std::nullopt;
     }
 
     // Whether an expression is a value of STD_ULOGIC (16.7): a literal its
@@ -16899,6 +16628,7 @@ std::optional<SpecializedHirUnit> working_specialization(
             replacement_units.push_back(entity->id);
         }
     }
+    const auto substitution_units = replacement_units;
     auto result = SpecializedHirUnitFactory::make(design,
         std::move(*specialization), std::move(replacement_units),
         validated_lookup_indexes, std::move(memo_context));
@@ -16915,6 +16645,10 @@ std::optional<SpecializedHirUnit> working_specialization(
         auto replacement = *declaration->vhdl;
         replacement.subtype = *actual.vhdl_elaborated_subtype;
         static_cast<void>(result.replace(std::move(replacement)));
+    }
+    if (selected->vhdl != nullptr) {
+        const auto bound = result.specialization().actual_identities;
+        substitute_vhdl_interface_actuals(result, substitution_units, bound);
     }
     if (selected->systemverilog != nullptr) {
         concretize_type_operator_declarations(
@@ -17315,6 +17049,66 @@ DeclarationId concrete_actual_declaration(
     return CompiledDesignResolver { *parent }
         .actual_declaration(declaration)
         .value_or(declaration);
+}
+
+/// The stored subprogram actual of a formal generic subprogram (C4b): the
+/// resolution of the declaration analysis chose, checked as an actual
+/// (6.5.7.2: a body to execute, a pure function, a time-free procedure).
+/// False with the association rejected.
+template <typename Actual, typename Binding, typename Reject>
+bool bind_stored_vhdl_subprogram_actual(const CompiledDesign& design,
+    const UnitId target_unit, const SpecializedHirUnit* const parent,
+    const auto& formal, const vhdl::Declaration& formal_record,
+    const Actual& actual, const vhdl::Expression& source, Binding& binding,
+    Reject& reject)
+{
+    const CompiledDesignResolver resolver { design, target_unit,
+        parent != nullptr && &parent->design() == &design ? parent : nullptr };
+    const auto resolved
+        = resolver.resolve_vhdl_callable(*source.resolved_declaration);
+    const auto name = [&] {
+        const auto* const declaration
+            = design.vhdl_hir.find_declaration(*source.resolved_declaration);
+        return declaration != nullptr ? declaration->name : source.text;
+    }();
+    if (resolved.candidates.empty()) {
+        reject(actual,
+            SpecializedHirAssociationDiagnostic::callable_body_missing,
+            "VHDL interface subprogram actual '" + name
+                + "' has no executable body",
+            formal.declaration);
+        return false;
+    }
+    const auto& match = resolved.candidates.front();
+    const bool function = formal_record.callable->function;
+    auto selected = parent != nullptr && &parent->design() == &design
+        ? parent->find_declaration(match.body)
+        : std::optional<CompiledDeclarationView> { };
+    if (!selected) {
+        selected = design.find_declaration(match.body);
+    }
+    if (function && selected && selected->vhdl != nullptr
+        && selected->vhdl->callable && !selected->vhdl->callable->pure) {
+        reject(actual, SpecializedHirAssociationDiagnostic::callable_impure,
+            "VHDL interface function actual '" + name + "' must be pure",
+            formal.declaration);
+        return false;
+    }
+    if (!function && !resolver.vhdl_procedure_is_time_free(match.body)) {
+        reject(actual,
+            SpecializedHirAssociationDiagnostic::callable_time_dependent,
+            "VHDL interface procedure actual '" + name
+                + "' must be time-free and may update only variables and "
+                  "formals",
+            formal.declaration);
+        return false;
+    }
+    binding.actual_declaration = match.key;
+    if (parent != nullptr && &parent->design() == &design) {
+        binding.actual_declaration
+            = concrete_actual_declaration(parent, *binding.actual_declaration);
+    }
+    return true;
 }
 
 std::optional<DeclarationId> expression_declaration(
@@ -17821,14 +17615,9 @@ std::string vhdl_subtype_identity(const CompiledDesign& design,
             ? expression_identity(design,
                   *type.predefined_attribute_dimension, parent)
             : std::string { });
-    for (const auto type_class :
-        type.unspecified_component_classes) {
+    for (const auto& component : type.unspecified_components) {
         append_identity_component(result,
-            std::to_string(static_cast<unsigned>(type_class)));
-    }
-    for (const auto& component :
-        type.unspecified_component_type_marks) {
-        append_identity_component(result, component);
+            vhdl_subtype_identity(design, component, parent, active_types));
     }
     for (const auto& constraint : type.constraints) {
         append_vhdl_range_identity(
@@ -18230,14 +18019,7 @@ std::optional<InferredVhdlTypeActual> vhdl_type_mark_actual(
                 "specialization::infer_vhdl_type_actual(named_type)",
                 reference, expression.scope);
         }
-        if (const auto type
-            = resolver->resolve_vhdl_named_type(type_name, expression.scope)) {
-            if (const auto record = design.find_type(*type);
-                record && record->vhdl != nullptr
-                && record->vhdl->declaration.valid()) {
-                declaration = record->vhdl->declaration;
-            }
-        }
+        // Gate BD2 K3: never looked up by its spelling.
     }
     if (!declaration && !standard_mark) {
         auto scope = std::optional<ScopeId> { expression.scope };
@@ -18362,9 +18144,8 @@ std::optional<InferredVhdlTypeActual> vhdl_type_mark_actual(
             subtype->type_mark.spelling = std::string { type_name };
             subtype->type_mark.source = expression.source;
             if (reference.analyzed
-                || reference.exemption != vhdl::AnalysisExemption::none) {
-                // The mark as analysis resolved it (12.3, 12.4), or with the
-                // reason it was not analyzed.
+                || reference.entity != vhdl::NameEntity::none) {
+                // The mark as analysis resolved it (12.3, 12.4).
                 subtype->written_type_mark = reference;
             }
             std::set<TypeId> active_types;
@@ -18386,7 +18167,7 @@ std::optional<InferredVhdlTypeActual> vhdl_type_mark_actual(
         subtype->type_mark.spelling = std::string { type_name };
         subtype->type_mark.source = expression.source;
         if (reference.analyzed
-            || reference.exemption != vhdl::AnalysisExemption::none) {
+            || reference.entity != vhdl::NameEntity::none) {
             subtype->written_type_mark = reference;
         }
     }
@@ -18404,8 +18185,7 @@ std::optional<InferredVhdlTypeActual> vhdl_type_mark_actual(
         }
         subtype->provided_type = subtype->type_mark.target.valid()
             ? resolver->vhdl_provided_type_of(subtype->type_mark.target)
-            : resolver->resolve_vhdl_provided_type(
-                  type_name, expression.scope);
+            : vhdl::ProvidedType::none;
     }
 
     std::string identity;
@@ -18708,7 +18488,11 @@ void append_vhdl_formals(const CompiledDesign& design,
 {
     for (const auto id : unit.declarations) {
         const auto declaration = design.find_declaration(id);
+        // A declaration of a generic-mapped package copy (4.9) or of an
+        // interface package's formal copy (6.5.5, its open formals) is no
+        // formal of this unit.
         if (!declaration || declaration->vhdl == nullptr
+            || declaration->vhdl->instance_origin
             || !declaration_belongs_to(design, id, unit.id)) {
             continue;
         }
@@ -18799,6 +18583,8 @@ SpecializedHirAssociationKind association_kind(
         return SpecializedHirAssociationKind::open;
     case vhdl::AssociationKind::default_box:
         return SpecializedHirAssociationKind::default_value;
+    case vhdl::AssociationKind::implied:
+        return SpecializedHirAssociationKind::expression;
     }
     return SpecializedHirAssociationKind::expression;
 }
@@ -19511,8 +19297,18 @@ SpecializedHirAssociationResult resolve_specialized_hir_associations_impl(
                 && formal_declaration->vhdl->callable
                 && expression && expression->vhdl != nullptr) {
                 const auto& source = *expression->vhdl;
-                if (source.kind != vhdl::ExpressionKind::name
-                    || !source.referenced_name) {
+                // The actual analysis decided at the instantiation (6.5.6.2,
+                // 6.5.7.2; gate BD2 K4 C4b): its subprogram, or a predefined
+                // operation (no declaration: the formal stays bound to the
+                // actual expression, whose calls are that operation).
+                const bool stored = source.resolved_declaration
+                    || source.resolved_standard
+                        != support::StandardDeclaration::none
+                    || source.predefined_operation
+                        != vhdl::PredefinedOperation::none;
+                if (!stored
+                    && (source.kind != vhdl::ExpressionKind::name
+                        || !source.referenced_name)) {
                     reject(actual,
                         SpecializedHirAssociationDiagnostic::
                             callable_name_required,
@@ -19522,220 +19318,228 @@ SpecializedHirAssociationResult resolve_specialized_hir_associations_impl(
                         formal.declaration);
                     continue;
                 }
-                const auto spelling = source.referenced_name->text();
-                if (spelling.find('.') != std::string_view::npos) {
-                    reject(actual,
-                        SpecializedHirAssociationDiagnostic::
-                            callable_scoped,
-                        "scoped VHDL interface subprogram actual '"
-                            + std::string { spelling }
-                            + "' for '"
-                            + std::string { formal.name }
-                            + "' is outside the bounded subset",
-                        formal.declaration);
-                    continue;
-                }
-                CompiledBindingFrame current_bindings;
-                current_bindings.reserve(result.bindings.size());
-                for (const auto& current : result.bindings) {
-                    current_bindings.push_back({ current.formal,
-                        current.expression, current.actual_declaration,
-                        current.systemverilog_type, current.vhdl_type });
-                }
-                const std::array frames { current_bindings };
-                auto lookup_unit = target_unit;
-                if (source.scope.valid()
-                    && source.scope.value()
-                        < design.semantics.scopes().size()) {
-                    lookup_unit
-                        = design.semantics.scopes()[source.scope.value()].unit;
-                }
-                const CompiledDesignResolver resolver { design, lookup_unit,
-                    parent != nullptr && &parent->design() == &design
-                        ? parent
-                        : nullptr,
-                    frames };
-                const auto visible
-                    = resolver.resolve_vhdl_callable_candidates(
-                        *source.referenced_name, source.scope);
-                const bool function
-                    = formal_declaration->vhdl->callable->function;
-                // An implicit STANDARD function (RISING_EDGE of BIT, 2008:
-                // an analyzed name with no declaration) has no declaration:
-                // the formal stays bound to the actual expression, and its
-                // calls are that predefined function (IEEE 1076-2019
-                // 6.5.7.1). The IEEE packages' functions (STD_LOGIC_1164
-                // RISING_EDGE, the Synopsys, fixed- and floating-point and
-                // VITAL ones) are declared artifact functions, found in
-                // `visible`.
-                const bool predefined_actual = visible.candidates.empty()
-                    && function
-                    && source.referenced_name->analyzed
-                    && source.referenced_name->exemption
-                        == vhdl::AnalysisExemption::none;
-                if (!predefined_actual) {
-                    std::vector<DeclarationId> same_kind;
-                    std::vector<CompiledVhdlCallableResolution>
-                        parameter_matches;
-                    std::vector<CompiledVhdlCallableResolution> matches;
-                    bool bodyless_match { };
-                    for (const auto candidate_id : visible.candidates) {
-                        auto candidate = parent != nullptr
-                                && &parent->design() == &design
-                            ? parent->find_declaration(candidate_id)
-                            : std::optional<CompiledDeclarationView> { };
-                        if (!candidate) {
-                            candidate = design.find_declaration(candidate_id);
-                        }
-                        if (!candidate || candidate->vhdl == nullptr) {
-                            continue;
-                        }
-                        const auto resolved
-                            = resolver.resolve_vhdl_callable(candidate_id);
-                        if (candidate->vhdl->callable) {
-                            if (candidate->vhdl->callable->function
-                                != function) {
-                                continue;
-                            }
-                            same_kind.push_back(candidate_id);
-                            if (resolved.candidates.empty()) {
-                                bodyless_match = bodyless_match
-                                    || resolver.vhdl_callable_profile_matches(
-                                        formal.declaration, candidate_id,
-                                        true);
-                                continue;
-                            }
-                        }
-                        for (const auto& resolution : resolved.candidates) {
-                            auto body = parent != nullptr
-                                    && &parent->design() == &design
-                                ? parent->find_declaration(resolution.body)
-                                : std::optional<CompiledDeclarationView> { };
-                            if (!body) {
-                                body = design.find_declaration(resolution.body);
-                            }
-                            if (!body || body->vhdl == nullptr
-                                || !body->vhdl->callable
-                                || body->vhdl->callable->function
-                                    != function) {
-                                continue;
-                            }
-                            same_kind.push_back(candidate_id);
-                            std::vector<CompiledBindingFrame>
-                                candidate_frames { current_bindings };
-                            if (!resolution.generic_bindings.empty()) {
-                                candidate_frames.push_back(
-                                    resolution.generic_bindings);
-                            }
-                            const CompiledDesignResolver profile_resolver {
-                                design, lookup_unit,
-                                parent != nullptr
-                                        && &parent->design() == &design
-                                    ? parent
-                                    : nullptr,
-                                candidate_frames
-                            };
-                            const auto profile
-                                = resolution.generic_bindings.empty()
-                                    && candidate->vhdl->callable
-                                ? candidate_id
-                                : resolution.body;
-                            if (profile_resolver.vhdl_callable_profile_matches(
-                                    formal.declaration, profile,
-                                    false)) {
-                                parameter_matches.push_back(resolution);
-                            }
-                            if (profile_resolver.vhdl_callable_profile_matches(
-                                    formal.declaration, profile,
-                                    true)) {
-                                matches.push_back(resolution);
-                            }
-                        }
+                if (stored) {
+                    if (source.resolved_declaration
+                        && !bind_stored_vhdl_subprogram_actual(design,
+                            target_unit, parent, formal,
+                            *formal_declaration->vhdl, actual, source,
+                            binding, reject)) {
+                        continue;
                     }
-                    normalize_vhdl_callable_resolutions(parameter_matches);
-                    normalize_vhdl_callable_resolutions(matches);
-                    if (matches.empty()) {
-                        if (function && !parameter_matches.empty()) {
-                            reject(actual,
-                                SpecializedHirAssociationDiagnostic::
-                                    callable_result_profile,
-                                "VHDL generic function actual for '"
-                                    + std::string { formal.name }
-                                    + "' has an incompatible result subtype",
-                                formal.declaration);
+                } else {
+                    const auto spelling = source.referenced_name->text();
+                    if (spelling.find('.') != std::string_view::npos) {
+                        reject(actual,
+                            SpecializedHirAssociationDiagnostic::
+                                callable_scoped,
+                            "scoped VHDL interface subprogram actual '"
+                                + std::string { spelling }
+                                + "' for '"
+                                + std::string { formal.name }
+                                + "' is outside the bounded subset",
+                            formal.declaration);
+                        continue;
+                    }
+                    CompiledBindingFrame current_bindings;
+                    current_bindings.reserve(result.bindings.size());
+                    for (const auto& current : result.bindings) {
+                        current_bindings.push_back({ current.formal,
+                            current.expression, current.actual_declaration,
+                            current.systemverilog_type, current.vhdl_type });
+                    }
+                    const std::array frames { current_bindings };
+                    auto lookup_unit = target_unit;
+                    if (source.scope.valid()
+                        && source.scope.value()
+                            < design.semantics.scopes().size()) {
+                        lookup_unit
+                            = design.semantics.scopes()[source.scope.value()].unit;
+                    }
+                    const CompiledDesignResolver resolver { design, lookup_unit,
+                        parent != nullptr && &parent->design() == &design
+                            ? parent
+                            : nullptr,
+                        frames };
+                    const auto visible
+                        = resolver.resolve_vhdl_callable_candidates(
+                            *source.referenced_name, source.scope);
+                    const bool function
+                        = formal_declaration->vhdl->callable->function;
+                    // An implicit STANDARD function (RISING_EDGE of BIT, 2008:
+                    // an analyzed name with no declaration) has no declaration:
+                    // the formal stays bound to the actual expression, and its
+                    // calls are that predefined function (IEEE 1076-2019
+                    // 6.5.7.1). The IEEE packages' functions (STD_LOGIC_1164
+                    // RISING_EDGE, the Synopsys, fixed- and floating-point and
+                    // VITAL ones) are declared artifact functions, found in
+                    // `visible`.
+                    const bool predefined_actual = visible.candidates.empty()
+                        && function
+                        && source.referenced_name->analyzed;
+                    if (!predefined_actual) {
+                        std::vector<DeclarationId> same_kind;
+                        std::vector<CompiledVhdlCallableResolution>
+                            parameter_matches;
+                        std::vector<CompiledVhdlCallableResolution> matches;
+                        bool bodyless_match { };
+                        for (const auto candidate_id : visible.candidates) {
+                            auto candidate = parent != nullptr
+                                    && &parent->design() == &design
+                                ? parent->find_declaration(candidate_id)
+                                : std::optional<CompiledDeclarationView> { };
+                            if (!candidate) {
+                                candidate = design.find_declaration(candidate_id);
+                            }
+                            if (!candidate || candidate->vhdl == nullptr) {
+                                continue;
+                            }
+                            const auto resolved
+                                = resolver.resolve_vhdl_callable(candidate_id);
+                            if (candidate->vhdl->callable) {
+                                if (candidate->vhdl->callable->function
+                                    != function) {
+                                    continue;
+                                }
+                                same_kind.push_back(candidate_id);
+                                if (resolved.candidates.empty()) {
+                                    bodyless_match = bodyless_match
+                                        || resolver.vhdl_callable_profile_matches(
+                                            formal.declaration, candidate_id,
+                                            true);
+                                    continue;
+                                }
+                            }
+                            for (const auto& resolution : resolved.candidates) {
+                                auto body = parent != nullptr
+                                        && &parent->design() == &design
+                                    ? parent->find_declaration(resolution.body)
+                                    : std::optional<CompiledDeclarationView> { };
+                                if (!body) {
+                                    body = design.find_declaration(resolution.body);
+                                }
+                                if (!body || body->vhdl == nullptr
+                                    || !body->vhdl->callable
+                                    || body->vhdl->callable->function
+                                        != function) {
+                                    continue;
+                                }
+                                same_kind.push_back(candidate_id);
+                                std::vector<CompiledBindingFrame>
+                                    candidate_frames { current_bindings };
+                                if (!resolution.generic_bindings.empty()) {
+                                    candidate_frames.push_back(
+                                        resolution.generic_bindings);
+                                }
+                                const CompiledDesignResolver profile_resolver {
+                                    design, lookup_unit,
+                                    parent != nullptr
+                                            && &parent->design() == &design
+                                        ? parent
+                                        : nullptr,
+                                    candidate_frames
+                                };
+                                const auto profile
+                                    = resolution.generic_bindings.empty()
+                                        && candidate->vhdl->callable
+                                    ? candidate_id
+                                    : resolution.body;
+                                if (profile_resolver.vhdl_callable_profile_matches(
+                                        formal.declaration, profile,
+                                        false)) {
+                                    parameter_matches.push_back(resolution);
+                                }
+                                if (profile_resolver.vhdl_callable_profile_matches(
+                                        formal.declaration, profile,
+                                        true)) {
+                                    matches.push_back(resolution);
+                                }
+                            }
                         }
-                        if (bodyless_match) {
+                        normalize_vhdl_callable_resolutions(parameter_matches);
+                        normalize_vhdl_callable_resolutions(matches);
+                        if (matches.empty()) {
+                            if (function && !parameter_matches.empty()) {
+                                reject(actual,
+                                    SpecializedHirAssociationDiagnostic::
+                                        callable_result_profile,
+                                    "VHDL generic function actual for '"
+                                        + std::string { formal.name }
+                                        + "' has an incompatible result subtype",
+                                    formal.declaration);
+                            }
+                            if (bodyless_match) {
+                                reject(actual,
+                                    SpecializedHirAssociationDiagnostic::
+                                        callable_body_missing,
+                                    "VHDL interface subprogram actual '"
+                                        + std::string { spelling }
+                                        + "' has no executable body",
+                                    formal.declaration);
+                                continue;
+                            }
                             reject(actual,
-                                SpecializedHirAssociationDiagnostic::
-                                    callable_body_missing,
+                                same_kind.empty() && !visible.candidates.empty()
+                                    ? SpecializedHirAssociationDiagnostic::
+                                          callable_wrong_kind
+                                    : SpecializedHirAssociationDiagnostic::
+                                          callable_no_match,
                                 "VHDL interface subprogram actual '"
                                     + std::string { spelling }
-                                    + "' has no executable body",
+                                    + "' is not visible with a conforming profile",
                                 formal.declaration);
                             continue;
                         }
-                        reject(actual,
-                            same_kind.empty() && !visible.candidates.empty()
-                                ? SpecializedHirAssociationDiagnostic::
-                                      callable_wrong_kind
-                                : SpecializedHirAssociationDiagnostic::
-                                      callable_no_match,
-                            "VHDL interface subprogram actual '"
-                                + std::string { spelling }
-                                + "' is not visible with a conforming profile",
-                            formal.declaration);
-                        continue;
-                    }
-                    if (matches.size() != 1U) {
-                        reject(actual,
-                            SpecializedHirAssociationDiagnostic::
-                                callable_ambiguous,
-                            "VHDL interface subprogram actual '"
-                                + std::string { spelling }
-                                + "' is ambiguous among conforming candidates",
-                            formal.declaration);
-                        continue;
-                    }
-                    auto selected = parent != nullptr
-                            && &parent->design() == &design
-                        ? parent->find_declaration(matches.front().body)
-                        : std::optional<CompiledDeclarationView> { };
-                    if (!selected) {
-                        selected = design.find_declaration(
-                            matches.front().body);
-                    }
-                    if (function && selected
-                        && selected->vhdl != nullptr
-                        && selected->vhdl->callable
-                        && !selected->vhdl->callable->pure) {
-                        reject(actual,
-                            SpecializedHirAssociationDiagnostic::
-                                callable_impure,
-                            "VHDL interface function actual '"
-                                + std::string { spelling }
-                                + "' must be pure",
-                            formal.declaration);
-                        continue;
-                    }
-                    if (!function
-                        && !resolver.vhdl_procedure_is_time_free(
-                            matches.front().body)) {
-                        reject(actual,
-                            SpecializedHirAssociationDiagnostic::
-                                callable_time_dependent,
-                            "VHDL interface procedure actual '"
-                                + std::string { spelling }
-                                + "' must be time-free and may update only "
-                                  "variables and formals",
-                            formal.declaration);
-                        continue;
-                    }
-                    binding.actual_declaration = matches.front().key;
-                    if (parent != nullptr
-                        && &parent->design() == &design) {
-                        binding.actual_declaration
-                            = concrete_actual_declaration(parent,
-                                *binding.actual_declaration);
+                        if (matches.size() != 1U) {
+                            reject(actual,
+                                SpecializedHirAssociationDiagnostic::
+                                    callable_ambiguous,
+                                "VHDL interface subprogram actual '"
+                                    + std::string { spelling }
+                                    + "' is ambiguous among conforming candidates",
+                                formal.declaration);
+                            continue;
+                        }
+                        auto selected = parent != nullptr
+                                && &parent->design() == &design
+                            ? parent->find_declaration(matches.front().body)
+                            : std::optional<CompiledDeclarationView> { };
+                        if (!selected) {
+                            selected = design.find_declaration(
+                                matches.front().body);
+                        }
+                        if (function && selected
+                            && selected->vhdl != nullptr
+                            && selected->vhdl->callable
+                            && !selected->vhdl->callable->pure) {
+                            reject(actual,
+                                SpecializedHirAssociationDiagnostic::
+                                    callable_impure,
+                                "VHDL interface function actual '"
+                                    + std::string { spelling }
+                                    + "' must be pure",
+                                formal.declaration);
+                            continue;
+                        }
+                        if (!function
+                            && !resolver.vhdl_procedure_is_time_free(
+                                matches.front().body)) {
+                            reject(actual,
+                                SpecializedHirAssociationDiagnostic::
+                                    callable_time_dependent,
+                                "VHDL interface procedure actual '"
+                                    + std::string { spelling }
+                                    + "' must be time-free and may update only "
+                                      "variables and formals",
+                                formal.declaration);
+                            continue;
+                        }
+                        binding.actual_declaration = matches.front().key;
+                        if (parent != nullptr
+                            && &parent->design() == &design) {
+                            binding.actual_declaration
+                                = concrete_actual_declaration(parent,
+                                    *binding.actual_declaration);
+                        }
                     }
                 }
             }
@@ -20764,41 +20568,40 @@ const vhdl::TypeDefinition* SpecializedHirUnit::vhdl_protected_counterpart(
     if (type.form == form) {
         return &type;
     }
-    const auto declaring_unit = [&](const DeclarationId id)
-        -> const vhdl::Unit* {
-        const auto declaration = find_declaration(id);
-        const auto& scopes = design_->semantics.scopes();
-        if (!declaration || declaration->vhdl == nullptr
-            || !declaration->vhdl->scope.valid()
-            || declaration->vhdl->scope.value() >= scopes.size()) {
+    // 5.6.3: a protected type body completes the protected type its
+    // designator denotes; the analysis stores that type as the body's base
+    // type mark (Analysis::link_protected_bodies).
+    const auto completed = [](const vhdl::TypeDefinition& body) {
+        return body.base.type_mark.target;
+    };
+    if (form == vhdl::TypeForm::protected_type) {
+        if (type.form != vhdl::TypeForm::protected_body || !completed(type).valid()) {
             return nullptr;
         }
-        const auto unit = design_->find_unit(
-            scopes[declaration->vhdl->scope.value()].unit);
-        return unit ? unit->vhdl : nullptr;
-    };
-    const auto* own_unit = declaring_unit(type.declaration);
+        const auto declared = find_type(completed(type));
+        return declared && declared->vhdl != nullptr
+                && declared->vhdl->form == vhdl::TypeForm::protected_type
+            ? declared->vhdl
+            : nullptr;
+    }
+    if (form != vhdl::TypeForm::protected_body
+        || type.form != vhdl::TypeForm::protected_type) {
+        return nullptr;
+    }
+    // The body that completes `type`: among the types of its designator (a
+    // body has the type's simple name), the one whose stored link is it.
     const vhdl::TypeDefinition* selected = nullptr;
-    bool ambiguous { };
     for (const auto* candidate : vhdl_types_named(type.name)) {
-        if (candidate->form != form) {
+        if (candidate->form != vhdl::TypeForm::protected_body
+            || completed(*candidate) != type.id) {
             continue;
         }
-        const auto* unit = declaring_unit(candidate->declaration);
-        if (own_unit != nullptr && unit != nullptr
-            && (unit->id == own_unit->id
-                || (support::equal_ignoring_ascii_case(
-                        unit->name, own_unit->name)
-                    && support::equal_ignoring_ascii_case(
-                        normalized_library(unit->library),
-                        normalized_library(own_unit->library))))) {
-            return candidate;
+        if (selected != nullptr && selected->id != candidate->id) {
+            return nullptr;
         }
-        ambiguous = ambiguous
-            || (selected != nullptr && selected->id != candidate->id);
         selected = candidate;
     }
-    return ambiguous ? nullptr : selected;
+    return selected;
 }
 
 bool SpecializedHirUnit::is_vhdl_boolean_array_subtype(
@@ -21418,7 +21221,13 @@ SpecializedHirUnit SpecializedHirUnit::with_local_actual_identities(
             *existing = actual;
         }
     }
-    return with_overlay(std::move(overlay));
+    auto result = with_overlay(std::move(overlay));
+    // The local generics (a component's, a block's; 6.5.6.1, 11.2) are
+    // substituted like the entity's (C4: no binding frames).
+    if (const auto unit = design_->find_unit(specialization_.unit); unit && unit->vhdl != nullptr) {
+        substitute_vhdl_interface_actuals(result, replacement_units_, actuals);
+    }
+    return result;
 }
 
 std::span<const DeclarationId>
@@ -21714,14 +21523,10 @@ SpecializedHirUnit::find_declaration(const DeclarationId id) const noexcept
             return CompiledDeclarationView { nullptr, replacement };
         }
     }
-    if (!validated_lookup_indexes_
-        && !design_->lookup_indexes_current()) {
-        return design_->find_declaration(id);
-    }
-    const auto indexed = design_->indexed_declaration(id);
-    return indexed
-        ? std::optional<CompiledDeclarationView> { indexed }
-        : std::nullopt;
+    // The design's record lookups are current after any in-place HIR
+    // change (positions catch up, gate BD2 E1): no whole-index currency
+    // check per lookup (V8: it was a third of a mixed VHDL compile).
+    return design_->find_declaration(id);
 }
 
 std::optional<CompiledTypeView>
@@ -21738,14 +21543,7 @@ SpecializedHirUnit::find_type(const TypeId id) const noexcept
             return CompiledTypeView { nullptr, replacement };
         }
     }
-    if (!validated_lookup_indexes_
-        && !design_->lookup_indexes_current()) {
-        return design_->find_type(id);
-    }
-    const auto indexed = design_->indexed_type(id);
-    return indexed
-        ? std::optional<CompiledTypeView> { indexed }
-        : std::nullopt;
+    return design_->find_type(id);
 }
 
 std::optional<CompiledExpressionView>
@@ -21762,14 +21560,7 @@ SpecializedHirUnit::find_expression(const ExpressionId id) const noexcept
             return CompiledExpressionView { nullptr, replacement };
         }
     }
-    if (!validated_lookup_indexes_
-        && !design_->lookup_indexes_current()) {
-        return design_->find_expression(id);
-    }
-    const auto indexed = design_->indexed_expression(id);
-    return indexed
-        ? std::optional<CompiledExpressionView> { indexed }
-        : std::nullopt;
+    return design_->find_expression(id);
 }
 
 std::optional<CompiledStatementView>
@@ -21786,14 +21577,7 @@ SpecializedHirUnit::find_statement(const StatementId id) const noexcept
             return CompiledStatementView { nullptr, replacement };
         }
     }
-    if (!validated_lookup_indexes_
-        && !design_->lookup_indexes_current()) {
-        return design_->find_statement(id);
-    }
-    const auto indexed = design_->indexed_statement(id);
-    return indexed
-        ? std::optional<CompiledStatementView> { indexed }
-        : std::nullopt;
+    return design_->find_statement(id);
 }
 
 std::optional<CompiledProcessView>
@@ -21810,14 +21594,7 @@ SpecializedHirUnit::find_process(const ProcessId id) const noexcept
             return CompiledProcessView { nullptr, replacement };
         }
     }
-    if (!validated_lookup_indexes_
-        && !design_->lookup_indexes_current()) {
-        return design_->find_process(id);
-    }
-    const auto indexed = design_->indexed_process(id);
-    return indexed
-        ? std::optional<CompiledProcessView> { indexed }
-        : std::nullopt;
+    return design_->find_process(id);
 }
 
 std::optional<CompiledInstanceView>
@@ -21837,14 +21614,7 @@ SpecializedHirUnit::find_instance(const InstanceId id) const noexcept
             return CompiledInstanceView { nullptr, replacement };
         }
     }
-    if (!validated_lookup_indexes_
-        && !design_->lookup_indexes_current()) {
-        return design_->find_instance(id);
-    }
-    const auto indexed = design_->indexed_instance(id);
-    return indexed
-        ? std::optional<CompiledInstanceView> { indexed }
-        : std::nullopt;
+    return design_->find_instance(id);
 }
 
 std::optional<CompiledInstanceView>

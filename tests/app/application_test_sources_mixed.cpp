@@ -358,7 +358,8 @@ begin
     package selected_math is new work.generated_math
       generic map (bias => base_value);
   begin
-    generated_value <= selected_math.selected_value;
+    generated_value <= to_unsigned(selected_math.selected_value,
+      generated_value'length);
     mapped_value <= mapped_shift(generated_value);
     worker: process(generated_value)
       constant local_offset : natural := 0;
@@ -421,7 +422,8 @@ begin
     signal generated_value : lane_word_t;
     alias generated_alias : lane_word_t is generated_value;
   begin
-    generated_value <= lane_math.selected_value;
+    generated_value <= to_unsigned(lane_math.selected_value,
+      generated_value'length);
     architecture_alias <= generated_alias;
     observed <= architecture_adjust(architecture_alias);
   end generate lanes;
@@ -685,7 +687,9 @@ begin
   nonvalue_scope: block is
     generic (
       type item_t;
-      function transform(value : item_t) return item_t;
+      -- api.apply returns INTEGER, not the block's interface type item_t
+      -- (IEEE 1076-2019 6.5.3, 12.5), so transform takes an INTEGER.
+      function transform(value : integer) return item_t;
       procedure observe(value : item_t) is publish;
       package api is new work.generated_block_math_vhdl
         generic map (<>));

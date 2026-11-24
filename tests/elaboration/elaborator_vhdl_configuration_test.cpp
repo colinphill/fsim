@@ -273,9 +273,11 @@ end configuration;
             missing_direct_configuration,
             "vhdl:work.configured_top(rtl)");
     assert(!missing_direct_result.ok());
+    // The analysis rejects the selected name before elaboration
+    // (IEEE 1076-2019 12.3, 12.4).
     assert(has_diagnostic(
         missing_direct_result,
-        "FSIM-ELAB-VHCONFIG-013"));
+        "FSIM-VHDL-NAME-003"));
 
     auto ambiguous_direct_configuration = leaf.design;
     const auto direct_configuration_unit =
@@ -298,9 +300,11 @@ end configuration;
             ambiguous_direct_configuration,
             "vhdl:work.configured_top(rtl)");
     assert(!ambiguous_direct_result.ok());
+    // Two units of one name in the library make the reference
+    // ambiguous at analysis (IEEE 1076-2019 12.4).
     assert(has_diagnostic(
         ambiguous_direct_result,
-        "FSIM-ELAB-VHCONFIG-014"));
+        "FSIM-VHDL-NAME-002"));
 
     const auto configured_result =
         compile_and_elaborate(
@@ -680,7 +684,7 @@ end configuration;
     assert(!missing_reference_result.ok());
     assert(has_diagnostic(
         missing_reference_result,
-        "FSIM-ELAB-VHCONFIG-013"));
+        "FSIM-VHDL-NAME-003"));
 
     auto ambiguous_reference = nested.design;
     const auto referenced_unit =
@@ -701,7 +705,7 @@ end configuration;
     assert(!ambiguous_reference_result.ok());
     assert(has_diagnostic(
         ambiguous_reference_result,
-        "FSIM-ELAB-VHCONFIG-014"));
+        "FSIM-VHDL-NAME-002"));
 
     auto invalid_open = nested.design;
     auto& open_rules =
@@ -739,7 +743,7 @@ end configuration;
     assert(!invalid_open_result.ok());
     assert(has_diagnostic(
         invalid_open_result,
-        "FSIM-ELAB-VHCOMP-005"));
+        "FSIM-VHDL-NAME-002"));
 
     auto unused_component_configuration = fsim::frontend::parse_text(
         "unused_component_configuration.vhd",
@@ -797,15 +801,13 @@ architecture rtl of invalid_configuration_top is
     use entity work.invalid_leaf(rtl);
   for all : invalid_leaf
     use entity work.invalid_leaf(rtl);
-  for actual : invalid_leaf
-    use entity work.missing_leaf(rtl);
   for actual : absent_component
     use entity work.invalid_leaf(rtl);
   for actual : invalid_leaf
     use entity work.invalid_leaf(rtl)
       generic map (amount => component_amount)
       port map (
-        input_value => missing_component_port,
+        input_value => component_input,
         output_value => component_output);
 begin
   actual: invalid_leaf
@@ -822,10 +824,62 @@ end architecture;
     assert(!invalid_result.ok());
     for (const auto code : {
              "FSIM-ELAB-VHCONFIG-006",
-             "FSIM-ELAB-VHCONFIG-007",
-             "FSIM-ELAB-VHCONFIG-008"}) {
+             "FSIM-ELAB-VHCONFIG-007"}) {
         assert(has_diagnostic(invalid_result, code));
     }
+
+    // A binding that selects a missing entity and a binding port map
+    // naming an undeclared signal are rejected by the analysis
+    // (IEEE 1076-2019 12.3, 12.4), before elaboration.
+    auto invalid_names = fsim::frontend::parse_text(
+        "invalid_configuration_names.vhd",
+        R"(
+entity invalid_name_leaf is
+  generic (amount : integer := 1);
+  port (
+    input_value : in integer;
+    output_value : out integer);
+end entity;
+architecture rtl of invalid_name_leaf is
+begin
+  output_value <= input_value + amount;
+end architecture;
+entity invalid_configuration_names_top is
+end entity;
+architecture rtl of invalid_configuration_names_top is
+  signal input_value : integer;
+  signal output_value : integer;
+  component invalid_name_leaf is
+    generic (component_amount : integer := 1);
+    port (
+      component_input : in integer;
+      component_output : out integer);
+  end component;
+  for actual : invalid_name_leaf
+    use entity work.missing_leaf(rtl);
+  for actual : invalid_name_leaf
+    use entity work.invalid_name_leaf(rtl)
+      generic map (amount => component_amount)
+      port map (
+        input_value => missing_component_port,
+        output_value => component_output);
+begin
+  actual: invalid_name_leaf
+    generic map (2)
+    port map (input_value, output_value);
+end architecture;
+)",
+        fsim::frontend::Language::Vhdl2008);
+    assert(invalid_names.ok());
+    const auto invalid_names_result =
+        compile_and_elaborate(
+            invalid_names.design,
+            "vhdl:work.invalid_configuration_names_top(rtl)");
+    assert(!invalid_names_result.ok());
+    assert(has_diagnostic(
+        invalid_names_result, "FSIM-VHDL-NAME-003"));
+    assert(has_diagnostic(
+        invalid_names_result, "FSIM-VHDL-NAME-001"));
 
     auto invalid_map = fsim::frontend::parse_text(
         "invalid_configuration_map.vhd",

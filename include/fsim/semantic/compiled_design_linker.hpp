@@ -4,6 +4,7 @@
 #include "fsim/semantic/compiled_design.hpp"
 
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <optional>
 #include <span>
@@ -47,7 +48,9 @@ void refresh_compiled_design_metadata(CompiledDesign& design);
 
 /// Merge independently decoded compiled-HIR bundles. Every dense ID in later
 /// bundles is relocated by the preceding record counts before external names
-/// are resolved against the combined unit table.
+/// are resolved against the combined unit table. VHDL names keep what
+/// compile-time analysis stored (gate BD2 K3); a link resolves none by its
+/// spelling.
 [[nodiscard]] CompiledLinkResult link_compiled_designs(
     std::vector<CompiledDesign> inputs);
 
@@ -72,16 +75,6 @@ void refresh_compiled_design_metadata(CompiledDesign& design);
 [[nodiscard]] CompiledLinkResult extract_compiled_libraries(
     const CompiledDesign& design,
     std::span<const std::string> libraries);
-
-/// Project `design` without the VHDL packages (declarations, bodies) and
-/// contexts named by `packages`, each spelled "library.name" in lower case.
-/// A design that mixes VHDL standards of one package family links one copy
-/// of every compiler-supplied package; the copies this drops are the ones
-/// another bundle supplies. References into them become name-based edges
-/// that the link resolves to the surviving copy.
-[[nodiscard]] CompiledLinkResult extract_compiled_without_vhdl_packages(
-    const CompiledDesign& design,
-    std::span<const std::string> packages);
 
 /// Consume a bundle when the selected libraries cover every owning and
 /// auxiliary record. Partial selections retain the ordinary projection
@@ -140,5 +133,11 @@ bool extract_compiled_object_set(const CompiledDesign& design,
 [[nodiscard]] CompiledLinkResult exclude_compiled_libraries(
     const CompiledDesign& design,
     std::span<const std::string> libraries);
+
+/// As above, keeping the named units of the excluded libraries.
+[[nodiscard]] CompiledLinkResult exclude_compiled_libraries(
+    const CompiledDesign& design,
+    std::span<const std::string> libraries,
+    std::span<const UnitId> kept_units);
 
 } // namespace fsim::semantic

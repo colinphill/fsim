@@ -226,7 +226,9 @@ end architecture;
   assert(std::ranges::any_of(
       diagnostics.diagnostics(),
       [](const auto& diagnostic) {
-        return diagnostic.code == "FSIM-ELAB-VHPROC-018";
+        // IEEE 1076-2019 4.2.2.2, 6.5.7.1: the actual of a variable-class
+        // formal is a variable, decided at analysis.
+        return diagnostic.code == "FSIM-VHDL-ASSOC-001";
       }));
 }
 
@@ -247,6 +249,128 @@ void verify(
       }) >= 4);
 }
 
+void write_file(const std::filesystem::path& path, const std::string_view text) {
+  std::ofstream output(path, std::ios::binary);
+  output << text;
+  assert(output.good());
+}
+
+// A library-level package instantiation `package X is new [lib.]G generic map
+// (...)` (IEEE 1076-2019 4.9, 13.1) of a template in another source file and,
+// in a second run, in another library: the instance unit is a design unit
+// whose copy of the template means the template's names. The results are
+// checked values under both engines.
+void verify_library_level_instance(
+    const std::filesystem::path& directory,
+    const bool other_library) {
+  const auto workspace =
+      directory / (other_library ? "library-instance-other-library"
+                                 : "library-instance-other-file");
+  std::filesystem::create_directories(workspace);
+  const auto template_file = workspace / "scale_template.vhd";
+  const auto body_file = workspace / "scale_template_body.vhd";
+  const auto instance_file = workspace / "scale_instance.vhd";
+  const auto top_file = workspace / "instance_top.vhd";
+  const std::string template_library = other_library ? "tlib" : "work";
+
+  write_file(template_file, R"(
+package scale_template is
+  generic (
+    factor : integer;
+    type item_type;
+    function convert(value : item_type) return integer);
+  subtype value_type is item_type;
+  constant seed : integer := factor + 1;
+  function scale(value : item_type) return integer;
+end package;
+)");
+  write_file(body_file, R"(
+package body scale_template is
+  function scale(value : item_type) return integer is
+  begin
+    return convert(value) * factor + seed;
+  end function;
+end package body;
+)");
+  // The actual of the formal function `convert` is the predefined unary "+"
+  // (the identity on integer); the instance unit's own context clause
+  // serves its generic map only, the copy keeps the template's names (4.9).
+  write_file(instance_file,
+      std::string { other_library ? "library tlib;\n" : "" }
+          + "package scale_pkg is new " + template_library
+          + ".scale_template\n"
+            "  generic map (\n"
+            "    factor => 5,\n"
+            "    item_type => integer,\n"
+            "    convert => \"+\");\n");
+  write_file(top_file, R"(
+use work.scale_pkg.all;
+entity instance_top is
+end entity;
+architecture rtl of instance_top is
+  signal result : integer := 0;
+  signal seed_value : integer := 0;
+begin
+  process
+  begin
+    result <= scale(3);
+    seed_value <= seed;
+    wait;
+  end process;
+end architecture;
+)");
+  fsim::project::Config config;
+  config.base_directory = workspace;
+  config.project.name = "vhdl-library-level-instance";
+  config.project.top = "vhdl:work.instance_top(rtl)";
+  config.project.time_resolution = "1ns";
+  config.run.max_deltas = 1000;
+  if (other_library) {
+    fsim::project::SourceSet library_sources;
+    library_sources.language = fsim::project::Language::vhdl;
+    library_sources.standard = "2008";
+    library_sources.library = template_library;
+    library_sources.compilation_unit = "file";
+    library_sources.files = {template_file, body_file};
+    config.source_sets.push_back(std::move(library_sources));
+  }
+  fsim::project::SourceSet work_sources;
+  work_sources.language = fsim::project::Language::vhdl;
+  work_sources.standard = "2008";
+  work_sources.library = "work";
+  work_sources.compilation_unit = "file";
+  if (!other_library) {
+    work_sources.files = {template_file, body_file};
+  }
+  work_sources.files.push_back(instance_file);
+  work_sources.files.push_back(top_file);
+  config.source_sets.push_back(std::move(work_sources));
+
+  for (const auto engine :
+       {fsim::app::SimulationEngine::interpreter,
+        fsim::app::SimulationEngine::compiled}) {
+    fsim::diagnostic::Engine diagnostics;
+    auto project = fsim::app::build_project(config, diagnostics);
+    if (!project) {
+      for (const auto& diagnostic : diagnostics.diagnostics()) {
+        std::cerr << diagnostic.code << ": " << diagnostic.message << '\n';
+      }
+    }
+    assert(project);
+    fsim::app::Simulation simulation{
+        std::move(*project), config.run.max_deltas, engine};
+    const auto result = simulation.find_signal("instance_top.result");
+    const auto seed = simulation.find_signal("instance_top.seed_value");
+    assert(result && seed);
+    const auto run = simulation.run();
+    assert(run.status == fsim::runtime::RunStatus::completed);
+    // scale(3) = convert(3) * factor + seed with convert => "+" of one
+    // argument (identity) = 3 * 5 + 6; seed = factor + 1.
+    assert(simulation.read_signal(*result).to_msb_string() == bits(21));
+    assert(simulation.read_signal(*seed).to_msb_string() == bits(6));
+  }
+}
+
 } // namespace
 
 int main() {
@@ -257,6 +381,8 @@ int main() {
       / ("fsim-vhdl-package-generic-" + std::to_string(serial))};
   std::filesystem::create_directories(directory.path);
   verify_variable_class_signal_actual_rejected(directory.path);
+  verify_library_level_instance(directory.path, false);
+  verify_library_level_instance(directory.path, true);
   const auto declaration =
       directory.path / "service_template.vhd";
   const auto body =
@@ -276,7 +402,11 @@ package service_template is
     function transform(value : item_type) return item_type;
     procedure accumulate(
       value : item_type;
-      variable total : inout item_type));
+      variable total : inout item_type);
+    -- An unclassified generic type has only "=" and "/=" (IEEE 1076-2008
+    -- 6.5.3); APPLY's "+" is a formal generic subprogram whose default is
+    -- the "+" visible at the instantiation (6.5.6.2).
+    function "+"(left : item_type; right : integer) return item_type is <>);
   subtype value_type is item_type;
   constant seed : integer := offset + 1;
   function apply(value : item_type) return item_type;

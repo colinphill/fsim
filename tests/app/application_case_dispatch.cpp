@@ -19,6 +19,9 @@ int fsim_application_case_core_non_project_cli();
 int fsim_application_case_specialization();
 int fsim_application_case_artifact_phases();
 int fsim_application_case_classes();
+int fsim_application_case_classes_native_cache();
+int fsim_application_case_classes_artifacts();
+int fsim_application_case_classes_multiple_roots();
 int fsim_application_case_class_hir_failure_routes();
 int fsim_application_case_class_hir_reports();
 int fsim_application_case_systemc_matrix();
@@ -67,6 +70,10 @@ constexpr NamedApplicationCase application_cases[] = {
     { "specialization", fsim_application_case_specialization },
     { "artifact_phases", fsim_application_case_artifact_phases },
     { "classes", fsim_application_case_classes },
+    { "classes_native_cache", fsim_application_case_classes_native_cache },
+    { "classes_artifacts", fsim_application_case_classes_artifacts },
+    { "classes_multiple_roots",
+        fsim_application_case_classes_multiple_roots },
     { "class_hir_failure_routes",
         fsim_application_case_class_hir_failure_routes },
     { "class_hir_reports", fsim_application_case_class_hir_reports },

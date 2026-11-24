@@ -63,7 +63,7 @@ begin
     quotient <= lhs / rhs;
     remainder <= lhs rem rhs;
     modulo <= lhs mod rhs;
-    less <= lhs < rhs;
+    if lhs < rhs then less <= '1'; else less <= '0'; end if;
     shifted_left <= lhs sll 1;
     shifted_right <= lhs srl 1;
     shifted_arithmetic <= lhs sra 1;
@@ -131,7 +131,7 @@ begin
     quotient <= lhs / rhs;
     remainder <= lhs rem rhs;
     modulo <= lhs mod rhs;
-    less <= lhs < rhs;
+    if lhs < rhs then less <= '1'; else less <= '0'; end if;
     shifted_left <= lhs sll 1;
     shifted_right <= lhs srl 1;
     shifted_arithmetic <= lhs sra 1;
@@ -300,17 +300,18 @@ end architecture;
             R"(
 library ieee;
 use ieee.std_logic_1164.all;
+use ieee.numeric_std.all;
 
 entity dynamic_vhdl_shift is
   port (
-    value : in std_logic_vector(7 downto 0);
+    value : in signed(7 downto 0);
     count : in integer;
-    logical_left : out std_logic_vector(7 downto 0);
-    logical_right : out std_logic_vector(7 downto 0);
-    arithmetic_left : out std_logic_vector(7 downto 0);
-    arithmetic_right : out std_logic_vector(7 downto 0);
-    rotate_left : out std_logic_vector(7 downto 0);
-    rotate_right : out std_logic_vector(7 downto 0);
+    logical_left : out signed(7 downto 0);
+    logical_right : out signed(7 downto 0);
+    arithmetic_left : out signed(7 downto 0);
+    arithmetic_right : out signed(7 downto 0);
+    rotate_left : out signed(7 downto 0);
+    rotate_right : out signed(7 downto 0);
     integer_result : out integer
   );
 end entity;
@@ -688,22 +689,15 @@ entity invalid_vhdl_subtypes is
     Bad_Generic : Imported_Count_T := 10;
     Bad_Vector_Generic : Imported_Vector_T := "0000"
   );
-  port (Bad_Port : in Later_Port_T);
-  subtype Later_Port_T is bit;
 end entity;
 
 use work.invalid_subtype_types.all;
 architecture rtl of invalid_vhdl_subtypes is
-  subtype Bad_Scalar_T is boolean range 0 to 1;
   subtype Count_Base_T is integer range 0 to 3;
   subtype Bad_Count_T is Count_Base_T range 0 to 4;
   subtype Null_Count_T is integer range 3 to 2;
-  subtype Bad_Packed_T is bit(3 downto 0);
   subtype Vector_T is bit_vector(3 downto 0);
   subtype Reconstraint_T is Vector_T(1 downto 0);
-  subtype Unknown_T is Missing_T;
-  subtype Cycle_A_T is Cycle_B_T;
-  subtype Cycle_B_T is Cycle_A_T;
 begin
 end architecture;
 )",
@@ -717,13 +711,7 @@ end architecture;
     const bool all_subtype_diagnostics =
         has_diagnostic(
             rejected_vhdl_subtypes,
-            "FSIM-ELAB-VHSUBTYPE-001")
-        && has_diagnostic(
-            rejected_vhdl_subtypes,
             "FSIM-ELAB-VHSUBTYPE-002")
-        && has_diagnostic(
-            rejected_vhdl_subtypes,
-            "FSIM-ELAB-VHSUBTYPE-003")
         && has_diagnostic(
             rejected_vhdl_subtypes,
             "FSIM-ELAB-VHSUBTYPE-004")
@@ -734,13 +722,7 @@ end architecture;
             "FSIM-ELAB-PKG-006")
         && has_diagnostic(
             rejected_vhdl_subtypes,
-            "FSIM-ELAB-GENERIC-008")
-        && has_diagnostic(
-            rejected_vhdl_subtypes,
-            "FSIM-ELAB-VHTYPE-001")
-        && has_diagnostic(
-            rejected_vhdl_subtypes,
-            "FSIM-ELAB-VHTYPE-002");
+            "FSIM-ELAB-GENERIC-008");
     if (!all_subtype_diagnostics) {
       for (const auto& diagnostic :
            rejected_vhdl_subtypes.diagnostics) {
@@ -749,16 +731,77 @@ end architecture;
       }
     }
     assert(all_subtype_diagnostics);
-    assert(std::ranges::any_of(
-        rejected_vhdl_subtypes.diagnostics,
-        [](const auto& diagnostic) {
-            // Analysis reports a type used before its declaration
-            // (FSIM-ELAB-VHTYPE-006) before elaboration does (VHTYPE-001).
-            return (diagnostic.code == "FSIM-ELAB-VHTYPE-001"
-                       || diagnostic.code == "FSIM-ELAB-VHTYPE-006")
-                && diagnostic.message.find("later_port_t")
+
+    // A range constraint whose bounds are not of the BOOLEAN type, and an
+    // index constraint on the scalar type BIT, have no interpretation
+    // (IEEE 1076-2019 5.2.1, 5.3.2.2, 12.5): analysis rejects both.
+    const auto mistyped_vhdl_subtypes =
+        fsim::frontend::parse_text(
+            "mistyped_vhdl_subtypes.vhd",
+            R"(
+entity mistyped_vhdl_subtypes is
+end entity;
+
+architecture rtl of mistyped_vhdl_subtypes is
+  subtype Bad_Scalar_T is boolean range 0 to 1;
+  subtype Bad_Packed_T is bit(3 downto 0);
+begin
+end architecture;
+)",
+            fsim::frontend::Language::Vhdl2008);
+    assert(mistyped_vhdl_subtypes.ok());
+    const auto rejected_mistyped_vhdl_subtypes =
+        compile_and_elaborate(
+            mistyped_vhdl_subtypes.design,
+            "vhdl:work.mistyped_vhdl_subtypes(rtl)");
+    assert(!rejected_mistyped_vhdl_subtypes.ok());
+    for (const auto* type_name : {"has type BOOLEAN", "has type BIT"}) {
+      assert(std::ranges::count_if(
+          rejected_mistyped_vhdl_subtypes.diagnostics,
+          [type_name](const auto& diagnostic) {
+            return diagnostic.code == "FSIM-VHDL-TYPE-001"
+                && diagnostic.message.find(type_name)
                     != std::string::npos;
-        }));
+          }) == 2);
+    }
+
+    // Analysis (IEEE 1076-2019 12.3, 12.4, 12.5) rejects a name used
+    // before its declaration, an undeclared name and a subtype cycle
+    // before elaboration runs: these items live in their own source.
+    const auto unresolved_vhdl_subtypes =
+        fsim::frontend::parse_text(
+            "invalid_vhdl_subtypes.vhd",
+            R"(
+entity invalid_vhdl_subtypes is
+  port (Bad_Port : in Later_Port_T);
+  subtype Later_Port_T is bit;
+end entity;
+
+architecture rtl of invalid_vhdl_subtypes is
+  subtype Unknown_T is Missing_T;
+  subtype Cycle_A_T is Cycle_B_T;
+  subtype Cycle_B_T is Cycle_A_T;
+begin
+end architecture;
+)",
+            fsim::frontend::Language::Vhdl2008);
+    assert(unresolved_vhdl_subtypes.ok());
+    const auto rejected_unresolved_vhdl_subtypes =
+        compile_and_elaborate(
+            unresolved_vhdl_subtypes.design,
+            "vhdl:work.invalid_vhdl_subtypes(rtl)");
+    assert(!rejected_unresolved_vhdl_subtypes.ok());
+    assert(has_diagnostic(
+        rejected_unresolved_vhdl_subtypes, "FSIM-VHDL-NAME-001"));
+    for (const auto* name : {"later_port_t", "missing_t", "cycle_b_t"}) {
+      assert(std::ranges::any_of(
+          rejected_unresolved_vhdl_subtypes.diagnostics,
+          [name](const auto& diagnostic) {
+            return diagnostic.code == "FSIM-VHDL-NAME-001"
+                && diagnostic.message.find(name)
+                    != std::string::npos;
+          }));
+    }
 
     // STD_LOGIC_VECTOR is a type of IEEE.STD_LOGIC_1164 (16.7): without a
     // use clause that makes it visible the name denotes nothing (12.3,
@@ -784,7 +827,7 @@ end architecture;
             "vhdl:work.invisible_ieee_type(rtl)");
     assert(!rejected_invisible_ieee_type.ok());
     if (!has_diagnostic(
-            rejected_invisible_ieee_type, "FSIM-ELAB-VHTYPE-001")) {
+            rejected_invisible_ieee_type, "FSIM-VHDL-NAME-001")) {
       for (const auto& diagnostic :
            rejected_invisible_ieee_type.diagnostics) {
         std::cerr << diagnostic.code << ": "
@@ -792,7 +835,7 @@ end architecture;
       }
     }
     assert(has_diagnostic(
-        rejected_invisible_ieee_type, "FSIM-ELAB-VHTYPE-001"));
+        rejected_invisible_ieee_type, "FSIM-VHDL-NAME-001"));
 
     const auto vhdl_enumeration_source =
         fsim::frontend::parse_text(
@@ -810,6 +853,7 @@ entity enumeration_execution is
   generic (Reset_State : State_T := Initial_State);
 end entity;
 
+use work.state_types;
 use work.state_types.all;
 architecture rtl of enumeration_execution is
   signal current : State_Alias_T;
@@ -983,7 +1027,7 @@ end architecture;
     assert(
         !rejected_ambiguous_vhdl_enum_range.ok()
         && has_diagnostic(
-            rejected_ambiguous_vhdl_enum_range, "FSIM-ELAB-071"));
+            rejected_ambiguous_vhdl_enum_range, "FSIM-VHDL-TYPE-002"));
 
     const auto wrong_nominal_vhdl_enum_attribute = fsim::frontend::parse_text(
         "vhdl_enum_attribute_wrong_nominal_batch58.vhd",
@@ -1013,7 +1057,7 @@ end architecture;
         !rejected_wrong_nominal_vhdl_enum_attribute.ok()
         && has_diagnostic(
             rejected_wrong_nominal_vhdl_enum_attribute,
-            "FSIM-ELAB-VHENUMATTR-001"));
+            "FSIM-VHDL-TYPE-001"));
 
     const auto wrong_access_enum_attribute = fsim::frontend::parse_text(
         "vhdl_enum_access_wrong_nominal_batch58.vhd",
@@ -1041,7 +1085,7 @@ end architecture;
         "vhdl:work.vhdl_enum_access_wrong_nominal_batch58(invalid)");
     assert(!rejected_access_enum_attribute.ok()
         && has_diagnostic(rejected_access_enum_attribute,
-            "FSIM-ELAB-VHENUMATTR-001"));
+            "FSIM-VHDL-TYPE-001"));
 
     const auto invalid_vhdl_enumerations =
         fsim::frontend::parse_text(
@@ -1056,15 +1100,7 @@ architecture rtl of invalid_vhdl_enumerations is
   signal second : Second_T;
   signal position : integer;
 begin
-  first <= second;
-  second <= Missing;
-  first <= first + first;
   first <= First_T'val(2);
-  position <= First_T'pos(1);
-  first <= First_T'val(A);
-  first <= First_T'left(A);
-  first <= first'right;
-  first <= Second_T'left;
   position <= First_T'pos(first);
 end architecture;
 )",
@@ -1078,49 +1114,85 @@ end architecture;
         !rejected_vhdl_enumerations.ok()
         && has_diagnostic(
             rejected_vhdl_enumerations,
-            "FSIM-ELAB-VHENUM-001")
-        && has_diagnostic(
-            rejected_vhdl_enumerations,
-            "FSIM-ELAB-VHENUM-002")
-        && has_diagnostic(
-            rejected_vhdl_enumerations,
-            "FSIM-ELAB-VHENUM-003")
-        && has_diagnostic(
-            rejected_vhdl_enumerations,
-            "FSIM-ELAB-VHENUMATTR-001")
-        && has_diagnostic(
-            rejected_vhdl_enumerations,
             "FSIM-ELAB-VHENUMATTR-002"));
-    assert(std::ranges::any_of(
-        rejected_vhdl_enumerations.diagnostics,
-        [](const auto& diagnostic) {
-            return diagnostic.code
-                    == "FSIM-ELAB-VHENUMATTR-001"
-                && diagnostic.message.find(
-                       "requires a value of enumeration type")
-                    != std::string::npos;
-        }));
-    assert(std::ranges::any_of(
-        rejected_vhdl_enumerations.diagnostics,
-        [](const auto& diagnostic) {
-            return diagnostic.code
-                    == "FSIM-ELAB-VHENUMATTR-001"
-                && diagnostic.message.find(
-                       "'left on enumeration type")
-                    != std::string::npos
-                && diagnostic.message.find(
-                       "requires 0 arguments")
-                    != std::string::npos;
-        }));
-    assert(std::ranges::any_of(
-        rejected_vhdl_enumerations.diagnostics,
-        [](const auto& diagnostic) {
-            return diagnostic.code
-                    == "FSIM-ELAB-VHENUMATTR-001"
-                && diagnostic.message.find(
-                       "requires an integer-family argument")
-                    != std::string::npos;
-        }));
+
+    // A value of another enumeration type, "+" on enumeration values, an
+    // integer 'POS argument, 'RIGHT of an object and 'LEFT of another type
+    // have no interpretation (IEEE 1076-2019 12.5, 16.2.2): analysis.
+    const auto mistyped_vhdl_enumerations =
+        fsim::frontend::parse_text(
+            "mistyped_vhdl_enumerations.vhd",
+            R"(
+entity mistyped_vhdl_enumerations is
+end entity;
+architecture rtl of mistyped_vhdl_enumerations is
+  type First_T is (Low, High);
+  type Second_T is (Low, High);
+  signal first : First_T;
+  signal second : Second_T;
+  signal position : integer;
+begin
+  first <= second;
+  first <= first + first;
+  position <= First_T'pos(1);
+  first <= first'right;
+  first <= Second_T'left;
+end architecture;
+)",
+            fsim::frontend::Language::Vhdl2008);
+    assert(mistyped_vhdl_enumerations.ok());
+    const auto rejected_mistyped_vhdl_enumerations =
+        compile_and_elaborate(
+            mistyped_vhdl_enumerations.design,
+            "vhdl:work.mistyped_vhdl_enumerations(rtl)");
+    assert(!rejected_mistyped_vhdl_enumerations.ok());
+    for (const auto* text : {"'second' has type first_t", "'+' fits",
+             "'1' has type first_t", "''right' fits", "''left' has type first_t"}) {
+        assert(std::ranges::count_if(
+            rejected_mistyped_vhdl_enumerations.diagnostics,
+            [text](const auto& diagnostic) {
+                return diagnostic.code == "FSIM-VHDL-TYPE-001"
+                    && diagnostic.message.find(text) != std::string::npos;
+            }) == 1);
+    }
+
+    // Analysis (IEEE 1076-2019 12.3, 12.4) rejects the undeclared names
+    // "missing" and "a": these forms live in a source of their own.
+    const auto undeclared_vhdl_enumerations =
+        fsim::frontend::parse_text(
+            "invalid_vhdl_enumerations.vhd",
+            R"(
+entity invalid_vhdl_enumerations is
+end entity;
+architecture rtl of invalid_vhdl_enumerations is
+  type First_T is (Low, High);
+  type Second_T is (Low, High);
+  signal first : First_T;
+  signal second : Second_T;
+begin
+  second <= Missing;
+  first <= First_T'val(A);
+  first <= First_T'left(A);
+end architecture;
+)",
+            fsim::frontend::Language::Vhdl2008);
+    assert(undeclared_vhdl_enumerations.ok());
+    const auto rejected_undeclared_vhdl_enumerations =
+        compile_and_elaborate(
+            undeclared_vhdl_enumerations.design,
+            "vhdl:work.invalid_vhdl_enumerations(rtl)");
+    assert(!rejected_undeclared_vhdl_enumerations.ok());
+    assert(has_diagnostic(
+        rejected_undeclared_vhdl_enumerations, "FSIM-VHDL-NAME-001"));
+    for (const auto* name : {"'missing'", "'a'"}) {
+        assert(std::ranges::any_of(
+            rejected_undeclared_vhdl_enumerations.diagnostics,
+            [name](const auto& diagnostic) {
+                return diagnostic.code == "FSIM-VHDL-NAME-001"
+                    && diagnostic.message.find(name)
+                        != std::string::npos;
+            }));
+    }
 
     const auto constrained_vhdl_enumerations =
         fsim::frontend::parse_text(
@@ -1306,8 +1378,6 @@ package Invalid_Constrained_State_Types is
   type State_T is (Idle, Load, Running, Done);
   type Other_T is (Cold, Hot);
   subtype Active_T is State_T range Load to Done;
-  subtype Missing_T is State_T range Missing to Done;
-  subtype Wrong_T is State_T range Cold to Done;
   subtype Null_T is State_T range Done to Load;
   subtype Outside_T is Active_T range Idle to Running;
   constant Bad_Constant : Active_T := Idle;
@@ -1330,9 +1400,6 @@ end architecture;
         !rejected_constrained_vhdl_enumerations.ok()
         && has_diagnostic(
             rejected_constrained_vhdl_enumerations,
-            "FSIM-ELAB-VHENUMRANGE-001")
-        && has_diagnostic(
-            rejected_constrained_vhdl_enumerations,
             "FSIM-ELAB-VHENUMRANGE-002")
         && has_diagnostic(
             rejected_constrained_vhdl_enumerations,
@@ -1340,6 +1407,61 @@ end architecture;
         && has_diagnostic(
             rejected_constrained_vhdl_enumerations,
             "FSIM-ELAB-PKG-006"));
+
+    // A bound of another enumeration type has no interpretation (IEEE
+    // 1076-2019 5.2.1, 12.5): analysis rejects it.
+    const auto mistyped_bound_vhdl_enumerations =
+        fsim::frontend::parse_text(
+            "mistyped_constrained_vhdl_enumerations.vhd",
+            R"(
+package Mistyped_Constrained_State_Types is
+  type State_T is (Idle, Load, Running, Done);
+  type Other_T is (Cold, Hot);
+  subtype Wrong_T is State_T range Cold to Done;
+end package;
+)",
+            fsim::frontend::Language::Vhdl2008);
+    assert(mistyped_bound_vhdl_enumerations.ok());
+    bool mistyped_bound_rejected = false;
+    try {
+        (void)compile_test_design(mistyped_bound_vhdl_enumerations.design);
+    } catch (const TestDesignAnalysisError& error) {
+        mistyped_bound_rejected = std::ranges::any_of(
+            error.diagnostics, [](const auto& diagnostic) {
+                return diagnostic.code == "FSIM-VHDL-TYPE-001"
+                    && diagnostic.message.find("'cold'") != std::string::npos;
+            });
+    }
+    assert(mistyped_bound_rejected);
+
+    // Analysis (IEEE 1076-2019 12.3, 12.4) rejects a bound naming nothing
+    // visible before elaboration runs.
+    const auto missing_bound_vhdl_enumerations =
+        fsim::frontend::parse_text(
+            "invalid_constrained_vhdl_enumerations.vhd",
+            R"(
+package Invalid_Constrained_State_Types is
+  type State_T is (Idle, Load, Running, Done);
+  subtype Missing_T is State_T range Missing to Done;
+end package;
+
+use work.invalid_constrained_state_types.all;
+entity invalid_constrained_enumeration_execution is
+end entity;
+architecture rtl of invalid_constrained_enumeration_execution is
+begin
+end architecture;
+)",
+            fsim::frontend::Language::Vhdl2008);
+    assert(missing_bound_vhdl_enumerations.ok());
+    const auto rejected_missing_bound_vhdl_enumerations =
+        compile_and_elaborate(
+            missing_bound_vhdl_enumerations.design,
+            "vhdl:work.invalid_constrained_enumeration_execution(rtl)");
+    assert(!rejected_missing_bound_vhdl_enumerations.ok());
+    assert(has_diagnostic(
+        rejected_missing_bound_vhdl_enumerations,
+        "FSIM-VHDL-NAME-001"));
 
     const auto invalid_constrained_enumeration_values =
         fsim::frontend::parse_text(
@@ -1439,25 +1561,6 @@ package Enumeration_Boundary_Types is
 end package;
 
 use work.enumeration_boundary_types.all;
-entity Enumeration_Child is
-  port (Value : in First_T);
-end entity;
-architecture rtl of enumeration_child is
-begin
-end architecture;
-
-use work.enumeration_boundary_types.all;
-entity Enumeration_Native_Parent is
-end entity;
-use work.enumeration_boundary_types.all;
-architecture rtl of enumeration_native_parent is
-  signal Actual : Second_T;
-begin
-  Child : entity work.Enumeration_Child(rtl)
-    port map (Value => Actual);
-end architecture;
-
-use work.enumeration_boundary_types.all;
 entity Enumeration_Range_Child is
   port (Value : in High_Only_T);
 end entity;
@@ -1541,33 +1644,77 @@ end architecture;
 )",
             fsim::frontend::Language::Vhdl2008);
     assert(enumeration_boundary_vhdl.ok());
+    // The actual of a different enumeration type is illegal (IEEE
+    // 1076-2019 6.5.7.3, 12.5): analysis rejects it, so the unit lives in
+    // a source of its own, apart from the legal boundary units.
+    const auto native_enumeration_boundary_vhdl =
+        fsim::frontend::parse_text(
+            "enumeration_boundaries.vhd",
+            R"(
+package Enumeration_Boundary_Types is
+  type First_T is (Low, High);
+  type Second_T is (Low, High);
+end package;
+
+use work.enumeration_boundary_types.all;
+entity Enumeration_Child is
+  port (Value : in First_T);
+end entity;
+architecture rtl of enumeration_child is
+begin
+end architecture;
+
+use work.enumeration_boundary_types.all;
+entity Enumeration_Native_Parent is
+end entity;
+use work.enumeration_boundary_types.all;
+architecture rtl of enumeration_native_parent is
+  signal Actual : Second_T;
+begin
+  Child : entity work.Enumeration_Child(rtl)
+    port map (Value => Actual);
+end architecture;
+)",
+            fsim::frontend::Language::Vhdl2008);
+    assert(native_enumeration_boundary_vhdl.ok());
     const auto rejected_native_enumeration_boundary =
         compile_and_elaborate(
-            enumeration_boundary_vhdl.design,
+            native_enumeration_boundary_vhdl.design,
             "vhdl:work.enumeration_native_parent(rtl)");
     assert(
         !rejected_native_enumeration_boundary.ok()
         && has_diagnostic(
             rejected_native_enumeration_boundary,
-            "FSIM-ELAB-BIND-053"));
+            "FSIM-VHDL-TYPE-001"));
+    // A port whose subtype is narrower than its actual's in the direction
+    // values cross it is checked at run time, never rejected at elaboration
+    // (IEEE 1076-2008 14.7.3; owner 11-23): each of these boundaries starts
+    // with LOW crossing into HIGH_ONLY_T, which fails at initialization.
+    const auto checked_at_run_time = [](const auto& elaborated) {
+        if (!elaborated.ok()
+            || has_diagnostic(elaborated, "FSIM-ELAB-BIND-054")) {
+            return false;
+        }
+        try {
+            auto interpreter = elaborated.design->create_interpreter();
+            static_cast<void>(interpreter->run());
+        } catch (const fsim::runtime::simir::InterpreterError& error) {
+            return std::string_view { error.what() }.find(
+                       "subtype range check failed")
+                != std::string_view::npos;
+        }
+        return false;
+    };
     const auto rejected_range_enumeration_boundary =
         compile_and_elaborate(
             enumeration_boundary_vhdl.design,
             "vhdl:work.enumeration_range_parent(rtl)");
-    assert(
-        !rejected_range_enumeration_boundary.ok()
-        && has_diagnostic(
-            rejected_range_enumeration_boundary,
-            "FSIM-ELAB-BIND-054"));
+    assert(checked_at_run_time(rejected_range_enumeration_boundary));
     const auto rejected_output_range_enumeration_boundary =
         compile_and_elaborate(
             enumeration_boundary_vhdl.design,
             "vhdl:work.enumeration_output_range_parent(rtl)");
-    assert(
-        !rejected_output_range_enumeration_boundary.ok()
-        && has_diagnostic(
-            rejected_output_range_enumeration_boundary,
-            "FSIM-ELAB-BIND-054"));
+    assert(checked_at_run_time(rejected_output_range_enumeration_boundary));
     const auto accepted_inout_enumeration_boundary =
         compile_and_elaborate(
             enumeration_boundary_vhdl.design,
@@ -1577,11 +1724,17 @@ end architecture;
         compile_and_elaborate(
             enumeration_boundary_vhdl.design,
             "vhdl:work.enumeration_inout_range_parent(rtl)");
-    assert(
-        !rejected_inout_range_enumeration_boundary.ok()
-        && has_diagnostic(
-            rejected_inout_range_enumeration_boundary,
-            "FSIM-ELAB-BIND-054"));
+    // The inout boundary passes nothing outside HIGH_ONLY_T: the child has
+    // no driver, so the port's driving value is its default, HIGH (IEEE
+    // 1076-2008 14.7.3.2), and that is the actual's only source. Neither
+    // direction's check fails.
+    assert(rejected_inout_range_enumeration_boundary.ok()
+        && !has_diagnostic(rejected_inout_range_enumeration_boundary, "FSIM-ELAB-BIND-054"));
+    {
+        auto interpreter
+            = rejected_inout_range_enumeration_boundary.design->create_interpreter();
+        static_cast<void>(interpreter->run());
+    }
 
     const auto enumeration_boundary_sv =
         fsim::frontend::parse_text(
@@ -1641,8 +1794,11 @@ end architecture;
             invalid_vhdl_shift.design,
             "vhdl:work.invalid_vhdl_shift(rtl)");
     assert(!rejected_vhdl_shift.ok());
-    assert(has_diagnostic(
-        rejected_vhdl_shift, "FSIM-ELAB-070"));
+    assert(std::ranges::any_of(
+        rejected_vhdl_shift.diagnostics, [](const auto& diagnostic) {
+            return diagnostic.code == "FSIM-VHDL-TYPE-001"
+                && diagnostic.message.find("'sll'") != std::string::npos;
+        }));
 
     const auto invalid_vhdl_abs =
         fsim::frontend::parse_text(
@@ -1671,7 +1827,7 @@ end architecture;
             "vhdl:work.invalid_vhdl_abs(rtl)");
     assert(!rejected_vhdl_abs.ok());
     assert(has_diagnostic(
-        rejected_vhdl_abs, "FSIM-ELAB-082"));
+        rejected_vhdl_abs, "FSIM-VHDL-TYPE-001"));
 
     const auto generic_integer_constraint =
         fsim::frontend::parse_text(
@@ -1718,7 +1874,6 @@ architecture rtl of invalid_integer_constraints is
   signal integer_target : integer;
 begin
   assigned <= 0;
-  integer_target <= bits;
 end architecture;
 )",
             fsim::frontend::Language::Vhdl2008);
@@ -1737,6 +1892,31 @@ end architecture;
     assert(has_diagnostic(
         rejected_integer_constraints,
         "FSIM-ELAB-INTEGER-004"));
+
+    // Analysis (IEEE 1076-2019 9.3.6, 12.5) rejects assigning a bit_vector
+    // to an integer: the form lives in a source of its own.
+    const auto bits_to_integer =
+        fsim::frontend::parse_text(
+            "invalid_integer_constraints.vhd",
+            R"(
+entity invalid_integer_constraints is
+end entity;
+architecture rtl of invalid_integer_constraints is
+  signal bits : bit_vector(31 downto 0);
+  signal integer_target : integer;
+begin
+  integer_target <= bits;
+end architecture;
+)",
+            fsim::frontend::Language::Vhdl2008);
+    assert(bits_to_integer.ok());
+    const auto rejected_bits_to_integer =
+        compile_and_elaborate(
+            bits_to_integer.design,
+            "vhdl:work.invalid_integer_constraints(rtl)");
+    assert(!rejected_bits_to_integer.ok());
+    assert(has_diagnostic(
+        rejected_bits_to_integer, "FSIM-VHDL-TYPE-001"));
 
     const auto mixed_vhdl_arithmetic =
         fsim::frontend::parse_text(
@@ -1765,7 +1945,7 @@ end architecture;
             "vhdl:work.mixed_vhdl_arithmetic(rtl)");
     assert(!rejected_mixed_vhdl_arithmetic.ok());
     assert(has_diagnostic(
-        rejected_mixed_vhdl_arithmetic, "FSIM-ELAB-067"));
+        rejected_mixed_vhdl_arithmetic, "FSIM-VHDL-TYPE-001"));
 }
 
 } // namespace fsim::tests::elaboration

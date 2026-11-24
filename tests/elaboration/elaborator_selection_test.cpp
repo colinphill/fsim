@@ -1303,12 +1303,6 @@ architecture rtl of invalid_sequential_loops is
 begin
   invalid: process(dynamic_bound)
   begin
-    for lane in dynamic_bound to 1 loop
-      null;
-    end loop;
-    for lane in 0 to dynamic_bound loop
-      null;
-    end loop;
     for lane in 0 to 1000000 loop
       null;
     end loop;
@@ -1325,14 +1319,46 @@ end architecture;
             invalid_vhdl_loops.design,
             "vhdl:work.invalid_sequential_loops(rtl)");
     assert(!rejected_vhdl_loops.ok());
-    for (const auto code :
-         {"FSIM-ELAB-071", "FSIM-ELAB-072", "FSIM-ELAB-074"}) {
-        assert(has_diagnostic(rejected_vhdl_loops, code));
-    }
+    assert(has_diagnostic(rejected_vhdl_loops, "FSIM-ELAB-074"));
     // A for-loop always ends (IEEE 1076-2008 10.10): a loop too long to
     // unroll, such as `0 to 1000000`, runs at run time instead of being
     // rejected.
     assert(!has_diagnostic(rejected_vhdl_loops, "FSIM-ELAB-073"));
+
+    // The two ranges whose bounds have no common discrete type (a
+    // std_logic bound against an integer) are rejected by expression
+    // typing (IEEE 1076-2019 5.3.2.2, 12.5).
+    const auto invalid_vhdl_loop_bounds =
+        fsim::frontend::parse_text(
+            "invalid_sequential_loop_bounds.vhd",
+            R"(
+library ieee;
+use ieee.std_logic_1164.all;
+
+entity invalid_sequential_loop_bounds is
+  port (dynamic_bound : in std_logic);
+end entity;
+architecture rtl of invalid_sequential_loop_bounds is
+begin
+  invalid: process(dynamic_bound)
+  begin
+    for lane in dynamic_bound to 1 loop
+      null;
+    end loop;
+    for lane in 0 to dynamic_bound loop
+      null;
+    end loop;
+  end process;
+end architecture;
+)",
+            fsim::frontend::Language::Vhdl2008);
+    assert(invalid_vhdl_loop_bounds.ok());
+    const auto rejected_vhdl_loop_bounds =
+        compile_and_elaborate(
+            invalid_vhdl_loop_bounds.design,
+            "vhdl:work.invalid_sequential_loop_bounds(rtl)");
+    assert(!rejected_vhdl_loop_bounds.ok());
+    assert(has_diagnostic(rejected_vhdl_loop_bounds, "FSIM-VHDL-TYPE-001"));
 
     const auto systemverilog_procedural_loops =
         fsim::frontend::parse_text(
@@ -1941,7 +1967,7 @@ end architecture;
     assert(!rejected_orphan_vhdl_loop_target.ok());
     assert(has_diagnostic(
         rejected_orphan_vhdl_loop_target,
-        "FSIM-ELAB-080"));
+        "FSIM-VHDL-NAME-001"));
 
     const auto post_test_loop =
         fsim::frontend::parse_text(

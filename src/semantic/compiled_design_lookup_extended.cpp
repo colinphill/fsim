@@ -12,6 +12,7 @@
 
 #include <string>
 #include <string_view>
+#include <unordered_set>
 
 namespace fsim::semantic {
 
@@ -626,6 +627,219 @@ bool CompiledDesign::build_extended_lookup_section(
         }
         return true;
     }
+    case LookupSection::vhdl_copy_regions: {
+        // Roots: a package instantiation's or interface package's nested
+        // scope declared in the declaration's own region (4.9, 6.5.5), and
+        // the scope of a library-level instance unit.
+        const auto parent_is = [&](const ScopeId scope, const ScopeId parent) {
+            const auto* const record = find_by_id(scopes, scope);
+            return record != nullptr && record->parent == std::optional { parent };
+        };
+        for (const auto& declaration : vhdl_hir.declarations()) {
+            if ((declaration.form == vhdl::DeclarationForm::package_instance
+                    || declaration.form == vhdl::DeclarationForm::generic_package
+                    || declaration.form == vhdl::DeclarationForm::generic_function_instance
+                    || declaration.form == vhdl::DeclarationForm::generic_procedure_instance)
+                && declaration.nested_scope
+                && parent_is(*declaration.nested_scope, declaration.scope)) {
+                rebuilt.vhdl_copy_roots[declaration.nested_scope->value()] = {
+                    declaration.id.value() + 1U, 0U,
+                    declaration.form == vhdl::DeclarationForm::generic_package };
+            }
+        }
+        // An instance unit's scope is a copy region once the copy is made
+        // (it declares copies, 4.9); before, it holds only the instance's
+        // own names (its generic map, analyzed in its context, 6.5.7.2).
+        std::unordered_set<std::uint32_t> copy_scopes;
+        for (const auto& declaration : vhdl_hir.declarations()) {
+            if (declaration.instance_origin) {
+                copy_scopes.insert(declaration.scope.value());
+            }
+        }
+        for (const auto& unit : vhdl_hir.units()) {
+            if (unit.package_instance && unit.scope.valid()
+                && copy_scopes.contains(unit.scope.value())) {
+                rebuilt.vhdl_copy_roots[unit.scope.value()] = { 0U, unit.id.value() + 1U, false };
+            }
+        }
+        // Nearest root of every scope (memoized walk to the root).
+        std::unordered_map<std::uint32_t, std::uint32_t> outside;
+        const auto root_of = [&](ScopeId scope) -> std::optional<std::uint32_t> {
+            std::vector<std::uint32_t> path;
+            std::optional<std::uint32_t> found;
+            while (scope.valid()) {
+                if (rebuilt.vhdl_copy_roots.contains(scope.value())) {
+                    found = scope.value();
+                    break;
+                }
+                if (const auto known = rebuilt.vhdl_copy_scope_roots.find(scope.value());
+                    known != rebuilt.vhdl_copy_scope_roots.end()) {
+                    found = known->second;
+                    break;
+                }
+                if (outside.contains(scope.value())) {
+                    break;
+                }
+                path.push_back(scope.value());
+                const auto* const record = find_by_id(scopes, scope);
+                if (record == nullptr || !record->parent) {
+                    break;
+                }
+                scope = *record->parent;
+            }
+            for (const auto step : path) {
+                if (found) {
+                    rebuilt.vhdl_copy_scope_roots.emplace(step, *found);
+                } else {
+                    outside.emplace(step, 0U);
+                }
+            }
+            return found;
+        };
+        for (const auto& [root, owner] : rebuilt.vhdl_copy_roots) {
+            rebuilt.vhdl_copy_scope_roots.emplace(root, root);
+        }
+        for (const auto& scope : scopes) {
+            static_cast<void>(root_of(scope.id));
+        }
+        // The root enclosing each root (none for an outermost one).
+        std::unordered_map<std::uint32_t, std::uint32_t> enclosing_root;
+        for (const auto& [root, owner] : rebuilt.vhdl_copy_roots) {
+            const auto* const record = find_by_id(scopes, ScopeId::from_index(root));
+            if (record == nullptr || !record->parent) {
+                continue;
+            }
+            if (const auto outer = rebuilt.vhdl_copy_scope_roots.find(record->parent->value());
+                outer != rebuilt.vhdl_copy_scope_roots.end()) {
+                enclosing_root.emplace(root, outer->second);
+            }
+        }
+        // The copy declarations of each region (its own and those of the
+        // copy regions nested in it), by every declaration of their origin
+        // chain. A region's own declaration is preferred over a nested
+        // region's for the same origin. The alias standing for a replaced
+        // formal generic subprogram records the formal: it is the formal's
+        // counterpart (6.5.5) but no copy of it (6.5.4), so it is not listed
+        // among the region's copy declarations.
+        struct Copy {
+            std::uint32_t root;
+            const vhdl::Declaration* declaration;
+            bool formal_alias;
+        };
+        std::vector<Copy> copies;
+        for (const auto& declaration : vhdl_hir.declarations()) {
+            if (!declaration.instance_origin) {
+                continue;
+            }
+            const auto root = rebuilt.vhdl_copy_scope_roots.find(declaration.scope.value());
+            if (root == rebuilt.vhdl_copy_scope_roots.end()) {
+                continue;
+            }
+            const auto* const origin = vhdl_hir.find_declaration(*declaration.instance_origin);
+            if (origin == nullptr) {
+                continue;
+            }
+            copies.push_back({ root->second, &declaration,
+                declaration.form == vhdl::DeclarationForm::alias
+                    && (origin->form == vhdl::DeclarationForm::generic_function
+                        || origin->form == vhdl::DeclarationForm::generic_procedure) });
+        }
+        // TypeDefinitions by declaring declaration (table order): a copy's
+        // types pair in order with its origin's (4.9).
+        std::unordered_map<std::uint32_t, std::vector<std::uint32_t>> types_by_declaration;
+        for (const auto& type : vhdl_hir.types()) {
+            if (type.declaration.valid()) {
+                types_by_declaration[type.declaration.value()].push_back(type.id.value());
+            }
+        }
+        const auto types_of = [&](const DeclarationId declaration) -> std::span<const std::uint32_t> {
+            const auto found = types_by_declaration.find(declaration.value());
+            return found == types_by_declaration.end()
+                ? std::span<const std::uint32_t> { }
+                : std::span<const std::uint32_t> { found->second };
+        };
+        const auto record_copy = [&](const std::uint32_t root, const vhdl::Declaration& copy,
+                                     const bool formal_alias) {
+            auto& maps = rebuilt.vhdl_copy_maps[root];
+            const auto copied_types = types_of(copy.id);
+            const auto* origin = vhdl_hir.find_declaration(*copy.instance_origin);
+            for (std::size_t depth { }; origin != nullptr && depth < 64U; ++depth) {
+                maps.counterparts.emplace(origin->id.value(), copy.id.value());
+                if (!formal_alias) {
+                    maps.declarations.emplace(origin->id.value(), copy.id.value());
+                }
+                const auto origin_types = types_of(origin->id);
+                for (std::size_t index { };
+                     index < std::min(copied_types.size(), origin_types.size()); ++index) {
+                    maps.types.emplace(origin_types[index], copied_types[index]);
+                }
+                if (origin->declared_value && copy.declared_value) {
+                    maps.values.emplace(
+                        origin->declared_value->value(), copy.declared_value->value());
+                }
+                origin = origin->instance_origin
+                    ? vhdl_hir.find_declaration(*origin->instance_origin)
+                    : nullptr;
+            }
+        };
+        for (const auto& copy : copies) {
+            record_copy(copy.root, *copy.declaration, copy.formal_alias);
+        }
+        for (const auto& copy : copies) {
+            auto root = copy.root;
+            for (std::size_t depth { }; depth < 64U; ++depth) {
+                if (!copy.formal_alias) {
+                    rebuilt.vhdl_copy_declarations[root].push_back(copy.declaration->id);
+                }
+                if (root != copy.root) {
+                    record_copy(root, *copy.declaration, copy.formal_alias);
+                }
+                const auto outer = enclosing_root.find(root);
+                if (outer == enclosing_root.end()) {
+                    break;
+                }
+                root = outer->second;
+            }
+        }
+        return true;
+    }
+    case LookupSection::vhdl_edition_types: {
+        // The compiler-served packages by scope: "library\0package" and the
+        // edition of the copy.
+        std::unordered_map<std::uint32_t, std::pair<std::string, std::string>> packages;
+        for (const auto& unit : vhdl_hir.units()) {
+            if (unit.kind == vhdl::UnitKind::package && unit.primary_name.empty()
+                && !unit.standard_package_revision.empty() && unit.scope.valid()) {
+                packages.emplace(unit.scope.value(),
+                    std::pair { support::ascii_lower(unit.library) + '\0'
+                            + support::ascii_lower(unit.name),
+                        unit.standard });
+            }
+        }
+        if (packages.empty()) {
+            return true;
+        }
+        for (const auto& definition : vhdl_hir.types()) {
+            const auto* const declaration = vhdl_hir.find_declaration(definition.declaration);
+            if (declaration == nullptr
+                || (declaration->form != vhdl::DeclarationForm::type
+                    && declaration->form != vhdl::DeclarationForm::subtype)
+                || !declaration->scope.valid()) {
+                continue;
+            }
+            const auto package = packages.find(declaration->scope.value());
+            if (package == packages.end()) {
+                continue;
+            }
+            auto key = package->second.first + '\0' + support::ascii_lower(declaration->name);
+            rebuilt.vhdl_edition_types.emplace(key + '\0' + package->second.second,
+                definition.id.value());
+            rebuilt.vhdl_edition_type_keys.emplace(definition.id.value(), std::move(key));
+            rebuilt.vhdl_edition_type_editions.emplace(
+                definition.id.value(), package->second.second);
+        }
+        return true;
+    }
     case LookupSection::model_scope_names: {
         for (const auto& scope : semantics.scopes()) {
             rebuilt.scopes_by_unit_and_folded_name[
@@ -1210,6 +1424,120 @@ std::span<const std::uint32_t> CompiledDesign::vhdl_types_of_declaring_unit(
 {
     return positions_at(lookup_section(LookupSection::vhdl_types_by_unit).vhdl_types_by_declaring_unit,
         unit.value());
+}
+
+std::optional<CompiledDesign::VhdlCopyRegion> CompiledDesign::vhdl_copy_region(
+    const ScopeId scope) const noexcept
+{
+    if (!scope.valid()) {
+        return std::nullopt;
+    }
+    const auto& section = lookup_section(LookupSection::vhdl_copy_regions);
+    const auto root = section.vhdl_copy_scope_roots.find(scope.value());
+    if (root == section.vhdl_copy_scope_roots.end()) {
+        return std::nullopt;
+    }
+    const auto owner = section.vhdl_copy_roots.find(root->second);
+    if (owner == section.vhdl_copy_roots.end()) {
+        return std::nullopt;
+    }
+    VhdlCopyRegion region;
+    region.root = ScopeId::from_index(root->second);
+    if (owner->second.declaration != 0U) {
+        region.declaration = DeclarationId::from_index(owner->second.declaration - 1U);
+    }
+    if (owner->second.unit != 0U) {
+        region.unit = UnitId::from_index(owner->second.unit - 1U);
+    }
+    region.formal = owner->second.formal;
+    return region;
+}
+
+std::span<const DeclarationId> CompiledDesign::vhdl_copy_declarations(
+    const ScopeId root) const noexcept
+{
+    const auto& map = lookup_section(LookupSection::vhdl_copy_regions).vhdl_copy_declarations;
+    const auto found = map.find(root.value());
+    if (found == map.end()) {
+        return { };
+    }
+    return found->second;
+}
+
+std::optional<DeclarationId> CompiledDesign::vhdl_copy_of(
+    const ScopeId root, const DeclarationId origin) const noexcept
+{
+    if (!root.valid() || !origin.valid()) {
+        return std::nullopt;
+    }
+    const auto* const maps = vhdl_copy_maps(root);
+    if (maps == nullptr) {
+        return std::nullopt;
+    }
+    const auto found = maps->counterparts.find(origin.value());
+    if (found == maps->counterparts.end()) {
+        return std::nullopt;
+    }
+    return DeclarationId::from_index(found->second);
+}
+
+std::optional<TypeId> CompiledDesign::vhdl_edition_type(
+    const TypeId type, const std::string_view edition) const
+{
+    if (!type.valid() || edition.empty()) {
+        return std::nullopt;
+    }
+    const auto& section = lookup_section(LookupSection::vhdl_edition_types);
+    const auto key = section.vhdl_edition_type_keys.find(type.value());
+    if (key == section.vhdl_edition_type_keys.end()) {
+        return std::nullopt;
+    }
+    std::string edition_key = key->second;
+    edition_key.push_back('\0');
+    edition_key.append(edition);
+    const auto found = section.vhdl_edition_types.find(edition_key);
+    if (found == section.vhdl_edition_types.end()) {
+        return std::nullopt;
+    }
+    return TypeId::from_index(found->second);
+}
+
+bool CompiledDesign::vhdl_same_root_across_editions(const TypeId left, const TypeId right,
+    const std::function<std::optional<TypeId>(TypeId)>& root) const
+{
+    if (left == right) {
+        return true;
+    }
+    const auto& editions
+        = lookup_section(LookupSection::vhdl_edition_types).vhdl_edition_type_editions;
+    const auto left_edition = editions.find(left.value());
+    const auto right_edition = editions.find(right.value());
+    if (left_edition == editions.end() || right_edition == editions.end()
+        || left_edition->second == right_edition->second) {
+        return false;
+    }
+    // Four-digit years order as text.
+    const bool left_older = left_edition->second < right_edition->second;
+    const auto older = left_older ? left : right;
+    const auto newer = left_older ? right : left;
+    const auto counterpart = vhdl_edition_type(
+        older, left_older ? right_edition->second : left_edition->second);
+    if (!counterpart) {
+        return false;
+    }
+    const auto counterpart_root = root(*counterpart);
+    return counterpart_root && *counterpart_root == newer;
+}
+
+const CompiledDesign::VhdlCopyMaps* CompiledDesign::vhdl_copy_maps(
+    const ScopeId root) const noexcept
+{
+    if (!root.valid()) {
+        return nullptr;
+    }
+    const auto& map = lookup_section(LookupSection::vhdl_copy_regions).vhdl_copy_maps;
+    const auto found = map.find(root.value());
+    return found == map.end() ? nullptr : &found->second;
 }
 
 std::span<const ScopeId> CompiledDesign::scopes_of_unit_named_ignoring_case(

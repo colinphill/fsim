@@ -36,6 +36,57 @@ const Record* record_for(const std::map<Id, const Record*>& records, Id id)
     return found == records.end() ? nullptr : found->second;
 }
 
+// The HIR records of one kind by id: an id indexes its slot (O(1)); the
+// first record emplaced for an id is kept; iteration is in id order.
+template <typename Id, typename Record>
+class IdTable {
+public:
+    void emplace(const Id id, const Record* const record)
+    {
+        const auto index = static_cast<std::size_t>(id.value());
+        if (index >= records_.size()) {
+            records_.resize(index + 1U, nullptr);
+        }
+        if (records_[index] == nullptr) {
+            records_[index] = record;
+        }
+    }
+
+    [[nodiscard]] const Record* find(const Id id) const noexcept
+    {
+        const auto index = static_cast<std::size_t>(id.value());
+        return index < records_.size() ? records_[index] : nullptr;
+    }
+
+    [[nodiscard]] const std::vector<const Record*>& records() const noexcept
+    {
+        return records_;
+    }
+
+private:
+    std::vector<const Record*> records_;
+};
+
+template <typename Id, typename Record>
+const Record* record_for(const IdTable<Id, Record>& records, Id id)
+{
+    return records.find(id);
+}
+
+// Marks `index` as on the current walk's path (cycle detection); false
+// when it already is.
+bool enter_path(std::vector<std::uint8_t>& path, const std::uint32_t index)
+{
+    if (index >= path.size()) {
+        path.resize(static_cast<std::size_t>(index) + 1U, 0U);
+    }
+    if (path[index] != 0U) {
+        return false;
+    }
+    path[index] = 1U;
+    return true;
+}
+
 std::string encoded(const std::string_view value)
 {
     return std::to_string(value.size()) + ":" + std::string { value };
@@ -1689,8 +1740,10 @@ private:
         const std::string_view name, const ScopeId scope) const
     {
         const Declaration* selected { };
-        for (const auto& [id, declaration] : declarations_) {
-            (void)id;
+        for (const auto* const declaration : declarations_.records()) {
+            if (declaration == nullptr) {
+                continue;
+            }
             if (declaration->form != DeclarationForm::typedef_declaration
                 || declaration->name != name || !declaration->type
                 || !scope_within(semantics_, scope, declaration->scope)) {
@@ -2582,18 +2635,17 @@ private:
         return specialize(*target, actuals, relation.source);
     }
 
-    bool expression_references_resolve(
-        const ExpressionId id, std::set<ExpressionId>& active) const
+    bool expression_references_resolve(const ExpressionId id) const
     {
         const auto* expression = expression_record(id);
         if (expression == nullptr) {
             return false;
         }
-        if (!active.insert(id).second) {
+        if (!enter_path(expression_path_, id.value())) {
             return true;
         }
         const auto valid_id = [&](const ExpressionId nested) {
-            return expression_references_resolve(nested, active);
+            return expression_references_resolve(nested);
         };
         bool valid = std::ranges::all_of(expression->operands, valid_id);
         for (const auto& argument : expression->call_arguments) {
@@ -2632,29 +2684,25 @@ private:
                         && type_parameter_names_.contains(member))
                     || class_member_identities_.contains(member));
         }
-        active.erase(id);
+        expression_path_[id.value()] = 0U;
         return valid;
     }
 
-    bool declaration_references_resolve(
-        const DeclarationId id, std::set<DeclarationId>& active,
-        std::set<StatementId>& statement_active) const
+    bool declaration_references_resolve(const DeclarationId id) const
     {
         if (!fsim::support::stack_growth_detail::has_room()) {
             return fsim::support::with_stack(
-                [&] { return declaration_references_resolve(id, active, statement_active); });
+                [&] { return declaration_references_resolve(id); });
         }
         const auto* declaration = record_for(declarations_, id);
         if (declaration == nullptr) {
             return false;
         }
-        if (!active.insert(id).second) {
+        if (!enter_path(declaration_path_, id.value())) {
             return true;
         }
-        std::set<ExpressionId> expression_active;
         const auto expression = [&](const std::optional<ExpressionId> value) {
-            return !value
-                || expression_references_resolve(*value, expression_active);
+            return !value || expression_references_resolve(*value);
         };
         const auto type_resolves = [&](const TypeReference& type) {
             const auto range_resolves = [&](const PackedRange& range) {
@@ -2681,42 +2729,36 @@ private:
                 && std::ranges::all_of(
                     declaration->callable->formals,
                     [&](const DeclarationId formal) {
-                        return declaration_references_resolve(
-                            formal, active, statement_active);
+                        return declaration_references_resolve(formal);
                     });
         }
         valid = valid && std::ranges::all_of(
             declaration->children, [&](const DeclarationId child) {
-                return declaration_references_resolve(
-                    child, active, statement_active);
+                return declaration_references_resolve(child);
             });
         valid = valid && std::ranges::all_of(
             declaration->statements, [&](const StatementId statement) {
-                return statement_references_resolve(
-                    statement, statement_active);
+                return statement_references_resolve(statement);
             });
-        active.erase(id);
+        declaration_path_[id.value()] = 0U;
         return valid;
     }
 
-    bool statement_references_resolve(
-        const StatementId id, std::set<StatementId>& active) const
+    bool statement_references_resolve(const StatementId id) const
     {
         if (!fsim::support::stack_growth_detail::has_room()) {
             return fsim::support::with_stack(
-                [&] { return statement_references_resolve(id, active); });
+                [&] { return statement_references_resolve(id); });
         }
         const auto* statement = record_for(statements_, id);
         if (statement == nullptr) {
             return false;
         }
-        if (!active.insert(id).second) {
+        if (!enter_path(statement_path_, id.value())) {
             return true;
         }
-        std::set<ExpressionId> expression_active;
         const auto expression = [&](const std::optional<ExpressionId> value) {
-            return !value
-                || expression_references_resolve(*value, expression_active);
+            return !value || expression_references_resolve(*value);
         };
         bool valid = expression(statement->target)
             && expression(statement->value)
@@ -2752,7 +2794,7 @@ private:
             valid = valid && record_for(declarations_, declaration) != nullptr;
         }
         const auto nested = [&](const StatementId child) {
-            return statement_references_resolve(child, active);
+            return statement_references_resolve(child);
         };
         valid = valid && std::ranges::all_of(statement->loop_updates, nested)
             && std::ranges::all_of(statement->loop_initializations, nested)
@@ -2766,7 +2808,7 @@ private:
                     })
                 && std::ranges::all_of(alternative.statements, nested);
         }
-        active.erase(id);
+        statement_path_[id.value()] = 0U;
         return valid;
     }
 
@@ -2777,10 +2819,7 @@ private:
         const auto [found, inserted]
             = declaration_closures_.try_emplace(id, false);
         if (inserted) {
-            std::set<DeclarationId> active;
-            std::set<StatementId> statement_active;
-            found->second
-                = declaration_references_resolve(id, active, statement_active);
+            found->second = declaration_references_resolve(id);
         }
         return found->second;
     }
@@ -2790,8 +2829,7 @@ private:
         const auto [found, inserted]
             = statement_closures_.try_emplace(id, false);
         if (inserted) {
-            std::set<StatementId> active;
-            found->second = statement_references_resolve(id, active);
+            found->second = statement_references_resolve(id);
         }
         return found->second;
     }
@@ -2801,8 +2839,7 @@ private:
         const auto [found, inserted]
             = expression_closures_.try_emplace(id, false);
         if (inserted) {
-            std::set<ExpressionId> active;
-            found->second = expression_references_resolve(id, active);
+            found->second = expression_references_resolve(id);
         }
         return found->second;
     }
@@ -3483,16 +3520,16 @@ private:
     mutable std::optional<
         std::unordered_map<std::string, const TypeDefinition*>>
         type_by_identity_;
-    std::map<DeclarationId, const Declaration*> declarations_;
+    IdTable<DeclarationId, Declaration> declarations_;
     std::map<TypeId, const TypeDefinition*> types_;
     std::set<TypeId> type_parameter_types_;
     std::unordered_map<std::uint32_t, std::vector<const TypeDefinition*>>
         types_by_name_;
-    std::map<ExpressionId, const Expression*> expressions_;
+    IdTable<ExpressionId, Expression> expressions_;
     // Static selections through a parameterized class (`C#(N)::f()`).
     std::unordered_map<std::uint32_t, std::vector<const Expression*>>
         owner_selections_;
-    std::map<StatementId, const Statement*> statements_;
+    IdTable<StatementId, Statement> statements_;
     std::map<UnitId, const Unit*> units_;
     std::map<std::string, std::size_t, std::less<>> materialized_;
     std::set<std::string, std::less<>> active_;
@@ -3517,6 +3554,11 @@ private:
     std::map<DeclarationId, bool> declaration_closures_;
     std::map<StatementId, bool> statement_closures_;
     std::map<ExpressionId, bool> expression_closures_;
+    // The records on the current reference-closure walk's path, by id
+    // (cycle detection: a record met again on its own path resolves).
+    mutable std::vector<std::uint8_t> expression_path_;
+    mutable std::vector<std::uint8_t> statement_path_;
+    mutable std::vector<std::uint8_t> declaration_path_;
     ClassSpecializationResult result_;
 };
 

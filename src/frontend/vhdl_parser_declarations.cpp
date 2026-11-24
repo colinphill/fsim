@@ -2100,6 +2100,42 @@ void VhdlParser::parse_vhdl_object_alias(
     return;
   }
   const auto name = expect_identifier("alias name");
+  // An identifier-designated alias of an operator symbol (`alias plus is
+  // "+" [integer, integer return integer];`, IEEE 1076-2019 6.6.3): a
+  // nonobject alias whose signature selects the operation, as the one
+  // designated by an operator symbol above.
+  {
+    std::size_t lookahead = 1;
+    while (at(TokenKind::Identifier, lookahead)
+        && at(TokenKind::Dot, lookahead + 1)) {
+      lookahead += 2;
+    }
+    if (keyword("is", 0, true) && at(TokenKind::StringLiteral, lookahead)
+        && at(TokenKind::LeftBracket, lookahead + 1)) {
+      expect_keyword("is", true, "FSIM-VHDL-PARSE-236");
+      std::string target;
+      while (at(TokenKind::Identifier) && at(TokenKind::Dot, 1)) {
+        target += vhdl_name(advance().text);
+        target += '.';
+        advance();
+      }
+      const auto member = advance();
+      target += detail::ascii_lower(string_literal_text(member));
+      expect(TokenKind::LeftBracket, "'[' before alias signature",
+          "FSIM-VHDL-PARSE-236");
+      auto signature = parse_alias_signature();
+      expect(TokenKind::Semicolon, "';' after alias declaration",
+          "FSIM-VHDL-PARSE-236");
+      if (!signature) {
+        return;
+      }
+      aliases.push_back(SignalAliasDeclaration {
+          vhdl_name(name.text), std::move(target), Type { },
+          PortDirection::Unknown, span_from(start, previous()),
+          std::nullopt, std::move(signature) });
+      return;
+    }
+  }
   const auto is_converse_alias = [&]() {
     if (!keyword("is", 0, true) || !at(TokenKind::Identifier, 1)) {
       return false;
@@ -2651,45 +2687,9 @@ VhdlParser::VisibleAttribute VhdlParser::vhdl_attribute_from_use_clauses(
     if (parts.size() < 3U || (parts[2] != "all" && parts[2] != name)) {
       return;
     }
-    const auto& library = parts[0];
-    if (library != "ieee" && library != "std") {
-      result.unknown = true;
-      return;
-    }
-    if (!template_provider_) {
-      result.unknown = true;
-      return;
-    }
-    const auto source = template_provider_->package_source(
-        library, parts[1], vhdl_standard_);
-    if (!source) {
-      return;
-    }
-    SourceText text { source->source_name, source->text };
-    text.vhdl_psl_comments = false;
-    const auto lexed = lex(std::move(text), Language::Vhdl2008, vhdl_standard_);
-    const auto& tokens = lexed.tokens;
-    for (std::size_t index {}; index + 3U < tokens.size(); ++index) {
-      if (tokens[index].kind != TokenKind::Identifier
-          || detail::ascii_lower(tokens[index].text) != "attribute"
-          || tokens[index + 1U].kind != TokenKind::Identifier
-          || vhdl_name(tokens[index + 1U].text) != name
-          || tokens[index + 2U].kind != TokenKind::Colon) {
-        continue;
-      }
-      std::string type_mark;
-      for (auto cursor = index + 3U; cursor < tokens.size()
-           && tokens[cursor].kind != TokenKind::Semicolon;
-           ++cursor) {
-        type_mark += tokens[cursor].kind == TokenKind::Identifier
-            ? vhdl_name(tokens[cursor].text)
-            : tokens[cursor].text;
-      }
-      if (!type_mark.empty()) {
-        result.type_mark = std::move(type_mark);
-        return;
-      }
-    }
+    // The declarations of a package of another source file or library are not
+    // in this parse: the specification is left to the later stages.
+    result.unknown = true;
   };
   for (const auto& selected : context_use_names_) {
     consider(selected);

@@ -9,6 +9,7 @@
 #include "fsim/semantic/vhdl_native_intrinsics.hpp"
 #include "fsim/support/vhdl_identifier.hpp"
 
+#include <cstdint>
 #include <map>
 #include <optional>
 #include <set>
@@ -180,16 +181,33 @@ namespace {
         semantic::SourceSpanId source;
     };
 
+    // Which part of the package checks a pass makes (IEEE 1076-2019 4.8):
+    // pairing each deferred constant with its full declaration (13.5: the
+    // body's analysis reads the completion), and the conformance of the
+    // pairs and of the subprogram bodies, decided on what compile-time
+    // analysis stored (12.3, 12.4).
+    enum class PackagePass : std::uint8_t { completions, conformance, both };
+
+    [[nodiscard]] bool pairs(const PackagePass pass) noexcept
+    {
+        return pass != PackagePass::conformance;
+    }
+
+    [[nodiscard]] bool conforms(const PackagePass pass) noexcept
+    {
+        return pass != PackagePass::completions;
+    }
+
     void validate_constant(const semantic::CompiledDesign& design,
         const vh::Unit& package, const vh::Unit* body,
         const vh::Declaration& specification, diagnostic::Engine& diagnostics,
-        std::vector<Completion>& completions)
+        std::vector<Completion>& completions, const PackagePass pass)
     {
         const auto* completion = body != nullptr
             ? package_constant(design, *body, specification.name)
             : nullptr;
         if (!specification.deferred) {
-            if (completion != nullptr) {
+            if (completion != nullptr && pairs(pass)) {
                 diagnostics.error("FSIM-FE-VHDECL-003",
                     "VHDL package body redeclares nondeferred constant '"
                         + specification.name + "' from the package declaration",
@@ -198,22 +216,28 @@ namespace {
             return;
         }
         if (completion == nullptr || completion->deferred || !completion->initializer) {
-            diagnostics.error("FSIM-FE-VHDECL-001",
-                "deferred VHDL package constant '" + specification.name
-                    + "' has no full declaration in the package body",
-                source_span(design, specification.source));
+            if (pairs(pass)) {
+                diagnostics.error("FSIM-FE-VHDECL-001",
+                    "deferred VHDL package constant '" + specification.name
+                        + "' has no full declaration in the package body",
+                    source_span(design, specification.source));
+            }
             return;
         }
-        const semantic::CompiledDesignResolver resolver { design, package.id };
-        if (!subtype_conforms(design, resolver, specification, *completion)) {
-            diagnostics.error("FSIM-FE-VHDECL-002",
-                "full declaration of deferred VHDL package constant '"
-                    + specification.name
-                    + "' does not conform to its subtype indication",
-                source_span(design, completion->source));
-            return;
+        if (conforms(pass)) {
+            const semantic::CompiledDesignResolver resolver { design, package.id };
+            if (!subtype_conforms(design, resolver, specification, *completion)) {
+                diagnostics.error("FSIM-FE-VHDECL-002",
+                    "full declaration of deferred VHDL package constant '"
+                        + specification.name
+                        + "' does not conform to its subtype indication",
+                    source_span(design, completion->source));
+                return;
+            }
         }
-        completions.push_back({ specification.id, completion->id, completion->source });
+        if (pairs(pass)) {
+            completions.push_back({ specification.id, completion->id, completion->source });
+        }
     }
 
     bool callable_names_conform(const semantic::CompiledDesign& design,
@@ -244,27 +268,6 @@ namespace {
         return true;
     }
 
-    // An instance of a package template whose declarations are native (IEEE
-    // 1076-2019 4.9, 16: IEEE.FIXED_GENERIC_PKG and FLOAT_GENERIC_PKG) has no
-    // body of its own to complete: the tool implements the template's
-    // subprograms (the package bodies of IEEE are the tool's), keyed on the
-    // template. The parser's expansion recorded the template.
-    bool instance_of_native_template(const vh::Unit& package)
-    {
-        if (package.package_instance_template.empty()) {
-            return false;
-        }
-        const auto dot = package.package_instance_template.find('.');
-        const auto standard = project::parse_vhdl_standard(package.standard);
-        if (dot == std::string::npos || !standard) {
-            return false;
-        }
-        const std::string_view text { package.package_instance_template };
-        return !semantic::vhdl_native_package_items(
-            frontend_vhdl_standard(*standard), text.substr(0U, dot),
-            text.substr(dot + 1U)).empty();
-    }
-
     void validate_callable(const semantic::CompiledDesign& design,
         const vh::Unit& package, const vh::Declaration& specification,
         diagnostic::Engine& diagnostics)
@@ -288,84 +291,117 @@ namespace {
 
 } // namespace
 
+namespace {
+
+    bool check_vhdl_packages(semantic::CompiledDesign& design,
+        diagnostic::Engine& diagnostics, const bool allow_missing_package_bodies,
+        const PackagePass pass)
+    {
+        std::map<std::string, Package> packages;
+        for (const auto& unit : design.vhdl_units()) {
+            if (unit.kind != vh::UnitKind::package
+                || !unit.standard_package_revision.empty()) {
+                continue;
+            }
+            auto& package = packages[package_key(unit)];
+            if (unit.primary_name.empty()) {
+                package.specification = &unit;
+            } else {
+                package.body = &unit;
+            }
+        }
+        std::vector<Completion> completions;
+        for (const auto& [key, package] : packages) {
+            if (package.specification == nullptr) {
+                if (pairs(pass)) {
+                    diagnostics.error("FSIM-FE-VHORDER-002",
+                        "VHDL package '" + package.body->library + "."
+                            + package.body->name + "' must be analyzed before its body",
+                        source_span(design, package.body->source));
+                }
+                continue;
+            }
+            const auto& specification = *package.specification;
+            if (package.body == nullptr && allow_missing_package_bodies) {
+                continue;
+            }
+            if (package.body != nullptr
+                && (specification.standard != package.body->standard
+                    || specification.compatibility_profile
+                        != package.body->compatibility_profile)) {
+                if (pairs(pass)) {
+                    diagnostics.error("FSIM-FE-VHORDER-011",
+                        "VHDL package body '" + specification.library + "."
+                            + specification.name
+                            + "' uses a different standard or compatibility profile from its declaration",
+                        source_span(design, package.body->source));
+                }
+                continue;
+            }
+            for (const auto id : specification.declarations) {
+                const auto* item = declaration(design, id);
+                // A copy of a generic-mapped package (IEEE 1076-2019 4.9: a
+                // design-unit package instance, or a package instance declared
+                // in this package) is completed by the copy of its template's
+                // body, not by this package's body; the template body is
+                // validated with the template.
+                if (item == nullptr || item->instance_origin) {
+                    continue;
+                }
+                if (item->form == vh::DeclarationForm::constant) {
+                    validate_constant(design, specification, package.body, *item,
+                        diagnostics, completions, pass);
+                } else if ((item->form == vh::DeclarationForm::function
+                               || item->form == vh::DeclarationForm::procedure)
+                    && item->callable && !item->callable->defined
+                    && conforms(pass)) {
+                    validate_callable(design, specification, *item, diagnostics);
+                }
+            }
+        }
+        if (diagnostics.has_error()) {
+            return false;
+        }
+        if (!completions.empty()) {
+            std::map<semantic::DeclarationId, Completion> indexed;
+            for (const auto& completion : completions) {
+                indexed.emplace(completion.declaration, completion);
+            }
+            for (auto& item : design.mutable_vhdl().mutable_declarations()) {
+                if (const auto found = indexed.find(item.id); found != indexed.end()) {
+                    item.completion = found->second.completion;
+                    item.completion_source = found->second.source;
+                }
+            }
+            design.refresh_lookup_indexes();
+        }
+        return true;
+    }
+
+} // namespace
+
 bool validate_and_link_vhdl_compiled_environment(
     semantic::CompiledDesign& design, diagnostic::Engine& diagnostics,
     const bool allow_missing_package_bodies)
 {
-    std::map<std::string, Package> packages;
-    for (const auto& unit : design.vhdl_units()) {
-        if (unit.kind != vh::UnitKind::package
-            || !unit.standard_package_revision.empty()) {
-            continue;
-        }
-        auto& package = packages[package_key(unit)];
-        if (unit.primary_name.empty()) {
-            package.specification = &unit;
-        } else {
-            package.body = &unit;
-        }
-    }
-    std::vector<Completion> completions;
-    for (const auto& [key, package] : packages) {
-        if (package.specification == nullptr) {
-            diagnostics.error("FSIM-FE-VHORDER-002",
-                "VHDL package '" + package.body->library + "."
-                    + package.body->name + "' must be analyzed before its body",
-                source_span(design, package.body->source));
-            continue;
-        }
-        const auto& specification = *package.specification;
-        if (package.body == nullptr && allow_missing_package_bodies) {
-            continue;
-        }
-        if (package.body != nullptr
-            && (specification.standard != package.body->standard
-                || specification.compatibility_profile != package.body->compatibility_profile)) {
-            diagnostics.error("FSIM-FE-VHORDER-011",
-                "VHDL package body '" + specification.library + "."
-                    + specification.name
-                    + "' uses a different standard or compatibility profile from its declaration",
-                source_span(design, package.body->source));
-            continue;
-        }
-        const bool native_instance = instance_of_native_template(specification);
-        for (const auto id : specification.declarations) {
-            const auto* item = declaration(design, id);
-            if (item == nullptr) {
-                continue;
-            }
-            if (item->form == vh::DeclarationForm::constant) {
-                if (native_instance && item->deferred) {
-                    // Completed natively with the template's subprograms.
-                    continue;
-                }
-                validate_constant(design, specification, package.body, *item,
-                    diagnostics, completions);
-            } else if ((item->form == vh::DeclarationForm::function
-                           || item->form == vh::DeclarationForm::procedure)
-                && item->callable && !item->callable->defined
-                && !native_instance) {
-                validate_callable(design, specification, *item, diagnostics);
-            }
-        }
-    }
-    if (diagnostics.has_error()) {
-        return false;
-    }
-    if (!completions.empty()) {
-        std::map<semantic::DeclarationId, Completion> indexed;
-        for (const auto& completion : completions) {
-            indexed.emplace(completion.declaration, completion);
-        }
-        for (auto& item : design.mutable_vhdl().mutable_declarations()) {
-            if (const auto found = indexed.find(item.id); found != indexed.end()) {
-                item.completion = found->second.completion;
-                item.completion_source = found->second.source;
-            }
-        }
-        design.refresh_lookup_indexes();
-    }
-    return true;
+    return check_vhdl_packages(design, diagnostics,
+        allow_missing_package_bodies, PackagePass::both);
+}
+
+bool link_vhdl_package_completions(
+    semantic::CompiledDesign& design, diagnostic::Engine& diagnostics,
+    const bool allow_missing_package_bodies)
+{
+    return check_vhdl_packages(design, diagnostics,
+        allow_missing_package_bodies, PackagePass::completions);
+}
+
+bool validate_vhdl_package_conformance(
+    semantic::CompiledDesign& design, diagnostic::Engine& diagnostics,
+    const bool allow_missing_package_bodies)
+{
+    return check_vhdl_packages(design, diagnostics,
+        allow_missing_package_bodies, PackagePass::conformance);
 }
 
 } // namespace fsim::app::application_detail

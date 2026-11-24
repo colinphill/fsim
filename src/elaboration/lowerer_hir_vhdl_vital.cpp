@@ -224,6 +224,13 @@ const semantic::VhdlNativeIntrinsic* vital_expression_native(
         return vital_native_declaration(
             specialization, expression->vhdl->resolved_declaration);
     }
+    // A synthesized node (null, an allocator, a qualified expression, a
+    // record member, ...) or an attribute name (16.2) writes no callee
+    // name: it denotes no VITAL subprogram or constant.
+    if (expression->vhdl->marker != support::ExpressionMarker::none
+        || semantic::vhdl::attribute_name_node(*expression->vhdl)) {
+        return nullptr;
+    }
     const semantic::CompiledDesignResolver resolver {
         specialization, binding_frames };
     const auto resolved = expression->vhdl->kind
@@ -1211,11 +1218,20 @@ Lowerer::lower_hir_vhdl_vital_expression(
         // symbol in the output portion of a Truth/State table." with the
         // symbol, and the whole result is 'X' (:24072-24085). The error is
         // raised only when the row is the first one that matches.
-        struct OutputError {
-            RegisterId row_match;
+        // An input column symbol VitalTruthTable rejects ('Z':
+        // ValidTruthTableInput, body :17693-17696) is the run-time error
+        // ErrInpSym of the row the search reaches (every earlier column of
+        // the row matched, no earlier row did): ERROR "VitalTruthTable:
+        // Illegal symbol in the input portion of a Truth/State table." with
+        // the symbol, the search ends (EXIT ColLoop) and the result is 'X'.
+        // Both errors are decided in table order by the rows' matches.
+        struct RowError {
+            std::size_t reverse_index { };
             char symbol { };
+            bool input { };
         };
-        std::vector<OutputError> output_errors;  // reverse table order
+        std::vector<RowError> row_errors;        // reverse table order
+        std::vector<RegisterId> row_matches;     // reverse table order, every row
         for (auto row_id = table->vhdl->operands.rbegin();
              row_id != table->vhdl->operands.rend(); ++row_id) {
             const auto row = specialized_hir_unit_->find_expression(*row_id);
@@ -1230,16 +1246,26 @@ Lowerer::lower_hir_vhdl_vital_expression(
                 return { true, std::nullopt };
             }
             auto row_match = boolean(true);
-            for (std::size_t column { }; column < *data_width; ++column) {
+            // The row ends at its first rejected input symbol: the body
+            // never looks at the columns after it.
+            bool bad_input { };
+            for (std::size_t column { }; column < *data_width && !bad_input;
+                 ++column) {
                 const auto table_symbol = symbol(
                     row->vhdl->operands[column]);
                 if (!table_symbol || (*table_symbol != 'X'
                         && *table_symbol != '0' && *table_symbol != '1'
-                        && *table_symbol != '-' && *table_symbol != 'B')) {
+                        && *table_symbol != '-' && *table_symbol != 'B'
+                        && *table_symbol != 'Z')) {
                     report("FSIM-ELAB-VITAL-009",
-                        "a vitaltruthtable input symbol must be X, 0, 1, -, or B",
+                        "a vitaltruthtable input symbol must be a static "
+                        "VitalTruthSymbolType literal",
                         operand_span(row->vhdl->operands[column]));
                     return { true, std::nullopt };
+                }
+                if (*table_symbol == 'Z') {
+                    bad_input = true;
+                    continue;
                 }
                 const auto input = allocate_register(
                     1U, frontend::ValueDomain::Logic9);
@@ -1279,16 +1305,20 @@ Lowerer::lower_hir_vhdl_vital_expression(
             // first error (:24072-24081); the std_logic overload calls it.
             char bad_output { };
             for (std::size_t column { row_columns };
-                 column > *data_width && bad_output == 0; --column) {
+                 !bad_input && column > *data_width && bad_output == 0;
+                 --column) {
                 const auto table_symbol = symbol(
                     row->vhdl->operands[column - 1U]);
                 if (table_symbol && *table_symbol == 'B') {
                     bad_output = 'B';
                 }
             }
-            if (bad_output != 0) {
-                output_errors.push_back({ row_match, bad_output });
+            if (bad_input) {
+                row_errors.push_back({ row_matches.size(), 'Z', true });
+            } else if (bad_output != 0) {
+                row_errors.push_back({ row_matches.size(), bad_output, false });
             }
+            row_matches.push_back(row_match);
             for (std::size_t output { }; output < result_width; ++output) {
                 // The std_logic overload keeps the rightmost output column
                 // (TempResult(0), :24138); the vector one keeps all of them,
@@ -1298,7 +1328,7 @@ Lowerer::lower_hir_vhdl_vital_expression(
                         : *data_width + output];
                 const auto table_symbol = symbol(value_id);
                 auto value = runtime::Logic9::x;
-                if (bad_output != 0) {
+                if (bad_input || bad_output != 0) {
                     // The whole result of the row is 'X'.
                 } else if (table_symbol && *table_symbol == '0') {
                     value = runtime::Logic9::zero;
@@ -1318,33 +1348,45 @@ Lowerer::lower_hir_vhdl_vital_expression(
                     outputs[output], 1U, frontend::ValueDomain::Logic9);
             }
         }
-        {
-            // Forward table order: the error is raised when the row matches
-            // and no earlier row did.
+        if (!row_errors.empty()) {
+            // Forward table order: a row's error is raised when the search
+            // reaches it, that is when no earlier row matched or ended it.
             auto earlier_matched = boolean(false);
-            for (auto error = output_errors.rbegin();
-                 error != output_errors.rend(); ++error) {
-                const auto none_before = allocate_register(
-                    1U, frontend::ValueDomain::Boolean);
-                process_.operations.emplace_back(
-                    UnaryNot { none_before, earlier_matched });
-                const auto selected = allocate_register(
-                    1U, frontend::ValueDomain::Boolean);
-                process_.operations.emplace_back(Binary {
-                    BinaryOperator::bit_and, selected, error->row_match,
-                    none_before });
-                const auto holds = allocate_register(
-                    1U, frontend::ValueDomain::Boolean);
-                process_.operations.emplace_back(
-                    UnaryNot { holds, selected });
-                process_.operations.emplace_back(Assert { holds,
-                    InternedString { std::string {
-                        "VitalTruthTable: Illegal symbol in the output "
-                        "portion of a Truth/State table." }
-                        + error->symbol },
-                    AssertionSeverity::error,
-                    runtime_source_location(span) });
-                earlier_matched = either(earlier_matched, error->row_match);
+            const auto rows = row_matches.size();
+            auto next_error = row_errors.size();
+            for (std::size_t forward { }; forward < rows && next_error != 0U;
+                 ++forward) {
+                const auto reverse_index = rows - 1U - forward;
+                const auto row_match = row_matches[reverse_index];
+                if (row_errors[next_error - 1U].reverse_index
+                    == reverse_index) {
+                    const auto& error = row_errors[next_error - 1U];
+                    --next_error;
+                    const auto none_before = allocate_register(
+                        1U, frontend::ValueDomain::Boolean);
+                    process_.operations.emplace_back(
+                        UnaryNot { none_before, earlier_matched });
+                    const auto selected = allocate_register(
+                        1U, frontend::ValueDomain::Boolean);
+                    process_.operations.emplace_back(Binary {
+                        BinaryOperator::bit_and, selected, row_match,
+                        none_before });
+                    const auto holds = allocate_register(
+                        1U, frontend::ValueDomain::Boolean);
+                    process_.operations.emplace_back(
+                        UnaryNot { holds, selected });
+                    process_.operations.emplace_back(Assert { holds,
+                        InternedString { std::string {
+                            error.input
+                                ? "VitalTruthTable: Illegal symbol in the "
+                                  "input portion of a Truth/State table."
+                                : "VitalTruthTable: Illegal symbol in the "
+                                  "output portion of a Truth/State table." }
+                            + error.symbol },
+                        AssertionSeverity::error,
+                        runtime_source_location(span) });
+                }
+                earlier_matched = either(earlier_matched, row_match);
             }
         }
         if (result_width == 1U) {

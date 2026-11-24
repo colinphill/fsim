@@ -175,7 +175,8 @@ bool shadow_shared_compiler_package(const semantic::vhdl::Unit& left,
         && left.name == right.name
         && left.primary_name == right.primary_name
         && left.extended_name == right.extended_name
-        && left.extended_primary_name == right.extended_primary_name;
+        && left.extended_primary_name == right.extended_primary_name
+        && left.standard == right.standard;
 }
 
 // BD2 E2 shadow (verify only): the 2ca63ec8 loops over every SystemVerilog
@@ -273,6 +274,40 @@ std::filesystem::path unit_source_owner(const semantic::CompiledDesign& design,
 }
 
 } // namespace
+
+std::vector<semantic::UnitId> local_units_not_supplied(
+    const semantic::CompiledDesign& local,
+    const std::span<const std::string> libraries,
+    const std::span<const semantic::CompiledDesign> mapped)
+{
+    std::set<UnitIdentityKey> supplied;
+    for (const auto& design : mapped) {
+        const UnitFacts facts { design };
+        for (const auto& unit : design.semantics.units()) {
+            if (const auto key = unit_identity_key(unit, facts.forms(unit.id),
+                    facts.external(unit.id))) {
+                supplied.insert(*key);
+            }
+        }
+    }
+    std::set<std::string> named;
+    for (const auto& library : libraries) {
+        named.insert(std::string { library_name(library) });
+    }
+    const UnitFacts facts { local };
+    std::vector<semantic::UnitId> result;
+    for (const auto& unit : local.semantics.units()) {
+        if (!named.contains(std::string { library_name(unit.library) })) {
+            continue;
+        }
+        const auto key = unit_identity_key(unit, facts.forms(unit.id),
+            facts.external(unit.id));
+        if (key && !supplied.contains(*key)) {
+            result.push_back(unit.id);
+        }
+    }
+    return result;
+}
 
 frontend::SystemVerilogPackageMember compiled_package_member(
     const semantic::CompiledDesign& design, const std::string_view library,
@@ -553,15 +588,15 @@ bool install_compiled_environment(CompilationWorkspace& checked,
     for (const auto& unit : imported.semantics.units())
         selected.push_back(unit.id);
 
-    // Each object carries its compiler-owned VHDL package environment. The
-    // request's copy supplies shared packages, while imported packages that
-    // this request did not need remain available to its existing consumers.
-    // `dropped` names the imported packages whose copy the request's replaces.
-    std::vector<std::string> dropped;
+    // Each object carries its compiler-owned VHDL package environment, one
+    // copy per edition (every edition mixes, owner 11-23). The request's copy
+    // of an edition supplies that edition's packages, while imported packages
+    // that this request did not need -- another edition's among them --
+    // remain available to its existing consumers.
     // BD2 E1 R2: the first request unit of each compiler package identity
     // (both with a standard package revision), built once.
     std::map<std::tuple<semantic::vhdl::UnitKind, std::string, std::string,
-                 std::string, bool, bool>,
+                 std::string, bool, bool, std::string>,
         const semantic::vhdl::Unit*>
         compiler_packages;
     for (const auto& candidate : checked.vhdl_hir.units()) {
@@ -569,7 +604,7 @@ bool install_compiled_environment(CompilationWorkspace& checked,
             compiler_packages.emplace(
                 std::tuple { candidate.kind, candidate.library, candidate.name,
                     candidate.primary_name, candidate.extended_name,
-                    candidate.extended_primary_name },
+                    candidate.extended_primary_name, candidate.standard },
                 &candidate);
         }
     }
@@ -579,7 +614,7 @@ bool install_compiled_environment(CompilationWorkspace& checked,
         const auto shared = compiler_packages.find(
             std::tuple { unit.kind, unit.library, unit.name,
                 unit.primary_name, unit.extended_name,
-                unit.extended_primary_name });
+                unit.extended_primary_name, unit.standard });
         if (semantic::detail::verify_lookup_shadow()
             && shared == compiler_packages.end()
             && std::ranges::any_of(checked.vhdl_hir.units(),
@@ -608,30 +643,12 @@ bool install_compiled_environment(CompilationWorkspace& checked,
                     "install_compiled_environment: shared compiler package");
             }
         }
-        // Units of standards in one package family mix: the package copies
-        // differ only by the standard stamp, and the design keeps one set
-        // (the newest standard's) when it is elaborated. The predefined
-        // environment identity names the standard, so it is compared only
-        // between copies of one standard.
-        const bool same_standard = unit.standard == local->standard;
-        if (!same_standard
-            && vhdl_package_family(unit.standard)
-                != vhdl_package_family(local->standard)) {
-            diagnostics.error("FSIM-ART-VHDEP-001",
-                vhdl_mixed_family_message(unit.standard, local->standard));
-            return false;
-        }
-        // A standard library artifact's revision names its standard (and
-        // so differs between the editions of one family): it is compared
-        // only between copies of one standard.
-        const bool revision_differs
-            = same_standard
-            && unit.standard_package_revision != local->standard_package_revision;
+        // The request's copy and the imported one are of one edition: the
+        // same revision, profile and predefined environment.
         if (unit.compatibility_profile != local->compatibility_profile
-            || revision_differs
-            || (same_standard
-                && unit.predefined_environment.identity
-                    != local->predefined_environment.identity)) {
+            || unit.standard_package_revision != local->standard_package_revision
+            || unit.predefined_environment.identity
+                != local->predefined_environment.identity) {
             diagnostics.error("FSIM-ART-VHDEP-001",
                 "compiled library selects a different compiler-supplied VHDL "
                 "package environment for '" + unit.library + "." + unit.name
@@ -639,9 +656,9 @@ bool install_compiled_environment(CompilationWorkspace& checked,
                       "and fsim build");
             return false;
         }
+        // A copy of the same edition and revision has the same declarations
+        // (and digest): the link rebinds the anchors into it (13.5).
         std::erase(selected, unit.id);
-        dropped.push_back(support::ascii_lower(
-            std::string { library_name(unit.library) } + "." + unit.name));
     }
 
     // Re-analysis replaces a library unit (IEEE 1076-2008 13.5): imported
@@ -703,8 +720,6 @@ bool install_compiled_environment(CompilationWorkspace& checked,
             "cannot project compiled library environment: " + environment.error);
         return false;
     }
-    // Units analyzed against a dropped copy are resolved again at the link.
-    semantic::unstamp_vhdl_units_anchored_to(*environment.design, dropped);
     // An environment with no unit adds nothing: the request's design is
     // already linked (link_mapped_compiled_designs).
     if (environment.design->semantics.units().empty()
@@ -715,6 +730,8 @@ bool install_compiled_environment(CompilationWorkspace& checked,
     std::vector<semantic::CompiledDesign> inputs;
     inputs.push_back(std::move(*environment.design));
     inputs.push_back(std::move(static_cast<semantic::CompiledDesign&>(checked)));
+    // Before analysis (check_project_pass): the units it analyzes next keep
+    // their names for it (gate BD2 K3).
     auto linked = install_linked_compiled_design(checked, std::move(inputs));
     if (!linked.ok()) {
         diagnostics.error(linked.diagnostic_code.empty()

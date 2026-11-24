@@ -2,7 +2,6 @@
 #include "fsim/semantic/compiled_design_normalization.hpp"
 #include "fsim/support/stack_growth.hpp"
 #include "fsim/semantic/compiled_design_resolver.hpp"
-#include "fsim/semantic/compiled_design_vhdl_resolution.hpp"
 
 #include <stdexcept>
 #include <algorithm>
@@ -604,6 +603,27 @@ const std::set<std::string>& vhdl_user_operator_overloads(
     return cached;
 }
 
+// Whether a VHDL operator expression may be folded as a predefined
+// operation. An analyzed expression says which operation 12.5 selected: a
+// predefined one (an implicit operation of a declared type,
+// predefined_operation, or a STD.STANDARD operator row, resolved_standard),
+// or an explicit function
+// (resolved_declaration, which object projection drops when the function
+// lies in another unit: the operator then stays a call). An expression the
+// analysis left undecided falls back to the design's overloaded
+// designators.
+bool vhdl_operator_folds(const CompiledDesign& design, const vhdl::Expression& expression)
+{
+    if (expression.resolved_declaration) {
+        return false;
+    }
+    if (expression.interpretation != vhdl::Interpretation::none) {
+        return expression.predefined_operation != vhdl::PredefinedOperation::none
+            || expression.resolved_standard != support::StandardDeclaration::none;
+    }
+    return !vhdl_user_operator_overloads(design).contains(lowercase(expression.text));
+}
+
 std::optional<ConstantValue> fold_unary(
     const std::string_view operation, const ConstantValue operand)
 {
@@ -957,8 +977,7 @@ std::optional<ConstantValue> evaluate_vhdl_constant(
     }
     if ((expression.kind == vhdl::ExpressionKind::unary
             || expression.kind == vhdl::ExpressionKind::binary)
-        && vhdl_user_operator_overloads(design).contains(
-            lowercase(expression.text))) {
+        && !vhdl_operator_folds(design, expression)) {
         return std::nullopt;
     }
     if (expression.kind == vhdl::ExpressionKind::unary
@@ -1122,8 +1141,6 @@ struct VhdlGenericDependencyContext {
     // each dependency search still owns fresh recursion state.
     std::map<std::pair<ScopeId, std::string>,
         std::optional<DeclarationId>> simple_names { };
-    std::map<std::pair<ScopeId, std::string>, std::optional<TypeId>>
-        named_types { };
 
     VhdlGenericDependencyContext(
         const CompiledDesign& design, const UnitId unit)
@@ -1204,21 +1221,56 @@ struct VhdlGenericDependencyContext {
         return resolved;
     }
 
-    [[nodiscard]] std::optional<TypeId> resolve_named_type(
-        const std::string_view spelling, const ScopeId scope)
+    /// The type a subtype indication denotes (6.3): its model type, else
+    /// the type analysis stored on its written mark (12.3). For a loop or
+    /// generate parameter that is the type of its discrete range (10.10,
+    /// 11.8); the HIR's INTEGER type_mark is only the storage
+    /// representation. A STANDARD row (16.3) is a type of its own without
+    /// a model type (`standard`).
+    struct MarkedType {
+        std::optional<TypeId> type;
+        bool standard { };
+    };
+    [[nodiscard]] MarkedType marked_type(
+        const vhdl::SubtypeIndication& subtype, const ScopeId scope)
     {
-        const auto key = std::pair { scope, std::string { spelling } };
-        const auto cached = named_types.find(key);
-        if (cached != named_types.end()) {
-            return cached->second;
+        if (subtype.type_mark.target.valid()) {
+            return { subtype.type_mark.target };
         }
-        const auto resolved = resolver.resolve_vhdl_named_type(
-            spelling, scope);
-        // This is a completed lookup over catalogs fixed for this context:
-        // misses and ambiguities are stable too. Dependency completeness is
-        // still tracked by VhdlGenericDependencySearch and is not cached here.
-        named_types.emplace(key, resolved);
-        return resolved;
+        if (subtype.written_type_mark && subtype.written_type_mark->analyzed) {
+            const auto& mark = *subtype.written_type_mark;
+            if (!mark.selected
+                && mark.standard != support::StandardDeclaration::none) {
+                return { std::nullopt, true };
+            }
+            if (const auto stored
+                = resolver.stored_vhdl_type_identity(mark, scope)) {
+                if (stored->type) {
+                    return { stored->type };
+                }
+                // An object prefix or a 4.9 copy of a STANDARD subtype.
+                return { std::nullopt, true };
+            }
+            // A formal generic type denotes the interface type its
+            // declaration declares (6.5.3).
+            if (mark.selected) {
+                const auto* const declaration
+                    = find_declaration(design.vhdl_hir, *mark.selected);
+                if (declaration != nullptr
+                    && declaration->form == vhdl::DeclarationForm::generic_type
+                    && declaration->declared_type) {
+                    return { declaration->declared_type };
+                }
+            }
+            return { };
+        }
+        // A mark of an analyzed unit that projection left unanalyzed
+        // selects a declaration of a unit outside this part of the link
+        // (its anchor is bound by the link that holds it, 13.5), and a mark
+        // of a unit compile-time analysis resolves next (a link under
+        // VhdlFoldingDeferral) is searched again after it: no lookup by
+        // spelling decides either here (gate BD2 K3).
+        return { };
     }
 };
 
@@ -1259,7 +1311,23 @@ struct VhdlGenericDependencySearch {
             && !value.referenced_name) {
             complete = false;
         }
-        if (value.referenced_name) {
+        // A name of an analyzed unit that carries no selection is a
+        // cross-unit selection whose anchor this link has not bound (its
+        // unit is absent from this part, 13.5): no lookup can find the
+        // declaration, so the search is incomplete (K3: no spelling read).
+        // So is a name of a unit whose names compile-time analysis resolves
+        // next (a link under VhdlFoldingDeferral, gate BD2 K3): it is
+        // resolved by visibility there (12.3, 12.4) and searched again by
+        // the normalization after it.
+        const auto* const owner = value.referenced_name
+                && !value.referenced_name->selected
+                && !value.referenced_name->analyzed
+            ? design.vhdl_scope_unit(value.scope)
+            : nullptr;
+        if (owner != nullptr
+            && (owner->analyzed || vhdl_folding_deferrals > 0U)) {
+            complete = false;
+        } else if (value.referenced_name) {
             const auto selected = value.referenced_name->selected
                 ? value.referenced_name->selected
                 : value.kind == vhdl::ExpressionKind::name
@@ -1427,14 +1495,16 @@ struct VhdlGenericDependencySearch {
         }
         const auto use_scope = declaration != nullptr
             ? declaration->scope : scope;
-        const auto base = definition.base.type_mark.target.valid()
-            ? std::optional { definition.base.type_mark.target }
-            : context.resolve_named_type(
-                  definition.base.type_mark.spelling, use_scope);
-        if (!base) {
+        const auto marked = context.marked_type(definition.base, use_scope);
+        // A STANDARD type (16.3) depends on no generic.
+        if (marked.standard) {
+            return finish({ false, complete });
+        }
+        if (!marked.type) {
             return finish({ false, false });
         }
-        const auto base_result = support::with_stack([&] { return type(*base, use_scope, depth + 1U); });
+        const auto base = *marked.type;
+        const auto base_result = support::with_stack([&] { return type(base, use_scope, depth + 1U); });
         if (base_result.depends) {
             return finish({ true,
                 complete && base_result.complete });
@@ -1452,10 +1522,12 @@ struct VhdlGenericDependencySearch {
         if (subtype_constraints.depends) {
             return subtype_constraints;
         }
-        const auto type_id = value.type_mark.target.valid()
-            ? std::optional { value.type_mark.target }
-            : context.resolve_named_type(
-                  value.type_mark.spelling, scope);
+        const auto marked = context.marked_type(value, scope);
+        // A STANDARD type (16.3) depends on no generic.
+        if (marked.standard) {
+            return { false, subtype_constraints.complete };
+        }
+        const auto type_id = marked.type;
         if (!type_id) {
             return { false, false };
         }
@@ -1478,14 +1550,15 @@ bool vhdl_constant_subtype_has_user_defined_scalar_type(
         return false;
     }
 
-    const auto resolve_type = [&](const vhdl::SubtypeIndication& subtype,
-                                  const ScopeId scope) {
-        return subtype.type_mark.target.valid()
-            ? std::optional { subtype.type_mark.target }
-            : context.resolve_named_type(
-                  subtype.type_mark.spelling, scope);
-    };
-    auto type_id = resolve_type(*declaration.subtype, declaration.scope);
+    // The subtype's type as analysis stored it (12.3; a loop parameter's is
+    // its discrete range's, 10.10). A STANDARD type (16.3) is no
+    // user-defined scalar type.
+    const auto marked = context.marked_type(
+        *declaration.subtype, declaration.scope);
+    if (marked.standard) {
+        return false;
+    }
+    auto type_id = marked.type;
     if (!type_id) {
         complete = false;
         return false;
@@ -1534,8 +1607,12 @@ bool vhdl_constant_subtype_has_user_defined_scalar_type(
         if ((definition.form == vhdl::TypeForm::subtype
                 || definition.form == vhdl::TypeForm::alias)
             && !declared_integer_scalar_type) {
-            type_id = resolve_type(
+            const auto base = context.marked_type(
                 definition.base, type_declaration->scope);
+            if (base.standard) {
+                return false;
+            }
+            type_id = base.type;
             if (!type_id) {
                 complete = false;
                 return false;
@@ -1550,8 +1627,10 @@ bool vhdl_constant_subtype_has_user_defined_scalar_type(
         }
 
         // A scalar declared in a user unit has a nominal identity which an
-        // integer literal cannot carry. Compiler-owned standard packages are
-        // marked by revision; the implicit root is identified as STD.STANDARD.
+        // integer literal cannot carry. A compiler-served package (16; its
+        // standard_package_form, and the revision of its artifact) declares
+        // none; STD.STANDARD itself has no unit, its types are rows (16.3,
+        // marked.standard above).
         const auto* scope = find_record(
             design.semantics.scopes(), type_declaration->scope,
             normalization_indexes == nullptr
@@ -1566,12 +1645,9 @@ bool vhdl_constant_subtype_has_user_defined_scalar_type(
             return false;
         }
         const auto& owner_vhdl = *owner->vhdl;
-        const bool standard_root = owner_vhdl.kind == vhdl::UnitKind::package
-            && owner_vhdl.primary_name.empty()
-            && lowercase(owner_vhdl.library) == "std"
-            && lowercase(owner_vhdl.name) == "standard";
         return owner_vhdl.standard_package_revision.empty()
-            && !standard_root;
+            && owner_vhdl.standard_package_form
+                == support::VhdlStandardPackageForm::none;
     }
     return false;
 }
@@ -1758,7 +1834,7 @@ bool fold_expression(const CompiledDesign& design,
     const auto operation = lowercase(expression.text);
     if constexpr (std::is_same_v<Expression, vhdl::Expression>) {
         if ((expression.kind == Kind::unary || expression.kind == Kind::binary)
-            && vhdl_user_operator_overloads(design).contains(operation)) {
+            && !vhdl_operator_folds(design, expression)) {
             return false;
         }
     }
@@ -2916,16 +2992,11 @@ bool normalize_compiled_design(CompiledDesign& design) noexcept
     } catch (...) {
         return false;
     }
-    // Type each VHDL complete context once (IEEE 1076-2008 12.5). A failure
-    // leaves expressions unannotated, which lowering reads as undecided.
-    bool typed = true;
-    try {
-        typed = resolve_vhdl_expression_types(design);
-    } catch (...) {
-        typed = true;
-    }
+    // VHDL expressions are typed by the compile-time analysis (IEEE
+    // 1076-2008 12.5) and keep its results through the link's anchors; no
+    // link resolves names again (gate BD2 K3).
     verify_normalization_indexes(design, *indexes);
-    return typed;
+    return true;
 }
 
 bool vhdl_operator_overloaded_by_design(

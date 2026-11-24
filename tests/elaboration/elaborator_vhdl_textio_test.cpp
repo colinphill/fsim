@@ -130,8 +130,6 @@ begin
     readline(data, buffer_value);
     read(buffer_value, level);
     read(buffer_value, value, good);
-    write(buffer_value, value, choice);
-    write(buffer_value, value, right, field);
     hwrite(buffer_value, string_value);
     hwrite(buffer_value, string'("1010"));
     write(buffer_value, level);
@@ -144,25 +142,45 @@ end architecture;
   const auto rejected = compile_and_elaborate(
       invalid.design, "vhdl:work.invalid_textio(rtl)");
   assert(!rejected.ok());
-  for (const auto* code : {
-           "FSIM-ELAB-VHTEXTIO-001",
-           "FSIM-ELAB-VHTEXTIO-005",
-           "FSIM-ELAB-VHTEXTIO-006",
-           "FSIM-ELAB-VHTEXTIO-007",
-           "FSIM-ELAB-VHTEXTIO-009"}) {
-    assert(has_diagnostic(rejected, code));
-  }
-  // The unsupported enumeration WRITE.
-  assert(std::ranges::count_if(
-      rejected.diagnostics, [](const auto& diagnostic) {
-        return diagnostic.code == "FSIM-ELAB-VHTEXTIO-009";
-      }) == 1);
-  // STD.TEXTIO declares HWRITE for BIT_VECTOR only (IEEE 1076-2019 16.4):
-  // no overload fits either STRING actual (12.5).
-  assert(std::ranges::count_if(
-      rejected.diagnostics, [](const auto& diagnostic) {
-        return diagnostic.code == "FSIM-ELAB-VHOVER-005";
-      }) == 2);
+  // Each call matches no STD.TEXTIO declaration (IEEE 1076-2019 16.4,
+  // 12.5): READLINE of a non-TEXT file, READ of SEVERITY_LEVEL, READ with
+  // an INTEGER `good`, HWRITE of STRING (BIT_VECTOR only) twice, WRITE of
+  // SEVERITY_LEVEL; each is rejected when the unit is analyzed.
+  const auto rejected_call = [&](const std::string_view callee) {
+    return std::ranges::count_if(rejected.diagnostics, [&](const auto& diagnostic) {
+      return diagnostic.code == "FSIM-VHDL-TYPE-001"
+          && diagnostic.message.find("'" + std::string { callee } + "'") != std::string::npos;
+    });
+  };
+  assert(rejected_call("readline") == 1);
+  assert(rejected_call("read") == 2);
+  assert(rejected_call("hwrite") == 2);
+  assert(rejected_call("write") == 1);
+
+  // A non-static justification (legal, 16.4) is outside the native WRITE.
+  const auto dynamic_side = fsim::frontend::parse_text(
+      "dynamic_side_textio.vhd",
+      R"(
+use std.textio.all; entity dynamic_side_textio is end entity;
+architecture rtl of dynamic_side_textio is
+begin
+  worker: process
+    variable buffer_value : line;
+    variable value, field : integer;
+    variable choice : side := left;
+  begin
+    write(buffer_value, value, choice);
+    write(buffer_value, value, right, field);
+    wait;
+  end process;
+end architecture;
+)",
+      fsim::frontend::Language::Vhdl2008);
+  assert(dynamic_side.ok());
+  const auto dynamic_side_rejected = compile_and_elaborate(
+      dynamic_side.design, "vhdl:work.dynamic_side_textio(rtl)");
+  assert(!dynamic_side_rejected.ok());
+  assert(has_diagnostic(dynamic_side_rejected, "FSIM-ELAB-VHTEXTIO-007"));
 
   // A file type declared `is file of string` is not STD.TEXTIO.TEXT, so
   // READLINE, WRITELINE and TEE match none of their declarations
@@ -188,7 +206,7 @@ end architecture;
   const auto string_file_result = compile_and_elaborate(
       string_file.design, "vhdl:work.string_file_textio(rtl)");
   assert(!string_file_result.ok());
-  assert(has_diagnostic(string_file_result, "FSIM-ELAB-VHTEXTIO-001"));
+  assert(has_diagnostic(string_file_result, "FSIM-VHDL-TYPE-001"));
 
   const auto negative_static_field = fsim::frontend::parse_text(
       "negative_static_textio_field.vhd",
@@ -285,7 +303,7 @@ end architecture;
       user_line.design, "vhdl:work.user_line_nominal(rtl)");
   assert(!user_line_rejected.ok());
   assert(has_diagnostic(
-      user_line_rejected, "FSIM-ELAB-VHOVER-005"));
+      user_line_rejected, "FSIM-VHDL-TYPE-001"));
 }
 
 } // namespace fsim::tests::elaboration

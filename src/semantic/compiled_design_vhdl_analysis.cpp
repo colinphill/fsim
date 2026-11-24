@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
+#include "fsim/semantic/vhdl_subtype_marks.hpp"
 #include "fsim/semantic/compiled_design_vhdl_analysis.hpp"
 
 #include "compiled_design_vhdl_analysis_internal.hpp"
+#include "compiled_design_vhdl_instantiation.hpp"
 #include "compiled_design_vhdl_typing_internal.hpp"
+#include "fsim/semantic/compiled_design_resolver.hpp"
 #include "fsim/project/project.hpp"
 #include "fsim/semantic/vhdl_native_intrinsics.hpp"
 #include "fsim/semantic/vhdl_standard_declaration.hpp"
@@ -10,6 +13,8 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
+#include <map>
 #include <set>
 #include <unordered_map>
 #include <unordered_set>
@@ -18,6 +23,70 @@
 #include <vector>
 
 namespace fsim::semantic {
+
+
+namespace {
+
+/// The generic declarations (by id value) of the local interface lists of a
+/// unit whose interface packages get a formal copy besides an entity's
+/// (6.5.5): the generic clauses of the component declarations of its items
+/// (6.8) and of the block headers of its block statements at any depth
+/// (11.2), each the declarations of the block's own region the header
+/// declares.
+[[nodiscard]] std::unordered_set<std::uint32_t> local_interface_generics(
+    const CompiledDesign& design, const vhdl::Unit* const unit,
+    const CompiledVhdlUnitItems& items)
+{
+    std::unordered_set<std::uint32_t> result;
+    for (const auto position : items.declarations) {
+        const auto& declaration = design.vhdl_hir.declarations()[position];
+        if (declaration.component) {
+            for (const auto generic : declaration.component->generics) {
+                result.insert(generic.value());
+            }
+        }
+    }
+    if (unit == nullptr) {
+        return result;
+    }
+    std::vector<const vhdl::GenerateRegion*> pending;
+    for (const auto& region : unit->generates) {
+        pending.push_back(&region);
+    }
+    while (!pending.empty()) {
+        const auto* const region = pending.back();
+        pending.pop_back();
+        if (region->kind == vhdl::GenerateKind::block) {
+            for (const auto id : region->declarations) {
+                const auto* const declaration = design.vhdl_hir.find_declaration(id);
+                if (declaration != nullptr && declaration->scope == region->scope
+                    && vhdl::is_generic_formal(declaration->form)) {
+                    result.insert(id.value());
+                }
+            }
+        }
+        for (const auto& nested : region->nested) {
+            pending.push_back(&nested);
+        }
+    }
+    return result;
+}
+
+/// An interface package of an entity's, a component's or a block header's
+/// generic clause (6.5.5, 11.2) whose formal copy is not made yet: its
+/// actual is bound when the design is elaborated, so its region is a copy
+/// of the template's with the open formals kept (Analysis::instantiate).
+[[nodiscard]] bool open_interface_package(const vhdl::Unit& unit,
+    const vhdl::Declaration& declaration,
+    const std::unordered_set<std::uint32_t>& local_generics)
+{
+    return declaration.form == vhdl::DeclarationForm::generic_package && declaration.package
+        && !declaration.nested_scope
+        && ((unit.kind == vhdl::UnitKind::entity && declaration.scope == unit.scope)
+            || local_generics.contains(declaration.id.value()));
+}
+
+} // namespace
 
 namespace {
 
@@ -85,19 +154,11 @@ public:
             return ids;
         }();
         std::vector<UnitId> analyzed;
+        const std::function<void(ExpressionId, ScopeId)> move_scope
+            = [&](const ExpressionId id, const ScopeId scope) {
+                  move_expression_scope(id, scope);
+              };
         for (const auto& unit : design_.vhdl_hir.units()) {
-            if (unit.id.valid() && wanted.contains(unit.id.value())
-                && unit.package_instance_expansion) {
-                // A package instance's expansion is re-analyzed with its
-                // actuals in gate BD2 (V4; owner 11-20: exempt R1): its names
-                // carry that recorded reason.
-                visit_names(design_.vhdl_hir, unit, [](const NameSite& site) {
-                    if (site.name != nullptr) {
-                        site.name->exemption = vhdl::AnalysisExemption::package_instance;
-                    }
-                });
-                continue;
-            }
             if (!unit.id.valid() || !wanted.contains(unit.id.value())
                 || regions_.primary_missing(unit.id)) {
                 continue;
@@ -105,7 +166,14 @@ public:
             check_homographs(unit);
             std::vector<StatementId> unresolved_loops;
             visit_names(design_.vhdl_hir, unit,
-                [&](const NameSite& site) { resolve(site); }, unresolved_loops);
+                [&](const NameSite& site) {
+                    // A generic-mapped package copy keeps the meaning its
+                    // names have in the template (4.9; gate BD2 E3).
+                    if (!regions_.instance_copy(site.scope)) {
+                        resolve(site);
+                    }
+                },
+                unresolved_loops, &move_scope);
             // 10.11, 10.12: the label of an exit or next statement denotes
             // an enclosing loop.
             for (const auto id : unresolved_loops) {
@@ -131,26 +199,2182 @@ public:
         if (failed_) {
             return false;
         }
-        // A package the compiler projects (VITAL, fixed, float, Synopsys:
-        // VhdlStandardPackageForm::projection) is analyzed from its real
-        // source in gate BD2 (owner 11-20: exempt R2): its names the pass
-        // did not resolve carry that recorded reason.
-        for (const auto& unit : design_.vhdl_hir.units()) {
-            if (unit.standard_package_form == support::VhdlStandardPackageForm::projection) {
-                visit_names(design_.vhdl_hir, unit, [](const NameSite& site) {
-                    if (site.name != nullptr && !site.name->analyzed) {
-                        site.name->exemption = vhdl::AnalysisExemption::projected_package;
-                    }
-                });
-            }
+        // 11.2: the formals of the block headers' maps, before typing types
+        // the actuals by them.
+        resolve_block_formals(analyzed);
+        // A view interface's subtype first: an O'SUBTYPE of it reads it.
+        complete_view_interfaces(analyzed);
+        for (const auto unit : analyzed) {
+            complete_vhdl_object_subtypes(design_, unit);
+            link_protected_bodies(unit);
         }
         complete_conversion_signals();
-        complete_view_interfaces(analyzed);
+        // The written forms the stored names decide (8.4, 8.5), before
+        // typing reads them.
+        complete_written_forms(analyzed, std::nullopt);
         // Expression typing (9.3, 12.5) on the resolved names.
-        return type_vhdl_expressions(design_, regions_, lookup_, analyzed, diagnostics_);
+        if (!type_vhdl_expressions(design_, regions_, lookup_, analyzed, diagnostics_)) {
+            return false;
+        }
+        // 4.4: each subprogram instantiation becomes the copy of its
+        // uninstantiated subprogram, made from the analyzed and typed
+        // template like a package copy (4.9). The calls of an instance are
+        // then typed against the copied subprogram's profile.
+        bool instantiated { };
+        if (!instantiate_subprograms(analyzed, instantiated)) {
+            return false;
+        }
+        if (instantiated
+            && !type_vhdl_expressions(design_, regions_, lookup_, analyzed, diagnostics_)) {
+            return false;
+        }
+        // 6.5.6.2: the formal generic subprograms of the instantiations, on
+        // the typed profiles.
+        bind_instance_subprograms();
+        // 6.5.2: the element designators of the mode views, on the record
+        // types analysis and typing decided (the views are composed after
+        // analysis, compose_vhdl_mode_views).
+        resolve_mode_view_designators(analyzed);
+        // 6.5.7.1: the record elements the formal parts of block port
+        // groups select, on the record types analysis decided.
+        resolve_block_formal_subelements(analyzed);
+        return true;
+    }
+
+    /// 5.6.3: a protected type body completes the protected type its
+    /// designator denotes (12.1 o: one declarative region). The body's base
+    /// subtype indication is stored as that type's mark (written mark
+    /// selecting the protected type declaration, analyzed; target its
+    /// type): a body declares no type of its own. Readers take the link
+    /// from it; the anchors keep it across units (a package body's body of
+    /// a protected type of its package).
+    void link_protected_bodies(const UnitId unit)
+    {
+        const auto* const items = design_.vhdl_unit_items(unit);
+        if (items == nullptr) {
+            return;
+        }
+        const std::vector<std::uint32_t> positions(items->types.begin(), items->types.end());
+        for (const auto position : positions) {
+            const auto& body = design_.vhdl_hir.types()[position];
+            if (body.form != vhdl::TypeForm::protected_body
+                || (body.base.written_type_mark && body.base.written_type_mark->analyzed)) {
+                continue;
+            }
+            const auto declared = regions_.protected_type_of_body(body.declaration);
+            const auto* const declaration
+                = declared ? design_.vhdl_hir.find_declaration(*declared) : nullptr;
+            if (declaration == nullptr || !declaration->declared_type) {
+                continue;
+            }
+            vhdl::Name mark;
+            mark.spelling = declaration->name;
+            mark.canonical = support::canonical_vhdl_spelling(declaration->name);
+            mark.symbol = support::vhdl_symbol(mark.text());
+            mark.source = body.source;
+            mark.selected = declaration->id;
+            mark.analyzed = true;
+            auto& stored = design_.vhdl_hir.mutable_types()[position];
+            stored.base.type_mark.spelling = declaration->name;
+            stored.base.type_mark.target = *declaration->declared_type;
+            stored.base.type_mark.source = body.source;
+            stored.base.written_type_mark = std::move(mark);
+        }
+    }
+
+    /// Names and expression types of the region `region` of `unit` (and
+    /// the regions it encloses) only, ahead of the rest of the unit: an
+    /// uninstantiated package declared in the unit that instantiates it.
+    [[nodiscard]] bool analyze_region(const UnitId unit, const ScopeId region)
+    {
+        const auto view = design_.find_unit(unit);
+        if (!view || view->vhdl == nullptr) {
+            return false;
+        }
+        visit_names(design_.vhdl_hir, *view->vhdl, [&](const NameSite& site) {
+            if (regions_.encloses(region, site.scope) && !regions_.instance_copy(site.scope)) {
+                resolve(site);
+            }
+        });
+        if (failed_) {
+            return false;
+        }
+        const std::vector<UnitId> one { unit };
+        complete_view_interfaces(one);
+        complete_vhdl_object_subtypes(design_, unit);
+        link_protected_bodies(unit);
+        complete_written_forms(one, region);
+        return type_vhdl_region(design_, regions_, lookup_, unit, region, diagnostics_);
+    }
+
+    /// Gate BD2 K3 (e): the written forms whose meaning depends on what
+    /// their names denote, decided on the names analysis stored (12.3,
+    /// 12.4) before typing reads the forms (9.3, 12.5):
+    /// - a call `n(a)` whose name denotes an object is an indexed name of
+    ///   it (8.4), or of a record element it selects (8.3);
+    /// - a call whose name denotes a function without parameters (the only
+    ///   function of that designator), or a method of a protected object
+    ///   declared only as such functions (5.6.2), calls it and indexes its
+    ///   result (8.1, 9.3.4);
+    /// - an indexed name whose one index is a discrete subtype name is a
+    ///   slice over the subtype's range in its direction (8.5);
+    /// - a call of a function with formals of unspecified types (VHDL-2019
+    ///   6.5.2, 6.5.3) records the type identities its actuals infer when
+    ///   exactly one profile infers one consistent identity per formal.
+    /// The indexed name's prefix and the slice's bounds are new nodes of the
+    /// call's scope and source. Only expressions of `units` (of `region`
+    /// when given) are completed; a generic-mapped package copy keeps its
+    /// template's forms (4.9). Completing a form twice changes nothing.
+    void complete_written_forms(
+        const std::vector<UnitId>& units, const std::optional<ScopeId> region)
+    {
+        auto& hir = design_.vhdl_hir;
+        std::vector<std::uint32_t> positions;
+        for (const auto unit : units) {
+            const auto* const items = design_.vhdl_unit_items(unit);
+            if (items != nullptr) {
+                positions.insert(
+                    positions.end(), items->expressions.begin(), items->expressions.end());
+            }
+        }
+        std::ranges::sort(positions);
+        positions.erase(std::ranges::unique(positions).begin(), positions.end());
+        std::erase_if(positions, [&](const std::uint32_t position) {
+            const auto scope = hir.expressions()[position].scope;
+            return regions_.instance_copy(scope)
+                || (region && !regions_.encloses(*region, scope));
+        });
+        if (positions.empty()) {
+            return;
+        }
+        scalar_directions_.reset();
+        const auto add_node = [&](const vhdl::Expression& from, const char* detail) {
+            vhdl::Expression node;
+            node.origin = design_.semantics.add_origin(
+                OriginKind::parsed, from.source, from.origin, detail);
+            node.id = design_.semantics.add_expression_identity(
+                from.scope, from.source, node.origin);
+            node.scope = from.scope;
+            node.source = from.source;
+            return node;
+        };
+        // Indexed names (8.4).
+        std::vector<vhdl::Expression> prefixes;
+        for (const auto position : positions) {
+            auto& expression = hir.mutable_expressions()[position];
+            const auto* const detail = indexed_name(expression);
+            if (detail == nullptr) {
+                continue;
+            }
+            auto prefix = add_node(expression, detail);
+            prefix.kind = vhdl::ExpressionKind::name;
+            prefix.text = expression.text;
+            prefix.referenced_name = std::move(expression.referenced_name);
+            expression.kind = vhdl::ExpressionKind::index;
+            expression.text = "index";
+            expression.referenced_name.reset();
+            expression.operands.insert(expression.operands.begin(), prefix.id);
+            expression.argument_names.clear();
+            expression.argument_symbols.clear();
+            prefixes.push_back(std::move(prefix));
+        }
+        if (!prefixes.empty()) {
+            for (auto& prefix : prefixes) {
+                hir.mutable_expressions().push_back(std::move(prefix));
+            }
+            hir.note_structure_changed();
+        }
+        // Subtype slices (8.5).
+        std::vector<vhdl::Expression> bounds;
+        for (const auto position : positions) {
+            const auto descending = subtype_slice(hir.expressions()[position]);
+            if (!descending) {
+                continue;
+            }
+            auto& expression = hir.mutable_expressions()[position];
+            const auto operand = expression.operands[1];
+            const auto bound = [&](const char* attribute) {
+                auto value = add_node(expression, "VHDL subtype slice bound");
+                value.kind = vhdl::ExpressionKind::call;
+                value.text = attribute;
+                value.operands.push_back(operand);
+                const auto id = value.id;
+                bounds.push_back(std::move(value));
+                return id;
+            };
+            const auto left = bound("'left");
+            const auto right = bound("'right");
+            expression.kind = vhdl::ExpressionKind::slice;
+            expression.text = *descending ? "downto" : "to";
+            expression.range_direction = *descending ? vhdl::WrittenRangeDirection::downto
+                                                     : vhdl::WrittenRangeDirection::to;
+            expression.operands = { expression.operands[0], left, right };
+        }
+        if (!bounds.empty()) {
+            for (auto& bound : bounds) {
+                hir.mutable_expressions().push_back(std::move(bound));
+            }
+            hir.note_structure_changed();
+        }
+        // Unspecified-type inference (VHDL-2019 6.5.2, 6.5.3).
+        for (const auto position : positions) {
+            infer_unspecified_types(position);
+        }
+    }
+
+    /// The declaration an analyzed name selects, or nullptr.
+    [[nodiscard]] const vhdl::Declaration* analyzed_selection(const vhdl::Name& name) const
+    {
+        return name.analyzed && name.selected
+            ? design_.vhdl_hir.find_declaration(*name.selected)
+            : nullptr;
+    }
+
+    [[nodiscard]] const vhdl::Declaration* analyzed_selection(
+        const std::optional<vhdl::Name>& name) const
+    {
+        return name ? analyzed_selection(*name) : nullptr;
+    }
+
+    /// The type a subtype mark denotes through subtypes and aliases (6.3),
+    /// or nullptr.
+    [[nodiscard]] const vhdl::TypeDefinition* base_definition(TypeId type) const
+    {
+        std::unordered_set<std::uint32_t> visited;
+        while (type.valid() && visited.insert(type.value()).second) {
+            const auto* const found = design_.vhdl_hir.find_type(type);
+            if (found == nullptr) {
+                return nullptr;
+            }
+            if (found->form != vhdl::TypeForm::subtype && found->form != vhdl::TypeForm::alias) {
+                return found;
+            }
+            type = found->base.type_mark.target;
+        }
+        return nullptr;
+    }
+
+    /// The origin detail of the prefix when the call `expression` is an
+    /// indexed name (complete_written_forms), else nullptr.
+    [[nodiscard]] const char* indexed_name(const vhdl::Expression& expression) const
+    {
+        if (expression.kind != vhdl::ExpressionKind::call || expression.operands.empty()
+            || std::ranges::any_of(expression.argument_names,
+                [](const std::string& argument) { return !argument.empty(); })
+            || !expression.referenced_name || !expression.referenced_name->analyzed) {
+            return nullptr;
+        }
+        const auto& name = *expression.referenced_name;
+        if (parameterless_method(name)) {
+            return "VHDL indexed function result";
+        }
+        const auto* const declaration = analyzed_selection(name);
+        if (declaration == nullptr) {
+            return nullptr;
+        }
+        // A function without parameters called with actuals is called and
+        // its result indexed (8.1, 9.3.4): the one function of the name.
+        const auto parameterless = [&](const DeclarationId id) {
+            const auto* const candidate = design_.vhdl_hir.find_declaration(id);
+            return candidate != nullptr && candidate->callable && candidate->callable->function
+                && candidate->callable->formals.empty();
+        };
+        if (declaration->callable && declaration->callable->function
+            && declaration->callable->formals.empty() && declaration->callable->return_type
+            && std::ranges::all_of(name.overloads, parameterless)) {
+            return "VHDL indexed function result";
+        }
+        const auto indexed_object = [](const vhdl::DeclarationForm form) {
+            using Form = vhdl::DeclarationForm;
+            return form == Form::generic_constant || form == Form::port || form == Form::signal
+                || form == Form::constant || form == Form::variable || form == Form::alias;
+        };
+        // An object alias without a subtype indication denotes its object
+        // and has that object's subtype (6.6.2), also an alias of a
+        // subelement of an object (`alias a is s.f`).
+        const auto untyped_object_alias = [&] {
+            if (declaration->form != vhdl::DeclarationForm::alias || declaration->subtype
+                || !declaration->alias_target || declaration->alias_signature
+                || expression.operands.size() != 1U) {
+                return false;
+            }
+            if (!declaration->alias_target->selected) {
+                return declaration->initializer.has_value();
+            }
+            const auto* const aliased
+                = design_.vhdl_hir.find_declaration(*declaration->alias_target->selected);
+            return aliased != nullptr && aliased->subtype && !aliased->callable
+                && indexed_object(aliased->form);
+        };
+        if ((!declaration->subtype && !untyped_object_alias())
+            || !indexed_object(declaration->form)) {
+            return nullptr;
+        }
+        const auto* const type = declaration->subtype
+            ? base_definition(declaration->subtype->type_mark.target)
+            : nullptr;
+        if (expression.operands.size() > 1U) {
+            // Several actuals index a multidimensional array only when there
+            // is one per dimension; the character literal indices of an
+            // enumeration-indexed table (`t('1', '0')`) are an indexed name
+            // here, while integer indices keep the call form that lowers.
+            const auto character_index = std::ranges::any_of(
+                expression.operands, [&](const ExpressionId operand) {
+                    const auto* const found = design_.vhdl_hir.find_expression(operand);
+                    return found != nullptr && found->kind == vhdl::ExpressionKind::logic_literal;
+                });
+            if (!character_index || type == nullptr || type->form != vhdl::TypeForm::array
+                || type->array_dimensions.size() != expression.operands.size()) {
+                return nullptr;
+            }
+        }
+        // The name denotes the object itself, or a record element of it
+        // (`v.re1(1)`, 8.3: the stored result is the object prefix and the
+        // rest selects elements by its record type). A method of a
+        // protected object is no indexed name of the object.
+        if (name.selected_parts != 0U
+            && (type == nullptr || type->form != vhdl::TypeForm::record)) {
+            return nullptr;
+        }
+        return "VHDL indexed-name prefix";
+    }
+
+    /// Whether `name` denotes a method of a protected object (8.3, 5.6.2)
+    /// that the protected type declares only as functions without
+    /// parameters returning a value: `obj.f(i)` calls f and indexes its
+    /// result (9.3.4, 8.4).
+    [[nodiscard]] bool parameterless_method(const vhdl::Name& name) const
+    {
+        const auto* object = analyzed_selection(name);
+        // 6.6.2: an alias of a shared variable of a protected type is a
+        // prefix of method calls as the variable is.
+        if (object != nullptr && object->form == vhdl::DeclarationForm::alias
+            && !object->alias_signature && object->alias_target
+            && object->alias_target->selected) {
+            object = design_.vhdl_hir.find_declaration(*object->alias_target->selected);
+        }
+        if (object == nullptr || object->callable || !object->subtype) {
+            return false;
+        }
+        const auto parts = selected_parts(name);
+        if (parts.size() < 2U || name.selected_parts + 1U != parts.size()) {
+            return false;
+        }
+        const auto* const type = base_definition(object->subtype->type_mark.target);
+        if (type == nullptr || type->form != vhdl::TypeForm::protected_type) {
+            return false;
+        }
+        // The designator selects the methods of the type (8.3).
+        bool found = false;
+        for (const auto id : type->protected_members) {
+            const auto* const member = design_.vhdl_hir.find_declaration(id);
+            if (member == nullptr || support::vhdl_symbol(member->name) != parts.back()) {
+                continue;
+            }
+            if (!member->callable || !member->callable->function
+                || !member->callable->formals.empty() || !member->callable->return_type) {
+                return false;
+            }
+            found = true;
+        }
+        return found;
+    }
+
+    /// The direction (true: descending) of the range of the discrete
+    /// subtype whose name is the one index of the indexed name
+    /// `expression` (8.5); nullopt when it is no subtype slice.
+    [[nodiscard]] std::optional<bool> subtype_slice(const vhdl::Expression& expression)
+    {
+        if (expression.kind != vhdl::ExpressionKind::index || expression.operands.size() != 2U) {
+            return std::nullopt;
+        }
+        const auto* const operand = design_.vhdl_hir.find_expression(expression.operands[1]);
+        if (operand == nullptr || operand->kind != vhdl::ExpressionKind::name) {
+            return std::nullopt;
+        }
+        const auto* const declaration = analyzed_selection(operand->referenced_name);
+        if (declaration == nullptr
+            || (declaration->form != vhdl::DeclarationForm::type
+                && declaration->form != vhdl::DeclarationForm::subtype)) {
+            return std::nullopt;
+        }
+        // The direction of the subtype's own range, or of its type's.
+        std::optional<bool> descending;
+        if (declaration->subtype) {
+            for (const auto& constraint : declaration->subtype->constraints) {
+                if (constraint.kind == vhdl::RangeKind::discrete) {
+                    descending = constraint.descending;
+                }
+            }
+        }
+        if (!descending) {
+            // The direction of the last scalar range of the types the
+            // declaration defines: indexed by declaration once per pass.
+            if (!scalar_directions_) {
+                scalar_directions_.emplace();
+                for (const auto& type : design_.vhdl_hir.types()) {
+                    if (type.scalar_range) {
+                        (*scalar_directions_)[type.declaration.value()]
+                            = type.scalar_range->descending;
+                    }
+                }
+            }
+            if (const auto found = scalar_directions_->find(declaration->id.value());
+                found != scalar_directions_->end()) {
+                descending = found->second;
+            }
+        }
+        return descending;
+    }
+
+    /// The type identity of an actual for the unspecified-type inference:
+    /// its nominal type, or the subtype of the declaration its analyzed
+    /// name selects (the type its mark denotes, or the STANDARD row).
+    [[nodiscard]] std::optional<std::string> actual_type_identity(
+        const vhdl::Expression& actual) const
+    {
+        if (!actual.nominal_type.empty()) {
+            return "nominal:" + actual.nominal_type;
+        }
+        const auto* const declaration = analyzed_selection(actual.referenced_name);
+        if (declaration == nullptr || !declaration->subtype) {
+            return std::nullopt;
+        }
+        const auto& subtype = *declaration->subtype;
+        if (subtype.type_mark.target.valid()) {
+            return "type:" + std::to_string(subtype.type_mark.target.value());
+        }
+        // A STANDARD type or subtype has no declaration (16.3): its row.
+        if (subtype.written_type_mark && subtype.written_type_mark->analyzed
+            && subtype.written_type_mark->standard != support::StandardDeclaration::none) {
+            return "standard:"
+                + std::to_string(static_cast<unsigned>(subtype.written_type_mark->standard));
+        }
+        return std::nullopt;
+    }
+
+    /// The unspecified-type inference of the call at `position`
+    /// (complete_written_forms). The candidates are the functions its
+    /// analyzed name denotes; typing chooses the callee (12.5).
+    void infer_unspecified_types(const std::uint32_t position)
+    {
+        auto& hir = design_.vhdl_hir;
+        const auto& expression = hir.expressions()[position];
+        if (expression.kind != vhdl::ExpressionKind::call || !expression.referenced_name
+            || !expression.referenced_name->analyzed) {
+            return;
+        }
+        const auto& name = *expression.referenced_name;
+        auto candidates = name.overloads;
+        if (name.selected && std::ranges::find(candidates, *name.selected) == candidates.end()) {
+            candidates.push_back(*name.selected);
+        }
+        std::vector<std::vector<std::string>> inferred;
+        bool unspecified = false;
+        for (const auto id : candidates) {
+            const auto* const candidate = hir.find_declaration(id);
+            if (candidate == nullptr || !candidate->callable || !candidate->callable->function
+                || candidate->callable->formals.size() != expression.operands.size()) {
+                continue;
+            }
+            const auto& formals = candidate->callable->formals;
+            // 6.5.7.1: positional actuals, then named ones by the formal's
+            // designator (15.4: by symbol).
+            std::vector<const vhdl::Expression*> actuals(formals.size());
+            bool associated = true;
+            for (std::size_t index { }; index < expression.operands.size(); ++index) {
+                std::size_t formal = index;
+                if (index < expression.argument_symbols.size()
+                    && expression.argument_symbols[index].valid()) {
+                    const auto named = std::ranges::find_if(formals, [&](const DeclarationId f) {
+                        const auto* const declared = hir.find_declaration(f);
+                        return declared != nullptr
+                            && support::vhdl_symbol(declared->name)
+                            == expression.argument_symbols[index];
+                    });
+                    if (named == formals.end()) {
+                        associated = false;
+                        break;
+                    }
+                    formal = static_cast<std::size_t>(std::distance(formals.begin(), named));
+                }
+                if (actuals[formal] != nullptr) {
+                    associated = false;
+                    break;
+                }
+                actuals[formal] = hir.find_expression(expression.operands[index]);
+            }
+            if (!associated || std::ranges::find(actuals, nullptr) != actuals.end()) {
+                continue;
+            }
+            std::map<std::string, std::string> inference;
+            bool uses = false;
+            bool valid = true;
+            for (std::size_t index { }; index < formals.size(); ++index) {
+                const auto* const formal = hir.find_declaration(formals[index]);
+                if (formal == nullptr || !formal->subtype
+                    || formal->subtype->unspecified_class == vhdl::UnspecifiedTypeClass::none) {
+                    continue;
+                }
+                uses = true;
+                const auto identity = actual_type_identity(*actuals[index]);
+                if (!identity) {
+                    valid = false;
+                    break;
+                }
+                const auto key = formal->subtype->unspecified_inference_identity.empty()
+                    ? std::to_string(index)
+                    : formal->subtype->unspecified_inference_identity;
+                const auto [found, inserted] = inference.emplace(key, *identity);
+                if (!inserted && found->second != *identity) {
+                    valid = false;
+                    break;
+                }
+            }
+            unspecified = unspecified || uses;
+            if (!uses || !valid) {
+                continue;
+            }
+            std::vector<std::string> identities;
+            identities.reserve(inference.size());
+            for (const auto& [key, identity] : inference) {
+                identities.push_back(key + "=" + identity);
+            }
+            std::ranges::sort(identities);
+            inferred.push_back(std::move(identities));
+        }
+        if (!unspecified) {
+            return;
+        }
+        auto& stored = hir.mutable_expressions()[position];
+        stored.inferred_type_identities.clear();
+        stored.unspecified_type_inference_unique = inferred.size() == 1U;
+        if (stored.unspecified_type_inference_unique) {
+            stored.inferred_type_identities = std::move(inferred.front());
+        }
+    }
+
+    /// The subprogram instance (4.4) of every subprogram instantiation
+    /// declared in `units` (explicit, or the implicit instance of a call
+    /// with a generic map, 9.3.4): the template's region (its generic clause
+    /// and subprogram) copied under the generic map actuals (6.5.7.2) into
+    /// the instantiation's nested scope; the instance then denotes the
+    /// copied subprogram. A template whose body is in a package body gets
+    /// the body copy at elaboration (copy_instance_bodies, 13.5).
+    /// `instantiated` tells whether a copy was made.
+    [[nodiscard]] bool instantiate_subprograms(std::span<const UnitId> units, bool& instantiated)
+    {
+        instantiated = false;
+        for (const auto unit : units) {
+            const auto* const items = design_.vhdl_unit_items(unit);
+            if (items == nullptr) {
+                continue;
+            }
+            std::vector<std::uint32_t> pending;
+            for (const auto position : items->declarations) {
+                const auto& declaration = design_.vhdl_hir.declarations()[position];
+                if ((declaration.form == vhdl::DeclarationForm::generic_function_instance
+                        || declaration.form == vhdl::DeclarationForm::generic_procedure_instance)
+                    && declaration.package && !declaration.nested_scope
+                    && !regions_.instance_copy(declaration.scope)) {
+                    pending.push_back(position);
+                }
+            }
+            for (const auto position : pending) {
+                // A copy (not a reference): instantiating grows the table.
+                const auto declaration = design_.vhdl_hir.declarations()[position];
+                const auto* const template_declaration = subprogram_template(declaration);
+                if (template_declaration == nullptr) {
+                    return false;
+                }
+                const auto template_scope = *template_declaration->nested_scope;
+                const auto* const template_unit = regions_.unit_of(template_scope);
+                if (template_unit == nullptr) {
+                    return false;
+                }
+                VhdlPackageInstantiation request;
+                request.template_unit = template_unit->id;
+                request.template_scope = template_scope;
+                request.target_unit = unit;
+                request.target_parent = declaration.scope;
+                request.name = declaration.name;
+                if (!bind_actuals(declaration, template_scope, request)) {
+                    return false;
+                }
+                std::string message;
+                auto copy = instantiate_vhdl_package(design_, request, message);
+                if (!copy) {
+                    error("FSIM-VHDL-INST-002",
+                        "subprogram instantiation '" + declaration.name + "': " + message,
+                        declaration.source);
+                    return false;
+                }
+                design_.mutable_vhdl().mutable_declarations()[position].nested_scope
+                    = copy->scope;
+                design_.mutable_vhdl().note_structure_changed();
+                instantiated = true;
+            }
+        }
+        return !failed_;
+    }
+
+    /// The scopes of generic-mapped package copies made before this
+    /// analysis (gate BD2 E3).
+    void use_instance_members(
+        std::unordered_map<std::uint32_t, VhdlInstantiationResult>& members)
+    {
+        instance_members_ = &members;
+    }
+
+    /// Where to note the declarations whose type mark is a simple name that
+    /// is also a visible library logical name (note_library_named_mark).
+    void collect_library_named_marks(std::vector<DeclarationId>* marks)
+    {
+        library_named_marks_ = marks;
+    }
+
+    /// The generic-mapped package (4.9) of every package instantiation
+    /// declared in `units`: its uninstantiated package name and generic map
+    /// actuals are resolved at the instantiation (6.5.7.2), then the
+    /// analyzed template's region is copied under those actuals
+    /// (instantiate_vhdl_package) and becomes the instance's region.
+    /// `pending` receives an uninstantiated package of this compile run that
+    /// is declared within the instantiating unit, before the instantiation,
+    /// and not yet analyzed (a package declaration of a block or generate
+    /// declarative part, 3.3.2/11.2, which the parser keeps as a unit of its
+    /// own after the enclosing one): the caller analyzes it first (13.5:
+    /// textual order) and instantiates again. Any other template that is
+    /// not analyzed is FSIM-VHDL-INST-001.
+    [[nodiscard]] bool instantiate(std::span<const UnitId> units,
+        const std::unordered_set<std::uint32_t>& done,
+        const std::unordered_set<std::uint32_t>& run,
+        std::optional<UnitId>& pending, bool& more)
+    {
+        more = false;
+        struct Pending {
+            DeclarationId id;
+            std::uint32_t position { };
+            UnitId template_unit;
+            ScopeId template_scope;
+            // A formal copy of an interface package (6.5.5).
+            bool formal { };
+        };
+        const auto analyzed = [&](const UnitId unit) {
+            const auto scope = regions_.unit_scope(unit);
+            const auto* const record = scope ? regions_.unit_of(*scope) : nullptr;
+            return record != nullptr && (record->analyzed || done.contains(unit.value()));
+        };
+        for (const auto unit : units) {
+            const auto* const items = design_.vhdl_unit_items(unit);
+            const auto unit_scope = regions_.unit_scope(unit);
+            const auto* const record = unit_scope ? regions_.unit_of(*unit_scope) : nullptr;
+            if (items == nullptr) {
+                continue;
+            }
+            std::vector<Pending> instances;
+            bool later_instances = false;
+            const auto local_generics = local_interface_generics(design_, record, *items);
+            for (const auto position : items->declarations) {
+                const auto& declaration = design_.vhdl_hir.declarations()[position];
+                const bool instance = declaration.form
+                        == vhdl::DeclarationForm::package_instance
+                    && declaration.package && !declaration.nested_scope;
+                const bool formal = !instance && record != nullptr
+                    && (open_interface_package(*record, declaration, local_generics)
+                        // An open formal package kept by a formal copy has a
+                        // formal copy of its own (6.5.5: `p.q.T`).
+                        || (declaration.form == vhdl::DeclarationForm::generic_package
+                            && declaration.package && !declaration.nested_scope
+                            && regions_.instance_copy(declaration.scope)));
+                if (!instance && !formal) {
+                    continue;
+                }
+                // One instantiation at a time, in declaration order: a later
+                // one may name an earlier instance (12.3: visible from the
+                // end of its declaration), whose names denote its copy (4.9),
+                // so its names are resolved once that copy exists.
+                if (!instances.empty()) {
+                    later_instances = true;
+                    break;
+                }
+                instances.push_back({ declaration.id, position, { }, { }, formal });
+            }
+            // The uninstantiated package of each instantiation (4.9).
+            for (auto& instance : instances) {
+                const auto& declaration = design_.vhdl_hir.declarations()[instance.position];
+                // A formal package kept by a copy names its template as the
+                // template declaration does (4.9: in the template's context).
+                const auto* const origin = regions_.instance_copy(declaration.scope)
+                        && declaration.instance_origin
+                    ? design_.vhdl_hir.find_declaration(*declaration.instance_origin)
+                    : nullptr;
+                if (origin == nullptr) {
+                    // The types and subtypes declared before the
+                    // instantiation (12.3: visible from the end of their
+                    // declarations; an actual such as a record type whose
+                    // elements name them, 6.5.7.2) have their names
+                    // resolved before its actuals are bound, as the unit's
+                    // walk resolves them later again with the same result.
+                    for (const auto earlier : items->declarations) {
+                        if (earlier == instance.position) {
+                            break;
+                        }
+                        const auto& preceding = design_.vhdl_hir.declarations()[earlier];
+                        if (preceding.form != vhdl::DeclarationForm::type
+                            && preceding.form != vhdl::DeclarationForm::subtype) {
+                            continue;
+                        }
+                        visit_declaration_names(design_.vhdl_hir, preceding.id,
+                            [&](const NameSite& site) {
+                                if (!regions_.instance_copy(site.scope)) {
+                                    resolve(site);
+                                }
+                            });
+                        if (failed_) {
+                            return false;
+                        }
+                    }
+                    visit_declaration_names(design_.vhdl_hir, instance.id,
+                        [&](const NameSite& site) { resolve(site); });
+                    if (failed_) {
+                        return false;
+                    }
+                }
+                const auto template_region = lookup_.template_region(
+                    lookup_.instance_template(origin != nullptr ? *origin : declaration));
+                if (!template_region) {
+                    error("FSIM-VHDL-NAME-001",
+                        "'" + std::string { declaration.package->template_name.text() }
+                            + "' does not denote an uninstantiated package",
+                        declaration.package->template_name.source);
+                    return false;
+                }
+                const auto template_unit = template_region->unit;
+                instance.template_unit = template_unit;
+                instance.template_scope = template_region->scope;
+                // An uninstantiated package declared earlier in this unit
+                // (4.7, 11.2: a declarative item; visible from the end of its
+                // declaration, 12.3) is complete before the instantiation:
+                // its region is analyzed and typed now, then copied.
+                if (!analyzed(template_unit) && template_region->declaration
+                    && template_unit == unit) {
+                    if (!analyze_region(unit, template_region->scope)) {
+                        return false;
+                    }
+                } else if (!analyzed(template_unit)) {
+                    const auto unit_record = [&](const UnitId id) -> const vhdl::Unit* {
+                        const auto scope = regions_.unit_scope(id);
+                        return scope ? regions_.unit_of(*scope) : nullptr;
+                    };
+                    const auto* const owner = unit_record(unit);
+                    const auto* const nested = unit_record(template_unit);
+                    if (owner != nullptr && nested != nullptr
+                        && run.contains(template_unit.value())
+                        && precedes(regions_.begin(owner->source), regions_.begin(nested->source))
+                        && precedes(regions_.end(nested->source), regions_.begin(declaration.source))) {
+                        pending = template_unit;
+                        return false;
+                    }
+                    // 13.5: design units are analyzed in order; the
+                    // uninstantiated package precedes its instantiation.
+                    error("FSIM-VHDL-INST-001",
+                        "the uninstantiated package '"
+                            + std::string { declaration.package->template_name.text() }
+                            + "' is not analyzed before its instantiation (13.5)",
+                        declaration.package->template_name.source);
+                    return false;
+                }
+            }
+            for (const auto& instance : instances) {
+                // A copy (not a reference): instantiating grows the table.
+                const auto declaration = design_.vhdl_hir.declarations()[instance.position];
+                VhdlPackageInstantiation request;
+                request.template_unit = instance.template_unit;
+                request.template_scope = instance.template_scope;
+                request.target_unit = unit;
+                request.target_parent = declaration.scope;
+                request.name = declaration.name;
+                formal_copy_ = instance.formal;
+                const bool bound = bind_actuals(declaration, instance.template_scope, request);
+                formal_copy_ = false;
+                if (!bound) {
+                    return false;
+                }
+                std::string message;
+                auto copy = instantiate_vhdl_package(design_, request, message);
+                if (!copy) {
+                    error("FSIM-VHDL-INST-002",
+                        "package instantiation '" + declaration.name + "': " + message,
+                        declaration.source);
+                    return false;
+                }
+                auto& instance_record
+                    = design_.mutable_vhdl().mutable_declarations()[instance.position];
+                instance_record.nested_scope = copy->scope;
+                design_.mutable_vhdl().note_structure_changed();
+                instance_members_->emplace(instance.id.value(), std::move(*copy));
+                // A later instantiation of the unit may name this instance
+                // (12.3: it is visible from the end of its declaration and
+                // denotes the copy): it is made over regions that hold it.
+                // A formal copy may keep formal packages whose own formal
+                // copies are made in the next round.
+                if (instance.formal || later_instances) {
+                    more = true;
+                    return !failed_;
+                }
+            }
+        }
+        return !failed_;
+    }
+
+    /// The copy of the uninstantiated package's body (4.9: the generic-mapped
+    /// package has a body when the uninstantiated package has one) under the
+    /// package copy `copy`, where the body is in the design
+    /// (instantiate_vhdl_package_bodies, at elaboration: 13.5). `made` gets
+    /// the body copy's declarations.
+    [[nodiscard]] bool copy_template_body(const UnitId body_unit, const ScopeId body_scope,
+        const VhdlPackageInstantiation& request, VhdlInstantiationResult& copy_result,
+        const std::string& instance_name, const SourceSpanId instance_source,
+        const std::unordered_set<std::uint32_t>& done,
+        std::vector<DeclarationId>* made = nullptr)
+    {
+        auto* const copy = &copy_result;
+        std::string message;
+        const auto unit_scope = regions_.unit_scope(body_unit);
+        const auto* const record = unit_scope ? regions_.unit_of(*unit_scope) : nullptr;
+        if (record == nullptr || !(record->analyzed || done.contains(body_unit.value()))) {
+            return true;
+        }
+        VhdlPackageInstantiation body_request = request;
+        body_request.template_unit = body_unit;
+        body_request.template_scope = body_scope;
+        body_request.target_parent = copy->scope;
+        body_request.target_scope.reset();
+        body_request.declaration_copies = &copy->origin;
+        body_request.type_copies = &copy->types;
+        body_request.value_copies = &copy->values;
+        auto body_copy = instantiate_vhdl_package(design_, body_request, message);
+        if (!body_copy) {
+            error("FSIM-VHDL-INST-002",
+                "package instantiation '" + instance_name + "' (body): " + message,
+                instance_source);
+            return false;
+        }
+        // Each subprogram of the declaration copy is completed by the
+        // conforming subprogram body of the body copy (4.10: same
+        // designator, profiles of the same types), each deferred constant by
+        // its full declaration (4.8).
+        pair_bodies(copy->origin, body_copy->declarations);
+        auto& table = design_.mutable_vhdl().mutable_declarations();
+        for (const auto& [template_id, copy_id] : copy->origin) {
+            const auto* const original = design_.vhdl_hir.find_declaration(
+                DeclarationId::from_index(template_id));
+            if (original == nullptr || !original->completion) {
+                continue;
+            }
+            const auto completed = body_copy->origin.find(original->completion->value());
+            if (completed == body_copy->origin.end()) {
+                continue;
+            }
+            const auto* const found
+                = design_.vhdl_hir.find_declaration(DeclarationId::from_index(copy_id));
+            if (found == nullptr) {
+                continue;
+            }
+            auto& completed_copy = table[static_cast<std::size_t>(
+                found - design_.vhdl_hir.declarations().data())];
+            completed_copy.completion = DeclarationId::from_index(completed->second);
+            completed_copy.completion_source = original->completion_source;
+        }
+        if (made != nullptr) {
+            *made = body_copy->declarations;
+        }
+        design_.mutable_vhdl().note_structure_changed();
+        return true;
+    }
+
+    /// instantiate_vhdl_package_bodies: every package instantiation of the
+    /// design, then those inside the body copies it makes.
+    [[nodiscard]] bool copy_instance_bodies()
+    {
+        const bool completed = complete_local_packages();
+        std::unordered_map<std::uint32_t, VhdlInstantiationResult> no_members;
+        instance_members_ = &no_members;
+        struct Work {
+            // A local instantiation (invalid for a design-unit one).
+            DeclarationId declaration;
+            UnitId unit;
+        };
+        std::vector<Work> work;
+        for (const auto& unit : design_.vhdl_hir.units()) {
+            if (!unit.id.valid()) {
+                continue;
+            }
+            if (unit.package_instance) {
+                work.push_back({ { }, unit.id });
+            }
+            const auto* const items = design_.vhdl_unit_items(unit.id);
+            if (items == nullptr) {
+                continue;
+            }
+            for (const auto position : items->declarations) {
+                const auto& declaration = design_.vhdl_hir.declarations()[position];
+                // An instantiation inside an uninstantiated package or its
+                // body is part of the template: it gets its body where the
+                // template body is copied (below), never as written.
+                if (declaration.form == vhdl::DeclarationForm::package_instance
+                    && declaration.package && declaration.nested_scope
+                    && !in_uninstantiated_package(declaration.scope)) {
+                    work.push_back({ declaration.id, unit.id });
+                }
+            }
+        }
+        const std::unordered_set<std::uint32_t> done;
+        // A body copy changes the tables even when it declares nothing (an
+        // empty template body still gets its region and completions, 4.8).
+        const bool copied = !work.empty();
+        for (std::size_t next { }; next < work.size(); ++next) {
+            const auto item = work[next];
+            std::vector<DeclarationId> made;
+            if (!copy_instance_body(item.declaration, item.unit, done, made)) {
+                return false;
+            }
+            for (const auto id : made) {
+                const auto* const declaration = design_.vhdl_hir.find_declaration(id);
+                if (declaration != nullptr
+                    && declaration->form == vhdl::DeclarationForm::package_instance
+                    && declaration->package && declaration->nested_scope) {
+                    work.push_back({ id, item.unit });
+                }
+            }
+        }
+        // The bodies of subprogram instances (4.4) whose template body is
+        // in a package body: declared in a unit, or in a package copy made
+        // above (its declaration or body region).
+        bool subprogram_copied { };
+        {
+            std::unordered_set<std::uint32_t> seen;
+            std::vector<std::pair<DeclarationId, UnitId>> instances;
+            const auto consider = [&](const DeclarationId id, const UnitId unit) {
+                const auto* const declaration = design_.vhdl_hir.find_declaration(id);
+                if (declaration != nullptr
+                    && (declaration->form == vhdl::DeclarationForm::generic_function_instance
+                        || declaration->form
+                            == vhdl::DeclarationForm::generic_procedure_instance)
+                    && declaration->nested_scope && !in_uninstantiated_package(declaration->scope)
+                    && seen.insert(id.value()).second) {
+                    instances.emplace_back(id, unit);
+                }
+            };
+            for (const auto& unit : design_.vhdl_hir.units()) {
+                if (!unit.id.valid()) {
+                    continue;
+                }
+                if (const auto* const items = design_.vhdl_unit_items(unit.id)) {
+                    for (const auto position : items->declarations) {
+                        consider(design_.vhdl_hir.declarations()[position].id, unit.id);
+                    }
+                }
+            }
+            for (const auto& [id, unit] : instances) {
+                bool made { };
+                if (!copy_subprogram_body(id, unit, made)) {
+                    return false;
+                }
+                subprogram_copied = subprogram_copied || made;
+            }
+        }
+        // The lookup sections built while copying index the tables before
+        // the copies (validate_compiled_design requires current sections).
+        if (completed || copied || subprogram_copied) {
+            design_.refresh_lookup_indexes();
+        }
+        return !failed_;
     }
 
 private:
+    /// 4.8: the subprogram declarations and deferred constants of each
+    /// package declaration that is a declarative item (4.7) are completed by
+    /// the subprogram bodies and full constant declarations of its package
+    /// body. Made where the design holds both (at elaboration, like a
+    /// package unit and its body: 13.5). Whether any completion was set.
+    [[nodiscard]] bool complete_local_packages()
+    {
+        bool completed { };
+        for (const auto& [package_id, body_id] : regions_.local_package_bodies()) {
+            const auto* const package
+                = design_.vhdl_hir.find_declaration(DeclarationId::from_index(package_id));
+            const auto* const body = design_.vhdl_hir.find_declaration(body_id);
+            if (package == nullptr || body == nullptr || !package->nested_scope
+                || !body->nested_scope) {
+                continue;
+            }
+            const auto package_scope = *package->nested_scope;
+            const auto body_scope = *body->nested_scope;
+            // Copies: the children lists are read while the table changes.
+            const auto declarations = package->children;
+            const auto bodies = body->children;
+            complete_subprograms(declarations, bodies,
+                [&](const vhdl::Declaration& declaration, const vhdl::Declaration& candidate) {
+                    return declaration.scope == package_scope && candidate.scope == body_scope;
+                });
+            // Deferred constants: the full declaration of the same designator
+            // in the body (4.8).
+            std::unordered_map<std::uint32_t, DeclarationId> full;
+            for (const auto id : bodies) {
+                const auto* const candidate = design_.vhdl_hir.find_declaration(id);
+                if (candidate != nullptr && candidate->form == vhdl::DeclarationForm::constant
+                    && !candidate->deferred && candidate->scope == body_scope) {
+                    full.try_emplace(support::vhdl_symbol(candidate->name).index(), id);
+                }
+            }
+            auto& table = design_.mutable_vhdl().mutable_declarations();
+            for (const auto id : declarations) {
+                const auto* const deferred = design_.vhdl_hir.find_declaration(id);
+                if (deferred == nullptr || deferred->form != vhdl::DeclarationForm::constant
+                    || !deferred->deferred || deferred->completion
+                    || deferred->scope != package_scope) {
+                    continue;
+                }
+                const auto found = full.find(support::vhdl_symbol(deferred->name).index());
+                if (found == full.end()) {
+                    continue;
+                }
+                const auto* const target = design_.vhdl_hir.find_declaration(found->second);
+                auto& record = table[static_cast<std::size_t>(
+                    deferred - design_.vhdl_hir.declarations().data())];
+                record.completion = found->second;
+                record.completion_source = target->source;
+            }
+            completed = true;
+        }
+        if (completed) {
+            design_.mutable_vhdl().note_structure_changed();
+        }
+        return completed;
+    }
+
+    /// Whether `scope` lies in an uninstantiated package (a package unit
+    /// with a generic clause, 4.7) or its body (12.1 d).
+    [[nodiscard]] bool in_uninstantiated_package(const ScopeId scope)
+    {
+        std::optional<ScopeId> current = scope;
+        while (current) {
+            const auto* const region = regions_.find(*current);
+            if (region == nullptr) {
+                return false;
+            }
+            if (generic_package_unit(region->unit)
+                || regions_.generic_local_package(*current)) {
+                return true;
+            }
+            current = region->enclosing;
+        }
+        return false;
+    }
+
+    [[nodiscard]] bool generic_package_unit(const UnitId unit)
+    {
+        if (const auto found = generic_units_.find(unit.value()); found != generic_units_.end()) {
+            return found->second;
+        }
+        bool generic { };
+        const auto view = design_.find_unit(unit);
+        const auto* const items = design_.vhdl_unit_items(unit);
+        if (view && view->vhdl != nullptr && view->vhdl->kind == vhdl::UnitKind::package
+            && items != nullptr) {
+            using Form = vhdl::DeclarationForm;
+            generic = std::ranges::any_of(items->declarations, [&](const std::uint32_t position) {
+                const auto& declaration = design_.vhdl_hir.declarations()[position];
+                return declaration.scope == view->vhdl->scope
+                    && (declaration.form == Form::generic_constant
+                        || declaration.form == Form::generic_type
+                        || declaration.form == Form::generic_function
+                        || declaration.form == Form::generic_procedure
+                        || declaration.form == Form::generic_package);
+            });
+        }
+        generic_units_.emplace(unit.value(), generic);
+        return generic;
+    }
+
+    /// The copy maps (VhdlInstantiationResult) of the copy region rooted at
+    /// `root` (4.9: a generic-mapped package or subprogram), from the
+    /// design's copy index: template record (any of an origin chain) ->
+    /// copy, for declarations, TypeDefinitions and values. A snapshot: the
+    /// copies being made change the design (and the index) while it is used.
+    [[nodiscard]] VhdlInstantiationResult copy_members(const ScopeId root) const
+    {
+        VhdlInstantiationResult result;
+        result.scope = root;
+        const auto declarations = design_.vhdl_copy_declarations(root);
+        result.declarations.assign(declarations.begin(), declarations.end());
+        if (const auto* const maps = design_.vhdl_copy_maps(root)) {
+            result.origin = maps->declarations;
+            result.types = maps->types;
+            result.values = maps->values;
+        }
+        return result;
+    }
+
+    /// The uninstantiated subprogram that the subprogram instantiation
+    /// `instance` names (4.4): the generic subprogram of the instance's kind
+    /// that its uninstantiated subprogram name denotes. A template declared
+    /// in a package and its body in the package body are one template (4.10):
+    /// the declaration is taken. Reports and returns nullptr when the name
+    /// denotes none or several.
+    [[nodiscard]] const vhdl::Declaration* subprogram_template(const vhdl::Declaration& instance)
+    {
+        const auto wanted = instance.form == vhdl::DeclarationForm::generic_function_instance
+            ? vhdl::DeclarationForm::generic_function_template
+            : vhdl::DeclarationForm::generic_procedure_template;
+        const auto& name = instance.package->template_name;
+        std::vector<const vhdl::Declaration*> found;
+        const auto consider = [&](const DeclarationId id) {
+            const auto* const candidate = design_.vhdl_hir.find_declaration(id);
+            if (candidate != nullptr && candidate->form == wanted && candidate->nested_scope
+                && std::ranges::find(found, candidate) == found.end()) {
+                found.push_back(candidate);
+            }
+        };
+        if (name.selected) {
+            consider(*name.selected);
+        }
+        for (const auto id : name.overloads) {
+            consider(id);
+        }
+        const auto body_of = [&](const vhdl::Declaration& body, const vhdl::Declaration& declaration) {
+            const auto* const declaration_unit = regions_.unit_of(declaration.scope);
+            const auto* const body_unit = regions_.unit_of(body.scope);
+            const auto package_body = declaration_unit != nullptr
+                ? regions_.package_body(declaration_unit->id)
+                : std::nullopt;
+            return body_unit != nullptr && package_body && *package_body == body_unit->id
+                && support::vhdl_symbol(body.name) == support::vhdl_symbol(declaration.name);
+        };
+        std::erase_if(found, [&](const vhdl::Declaration* candidate) {
+            return std::ranges::any_of(found, [&](const vhdl::Declaration* other) {
+                return other != candidate && body_of(*candidate, *other);
+            });
+        });
+        if (found.size() == 1U) {
+            return found.front();
+        }
+        error(found.empty() ? "FSIM-VHDL-NAME-001" : "FSIM-VHDL-NAME-002",
+            "'" + std::string { name.text() }
+                + (found.empty() ? "' does not denote an uninstantiated subprogram (4.4)"
+                                 : "' denotes more than one uninstantiated subprogram (4.4)"),
+            name.source);
+        return nullptr;
+    }
+
+    /// The template body in package body `body_unit` of the template
+    /// declaration `declaration` (4.10): the generic subprogram of the same
+    /// kind and designator declared in the package body's region whose
+    /// generic clause has formals of the same kinds in order and whose
+    /// subprogram has as many formals; nullptr for none or several.
+    [[nodiscard]] const vhdl::Declaration* template_body(const vhdl::Declaration& declaration,
+        const UnitId body_unit) const
+    {
+        const auto body_scope = regions_.unit_scope(body_unit);
+        const auto* const items = design_.vhdl_unit_items(body_unit);
+        if (!body_scope || items == nullptr || declaration.children.empty()) {
+            return nullptr;
+        }
+        const auto shape = [&](const vhdl::Declaration& candidate) {
+            std::vector<vhdl::DeclarationForm> forms;
+            std::size_t formals { };
+            for (const auto child : candidate.children) {
+                const auto* const record = design_.vhdl_hir.find_declaration(child);
+                if (record == nullptr) {
+                    continue;
+                }
+                if (record->callable) {
+                    formals = record->callable->formals.size();
+                } else {
+                    forms.push_back(record->form);
+                }
+            }
+            return std::pair { forms, formals };
+        };
+        const auto wanted = shape(declaration);
+        const vhdl::Declaration* found = nullptr;
+        for (const auto position : items->declarations) {
+            const auto& candidate = design_.vhdl_hir.declarations()[position];
+            if (candidate.scope != *body_scope || candidate.form != declaration.form
+                || !candidate.nested_scope
+                || support::vhdl_symbol(candidate.name) != support::vhdl_symbol(declaration.name)
+                || shape(candidate) != wanted) {
+                continue;
+            }
+            if (found != nullptr) {
+                return nullptr;
+            }
+            found = &candidate;
+        }
+        return found;
+    }
+
+    /// The body copy of subprogram instance `id` of `unit` (4.4) when its
+    /// copied subprogram has no body and its template's body is in the
+    /// package body of the template's package; `made` tells whether one was
+    /// copied.
+    [[nodiscard]] bool copy_subprogram_body(const DeclarationId id, const UnitId unit, bool& made)
+    {
+        made = false;
+        const auto* const instance = design_.vhdl_hir.find_declaration(id);
+        if (instance == nullptr || !instance->package || !instance->nested_scope) {
+            return true;
+        }
+        const auto root = *instance->nested_scope;
+        const auto* const subprogram = vhdl_instance_subprogram(design_, *instance);
+        if (subprogram == nullptr || subprogram->callable->defined || subprogram->completion
+            || !subprogram->instance_origin) {
+            return true;
+        }
+        const auto owner = design_.declaration_owner(*subprogram->instance_origin);
+        const auto* const template_declaration
+            = owner ? design_.vhdl_hir.find_declaration(*owner) : nullptr;
+        if (template_declaration == nullptr || !template_declaration->nested_scope) {
+            return true;
+        }
+        const auto* const template_unit = regions_.unit_of(template_declaration->scope);
+        const auto body_unit
+            = template_unit != nullptr ? regions_.package_body(template_unit->id) : std::nullopt;
+        if (!body_unit) {
+            return true;
+        }
+        const auto* const body = template_body(*template_declaration, *body_unit);
+        if (body == nullptr) {
+            return true;
+        }
+        const auto body_scope = *body->nested_scope;
+        VhdlPackageInstantiation request;
+        request.template_unit = *body_unit;
+        request.template_scope = body_scope;
+        request.target_unit = unit;
+        request.target_parent = root;
+        request.name = instance->name;
+        // `instance` points into the declaration table, which grows.
+        const vhdl::Declaration bound_instance = *instance;
+        auto existing = copy_members(root);
+        request.declaration_copies = &existing.origin;
+        request.type_copies = &existing.types;
+        request.value_copies = &existing.values;
+        bound_copy_ = &existing;
+        const bool bound = bind_actuals(bound_instance, body_scope, request);
+        bound_copy_ = nullptr;
+        if (!bound) {
+            return false;
+        }
+        std::string message;
+        auto body_copy = instantiate_vhdl_package(design_, request, message);
+        if (!body_copy) {
+            error("FSIM-VHDL-INST-002",
+                "subprogram instantiation '" + bound_instance.name + "' (body): " + message,
+                bound_instance.source);
+            return false;
+        }
+        pair_bodies(existing.origin, body_copy->declarations);
+        design_.mutable_vhdl().note_structure_changed();
+        made = true;
+        return true;
+    }
+
+    /// The body copy of one instantiation (copy_instance_bodies).
+    [[nodiscard]] bool copy_instance_body(const DeclarationId local, const UnitId unit,
+        const std::unordered_set<std::uint32_t>& done, std::vector<DeclarationId>& made)
+    {
+        const auto view = design_.find_unit(unit);
+        const auto* const unit_record = view ? view->vhdl : nullptr;
+        if (unit_record == nullptr) {
+            return true;
+        }
+        vhdl::Declaration synthesized;
+        const vhdl::Declaration* instance = nullptr;
+        if (local.valid()) {
+            instance = design_.vhdl_hir.find_declaration(local);
+        } else if (unit_record->package_instance) {
+            synthesized.form = vhdl::DeclarationForm::package_instance;
+            synthesized.package = *unit_record->package_instance;
+            synthesized.scope = unit_record->scope;
+            synthesized.source = unit_record->source;
+            synthesized.name = unit_record->name;
+            instance = &synthesized;
+        }
+        if (instance == nullptr || !instance->package) {
+            return true;
+        }
+        // A copied instantiation names its template as the template
+        // declaration does (4.9).
+        const auto* const origin = instance->instance_origin
+            ? design_.vhdl_hir.find_declaration(*instance->instance_origin)
+            : nullptr;
+        const auto template_region = lookup_.template_region(
+            lookup_.instance_template(origin != nullptr ? *origin : *instance));
+        if (!template_region) {
+            return true;
+        }
+        // The template's body: the secondary unit of a primary package, or
+        // the package body declared with a package declaration that is a
+        // declarative item (4.8).
+        std::optional<std::pair<UnitId, ScopeId>> body;
+        if (template_region->declaration) {
+            const auto local_body = regions_.local_package_body(*template_region->declaration);
+            const auto* const body_declaration
+                = local_body ? design_.vhdl_hir.find_declaration(*local_body) : nullptr;
+            const auto& scopes = design_.semantics.scopes();
+            if (body_declaration != nullptr && body_declaration->nested_scope
+                && body_declaration->nested_scope->value() < scopes.size()) {
+                body.emplace(scopes[body_declaration->nested_scope->value()].unit,
+                    *body_declaration->nested_scope);
+            }
+        } else if (const auto body_unit = regions_.package_body(template_region->unit)) {
+            if (const auto body_scope = regions_.unit_scope(*body_unit)) {
+                body.emplace(*body_unit, *body_scope);
+            }
+        }
+        if (!body) {
+            return true;
+        }
+        const auto template_scope = std::optional { template_region->scope };
+        const auto region = local.valid() ? instance->nested_scope : std::optional { unit_record->scope };
+        if (!region) {
+            return true;
+        }
+        VhdlPackageInstantiation request;
+        request.template_unit = template_region->unit;
+        request.template_scope = *template_scope;
+        request.target_unit = unit;
+        if (local.valid()) {
+            request.target_parent = instance->scope;
+        } else {
+            request.target_scope = unit_record->scope;
+        }
+        request.name = instance->name;
+        const auto name = instance->name;
+        const auto source = instance->source;
+        // `instance` may point into the declaration table, which grows.
+        const vhdl::Declaration bound_instance = *instance;
+        auto existing = copy_members(*region);
+        bound_copy_ = &existing;
+        const bool bound = bind_actuals(bound_instance, *template_scope, request);
+        bound_copy_ = nullptr;
+        if (!bound) {
+            return false;
+        }
+        return copy_template_body(body->first, body->second, request, existing, name, source,
+            done, &made);
+    }
+
+public:
+
+    /// A design-unit package instantiation `package X is new G generic map
+    /// (...)` (4.9): the unit, analyzed (its context clause, uninstantiated
+    /// package name and generic map actuals resolved in its own context,
+    /// 6.5.7.2), receives the generic-mapped copy of G's region in its own
+    /// unit scope, as a package declaration's region, then the copy of G's
+    /// body.
+    [[nodiscard]] bool instantiate_unit(const UnitId unit,
+        const std::unordered_set<std::uint32_t>& done)
+    {
+        const auto unit_scope = regions_.unit_scope(unit);
+        const auto* const record = unit_scope ? regions_.unit_of(*unit_scope) : nullptr;
+        if (record == nullptr || !record->package_instance) {
+            return true;
+        }
+        vhdl::Declaration instance;
+        instance.form = vhdl::DeclarationForm::package_instance;
+        instance.package = *record->package_instance;
+        instance.scope = *unit_scope;
+        instance.source = record->source;
+        instance.name = record->name;
+        const auto template_region
+            = lookup_.template_region(lookup_.instance_template(instance));
+        if (!template_region) {
+            error("FSIM-VHDL-NAME-001",
+                "'" + std::string { instance.package->template_name.text() }
+                    + "' does not denote an uninstantiated package",
+                instance.package->template_name.source);
+            return false;
+        }
+        const auto template_scope = std::optional { template_region->scope };
+        const auto template_unit_scope = regions_.unit_scope(template_region->unit);
+        const auto* const template_record
+            = template_unit_scope ? regions_.unit_of(*template_unit_scope) : nullptr;
+        if (template_record == nullptr
+            || !(template_record->analyzed || done.contains(template_region->unit.value()))) {
+            // 13.5: design units are analyzed in order; the uninstantiated
+            // package precedes its instantiation.
+            error("FSIM-VHDL-INST-001",
+                "the uninstantiated package '"
+                    + std::string { instance.package->template_name.text() }
+                    + "' is not analyzed before its instantiation (13.5)",
+                instance.package->template_name.source);
+            return false;
+        }
+        VhdlPackageInstantiation request;
+        request.template_unit = template_region->unit;
+        request.template_scope = *template_scope;
+        request.target_unit = unit;
+        request.target_scope = *unit_scope;
+        request.name = record->name;
+        const auto name = record->name;
+        const auto source = record->source;
+        if (!bind_actuals(instance, *template_scope, request)) {
+            return false;
+        }
+        std::string message;
+        auto copy = instantiate_vhdl_package(design_, request, message);
+        if (!copy) {
+            error("FSIM-VHDL-INST-002", "package instantiation '" + name + "': " + message,
+                source);
+            return false;
+        }
+        design_.mutable_vhdl().note_structure_changed();
+        return !failed_;
+    }
+
+private:
+    /// The copy maps of the copy region rooted at `root` (a local or
+    /// design-unit package instance, 4.9; copy_members), kept for the
+    /// analysis (VhdlGenericActual::package_copy points at them); none for
+    /// a region without copies.
+    [[nodiscard]] const VhdlInstantiationResult* region_copy(const ScopeId root)
+    {
+        const auto key = root.value();
+        if (const auto found = region_copies_.find(key); found != region_copies_.end()) {
+            return &found->second;
+        }
+        auto copy = copy_members(root);
+        if (copy.origin.empty()) {
+            return nullptr;
+        }
+        return &region_copies_.emplace(key, std::move(copy)).first->second;
+    }
+
+    /// Sets the completion of each subprogram declaration copy (values of
+    /// `copies`) to the subprogram body among `bodies` that conforms to it
+    /// (4.10): the same designator symbol, function or procedure, and
+    /// formals and result of the same types in order.
+    void pair_bodies(const std::unordered_map<std::uint32_t, std::uint32_t>& copies,
+        const std::vector<DeclarationId>& bodies)
+    {
+        std::vector<DeclarationId> declarations;
+        declarations.reserve(copies.size());
+        for (const auto& [template_id, copy_id] : copies) {
+            (void)template_id;
+            declarations.push_back(DeclarationId::from_index(copy_id));
+        }
+        // A body of the package body region that corresponds to the
+        // declaration's own region (4.7: the body's region is an extension
+        // of the declaration's; nested instance regions have their own
+        // bodies).
+        const auto& scopes = design_.semantics.scopes();
+        complete_subprograms(declarations, bodies,
+            [&](const vhdl::Declaration& declaration, const vhdl::Declaration& body) {
+                return body.scope.valid() && body.scope.value() < scopes.size()
+                    && scopes[body.scope.value()].parent == std::optional { declaration.scope };
+            });
+    }
+
+    /// 4.8, 4.10: each subprogram declaration of `declarations` without a
+    /// body is completed by the conforming subprogram body of `bodies` (same
+    /// designator and kind, profiles of the same types) in the region
+    /// `in_body_region` accepts.
+    template <typename BodyRegion>
+    void complete_subprograms(const std::vector<DeclarationId>& declarations,
+        const std::vector<DeclarationId>& bodies, const BodyRegion& in_body_region)
+    {
+        const Types types { design_ };
+        const auto symbol_of = [](const vhdl::Declaration& declaration) {
+            return support::vhdl_symbol(declaration.name);
+        };
+        const auto profile = [&](const vhdl::Declaration& declaration) {
+            std::vector<vhdl::TypeIdentity> result;
+            for (const auto formal : declaration.callable->formals) {
+                const auto* const record = design_.vhdl_hir.find_declaration(formal);
+                result.push_back(record == nullptr ? vhdl::TypeIdentity { }
+                                                   : types.of_object(*record));
+            }
+            if (declaration.callable->return_type) {
+                result.push_back(types.of_subtype(*declaration.callable->return_type));
+            }
+            return result;
+        };
+        std::unordered_map<std::uint32_t, std::vector<const vhdl::Declaration*>> by_symbol;
+        for (const auto id : bodies) {
+            const auto* const body = design_.vhdl_hir.find_declaration(id);
+            if (body != nullptr && body->callable && body->callable->defined) {
+                by_symbol[symbol_of(*body).index()].push_back(body);
+            }
+        }
+        std::vector<std::pair<DeclarationId, DeclarationId>> completions;
+        for (const auto declaration_id : declarations) {
+            const auto* const declaration = design_.vhdl_hir.find_declaration(declaration_id);
+            if (declaration == nullptr || !declaration->callable
+                || declaration->callable->defined || declaration->completion) {
+                continue;
+            }
+            const auto found = by_symbol.find(symbol_of(*declaration).index());
+            if (found == by_symbol.end()) {
+                continue;
+            }
+            const auto wanted = profile(*declaration);
+            for (const auto* const body : found->second) {
+                if (body->callable->function == declaration->callable->function
+                    && in_body_region(*declaration, *body)
+                    && profile(*body) == wanted) {
+                    completions.emplace_back(declaration->id, body->id);
+                    break;
+                }
+            }
+        }
+        auto& table = design_.mutable_vhdl().mutable_declarations();
+        for (const auto& [declaration, body] : completions) {
+            const auto* const found = design_.vhdl_hir.find_declaration(declaration);
+            if (found == nullptr) {
+                continue;
+            }
+            table[static_cast<std::size_t>(found - design_.vhdl_hir.declarations().data())]
+                .completion = body;
+        }
+    }
+
+    /// 6.5.7.2: the actual of each formal generic of the template whose
+    /// region is `template_scope`, from the instantiation's generic map
+    /// (named formals by their designator's symbol among the formals,
+    /// positional ones by position), else the formal's default.
+    /// The subtype an actual `O'SUBTYPE` denotes (16.2.2: the subtype of
+    /// the object O that the analyzed prefix name selects); none for any
+    /// other actual.
+    [[nodiscard]] std::optional<vhdl::SubtypeIndication> subtype_attribute_actual(
+        const ExpressionId id) const
+    {
+        const auto* const expression = design_.vhdl_hir.find_expression(id);
+        if (expression == nullptr || expression->operands.size() != 1U
+            || !expression->text.starts_with('\'')
+            || predefined_attribute(support::vhdl_symbol(std::string_view { expression->text }.substr(1U)),
+                   edition_of(regions_, expression->scope))
+                != vhdl::PredefinedAttribute::subtype) {
+            return std::nullopt;
+        }
+        const auto* const prefix = design_.vhdl_hir.find_expression(expression->operands.front());
+        const auto* const object = prefix != nullptr && prefix->referenced_name
+                && prefix->referenced_name->selected
+            ? design_.vhdl_hir.find_declaration(*prefix->referenced_name->selected)
+            : nullptr;
+        if (object == nullptr || !vhdl::is_value_object_form(object->form) || !object->subtype) {
+            return std::nullopt;
+        }
+        return *object->subtype;
+    }
+
+    [[nodiscard]] bool bind_actuals(const vhdl::Declaration& instance,
+        const ScopeId template_scope, VhdlPackageInstantiation& request)
+    {
+        std::vector<const vhdl::Declaration*> formals;
+        const auto* const unit = regions_.unit_of(template_scope);
+        const auto* const items = unit == nullptr ? nullptr : design_.vhdl_unit_items(unit->id);
+        if (items == nullptr) {
+            return false;
+        }
+        for (const auto position : items->declarations) {
+            const auto& declaration = design_.vhdl_hir.declarations()[position];
+            if (declaration.scope != template_scope) {
+                continue;
+            }
+            switch (declaration.form) {
+            case vhdl::DeclarationForm::generic_constant:
+            case vhdl::DeclarationForm::generic_type:
+            case vhdl::DeclarationForm::generic_function:
+            case vhdl::DeclarationForm::generic_procedure:
+            case vhdl::DeclarationForm::generic_package:
+                formals.push_back(&declaration);
+                break;
+            default:
+                break;
+            }
+        }
+        const GenericMapSite site { instance.package->generic_map, instance.name,
+            instance.scope, instance.source, true, true };
+        return bind_generic_map(site, formals, request.actuals, nullptr);
+    }
+
+    /// A generic map and the place it is written (6.5.7.2): a package or
+    /// subprogram instantiation's (errors reported here, generic package
+    /// actuals bound), or a component, entity or block instantiation's
+    /// (errors left to the elaboration of the instance, generic packages
+    /// bound by the interface-package substitution).
+    struct GenericMapSite {
+        std::span<const vhdl::Association> map;
+        std::string_view name;
+        ScopeId scope;
+        SourceSpanId source;
+        bool report { };
+        bool packages { };
+    };
+
+    /// The actuals of `formals` (a generic clause, in order) that the
+    /// generic map of `site` associates (6.5.7.1-6.5.7.2), one per formal in
+    /// `actuals`; `bound`, when given, receives each formal's association
+    /// position in the map (none for an unassociated formal). One binder
+    /// for 4.9 package copies, 4.4 subprogram copies and the generic maps of
+    /// component and entity instantiations (gate BD2 K4 C4b).
+    [[nodiscard]] bool bind_generic_map(const GenericMapSite& site,
+        const std::span<const vhdl::Declaration* const> formals,
+        std::vector<VhdlGenericActual>& actuals,
+        std::vector<std::optional<std::size_t>>* const bound_positions)
+    {
+        std::vector<const vhdl::Association*> bound(formals.size(), nullptr);
+        if (bound_positions != nullptr) {
+            bound_positions->assign(formals.size(), std::nullopt);
+        }
+        std::size_t positional { };
+        for (std::size_t position { }; position < site.map.size(); ++position) {
+            const auto& association = site.map[position];
+            std::optional<std::size_t> index;
+            if (association.formal) {
+                // A formal designator denotes the formal generic declared with
+                // that designator (6.5.7.1): compared by interned symbol; an
+                // operator symbol designates the operator (`"+" => f`, 4.5.2).
+                const auto unquoted = [](std::string_view text) {
+                    return text.size() >= 2U && text.front() == '"' && text.back() == '"'
+                        ? text.substr(1U, text.size() - 2U)
+                        : text;
+                };
+                const auto designator = support::vhdl_symbol(unquoted(association.formal->text()));
+                for (std::size_t i { }; i < formals.size(); ++i) {
+                    if (support::vhdl_symbol(unquoted(formals[i]->name)) == designator) {
+                        index = i;
+                        break;
+                    }
+                }
+            } else if (positional < formals.size()) {
+                index = positional++;
+            }
+            if (!index || bound[*index] != nullptr) {
+                if (site.report) {
+                    error("FSIM-VHDL-INST-003",
+                        "the generic map of '" + std::string { site.name }
+                            + "' associates no formal generic or one formal twice (6.5.7.2)",
+                        association.source);
+                }
+                return false;
+            }
+            bound[*index] = &association;
+            if (bound_positions != nullptr) {
+                (*bound_positions)[*index] = position;
+            }
+        }
+        // The instantiating unit's edition (canonical types, owner 11-23).
+        const auto* const site_unit = regions_.unit_of(site.scope);
+        const Types types { design_,
+            site_unit == nullptr ? std::string { } : site_unit->standard };
+        // By a formal generic type's TypeDefinition id value: its actual's
+        // type (the profile of a later formal subprogram is read with it).
+        std::unordered_map<std::uint32_t, vhdl::TypeIdentity> substitution;
+        // The same by the formal generic type's declaration id value.
+        std::unordered_map<std::uint32_t, vhdl::TypeIdentity> substitution_by_declaration;
+        for (std::size_t i { }; i < formals.size(); ++i) {
+            const auto& formal = *formals[i];
+            const auto* const association = bound[i];
+            VhdlGenericActual actual;
+            actual.formal = formal.id;
+            const bool box = association == nullptr
+                || association->kind == vhdl::AssociationKind::default_box;
+            // A formal copy (6.5.5): an open formal stays a formal.
+            if (formal_copy_ && box) {
+                actual.keep_formal = true;
+                actuals.push_back(std::move(actual));
+                continue;
+            }
+            switch (formal.form) {
+            case vhdl::DeclarationForm::generic_constant:
+                if (!box && association->expression) {
+                    actual.value = association->expression;
+                }
+                break;
+            case vhdl::DeclarationForm::generic_type:
+                if (!box && association->type) {
+                    actual.type = association->type;
+                } else if (const auto object_subtype = !box && association->expression
+                        ? subtype_attribute_actual(*association->expression)
+                        : std::nullopt) {
+                    // `x'subtype` (16.2.2): the subtype of the object.
+                    actual.type = *object_subtype;
+                } else if (!box && association->expression) {
+                    // A type mark the parser took for an expression (it
+                    // cannot tell a formal type from a formal constant): the
+                    // subtype it denotes (6.5.7.2, 6.3).
+                    const auto* expression
+                        = design_.vhdl_hir.find_expression(*association->expression);
+                    // `T(7 downto 0)` parsed as a slice of the name T: the
+                    // mark is the prefix, the range its index constraint.
+                    const vhdl::Expression* sliced = nullptr;
+                    if (expression != nullptr && expression->kind == vhdl::ExpressionKind::slice
+                        && expression->operands.size() == 3U) {
+                        sliced = expression;
+                        expression = design_.vhdl_hir.find_expression(expression->operands[0]);
+                    }
+                    if (expression != nullptr && expression->referenced_name
+                        && (expression->kind == vhdl::ExpressionKind::name
+                            || expression->kind == vhdl::ExpressionKind::call
+                            || expression->kind == vhdl::ExpressionKind::index)
+                        && (expression->referenced_name->selected
+                            || expression->referenced_name->standard
+                                != support::StandardDeclaration::none)) {
+                        vhdl::SubtypeIndication subtype;
+                        // `T(7 downto 0)`: an index constraint of the mark
+                        // (5.3.2.2, 6.3).
+                        if (sliced != nullptr) {
+                            slice_constraint(*sliced, subtype);
+                        } else if (expression->kind != vhdl::ExpressionKind::name
+                            && !index_constraints(*expression, subtype)) {
+                            if (site.report) {
+                                error("FSIM-VHDL-INST-002",
+                                    "package instantiation '" + std::string { site.name }
+                                        + "': the actual of formal generic type '" + formal.name
+                                        + "' is not a subtype indication (6.5.7.2)",
+                                    association->source);
+                            }
+                            return false;
+                        }
+                        const auto& mark = *expression->referenced_name;
+                        subtype.written_type_mark = mark;
+                        subtype.type_mark.spelling = std::string { mark.text() };
+                        subtype.type_mark.source = mark.source;
+                        subtype.type_mark.target = vhdl::mark_target(design_.vhdl_hir, mark);
+                        // A mark selecting another instance's copy of a
+                        // formal generic type (`subtype T is <actual>`, no
+                        // type of its own) denotes that actual subtype: the
+                        // copy's indication is the actual (6.3, 6.5.7.2), so
+                        // every route to it gives the same subtype.
+                        while (mark.selected && subtype.constraints.empty()
+                            && subtype.element_constraints.empty()) {
+                            const auto* const copied
+                                = design_.vhdl_hir.find_declaration(*subtype.written_type_mark->selected);
+                            if (copied == nullptr || copied->form != vhdl::DeclarationForm::subtype
+                                || copied->declared_type || !copied->subtype || !copied->instance_origin) {
+                                break;
+                            }
+                            const auto* const origin = design_.vhdl_hir.find_declaration(*copied->instance_origin);
+                            if (origin == nullptr || !vhdl::is_interface_type(origin->form)
+                                || *copied->subtype == subtype) {
+                                break;
+                            }
+                            subtype = *copied->subtype;
+                            if (!subtype.written_type_mark || !subtype.written_type_mark->selected) {
+                                break;
+                            }
+                        }
+                        // The actual is a subtype of the type its mark
+                        // denotes, with that subtype's executable properties
+                        // (domain, width, signedness; 6.3, 6.5.7.2).
+                        if (const auto* const scope = design_.find_scope(expression->scope);
+                            scope != nullptr) {
+                            const CompiledDesignResolver resolver { design_, scope->unit };
+                            if (const auto effective
+                                = resolver.effective_vhdl_subtype(subtype, expression->scope)) {
+                                subtype.domain = effective->domain;
+                                subtype.executable_width = effective->executable_width;
+                                subtype.integer_storage_width = effective->integer_storage_width;
+                                subtype.signed_value = effective->signed_value;
+                                subtype.builtin_type = effective->builtin_type;
+                                subtype.unconstrained = effective->unconstrained;
+                                subtype.provided_type = effective->provided_type;
+                            }
+                        }
+                        actual.type = std::move(subtype);
+                    }
+                }
+                if (actual.type) {
+                    actual.type_identity = types.of_subtype(*actual.type);
+                    if (formal.declared_type) {
+                        substitution.emplace(formal.declared_type->value(), actual.type_identity);
+                    }
+                    substitution_by_declaration.emplace(formal.id.value(), actual.type_identity);
+                    actual.type_operations = type_operations(types, actual.type_identity);
+                    // The anonymous parts denote the actual's parts (6.5.3).
+                    actual.parts = vhdl_generic_type_parts(design_, types, formal,
+                        actual.type_identity);
+                    for (const auto& part : actual.parts) {
+                        const auto* const part_declaration
+                            = design_.vhdl_hir.find_declaration(part.declaration);
+                        if (part_declaration != nullptr && part_declaration->declared_type) {
+                            substitution.emplace(
+                                part_declaration->declared_type->value(), part.identity);
+                        }
+                        substitution_by_declaration.emplace(
+                            part.declaration.value(), part.identity);
+                    }
+                }
+                break;
+            case vhdl::DeclarationForm::generic_function:
+            case vhdl::DeclarationForm::generic_procedure:
+                bind_subprogram(site, formal, box ? nullptr : association, types,
+                    substitution, substitution_by_declaration, actual);
+                break;
+            case vhdl::DeclarationForm::generic_package:
+                if (site.packages && !box && association->expression) {
+                    const auto* const expression
+                        = design_.vhdl_hir.find_expression(*association->expression);
+                    const VhdlInstantiationResult* members = nullptr;
+                    // A body copy made when the design is elaborated: the
+                    // instance's copy declares the formal package denoting
+                    // the actual's region (6.5.5; made when the instance was
+                    // analyzed), no name is resolved again.
+                    const auto* const formal_copy = [&]() -> const vhdl::Declaration* {
+                        if (bound_copy_ == nullptr) {
+                            return nullptr;
+                        }
+                        const auto found = bound_copy_->origin.find(formal.id.value());
+                        return found == bound_copy_->origin.end()
+                            ? nullptr
+                            : design_.vhdl_hir.find_declaration(
+                                  DeclarationId::from_index(found->second));
+                    }();
+                    if (formal_copy != nullptr && formal_copy->nested_scope) {
+                        const auto region = *formal_copy->nested_scope;
+                        actual.package_region = region;
+                        members = region_copy(region);
+                    } else if (expression != nullptr && expression->referenced_name
+                        && expression->referenced_name->selected) {
+                        const auto actual_instance = *expression->referenced_name->selected;
+                        actual.package = actual_instance;
+                        if (const auto found = instance_members_->find(actual_instance.value());
+                            found != instance_members_->end()) {
+                            members = &found->second;
+                        }
+                        if (const auto* const declared
+                            = design_.vhdl_hir.find_declaration(actual_instance);
+                            declared != nullptr && declared->nested_scope) {
+                            actual.package_region = declared->nested_scope;
+                            if (members == nullptr) {
+                                members = region_copy(*declared->nested_scope);
+                            }
+                        }
+                    } else if (expression != nullptr && expression->referenced_name) {
+                        // A design-unit package instantiation (4.9) as the
+                        // actual (`fixed_pkg => IEEE.fixed_pkg`).
+                        const auto denotation = lookup_.denote_name(*expression->referenced_name,
+                            expression->scope, regions_.end(expression->source));
+                        const auto* const unit_record = denotation.kind == Denotation::Kind::unit
+                            ? [&]() -> const vhdl::Unit* {
+                                  const auto scope = regions_.unit_scope(denotation.unit);
+                                  return scope ? regions_.unit_of(*scope) : nullptr;
+                              }()
+                            : nullptr;
+                        if (unit_record != nullptr && unit_record->package_instance) {
+                            members = region_copy(unit_record->scope);
+                            actual.package_region = unit_record->scope;
+                        }
+                    }
+                    if (members != nullptr) {
+                        {
+                            actual.package_copy = members;
+                            // `g.T` for a formal generic type T of the actual's
+                            // template denotes the actual's subtype (6.5.5).
+                            for (const auto& [template_id, copy_id] : members->origin) {
+                                const auto* const original = design_.vhdl_hir.find_declaration(
+                                    DeclarationId::from_index(template_id));
+                                const auto* const copied = design_.vhdl_hir.find_declaration(
+                                    DeclarationId::from_index(copy_id));
+                                if (original == nullptr || copied == nullptr
+                                    || !vhdl::is_interface_type(original->form)
+                                    || !copied->subtype) {
+                                    continue;
+                                }
+                                actual.package_type_subtypes.emplace(
+                                    template_id, &*copied->subtype);
+                                if (original->declared_type) {
+                                    actual.package_type_identities.emplace(
+                                        original->declared_type->value(),
+                                        types.of_subtype(*copied->subtype));
+                                }
+                            }
+                        }
+                    }
+                }
+                break;
+            default:
+                break;
+            }
+            actuals.push_back(std::move(actual));
+        }
+        return true;
+    }
+
+    /// The operator designator of an operator symbol (`"="` / `=`), or
+    /// empty for an identifier.
+    [[nodiscard]] static std::string operator_designator(std::string_view text)
+    {
+        if (text.size() >= 2U && text.front() == '"' && text.back() == '"') {
+            text = text.substr(1U, text.size() - 2U);
+        }
+        if (text.empty() || std::isalpha(static_cast<unsigned char>(text.front())) != 0) {
+            // and/or/... are operator symbols written as words.
+            static constexpr std::string_view words[] { "and", "or", "nand", "nor", "xor",
+                "xnor", "not", "abs", "mod", "rem", "sll", "srl", "sla", "sra", "rol", "ror" };
+            std::string lowered;
+            for (const char c : text) {
+                lowered.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+            }
+            return std::ranges::find(words, lowered) != std::end(words) ? lowered : std::string { };
+        }
+        return std::string { text };
+    }
+
+    /// 6.5.7.2, 6.5.6.2: the actual of formal generic subprogram `formal`:
+    /// the subprogram the association's name denotes, else (box or
+    /// `is <>`) the subprogram visible at the instantiation with the
+    /// formal's designator; either way the one whose parameter and result
+    /// type profile is the formal's after its formal generic types are
+    /// replaced by their actuals (`substitution`). An explicit declaration
+    /// hides an implicit predefined homograph (12.3); a predefined
+    /// operation (STANDARD row, implicit operation of a type) has no
+    /// declaration and is recorded by identity. Leaves `actual` unbound
+    /// when nothing fits (the copy reports INST-002).
+    void bind_subprogram(const GenericMapSite& site, const vhdl::Declaration& formal,
+        const vhdl::Association* association, const Types& types,
+        const std::unordered_map<std::uint32_t, vhdl::TypeIdentity>& substitution,
+        const std::unordered_map<std::uint32_t, vhdl::TypeIdentity>& substitution_by_declaration,
+        VhdlGenericActual& actual)
+    {
+        if (!formal.callable) {
+            return;
+        }
+        const Operations operations { types };
+        auto wanted = operations.of_declaration(formal);
+        // A formal's or the result's subtype whose mark denotes a formal
+        // generic type has the actual's type (6.5.3); the typing gives an
+        // interface type no type of its own.
+        const auto substituted = [&](const std::optional<vhdl::SubtypeIndication>& subtype,
+                                     vhdl::TypeIdentity& type) {
+            if (subtype && subtype->written_type_mark && subtype->written_type_mark->selected) {
+                if (const auto found
+                    = substitution_by_declaration.find(subtype->written_type_mark->selected->value());
+                    found != substitution_by_declaration.end()) {
+                    type = found->second;
+                    return;
+                }
+            }
+            if (type.kind == vhdl::TypeIdentity::Kind::declared && type.declared.valid()) {
+                if (const auto found = substitution.find(type.declared.value());
+                    found != substitution.end()) {
+                    type = found->second;
+                }
+            }
+        };
+        for (std::size_t index { }; index < wanted.parameters.size()
+             && index < formal.callable->formals.size(); ++index) {
+            const auto* const parameter = design_.vhdl_hir.find_declaration(formal.callable->formals[index]);
+            substituted(parameter == nullptr ? std::optional<vhdl::SubtypeIndication> { }
+                                             : parameter->subtype,
+                wanted.parameters[index]);
+        }
+        substituted(formal.callable->return_type, wanted.result);
+        const auto fits = [&](const Profile& profile) {
+            return profile.parameters == wanted.parameters && profile.result == wanted.result;
+        };
+
+        const vhdl::Name* name = nullptr;
+        std::string designator_text;
+        if (association != nullptr && association->expression) {
+            const auto* const expression = design_.vhdl_hir.find_expression(*association->expression);
+            if (expression == nullptr) {
+                return;
+            }
+            if (expression->referenced_name) {
+                name = &*expression->referenced_name;
+                designator_text = operator_designator(name->text());
+            } else if (expression->kind == vhdl::ExpressionKind::string_literal) {
+                designator_text = operator_designator(expression->text);
+                if (designator_text.empty()) {
+                    return;
+                }
+            } else {
+                return;
+            }
+        } else if (formal.callable->default_box) {
+            designator_text = operator_designator(formal.name);
+        } else if (formal.callable->default_callable) {
+            name = &*formal.callable->default_callable;
+            designator_text = operator_designator(name->text());
+        } else {
+            return;
+        }
+
+        std::vector<DeclarationId> explicit_ids;
+        if (name != nullptr) {
+            for (const auto id : name->overloads) {
+                explicit_ids.push_back(id);
+            }
+            if (name->selected) {
+                explicit_ids.push_back(*name->selected);
+            }
+        }
+        const bool simple = name == nullptr || name->text().find('.') == std::string_view::npos;
+        std::optional<Resolution> resolution;
+        if (simple) {
+            const auto designator = name != nullptr ? name->symbol
+                : support::vhdl_symbol(designator_text.empty() ? formal.name : designator_text);
+            resolution = lookup_.visible(designator, site.scope, regions_.begin(site.source));
+            if (name == nullptr || explicit_ids.empty()) {
+                for (const auto id : resolution->candidates) {
+                    explicit_ids.push_back(id);
+                }
+            }
+        }
+        // A candidate declared in a unit of this run before the
+        // instantiation (12.3) has its profile's names resolved here: the
+        // walk of its unit comes after the instantiation (which it needs).
+        for (const auto id : explicit_ids) {
+            const auto* const candidate = design_.vhdl_hir.find_declaration(id);
+            const auto* const unit = candidate == nullptr ? nullptr : regions_.unit_of(candidate->scope);
+            if (unit != nullptr && !unit->analyzed && candidate->callable) {
+                visit_declaration_names(design_.vhdl_hir, id,
+                    [&](const NameSite& site) { resolve(site); });
+            }
+        }
+        // Explicit subprograms first (they hide predefined homographs).
+        std::optional<DeclarationId> chosen;
+        for (auto id : explicit_ids) {
+            const auto* candidate = design_.vhdl_hir.find_declaration(id);
+            // A subprogram instance denotes the subprogram its copy declares
+            // (4.4).
+            if (candidate != nullptr) {
+                if (const auto* const subprogram = vhdl_instance_subprogram(design_, *candidate)) {
+                    candidate = subprogram;
+                    id = subprogram->id;
+                }
+            }
+            if (candidate == nullptr || !candidate->callable
+                || candidate->callable->function != formal.callable->function
+                || !fits(operations.of_declaration(*candidate))) {
+                continue;
+            }
+            // A subprogram declaration and its body are one subprogram
+            // (4.2.1); the body is the one elaboration executes.
+            if (!chosen || candidate->callable->defined) {
+                chosen = id;
+            }
+        }
+        if (chosen) {
+            actual.subprogram = chosen;
+            return;
+        }
+        // A predefined function that is not an operator (TO_STRING,
+        // MINIMUM, ...: 5.2.6, 16.3) is named by its identifier.
+        std::string identifier;
+        if (designator_text.empty()) {
+            const std::string_view text = name != nullptr ? name->text() : std::string_view { formal.name };
+            if (!text.empty() && std::isalpha(static_cast<unsigned char>(text.front())) != 0
+                && text.find('.') == std::string_view::npos) {
+                for (const char c : text) {
+                    identifier.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+                }
+            }
+        }
+        if (!resolution || (designator_text.empty() && identifier.empty())) {
+            return;
+        }
+        const auto symbol = support::vhdl_symbol(designator_text.empty() ? identifier : designator_text);
+        const auto edition = edition_of(regions_, site.scope);
+        for (const auto& entry : resolution->standard) {
+            if (entry.kind == StandardEntry::Kind::function
+                && fits(operations.of_standard(entry.declaration))) {
+                actual.subprogram_standard = entry.declaration;
+                actual.subprogram_designator = designator_text;
+                actual.subprogram_identifier = identifier;
+                return;
+            }
+        }
+        for (const auto id : resolution->implicit) {
+            const auto* const type = design_.vhdl_hir.find_declaration(id);
+            if (type == nullptr) {
+                continue;
+            }
+            for (const auto& profile : operations.implicit(*type, symbol, edition)) {
+                if (fits(profile)) {
+                    actual.subprogram_operation = profile.operation;
+                    actual.subprogram_designator = designator_text;
+                    actual.subprogram_identifier = identifier;
+                    return;
+                }
+            }
+        }
+    }
+
+    /// The index constraint of a type actual `T(l to r)` the parser made a
+    /// slice of the name T (operands: prefix, left, right).
+    void slice_constraint(const vhdl::Expression& slice, vhdl::SubtypeIndication& subtype) const
+    {
+        vhdl::RangeConstraint range;
+        range.kind = vhdl::RangeKind::array_index;
+        range.left_expression = slice.operands[1];
+        range.right_expression = slice.operands[2];
+        range.descending = slice.range_direction == vhdl::WrittenRangeDirection::downto;
+        range.source = slice.source;
+        range.left = integer_literal(slice.operands[1]);
+        range.right = integer_literal(slice.operands[2]);
+        subtype.constraints.push_back(range);
+        subtype.unconstrained = false;
+    }
+
+    [[nodiscard]] std::optional<std::int64_t> integer_literal(const ExpressionId id) const
+    {
+        const auto* const bound = design_.vhdl_hir.find_expression(id);
+        if (bound == nullptr || bound->kind != vhdl::ExpressionKind::integer_literal) {
+            return std::nullopt;
+        }
+        std::int64_t value { };
+        const auto* const end = bound->text.data() + bound->text.size();
+        const auto parsed = std::from_chars(bound->text.data(), end, value);
+        return parsed.ec == std::errc { } && parsed.ptr == end ? std::optional { value } : std::nullopt;
+    }
+
+    /// The index constraint `T(r1, r2, ...)` of a type actual written as a
+    /// call or index expression (5.3.2.2): each operand a range `l to r` /
+    /// `l downto r`. False when an operand is no such range.
+    [[nodiscard]] bool index_constraints(const vhdl::Expression& expression,
+        vhdl::SubtypeIndication& subtype) const
+    {
+        for (const auto operand_id : expression.operands) {
+            const auto* const operand = design_.vhdl_hir.find_expression(operand_id);
+            if (operand == nullptr || operand->kind != vhdl::ExpressionKind::binary
+                || operand->range_direction == vhdl::WrittenRangeDirection::none
+                || operand->operands.size() != 2U) {
+                return false;
+            }
+            vhdl::RangeConstraint range;
+            range.kind = vhdl::RangeKind::array_index;
+            range.left_expression = operand->operands[0];
+            range.right_expression = operand->operands[1];
+            range.descending = operand->range_direction == vhdl::WrittenRangeDirection::downto;
+            range.source = operand->source;
+            range.left = integer_literal(operand->operands[0]);
+            range.right = integer_literal(operand->operands[1]);
+            subtype.constraints.push_back(range);
+        }
+        subtype.unconstrained = false;
+        return !subtype.constraints.empty();
+    }
+
+    /// By package instantiation declaration id value: its copy maps (each
+    /// template declaration, TypeDefinition and value; instantiate(); shared
+    /// by the waves).
+    std::unordered_map<std::uint32_t, VhdlInstantiationResult>* instance_members_ { };
+    // Set while the actuals of a body copy are bound (copy_instance_body):
+    // the instance's existing copy (formal packages' actual regions).
+    const VhdlInstantiationResult* bound_copy_ { };
+    // Whether a unit is an uninstantiated package (generic_package_unit).
+    std::unordered_map<std::uint32_t, bool> generic_units_;
+    // Copy regions' copy maps by root scope id value (region_copy).
+    std::unordered_map<std::uint32_t, VhdlInstantiationResult> region_copies_;
+    // Set while a formal copy (6.5.5) is bound: open formals stay formals.
+    bool formal_copy_ { };
+
     // 12.3: two declarations immediately within the same declarative region
     // shall not be homographs; with at least one of them not overloadable
     // they are homographs whatever their profiles. An architecture or a
@@ -182,8 +2406,10 @@ private:
             const auto* const type = design_.vhdl_hir.find_type(*d.declared_type);
             return type != nullptr && type->form == vhdl::TypeForm::protected_body;
         };
+        // A package body declares no name (4.8).
         const auto excluded = [&](const vhdl::Declaration& d) {
             return d.form == vhdl::DeclarationForm::attribute_specification
+                || d.form == vhdl::DeclarationForm::package_body
                 || d.formal_conversion_signal || protected_body(d);
         };
         // The alternatives and else part of one conditional or selection
@@ -539,16 +2765,19 @@ private:
             return;
         }
         // The stored fields hold the whole result only for declarations,
-        // STANDARD entries and implicit operations; units, undeclared or
-        // served entities are read by the elaboration from the name.
-        name.analyzed = resolution.units.empty() && !resolution.standard_package
-            && !resolution.undeclared && !resolution.available_unit
-            && !resolution.served_package.valid();
-        if (resolution.undeclared_projected) {
-            name.exemption = vhdl::AnalysisExemption::projected_package;
-        } else if (!name.analyzed) {
-            name.exemption = vhdl::AnalysisExemption::no_declaration;
-        }
+        // STANDARD entries and implicit operations; a library unit (13.1),
+        // STD.STANDARD, a served package or an implicitly declared entity
+        // without a declaration is recorded as that entity. Each resolution
+        // replaces the name's whole earlier result.
+        store_entity(name, resolution);
+        name.analyzed = name.entity == vhdl::NameEntity::none;
+        // The stored fields are the whole 12.3/12.4 result, also when it is
+        // an entity without a declaration (they stay empty then): what the
+        // HIR builder pre-selected by spelling in the same scope (an alias
+        // `"+" is "+"` found itself) is replaced.
+        name.selected.reset();
+        name.overloads.clear();
+        name.standard = support::StandardDeclaration::none;
         // One STANDARD type, subtype or attribute (16.3): no declaration
         // exists for it; the typing (D4) reads its row.
         if (resolution.candidates.empty() && resolution.standard.size() == 1U
@@ -570,10 +2799,49 @@ private:
         } else {
             name.selected.reset();
         }
-        if (name.selected && first != nullptr
-            && first->form == vhdl::DeclarationForm::generic_type
-            && name.exemption == vhdl::AnalysisExemption::none) {
-            name.exemption = vhdl::AnalysisExemption::generic_type;
+    }
+
+    // The entity `resolution` denotes when it is no declaration (12.3, 13.1).
+    void store_entity(vhdl::Name& name, const Resolution& resolution) const
+    {
+        name.entity = vhdl::NameEntity::none;
+        name.entity_library = { };
+        name.entity_unit = { };
+        name.served_member = support::VhdlReflectionMember::none;
+        if (resolution.units.size() == 1U) {
+            const auto scope = regions_.unit_scope(resolution.units.front());
+            const auto* const unit = scope ? regions_.unit_of(*scope) : nullptr;
+            name.entity = vhdl::NameEntity::library_unit;
+            if (unit != nullptr) {
+                name.entity_library = support::vhdl_symbol(unit->library);
+                name.entity_unit = support::vhdl_symbol(unit->name);
+            }
+        } else if (!resolution.units.empty()) {
+            name.entity = vhdl::NameEntity::library_unit;
+        } else if (resolution.available_unit) {
+            name.entity = vhdl::NameEntity::library_unit;
+            name.entity_library = resolution.available_library;
+            name.entity_unit = resolution.available_name;
+        } else if (resolution.standard_package) {
+            name.entity = vhdl::NameEntity::standard_package;
+        } else if (resolution.served_package.valid()) {
+            name.entity = vhdl::NameEntity::served;
+            name.entity_unit = resolution.served_package;
+        } else if (resolution.candidates.empty() && resolution.standard.empty()
+            && resolution.implicit.empty() && !resolution.undeclared
+            && (!resolution.served.empty() || !resolution.served_implicit.empty())) {
+            // Entities of a compiler-served package that have no
+            // declaration (2019 16.12): the one declaration of the package
+            // the name denotes (a type, subtype, the alias or a TYPE_CLASS
+            // literal), which the typing reads; none when only its implicit
+            // operations or several are visible (the typing looks them up).
+            name.entity = vhdl::NameEntity::served;
+            name.entity_unit = resolution.served_unit;
+            if (resolution.served.size() == 1U) {
+                name.served_member = resolution.served.front();
+            }
+        } else if (resolution.undeclared) {
+            name.entity = vhdl::NameEntity::undeclared;
         }
     }
 
@@ -650,6 +2918,7 @@ private:
     bool check(const Resolution& resolution, const vhdl::Name& name,
         const std::string& missing)
     {
+        checked_status_ = resolution.status;
         switch (resolution.status) {
         case Visibility::found:
             return true;
@@ -693,8 +2962,13 @@ private:
     [[nodiscard]] ScopeId scope_of_source(
         const NameSite& site, const vhdl::Name& name) const
     {
+        // A block specification or the component name of a component
+        // configuration is resolved in the configured block's region, of
+        // another unit than the configuration's text (3.4.2, 3.4.3).
         if (site.role == NameRole::use_clause
-            || site.role == NameRole::specification_component) {
+            || site.role == NameRole::specification_component
+            || site.role == NameRole::block_specification
+            || site.role == NameRole::configuration_component) {
             return site.scope;
         }
         const auto begin = regions_.begin(name.source);
@@ -903,6 +3177,93 @@ private:
 
     void resolve(const NameSite& written_at)
     {
+        resolve_site(written_at);
+        derive_mark_target(written_at);
+        note_library_named_mark(written_at);
+    }
+
+    /// A declaration's own type mark that is a simple name analysis
+    /// resolved to a declaration while a library logical name of the same
+    /// designator is visible there too (13.2): the check pass decides with
+    /// the stored result whether that library name hides the declaration
+    /// (IEEE 1076-1993 10.3, 10.4: a declaration only potentially visible
+    /// through a use clause, FSIM-ELAB-VHTYPE-006). Only regions know which
+    /// library names are visible where.
+    void note_library_named_mark(const NameSite& written_at)
+    {
+        if (library_named_marks_ == nullptr || !written_at.declaration
+            || written_at.indication == nullptr || written_at.name == nullptr
+            || !written_at.indication->written_type_mark
+            || written_at.name != &*written_at.indication->written_type_mark) {
+            return;
+        }
+        const auto& mark = *written_at.name;
+        if (!mark.analyzed || !mark.selected || mark.selected_parts != 0U) {
+            return;
+        }
+        const auto parts = selected_parts(mark);
+        if (parts.size() != 1U) {
+            return;
+        }
+        const auto scope = scope_of_source(written_at, mark);
+        if (regions_.library_visible(parts.front(), scope, regions_.begin(mark.source))) {
+            library_named_marks_->push_back(*written_at.declaration);
+        }
+    }
+
+    /// A subtype indication has one answer, its written type mark as
+    /// analysis resolved it where it is written (12.3, 12.4); the model type
+    /// the indication names (type_mark.target) is derived from it: the type
+    /// the selected type or subtype declaration declares (6.2, 6.3). The
+    /// HIR builder's target, found by spelling through every use clause of
+    /// the unit (and, through a package instance, the template's type, not
+    /// the 4.9 copy's), is replaced.
+    void derive_mark_target(const NameSite& written_at)
+    {
+        auto* const indication = written_at.indication;
+        if (indication == nullptr || written_at.name == nullptr
+            || !indication->written_type_mark
+            || written_at.name != &*indication->written_type_mark) {
+            return;
+        }
+        const auto& mark = *written_at.name;
+        if (!mark.analyzed || mark.selected_parts != 0U) {
+            return;
+        }
+        // The compiler-provided type the mark denotes (16.3-16.8) is the
+        // mark's too: a STANDARD row by the row (no declaration is kept for
+        // it), a declared type by its native identity.
+        if (!mark.selected) {
+            if (mark.standard != support::StandardDeclaration::none) {
+                indication->provided_type
+                    = provided_type_of(mark.standard).value_or(vhdl::ProvidedType::none);
+            }
+            // Every edition mixes (owner 11-23, rule 3): VHDL-1987 CHARACTER
+            // has the 128 characters NUL to DEL (1076-1987 14.2), a subtype of
+            // the 256-value CHARACTER of the later editions, so a value of a
+            // newer unit crossing into a 1987 object is range checked.
+            if (mark.standard == support::StandardDeclaration::character
+                && indication->constraints.empty()
+                && edition_of(regions_, written_at.scope) == 1987U) {
+                vhdl::RangeConstraint range;
+                range.kind = vhdl::RangeKind::enumeration;
+                range.left = 0;
+                range.right = 127;
+                range.source = mark.source;
+                indication->constraints.push_back(range);
+            }
+            return;
+        }
+        // A member of an interface package's formal copy (`p.arr_t`, 6.5.5)
+        // has the formal copy's type here; each instance's substitution
+        // (gate BD2 K2a) maps it to the actual instance's copy (6.5.7.2).
+        indication->type_mark.target = vhdl::mark_target(design_.vhdl_hir, mark);
+        indication->provided_type = CompiledDesignResolver { design_, UnitId { } }
+                                        .vhdl_provided_type_of(indication->type_mark.target);
+    }
+
+    void resolve_site(const NameSite& written_at)
+    {
         if (written_at.name == nullptr) {
             return;
         }
@@ -950,6 +3311,45 @@ private:
             return;
         }
         const TextPoint at = regions_.begin(name.source);
+        if (site.locals && site.role == NameRole::ordinary
+            && resolve_local(site, name, parts)) {
+            return;
+        }
+        if (site.role == NameRole::block_specification) {
+            const auto region = configured_region(site, parts);
+            if (site.region != nullptr) {
+                *site.region = region;
+            }
+            // 3.4.2, 12.3: the names of its configuration items see the
+            // declarations visible at the end of the block's declarative
+            // part (Lookup::visible).
+            const auto* const unit = regions_.unit_of(site.scope);
+            if (region && unit != nullptr && site.configured_text.valid()) {
+                regions_.configure_block(unit->id, regions_.begin(site.configured_text),
+                    regions_.end(site.configured_text), *region);
+            }
+            return;
+        }
+        if (site.role == NameRole::configuration_component) {
+            // Visible at the end of the configured block's declarative part
+            // (7.3.1): the end of its unit's text. Only a component
+            // declaration is stored; anything else is left to the link.
+            const auto* const unit = regions_.unit_of(site.scope);
+            const TextPoint end = unit != nullptr ? regions_.end(unit->source) : at;
+            const bool was_quiet = quiet_;
+            quiet_ = true;
+            auto copy = name;
+            resolve_ordinary(site, copy, parts, end);
+            quiet_ = was_quiet;
+            const auto view = copy.analyzed && copy.selected
+                ? design_.find_declaration(*copy.selected)
+                : std::optional<CompiledDeclarationView> { };
+            if (view && view->vhdl != nullptr
+                && view->vhdl->form == vhdl::DeclarationForm::component) {
+                name = std::move(copy);
+            }
+            return;
+        }
         if (site.role == NameRole::use_clause) {
             resolve_use(site, name, parts, at);
         } else if (site.role == NameRole::specification_component) {
@@ -985,6 +3385,37 @@ private:
             if (functions) {
                 name = std::move(copy);
             }
+        } else if (site.role == NameRole::aggregate_choice) {
+            // A record element simple name has no visible declaration of
+            // its own: nothing found is no error here (9.3.3.1), and typing
+            // makes a record aggregate's element name denote the element.
+            const bool was_quiet = quiet_;
+            quiet_ = true;
+            auto copy = name;
+            resolve_ordinary(site, copy, parts, at);
+            quiet_ = was_quiet;
+            if (copy.analyzed) {
+                name = std::move(copy);
+            }
+        } else if (site.role == NameRole::mode_view) {
+            resolve_mode_view_name(site, name, parts, at);
+        } else if (site.role == NameRole::implicit_guard) {
+            // 11.6: the signal GUARD visible at the guarded assignment;
+            // nothing else it may denote is stored, and nothing found is
+            // no error here (elaboration reports the assignment).
+            const bool was_quiet = quiet_;
+            quiet_ = true;
+            auto copy = name;
+            resolve_ordinary(site, copy, parts, at);
+            quiet_ = was_quiet;
+            const auto view = copy.analyzed && copy.selected
+                ? design_.find_declaration(*copy.selected)
+                : std::optional<CompiledDeclarationView> { };
+            if (view && view->vhdl != nullptr
+                && (view->vhdl->form == vhdl::DeclarationForm::signal
+                    || view->vhdl->form == vhdl::DeclarationForm::port)) {
+                name = std::move(copy);
+            }
         } else if (site.role == NameRole::binding_type_actual) {
             const bool was_quiet = quiet_;
             quiet_ = true;
@@ -1008,9 +3439,393 @@ private:
         } else {
             target_ = std::nullopt;
             resolve_ordinary(site, name, parts, at);
+            // An entity aspect naming the entity whose architecture
+            // encloses the instance (a recursive instance) denotes that
+            // enclosing named construct (8.3): its unit is the entity.
+            if (site.instance != nullptr && site.role == NameRole::unit_reference
+                && target_ && target_->units.empty() && target_->candidates.empty()
+                && name.entity == vhdl::NameEntity::construct
+                && name.construct.kind == vhdl::ConstructKind::entity
+                && name.construct.scope) {
+                if (const auto* const region = regions_.find(*name.construct.scope);
+                    region != nullptr && regions_.unit_scope(region->unit) == name.construct.scope) {
+                    target_->units = { region->unit };
+                }
+            }
             if (site.instance != nullptr && site.role == NameRole::unit_reference
                 && target_ && !site.instance->configuration) {
                 resolve_formals(*site.instance, *target_);
+            } else if (site.instance != nullptr && site.role == NameRole::unit_reference
+                && target_ && site.instance->configuration && target_->units.size() == 1U
+                && target_->candidates.empty()) {
+                // 11.7.1, 7.3.2.2: the maps of a `configuration C`
+                // instantiation associate the formals of the entity C
+                // configures; the formals and the box defaults (6.5.6.2,
+                // decided at the instantiation) are those of that entity.
+                const auto view = design_.find_unit(target_->units.front());
+                const auto entity = view && view->vhdl != nullptr
+                    ? configured_entity(*view->vhdl)
+                    : std::nullopt;
+                if (entity) {
+                    Resolution configured;
+                    configured.status = Visibility::found;
+                    configured.units = { *entity };
+                    resolve_formals(*site.instance, configured);
+                }
+            }
+            if (site.generic_map != nullptr && target_) {
+                resolve_template_formals(*site.generic_map, *target_);
+            }
+            if (site.binding != nullptr && site.role == NameRole::unit_reference && target_) {
+                resolve_binding_formals(*site.binding, *target_, site.region);
+            }
+        }
+    }
+
+    // 12.3 k, l: at the actual part of an association of a binding
+    // indication, the local generics and ports of the component are visible
+    // by selection, and every directly visible homograph is hidden there.
+    // A name whose first simple name declares a local denotes it (the rest
+    // of the name selects an element of it by type, or a member of a local
+    // generic package's formal copy, 8.3); false when it declares none (the
+    // name is then resolved as visible at the binding indication).
+    bool resolve_local(const NameSite& site, vhdl::Name& name,
+        const std::vector<support::SymbolId>& parts)
+    {
+        const auto* const region = regions_.find(*site.locals);
+        if (region == nullptr) {
+            return false;
+        }
+        const auto declared = region->declared.find(parts.front().index());
+        if (declared == region->declared.end()) {
+            return false;
+        }
+        std::optional<DeclarationId> local;
+        for (const auto id : declared->second) {
+            const auto view = design_.find_declaration(id);
+            if (view && view->vhdl != nullptr && view->vhdl->scope == *site.locals
+                && (view->vhdl->form == vhdl::DeclarationForm::port
+                    || vhdl::is_generic_formal(view->vhdl->form))) {
+                local = id;
+                break;
+            }
+        }
+        if (!local) {
+            return false;
+        }
+        Resolution resolution;
+        resolution.status = Visibility::found;
+        resolution.candidates = { *local };
+        auto denotation = lookup_.denote(resolution);
+        std::size_t denoted_parts = parts.size();
+        for (std::size_t i = 1; i < parts.size(); ++i) {
+            if (denotation.kind == Denotation::Kind::object
+                || denotation.kind == Denotation::Kind::none) {
+                denoted_parts = i;
+                break; // 8.3, 8.4: the rest is selected by type
+            }
+            resolution = lookup_.member(denotation, parts[i], site.scope);
+            if (resolution.status != Visibility::found) {
+                return true; // not stored: the link resolves it
+            }
+            denotation = lookup_.denote(resolution);
+        }
+        store(name, resolution);
+        if (denoted_parts < parts.size()) {
+            name.selected_parts = static_cast<std::uint8_t>(
+                std::min<std::size_t>(denoted_parts, 255U));
+        }
+        return true;
+    }
+
+    // 3.4.1: the entity declaration a configuration declaration configures:
+    // its entity name denotes an entity declaration of the configuration's
+    // library, found by its symbol (13.1). None when no such entity, or
+    // more than one, is known.
+    [[nodiscard]] std::optional<UnitId> configured_entity(const vhdl::Unit& configuration) const
+    {
+        if (configuration.kind != vhdl::UnitKind::configuration) {
+            return std::nullopt;
+        }
+        const auto symbol = support::vhdl_symbol(support::encode_vhdl_identifier(
+            configuration.primary_name, configuration.extended_primary_name));
+        std::optional<UnitId> entity;
+        for (const auto candidate : regions_.primary_units(
+                 regions_.library_of(configuration), symbol, &configuration)) {
+            const auto view = design_.find_unit(candidate);
+            if (!view || view->vhdl == nullptr || view->vhdl->kind != vhdl::UnitKind::entity) {
+                continue;
+            }
+            if (entity) {
+                return std::nullopt;
+            }
+            entity = candidate;
+        }
+        return entity;
+    }
+
+    // 3.4.1-3.4.3: the region the block specification of a block
+    // configuration denotes: an architecture body, named by its simple
+    // name, of the entity of the configuration declaration (the outermost
+    // block configuration, 3.4.1) or of the entity a component
+    // configuration binds (3.4.3: `within` is that entity's scope); else
+    // the label of a block or generate statement immediately within the
+    // enclosing block (`within`, 3.4.2). None when it is not found.
+    [[nodiscard]] std::optional<ScopeId> configured_region(const NameSite& site,
+        const std::vector<support::SymbolId>& parts)
+    {
+        if (parts.size() != 1U) {
+            return std::nullopt;
+        }
+        std::optional<UnitId> entity;
+        if (!site.within) {
+            const auto* const unit = regions_.unit_of(site.scope);
+            if (unit == nullptr || unit->kind != vhdl::UnitKind::configuration) {
+                return std::nullopt;
+            }
+            entity = configured_entity(*unit);
+        } else {
+            const auto* const region = regions_.find(*site.within);
+            const auto* const unit = regions_.unit_of(*site.within);
+            if (region == nullptr || unit == nullptr) {
+                return std::nullopt;
+            }
+            if (unit->kind == vhdl::UnitKind::entity
+                && regions_.unit_scope(region->unit) == *site.within) {
+                entity = region->unit;
+            } else {
+                // 3.4.2: a block or generate statement label of the block.
+                if (!constructs_) {
+                    build_constructs();
+                }
+                const auto found
+                    = constructs_->by_label.find(label_key(*site.within, parts.front()));
+                if (found == constructs_->by_label.end() || !found->second.scope
+                    || (found->second.kind != vhdl::ConstructKind::block
+                        && found->second.kind != vhdl::ConstructKind::generate)) {
+                    return std::nullopt;
+                }
+                return found->second.scope;
+            }
+        }
+        if (!entity) {
+            return std::nullopt;
+        }
+        const auto architecture = regions_.architecture(*entity, parts.front());
+        const auto view = architecture ? design_.find_unit(*architecture)
+                                       : std::optional<CompiledUnitView> { };
+        if (!view || view->vhdl == nullptr || !view->vhdl->scope.valid()) {
+            return std::nullopt;
+        }
+        return view->vhdl->scope;
+    }
+
+    // 7.3.2.2, 12.3 k, l: an actual of a configuration specification's
+    // binding indication that names a local of the component is read in the
+    // component's declarative region, which becomes the expression's scope
+    // (and its semantic identity's). Only within one unit: the component's
+    // region is in the specification's unit (a component of a package keeps
+    // the actual's scope).
+    void move_expression_scope(const ExpressionId id, const ScopeId scope)
+    {
+        const auto& identities = design_.semantics.expression_identities();
+        const auto& scopes = design_.semantics.scopes();
+        if (!scope.valid() || scope.value() >= scopes.size()
+            || id.value() >= identities.size()) {
+            return;
+        }
+        const auto current = identities[id.value()].scope;
+        if (!current.valid() || current.value() >= scopes.size()
+            || scopes[current.value()].unit != scopes[scope.value()].unit) {
+            return;
+        }
+        const auto* const found = design_.vhdl_hir.find_expression(id);
+        if (found == nullptr) {
+            return;
+        }
+        auto& expression = design_.vhdl_hir.mutable_expressions()
+            [static_cast<std::size_t>(found - design_.vhdl_hir.expressions().data())];
+        expression.scope = scope;
+        design_.semantics.rebind_expression_scope(id, scope);
+    }
+
+    // 12.3 m, n: the formal part of a named association of a binding
+    // indication's generic or port map names a formal generic or port of
+    // the entity its entity aspect denotes, found by its symbol in the
+    // entity's region. A port map formal part `f(s)` whose `f` is no port
+    // of the entity converts the port `s` (6.5.7.1): the parser kept it as
+    // the individual-association group of `f`, each choice naming a port
+    // of mode out, inout or buffer, with one call `f(s)` per element; the
+    // association is marked and each `s` bound to its port (the typing of
+    // the calls decides `f`, 12.5). The entity's scope is given back
+    // (`region`).
+    void resolve_binding_formals(vhdl::BindingIndication& binding, const Resolution& target,
+        std::optional<ScopeId>* region_out)
+    {
+        if (target.units.size() != 1U || !target.candidates.empty()) {
+            return;
+        }
+        const auto scope = regions_.unit_scope(target.units.front());
+        const auto* const unit = scope ? regions_.unit_of(*scope) : nullptr;
+        const auto* const region = scope ? regions_.find(*scope) : nullptr;
+        if (unit == nullptr || region == nullptr || unit->kind != vhdl::UnitKind::entity) {
+            return;
+        }
+        if (region_out != nullptr) {
+            *region_out = *scope;
+        }
+        // The formal generic or port of the entity declared by `symbol`.
+        const auto formal_named = [&](const support::SymbolId symbol,
+                                      const bool ports) -> const vhdl::Declaration* {
+            const auto declared = region->declared.find(symbol.index());
+            if (declared == region->declared.end()) {
+                return nullptr;
+            }
+            for (const auto id : declared->second) {
+                const auto view = design_.find_declaration(id);
+                if (view && view->vhdl != nullptr && view->vhdl->scope == *scope
+                    && (ports ? view->vhdl->form == vhdl::DeclarationForm::port
+                              : vhdl::is_generic_formal(view->vhdl->form))) {
+                    return view->vhdl;
+                }
+            }
+            return nullptr;
+        };
+        // The port of the entity a simple-name expression names (a choice
+        // of a conversion group, the operand of its call).
+        const auto port_expression = [&](const ExpressionId id) -> const vhdl::Declaration* {
+            const auto* const found = design_.vhdl_hir.find_expression(id);
+            if (found == nullptr || found->kind != vhdl::ExpressionKind::name
+                || !found->referenced_name) {
+                return nullptr;
+            }
+            const auto parts = selected_parts(*found->referenced_name);
+            return parts.size() == 1U ? formal_named(parts.front(), true) : nullptr;
+        };
+        const auto bind_port = [&](const ExpressionId id, const vhdl::Declaration& port) {
+            const auto* const found = design_.vhdl_hir.find_expression(id);
+            if (found == nullptr) {
+                return;
+            }
+            auto& expression = design_.vhdl_hir.mutable_expressions()
+                [static_cast<std::size_t>(found - design_.vhdl_hir.expressions().data())];
+            expression.referenced_name->selected = port.id;
+            expression.referenced_name->overloads.clear();
+            expression.referenced_name->analyzed = true;
+        };
+        const auto converted = [&](const vhdl::Association& association) {
+            if (association.kind != vhdl::AssociationKind::expression
+                || !association.expression) {
+                return false;
+            }
+            const auto* const group = design_.vhdl_hir.find_expression(*association.expression);
+            if (group == nullptr || group->kind != vhdl::ExpressionKind::aggregate
+                || group->marker != support::ExpressionMarker::vhdl_formal_subelements
+                || group->associations.empty()
+                || association.formal_conversion_calls.size() != group->associations.size()) {
+                return false;
+            }
+            return std::ranges::all_of(group->associations,
+                [&](const vhdl::AggregateAssociation& element) {
+                    if (element.choices.size() != 1U) {
+                        return false;
+                    }
+                    const auto* const port = port_expression(element.choices.front());
+                    return port != nullptr
+                        && (port->direction == vhdl::Direction::output
+                            || port->direction == vhdl::Direction::inout
+                            || port->direction == vhdl::Direction::buffer);
+                });
+        };
+        const auto bind = [&](std::vector<vhdl::Association>& map, const bool ports) {
+            for (auto& association : map) {
+                // Whether `f(s) => d` converts is decided here, by the
+                // entity's ports (6.5.7.1), not by what the association
+                // holds.
+                if (!association.formal || association.formal->analyzed) {
+                    continue;
+                }
+                const auto parts = selected_parts(*association.formal);
+                if (parts.empty()) {
+                    continue;
+                }
+                if (const auto* const formal = formal_named(parts.front(), ports)) {
+                    // The rest of a selected formal (`outer.a`) is an
+                    // element selected by type (8.3).
+                    association.formal->selected = formal->id;
+                    association.formal->overloads.clear();
+                    association.formal->analyzed = true;
+                    association.formal_conversion = false;
+                    continue;
+                }
+                association.formal_conversion = ports && converted(association);
+                if (!association.formal_conversion) {
+                    continue;
+                }
+                const auto* const group
+                    = design_.vhdl_hir.find_expression(*association.expression);
+                const auto elements = group->associations;
+                for (std::size_t index { }; index < elements.size(); ++index) {
+                    const auto choice = elements[index].choices.front();
+                    const auto* const port = port_expression(choice);
+                    bind_port(choice, *port);
+                    const auto* const call = design_.vhdl_hir.find_expression(
+                        association.formal_conversion_calls[index]);
+                    if (call != nullptr && !call->operands.empty()
+                        && port_expression(call->operands.front()) == port) {
+                        bind_port(call->operands.front(), *port);
+                    }
+                }
+            }
+        };
+        bind(binding.generic_map, false);
+        bind(binding.port_map, true);
+    }
+
+    // The formals of a package instantiation's named generic associations
+    // (4.9, 6.5.7.1): each formal designator is a formal generic of the
+    // uninstantiated package's generic clause, found by its symbol in that
+    // region (an operator symbol of a generic function too).
+    void resolve_template_formals(std::vector<vhdl::Association>& map,
+        const Resolution& target)
+    {
+        std::optional<ScopeId> scope;
+        if (target.units.size() == 1U && target.candidates.empty()) {
+            scope = regions_.unit_scope(target.units.front());
+        } else if (target.candidates.size() == 1U && target.units.empty()) {
+            if (const auto view = design_.find_declaration(target.candidates.front());
+                view && view->vhdl != nullptr && view->vhdl->nested_scope) {
+                scope = *view->vhdl->nested_scope;
+            }
+        }
+        const Region* const region = scope ? regions_.find(*scope) : nullptr;
+        if (region == nullptr) {
+            return;
+        }
+        for (auto& association : map) {
+            if (!association.formal || association.formal->analyzed
+                || association.formal_conversion) {
+                continue;
+            }
+            const auto text = association.formal->text();
+            auto declared = region->declared.find(support::vhdl_symbol(text).index());
+            if (declared == region->declared.end() && text.size() >= 2U
+                && text.front() == '"' && text.back() == '"') {
+                declared = region->declared.find(
+                    support::vhdl_symbol(text.substr(1U, text.size() - 2U)).index());
+            }
+            if (declared == region->declared.end()) {
+                continue;
+            }
+            for (const auto id : declared->second) {
+                const auto view = design_.find_declaration(id);
+                if (view && view->vhdl != nullptr && view->vhdl->scope == *scope
+                    && vhdl::is_generic_formal(view->vhdl->form)) {
+                    association.formal->selected = id;
+                    association.formal->overloads.clear();
+                    association.formal->analyzed = true;
+                    break;
+                }
             }
         }
     }
@@ -1094,45 +3909,495 @@ private:
         };
         bind(instance.generic_map, false);
         bind(instance.port_map, true);
+        // The generic clause in declaration order (positional association,
+        // 6.5.7.1), kept when it declares a formal generic subprogram.
+        std::vector<DeclarationId> generics;
+        if (component != nullptr) {
+            generics = component->generics;
+        } else if (const auto scope = regions_.unit_scope(target.units.front())) {
+            if (const auto members = design_.vhdl_declarations_in_scope(*scope)) {
+                for (const auto id : *members) {
+                    const auto view = design_.find_declaration(id);
+                    if (view && view->vhdl != nullptr && interface(*view->vhdl, false)) {
+                        generics.push_back(id);
+                    }
+                }
+            }
+        }
+        const bool subprograms = std::ranges::any_of(generics, [&](const DeclarationId id) {
+            const auto view = design_.find_declaration(id);
+            return view && view->vhdl != nullptr
+                && (view->vhdl->form == Form::generic_function
+                    || view->vhdl->form == Form::generic_procedure);
+        });
+        if (subprograms) {
+            instance_generics_.emplace_back(instance.id, std::move(generics));
+        }
+    }
+
+    /// 6.5.6.2, 6.5.7.2 (gate BD2 K4 C4b): the actual of each formal generic
+    /// subprogram of a component or entity instantiation, decided at the
+    /// instantiation by the binder of 4.9/4.4 copies (the formal's profile
+    /// with the instance's generic type actuals; an explicit subprogram
+    /// before a predefined one, 12.3; a box or default name resolved where
+    /// the generic map is written). An associated actual stores the result
+    /// on its expression (resolved_declaration, resolved_standard or
+    /// predefined_operation); a default becomes an `implied` association
+    /// whose expression carries it. Elaboration reads the stored result. An
+    /// actual nothing fits stays undecided (its error is the instance's
+    /// elaboration error).
+    void bind_instance_subprograms()
+    {
+        using Form = vhdl::DeclarationForm;
+        for (const auto& [instance_id, generics] : instance_generics_) {
+            const auto* const found = design_.vhdl_hir.find_instance(instance_id);
+            if (found == nullptr) {
+                continue;
+            }
+            const auto position
+                = static_cast<std::size_t>(found - design_.vhdl_hir.instances().data());
+            std::vector<const vhdl::Declaration*> formals;
+            for (const auto id : generics) {
+                formals.push_back(design_.vhdl_hir.find_declaration(id));
+            }
+            if (std::ranges::find(formals, nullptr) != formals.end()) {
+                continue;
+            }
+            std::vector<VhdlGenericActual> actuals;
+            std::vector<std::optional<std::size_t>> bound;
+            {
+                const auto& instance = *found;
+                const GenericMapSite site { instance.generic_map, instance.name,
+                    instance.scope, instance.source, false, false };
+                if (!bind_generic_map(site, formals, actuals, &bound)) {
+                    continue;
+                }
+            }
+            for (std::size_t index { }; index < formals.size() && index < actuals.size(); ++index) {
+                const auto& formal = *formals[index];
+                const auto& actual = actuals[index];
+                if ((formal.form != Form::generic_function && formal.form != Form::generic_procedure)
+                    || (!actual.subprogram
+                        && actual.subprogram_standard == support::StandardDeclaration::none
+                        && actual.subprogram_operation == vhdl::PredefinedOperation::none)) {
+                    continue;
+                }
+                auto& instance = design_.vhdl_hir.mutable_instances()[position];
+                auto* association = bound[index] ? &instance.generic_map[*bound[index]] : nullptr;
+                if (association != nullptr && association->kind == vhdl::AssociationKind::expression
+                    && association->expression) {
+                    store_subprogram_actual(*association->expression, actual);
+                    continue;
+                }
+                // The default (6.5.6.2): an implied association of the formal.
+                const auto expression = implied_subprogram_actual(instance, formal, actual);
+                auto& map = design_.vhdl_hir.mutable_instances()[position].generic_map;
+                if (association != nullptr) {
+                    association = &map[*bound[index]];
+                    association->kind = vhdl::AssociationKind::implied;
+                    association->expression = expression;
+                    continue;
+                }
+                vhdl::Association implied;
+                vhdl::Name designator;
+                designator.spelling = formal.name;
+                designator.canonical = support::canonical_vhdl_spelling(formal.name);
+                designator.symbol = support::vhdl_symbol(designator.text());
+                designator.selected = formal.id;
+                designator.analyzed = true;
+                implied.formal = std::move(designator);
+                implied.kind = vhdl::AssociationKind::implied;
+                implied.expression = expression;
+                implied.source = design_.vhdl_hir.instances()[position].source;
+                map.push_back(std::move(implied));
+            }
+        }
+        instance_generics_.clear();
+    }
+
+    /// The stored result of a formal generic subprogram's actual (C4b).
+    void store_subprogram_actual(const ExpressionId id, const VhdlGenericActual& actual)
+    {
+        const auto* const found = design_.vhdl_hir.find_expression(id);
+        if (found == nullptr) {
+            return;
+        }
+        auto& expression = design_.vhdl_hir.mutable_expressions()
+            [static_cast<std::size_t>(found - design_.vhdl_hir.expressions().data())];
+        if (actual.subprogram) {
+            expression.resolved_declaration = *actual.subprogram;
+        } else if (actual.subprogram_standard != support::StandardDeclaration::none) {
+            expression.resolved_standard = actual.subprogram_standard;
+        } else {
+            expression.predefined_operation = actual.subprogram_operation;
+        }
+    }
+
+    /// The expression of an implied association (C4b): the default's
+    /// subprogram written as its designator at the instantiation, an
+    /// operator symbol as a string literal (4.5.2), with the stored result.
+    [[nodiscard]] ExpressionId implied_subprogram_actual(const vhdl::Instance& instance,
+        const vhdl::Declaration& formal, const VhdlGenericActual& actual)
+    {
+        vhdl::Expression expression;
+        expression.id = design_.semantics.add_expression_identity(
+            instance.scope, instance.source, instance.origin);
+        expression.scope = instance.scope;
+        expression.source = instance.source;
+        expression.origin = instance.origin;
+        const auto* const chosen = actual.subprogram
+            ? design_.vhdl_hir.find_declaration(*actual.subprogram)
+            : nullptr;
+        if (!actual.subprogram_designator.empty()) {
+            expression.kind = vhdl::ExpressionKind::string_literal;
+            expression.text = "\"" + actual.subprogram_designator + "\"";
+        } else {
+            vhdl::Name name;
+            name.spelling = chosen != nullptr ? chosen->name
+                : !actual.subprogram_identifier.empty() ? actual.subprogram_identifier
+                : formal.name;
+            name.canonical = support::canonical_vhdl_spelling(name.spelling);
+            name.symbol = support::vhdl_symbol(name.text());
+            name.selected = actual.subprogram;
+            name.standard = actual.subprogram_standard;
+            name.analyzed = true;
+            expression.text = name.spelling;
+            if (vhdl::operator_designator(name.spelling)) {
+                expression.kind = vhdl::ExpressionKind::string_literal;
+            } else {
+                expression.kind = vhdl::ExpressionKind::name;
+                expression.referenced_name = std::move(name);
+            }
+        }
+        const auto id = expression.id;
+        design_.vhdl_hir.mutable_expressions().push_back(std::move(expression));
+        design_.vhdl_hir.note_structure_changed();
+        store_subprogram_actual(id, actual);
+        return id;
     }
 
     // The implicit signal of a formal part f(s) (6.5.7.1) has its formal's
     // subtype: its written type mark is the formal declaration's, as
     // analyzed in the formal's unit (run after every unit's names).
     // A record mode-view interface without a subtype indication of its own
-    // takes the view's record subtype (6.5.2), whose type mark is resolved
-    // where the view is declared: the resolved mark is the interface's too.
+    // has the view's record subtype (IEEE 1076-2019 6.5.2), as analyzed
+    // where the view is declared (its type mark resolved there); a converse
+    // view's is its base view's (6.5.2, 16.2.6). The view names are the
+    // ones analysis stored (gate BD2 K3: the mode views are composed after
+    // analysis, compose_vhdl_mode_views); every interface of the units
+    // (ports, component ports, parameters) is given it before typing.
     void complete_view_interfaces(const std::vector<UnitId>& units)
     {
-        auto& declarations = design_.vhdl_hir.mutable_declarations();
+        auto& hir = design_.vhdl_hir;
         for (const auto unit_id : units) {
-            const auto unit = design_.find_unit(unit_id);
-            if (!unit || unit->vhdl == nullptr) {
+            const auto* const items = design_.vhdl_unit_items(unit_id);
+            if (items == nullptr) {
                 continue;
             }
-            for (const auto id : unit->vhdl->declarations) {
-                const auto interface = design_.find_declaration(id);
-                if (!interface || interface->vhdl == nullptr
-                    || !interface->vhdl->interface_view || !interface->vhdl->subtype
-                    || interface->vhdl->subtype->written_type_mark) {
+            const std::vector<std::uint32_t> positions(
+                items->declarations.begin(), items->declarations.end());
+            for (const auto position : positions) {
+                const auto& interface = hir.declarations()[position];
+                // Given once: the region of a unit is analyzed and typed
+                // ahead of the rest (analyze_region).
+                if (!interface.interface_view || interface.interface_view->explicit_subtype
+                    || (interface.subtype && interface.subtype->written_type_mark)
+                    || interface.interface_view->form != vhdl::ModeViewElementForm::record_view
+                    || regions_.instance_copy(interface.scope)) {
                     continue;
                 }
-                const auto& profile = *interface->vhdl->interface_view;
-                if (profile.explicit_subtype
-                    || profile.form != vhdl::ModeViewElementForm::record_view
-                    || !profile.view.selected) {
+                const auto* const record = view_record_subtype(interface.interface_view->view);
+                if (record == nullptr || !record->written_type_mark
+                    || !record->written_type_mark->analyzed) {
                     continue;
                 }
-                const auto view = design_.find_declaration(*profile.view.selected);
-                if (!view || view->vhdl == nullptr || !view->vhdl->mode_view
-                    || !view->vhdl->mode_view->record_subtype.written_type_mark
-                    || !view->vhdl->mode_view->record_subtype.written_type_mark->analyzed) {
+                auto subtype = *record;
+                hir.mutable_declarations()[position].subtype = std::move(subtype);
+            }
+        }
+    }
+
+    /// The record subtype of the mode view an analyzed view name denotes,
+    /// through converse views (6.5.2, 16.2.6); nullptr when the name
+    /// denotes no mode view.
+    [[nodiscard]] const vhdl::SubtypeIndication* view_record_subtype(
+        const vhdl::Name& view_name) const
+    {
+        const auto* view = analyzed_selection(view_name);
+        std::unordered_set<std::uint32_t> visited;
+        while (view != nullptr && view->mode_view && visited.insert(view->id.value()).second) {
+            if (!view->mode_view->converse_of) {
+                return &view->mode_view->record_subtype;
+            }
+            view = analyzed_selection(*view->mode_view->converse_of);
+        }
+        return nullptr;
+    }
+
+    /// The record type a mode view's record subtype indication denotes
+    /// (6.5.2): its type mark's target, else the type its analyzed written
+    /// mark's declaration declares, through subtypes and aliases (6.3,
+    /// 6.6.2); nullptr when that is no record type. The type the composer
+    /// (compose_vhdl_mode_views) takes for the view.
+    [[nodiscard]] const vhdl::TypeDefinition* view_record_type(
+        const vhdl::SubtypeIndication& subtype) const
+    {
+        const auto* type = base_definition(subtype.type_mark.target);
+        if (type == nullptr && subtype.written_type_mark
+            && subtype.written_type_mark->analyzed) {
+            type = base_definition(
+                vhdl::mark_target(design_.vhdl_hir, *subtype.written_type_mark));
+        }
+        return type != nullptr && type->form == vhdl::TypeForm::record ? type : nullptr;
+    }
+
+    /// IEEE 1076-2019 6.5.2: each element designator of a mode view
+    /// declaration denotes an element of the view's record subtype. Like
+    /// the suffix of a selected name that selects a record element (8.3) or
+    /// an element choice of a record aggregate (9.3.3.2), it is resolved by
+    /// that record type, not by visibility: the element whose identifier is
+    /// the designator's (15.4). The element's position is stored
+    /// (ModeViewElement::record_element) and every later reader, the
+    /// composer and the elaborator, indexes by it (gate BD2 K3). A
+    /// designator that denotes no element of the type keeps none: the view
+    /// is then not composed, and the check step reports it with the views
+    /// that omit an element or apply a nested view to an incompatible
+    /// element (FSIM-VHDL-SEM-110). The parser rejects a designator written
+    /// twice (FSIM-VHDL-SEM-107). A converse view (6.5.2, 16.2.6) takes its
+    /// base view's elements when composed. A generic-mapped package copy's
+    /// view (4.9) keeps the positions copied from its template, whose
+    /// record type's elements the copy's has in the same order, or takes
+    /// them here when the copy was made before its template's were.
+    void resolve_mode_view_designators(const std::vector<UnitId>& units)
+    {
+        auto& hir = design_.vhdl_hir;
+        // The positions of a record type's elements by identifier, built
+        // once per record type.
+        std::unordered_map<std::uint32_t, std::unordered_map<std::uint32_t, std::uint32_t>>
+            record_positions;
+        for (const auto unit_id : units) {
+            const auto* const items = design_.vhdl_unit_items(unit_id);
+            if (items == nullptr) {
+                continue;
+            }
+            const std::vector<std::uint32_t> positions(
+                items->declarations.begin(), items->declarations.end());
+            for (const auto position : positions) {
+                const auto& declaration = hir.declarations()[position];
+                if (!declaration.mode_view || declaration.mode_view->converse_of
+                    || declaration.mode_view->elements.empty()) {
                     continue;
                 }
-                const auto position = static_cast<std::size_t>(
-                    interface->vhdl - design_.vhdl_hir.declarations().data());
-                declarations.at(position).subtype->written_type_mark
-                    = view->vhdl->mode_view->record_subtype.written_type_mark;
+                const auto* const record
+                    = view_record_type(declaration.mode_view->record_subtype);
+                if (record == nullptr) {
+                    continue;
+                }
+                auto [entry, inserted] = record_positions.try_emplace(record->id.value());
+                if (inserted) {
+                    entry->second.reserve(record->record_elements.size());
+                    for (std::uint32_t index { }; index < record->record_elements.size(); ++index) {
+                        entry->second.emplace(
+                            support::vhdl_symbol(record->record_elements[index].name).index(),
+                            index);
+                    }
+                }
+                const auto* const by_identifier = &entry->second;
+                for (auto& element : hir.mutable_declarations()[position].mode_view->elements) {
+                    const auto symbol = element.element.symbol.valid()
+                        ? element.element.symbol
+                        : support::vhdl_symbol(element.element.text());
+                    if (const auto found = by_identifier->find(symbol.index());
+                        found != by_identifier->end()) {
+                        element.record_element = found->second;
+                    }
+                }
+            }
+        }
+    }
+
+    /// The block statements (11.2) of `units`, the generate regions of kind
+    /// block at any depth, in no particular order.
+    [[nodiscard]] std::vector<vhdl::GenerateRegion*> block_regions(
+        const std::vector<UnitId>& units)
+    {
+        std::unordered_set<std::uint32_t> wanted;
+        for (const auto unit : units) {
+            wanted.insert(unit.value());
+        }
+        // The units table is taken for writing only when a unit of `units`
+        // has a block (a mutation advances the HIR's revision).
+        const auto has_block = [](const auto& self, const vhdl::GenerateRegion& region) -> bool {
+            return region.kind == vhdl::GenerateKind::block
+                || std::ranges::any_of(region.nested, [&](const vhdl::GenerateRegion& nested) {
+                       return self(self, nested);
+                   });
+        };
+        const auto& units_table = design_.vhdl_hir.units();
+        if (std::ranges::none_of(units_table, [&](const vhdl::Unit& unit) {
+                return unit.id.valid() && wanted.contains(unit.id.value())
+                    && std::ranges::any_of(unit.generates, [&](const vhdl::GenerateRegion& region) {
+                           return has_block(has_block, region);
+                       });
+            })) {
+            return { };
+        }
+        std::vector<vhdl::GenerateRegion*> blocks;
+        std::vector<vhdl::GenerateRegion*> pending;
+        for (auto& unit : design_.vhdl_hir.mutable_units()) {
+            if (!unit.id.valid() || !wanted.contains(unit.id.value())) {
+                continue;
+            }
+            for (auto& region : unit.generates) {
+                pending.push_back(&region);
+            }
+        }
+        while (!pending.empty()) {
+            auto* const region = pending.back();
+            pending.pop_back();
+            if (region->kind == vhdl::GenerateKind::block) {
+                blocks.push_back(region);
+            }
+            for (auto& nested : region->nested) {
+                pending.push_back(&nested);
+            }
+        }
+        return blocks;
+    }
+
+    /// IEEE 1076-2019 11.2, 6.5.6.1, 6.5.7.1: a formal designator of a block
+    /// header's generic or port map denotes an interface declaration of
+    /// that block's generic or port clause, found by its identifier (15.4)
+    /// among the block's own interface declarations, as an instance's
+    /// formals are among the instantiated unit's (resolve_formals). The
+    /// declaration is stored as the formal's selection (gate BD2 K3):
+    /// typing types the actuals by it and elaboration associates by it.
+    /// A selected formal (`p.x`) names its base port; the rest selects an
+    /// element by type (8.3). A formal no interface declaration of the
+    /// block declares stays unanalyzed.
+    void resolve_block_formals(const std::vector<UnitId>& units)
+    {
+        for (auto* const region : block_regions(units)) {
+            std::unordered_map<std::uint32_t, DeclarationId> ports;
+            std::unordered_map<std::uint32_t, DeclarationId> generics;
+            for (const auto id : region->declarations) {
+                const auto view = design_.find_declaration(id);
+                if (!view || view->vhdl == nullptr || view->vhdl->scope != region->scope) {
+                    continue;
+                }
+                if (view->vhdl->form == vhdl::DeclarationForm::port) {
+                    ports.try_emplace(support::vhdl_symbol(view->vhdl->name).index(), id);
+                } else if (vhdl::is_generic_formal(view->vhdl->form)) {
+                    generics.try_emplace(support::vhdl_symbol(view->vhdl->name).index(), id);
+                }
+            }
+            const auto bind = [&](std::vector<vhdl::Association>& map,
+                                  const std::unordered_map<std::uint32_t, DeclarationId>& clause) {
+                for (auto& association : map) {
+                    if (!association.formal || association.formal->analyzed
+                        || association.formal_conversion) {
+                        continue;
+                    }
+                    const auto parts = selected_parts(*association.formal);
+                    if (parts.empty()) {
+                        continue;
+                    }
+                    const auto found = clause.find(parts.front().index());
+                    if (found == clause.end()) {
+                        continue;
+                    }
+                    association.formal->selected = found->second;
+                    association.formal->overloads.clear();
+                    association.formal->analyzed = true;
+                }
+            };
+            bind(region->generic_map, generics);
+            bind(region->port_map, ports);
+        }
+    }
+
+    /// IEEE 1076-2019 6.5.7.1, 8.3: in the group of the individual
+    /// associations `f.e => a` of a block's record port f (the parser's
+    /// aggregate marked vhdl_formal_subelements), each choice is the simple
+    /// name of an element of f's record type, resolved by that type, not by
+    /// visibility: the element whose identifier is the choice's (15.4). Its
+    /// position is stored (AggregateAssociation::record_element, gate BD2
+    /// K3), and the choices of a nested group (`f.e.g => a`) by the record
+    /// type of element e. Elaboration routes the parts by these positions.
+    void resolve_block_formal_subelements(const std::vector<UnitId>& units)
+    {
+        std::unordered_map<std::uint32_t, std::unordered_map<std::uint32_t, std::uint32_t>>
+            record_positions;
+        for (auto* const region : block_regions(units)) {
+            for (const auto& association : region->port_map) {
+                if (!association.formal || !association.formal->analyzed
+                    || !association.formal->selected || !association.expression
+                    || selected_parts(*association.formal).size() != 1U) {
+                    continue;
+                }
+                const auto formal = design_.find_declaration(*association.formal->selected);
+                if (!formal || formal->vhdl == nullptr || !formal->vhdl->subtype) {
+                    continue;
+                }
+                if (const auto* const record = view_record_type(*formal->vhdl->subtype)) {
+                    store_subelement_positions(*association.expression, *record,
+                        record_positions);
+                }
+            }
+        }
+    }
+
+    void store_subelement_positions(const ExpressionId group,
+        const vhdl::TypeDefinition& record,
+        std::unordered_map<std::uint32_t, std::unordered_map<std::uint32_t, std::uint32_t>>&
+            record_positions)
+    {
+        auto& hir = design_.vhdl_hir;
+        const auto view = design_.find_expression(group);
+        if (!view || view->vhdl == nullptr
+            || view->vhdl->kind != vhdl::ExpressionKind::aggregate
+            || view->vhdl->marker != support::ExpressionMarker::vhdl_formal_subelements) {
+            return;
+        }
+        const auto position
+            = static_cast<std::size_t>(view->vhdl - hir.expressions().data());
+        auto [entry, inserted] = record_positions.try_emplace(record.id.value());
+        if (inserted) {
+            entry->second.reserve(record.record_elements.size());
+            for (std::uint32_t index { }; index < record.record_elements.size(); ++index) {
+                entry->second.emplace(
+                    support::vhdl_symbol(record.record_elements[index].name).index(), index);
+            }
+        }
+        const auto* const by_identifier = &entry->second;
+        const auto count = hir.expressions()[position].associations.size();
+        for (std::size_t item { }; item < count; ++item) {
+            const auto& association = hir.expressions()[position].associations[item];
+            if (association.choices.size() != 1U) {
+                continue;
+            }
+            const auto choice = design_.find_expression(association.choices.front());
+            if (!choice || choice->vhdl == nullptr
+                || choice->vhdl->kind != vhdl::ExpressionKind::name
+                || !choice->vhdl->referenced_name) {
+                continue;
+            }
+            const auto parts = selected_parts(*choice->vhdl->referenced_name);
+            if (parts.size() != 1U) {
+                continue;
+            }
+            const auto found = by_identifier->find(parts.front().index());
+            if (found == by_identifier->end()) {
+                continue;
+            }
+            const auto element = found->second;
+            const auto value = association.value;
+            hir.mutable_expressions()[position].associations[item].record_element = element;
+            if (const auto* const nested
+                = view_record_type(record.record_elements[element].subtype)) {
+                // The table of `record` stays in place: an unordered_map
+                // keeps its elements' addresses when the nested call adds.
+                store_subelement_positions(value, *nested, record_positions);
             }
         }
     }
@@ -1195,31 +4460,12 @@ private:
             (void)check(resolution, name, part_text(name, 0));
             return;
         }
-        // A selection through a package instance or generic package (4.9,
-        // 6.5.5) reaches declarations BD2 (V4) analyzes.
-        bool through_instance = false;
         std::size_t denoted_parts = parts.size();
         for (std::size_t i = 1; i < parts.size(); ++i) {
             if (denotation.kind == Denotation::Kind::object
                 || denotation.kind == Denotation::Kind::none) {
                 denoted_parts = i;
                 break; // 8.3, 8.4: the rest is selected by type
-            }
-            const auto instance_form = [&](const DeclarationId id) {
-                const auto view = design_.find_declaration(id);
-                return view && view->vhdl != nullptr
-                    && (view->vhdl->form == vhdl::DeclarationForm::package_instance
-                        || view->vhdl->form == vhdl::DeclarationForm::generic_package);
-            };
-            if (denotation.kind == Denotation::Kind::region && denotation.declaration
-                && instance_form(*denotation.declaration)) {
-                through_instance = true;
-            }
-            // An interface package denotes its template's region (6.5.5); the
-            // prefix itself is the generic package.
-            if (resolution.candidates.size() == 1U
-                && instance_form(resolution.candidates.front())) {
-                through_instance = true;
             }
             resolution = lookup_.member(denotation, parts[i], site.scope);
             if (resolution.status == Visibility::not_found) {
@@ -1242,16 +4488,56 @@ private:
             name.selected_parts = static_cast<std::uint8_t>(
                 std::min<std::size_t>(denoted_parts, 255U));
         }
-        if (through_instance) {
-            name.exemption = vhdl::AnalysisExemption::package_instance;
-        }
         // The simple name of an enclosing named construct (an entity,
         // architecture, process, block, generate or loop label, 8.3): no
-        // HIR declaration; the elaboration reads it from the name.
+        // HIR declaration; `construct` holds it.
         if (parts.size() == 1U && denotation.kind == Denotation::Kind::region
             && resolution.status != Visibility::found) {
-            name.exemption = vhdl::AnalysisExemption::no_declaration;
+            name.analyzed = false;
+            name.entity = vhdl::NameEntity::construct;
         }
+    }
+
+    /// IEEE 1076-2019 6.5.2: the mode view name of a view-based interface
+    /// denotes a mode view declaration visible at the interface (12.3,
+    /// 12.4). Resolved without the visibility errors; a name that is not
+    /// visible (no declaration, a selected name with no such member), is
+    /// ambiguous (homographs made potentially visible by several use
+    /// clauses, 12.4) or denotes anything but a mode view is
+    /// FSIM-VHDL-SEM-109, reported here from that resolution. Only a mode
+    /// view found is stored: the composer (compose_vhdl_mode_views) and
+    /// elaboration read it (gate BD2 K3).
+    void resolve_mode_view_name(const NameSite& site, vhdl::Name& name,
+        const std::vector<support::SymbolId>& parts, const TextPoint& at)
+    {
+        const bool was_quiet = quiet_;
+        quiet_ = true;
+        checked_status_ = Visibility::found;
+        auto copy = name;
+        resolve_ordinary(site, copy, parts, at);
+        quiet_ = was_quiet;
+        const auto* const view = copy.analyzed && copy.selected
+            ? design_.vhdl_hir.find_declaration(*copy.selected)
+            : nullptr;
+        if (view != nullptr && view->mode_view) {
+            name = std::move(copy);
+            return;
+        }
+        const auto* const interface = site.declaration
+            ? design_.vhdl_hir.find_declaration(*site.declaration)
+            : nullptr;
+        const std::string interface_name
+            = interface != nullptr ? interface->name : std::string { };
+        const std::string view_name
+            = name.spelling.empty() ? std::string { name.text() } : name.spelling;
+        error("FSIM-VHDL-SEM-109",
+            checked_status_ == Visibility::ambiguous
+                ? "mode view '" + view_name
+                    + "' is visible from multiple packages for interface '"
+                    + interface_name + "'"
+                : "mode view '" + view_name + "' is not visible for interface '"
+                    + interface_name + "'",
+            name.source);
     }
 
     static std::string prefix_text(const vhdl::Name& name, const std::size_t count)
@@ -1314,6 +4600,7 @@ private:
     }
 
     std::unordered_set<std::uint32_t> bound_labels_;
+    std::vector<DeclarationId>* library_named_marks_ { };
     // BD2 E2 shadow (verify only): the bound labels as the 2ca63ec8 vector.
     std::vector<support::SymbolId> shadow_bound_labels_;
     // BD2 E1 R1: scope_of_source memos, built once per run.
@@ -1341,25 +4628,161 @@ private:
     std::optional<Resolution> target_;
     // Set while a name whose absence is no error is resolved.
     bool quiet_ { };
+    // The status of the last resolution check() saw (a mode view name's
+    // SEM-109 message tells an ambiguous name from one not visible).
+    Visibility checked_status_ { Visibility::found };
     // (port map actual, formal port) of resolved instance formals.
     std::vector<std::pair<ExpressionId, DeclarationId>> conversion_formals_;
+    /// The generic clause (in order) of the entity or component each
+    /// instantiation of the analyzed units names, when it declares a formal
+    /// generic subprogram (bound after typing, C4b).
+    std::vector<std::pair<InstanceId, std::vector<DeclarationId>>> instance_generics_;
     CompiledDesign& design_;
     diagnostic::Engine& diagnostics_;
     Regions regions_;
     Lookup lookup_;
     support::SymbolId all_;
     bool failed_ { };
+    /// complete_written_forms: the direction of the last scalar range of
+    /// the types each declaration defines (by declaration id), made once
+    /// per pass when a subtype slice needs it.
+    std::optional<std::unordered_map<std::uint32_t, bool>> scalar_directions_;
 };
 
 } // namespace
 
+bool instantiate_vhdl_package_bodies(CompiledDesign& design, diagnostic::Engine& diagnostics)
+{
+    Analysis analysis(design, diagnostics, { }, { });
+    return analysis.copy_instance_bodies();
+}
+
 bool analyze_vhdl_names(CompiledDesign& design, const std::span<const UnitId> units,
     diagnostic::Engine& diagnostics,
     const std::span<const VhdlAvailablePrimary> available,
-    const std::span<const support::SymbolId> bound_labels)
+    const std::span<const support::SymbolId> bound_labels,
+    std::vector<DeclarationId>* const library_named_type_marks)
 {
-    Analysis analysis(design, diagnostics, available, bound_labels);
-    return analysis.run(units);
+    // Gate BD2 E3: the generic-mapped packages of the new units' package
+    // instantiations (4.9) are copied first, then every name is analyzed
+    // over regions that hold them.
+    // Design units are analyzed in order (13.5): the units before one that
+    // declares a package instantiation are analyzed, then its generic-mapped
+    // packages (4.9) are made, then analysis goes on.
+    const auto instance_unit = [&](const UnitId unit) {
+        const auto view = design.find_unit(unit);
+        const auto* const record = view ? view->vhdl : nullptr;
+        const auto* const items = design.vhdl_unit_items(unit);
+        return record != nullptr && record->package_instance && items != nullptr
+            && items->declarations.empty();
+    };
+    const auto declares_instances = [&](const UnitId unit) {
+        if (instance_unit(unit)) {
+            return true;
+        }
+        const auto* const items = design.vhdl_unit_items(unit);
+        if (items == nullptr) {
+            return false;
+        }
+        const auto view = design.find_unit(unit);
+        const auto local_generics = local_interface_generics(
+            design, view ? view->vhdl : nullptr, *items);
+        return std::ranges::any_of(items->declarations, [&](const std::uint32_t position) {
+            const auto& declaration = design.vhdl_hir.declarations()[position];
+            return declaration.form == vhdl::DeclarationForm::package_instance
+                || (view && view->vhdl != nullptr
+                    && open_interface_package(*view->vhdl, declaration, local_generics));
+        });
+    };
+    if (!std::ranges::any_of(units, declares_instances)) {
+        Analysis analysis(design, diagnostics, available, bound_labels);
+        analysis.collect_library_named_marks(library_named_type_marks);
+        return analysis.run(units);
+    }
+    std::unordered_set<std::uint32_t> done;
+    std::unordered_map<std::uint32_t, VhdlInstantiationResult> members;
+    std::vector<UnitId> batch;
+    const auto analyze_batch = [&]() {
+        if (batch.empty()) {
+            return true;
+        }
+        Analysis analysis(design, diagnostics, available, bound_labels);
+        analysis.collect_library_named_marks(library_named_type_marks);
+        analysis.use_instance_members(members);
+        if (!analysis.run(batch)) {
+            return false;
+        }
+        for (const auto unit : batch) {
+            done.insert(unit.value());
+        }
+        batch.clear();
+        return true;
+    };
+    std::unordered_set<std::uint32_t> run;
+    for (const auto unit : units) {
+        run.insert(unit.value());
+    }
+    // Units analyzed ahead of their position (a package declared in a block
+    // of a later unit, analyzed before that unit's instantiations).
+    std::unordered_set<std::uint32_t> ahead;
+    std::vector<std::uint32_t> visiting;
+    const auto process = [&](const auto& self, const UnitId unit) -> bool {
+        if (instance_unit(unit)) {
+            // Its own names first (13.5: analyzed in order), then the copy.
+            if (!analyze_batch()) {
+                return false;
+            }
+            batch.push_back(unit);
+            if (!analyze_batch()) {
+                return false;
+            }
+            Analysis instantiation(design, diagnostics, available, bound_labels);
+            instantiation.collect_library_named_marks(library_named_type_marks);
+            instantiation.use_instance_members(members);
+            return instantiation.instantiate_unit(unit, done);
+        }
+        if (declares_instances(unit)) {
+            if (!analyze_batch()) {
+                return false;
+            }
+            for (;;) {
+                Analysis instantiation(design, diagnostics, available, bound_labels);
+                instantiation.collect_library_named_marks(library_named_type_marks);
+                instantiation.use_instance_members(members);
+                const UnitId one[] { unit };
+                std::optional<UnitId> pending;
+                bool more = false;
+                if (instantiation.instantiate(one, done, run, pending, more)) {
+                    if (more) {
+                        continue;
+                    }
+                    break;
+                }
+                if (!pending || done.contains(pending->value())
+                    || std::ranges::find(visiting, pending->value()) != visiting.end()) {
+                    return false;
+                }
+                visiting.push_back(unit.value());
+                const bool analyzed_ahead = self(self, *pending) && analyze_batch();
+                visiting.pop_back();
+                if (!analyzed_ahead) {
+                    return false;
+                }
+                ahead.insert(pending->value());
+            }
+        }
+        batch.push_back(unit);
+        return true;
+    };
+    for (const auto unit : units) {
+        if (ahead.contains(unit.value())) {
+            continue;
+        }
+        if (!process(process, unit)) {
+            return false;
+        }
+    }
+    return analyze_batch();
 }
 
 } // namespace fsim::semantic

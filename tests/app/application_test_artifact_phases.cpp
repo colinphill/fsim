@@ -46,7 +46,7 @@ void ApplicationTestFixture::test_artifact_phase_semantics()
     static_assert(app::kSystemVerilogConstraintHirStateSchema == 47);
     static_assert(app::kSystemVerilogCoverageStateSchema == 10);
     static_assert(app::kSystemVerilogUvmStateSchema == 3);
-    static_assert(app::kVhdlHirStateSchema == 29);
+    static_assert(app::kVhdlHirStateSchema == 30);
     const auto copy_artifact_tree = [](
                                         const std::filesystem::path& source_root,
                                         const std::filesystem::path& destination) {
@@ -1056,6 +1056,7 @@ end architecture;
     semantic::vhdl::ModeViewElement mode_view_element;
     mode_view_element.element.spelling = "request";
     mode_view_element.element.canonical = "request";
+    mode_view_element.record_element = 0U;
     mode_view_element.form
         = semantic::vhdl::ModeViewElementForm::direction;
     mode_view_element.direction = semantic::vhdl::Direction::input;
@@ -1085,9 +1086,17 @@ end architecture;
     vhdl_2019_type.base.integer_storage_width = 64U;
     vhdl_2019_type.base.unspecified_class
         = semantic::vhdl::UnspecifiedTypeClass::array;
-    vhdl_2019_type.base.unspecified_component_classes = {
-        semantic::vhdl::UnspecifiedTypeClass::integer };
-    vhdl_2019_type.base.unspecified_component_type_marks = { "integer" };
+    // An anonymous index part of class integer and a named element part
+    // (6.5.3): the parts are subtype indications of their own.
+    semantic::vhdl::SubtypeIndication vhdl_2019_index_part;
+    vhdl_2019_index_part.unspecified_class
+        = semantic::vhdl::UnspecifiedTypeClass::integer;
+    semantic::vhdl::SubtypeIndication vhdl_2019_element_part;
+    semantic::vhdl::Name vhdl_2019_element_mark;
+    vhdl_2019_element_mark.spelling = "integer";
+    vhdl_2019_element_part.written_type_mark = vhdl_2019_element_mark;
+    vhdl_2019_type.base.unspecified_components
+        = { vhdl_2019_index_part, vhdl_2019_element_part };
     vhdl_2019_type.base.unspecified_array_index_count = 1U;
     vhdl_2019_type.base.unspecified_inference_identity
         = "vhdl-2019-round-trip:T";
@@ -1103,6 +1112,8 @@ end architecture;
     vhdl_2019_expression.inferred_type_identities = {
         "vhdl-2019-round-trip:T=integer" };
     vhdl_2019_expression.unspecified_type_inference_unique = true;
+    // A typed STD.REFLECTION method call stores its method row (16.12).
+    vhdl_2019_expression.served_method = std::uint16_t { 2U };
 
     auto& vhdl_2019_statement
         = vhdl_2019_hir.mutable_statements().front();
@@ -1127,6 +1138,9 @@ end architecture;
         && restored_vhdl_2019_hir->declarations().front()
                 .mode_view->elements.front().direction
             == semantic::vhdl::Direction::input
+        && restored_vhdl_2019_hir->declarations().front()
+                .mode_view->elements.front().record_element
+            == std::optional<std::uint32_t> { 0U }
         && restored_vhdl_2019_hir->declarations().front().interface_view
         && restored_vhdl_2019_hir->declarations()[1].callable
         && restored_vhdl_2019_hir->declarations()[1]
@@ -1147,6 +1161,8 @@ end architecture;
             == semantic::vhdl::ExpressionKind::conditional
         && restored_vhdl_2019_hir->expressions().front()
                 .unspecified_type_inference_unique
+        && restored_vhdl_2019_hir->expressions().front().served_method
+            == std::optional<std::uint16_t> { 2U }
         && restored_vhdl_2019_hir->statements().front().kind
             == semantic::vhdl::StatementKind::force
         && restored_vhdl_2019_hir->statements().front()
@@ -1164,6 +1180,44 @@ end architecture;
     assert(!app::serialize_vhdl_hir_state(
         invalid_vhdl_2019_hir, coverage_checkpoint->semantics,
         invalid_vhdl_2019_hir_diagnostics));
+    // A served method row past the STD.REFLECTION method table is rejected.
+    auto invalid_served_method_hir = *restored_vhdl_2019_hir;
+    invalid_served_method_hir.mutable_expressions().front().served_method
+        = std::uint16_t { 0xffffU };
+    diagnostic::Engine invalid_served_method_diagnostics;
+    assert(!app::serialize_vhdl_hir_state(
+        invalid_served_method_hir, coverage_checkpoint->semantics,
+        invalid_served_method_diagnostics));
+    // A record element position (6.5.7.1) is kept in a group of the
+    // individual associations of a record formal, and rejected elsewhere.
+    auto grouped_hir = *restored_vhdl_2019_hir;
+    {
+        auto& group = grouped_hir.mutable_expressions().front();
+        semantic::vhdl::AggregateAssociation element;
+        element.value = group.id;
+        element.record_element = 1U;
+        group.associations.push_back(std::move(element));
+        group.kind = semantic::vhdl::ExpressionKind::aggregate;
+        group.marker = support::ExpressionMarker::vhdl_formal_subelements;
+    }
+    diagnostic::Engine grouped_diagnostics;
+    const auto grouped_bytes = app::serialize_vhdl_hir_state(
+        grouped_hir, coverage_checkpoint->semantics, grouped_diagnostics);
+    assert(grouped_bytes && !grouped_diagnostics.has_error());
+    const auto restored_grouped = app::deserialize_vhdl_hir_state(
+        *grouped_bytes, "vhdl-2019-grouped-hir.bin",
+        coverage_checkpoint->semantics, grouped_diagnostics);
+    assert(restored_grouped
+        && restored_grouped->expressions().front().associations.back()
+                .record_element
+            == std::optional<std::uint32_t> { 1U });
+    auto ungrouped_hir = grouped_hir;
+    ungrouped_hir.mutable_expressions().front().marker
+        = support::ExpressionMarker::none;
+    diagnostic::Engine ungrouped_diagnostics;
+    assert(!app::serialize_vhdl_hir_state(
+        ungrouped_hir, coverage_checkpoint->semantics,
+        ungrouped_diagnostics));
 
     auto vhdl_2019_runtime_state = coverage_checkpoint->design.state();
     assert(!vhdl_2019_runtime_state.signal_info.empty());

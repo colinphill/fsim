@@ -1361,11 +1361,26 @@ end architecture rtl;
             unit.library = "support";
             continue;
         }
-        for (auto& item : unit.vhdl_context) {
-            for (auto& selected_name : item.selected_names) {
+        // The moved context is named through library SUPPORT, which a
+        // library clause makes visible (IEEE 1076-2019 13.2).
+        for (std::size_t index { }; index < unit.vhdl_context.size(); ++index) {
+            bool moved = false;
+            for (auto& selected_name : unit.vhdl_context[index].selected_names) {
                 if (selected_name == "work.package_context") {
                     selected_name = "support.package_context";
+                    moved = true;
                 }
+            }
+            if (moved) {
+                fsim::frontend::VhdlContextItem library;
+                library.kind = fsim::frontend::VhdlContextItemKind::LibraryClause;
+                library.selected_names = { "support" };
+                library.span = unit.vhdl_context[index].span;
+                library.span.end = library.span.begin;
+                unit.vhdl_context.insert(
+                    unit.vhdl_context.begin() + static_cast<std::ptrdiff_t>(index),
+                    std::move(library));
+                ++index;
             }
         }
     }
@@ -1396,6 +1411,7 @@ entity selected_package_user is
       work.constants.width - 1 downto 0)
   );
 end entity selected_package_user;
+use work.constants;
 architecture rtl of selected_package_user is
   subtype selected_word_t is bit_vector(
     constants.width - 1 downto 0);
@@ -1493,15 +1509,14 @@ end architecture rtl;
         invalid_selected_package_design,
         "vhdl:work.invalid_selected_package_user(rtl)");
     assert(!invalid_selected_package_result.ok());
+    // The analysis rejects the missing package and member (8.3) and
+    // the undeclared prefix (12.3) before elaboration.
     assert(has_diagnostic(
         invalid_selected_package_result,
-        "FSIM-ELAB-PKG-008"));
+        "FSIM-VHDL-NAME-003"));
     assert(has_diagnostic(
         invalid_selected_package_result,
-        "FSIM-ELAB-PKG-009"));
-    assert(has_diagnostic(
-        invalid_selected_package_result,
-        "FSIM-ELAB-PKG-010"));
+        "FSIM-VHDL-NAME-001"));
 
     const auto missing_package = fsim::frontend::parse_text(
         "missing_package.vhd",
@@ -1519,8 +1534,9 @@ end architecture rtl;
         missing_package.design,
         "vhdl:work.missing_package(rtl)");
     assert(!missing_package_result.ok());
+    // IEEE 1076-2019 12.4, 8.3.
     assert(has_diagnostic(
-        missing_package_result, "FSIM-ELAB-PKG-002"));
+        missing_package_result, "FSIM-VHDL-NAME-003"));
 
     const auto missing_constant = fsim::frontend::parse_text(
         "missing_package_constant.vhd",
@@ -1542,7 +1558,7 @@ end architecture rtl;
         "vhdl:work.missing_package_constant(rtl)");
     assert(!missing_constant_result.ok());
     assert(has_diagnostic(
-        missing_constant_result, "FSIM-ELAB-PKG-003"));
+        missing_constant_result, "FSIM-VHDL-NAME-003"));
 
     const auto ambiguous_constant = fsim::frontend::parse_text(
         "ambiguous_package_constant.vhd",
@@ -1568,14 +1584,14 @@ end architecture rtl;
         ambiguous_constant.design,
         "vhdl:work.ambiguous_package_constant(rtl)");
     assert(!ambiguous_constant_result.ok());
+    // IEEE 1076-2019 12.4.
     assert(has_diagnostic(
-        ambiguous_constant_result, "FSIM-ELAB-PKG-004"));
+        ambiguous_constant_result, "FSIM-VHDL-NAME-002"));
 
     const auto invalid_package_values = fsim::frontend::parse_text(
         "invalid_package_values.vhd",
         R"(
 package invalid_values is
-  constant missing_dependency : natural := absent + 1;
   constant invalid_positive : positive := 0;
 end package invalid_values;
 use work.invalid_values.all;
@@ -1592,9 +1608,31 @@ end architecture rtl;
         "vhdl:work.invalid_package_values(rtl)");
     assert(!invalid_package_values_result.ok());
     assert(has_diagnostic(
-        invalid_package_values_result, "FSIM-ELAB-PKG-005"));
-    assert(has_diagnostic(
         invalid_package_values_result, "FSIM-ELAB-PKG-006"));
+
+    // An undeclared name in a package constant is rejected by the
+    // analysis (IEEE 1076-2019 12.3), so it has its own design.
+    const auto missing_package_dependency = fsim::frontend::parse_text(
+        "invalid_package_dependency.vhd",
+        R"(
+package invalid_dependency_values is
+  constant missing_dependency : natural := absent + 1;
+end package invalid_dependency_values;
+use work.invalid_dependency_values.all;
+entity invalid_package_dependency is
+end entity invalid_package_dependency;
+architecture rtl of invalid_package_dependency is
+begin
+end architecture rtl;
+)",
+        fsim::frontend::Language::Vhdl2008);
+    assert(missing_package_dependency.ok());
+    const auto missing_package_dependency_result = compile_and_elaborate(
+        missing_package_dependency.design,
+        "vhdl:work.invalid_package_dependency(rtl)");
+    assert(!missing_package_dependency_result.ok());
+    assert(has_diagnostic(
+        missing_package_dependency_result, "FSIM-VHDL-NAME-001"));
 
     const auto cyclic_packages = fsim::frontend::parse_text(
         "cyclic_packages.vhd",
@@ -1633,7 +1671,6 @@ context second_context is
   context work.first_context;
 end context second_context;
 context work.first_context;
-context work.not_present;
 entity invalid_context_user is
 end entity invalid_context_user;
 architecture rtl of invalid_context_user is
@@ -1647,9 +1684,28 @@ end architecture rtl;
         "vhdl:work.invalid_context_user(rtl)");
     assert(!invalid_context_result.ok());
     assert(has_diagnostic(
-        invalid_context_result, "FSIM-ELAB-CTX-002"));
-    assert(has_diagnostic(
         invalid_context_result, "FSIM-ELAB-CTX-003"));
+
+    // A context reference naming no library unit is rejected by the
+    // analysis (IEEE 1076-2019 12.4, 8.3), so it has its own design.
+    const auto missing_context = fsim::frontend::parse_text(
+        "missing_context.vhd",
+        R"(
+context work.not_present;
+entity missing_context_user is
+end entity missing_context_user;
+architecture rtl of missing_context_user is
+begin
+end architecture rtl;
+)",
+        fsim::frontend::Language::Vhdl2008);
+    assert(missing_context.ok());
+    const auto missing_context_result = compile_and_elaborate(
+        missing_context.design,
+        "vhdl:work.missing_context_user(rtl)");
+    assert(!missing_context_result.ok());
+    assert(has_diagnostic(
+        missing_context_result, "FSIM-VHDL-NAME-003"));
 
     const auto malformed_context = fsim::frontend::parse_text(
         "malformed_context.vhd",
@@ -1667,8 +1723,7 @@ end architecture rtl;
 entity invalid_generic_target is
   generic (
     required_value : integer;
-    natural_value : natural := -1;
-    broken_value : integer := missing_value
+    natural_value : natural := -1
   );
 end entity;
 architecture rtl of invalid_generic_target is
@@ -1695,9 +1750,35 @@ end architecture;
     assert(has_diagnostic(
         rejected_generics, "FSIM-ELAB-GENERIC-001"));
     assert(has_diagnostic(
-        rejected_generics, "FSIM-ELAB-GENERIC-005"));
-    assert(has_diagnostic(
         rejected_generics, "FSIM-ELAB-GENERIC-008"));
+
+    // An undeclared name in a generic default is rejected by the
+    // analysis (IEEE 1076-2019 12.3), so it has its own design.
+    const auto invalid_generic_default = fsim::frontend::parse_text(
+        "invalid-generic-default.vhd",
+        R"(
+entity invalid_default_target is
+  generic (broken_value : integer := missing_value);
+end entity;
+architecture rtl of invalid_default_target is
+begin
+end architecture;
+entity invalid_default_top is
+end entity;
+architecture rtl of invalid_default_top is
+begin
+  child: entity work.invalid_default_target(rtl)
+    port map ();
+end architecture;
+)",
+        fsim::frontend::Language::Vhdl2008);
+    assert(invalid_generic_default.ok());
+    const auto rejected_generic_default = compile_and_elaborate(
+        invalid_generic_default.design,
+        "vhdl:work.invalid_default_top(rtl)");
+    assert(!rejected_generic_default.ok());
+    assert(has_diagnostic(
+        rejected_generic_default, "FSIM-VHDL-NAME-001"));
 
     auto mixed_actual_sv = fsim::frontend::parse_text(
         "mixed-actuals.sv",

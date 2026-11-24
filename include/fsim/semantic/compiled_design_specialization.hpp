@@ -874,7 +874,8 @@ private:
     detail::SharedCacheSlot<detail::ResolutionMemo> resolution_memo_;
     std::shared_ptr<detail::ResolutionMemo> iteration_family_memo_;
     // True only when construction received ValidatedCompiledDesign's proof
-    // that the immutable design's non-owning indexes are current.
+    // that the immutable design's non-owning indexes are current (carried
+    // to derived units; record lookups no longer depend on it, gate BD2 E3).
     bool validated_lookup_indexes_ { };
     SpecializedHirOverlay specialization_;
     std::vector<UnitId> replacement_units_;

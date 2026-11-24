@@ -7,6 +7,7 @@
 #include "fsim/semantic/compiled_design_specialization.hpp"
 #include "fsim/semantic/vhdl_native_identity.hpp"
 #include "fsim/semantic/vhdl_native_intrinsics.hpp"
+#include "fsim/semantic/vhdl_subtype_marks.hpp"
 #include "fsim/support/vhdl_standard_package_form.hpp"
 #include "../../src/semantic/integral_identity_memo.hpp"
 #include <algorithm>
@@ -1374,6 +1375,14 @@ ExpressionId add_vhdl_dependent_expression(LinkBundleBuilder& builder,
     expression.range_direction = vhdl::range_direction_of_reserved_word(expression.text);
     expression.source = builder.source;
     expression.origin = builder.origin;
+    // A name denoting one generic carries the selection analysis stores
+    // for it (gate BD D6': stored results only, never its spelling).
+    if (dependencies.generics.size() == 1U && dependencies.parameters.empty()
+        && dependencies.types.empty() && dependencies.packages.empty()) {
+        expression.referenced_name = vhdl_name(text, builder.source);
+        expression.referenced_name->selected = dependencies.generics.front();
+        expression.referenced_name->analyzed = true;
+    }
     expression.dependencies = std::move(dependencies);
     builder.vhdl_hir.mutable_expressions().push_back(
         std::move(expression));
@@ -2699,6 +2708,7 @@ void test_vhdl_call_package_link_references()
             expression.referenced_name = vhdl_name(
                 std::string { spelling }, builder.source);
             expression.referenced_name->selected = selected;
+            expression.referenced_name->analyzed = true;
         }
         builder.vhdl_hir.mutable_expressions().push_back(
             std::move(expression));
@@ -4300,6 +4310,7 @@ void test_compiled_design_resolver_generic_callable_profile()
     type_expression_record.referenced_name.emplace();
     type_expression_record.referenced_name->spelling = "integer";
     type_expression_record.referenced_name->canonical = "integer";
+    type_expression_record.referenced_name->analyzed = true;
     type_expression_record.source = builder.source;
     type_expression_record.origin = builder.origin;
     builder.vhdl_hir.mutable_expressions().push_back(
@@ -4719,6 +4730,9 @@ void test_compiled_vhdl_resolver_active_formal_range_direction()
         expression.text = name;
         expression.referenced_name = vhdl_name(name, builder.source);
         expression.referenced_name->selected = selected;
+        // The prefix as name analysis stores it (12.3; gate BD2 K3: the
+        // resolver reads only an analyzed name's result).
+        expression.referenced_name->analyzed = true;
         expression.source = builder.source;
         expression.origin = builder.origin;
         builder.vhdl_hir.mutable_expressions().push_back(
@@ -4921,6 +4935,8 @@ void test_compiled_vhdl_resolver_scalar_range_direction()
         expression.text = name;
         expression.referenced_name = vhdl_name(name, builder.source);
         expression.referenced_name->selected = selected;
+        // Analysis stores the selection (gate BD D6': stored results only).
+        expression.referenced_name->analyzed = true;
         expression.source = builder.source;
         expression.origin = builder.origin;
         builder.vhdl_hir.mutable_expressions().push_back(
@@ -5005,6 +5021,7 @@ void test_compiled_vhdl_resolver_scalar_range_direction()
         = vhdl_name("builtin_integer_index_t", builder.source);
     raw_dimension.index_subtype.selected
         = builtin_integer_index_declaration;
+    raw_dimension.index_subtype.analyzed = true;
     raw_dimension.constraint = raw_array_range;
     raw_dimension.unconstrained = false;
 
@@ -5207,6 +5224,7 @@ void test_compiled_vhdl_resolver_enumeration_array_bounds()
         expression.operands = std::move(operands);
         expression.referenced_name = vhdl_name(text, builder.source);
         expression.referenced_name->selected = selected;
+        expression.referenced_name->analyzed = true;
         builder.vhdl_hir.mutable_expressions().push_back(
             std::move(expression));
         return id;
@@ -5317,6 +5335,7 @@ void test_compiled_vhdl_resolver_enumeration_array_bounds()
     vhdl::ArrayDimension dimension;
     dimension.index_subtype = vhdl_name("Index_T", builder.source);
     dimension.index_subtype.selected = index_declaration;
+    dimension.index_subtype.analyzed = true;
     dimension.unconstrained = true;
     dimension.source = builder.source;
     array_definition->array_dimensions.push_back(std::move(dimension));
@@ -5335,6 +5354,7 @@ void test_compiled_vhdl_resolver_enumeration_array_bounds()
     vhdl::ArrayDimension boolean_dimension;
     boolean_dimension.index_subtype = vhdl_name("Boolean_T", builder.source);
     boolean_dimension.index_subtype.selected = boolean_declaration;
+    boolean_dimension.index_subtype.analyzed = true;
     boolean_dimension.unconstrained = true;
     boolean_dimension.source = builder.source;
     boolean_array_definition->array_dimensions.push_back(
@@ -5355,6 +5375,7 @@ void test_compiled_vhdl_resolver_enumeration_array_bounds()
     vhdl::ArrayDimension declared_dimension;
     declared_dimension.index_subtype = vhdl_name("Index_T", builder.source);
     declared_dimension.index_subtype.selected = index_declaration;
+    declared_dimension.index_subtype.analyzed = true;
     vhdl::RangeConstraint declared_range;
     declared_range.kind = vhdl::RangeKind::array_index;
     declared_range.left_expression = low;
@@ -5955,6 +5976,10 @@ void test_specialized_hir_unit()
         [](const auto& expression) { return expression.text == "17"; });
     vhdl::SubtypeIndication bound_vector;
     bound_vector.type_mark.spelling = "bit_vector";
+    // STANDARD's BIT_VECTOR as analysis stores the mark (16.3; gate BD2
+    // K3: its row, never its spelling).
+    vhdl::set_standard_mark(
+        bound_vector, fsim::support::StandardDeclaration::bit_vector);
     vhdl::RangeConstraint bound_range;
     bound_range.left_expression = fixture.entity_expression;
     bound_range.right = 0;
@@ -5969,11 +5994,12 @@ void test_specialized_hir_unit()
     const CompiledDesignResolver bound_resolver {
         *specialized_vhdl, bound_frames
     };
-    const auto bound_type_identity = bound_resolver.resolve_vhdl_type_identity(
-        "bit_vector", specialized_vhdl->scope());
-    assert(bound_type_identity.status == CompiledResolutionStatus::unique
-        && !bound_type_identity.type
-        && bound_type_identity.builtin_type
+    const auto bound_type_identity = bound_resolver.stored_vhdl_type_identity(
+        bound_vector, specialized_vhdl->scope());
+    assert(bound_type_identity
+        && bound_type_identity->status == CompiledResolutionStatus::unique
+        && !bound_type_identity->type
+        && bound_type_identity->builtin_type
             == vhdl::BuiltinTypeIdentity::std_standard_bit_vector);
     const auto bound_effective = bound_resolver.effective_vhdl_subtype(
         bound_vector, specialized_vhdl->scope());
@@ -6659,6 +6685,7 @@ void test_specialized_hir_vhdl_while_function()
                   expression.referenced_name->spelling = expression.text;
                   expression.referenced_name->canonical = expression.text;
                   expression.referenced_name->selected = selected;
+                  expression.referenced_name->analyzed = true;
               }
               builder.vhdl_hir.mutable_expressions().push_back(
                   std::move(expression));
@@ -7042,6 +7069,7 @@ void test_specialized_hir_vhdl_integer_exponentiation()
                   expression.referenced_name->spelling = expression.text;
                   expression.referenced_name->canonical = expression.text;
                   expression.referenced_name->selected = selected;
+                  expression.referenced_name->analyzed = true;
               }
               builder.vhdl_hir.mutable_expressions().push_back(
                   std::move(expression));
@@ -7257,6 +7285,7 @@ void denote_call(LinkBundleBuilder& builder, const ExpressionId call,
     record->referenced_name->spelling = record->text;
     record->referenced_name->canonical = record->text;
     record->referenced_name->overloads = declarations;
+    record->referenced_name->analyzed = true;
 }
 
 void test_specialized_hir_vhdl_packed_constant_function()
@@ -7397,6 +7426,15 @@ void test_specialized_hir_vhdl_packed_constant_function()
         function_record.callable->return_type.emplace();
         function_record.callable->return_type->type_mark.spelling
             = signed_value ? "integer" : "natural";
+        // Analysis stores the STANDARD row the mark denotes (16.3).
+        auto& written_return
+            = function_record.callable->return_type->written_type_mark;
+        written_return = vhdl_name(
+            signed_value ? "integer" : "natural", builder.source);
+        written_return->standard = signed_value
+            ? fsim::support::StandardDeclaration::integer
+            : fsim::support::StandardDeclaration::natural;
+        written_return->analyzed = true;
         function_record.callable->return_type->domain
             = vhdl::ValueDomain::integer;
         function_record.native_intrinsic = numeric_std_native_id(
@@ -7516,6 +7554,7 @@ void test_specialized_hir_vhdl_packed_constant_function()
                   expression.referenced_name->spelling = expression.text;
                   expression.referenced_name->canonical = expression.text;
                   expression.referenced_name->selected = selected;
+                  expression.referenced_name->analyzed = true;
               }
               builder.vhdl_hir.mutable_expressions().push_back(
                   std::move(expression));
@@ -7558,8 +7597,14 @@ void test_specialized_hir_vhdl_packed_constant_function()
     const auto binary = [&](const std::string& operation,
                             const ExpressionId left,
                             const ExpressionId right) {
-        return add_expression(vhdl::ExpressionKind::binary,
+        const auto id = add_expression(vhdl::ExpressionKind::binary,
             operation, { left, right });
+        // No declared function denotes the operator here: analysis stores
+        // an analyzed, empty result (the implicit operation, 9.2, 12.5).
+        auto& stored = builder.vhdl_hir.mutable_expressions().back();
+        stored.referenced_name = vhdl_name(operation, builder.source);
+        stored.referenced_name->analyzed = true;
+        return id;
     };
     const auto function = add_declaration(DeclarationKind::function,
         vhdl::DeclarationForm::function, "gf_pow_u");
@@ -7705,8 +7750,13 @@ void test_specialized_hir_vhdl_packed_constant_function()
         record->referenced_name->spelling = "to_unsigned";
         record->referenced_name->canonical = "to_unsigned";
         record->referenced_name->overloads = { to_unsigned_function };
+        record->referenced_name->analyzed = true;
     }
-    const auto set_to_integer_overloads = [&](const ExpressionId call) {
+    // Typing selects the overload the operand's type decides (12.5) and
+    // narrows the name to it; an operand of no type leaves both visible
+    // (ambiguous: typing rejects it, the evaluator folds nothing).
+    const auto set_to_integer_overloads = [&](const ExpressionId call,
+        const std::optional<DeclarationId> chosen = std::nullopt) {
         auto record = std::ranges::find(
             builder.vhdl_hir.mutable_expressions(), call,
             &vhdl::Expression::id);
@@ -7717,6 +7767,11 @@ void test_specialized_hir_vhdl_packed_constant_function()
         record->referenced_name->overloads = {
             unsigned_to_integer, signed_to_integer
         };
+        if (chosen) {
+            record->referenced_name->selected = chosen;
+            record->referenced_name->overloads = { *chosen };
+        }
+        record->referenced_name->analyzed = true;
     };
     const auto slice_constant_initializer = add_expression(
         vhdl::ExpressionKind::string_literal, "\"00000111\"");
@@ -7739,20 +7794,20 @@ void test_specialized_hir_vhdl_packed_constant_function()
         unsigned_type);
     const auto packed_function_to_integer = add_expression(
         vhdl::ExpressionKind::call, "to_integer", { unsigned_cast });
-    set_to_integer_overloads(packed_function_to_integer);
+    set_to_integer_overloads(packed_function_to_integer, unsigned_to_integer);
     const auto sliced_unsigned = add_expression(
         vhdl::ExpressionKind::slice, "downto",
         { name("slice_constant", slice_constant), literal(2), zero });
     const auto sliced_to_integer_call = add_expression(
         vhdl::ExpressionKind::call, "to_integer", { sliced_unsigned });
-    set_to_integer_overloads(sliced_to_integer_call);
+    set_to_integer_overloads(sliced_to_integer_call, unsigned_to_integer);
     const auto out_of_range_unsigned = add_expression(
         vhdl::ExpressionKind::slice, "downto",
         { name("slice_constant", slice_constant), literal(8), zero });
     const auto out_of_range_to_integer_call = add_expression(
         vhdl::ExpressionKind::call, "to_integer",
         { out_of_range_unsigned });
-    set_to_integer_overloads(out_of_range_to_integer_call);
+    set_to_integer_overloads(out_of_range_to_integer_call, unsigned_to_integer);
     const auto signed_bits = add_expression(
         vhdl::ExpressionKind::string_literal, "\"1110\"");
     const auto signed_cast = add_expression(
@@ -7760,7 +7815,7 @@ void test_specialized_hir_vhdl_packed_constant_function()
     const auto signed_to_integer_call = add_expression(
         vhdl::ExpressionKind::call, "to_integer",
         { signed_cast });
-    set_to_integer_overloads(signed_to_integer_call);
+    set_to_integer_overloads(signed_to_integer_call, signed_to_integer);
     const auto unknown_bits = add_expression(
         vhdl::ExpressionKind::string_literal, "\"10X1\"");
     const auto unknown_unsigned = add_expression(
@@ -7768,7 +7823,7 @@ void test_specialized_hir_vhdl_packed_constant_function()
         unsigned_type);
     const auto unknown_to_integer = add_expression(
         vhdl::ExpressionKind::call, "to_integer", { unknown_unsigned });
-    set_to_integer_overloads(unknown_to_integer);
+    set_to_integer_overloads(unknown_to_integer, unsigned_to_integer);
     const auto untyped_bits = add_expression(
         vhdl::ExpressionKind::string_literal, "\"1010\"");
     const auto ambiguous_to_integer = add_expression(
@@ -7788,7 +7843,7 @@ void test_specialized_hir_vhdl_packed_constant_function()
         unsigned_type);
     const auto oversized_to_integer = add_expression(
         vhdl::ExpressionKind::call, "to_integer", { oversized_unsigned });
-    set_to_integer_overloads(oversized_to_integer);
+    set_to_integer_overloads(oversized_to_integer, unsigned_to_integer);
     const auto runtime_call = add_expression(
         vhdl::ExpressionKind::call, "gf_pow_u",
         { name("runtime", runtime), literal(8), literal(1) }, function);
@@ -7840,6 +7895,7 @@ void test_specialized_hir_vhdl_packed_constant_function()
         record->referenced_name->spelling = "to_unsigned";
         record->referenced_name->canonical = "to_unsigned";
         record->referenced_name->overloads = { to_unsigned_function };
+        record->referenced_name->analyzed = true;
     }
     const auto add_constant_return_function
         = [&](std::string function_name,
@@ -8003,8 +8059,9 @@ void test_specialized_hir_vhdl_packed_constant_function()
         packed_function_to_integer);
     assert(conversion_call && conversion_call->vhdl != nullptr
         && conversion_call->vhdl->referenced_name
-        && !conversion_call->vhdl->referenced_name->selected
-        && conversion_call->vhdl->referenced_name->overloads.size() == 2U);
+        && conversion_call->vhdl->referenced_name->selected
+            == unsigned_to_integer
+        && conversion_call->vhdl->referenced_name->overloads.size() == 1U);
     const std::array<SpecializedHirActualIdentity, 0> actuals { };
     const auto specialized = make_specialized_hir_unit(
         design, unit, actuals);
@@ -8133,6 +8190,7 @@ void test_specialized_hir_vhdl_generated_packed_constant_iterator()
                   expression.referenced_name->spelling = expression.text;
                   expression.referenced_name->canonical = expression.text;
                   expression.referenced_name->selected = selected;
+                  expression.referenced_name->analyzed = true;
               }
               builder.vhdl_hir.mutable_expressions().push_back(
                   std::move(expression));
@@ -8320,6 +8378,7 @@ void test_specialized_hir_vhdl_selection_constant_function()
                   expression.referenced_name->spelling = expression.text;
                   expression.referenced_name->canonical = expression.text;
                   expression.referenced_name->selected = selected;
+                  expression.referenced_name->analyzed = true;
               }
               builder.vhdl_hir.mutable_expressions().push_back(
                   std::move(expression));
@@ -8485,6 +8544,7 @@ void test_specialized_hir_vhdl_local_array_constant_function()
     // packages are units of the design, as analysis supplies them.
     std::vector<CompiledReference> references;
     std::optional<UnitId> numeric_std_unit;
+    std::optional<TypeId> vector_type;
     for (const char* const package : { "std_logic_1164", "numeric_std" }) {
         const auto package_unit = builder.add_vhdl_unit(
             UnitKind::vhdl_package, vhdl::UnitKind::package, package, {},
@@ -8492,7 +8552,7 @@ void test_specialized_hir_vhdl_local_array_constant_function()
         if (std::string_view { package } == "numeric_std") {
             numeric_std_unit = package_unit;
         } else {
-            add_native_vector_type(builder, package_unit,
+            vector_type = add_native_vector_type(builder, package_unit,
                 VhdlNativePackage::ieee_std_logic_1164,
                 VhdlNativeName::std_logic_vector, "std_logic_vector");
         }
@@ -8541,6 +8601,7 @@ void test_specialized_hir_vhdl_local_array_constant_function()
                   expression.referenced_name->canonical
                       = expression.text;
                   expression.referenced_name->selected = selected;
+                  expression.referenced_name->analyzed = true;
               }
               builder.vhdl_hir.mutable_expressions().push_back(
                   std::move(expression));
@@ -8580,15 +8641,37 @@ void test_specialized_hir_vhdl_local_array_constant_function()
         return add_expression(vhdl::ExpressionKind::name,
             spelling, { }, declaration);
     };
+    // What analysis and typing store (gate BD D6'): an operator no
+    // declared function denotes is the implicit operation (an analyzed,
+    // empty name, 9.2); INTEGER is its STANDARD row (16.3); STD_LOGIC_VECTOR
+    // is IEEE.STD_LOGIC_1164's declaration.
     const auto binary = [&](const std::string& operation,
                             const ExpressionId left,
                             const ExpressionId right) {
-        return add_expression(vhdl::ExpressionKind::binary,
+        const auto id = add_expression(vhdl::ExpressionKind::binary,
             operation, { left, right });
+        auto& stored = builder.vhdl_hir.mutable_expressions().back();
+        stored.referenced_name = vhdl_name(operation, builder.source);
+        stored.referenced_name->analyzed = true;
+        return id;
     };
-    const auto integer_subtype = [] {
+    assert(vector_type);
+    const auto vector_declaration = [&] {
+        const auto found = std::ranges::find(builder.vhdl_hir.types(),
+            *vector_type, &vhdl::TypeDefinition::id);
+        assert(found != builder.vhdl_hir.types().end());
+        return found->declaration;
+    }();
+    const auto integer_mark = [&] {
+        auto mark = vhdl_name("integer", builder.source);
+        mark.standard = fsim::support::StandardDeclaration::integer;
+        mark.analyzed = true;
+        return mark;
+    };
+    const auto integer_subtype = [&] {
         vhdl::SubtypeIndication subtype;
         subtype.type_mark.spelling = "integer";
+        subtype.written_type_mark = integer_mark();
         subtype.provided_type = vhdl::ProvidedType::integer;
         subtype.domain = vhdl::ValueDomain::integer;
         return subtype;
@@ -8597,6 +8680,11 @@ void test_specialized_hir_vhdl_local_array_constant_function()
                                     const ExpressionId right) {
         vhdl::SubtypeIndication subtype;
         subtype.type_mark.spelling = "std_logic_vector";
+        subtype.type_mark.target = *vector_type;
+        subtype.written_type_mark = vhdl_name(
+            "std_logic_vector", builder.source);
+        subtype.written_type_mark->selected = vector_declaration;
+        subtype.written_type_mark->analyzed = true;
         subtype.provided_type = vhdl::ProvidedType::std_logic_vector;
         subtype.domain = vhdl::ValueDomain::logic9;
         vhdl::RangeConstraint range;
@@ -8702,7 +8790,7 @@ void test_specialized_hir_vhdl_local_array_constant_function()
     cells_definition.name = "cell_array_t";
     cells_definition.element_subtype = vector_subtype(m_minus_one, zero);
     vhdl::ArrayDimension cells_dimension;
-    cells_dimension.index_subtype.spelling = "integer";
+    cells_dimension.index_subtype = integer_mark();
     cells_dimension.constraint.emplace();
     cells_dimension.constraint->kind = vhdl::RangeKind::array_index;
     cells_dimension.constraint->left = 0;
@@ -8805,7 +8893,8 @@ void test_specialized_hir_vhdl_local_array_constant_function()
     const auto cells_m_read = add_expression(
         vhdl::ExpressionKind::index, "index", { cells_name, m_name });
     const auto cast_cells_m = add_expression(
-        vhdl::ExpressionKind::call, "std_logic_vector", { cells_m_read });
+        vhdl::ExpressionKind::call, "std_logic_vector", { cells_m_read },
+        vector_declaration);
     const auto high_left = binary("-", total_bits, one);
     const auto high_right = binary("*", m_name, m_name);
     const auto high_target = add_expression(
@@ -8817,7 +8906,7 @@ void test_specialized_hir_vhdl_local_array_constant_function()
         vhdl::ExpressionKind::index, "index", { cells_name, zero });
     const auto cast_cells_zero = add_expression(
         vhdl::ExpressionKind::call, "std_logic_vector",
-        { cells_zero_read });
+        { cells_zero_read }, vector_declaration);
     const auto low_target = add_expression(
         vhdl::ExpressionKind::slice, "downto",
         { name("result", result), m_minus_one, zero });
@@ -8903,9 +8992,25 @@ void test_specialized_hir_vhdl_integer_array_constant_function()
     const auto logic_package = builder.add_vhdl_unit(
         UnitKind::vhdl_package, vhdl::UnitKind::package, "std_logic_1164",
         {}, "ieee");
-    add_native_vector_type(builder, logic_package,
+    const auto vector_type = add_native_vector_type(builder, logic_package,
         VhdlNativePackage::ieee_std_logic_1164,
         VhdlNativeName::std_logic_vector, "std_logic_vector");
+    const auto vector_declaration = [&] {
+        const auto found = std::ranges::find(builder.vhdl_hir.types(),
+            vector_type, &vhdl::TypeDefinition::id);
+        assert(found != builder.vhdl_hir.types().end());
+        return found->declaration;
+    }();
+    // What analysis stores for a mark (gate BD D6'): a STANDARD type by its
+    // row (16.3), STD_LOGIC_VECTOR by IEEE.STD_LOGIC_1164's declaration.
+    const auto standard_mark = [&](const std::string& spelling,
+                                   const fsim::support::StandardDeclaration
+                                       row) {
+        auto mark = vhdl_name(spelling, builder.source);
+        mark.standard = row;
+        mark.analyzed = true;
+        return mark;
+    };
     // The package reference the use clause makes (analysis records it).
     std::vector<CompiledReference> references;
     references.push_back(CompiledReference {
@@ -8947,6 +9052,7 @@ void test_specialized_hir_vhdl_integer_array_constant_function()
             expression.referenced_name->spelling = expression.text;
             expression.referenced_name->canonical = expression.text;
             expression.referenced_name->selected = selected;
+            expression.referenced_name->analyzed = true;
         }
         builder.vhdl_hir.mutable_expressions().push_back(
             std::move(expression));
@@ -8970,9 +9076,11 @@ void test_specialized_hir_vhdl_integer_array_constant_function()
             std::move(declaration));
         return id;
     };
-    const auto integer_subtype = [] {
+    const auto integer_subtype = [&] {
         vhdl::SubtypeIndication subtype;
         subtype.type_mark.spelling = "integer";
+        subtype.written_type_mark = standard_mark("integer",
+            fsim::support::StandardDeclaration::integer);
         subtype.provided_type = vhdl::ProvidedType::integer;
         subtype.domain = vhdl::ValueDomain::integer;
         return subtype;
@@ -8981,6 +9089,11 @@ void test_specialized_hir_vhdl_integer_array_constant_function()
                                     const std::int64_t right) {
         vhdl::SubtypeIndication subtype;
         subtype.type_mark.spelling = "std_logic_vector";
+        subtype.type_mark.target = vector_type;
+        subtype.written_type_mark = vhdl_name(
+            "std_logic_vector", builder.source);
+        subtype.written_type_mark->selected = vector_declaration;
+        subtype.written_type_mark->analyzed = true;
         subtype.provided_type = vhdl::ProvidedType::std_logic_vector;
         subtype.domain = vhdl::ValueDomain::logic9;
         vhdl::RangeConstraint range;
@@ -9013,8 +9126,13 @@ void test_specialized_hir_vhdl_integer_array_constant_function()
     const auto binary = [&](const std::string& operation,
                             const ExpressionId left,
                             const ExpressionId right) {
-        return expression(vhdl::ExpressionKind::binary,
+        const auto id = expression(vhdl::ExpressionKind::binary,
             operation, { left, right });
+        // The implicit operation: an analyzed, empty name (9.2, 12.5).
+        auto& stored = builder.vhdl_hir.mutable_expressions().back();
+        stored.referenced_name = vhdl_name(operation, builder.source);
+        stored.referenced_name->analyzed = true;
+        return id;
     };
     const auto add_statement = [&](const ScopeId statement_scope,
                                    const vhdl::StatementKind kind) {
@@ -9068,6 +9186,12 @@ void test_specialized_hir_vhdl_integer_array_constant_function()
             = element_domain == vhdl::ValueDomain::integer
             ? "integer"
             : "boolean";
+        definition.element_subtype->written_type_mark
+            = element_domain == vhdl::ValueDomain::integer
+            ? standard_mark("integer",
+                  fsim::support::StandardDeclaration::integer)
+            : standard_mark("boolean",
+                  fsim::support::StandardDeclaration::boolean);
         definition.element_subtype->domain = element_domain;
         definition.element_subtype->provided_type
             = element_domain == vhdl::ValueDomain::integer
@@ -9082,7 +9206,8 @@ void test_specialized_hir_vhdl_integer_array_constant_function()
         for (std::size_t dimension_index { };
              dimension_index < dimension_count; ++dimension_index) {
             vhdl::ArrayDimension dimension;
-            dimension.index_subtype.spelling = "natural";
+            dimension.index_subtype = standard_mark("natural",
+                fsim::support::StandardDeclaration::natural);
             dimension.constraint.emplace();
             dimension.constraint->kind = vhdl::RangeKind::array_index;
             dimension.constraint->left = 0;
@@ -9229,7 +9354,8 @@ void test_specialized_hir_vhdl_integer_array_constant_function()
         vhdl::ExpressionKind::call, "to_unsigned",
         { nested_read, literal(10) });
     const auto cast_result = expression(
-        vhdl::ExpressionKind::call, "std_logic_vector", { unsigned_result });
+        vhdl::ExpressionKind::call, "std_logic_vector", { unsigned_result },
+        vector_declaration);
     const auto return_statement = add_statement(
         scope, vhdl::StatementKind::return_statement);
     auto return_record = std::ranges::find(
@@ -9465,6 +9591,7 @@ void test_specialized_hir_vhdl_integer_array_rejects_shadowed_integer()
     name_expression.referenced_name->spelling = "shadowed_values";
     name_expression.referenced_name->canonical = "shadowed_values";
     name_expression.referenced_name->selected = values;
+    name_expression.referenced_name->analyzed = true;
     builder.vhdl_hir.mutable_expressions().push_back(
         std::move(name_expression));
     const auto zero = builder.model.add_expression_identity(
@@ -9530,6 +9657,7 @@ void test_specialized_hir_vhdl_integer_array_rejects_shadowed_integer()
     call_expression.referenced_name->canonical
         = "read_shadowed_integer_array";
     call_expression.referenced_name->selected = function;
+    call_expression.referenced_name->analyzed = true;
     builder.vhdl_hir.mutable_expressions().push_back(
         std::move(call_expression));
 
@@ -9585,6 +9713,13 @@ void test_specialized_hir_vhdl_packed_array_projection()
                   expression.referenced_name->canonical
                       = expression.text;
                   expression.referenced_name->selected = selected;
+                  expression.referenced_name->analyzed = true;
+              } else if (kind == vhdl::ExpressionKind::binary) {
+                  // The implicit operation: analysis stores an analyzed,
+                  // empty name (9.2, 12.5; gate BD D6').
+                  expression.referenced_name = vhdl_name(
+                      expression.text, builder.source);
+                  expression.referenced_name->analyzed = true;
               }
               builder.vhdl_hir.mutable_expressions().push_back(
                   std::move(expression));
@@ -10284,6 +10419,7 @@ void test_compiled_design_normalization()
     vhdl_constant_reference.canonical = "local_constant";
     vhdl_constant_reference.source = vhdl_constant_name.source;
     vhdl_constant_reference.selected = vhdl_constant;
+    vhdl_constant_reference.analyzed = true;
     vhdl_constant_name.referenced_name = vhdl_constant_reference;
     vhdl.push_back(std::move(vhdl_constant_name));
 
@@ -10307,6 +10443,7 @@ void test_compiled_design_normalization()
     vhdl_formal_reference.canonical = "value";
     vhdl_formal_reference.source = vhdl_formal_name.source;
     vhdl_formal_reference.selected = vhdl_formal;
+    vhdl_formal_reference.analyzed = true;
     vhdl_formal_name.referenced_name = vhdl_formal_reference;
     vhdl.push_back(std::move(vhdl_formal_name));
     vhdl.push_back(vhdl_expression(
@@ -10352,6 +10489,7 @@ void test_compiled_design_normalization()
     vhdl_function_reference.canonical = "add_three";
     vhdl_function_reference.source = vhdl_call.source;
     vhdl_function_reference.selected = vhdl_function;
+    vhdl_function_reference.analyzed = true;
     vhdl_call.referenced_name = vhdl_function_reference;
     vhdl.push_back(std::move(vhdl_call));
 
@@ -10374,6 +10512,7 @@ void test_compiled_design_normalization()
     vhdl_impure_reference.spelling = "impure_add_three";
     vhdl_impure_reference.canonical = "impure_add_three";
     vhdl_impure_reference.selected = vhdl_impure_function;
+    vhdl_impure_reference.analyzed = true;
     vhdl_impure_call.referenced_name = vhdl_impure_reference;
     vhdl.push_back(std::move(vhdl_impure_call));
 
@@ -10427,6 +10566,7 @@ void test_compiled_design_normalization()
     vhdl_recursive_reference.spelling = "recursive_constant";
     vhdl_recursive_reference.canonical = "recursive_constant";
     vhdl_recursive_reference.selected = vhdl_recursive_function;
+    vhdl_recursive_reference.analyzed = true;
     vhdl_recursive_call.referenced_name = vhdl_recursive_reference;
     vhdl.push_back(std::move(vhdl_recursive_call));
     const auto vhdl_recursive_return
@@ -10764,7 +10904,7 @@ void test_vhdl_nominal_constant_provenance()
     const auto [package_alias_declaration, package_alias_type] = add_type(
         package_id, package_scope, "Alias_Index_T",
         vhdl::TypeForm::subtype, TypeKind::subtype,
-        "Index_T", package_index_type, std::nullopt);
+        "Index_T", package_index_type, package_index_type);
     static_cast<void>(package_index_declaration);
     static_cast<void>(package_alias_declaration);
     const auto [shadow_declaration, shadow_type] = add_type(
@@ -10793,6 +10933,21 @@ void test_vhdl_nominal_constant_provenance()
             vhdl::TypeForm::subtype, TypeKind::subtype,
             "integer", integer_type, integer_type, true);
     static_cast<void>(ordinary_subtype_declaration);
+    {
+        // `subtype Ordinary_Integer_Subtype is INTEGER range ...`: analysis
+        // stores the STANDARD row the base mark denotes (16.3); STD.STANDARD
+        // has no HIR unit whose INTEGER could be a declaration.
+        auto ordinary = std::ranges::find(
+            design.mutable_vhdl().mutable_types(), ordinary_subtype_type,
+            &vhdl::TypeDefinition::id);
+        assert(ordinary != design.mutable_vhdl().mutable_types().end());
+        ordinary->base.type_mark.target = TypeId { };
+        ordinary->base.written_type_mark
+            = vhdl_name("integer", package_source);
+        ordinary->base.written_type_mark->standard
+            = fsim::support::StandardDeclaration::integer;
+        ordinary->base.written_type_mark->analyzed = true;
+    }
     const auto declared_integer_record = std::ranges::find(
         design.vhdl_hir.types(), declared_integer_type,
         &vhdl::TypeDefinition::id);
@@ -10872,6 +11027,7 @@ void test_vhdl_nominal_constant_provenance()
         = "generic_limit";
     generic_limit_name_expression.referenced_name->source = consumer_source;
     generic_limit_name_expression.referenced_name->selected = generic_limit;
+    generic_limit_name_expression.referenced_name->analyzed = true;
 
     const auto unresolved_identity_generic_limit = add_expression(
         consumer_id, consumer_scope, vhdl::ExpressionKind::name,
@@ -10886,6 +11042,11 @@ void test_vhdl_nominal_constant_provenance()
         = "generic_limit";
     unresolved_identity_generic_limit_expression.referenced_name->source
         = consumer_source;
+    // Analysis selects the generic the name denotes (12.3; gate BD2 K3: the
+    // old spelling lookup of this second, separate name is gone).
+    unresolved_identity_generic_limit_expression.referenced_name->selected
+        = generic_limit;
+    unresolved_identity_generic_limit_expression.referenced_name->analyzed = true;
 
     const auto package_value = add_expression(
         package_id, package_scope,
@@ -10987,6 +11148,7 @@ void test_vhdl_nominal_constant_provenance()
         expression.referenced_name->canonical = spelling;
         expression.referenced_name->source = consumer_source;
         expression.referenced_name->selected = declaration;
+        expression.referenced_name->analyzed = true;
         return id;
     };
     const auto typed_constant = add_constant(
@@ -11018,6 +11180,7 @@ void test_vhdl_nominal_constant_provenance()
         expression.referenced_name->canonical = spelling;
         expression.referenced_name->source = package_source;
         expression.referenced_name->selected = declaration;
+        expression.referenced_name->analyzed = true;
         return id;
     };
     std::vector<ExpressionId> repeated_resolved_type_names;
@@ -11118,6 +11281,7 @@ void test_vhdl_nominal_constant_provenance()
     missing_guard_name_expression.referenced_name->canonical
         = "missing_guard_limit";
     missing_guard_name_expression.referenced_name->source = consumer_source;
+    missing_guard_name_expression.referenced_name->analyzed = true;
     for (std::size_t index = 0; index < 8U; ++index) {
         const auto name = "Repeated_Incomplete_Guard_"
             + std::to_string(index);
@@ -11153,6 +11317,7 @@ void test_vhdl_nominal_constant_provenance()
     typed_name_expression.referenced_name->canonical = "typed_bound";
     typed_name_expression.referenced_name->source = consumer_source;
     typed_name_expression.referenced_name->selected = typed_constant;
+    typed_name_expression.referenced_name->analyzed = true;
 
     const auto universal_name = add_expression(
         consumer_id, consumer_scope, vhdl::ExpressionKind::name,
@@ -11164,6 +11329,7 @@ void test_vhdl_nominal_constant_provenance()
     universal_name_expression.referenced_name->canonical = "universal_bound";
     universal_name_expression.referenced_name->source = consumer_source;
     universal_name_expression.referenced_name->selected = universal_constant;
+    universal_name_expression.referenced_name->analyzed = true;
 
     const auto ieee_typed_name = add_expression(
         consumer_id, consumer_scope, vhdl::ExpressionKind::name,
@@ -11175,6 +11341,7 @@ void test_vhdl_nominal_constant_provenance()
     ieee_typed_name_expression.referenced_name->canonical = "ieee_typed_bound";
     ieee_typed_name_expression.referenced_name->source = consumer_source;
     ieee_typed_name_expression.referenced_name->selected = ieee_typed_constant;
+    ieee_typed_name_expression.referenced_name->analyzed = true;
 
     const auto declared_integer_name = add_expression(
         consumer_id, consumer_scope, vhdl::ExpressionKind::name,
@@ -11190,6 +11357,7 @@ void test_vhdl_nominal_constant_provenance()
     declared_integer_name_expression.referenced_name->source = consumer_source;
     declared_integer_name_expression.referenced_name->selected
         = declared_integer_constant;
+    declared_integer_name_expression.referenced_name->analyzed = true;
 
     const auto ordinary_subtype_name = add_expression(
         consumer_id, consumer_scope, vhdl::ExpressionKind::name,
@@ -11205,6 +11373,7 @@ void test_vhdl_nominal_constant_provenance()
     ordinary_subtype_name_expression.referenced_name->source = consumer_source;
     ordinary_subtype_name_expression.referenced_name->selected
         = ordinary_subtype_constant;
+    ordinary_subtype_name_expression.referenced_name->analyzed = true;
 
     std::vector<ExpressionId> repeated_generic_bound_names;
     for (std::size_t index = 0; index < 8U; ++index) {
@@ -11218,6 +11387,7 @@ void test_vhdl_nominal_constant_provenance()
         name_expression.referenced_name->canonical = "generic_bound";
         name_expression.referenced_name->source = consumer_source;
         name_expression.referenced_name->selected = generic_bound_constant;
+        name_expression.referenced_name->analyzed = true;
         repeated_generic_bound_names.push_back(name);
     }
     std::vector<ExpressionId> repeated_ordinary_subtype_names;
@@ -11234,6 +11404,7 @@ void test_vhdl_nominal_constant_provenance()
         name_expression.referenced_name->source = consumer_source;
         name_expression.referenced_name->selected
             = ordinary_subtype_constant;
+        name_expression.referenced_name->analyzed = true;
         repeated_ordinary_subtype_names.push_back(name);
     }
 
@@ -11565,6 +11736,10 @@ void test_vhdl_nominal_constant_provenance()
             &vhdl::Declaration::id);
         assert(definition.subtype
             && !definition.subtype->type_mark.target.valid());
+        // Re-analysis now stores the type the mark denotes (12.3; gate
+        // BD2 K3: no lookup of the mark's spelling). The pass-scoped guard
+        // cache must not keep the earlier, incomplete answer.
+        definition.subtype->type_mark.target = resolver_epoch_type;
         definition.initializer = universal_value;
         static_cast<void>(name);
     }
@@ -11692,12 +11867,6 @@ void test_compiled_design_indexed_lookup_contract()
                 = vhdl::BuiltinOperatorIdentity::
                     ieee_std_logic_1164_not;
         }
-        if (expression.referenced_name) {
-            annotation.name_resolution.emplace(
-                CompiledVhdlExpressionNameResolution {
-                    expression.referenced_name->selected,
-                    expression.referenced_name->overloads });
-        }
         annotations.push_back(std::move(annotation));
     }
     assert(annotated.apply_linked_vhdl_expression_annotations(annotations));
@@ -11783,25 +11952,13 @@ void test_compiled_design_indexed_lookup_contract()
     auto renamed_declaration = vhdl_declaration;
     renamed_declaration.name = "Renamed_Payload";
     assert(overlay->replace(std::move(renamed_declaration)));
-    const CompiledDesignResolver overlay_resolver {
-        design, vhdl_unit, &*overlay
-    };
-    vhdl::Name renamed_name;
-    renamed_name.spelling = "rEnAmEd_pAyLoAd";
-    renamed_name.canonical = renamed_name.spelling;
+    // The overlay's rename never reaches the immutable design's index. (Gate
+    // BD2 K3: the resolver no longer looks names up by spelling, so the
+    // overlay is not probed through it.)
     const auto immutable_index_miss
         = design.vhdl_declarations_named_in_scope(
-            vhdl_declaration.scope, renamed_name.spelling);
+            vhdl_declaration.scope, "rEnAmEd_pAyLoAd");
     assert(immutable_index_miss && immutable_index_miss->empty());
-    assert(overlay_resolver.resolve_vhdl(
-        renamed_name, vhdl_declaration.scope).unique()
-        == vhdl_declaration.id);
-    vhdl::Name original_name;
-    original_name.spelling = "payload";
-    original_name.canonical = original_name.spelling;
-    assert(overlay_resolver.resolve_vhdl(
-        original_name, vhdl_declaration.scope).status
-        == CompiledResolutionStatus::not_found);
     // The accessors always answer from current indexes (gate BD2 E1: no
     // "not indexed" result for a caller to search after): an invalid scope
     // asks for the unscoped declarations, an unknown scope holds none.
@@ -12355,8 +12512,8 @@ void test_compiled_vhdl_predefined_subtype_fast_path()
     unknown.type_mark.spelling = "user_defined";
     assert_equivalent(unknown);
 
-    // The resolver's fallback domain can inherit the spelling of a local
-    // array named STRING. The constant string evaluator must still inspect
+    // A local array named STRING hides STD.STANDARD.STRING (12.3). The
+    // constant string evaluator must still inspect
     // the retained declaration owner before treating a qualification as the
     // predefined STD.STANDARD.STRING type.
     LinkBundleBuilder shadow_builder {
@@ -12442,13 +12599,21 @@ void test_compiled_vhdl_predefined_subtype_fast_path()
     const CompiledDesignResolver shadow_resolver {
         shadow_design, shadow_unit
     };
+    // The local STRING hides STD.STANDARD's (12.3): analysis stores the
+    // mark selecting the local declaration (gate BD D6': stored results).
     vhdl::SubtypeIndication shadow_mark;
     shadow_mark.type_mark.spelling = "string";
+    shadow_mark.written_type_mark = vhdl_name("string", shadow_builder.source);
+    shadow_mark.written_type_mark->selected = shadow_declaration;
+    shadow_mark.written_type_mark->analyzed = true;
+    shadow_mark.type_mark.target = shadow_type;
+    // The local array named STRING is not STD.STANDARD.STRING: its domain
+    // comes from its own definition, never from its spelling (gate BD2 K3).
     const auto effective_shadow = shadow_resolver.effective_vhdl_subtype(
         shadow_mark, shadow_scope);
     assert(effective_shadow
         && effective_shadow->type_mark.target == shadow_type
-        && effective_shadow->domain == vhdl::ValueDomain::string);
+        && effective_shadow->domain != vhdl::ValueDomain::string);
     const std::array<SpecializedHirActualIdentity, 0> shadow_actuals { };
     const auto specialized_shadow = make_specialized_hir_unit(
         shadow_design, shadow_unit, shadow_actuals);
@@ -12463,12 +12628,23 @@ void test_vhdl_builtin_std_logic_1164_provenance()
         CompiledDesign design;
         UnitId architecture;
         std::optional<TypeId> user_vector_type;
+        std::optional<DeclarationId> user_vector_declaration;
+        DeclarationId package_vector_declaration;
+        TypeId package_vector_type;
     };
     const auto make_fixture = [](const std::string& source_name,
                                   const bool import_user_operator,
                                   const bool import_std_logic_1164,
                                   const bool define_user_vector_type) {
         LinkBundleBuilder builder { source_name };
+        // What typing stores on the operator expressions (gate BD D6'): the
+        // declaration each operator denotes, none when no use clause makes
+        // one visible.
+        std::optional<DeclarationId> std_not_declaration;
+        std::optional<DeclarationId> std_and_declaration;
+        std::optional<DeclarationId> user_and_declaration;
+        DeclarationId package_vector_declaration;
+        TypeId package_vector_type;
         // IEEE.STD_LOGIC_1164 as the precompiled standard library holds it
         // (gate BD D2): declarations that carry their native identity. The
         // operator and type identities below come from that identity, never
@@ -12515,10 +12691,11 @@ void test_vhdl_builtin_std_logic_1164_provenance()
                     std::move(function));
                 builder.vhdl_unit(package).declarations.push_back(
                     declaration);
+                return declaration;
             };
-            add_operator("not",
+            std_not_declaration = add_operator("not",
                 vhdl::BuiltinOperatorIdentity::ieee_std_logic_1164_not);
-            add_operator("and",
+            std_and_declaration = add_operator("and",
                 vhdl::BuiltinOperatorIdentity::ieee_std_logic_1164_and);
             const auto declaration = builder.model.add_declaration(
                 package_scope, DeclarationKind::type, "std_logic_vector",
@@ -12562,6 +12739,8 @@ void test_vhdl_builtin_std_logic_1164_provenance()
             definition.origin = builder.origin;
             builder.vhdl_hir.mutable_types().push_back(std::move(definition));
             builder.vhdl_unit(package).declarations.push_back(declaration);
+            package_vector_declaration = declaration;
+            package_vector_type = type;
         }
         builder.add_vhdl_unit(UnitKind::vhdl_entity,
             vhdl::UnitKind::entity, "provenance_entity");
@@ -12602,10 +12781,12 @@ void test_vhdl_builtin_std_logic_1164_provenance()
             builder.vhdl_hir.mutable_declarations().push_back(
                 std::move(function));
             builder.vhdl_unit(package).declarations.push_back(declaration);
+            user_and_declaration = declaration;
             add_use("work.user_ops");
         }
 
         std::optional<TypeId> user_vector_type;
+        std::optional<DeclarationId> user_vector_declaration;
         if (define_user_vector_type) {
             const auto declaration = builder.model.add_declaration(
                 scope, DeclarationKind::type, "std_logic_vector",
@@ -12648,13 +12829,30 @@ void test_vhdl_builtin_std_logic_1164_provenance()
             builder.vhdl_unit(architecture).declarations.push_back(
                 declaration);
             user_vector_type = type;
+            user_vector_declaration = declaration;
         }
 
         vhdl::SubtypeIndication vector_subtype;
         vector_subtype.type_mark.spelling = "std_logic_vector";
         vector_subtype.type_mark.source = builder.source;
+        // The mark analysis stores: the architecture's own type hides the
+        // package's (12.3), the package's is visible through the use clause,
+        // and none is visible without either.
+        vector_subtype.written_type_mark
+            = vhdl_name("std_logic_vector", builder.source);
+        vector_subtype.written_type_mark->analyzed = true;
+        if (user_vector_declaration) {
+            vector_subtype.written_type_mark->selected
+                = user_vector_declaration;
+            vector_subtype.type_mark.target = *user_vector_type;
+        } else if (import_std_logic_1164) {
+            vector_subtype.written_type_mark->selected
+                = package_vector_declaration;
+            vector_subtype.type_mark.target = package_vector_type;
+        }
         vector_subtype.domain = vhdl::ValueDomain::logic9;
         vector_subtype.executable_width = 8U;
+        std::vector<DeclarationId> signal_declarations;
         const auto add_signal = [&](const std::string& name) {
             const auto declaration = builder.model.add_declaration(scope,
                 DeclarationKind::signal, name,
@@ -12672,13 +12870,16 @@ void test_vhdl_builtin_std_logic_1164_provenance()
                 std::move(signal));
             builder.vhdl_unit(architecture).declarations.push_back(
                 declaration);
+            signal_declarations.push_back(declaration);
         };
         add_signal("source_a");
         add_signal("source_b");
 
         const auto add_expression = [&](const vhdl::ExpressionKind kind,
                                         const std::string& text,
-                                        std::vector<ExpressionId> operands) {
+                                        std::vector<ExpressionId> operands,
+                                        const std::optional<DeclarationId>
+                                            denoted) {
             const auto expression_id = builder.model.add_expression_identity(
                 scope, builder.source, builder.origin);
             vhdl::Expression expression;
@@ -12690,26 +12891,45 @@ void test_vhdl_builtin_std_logic_1164_provenance()
             expression.source = builder.source;
             expression.origin = builder.origin;
             expression.operands = std::move(operands);
+            // The result typing stores (12.5): the name is analyzed and
+            // selects the declaration the interpretation chose, the one
+            // element of its overloads; none when nothing is visible.
             expression.referenced_name = vhdl_name(text, builder.source);
+            expression.referenced_name->analyzed = true;
+            expression.referenced_name->selected = denoted;
+            if (denoted) {
+                expression.referenced_name->overloads = { *denoted };
+            }
+            expression.resolved_declaration = denoted;
             builder.vhdl_hir.mutable_expressions().push_back(
                 std::move(expression));
             return expression_id;
         };
         const auto left = add_expression(
-            vhdl::ExpressionKind::name, "source_a", { });
+            vhdl::ExpressionKind::name, "source_a", { },
+            signal_declarations[0]);
         const auto right = add_expression(
-            vhdl::ExpressionKind::name, "source_b", { });
+            vhdl::ExpressionKind::name, "source_b", { },
+            signal_declarations[1]);
+        // `not` is only IEEE.STD_LOGIC_1164's; the user package overloads
+        // `and`, which hides nothing but is the interpretation chosen.
         const auto inverse = add_expression(
-            vhdl::ExpressionKind::unary, "not", { right });
+            vhdl::ExpressionKind::unary, "not", { right },
+            import_std_logic_1164 ? std_not_declaration : std::nullopt);
         add_expression(vhdl::ExpressionKind::binary,
-            "and", { left, inverse });
+            "and", { left, inverse },
+            user_and_declaration ? user_and_declaration
+                : import_std_logic_1164 ? std_and_declaration
+                                        : std::nullopt);
 
         std::vector<CompiledDesign> inputs;
         inputs.push_back(builder.finish());
         auto linked = link_compiled_designs(std::move(inputs));
         assert(linked.ok());
         return LinkedFixture {
-            std::move(*linked.design), architecture, user_vector_type
+            std::move(*linked.design), architecture, user_vector_type,
+            user_vector_declaration, package_vector_declaration,
+            package_vector_type
         };
     };
 
@@ -12762,10 +12982,23 @@ void test_vhdl_builtin_std_logic_1164_provenance()
         vhdl::ExpressionKind::binary, "and",
         vhdl::BuiltinOperatorIdentity::ieee_std_logic_1164_and,
         std::nullopt);
-    vhdl::SubtypeIndication imported_vector;
-    imported_vector.type_mark.spelling = "std_logic_vector";
-    imported_vector.domain = vhdl::ValueDomain::logic9;
-    imported_vector.executable_width = 8U;
+    // The mark analysis stores for `std_logic_vector` in each fixture.
+    const auto written_vector = [](const std::optional<DeclarationId> selected,
+                                    const std::optional<TypeId> target) {
+        vhdl::SubtypeIndication mark;
+        mark.type_mark.spelling = "std_logic_vector";
+        mark.written_type_mark = vhdl_name("std_logic_vector", SourceSpanId { });
+        mark.written_type_mark->analyzed = true;
+        mark.written_type_mark->selected = selected;
+        if (target) {
+            mark.type_mark.target = *target;
+        }
+        mark.domain = vhdl::ValueDomain::logic9;
+        mark.executable_width = 8U;
+        return mark;
+    };
+    const auto imported_vector = written_vector(
+        imported.package_vector_declaration, imported.package_vector_type);
     const CompiledDesignResolver imported_resolver {
         imported.design, imported.architecture
     };
@@ -12791,9 +13024,10 @@ void test_vhdl_builtin_std_logic_1164_provenance()
     const CompiledDesignResolver missing_import_resolver {
         missing_import.design, missing_import.architecture
     };
+    const auto missing_vector = written_vector(std::nullopt, std::nullopt);
     const auto missing_import_subtype
         = missing_import_resolver.effective_vhdl_subtype(
-            imported_vector,
+            missing_vector,
             missing_import.design.units()[
                 missing_import.architecture.value()].scope);
     assert(missing_import_subtype
@@ -12836,8 +13070,11 @@ void test_vhdl_builtin_std_logic_1164_provenance()
     const CompiledDesignResolver shadow_resolver {
         user_vector_shadow.design, user_vector_shadow.architecture
     };
+    const auto shadow_vector = written_vector(
+        user_vector_shadow.user_vector_declaration,
+        user_vector_shadow.user_vector_type);
     const auto shadow_subtype = shadow_resolver.effective_vhdl_subtype(
-        imported_vector,
+        shadow_vector,
         user_vector_shadow.design.units()[
             user_vector_shadow.architecture.value()].scope);
     assert(shadow_subtype
@@ -12979,15 +13216,27 @@ void test_vhdl_package_member_index_contract()
     const auto missing = fixture.design.vhdl_package_members("missing");
     assert(missing && missing->empty());
 
+    // A package member is the declaration analysis stored on the name
+    // (gate BD2 K3); a name analysis did not resolve names none, whatever
+    // its spelling.
     vhdl::Name qualified_name;
     qualified_name.spelling = "pAcKaGe_InDeX.mEmBeR_nAmE";
     qualified_name.canonical = qualified_name.spelling;
+    qualified_name.analyzed = true;
+    qualified_name.selected = fixture.direct_member;
     const CompiledDesignResolver indexed_resolver {
         fixture.design, fixture.package
     };
     const auto indexed = indexed_resolver.resolve_vhdl_package_members(
         qualified_name, fixture.scope).unique();
     assert(indexed && indexed->member == fixture.direct_member);
+    auto unanalyzed_name = qualified_name;
+    unanalyzed_name.analyzed = false;
+    unanalyzed_name.selected.reset();
+    assert(indexed_resolver.resolve_vhdl_package_members(
+               unanalyzed_name, fixture.scope)
+               .status
+        == CompiledResolutionStatus::not_found);
     vhdl::Name absent_member_name;
     absent_member_name.spelling = "Package_Index.missing";
     absent_member_name.canonical = absent_member_name.spelling;
@@ -13023,12 +13272,6 @@ void test_vhdl_package_member_index_contract()
     const CompiledDesignResolver fallback_resolver {
         stale, fixture.package
     };
-    vhdl::Name stale_scope_name;
-    stale_scope_name.spelling = "mEmBeR_nAmE";
-    stale_scope_name.canonical = stale_scope_name.spelling;
-    const auto stale_scope_fallback
-        = fallback_resolver.resolve_vhdl(stale_scope_name, fixture.scope);
-    assert(stale_scope_fallback.unique() == fixture.direct_member);
     const auto fallback = fallback_resolver.resolve_vhdl_package_members(
         qualified_name, fixture.scope).unique();
     assert(fallback && fallback->member == fixture.direct_member);
@@ -13173,9 +13416,14 @@ void test_vhdl_package_member_index_contract()
     };
 
     auto import_fixture = make_unqualified_package_import_fixture();
+    // Both use-visible homographs, as analysis stores them on the name
+    // (IEEE 1076-2019 12.4; gate BD2 K3).
     vhdl::Name unqualified_name;
     unqualified_name.spelling = "sHaReD_iTeM";
     unqualified_name.canonical = unqualified_name.spelling;
+    unqualified_name.analyzed = true;
+    unqualified_name.overloads
+        = { import_fixture.second_member, import_fixture.first_member };
     const CompiledDesignResolver import_resolver {
         import_fixture.design, import_fixture.owner
     };
@@ -13225,82 +13473,6 @@ void test_vhdl_package_member_index_contract()
         == import_fixture.first_member);
     assert(stale_imported.candidates[1].member
         == import_fixture.second_member);
-
-    // A context diamond must visit its shared child once per branch, while
-    // the back edge to the active root must not recurse indefinitely.
-    LinkBundleBuilder context_builder { "context-diamond.vhd" };
-    const auto diamond_package = context_builder.add_vhdl_unit(
-        UnitKind::vhdl_package, vhdl::UnitKind::package,
-        "Diamond_Package");
-    const auto package_scope
-        = context_builder.model.units()[diamond_package.value()].scope;
-    const auto diamond_member = context_builder.model.add_declaration(
-        package_scope, DeclarationKind::constant, "Diamond_Item",
-        context_builder.source, context_builder.origin);
-    vhdl::Declaration diamond_declaration;
-    diamond_declaration.id = diamond_member;
-    diamond_declaration.scope = package_scope;
-    diamond_declaration.form = vhdl::DeclarationForm::constant;
-    diamond_declaration.name = "Diamond_Item";
-    diamond_declaration.source = context_builder.source;
-    diamond_declaration.origin = context_builder.origin;
-    context_builder.vhdl_hir.mutable_declarations().push_back(
-        std::move(diamond_declaration));
-    context_builder.vhdl_unit(diamond_package).declarations.push_back(
-        diamond_member);
-    const auto root_context = context_builder.add_vhdl_unit(
-        UnitKind::vhdl_context, vhdl::UnitKind::context, "Root_Context");
-    const auto left_context = context_builder.add_vhdl_unit(
-        UnitKind::vhdl_context, vhdl::UnitKind::context, "Left_Context");
-    const auto right_context = context_builder.add_vhdl_unit(
-        UnitKind::vhdl_context, vhdl::UnitKind::context, "Right_Context");
-    const auto shared_context = context_builder.add_vhdl_unit(
-        UnitKind::vhdl_context, vhdl::UnitKind::context, "Shared_Context");
-    const auto diamond_owner = context_builder.add_vhdl_unit(
-        UnitKind::vhdl_entity, vhdl::UnitKind::entity, "Diamond_Owner");
-    const auto add_context_reference = [&](const UnitId from,
-                                           const std::string_view to) {
-        vhdl::ContextItem reference;
-        reference.kind = vhdl::ContextKind::context_reference;
-        reference.source = context_builder.source;
-        reference.selected_names.push_back(vhdl_name(
-            "work." + std::string { to }, context_builder.source));
-        context_builder.vhdl_unit(from).context.push_back(
-            std::move(reference));
-    };
-    add_context_reference(diamond_owner, "Root_Context");
-    add_context_reference(root_context, "Left_Context");
-    add_context_reference(root_context, "Right_Context");
-    add_context_reference(left_context, "Shared_Context");
-    add_context_reference(right_context, "Shared_Context");
-    add_context_reference(shared_context, "Root_Context");
-    vhdl::ContextItem diamond_use;
-    diamond_use.kind = vhdl::ContextKind::use_clause;
-    diamond_use.source = context_builder.source;
-    diamond_use.selected_names.push_back(vhdl_name(
-        "work.Diamond_Package.all", context_builder.source));
-    context_builder.vhdl_unit(shared_context).context.push_back(
-        std::move(diamond_use));
-    const auto diamond_scope
-        = context_builder.model.units()[diamond_owner.value()].scope;
-    const auto diamond_design = context_builder.finish();
-    const CompiledDesignResolver diamond_resolver {
-        diamond_design, diamond_owner
-    };
-    vhdl::Name diamond_name;
-    diamond_name.spelling = "Diamond_Item";
-    diamond_name.canonical = diamond_name.spelling;
-    std::size_t diamond_visits { };
-    const auto diamond_result = diamond_resolver.resolve_vhdl_package_members(
-        diamond_name, diamond_scope,
-        [&](const CompiledDeclarationView& candidate) {
-            assert(candidate.vhdl != nullptr);
-            ++diamond_visits;
-            return true;
-        });
-    assert(diamond_visits == 2U);
-    const auto unique_diamond = diamond_result.unique();
-    assert(unique_diamond && unique_diamond->member == diamond_member);
 }
 
 void test_compiled_vhdl_scope_name_index_resolution()
@@ -13365,10 +13537,15 @@ void test_compiled_vhdl_scope_name_index_resolution()
         root_scope, "\\casesensitive\\");
     assert(wrong_extended && wrong_extended->empty());
 
+    // Gate BD2 K3: the resolver answers a name from what analysis stored on
+    // it (12.3, 12.4), never from its spelling: the visible overloads, a
+    // predicate filtering them in stored order, or the selected declaration.
     const CompiledDesignResolver resolver { design, unit };
     vhdl::Name overload_name;
     overload_name.spelling = "oVeRlOaDeD";
     overload_name.canonical = overload_name.spelling;
+    overload_name.analyzed = true;
+    overload_name.overloads = { first_overload, second_overload };
     const auto ambiguous = resolver.resolve_vhdl(
         overload_name, root_scope);
     assert(ambiguous.status == CompiledResolutionStatus::ambiguous);
@@ -13387,26 +13564,28 @@ void test_compiled_vhdl_scope_name_index_resolution()
         == std::vector<DeclarationId> {
             first_overload, second_overload }));
     assert(filtered.unique() == second_overload);
-    const auto nested = resolver.resolve_vhdl(
-        overload_name, nested_scope);
-    assert(nested.unique() == nested_overload);
 
     vhdl::Name ancestor_name;
     ancestor_name.spelling = "aNcEsToR";
     ancestor_name.canonical = ancestor_name.spelling;
-    const auto inherited = resolver.resolve_vhdl(
-        ancestor_name, nested_scope);
-    assert(inherited.unique() == ancestor);
+    ancestor_name.analyzed = true;
+    ancestor_name.selected = ancestor;
+    assert(resolver.resolve_vhdl(ancestor_name, nested_scope).unique()
+        == ancestor);
+    (void)extended;
 
-    vhdl::Name extended_name;
-    extended_name.spelling = "\\CaseSensitive\\";
-    extended_name.canonical = extended_name.spelling;
-    assert(resolver.resolve_vhdl(extended_name, root_scope).unique()
-        == extended);
-    extended_name.spelling = "\\casesensitive\\";
-    extended_name.canonical = extended_name.spelling;
-    assert(resolver.resolve_vhdl(extended_name, root_scope).status
-        == CompiledResolutionStatus::not_found);
+    // A name of a unit analysis never ran on is an internal error (gate BD2
+    // K3: no unanalyzed units reach resolution).
+    vhdl::Name unanalyzed_name;
+    unanalyzed_name.spelling = "Ancestor";
+    unanalyzed_name.canonical = unanalyzed_name.spelling;
+    bool unanalyzed_rejected { };
+    try {
+        static_cast<void>(resolver.resolve_vhdl(unanalyzed_name, root_scope));
+    } catch (const std::logic_error&) {
+        unanalyzed_rejected = true;
+    }
+    assert(unanalyzed_rejected);
 
     auto stale = design;
     stale.mutable_vhdl().mutable_declarations().front().name
@@ -13418,593 +13597,94 @@ void test_compiled_vhdl_scope_name_index_resolution()
         root_scope, "renamed_overload");
     assert(renamed && renamed->size() == 1U
         && renamed->front() == first_overload);
-    const CompiledDesignResolver stale_resolver { stale, unit };
-    vhdl::Name renamed_name;
-    renamed_name.spelling = "rEnAmEd_oVeRlOaD";
-    renamed_name.canonical = renamed_name.spelling;
-    assert(stale_resolver.resolve_vhdl(renamed_name, root_scope).unique()
-        == first_overload);
-    const auto stale_original = stale_resolver.resolve_vhdl(
-        overload_name, root_scope);
-    assert(stale_original.unique() == second_overload);
+    // The stale index's old key no longer lists the renamed declaration.
+    const auto stale_original = stale.vhdl_declarations_named_in_scope(
+        root_scope, "overloaded");
+    assert(stale_original && stale_original->size() == 1U
+        && stale_original->front() == second_overload);
 }
 
-void test_compiled_vhdl_named_type_lexical_visibility()
+// Gate BD2 K3: a type mark's identity is what analysis stored on the Name
+// (12.3, 12.4): a STANDARD row (16.3, which has no model type), or the
+// declaration it selected. No mark is looked up by its spelling, so a mark
+// analysis did not resolve has no identity.
+void test_compiled_vhdl_stored_type_identity()
 {
-    LinkBundleBuilder builder { "resolver-vhdl-named-type-visibility.vhd" };
+    LinkBundleBuilder builder { "resolver-vhdl-stored-type-identity.vhd" };
     const auto unit = builder.add_vhdl_unit(
-        UnitKind::vhdl_entity, vhdl::UnitKind::entity, "Named_Type_Scopes");
-    const auto root_scope = builder.model.units()[unit.value()].scope;
-    const auto outer_scope = builder.model.add_scope(
-        unit, root_scope, "outer", builder.source, builder.origin);
-    const auto inner_scope = builder.model.add_scope(
-        unit, outer_scope, "inner", builder.source, builder.origin);
-    const auto sibling_scope = builder.model.add_scope(
-        unit, outer_scope, "sibling", builder.source, builder.origin);
-    const auto add_type = [&](const ScopeId scope,
-                              const std::string_view name) {
-        const auto declaration = builder.model.add_declaration(
-            scope, DeclarationKind::type, std::string { name },
-            builder.source, builder.origin);
-        TypeReference model_base;
-        model_base.source = builder.source;
-        model_base.spelling = "integer";
-        const auto type = builder.model.add_type(
-            scope, TypeKind::declaration, std::string { name },
-            std::move(model_base), builder.source, builder.origin);
-        vhdl::Declaration declaration_record;
-        declaration_record.id = declaration;
-        declaration_record.scope = scope;
-        declaration_record.form = vhdl::DeclarationForm::type;
-        declaration_record.name = name;
-        declaration_record.declared_type = type;
-        declaration_record.source = builder.source;
-        declaration_record.origin = builder.origin;
-        builder.vhdl_hir.mutable_declarations().push_back(
-            std::move(declaration_record));
-        vhdl::TypeDefinition type_record;
-        type_record.id = type;
-        type_record.declaration = declaration;
-        type_record.form = vhdl::TypeForm::scalar;
-        type_record.name = name;
-        type_record.base.type_mark.source = builder.source;
-        type_record.base.type_mark.spelling = "integer";
-        type_record.source = builder.source;
-        type_record.origin = builder.origin;
-        builder.vhdl_hir.mutable_types().push_back(std::move(type_record));
-        if (scope == root_scope) {
-            builder.vhdl_unit(unit).declarations.push_back(declaration);
-        }
-        return type;
-    };
-    const auto root_shadow = add_type(root_scope, "Shadowed_Type");
-    const auto outer_shadow = add_type(outer_scope, "shadowed_type");
-    const auto sibling_shadow = add_type(sibling_scope, "SHADOWED_TYPE");
-    (void)add_type(inner_scope, "Nested_Only_Type");
-    const auto first_ambiguous_type
-        = add_type(root_scope, "Ambiguous_Named_Type");
-    const auto second_ambiguous_type
-        = add_type(root_scope, "AMBIGUOUS_NAMED_TYPE");
-    assert(first_ambiguous_type != second_ambiguous_type);
-
+        UnitKind::vhdl_package, vhdl::UnitKind::package, "Vector_Types");
+    const auto scope = builder.model.units()[unit.value()].scope;
+    const auto declaration_id = builder.model.add_declaration(
+        scope, DeclarationKind::type, "bit_vector",
+        builder.source, builder.origin);
+    TypeReference base;
+    base.source = builder.source;
+    base.spelling = "bit";
+    const auto type_id = builder.model.add_type(
+        scope, TypeKind::declaration, "bit_vector",
+        std::move(base), builder.source, builder.origin);
+    vhdl::Declaration declaration;
+    declaration.id = declaration_id;
+    declaration.scope = scope;
+    declaration.form = vhdl::DeclarationForm::type;
+    declaration.name = "bit_vector";
+    declaration.declared_type = type_id;
+    declaration.source = builder.source;
+    declaration.origin = builder.origin;
+    builder.vhdl_hir.mutable_declarations().push_back(std::move(declaration));
+    builder.vhdl_unit(unit).declarations.push_back(declaration_id);
     const auto design = builder.finish();
     const CompiledDesignResolver resolver { design, unit };
-    assert(resolver.resolve_vhdl_named_type(
-               "shadowed_type", root_scope) == root_shadow);
-    assert(resolver.resolve_vhdl_named_type(
-               "shadowed_type", outer_scope) == outer_shadow);
-    // The closest visible ancestor wins; the same-named sibling declaration
-    // is not visible from this nested scope.
-    assert(resolver.resolve_vhdl_named_type(
-               "shadowed_type", inner_scope) == outer_shadow);
-    assert(resolver.resolve_vhdl_named_type(
-               "shadowed_type", sibling_scope) == sibling_shadow);
-    // A nested declaration is not visible from an ancestor or sibling scope.
-    assert(!resolver.resolve_vhdl_named_type(
-        "nested_only_type", root_scope));
-    assert(!resolver.resolve_vhdl_named_type(
-        "nested_only_type", outer_scope));
-    assert(!resolver.resolve_vhdl_named_type(
-        "nested_only_type", sibling_scope));
-    assert(!resolver.resolve_vhdl_named_type(
-        "absent_named_type", root_scope));
-    assert(!resolver.resolve_vhdl_named_type(
-        "ambiguous_named_type", root_scope));
-}
 
-void test_compiled_vhdl_type_identity_resolution()
-{
-    LinkBundleBuilder builder {
-        "resolver-vhdl-type-identity-resolution.vhd"
+    const auto mark = [](const std::string_view spelling) {
+        vhdl::Name name;
+        name.spelling = std::string { spelling };
+        name.canonical = name.spelling;
+        name.analyzed = true;
+        return name;
     };
-    const auto add_standard_owner = [&](const std::string_view name,
-                                        const std::string_view revision) {
-        const auto unit = builder.add_vhdl_unit(
-            UnitKind::vhdl_entity, vhdl::UnitKind::entity,
-            std::string { name });
-        auto& record = builder.vhdl_unit(unit);
-        record.standard = revision;
-        record.predefined_environment.identity
-            = "ieee-1076-standard:" + std::string { revision }
-            + ":fsim-v3";
-        record.predefined_environment.implicit_packages
-            = { "std.standard.all" };
-        record.predefined_environment.declarations = {
-            "boolean", "bit", "character", "severity_level", "integer",
-            "real", "time", "natural", "positive", "string", "bit_vector",
-            "universal_integer", "universal_real"
-        };
-        if (revision != "1987") {
-            record.predefined_environment.declarations.push_back(
-                "file_open_kind");
-            record.predefined_environment.declarations.push_back(
-                "file_open_status");
-            record.predefined_environment.declarations.push_back(
-                "delay_length");
-        }
-        if (revision == "2008" || revision == "2019") {
-            record.predefined_environment.declarations.push_back(
-                "integer_vector");
-        }
-        return unit;
-    };
-    const auto standard_1987 = add_standard_owner(
-        "Standard_1987", "1987");
-    const auto standard_1993 = add_standard_owner(
-        "Standard_1993", "1993");
-    const auto standard_2008 = add_standard_owner(
-        "Standard_2008", "2008");
-    const auto standard_2019 = add_standard_owner(
-        "Standard_2019", "2019");
-    const auto no_implicit_standard = builder.add_vhdl_unit(
-        UnitKind::vhdl_entity, vhdl::UnitKind::entity,
-        "No_Implicit_Standard");
-    auto& no_implicit_unit = builder.vhdl_unit(no_implicit_standard);
-    no_implicit_unit.predefined_environment.identity
-        = "ieee-1076-standard:2008:fsim-v3";
-    no_implicit_unit.predefined_environment.declarations = { "integer" };
-    const auto context_without_implicit_standard = builder.add_vhdl_unit(
-        UnitKind::vhdl_context, vhdl::UnitKind::context,
-        "Context_Without_Implicit_Standard");
-    auto& context_unit
-        = builder.vhdl_unit(context_without_implicit_standard);
-    context_unit.predefined_environment.identity
-        = "ieee-1076-standard:2008:fsim-v3";
-    context_unit.predefined_environment.implicit_packages
-        = { "std.standard.all" };
-    context_unit.predefined_environment.declarations = { "integer" };
-    const auto standard_package_owner = builder.add_vhdl_unit(
-        UnitKind::vhdl_package, vhdl::UnitKind::package,
-        "standard", {}, "std");
-    auto& standard_package_unit = builder.vhdl_unit(standard_package_owner);
-    standard_package_unit.predefined_environment.identity
-        = "ieee-1076-standard:2008:fsim-v3";
-    standard_package_unit.predefined_environment.implicit_packages
-        = { "std.standard.all" };
-    standard_package_unit.predefined_environment.declarations
-        = { "integer" };
+    using SD = fsim::support::StandardDeclaration;
+    auto integer = mark("integer");
+    integer.standard = SD::integer;
+    const auto integer_identity
+        = resolver.stored_vhdl_type_identity(integer, scope);
+    assert(integer_identity && !integer_identity->type);
+    assert(integer_identity->standard_scalar_type
+        == CompiledVhdlStandardScalarIdentity::integer);
+    assert(integer_identity->standard_scalar_subtype
+        == CompiledVhdlStandardScalarSubtype::none);
 
-    const auto first_package = builder.add_vhdl_unit(
-        UnitKind::vhdl_package, vhdl::UnitKind::package,
-        "First_Vector_Types");
-    const auto second_package = builder.add_vhdl_unit(
-        UnitKind::vhdl_package, vhdl::UnitKind::package,
-        "Second_Vector_Types");
-    const auto add_package_type = [&](const UnitId package) {
-        const auto scope = builder.model.units()[package.value()].scope;
-        const auto declaration_id = builder.model.add_declaration(
-            scope, DeclarationKind::type, "bit_vector",
-            builder.source, builder.origin);
-        TypeReference base;
-        base.source = builder.source;
-        base.spelling = "bit";
-        const auto type_id = builder.model.add_type(
-            scope, TypeKind::declaration, "bit_vector",
-            std::move(base), builder.source, builder.origin);
-        vhdl::Declaration declaration;
-        declaration.id = declaration_id;
-        declaration.scope = scope;
-        declaration.form = vhdl::DeclarationForm::type;
-        declaration.name = "bit_vector";
-        declaration.declared_type = type_id;
-        declaration.source = builder.source;
-        declaration.origin = builder.origin;
-        builder.vhdl_hir.mutable_declarations().push_back(
-            std::move(declaration));
-        builder.vhdl_unit(package).declarations.push_back(declaration_id);
-        return type_id;
-    };
-    const auto first_type = add_package_type(first_package);
-    const auto second_type = add_package_type(second_package);
-    assert(first_type != second_type);
-    const auto add_package_integer_type = [&](const UnitId package) {
-        const auto scope = builder.model.units()[package.value()].scope;
-        const auto declaration_id = builder.model.add_declaration(
-            scope, DeclarationKind::type, "integer",
-            builder.source, builder.origin);
-        TypeReference base;
-        base.source = builder.source;
-        base.spelling = "integer";
-        const auto type_id = builder.model.add_type(
-            scope, TypeKind::declaration, "integer",
-            std::move(base), builder.source, builder.origin);
-        vhdl::Declaration declaration;
-        declaration.id = declaration_id;
-        declaration.scope = scope;
-        declaration.form = vhdl::DeclarationForm::type;
-        declaration.name = "integer";
-        declaration.declared_type = type_id;
-        declaration.source = builder.source;
-        declaration.origin = builder.origin;
-        builder.vhdl_hir.mutable_declarations().push_back(
-            std::move(declaration));
-        vhdl::TypeDefinition definition;
-        definition.id = type_id;
-        definition.declaration = declaration_id;
-        definition.form = vhdl::TypeForm::scalar;
-        definition.name = "integer";
-        definition.base.type_mark.source = builder.source;
-        definition.base.type_mark.spelling = "integer";
-        definition.source = builder.source;
-        definition.origin = builder.origin;
-        builder.vhdl_hir.mutable_types().push_back(
-            std::move(definition));
-        builder.vhdl_unit(package).declarations.push_back(declaration_id);
-        return type_id;
-    };
-    const auto first_integer_type
-        = add_package_integer_type(first_package);
-    const auto second_integer_type
-        = add_package_integer_type(second_package);
-    assert(first_integer_type != second_integer_type);
+    auto natural = mark("natural");
+    natural.standard = SD::natural;
+    const auto natural_identity
+        = resolver.stored_vhdl_type_identity(natural, scope);
+    assert(natural_identity && !natural_identity->type);
+    assert(natural_identity->standard_scalar_type
+        == CompiledVhdlStandardScalarIdentity::integer);
+    assert(natural_identity->standard_scalar_subtype
+        == CompiledVhdlStandardScalarSubtype::natural);
 
-    const auto import_owner = builder.add_vhdl_unit(
-        UnitKind::vhdl_entity, vhdl::UnitKind::entity,
-        "Ambiguous_Import_Owner");
-    auto& import_unit = builder.vhdl_unit(import_owner);
-    import_unit.predefined_environment.identity
-        = "ieee-1076-standard:2008:fsim-v3";
-    import_unit.predefined_environment.implicit_packages
-        = { "std.standard.all" };
-    import_unit.predefined_environment.declarations = {
-        "boolean", "bit", "character", "severity_level", "integer",
-        "real", "time", "natural", "positive", "string", "bit_vector",
-        "integer_vector"
-    };
-    const auto import_scope = builder.model.units()[import_owner.value()].scope;
-    const auto add_import = [&](const std::string_view package_name) {
-        vhdl::ContextItem clause;
-        clause.kind = vhdl::ContextKind::use_clause;
-        clause.source = builder.source;
-        clause.selected_names.push_back(vhdl_name(
-            "work." + std::string { package_name } + ".all",
-            builder.source));
-        import_unit.context.push_back(std::move(clause));
-    };
-    add_import("First_Vector_Types");
-    add_import("Second_Vector_Types");
-    const auto local_scope = builder.model.add_scope(
-        import_owner, import_scope, "local", builder.source,
-        builder.origin);
-    const auto local_declaration_id = builder.model.add_declaration(
-        local_scope, DeclarationKind::type, "bit_vector",
-        builder.source, builder.origin);
-    TypeReference local_base;
-    local_base.source = builder.source;
-    local_base.spelling = "bit";
-    const auto local_type = builder.model.add_type(
-        local_scope, TypeKind::declaration, "bit_vector",
-        std::move(local_base), builder.source, builder.origin);
-    vhdl::Declaration local_declaration;
-    local_declaration.id = local_declaration_id;
-    local_declaration.scope = local_scope;
-    local_declaration.form = vhdl::DeclarationForm::type;
-    local_declaration.name = "bit_vector";
-    local_declaration.declared_type = local_type;
-    local_declaration.source = builder.source;
-    local_declaration.origin = builder.origin;
-    builder.vhdl_hir.mutable_declarations().push_back(
-        std::move(local_declaration));
-    const auto local_integer_declaration_id = builder.model.add_declaration(
-        local_scope, DeclarationKind::type, "integer",
-        builder.source, builder.origin);
-    TypeReference local_integer_base;
-    local_integer_base.source = builder.source;
-    local_integer_base.spelling = "integer";
-    const auto local_integer_type = builder.model.add_type(
-        local_scope, TypeKind::declaration, "integer",
-        std::move(local_integer_base), builder.source, builder.origin);
-    vhdl::Declaration local_integer_declaration;
-    local_integer_declaration.id = local_integer_declaration_id;
-    local_integer_declaration.scope = local_scope;
-    local_integer_declaration.form = vhdl::DeclarationForm::type;
-    local_integer_declaration.name = "integer";
-    local_integer_declaration.declared_type = local_integer_type;
-    local_integer_declaration.source = builder.source;
-    local_integer_declaration.origin = builder.origin;
-    builder.vhdl_hir.mutable_declarations().push_back(
-        std::move(local_integer_declaration));
-
-    const auto integer_object_scope = builder.model.add_scope(
-        standard_2008,
-        builder.model.units()[standard_2008.value()].scope,
-        "integer_object", builder.source, builder.origin);
-    const auto integer_object_id = builder.model.add_declaration(
-        integer_object_scope, DeclarationKind::constant, "integer",
-        builder.source, builder.origin);
-    vhdl::Declaration integer_object;
-    integer_object.id = integer_object_id;
-    integer_object.scope = integer_object_scope;
-    integer_object.form = vhdl::DeclarationForm::constant;
-    integer_object.name = "integer";
-    integer_object.source = builder.source;
-    integer_object.origin = builder.origin;
-    builder.vhdl_hir.mutable_declarations().push_back(
-        std::move(integer_object));
-
-    std::vector<CompiledReference> references;
-    references.push_back(CompiledReference {
-        CompiledReferenceKind::package, import_owner, "work",
-        "First_Vector_Types", {}, builder.source, first_package });
-    references.push_back(CompiledReference {
-        CompiledReferenceKind::package, import_owner, "work",
-        "Second_Vector_Types", {}, builder.source, second_package });
-    const CompiledDesign design {
-        std::move(builder.model),
-        std::move(builder.systemverilog),
-        std::move(builder.vhdl_hir),
-        {},
-        std::move(references)
-    };
-
-    const auto owner_scope = [&](const UnitId unit) {
-        return design.units()[unit.value()].scope;
-    };
-    const CompiledDesignResolver resolver_1987 {
-        design, standard_1987
-    };
-    const CompiledDesignResolver resolver_1993 {
-        design, standard_1993
-    };
-    const auto file_open_kind_1987
-        = resolver_1987.resolve_vhdl_type_identity(
-            "file_open_kind", owner_scope(standard_1987));
-    const auto delay_length_1987
-        = resolver_1987.resolve_vhdl_type_identity(
-            "delay_length", owner_scope(standard_1987));
-    assert(file_open_kind_1987.status
-        == CompiledResolutionStatus::not_found);
-    assert(delay_length_1987.status
-        == CompiledResolutionStatus::not_found);
-    const auto bit_vector_1993
-        = resolver_1993.resolve_vhdl_type_identity(
-            "BIT_VECTOR", owner_scope(standard_1993));
-    assert(bit_vector_1993.status == CompiledResolutionStatus::unique);
-    assert(bit_vector_1993.builtin_type
+    // STANDARD's BIT_VECTOR, by its row, beside a declared homograph.
+    auto standard_vector = mark("std.standard.bit_vector");
+    standard_vector.standard = SD::bit_vector;
+    const auto standard_identity
+        = resolver.stored_vhdl_type_identity(standard_vector, scope);
+    assert(standard_identity && !standard_identity->type);
+    assert(standard_identity->builtin_type
         == vhdl::BuiltinTypeIdentity::std_standard_bit_vector);
-    const auto integer_vector_1993
-        = resolver_1993.resolve_vhdl_type_identity(
-            "integer_vector", owner_scope(standard_1993));
-    assert(integer_vector_1993.status
-        == CompiledResolutionStatus::not_found);
-    assert(integer_vector_1993.builtin_type
+
+    auto declared_vector = mark("bit_vector");
+    declared_vector.selected = declaration_id;
+    const auto declared_identity
+        = resolver.stored_vhdl_type_identity(declared_vector, scope);
+    assert(declared_identity && declared_identity->type == type_id);
+    assert(declared_identity->builtin_type
         == vhdl::BuiltinTypeIdentity::none);
-    const auto integer_1993
-        = resolver_1993.resolve_vhdl_type_identity(
-            "INTEGER", owner_scope(standard_1993));
-    assert(integer_1993.status == CompiledResolutionStatus::unique);
-    assert(!integer_1993.type);
-    assert(integer_1993.builtin_type == vhdl::BuiltinTypeIdentity::none);
-    assert(integer_1993.standard_scalar_type
-        == CompiledVhdlStandardScalarIdentity::integer);
-    const auto file_open_kind_1993
-        = resolver_1993.resolve_vhdl_type_identity(
-            "file_open_kind", owner_scope(standard_1993));
-    assert(file_open_kind_1993.standard_scalar_type
-        == CompiledVhdlStandardScalarIdentity::file_open_kind);
-    const auto file_open_status_1993
-        = resolver_1993.resolve_vhdl_type_identity(
-            "file_open_status", owner_scope(standard_1993));
-    assert(file_open_status_1993.standard_scalar_type
-        == CompiledVhdlStandardScalarIdentity::file_open_status);
-    assert(file_open_status_1993.standard_scalar_type
-        != file_open_kind_1993.standard_scalar_type);
 
-    const CompiledDesignResolver resolver_2008 {
-        design, standard_2008
-    };
-    const auto qualified_bit_vector_2008
-        = resolver_2008.resolve_vhdl_type_identity(
-            "std.standard.bit_vector", owner_scope(standard_2008));
-    assert(qualified_bit_vector_2008.status
-        == CompiledResolutionStatus::unique);
-    assert(qualified_bit_vector_2008.builtin_type
-        == vhdl::BuiltinTypeIdentity::std_standard_bit_vector);
-    const auto unrelated_qualified_bit_vector
-        = resolver_2008.resolve_vhdl_type_identity(
-            "work.user_package.bit_vector", owner_scope(standard_2008));
-    assert(unrelated_qualified_bit_vector.status
-        == CompiledResolutionStatus::not_found);
-    assert(unrelated_qualified_bit_vector.builtin_type
-        == vhdl::BuiltinTypeIdentity::none);
-    const auto integer_vector_2008
-        = resolver_2008.resolve_vhdl_type_identity(
-            "integer_vector", owner_scope(standard_2008));
-    assert(integer_vector_2008.status == CompiledResolutionStatus::unique);
-    assert(integer_vector_2008.builtin_type
-        == vhdl::BuiltinTypeIdentity::std_standard_integer_vector);
-    const auto integer_2008
-        = resolver_2008.resolve_vhdl_type_identity(
-            "integer", owner_scope(standard_2008));
-    assert(integer_2008.status == CompiledResolutionStatus::unique);
-    assert(!integer_2008.type);
-    assert(integer_2008.builtin_type == vhdl::BuiltinTypeIdentity::none);
-    assert(integer_2008.standard_scalar_type
-        == CompiledVhdlStandardScalarIdentity::integer);
-    const auto natural_2008
-        = resolver_2008.resolve_vhdl_type_identity(
-            "natural", owner_scope(standard_2008));
-    const auto positive_2008
-        = resolver_2008.resolve_vhdl_type_identity(
-            "positive", owner_scope(standard_2008));
-    assert(natural_2008.standard_scalar_type
-        == integer_2008.standard_scalar_type);
-    assert(positive_2008.standard_scalar_type
-        == integer_2008.standard_scalar_type);
-    const auto qualified_integer_2008
-        = resolver_2008.resolve_vhdl_type_identity(
-            "STD.STANDARD.INTEGER", owner_scope(standard_2008));
-    assert(qualified_integer_2008.status
-        == CompiledResolutionStatus::unique);
-    assert(qualified_integer_2008.standard_scalar_type
-        == CompiledVhdlStandardScalarIdentity::integer);
-    const auto integer_time_separation
-        = resolver_2008.resolve_vhdl_type_identity(
-            "time", owner_scope(standard_2008));
-    assert(integer_time_separation.standard_scalar_type
-        == CompiledVhdlStandardScalarIdentity::time);
-    assert(integer_time_separation.standard_scalar_type
-        != integer_2008.standard_scalar_type);
-    const auto integer_real_separation
-        = resolver_2008.resolve_vhdl_type_identity(
-            "real", owner_scope(standard_2008));
-    assert(integer_real_separation.standard_scalar_type
-        == CompiledVhdlStandardScalarIdentity::real);
-    const auto bit_2008 = resolver_2008.resolve_vhdl_type_identity(
-        "bit", owner_scope(standard_2008));
-    const auto boolean_2008 = resolver_2008.resolve_vhdl_type_identity(
-        "boolean", owner_scope(standard_2008));
-    const auto character_2008 = resolver_2008.resolve_vhdl_type_identity(
-        "character", owner_scope(standard_2008));
-    const auto severity_2008 = resolver_2008.resolve_vhdl_type_identity(
-        "severity_level", owner_scope(standard_2008));
-    assert(bit_2008.standard_scalar_type
-        == CompiledVhdlStandardScalarIdentity::bit);
-    assert(boolean_2008.standard_scalar_type
-        == CompiledVhdlStandardScalarIdentity::boolean);
-    assert(character_2008.standard_scalar_type
-        == CompiledVhdlStandardScalarIdentity::character);
-    assert(severity_2008.standard_scalar_type
-        == CompiledVhdlStandardScalarIdentity::severity_level);
-    assert(bit_2008.standard_scalar_type
-        != boolean_2008.standard_scalar_type);
-    assert(character_2008.standard_scalar_type
-        != integer_2008.standard_scalar_type);
-    const auto delay_length_2008
-        = resolver_2008.resolve_vhdl_type_identity(
-            "delay_length", owner_scope(standard_2008));
-    assert(delay_length_2008.standard_scalar_type
-        == integer_time_separation.standard_scalar_type);
-    const auto universal_integer_2008
-        = resolver_2008.resolve_vhdl_type_identity(
-            "universal_integer", owner_scope(standard_2008));
-    assert(universal_integer_2008.status
-        == CompiledResolutionStatus::not_found);
-    assert(universal_integer_2008.standard_scalar_type
-        == CompiledVhdlStandardScalarIdentity::none);
-    const auto universal_real_2008
-        = resolver_2008.resolve_vhdl_type_identity(
-            "universal_real", owner_scope(standard_2008));
-    assert(universal_real_2008.status
-        == CompiledResolutionStatus::not_found);
-    assert(universal_real_2008.standard_scalar_type
-        == CompiledVhdlStandardScalarIdentity::none);
-    const auto unrelated_qualified_integer
-        = resolver_2008.resolve_vhdl_type_identity(
-            "work.user_package.integer", owner_scope(standard_2008));
-    assert(unrelated_qualified_integer.status
-        == CompiledResolutionStatus::not_found);
-    assert(unrelated_qualified_integer.standard_scalar_type
-        == CompiledVhdlStandardScalarIdentity::none);
-
-    const CompiledDesignResolver resolver_2019 {
-        design, standard_2019
-    };
-    const auto integer_vector_2019
-        = resolver_2019.resolve_vhdl_type_identity(
-            "integer_vector", owner_scope(standard_2019));
-    assert(integer_vector_2019.status == CompiledResolutionStatus::unique);
-    assert(integer_vector_2019.builtin_type
-        == vhdl::BuiltinTypeIdentity::std_standard_integer_vector);
-
-    const CompiledDesignResolver import_resolver {
-        design, import_owner
-    };
-    const auto imported_integer_ambiguous
-        = import_resolver.resolve_vhdl_type_identity(
-            "integer", import_scope);
-    assert(imported_integer_ambiguous.status
-        == CompiledResolutionStatus::ambiguous);
-    assert(imported_integer_ambiguous.standard_scalar_type
-        == CompiledVhdlStandardScalarIdentity::none);
-    const auto local_integer_shadow
-        = import_resolver.resolve_vhdl_type_identity(
-            "integer", local_scope);
-    assert(local_integer_shadow.status == CompiledResolutionStatus::unique);
-    assert(local_integer_shadow.type == local_integer_type);
-    assert(local_integer_shadow.standard_scalar_type
-        == CompiledVhdlStandardScalarIdentity::none);
-    const auto integer_object_shadow
-        = resolver_2008.resolve_vhdl_type_identity(
-            "integer", integer_object_scope);
-    assert(integer_object_shadow.status
-        == CompiledResolutionStatus::not_found);
-    assert(integer_object_shadow.standard_scalar_type
-        == CompiledVhdlStandardScalarIdentity::none);
-    const CompiledDesignResolver no_implicit_resolver {
-        design, no_implicit_standard
-    };
-    const auto unimported_integer
-        = no_implicit_resolver.resolve_vhdl_type_identity(
-            "integer", owner_scope(no_implicit_standard));
-    assert(unimported_integer.status
-        == CompiledResolutionStatus::not_found);
-    assert(unimported_integer.standard_scalar_type
-        == CompiledVhdlStandardScalarIdentity::none);
-    const auto explicitly_qualified_integer
-        = no_implicit_resolver.resolve_vhdl_type_identity(
-            "std.standard.integer", owner_scope(no_implicit_standard));
-    assert(explicitly_qualified_integer.status
-        == CompiledResolutionStatus::unique);
-    assert(explicitly_qualified_integer.standard_scalar_type
-        == CompiledVhdlStandardScalarIdentity::integer);
-    const auto unsupported_unqualified_package_alias
-        = no_implicit_resolver.resolve_vhdl_type_identity(
-            "standard.integer", owner_scope(no_implicit_standard));
-    assert(unsupported_unqualified_package_alias.status
-        == CompiledResolutionStatus::not_found);
-    const auto unsupported_colon_package_alias
-        = no_implicit_resolver.resolve_vhdl_type_identity(
-            "std:standard.integer", owner_scope(no_implicit_standard));
-    assert(unsupported_colon_package_alias.status
-        == CompiledResolutionStatus::not_found);
-    const CompiledDesignResolver context_resolver {
-        design, context_without_implicit_standard
-    };
-    const auto context_integer = context_resolver.resolve_vhdl_type_identity(
-        "integer", owner_scope(context_without_implicit_standard));
-    assert(context_integer.status == CompiledResolutionStatus::not_found);
-    assert(context_integer.standard_scalar_type
-        == CompiledVhdlStandardScalarIdentity::none);
-    const CompiledDesignResolver standard_package_resolver {
-        design, standard_package_owner
-    };
-    const auto standard_package_integer
-        = standard_package_resolver.resolve_vhdl_type_identity(
-            "integer", owner_scope(standard_package_owner));
-    assert(standard_package_integer.status
-        == CompiledResolutionStatus::not_found);
-    assert(standard_package_integer.standard_scalar_type
-        == CompiledVhdlStandardScalarIdentity::none);
-    const auto ambiguous = import_resolver.resolve_vhdl_type_identity(
-        "bit_vector", import_scope);
-    assert(ambiguous.status == CompiledResolutionStatus::ambiguous);
-    assert(ambiguous.builtin_type == vhdl::BuiltinTypeIdentity::none);
-    const auto shadowed = import_resolver.resolve_vhdl_type_identity(
-        "bit_vector", local_scope);
-    assert(shadowed.status == CompiledResolutionStatus::unique);
-    assert(shadowed.type == local_type);
-    assert(shadowed.builtin_type == vhdl::BuiltinTypeIdentity::none);
+    // The same spelling, not analyzed: no identity.
+    auto unanalyzed = mark("bit_vector");
+    unanalyzed.analyzed = false;
+    assert(!resolver.stored_vhdl_type_identity(unanalyzed, scope));
 }
 
 void test_vhdl_architecture_compatibility_profile_pairing()
@@ -14196,8 +13876,7 @@ void run_compiled_design_tests()
     test_vhdl_primary_unit_index_contract();
     test_vhdl_package_member_index_contract();
     test_compiled_vhdl_scope_name_index_resolution();
-    test_compiled_vhdl_named_type_lexical_visibility();
-    test_compiled_vhdl_type_identity_resolution();
+    test_compiled_vhdl_stored_type_identity();
 }
 
 // The FSIM_VERIFY_LOOKUP_INDEXES guard (owner 11-21): an in-place rename of a

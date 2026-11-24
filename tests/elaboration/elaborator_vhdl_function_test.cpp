@@ -231,7 +231,7 @@ package body local_integer_array_pkg is
   function unknown_array_tail(n : integer) return std_logic_vector is
     type int_arr is array (natural range <>) of integer;
     variable values : int_arr(0 to n - 1) := (others => 0);
-    variable xu : unsigned(n downto 0) := unsigned("XXXXXXXXX");
+    variable xu : unsigned(n downto 0) := unsigned'("XXXXXXXXX");
   begin
     for i in 0 to n - 1 loop
       values(i) := to_integer(xu(n - 1 downto 0));
@@ -296,6 +296,10 @@ package body local_integer_user_type_shadow_pkg is
   function tail_with_user_type_shadow(n : integer)
     return std_logic_vector is
     type unsigned is array (natural range <>) of std_logic;
+    function to_integer(operand : unsigned) return integer is
+    begin
+      return 8 / 0;
+    end function;
     variable value : unsigned(n - 1 downto 0) := (others => '0');
   begin
     return std_logic_vector(to_unsigned(to_integer(value), 8));
@@ -809,35 +813,36 @@ end architecture;
     const fsim::semantic::CompiledDesignResolver user_type_shadow_resolver {
         *linked.design, user_type_shadow_scope->unit
     };
-    const auto user_unsigned = user_type_shadow_resolver.resolve_vhdl_named_type(
-        "unsigned", user_type_shadow_call.scope);
-    assert(user_unsigned);
-    const auto user_unsigned_type = linked.design->find_type(*user_unsigned);
+    // The local type hides NUMERIC_STD's UNSIGNED where `value` is declared
+    // (IEEE 1076-2019 12.3), as analysis stored the mark (gate BD2 K3: no
+    // mark is looked up by its spelling).
+    assert(user_type_shadow_call.operands.size() == 1U);
+    const auto value_argument = linked.design->find_expression(
+        user_type_shadow_call.operands.front());
+    assert(value_argument && value_argument->vhdl != nullptr
+        && value_argument->vhdl->referenced_name
+        && value_argument->vhdl->referenced_name->analyzed
+        && value_argument->vhdl->referenced_name->selected);
+    const auto value_declaration = linked.design->find_declaration(
+        *value_argument->vhdl->referenced_name->selected);
+    assert(value_declaration && value_declaration->vhdl != nullptr
+        && value_declaration->vhdl->subtype);
+    const auto stored_value_type
+        = user_type_shadow_resolver.stored_vhdl_type_identity(
+            *value_declaration->vhdl->subtype,
+            value_declaration->vhdl->scope);
+    assert(stored_value_type && stored_value_type->type);
+    const auto user_unsigned_type
+        = linked.design->find_type(*stored_value_type->type);
     assert(user_unsigned_type && user_unsigned_type->vhdl != nullptr
         && user_unsigned_type->vhdl->name == "unsigned"
         && user_unsigned_type->vhdl->form
             == fsim::semantic::vhdl::TypeForm::array);
-    fsim::semantic::vhdl::Name user_type_name;
-    user_type_name.spelling = "unsigned";
-    user_type_name.canonical = "unsigned";
-    const auto visible_user_types = user_type_shadow_resolver.resolve_vhdl(
-        user_type_name, user_type_shadow_call.scope,
-        [](const auto& declaration) {
-            if (declaration.vhdl == nullptr) {
-                return false;
-            }
-            const auto form = declaration.vhdl->form;
-            return form == fsim::semantic::vhdl::DeclarationForm::type
-                || form == fsim::semantic::vhdl::DeclarationForm::subtype
-                || form
-                    == fsim::semantic::vhdl::DeclarationForm::generic_type
-                || form == fsim::semantic::vhdl::DeclarationForm::alias;
-        });
-    assert(visible_user_types.status
-        == fsim::semantic::CompiledResolutionStatus::unique);
-    assert(visible_user_types.candidates.size() == 1U);
-    assert(visible_user_types.candidates.front()
-        == user_unsigned_type->vhdl->declaration);
+    const auto& written_mark
+        = value_declaration->vhdl->subtype->written_type_mark;
+    assert(written_mark && written_mark->analyzed
+        && written_mark->selected
+            == user_unsigned_type->vhdl->declaration);
     // NUMERIC_STD's UNSIGNED (native identity, gate BD D2) is in the
     // design; the local type above hides it (IEEE 1076-2019 12.3).
     assert(std::ranges::any_of(linked.design->vhdl_hir.declarations(),
@@ -1042,7 +1047,7 @@ end architecture;
         distinct_nominal.design,
         "vhdl:work.distinct_rom_initializer(rtl)");
     assert(!rejected_nominal.ok());
-    assert(has_diagnostic(rejected_nominal, "FSIM-ELAB-VHINIT-002"));
+    assert(has_diagnostic(rejected_nominal, "FSIM-VHDL-TYPE-001"));
 
     // RISING_EDGE's formal S is a signal (IEEE 1076-2019 16.7): a record
     // element of a variable is not a signal name (8.3, 4.2.2.2), so the
@@ -1946,7 +1951,8 @@ end architecture;
     assert(std::ranges::any_of(
         elaborated.diagnostics,
         [](const fsim::elaboration::Diagnostic& diagnostic) {
-            return diagnostic.code == "FSIM-ELAB-VHOVER-002";
+            return diagnostic.code == "FSIM-VHDL-TYPE-001"
+                && diagnostic.message.find("get_slice") != std::string::npos;
         }));
 }
 
@@ -2032,7 +2038,7 @@ end architecture;
 library ieee;
 use ieee.std_logic_1164.all;
 package user_logic_ops is
-  function "and" (left_value, right_value : std_logic_vector)
+  function "and" (left_value : std_logic_vector; right_value : bit_vector)
     return std_logic_vector;
 end package;
 library ieee;
@@ -2043,7 +2049,7 @@ use ieee.std_logic_1164.all;
 use work.user_logic_ops.all;
 architecture rtl of parsed_logic_operator_overload is
   signal source_a : std_logic_vector(5 to 12);
-  signal source_b : std_logic_vector(20 to 27);
+  signal source_b : bit_vector(20 to 27);
   signal result_value : std_logic_vector(7 downto 0);
 begin
   worker : process (source_a, source_b)
@@ -2068,17 +2074,21 @@ end architecture;
         fsim::semantic::vhdl::ExpressionKind::binary, "and");
     assert(overloaded_and.builtin_operator
         == fsim::semantic::vhdl::BuiltinOperatorIdentity::none);
-    fsim::semantic::vhdl::Name overload_name;
-    overload_name.spelling = "and";
-    overload_name.canonical = "and";
+    // The user overload, as analysis stored it on the operator's name (gate
+    // BD2 K3: never looked up again by its spelling).
+    assert(overloaded_and.referenced_name
+        && overloaded_and.referenced_name->analyzed);
     const fsim::semantic::CompiledDesignResolver resolver {
         overloaded, overloaded_architecture.id
     };
     const auto overload_candidates = resolver.resolve_vhdl(
-        overload_name, overloaded_and.scope);
+        *overloaded_and.referenced_name, overloaded_and.scope);
     assert(overload_candidates.status
         != fsim::semantic::CompiledResolutionStatus::not_found);
     assert(!overload_candidates.candidates.empty());
+    assert(overloaded_and.resolved_declaration
+        && *overloaded_and.resolved_declaration
+            == overload_candidates.candidates.front());
 }
 
 void test_vhdl_unconstrained_unsigned_conversion_preserves_operand_width()
@@ -2244,8 +2254,8 @@ begin
     variable total : integer;
   begin
     total := 0;
-    narrow_result <= narrow_word_scope.word_width(source_value);
-    wide_result <= wide_word_scope.word_width(source_value);
+    narrow_result <= work.narrow_word_scope.word_width(source_value);
+    wide_result <= work.wide_word_scope.word_width(source_value);
 )";
     for (const auto width : { 8U, 13U }) {
         source += "    total := total + vector_width_probe_"
@@ -3980,9 +3990,6 @@ begin
   expression_actual: entity work.required_leaf(rtl)
     generic map (selected => 1)
     port map ();
-  invisible_actual: entity work.required_leaf(rtl)
-    generic map (selected => absent)
-    port map ();
   profile_actual: entity work.required_leaf(rtl)
     generic map (selected => wrong_profile)
     port map ();
@@ -4011,6 +4018,39 @@ end architecture;
         invalid_result, "FSIM-ELAB-VHFUNC-008"));
     assert(has_diagnostic(
         invalid_result, "FSIM-ELAB-VHFUNC-006"));
+
+    // An actual naming nothing visible is rejected by name analysis
+    // (IEEE 1076-2019 12.3) before elaboration.
+    const auto invisible = fsim::frontend::parse_text(
+        "invalid-function-actual-name.vhd",
+        R"(
+entity required_leaf is
+  generic (
+    function selected(value : integer) return integer);
+end entity;
+architecture rtl of required_leaf is
+begin
+end architecture;
+
+entity invalid_top is
+end entity;
+architecture rtl of invalid_top is
+begin
+  invisible_actual: entity work.required_leaf(rtl)
+    generic map (selected => absent)
+    port map ();
+end architecture;
+)",
+        fsim::frontend::Language::Vhdl2008);
+    assert(invisible.ok());
+    const auto invisible_result = compile_and_elaborate(
+        invisible.design, "vhdl:work.invalid_top(rtl)");
+    assert(!invisible_result.ok());
+    assert(std::ranges::any_of(
+        invisible_result.diagnostics, [](const auto& diagnostic) {
+            return diagnostic.code == "FSIM-VHDL-NAME-001"
+                && diagnostic.message.find("'absent'") != std::string::npos;
+        }));
 
     auto cross_language_parent = fsim::frontend::parse_text(
         "cross-language-function.sv",

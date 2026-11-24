@@ -908,7 +908,7 @@ set(FSIM_VHDL_2019_VIEW_PORT_COMPONENT_PARSER
 set(FSIM_VHDL_2019_VIEW_PORT_SEMANTIC
   "${FSIM_SOURCE_DIR}/src/app/application_vhdl_mode_view.cpp")
 set(FSIM_VHDL_2019_VIEW_PORT_ANALYSIS
-  "${FSIM_SOURCE_DIR}/src/app/application_vhdl_analysis.cpp")
+  "${FSIM_SOURCE_DIR}/src/semantic/compiled_design_vhdl_analysis.cpp")
 set(FSIM_VHDL_2019_VIEW_PORT_ELABORATION
   "${FSIM_SOURCE_DIR}/src/elaboration/hierarchy_packages.cpp")
 set(FSIM_VHDL_2019_VIEW_PORT_ELABORATION_FRAGMENT
@@ -4395,7 +4395,7 @@ foreach(FSIM_VHDL_2019_MODE_VIEW_COMPOSITION_POLICY IN ITEMS
     "ModeViewElementForm::array_view"
     "ModeViewCompositionState::recursive"
     "declared_subtype.vhdl_type_declaration.clear()"
-    "pair_left.subtype->type_mark.spelling == \"lane_subtype_t\""
+    "pair_right.subtype->type_mark.spelling == \"lane_subtype_t\""
     "nested_pair.elements.size() == 2"
     "nested_array.elements.size() == 3")
   string(FIND
@@ -4411,7 +4411,7 @@ foreach(FSIM_VHDL_2019_VIEW_PORT_POLICY IN ITEMS
     "VhdlModeViewIndication"
     "parse_vhdl_mode_view_indication"
     "attach_interface_view"
-    "validate_vhdl_mode_view_interfaces"
+    "resolve_mode_view_name"
     "FSIM-VHDL-PARSE-288"
     "FSIM-VHDL-SEM-109"
     "FSIM-ELAB-VHVIEW-001"

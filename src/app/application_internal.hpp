@@ -369,7 +369,11 @@ class_property_descriptor(
     const frontend::ParsedDesign& parsed,
     semantic::Model& semantics);
 
-void compose_vhdl_mode_views(semantic::vhdl::Hir& hir);
+// The mode views and view-based interfaces of `units` (IEEE 1076-2019
+// 6.5.2), composed on the names analysis stored: run after
+// semantic::analyze_vhdl_names (gate BD2 K3).
+void compose_vhdl_mode_views(semantic::CompiledDesign& design,
+    std::span<const semantic::UnitId> units);
 
 bool validate_vhdl_mode_view_hir(
     const semantic::vhdl::Hir& hir,
@@ -729,6 +733,11 @@ struct ParsedSnapshot {
     std::vector<std::size_t> class_method_source_orders;
 };
 
+struct CompiledUnitAvailability {
+    std::string library;
+    fsim::library::UnitIndexEntry unit;
+};
+
 /// Compile-local parser storage. Public compilation results expose only the
 /// CompiledDesign-owning CheckedProject base; moving that base out destroys
 /// this syntax workspace before the compilation API returns.
@@ -737,6 +746,9 @@ struct CompilationWorkspace final : CheckedProject {
     std::vector<frontend::SystemVerilogClassSpecialization>
         systemverilog_class_specializations;
     std::vector<semantic::CompiledDesign> mapped_compiled_designs;
+    // The units of the mapped libraries loaded for this compile, by their
+    // metadata index: the environment of the analysis-order check (13.5).
+    std::vector<CompiledUnitAvailability> mapped_unit_availability;
     std::vector<semantic::UnitId> source_units;
     std::vector<std::filesystem::path> source_unit_paths;
     std::vector<std::string> source_class_identities;
@@ -987,11 +999,6 @@ void report_vhdl_duplicate_design_unit(
     const frontend::DesignUnit& unit,
     diagnostic::Engine& diagnostics);
 
-struct CompiledUnitAvailability {
-    std::string library;
-    fsim::library::UnitIndexEntry unit;
-};
-
 void validate_vhdl_analysis_order(
     std::span<const frontend::DesignUnit> units,
     diagnostic::Engine& diagnostics,
@@ -1006,10 +1013,6 @@ void validate_vhdl_access_prefix_reads(
     diagnostic::Engine& diagnostics);
 
 void validate_vhdl_simulator_api(
-    std::span<const frontend::DesignUnit> units,
-    diagnostic::Engine& diagnostics);
-
-void validate_vhdl_mode_view_interfaces(
     std::span<const frontend::DesignUnit> units,
     diagnostic::Engine& diagnostics);
 
@@ -1101,28 +1104,14 @@ vhdl_package_dependencies(const CheckedProject& checked);
     std::string_view artifact,
     diagnostic::Engine& diagnostics);
 
-/// The package family of a VHDL standard: 1 for 1987, 1993, 2000 and 2002,
-/// 2 for 2008 and 2019, 0 for anything else. In 1993 STD_LOGIC_VECTOR is a
-/// distinct type; from 2008 it is a subtype of STD_ULOGIC_VECTOR, so units
-/// of different families cannot share one IEEE 1164 / NUMERIC_STD.
-[[nodiscard]] int vhdl_package_family(std::string_view standard) noexcept;
-
-/// The FSIM-ART-VHDEP-001 text for units of two package families.
-[[nodiscard]] std::string vhdl_mixed_family_message(
-    std::string_view first, std::string_view second);
-
 /// How the VHDL objects of one design share compiler-supplied packages.
 struct VhdlMixedEnvironmentPlan {
-    /// The objects were analyzed under more than one standard of one
-    /// family: they share one package set, of the newest standard present.
+    /// The objects were analyzed under more than one standard. Each keeps
+    /// its own edition's compiler packages (owner 11-23).
     bool mixed { };
     /// That newest standard ("2019", ...); empty when every object has the
     /// same standard.
     std::string newest;
-    /// For each "library.package" the object (an index into the plan's
-    /// input) whose copy the design keeps: the newest standard's, the first
-    /// such object on a tie.
-    std::map<std::string, std::size_t> winner;
 };
 
 struct VhdlObjectEnvironment {

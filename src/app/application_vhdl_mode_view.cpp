@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "application_internal.hpp"
-#include "fsim/support/vhdl_identifier.hpp"
+#include "fsim/semantic/vhdl_subtype_marks.hpp"
 
-#include <map>
-#include <string>
-#include <unordered_map>
+#include <algorithm>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -15,43 +14,16 @@ namespace vh = semantic::vhdl;
 
 class ModeViewComposer final {
 public:
-    explicit ModeViewComposer(vh::Hir& hir)
+    ModeViewComposer(vh::Hir& hir, std::vector<std::uint32_t> positions)
         : hir_(hir)
         , states_(hir.declarations().size(), 0)
+        , positions_(std::move(positions))
     {
-        // BD2 E1 R2: the lookup maps, once. This pass writes the mode-view
-        // fields of declarations in place and appends nothing, so ids,
-        // names, scopes and nested scopes are fixed.
-        const auto& units = hir_.units();
-        for (std::size_t position = 0; position < units.size(); ++position) {
-            unit_by_scope_.try_emplace(units[position].scope.value(), position);
-            units_by_name_[support::canonical_vhdl_spelling(
-                               units[position].name)]
-                .push_back(position);
-        }
-        const auto& declarations = hir_.declarations();
-        for (std::size_t position = 0; position < declarations.size();
-            ++position) {
-            const auto& declaration = declarations[position];
-            if (declaration.nested_scope) {
-                scope_owner_.try_emplace(
-                    declaration.nested_scope->value(), position);
-            }
-            declarations_by_scope_name_[std::pair<std::uint32_t, std::string> {
-                declaration.scope.value(),
-                support::canonical_vhdl_spelling(declaration.name) }]
-                .push_back(position);
-        }
-        const auto& types = hir_.types();
-        for (std::size_t position = 0; position < types.size(); ++position) {
-            types_by_name_[types[position].name].push_back(position);
-        }
     }
 
     void compose_all()
     {
-        for (std::size_t index = 0;
-             index < hir_.declarations().size(); ++index) {
+        for (const auto index : positions_) {
             if (hir_.declarations()[index].mode_view) {
                 (void)compose(index);
             }
@@ -108,8 +80,8 @@ private:
         const vh::SubtypeIndication& left,
         const vh::SubtypeIndication& right) const
     {
-        const auto* left_type = terminal_type(left);
-        const auto* right_type = terminal_type(right);
+        const auto* left_type = denoted_type(left);
+        const auto* right_type = denoted_type(right);
         return left_type != nullptr && right_type != nullptr
             && left_type->id == right_type->id;
     }
@@ -168,450 +140,48 @@ private:
         return static_cast<std::size_t>(found - hir_.declarations().data());
     }
 
-    [[nodiscard]] const vh::Unit* unit_for_scope(
-        const semantic::ScopeId scope) const
-    {
-        const auto found = unit_by_scope_.find(scope.value());
-        const auto* const result = found == unit_by_scope_.end()
-            ? nullptr
-            : &hir_.units()[found->second];
-        if (semantic::detail::verify_lookup_shadow()) {
-            // BD2 E2 shadow (verify only): the 2ca63ec8 find_if over the
-            // units by scope.
-            const auto old_found = std::ranges::find_if(
-                hir_.units(),
-                [&](const vh::Unit& unit) { return unit.scope == scope; });
-            const auto* const old_result
-                = old_found == hir_.units().end() ? nullptr : &*old_found;
-            if (old_result != result) {
-                semantic::detail::lookup_shadow_mismatch(
-                    "application_vhdl_mode_view.cpp:unit_for_scope: first "
-                    "unit of the scope");
-            }
-        }
-        return result;
-    }
-
-    [[nodiscard]] std::optional<semantic::ScopeId> parent_scope(
-        const semantic::ScopeId scope) const
-    {
-        const auto found = scope_owner_.find(scope.value());
-        std::optional<semantic::ScopeId> result;
-        if (found != scope_owner_.end()) {
-            result = hir_.declarations()[found->second].scope;
-        }
-        if (semantic::detail::verify_lookup_shadow()) {
-            // BD2 E2 shadow (verify only): the 2ca63ec8 find_if over the
-            // declarations by nested scope.
-            const auto old_found = std::ranges::find_if(
-                hir_.declarations(),
-                [&](const vh::Declaration& declaration) {
-                    return declaration.nested_scope
-                        && *declaration.nested_scope == scope;
-                });
-            std::optional<semantic::ScopeId> old_result;
-            if (old_found != hir_.declarations().end()) {
-                old_result = old_found->scope;
-            }
-            if (old_result != result) {
-                semantic::detail::lookup_shadow_mismatch(
-                    "application_vhdl_mode_view.cpp:parent_scope: scope of "
-                    "the declaration owning the nested scope");
-            }
-        }
-        return result;
-    }
-
-    [[nodiscard]] const vh::Unit* owning_unit(
-        semantic::ScopeId scope) const
-    {
-        std::vector<semantic::ScopeId> visited;
-        while (std::ranges::find(visited, scope) == visited.end()) {
-            visited.push_back(scope);
-            if (const auto* unit = unit_for_scope(scope)) {
-                return unit;
-            }
-            const auto parent = parent_scope(scope);
-            if (!parent) {
-                return nullptr;
-            }
-            scope = *parent;
-        }
-        return nullptr;
-    }
-
-    // The context clause of a primary unit also applies to its secondary
-    // units (IEEE 1076-2008 13.1).
-    [[nodiscard]] std::vector<const vh::ContextItem*> context_items(
-        const vh::Unit& owner) const
-    {
-        std::vector<const vh::ContextItem*> items;
-        for (const auto& item : owner.context) {
-            items.push_back(&item);
-        }
-        if (owner.primary_name.empty()) {
-            return items;
-        }
-        // The first unit named like the primary name, then the old filter.
-        const vh::Unit* primary = nullptr;
-        if (const auto named = units_by_name_.find(
-                support::canonical_vhdl_spelling(owner.primary_name));
-            named != units_by_name_.end()) {
-            for (const auto position : named->second) {
-                const auto& unit = hir_.units()[position];
-                if ((unit.kind == vh::UnitKind::entity
-                        || unit.kind == vh::UnitKind::package)
-                    && unit.primary_name.empty()
-                    && unit.library == owner.library) {
-                    primary = &unit;
-                    break;
-                }
-            }
-        }
-        if (semantic::detail::verify_lookup_shadow()) {
-            // BD2 E2 shadow (verify only): the 2ca63ec8 find_if over every
-            // unit.
-            const auto old_primary = std::ranges::find_if(
-                hir_.units(),
-                [&](const vh::Unit& unit) {
-                    return (unit.kind == vh::UnitKind::entity
-                               || unit.kind == vh::UnitKind::package)
-                        && unit.primary_name.empty()
-                        && unit.library == owner.library
-                        && support::canonical_vhdl_spelling(unit.name)
-                        == support::canonical_vhdl_spelling(
-                            owner.primary_name);
-                });
-            const auto* const old_result
-                = old_primary == hir_.units().end() ? nullptr : &*old_primary;
-            if (old_result != primary) {
-                semantic::detail::lookup_shadow_mismatch(
-                    "application_vhdl_mode_view.cpp:context_items: primary "
-                    "unit of the owner");
-            }
-        }
-        if (primary != nullptr) {
-            for (const auto& item : primary->context) {
-                items.push_back(&item);
-            }
-        }
-        return items;
-    }
-
-    [[nodiscard]] const vh::Unit* package_unit(
-        std::string_view library,
-        std::string_view name) const
-    {
-        const vh::Unit* result = nullptr;
-        if (const auto named = units_by_name_.find(
-                support::canonical_vhdl_spelling(std::string { name }));
-            named != units_by_name_.end()) {
-            for (const auto position : named->second) {
-                const auto& unit = hir_.units()[position];
-                const auto unit_library = unit.library.empty()
-                    ? std::string_view { "work" }
-                    : std::string_view { unit.library };
-                if (unit.kind == vh::UnitKind::package
-                    && unit.primary_name.empty() && unit_library == library) {
-                    result = &unit;
-                    break;
-                }
-            }
-        }
-        if (semantic::detail::verify_lookup_shadow()) {
-            // BD2 E2 shadow (verify only): the 2ca63ec8 find_if over every
-            // unit.
-            const auto old_found = std::ranges::find_if(
-                hir_.units(),
-                [&](const vh::Unit& unit) {
-                    const auto unit_library = unit.library.empty()
-                        ? std::string_view { "work" }
-                        : std::string_view { unit.library };
-                    return unit.kind == vh::UnitKind::package
-                        && unit.primary_name.empty()
-                        && unit_library == library
-                        && support::canonical_vhdl_spelling(unit.name)
-                        == support::canonical_vhdl_spelling(
-                            std::string { name });
-                });
-            const auto* const old_result
-                = old_found == hir_.units().end() ? nullptr : &*old_found;
-            if (old_result != result) {
-                semantic::detail::lookup_shadow_mismatch(
-                    "application_vhdl_mode_view.cpp:package_unit: package "
-                    "unit by library and name");
-            }
-        }
-        return result;
-    }
-
-    [[nodiscard]] const vh::Declaration* view_in_scope(
-        const semantic::ScopeId scope,
-        const std::string_view name) const
-    {
-        const auto canonical = support::canonical_vhdl_spelling(
-            std::string { name });
-        const vh::Declaration* result = nullptr;
-        if (const auto named = declarations_by_scope_name_.find(
-                std::pair<std::uint32_t, std::string> {
-                    scope.value(), canonical });
-            named != declarations_by_scope_name_.end()) {
-            for (const auto position : named->second) {
-                if (hir_.declarations()[position].mode_view) {
-                    result = &hir_.declarations()[position];
-                    break;
-                }
-            }
-        }
-        if (semantic::detail::verify_lookup_shadow()) {
-            // BD2 E2 shadow (verify only): the 2ca63ec8 find_if over every
-            // declaration.
-            const auto old_found = std::ranges::find_if(
-                hir_.declarations(),
-                [&](const vh::Declaration& declaration) {
-                    return declaration.scope == scope
-                        && declaration.mode_view
-                        && support::canonical_vhdl_spelling(declaration.name)
-                            == canonical;
-                });
-            const auto* const old_result
-                = old_found == hir_.declarations().end() ? nullptr
-                                                         : &*old_found;
-            if (old_result != result) {
-                semantic::detail::lookup_shadow_mismatch(
-                    "application_vhdl_mode_view.cpp:view_in_scope: mode view "
-                    "by scope and name");
-            }
-        }
-        return result;
-    }
-
-    [[nodiscard]] const vh::TypeDefinition* type_in_scope(
-        const semantic::ScopeId scope,
-        const std::string_view name) const
-    {
-        const auto canonical = support::canonical_vhdl_spelling(
-            std::string { name });
-        // The types named exactly `canonical`, in table order, then the
-        // old declaration-scope filter.
-        const vh::TypeDefinition* result = nullptr;
-        if (const auto named = types_by_name_.find(canonical);
-            named != types_by_name_.end()) {
-            for (const auto position : named->second) {
-                const auto& type = hir_.types()[position];
-                const auto declaration = declaration_index(type.declaration);
-                if (declaration
-                    && hir_.declarations()[*declaration].scope == scope) {
-                    result = &type;
-                    break;
-                }
-            }
-        }
-        if (semantic::detail::verify_lookup_shadow()) {
-            // BD2 E2 shadow (verify only): the 2ca63ec8 find_if over every
-            // type.
-            const auto old_found = std::ranges::find_if(
-                hir_.types(),
-                [&](const vh::TypeDefinition& type) {
-                    return type.name == canonical && [&] {
-                        const auto declaration = declaration_index(
-                            type.declaration);
-                        return declaration
-                            && hir_.declarations()[*declaration].scope
-                                == scope;
-                    }();
-                });
-            const auto* const old_result
-                = old_found == hir_.types().end() ? nullptr : &*old_found;
-            if (old_result != result) {
-                semantic::detail::lookup_shadow_mismatch(
-                    "application_vhdl_mode_view.cpp:type_in_scope: type by "
-                    "scope and name");
-            }
-        }
-        return result;
-    }
-
-    [[nodiscard]] const vh::TypeDefinition* visible_type(
-        const vh::Declaration& declaration,
-        const std::string_view spelling) const
-    {
-        const auto* owner = owning_unit(declaration.scope);
-        if (owner == nullptr) {
-            return nullptr;
-        }
-        const auto canonical = support::canonical_vhdl_spelling(
-            std::string { spelling });
-        auto lexical_scope = declaration.scope;
-        std::vector<semantic::ScopeId> visited;
-        while (std::ranges::find(visited, lexical_scope) == visited.end()) {
-            visited.push_back(lexical_scope);
-            if (const auto* local = type_in_scope(
-                    lexical_scope, canonical)) {
-                return local;
-            }
-            const auto parent = parent_scope(lexical_scope);
-            if (!parent) {
-                break;
-            }
-            lexical_scope = *parent;
-        }
-        const vh::TypeDefinition* selected = nullptr;
-        for (const auto* context_item : context_items(*owner)) {
-            const auto& item = *context_item;
-            if (item.kind != vh::ContextKind::use_clause) {
-                continue;
-            }
-            for (const auto& imported : item.selected_names) {
-                const auto& imported_name = imported.canonical;
-                const auto first_dot = imported_name.find('.');
-                const auto second_dot = first_dot == std::string::npos
-                    ? std::string::npos
-                    : imported_name.find('.', first_dot + 1);
-                if (first_dot == std::string::npos
-                    || second_dot == std::string::npos) {
-                    continue;
-                }
-                const auto member = imported_name.substr(second_dot + 1);
-                if (member != "all" && member != canonical) {
-                    continue;
-                }
-                auto library = imported_name.substr(0, first_dot);
-                if (library == "work") {
-                    library = owner->library.empty()
-                        ? std::string { "work" }
-                        : owner->library;
-                }
-                const auto package = imported_name.substr(
-                    first_dot + 1, second_dot - first_dot - 1);
-                const auto* package_owner = package_unit(library, package);
-                const auto* candidate = package_owner == nullptr
-                    ? nullptr
-                    : type_in_scope(package_owner->scope, canonical);
-                if (candidate == nullptr) {
-                    continue;
-                }
-                if (selected != nullptr && selected->id != candidate->id) {
-                    return nullptr;
-                }
-                selected = candidate;
-            }
-        }
-        return selected;
-    }
-
-    [[nodiscard]] const vh::Declaration* visible_view(
-        const vh::Declaration& declaration,
+    // The mode view a view name denotes, as name analysis stored it (IEEE
+    // 1076-2019 6.5.2, 12.3; gate BD2 K3: the views are composed after
+    // analysis, on the stored names); nullptr when it denotes none.
+    [[nodiscard]] const vh::Declaration* denoted_view(
         const vh::Name& reference) const
     {
-        if (reference.selected) {
-            const auto index = declaration_index(*reference.selected);
-            if (index && hir_.declarations()[*index].mode_view) {
-                return &hir_.declarations()[*index];
-            }
-        }
-        const auto* owner = owning_unit(declaration.scope);
-        if (owner == nullptr) {
+        if (!reference.analyzed || !reference.selected) {
             return nullptr;
         }
-        std::vector<std::string> parts;
-        std::size_t begin = 0;
-        while (begin <= reference.canonical.size()) {
-            const auto dot = reference.canonical.find('.', begin);
-            parts.push_back(reference.canonical.substr(
-                begin,
-                dot == std::string::npos
-                    ? std::string::npos
-                    : dot - begin));
-            if (dot == std::string::npos) {
-                break;
-            }
-            begin = dot + 1;
+        const auto index = declaration_index(*reference.selected);
+        return index && hir_.declarations()[*index].mode_view
+            ? &hir_.declarations()[*index]
+            : nullptr;
+    }
+
+    // The type a subtype indication denotes: its type mark's target, else
+    // the type its analyzed written mark's declaration declares (6.3,
+    // 12.3).
+    [[nodiscard]] const vh::TypeDefinition* denoted_type(
+        const vh::SubtypeIndication& subtype) const
+    {
+        if (const auto* const type = terminal_type(subtype)) {
+            return type;
         }
-        const auto owner_library = owner->library.empty()
-            ? std::string { "work" }
-            : owner->library;
-        const auto selected_view = [&](std::string library,
-                                       const std::string_view package,
-                                       const std::string_view name) {
-            if (library == "work") {
-                library = owner_library;
-            }
-            const auto* unit = package_unit(library, package);
-            return unit == nullptr ? nullptr : view_in_scope(unit->scope, name);
-        };
-        if (parts.size() == 2) {
-            return selected_view(owner_library, parts[0], parts[1]);
-        }
-        if (parts.size() == 3) {
-            return selected_view(parts[0], parts[1], parts[2]);
-        }
-        if (parts.size() != 1) {
+        if (!subtype.written_type_mark || !subtype.written_type_mark->analyzed) {
             return nullptr;
         }
-        auto lexical_scope = declaration.scope;
-        std::vector<semantic::ScopeId> visited;
-        while (std::ranges::find(visited, lexical_scope) == visited.end()) {
-            visited.push_back(lexical_scope);
-            if (const auto* local = view_in_scope(
-                    lexical_scope, parts.front())) {
-                return local;
-            }
-            const auto parent = parent_scope(lexical_scope);
-            if (!parent) {
-                break;
-            }
-            lexical_scope = *parent;
-        }
-        const vh::Declaration* selected = nullptr;
-        for (const auto* context_item : context_items(*owner)) {
-            const auto& item = *context_item;
-            if (item.kind != vh::ContextKind::use_clause) {
-                continue;
-            }
-            for (const auto& imported : item.selected_names) {
-                std::vector<std::string> import_parts;
-                std::size_t import_begin = 0;
-                while (import_begin <= imported.canonical.size()) {
-                    const auto dot = imported.canonical.find('.', import_begin);
-                    import_parts.push_back(imported.canonical.substr(
-                        import_begin,
-                        dot == std::string::npos
-                            ? std::string::npos
-                            : dot - import_begin));
-                    if (dot == std::string::npos) {
-                        break;
-                    }
-                    import_begin = dot + 1;
-                }
-                if (import_parts.size() != 3
-                    || (import_parts[2] != "all"
-                        && import_parts[2] != parts.front())) {
-                    continue;
-                }
-                const auto* candidate = selected_view(
-                    import_parts[0], import_parts[1], parts.front());
-                if (candidate == nullptr) {
-                    continue;
-                }
-                if (selected != nullptr && selected->id != candidate->id) {
-                    return nullptr;
-                }
-                selected = candidate;
-            }
-        }
-        return selected;
+        vh::SubtypeIndication marked;
+        marked.type_mark.target = vh::mark_target(hir_, *subtype.written_type_mark);
+        return terminal_type(marked);
     }
 
     void bind_interfaces()
     {
-        for (auto& interface : hir_.mutable_declarations()) {
+        for (const auto position : positions_) {
+            auto& interface = hir_.mutable_declarations()[position];
             if (!interface.interface_view) {
                 continue;
             }
             auto& profile = *interface.interface_view;
-            const auto* view = visible_view(interface, profile.view);
-            if (view == nullptr || !view->mode_view) {
+            const auto* view = denoted_view(profile.view);
+            if (view == nullptr) {
                 profile.composition = vh::ModeViewCompositionState::invalid;
                 continue;
             }
@@ -626,29 +196,18 @@ private:
             if (profile.converse) {
                 apply_converse(profile.elements);
             }
-            if (!profile.explicit_subtype
-                && profile.form == vh::ModeViewElementForm::record_view) {
-                interface.subtype = view->mode_view->record_subtype;
-                // The interface writes no type mark of its own (6.5.2): the
-                // view's is resolved at the view declaration.
-                if (interface.subtype) {
-                    interface.subtype->written_type_mark.reset();
-                }
-            }
+            // A record view interface without a subtype indication of its
+            // own has the view's record subtype (6.5.2): name analysis gave
+            // it (complete_view_interfaces) before typing.
             if (!interface.subtype) {
                 profile.composition = vh::ModeViewCompositionState::invalid;
                 profile.elements.clear();
                 continue;
             }
             bool compatible_subtype = false;
-            const auto* interface_type = terminal_type(*interface.subtype);
-            if (interface_type == nullptr) {
-                interface_type = visible_type(
-                    interface,
-                    interface.subtype->type_mark.spelling);
-            }
+            const auto* interface_type = denoted_type(*interface.subtype);
             if (profile.form == vh::ModeViewElementForm::record_view) {
-                const auto* view_type = terminal_type(
+                const auto* view_type = denoted_type(
                     view->mode_view->record_subtype);
                 compatible_subtype = interface_type != nullptr
                     && view_type != nullptr
@@ -671,22 +230,17 @@ private:
         const vh::ModeViewElement& element,
         const vh::SubtypeIndication& subtype) const
     {
-        const auto* type = terminal_type(subtype);
+        const auto* type = denoted_type(subtype);
         if (type == nullptr) {
             return false;
         }
-        if (!element.referenced_view
-            || !element.referenced_view->selected) {
+        const auto* const referenced = element.referenced_view
+            ? denoted_view(*element.referenced_view)
+            : nullptr;
+        if (referenced == nullptr) {
             return false;
         }
-        const auto referenced = declaration_index(
-            *element.referenced_view->selected);
-        if (!referenced
-            || !hir_.declarations()[*referenced].mode_view) {
-            return false;
-        }
-        const auto& view_subtype = hir_.declarations()[*referenced]
-            .mode_view->record_subtype;
+        const auto& view_subtype = referenced->mode_view->record_subtype;
         if (element.form == vh::ModeViewElementForm::record_view) {
             return type->form == vh::TypeForm::record
                 && compatible(subtype, view_subtype);
@@ -743,8 +297,7 @@ private:
 
         states_[index] = 1;
         if (profile.converse_of) {
-            const auto* referenced = visible_view(
-                declaration, *profile.converse_of);
+            const auto* referenced = denoted_view(*profile.converse_of);
             const auto referenced_index = referenced == nullptr
                 ? std::optional<std::size_t>{}
                 : declaration_index(referenced->id);
@@ -771,37 +324,41 @@ private:
             return profile.composition;
         }
         auto result = vh::ModeViewCompositionState::complete;
-        const auto* record = terminal_type(profile.record_subtype);
+        const auto* record = denoted_type(profile.record_subtype);
         if (record == nullptr || record->form != vh::TypeForm::record
             || resolved_subtype(profile.record_subtype)
             || record->record_elements.size() != profile.elements.size()) {
             result = vh::ModeViewCompositionState::invalid;
         } else {
+            // Each element of the record type exactly once (6.5.2), by the
+            // element name analysis resolved each designator to
+            // (ModeViewElement::record_element; gate BD2 K3).
+            std::vector<bool> covered(record->record_elements.size());
             for (auto& element : profile.elements) {
-                const auto member = std::ranges::find_if(
-                    record->record_elements,
-                    [&](const vh::RecordElement& candidate) {
-                        return support::canonical_vhdl_spelling(candidate.name)
-                            == element.element.canonical;
-                    });
-                if (member == record->record_elements.end()) {
+                if (!element.record_element
+                    || *element.record_element >= record->record_elements.size()
+                    || covered[*element.record_element]) {
                     result = vh::ModeViewCompositionState::invalid;
                     continue;
                 }
+                covered[*element.record_element] = true;
+                const auto* const member
+                    = &record->record_elements[*element.record_element];
                 element.subtype = member->subtype;
                 element.elements.clear();
                 if (element.form == vh::ModeViewElementForm::direction) {
                     continue;
                 }
+                const auto* const referenced_view = element.referenced_view
+                    ? denoted_view(*element.referenced_view)
+                    : nullptr;
                 if (!structurally_applicable(element, member->subtype)
-                    || !element.referenced_view
-                    || !element.referenced_view->selected) {
+                    || referenced_view == nullptr) {
                     result = vh::ModeViewCompositionState::invalid;
                     continue;
                 }
-                const auto referenced = declaration_index(
-                    *element.referenced_view->selected);
-                if (!referenced || !declarations[*referenced].mode_view) {
+                const auto referenced = declaration_index(referenced_view->id);
+                if (!referenced) {
                     result = vh::ModeViewCompositionState::invalid;
                     continue;
                 }
@@ -825,22 +382,25 @@ private:
 
     vh::Hir& hir_;
     std::vector<unsigned char> states_;
-    // BD2 E1 R2 (W5): the first unit of each scope, units by canonical name,
-    // the first declaration owning each nested scope, declarations by
-    // (scope, canonical name) and types by exact name, in table order.
-    std::unordered_map<std::uint32_t, std::size_t> unit_by_scope_;
-    std::unordered_map<std::string, std::vector<std::size_t>> units_by_name_;
-    std::unordered_map<std::uint32_t, std::size_t> scope_owner_;
-    std::map<std::pair<std::uint32_t, std::string>, std::vector<std::size_t>>
-        declarations_by_scope_name_;
-    std::unordered_map<std::string, std::vector<std::size_t>> types_by_name_;
+    // The declarations of the analyzed units, in table order.
+    std::vector<std::uint32_t> positions_;
 };
 
 } // namespace
 
-void compose_vhdl_mode_views(vh::Hir& hir)
+void compose_vhdl_mode_views(semantic::CompiledDesign& design,
+    const std::span<const semantic::UnitId> units)
 {
-    ModeViewComposer composer { hir };
+    std::vector<std::uint32_t> positions;
+    for (const auto unit : units) {
+        if (const auto* const items = design.vhdl_unit_items(unit)) {
+            positions.insert(
+                positions.end(), items->declarations.begin(), items->declarations.end());
+        }
+    }
+    std::ranges::sort(positions);
+    positions.erase(std::ranges::unique(positions).begin(), positions.end());
+    ModeViewComposer composer { design.vhdl_hir, std::move(positions) };
     composer.compose_all();
 }
 

@@ -119,8 +119,10 @@ std::optional<semantic::CompiledDesign> load_precompiled_standard_libraries(
         std::move(static_cast<semantic::CompiledDesign&>(*loaded)) };
     // The objects name their sources relative to the edition's library
     // root ("src/ieee/numeric_std.vhdl"). A design names them in the
-    // reserved form "fsim-standard/<library>/<file>" the served standard
-    // sources use, so they never coincide with a project file's name.
+    // reserved form "fsim-standard/<edition>/<library>/<file>" the served
+    // standard sources use, so they never coincide with a project file's
+    // name, nor with another edition's copy in a design that mixes
+    // editions (owner 11-23).
     std::vector<library::SourceNameMapping> mappings;
     std::set<std::string> mapped;
     for (const auto& dependency : design.dependencies()) {
@@ -129,7 +131,8 @@ std::optional<semantic::CompiledDesign> load_precompiled_standard_libraries(
             continue;
         }
         mappings.push_back(library::SourceNameMapping {
-            name, "fsim-standard/" + name.substr(4U) });
+            name, "fsim-standard/" + std::string { frontend::to_string(standard) }
+                + "/" + name.substr(4U) });
     }
     if (!relocate_compiled_design_sources(design, mappings, diagnostics)) {
         return std::nullopt;

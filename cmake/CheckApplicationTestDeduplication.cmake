@@ -87,7 +87,10 @@ foreach(FSIM_TEST IN ITEMS
     fsim.application.core_non_project_cli
     fsim.application.specialization
     fsim.application.artifact_phases
-    fsim.application.classes)
+    fsim.application.classes
+    fsim.application.classes_native_cache
+    fsim.application.classes_artifacts
+    fsim.application.classes_multiple_roots)
   string(FIND "${FSIM_TEST_CMAKE_TEXT}" "${FSIM_TEST}" FSIM_TEST_INDEX)
   if(FSIM_TEST_INDEX EQUAL -1)
     message(FATAL_ERROR

@@ -17,6 +17,7 @@
 #include "fsim/support/parallel_for.hpp"
 #include "fsim/support/path.hpp"
 #include "fsim/support/sha256.hpp"
+#include "fsim/semantic/compiled_design_vhdl_analysis.hpp"
 #include "fsim/semantic/compiled_design_linker.hpp"
 #include "fsim/app/built_project.hpp"
 #include "fsim/app/trace_api.hpp"
@@ -877,6 +878,11 @@ std::optional<BuiltProject> build_checked_project(
         if (!vpi_modules) {
             return std::nullopt;
         }
+    }
+    // The bodies of the design's generic-mapped packages (4.9) are those in
+    // the design now (13.5: an instantiation does not depend on the body).
+    if (!semantic::instantiate_vhdl_package_bodies(*checked, diagnostics)) {
+        return std::nullopt;
     }
     const auto elaborate_design = [&] {
         ScopedPhaseProfile elaboration_phase { "elaboration" };

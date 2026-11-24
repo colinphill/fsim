@@ -7,6 +7,7 @@
 #include "fsim/support/symbol.hpp"
 
 #include <span>
+#include <vector>
 
 // Compile-time VHDL name analysis (gate BD build D3, IEEE 1076-2019 12.1-12.4
 // and 8.3): every name of a newly analyzed unit that visibility resolves is
@@ -44,9 +45,29 @@ struct VhdlAvailablePrimary {
 /// bindings rebind at elaboration (project::Binding): a direct entity
 /// instantiation with such a label names its target there, so the pass
 /// leaves it unresolved.
+/// `library_named_type_marks` (when given) receives every declaration of
+/// `units` whose own subtype indication's type mark is a simple name that
+/// analysis resolved to a declaration while a library logical name of that
+/// designator is visible at the mark (13.2; the check pass decides from the
+/// stored result whether the library name hides it, FSIM-ELAB-VHTYPE-006).
 [[nodiscard]] bool analyze_vhdl_names(CompiledDesign& design,
     std::span<const UnitId> units, diagnostic::Engine& diagnostics,
     std::span<const VhdlAvailablePrimary> available = { },
-    std::span<const support::SymbolId> bound_labels = { });
+    std::span<const support::SymbolId> bound_labels = { },
+    std::vector<DeclarationId>* library_named_type_marks = nullptr);
+
+/// The bodies of the generic-mapped packages (IEEE 1076-2019 4.9: the
+/// generic-mapped package has a body when the uninstantiated package has
+/// one): for every package instantiation of the design (a local
+/// instantiation's copy region, a design-unit instantiation's unit) whose
+/// uninstantiated package has a body in the design, a copy of that body
+/// under the instance's actuals, completing the copied subprograms (4.10)
+/// and deferred constants (4.8); instantiations inside a copied body get
+/// theirs in turn. Made when the design is elaborated (14.4.1), never
+/// stored with a compiled unit: an instantiation depends on the
+/// uninstantiated package, not on its body (13.5), so a replaced body is
+/// the one elaborated. Returns false when it reported an error.
+[[nodiscard]] bool instantiate_vhdl_package_bodies(CompiledDesign& design,
+    diagnostic::Engine& diagnostics);
 
 } // namespace fsim::semantic

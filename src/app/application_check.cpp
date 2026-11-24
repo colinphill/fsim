@@ -178,14 +178,20 @@ bool link_mapped_compiled_designs(
     inputs.push_back(std::move(
         static_cast<semantic::CompiledDesign&>(checked)));
   } else {
+    // The compile's own units in a mapped library stay: only the local
+    // records the mapped designs supply give way to them.
+    const auto kept = local_units_not_supplied(
+        checked, mapped_libraries, inputs);
     auto local = semantic::exclude_compiled_libraries(
-        checked, mapped_libraries);
+        checked, mapped_libraries, kept);
     if (!local.ok()) {
       diagnostics.error("FSIM-SEM-0003", local.error);
       return false;
     }
     inputs.push_back(std::move(*local.design));
   }
+  // Before analysis: the units it analyzes next keep their names for it
+  // (gate BD2 K3; resolved by visibility there, 12.3, 12.4).
   const auto linked = install_linked_compiled_design(
       checked, std::move(inputs));
   if (!linked.ok()) {
@@ -269,9 +275,19 @@ bool vhdl_declaration_directly_visible(
   return primary && candidate_scope->unit == (**primary).id;
 }
 
+// IEEE 1076-1993 10.3, 10.4 (2008 12.3, 12.4): a directly visible library
+// logical name (13.2) hides a declaration of its designator that is only
+// potentially visible through a use clause. Analysis notes the declarations
+// whose own type mark is a simple name with a visible library name of that
+// designator (`library_named`); the declaration the mark's stored result
+// selects (12.3, 12.4) decides here whether the library name hides it.
 bool validate_vhdl_type_mark_visibility(
     const CompilationWorkspace& checked,
+    const std::span<const semantic::DeclarationId> library_named,
     diagnostic::Engine& diagnostics) {
+  if (library_named.empty()) {
+    return true;
+  }
   // BD2 E1 R2: scopes are a dense table; find_scope answers in O(1).
   const auto find_scope = [&](const semantic::ScopeId id)
       -> const semantic::Scope* {
@@ -279,15 +295,21 @@ bool validate_vhdl_type_mark_visibility(
     scope_lookup_shadow(checked, id, answer);
     return answer;
   };
+  std::unordered_set<std::uint32_t> noted;
+  for (const auto id : library_named) {
+    noted.insert(id.value());
+  }
   std::unordered_set<std::uint32_t> source_units;
   for (const auto unit : checked.source_units) {
     source_units.insert(unit.value());
   }
+  // The diagnostics keep the order of the source units, then of the
+  // declarations.
   std::unordered_map<std::uint32_t,
       std::vector<const semantic::vhdl::Declaration*>>
       declarations_by_unit;
   for (const auto& declaration : checked.vhdl_hir.declarations()) {
-    if (!declaration.subtype) {
+    if (!declaration.subtype || !noted.contains(declaration.id.value())) {
       continue;
     }
     const auto* owner_scope = find_scope(declaration.scope);
@@ -299,7 +321,6 @@ bool validate_vhdl_type_mark_visibility(
   }
 
   bool valid = true;
-  const semantic::CompiledDesign& design = checked;
   for (const auto unit_id : checked.source_units) {
     const auto declarations = declarations_by_unit.find(unit_id.value());
     if (declarations == declarations_by_unit.end()) {
@@ -309,77 +330,33 @@ bool validate_vhdl_type_mark_visibility(
     if (!unit || unit->vhdl == nullptr) {
       continue;
     }
-    const semantic::CompiledDesignResolver resolver(design, unit_id);
     for (const auto* declaration : declarations->second) {
       const auto& subtype = *declaration->subtype;
       const std::string_view spelling { subtype.type_mark.spelling };
-      if (!simple_vhdl_type_mark(spelling)) {
+      if (!simple_vhdl_type_mark(spelling) || !subtype.written_type_mark
+          || !subtype.written_type_mark->analyzed
+          || !subtype.written_type_mark->selected) {
         continue;
       }
-      semantic::vhdl::Name name;
-      name.spelling = std::string { spelling };
-      name.canonical = name.spelling;
-      name.source = subtype.type_mark.source;
-      const auto all_names = resolver.resolve_vhdl(name, declaration->scope);
-      if (all_names.status == semantic::CompiledResolutionStatus::not_found
-          || all_names.status == semantic::CompiledResolutionStatus::invalid) {
+      // The one declaration analysis selected (a type mark denotes one
+      // non-overloadable declaration, 12.4): hidden only when it is a type
+      // that is not directly visible, i.e. made visible by a use clause.
+      const auto candidate = *subtype.written_type_mark->selected;
+      const auto view = checked.find_declaration(candidate);
+      if (!view || view->vhdl == nullptr
+          || !vhdl_type_declaration_form(view->vhdl->form)
+          || vhdl_declaration_directly_visible(
+              checked, unit_id, declaration->scope, candidate)) {
         continue;
       }
-      const auto package_members = resolver.resolve_vhdl_package_members(
-          name, declaration->scope);
-      const auto has_direct_declaration = std::ranges::any_of(
-          all_names.candidates, [&](const semantic::DeclarationId candidate) {
-            return vhdl_declaration_directly_visible(
-                checked, unit_id, declaration->scope, candidate);
-          });
-      if (has_direct_declaration) {
-        continue;
-      }
-      const auto has_type = std::ranges::any_of(
-          all_names.candidates, [&](const semantic::DeclarationId candidate) {
-            const auto view = checked.find_declaration(candidate);
-            return view && view->vhdl != nullptr
-                && vhdl_type_declaration_form(view->vhdl->form);
-          });
-      const auto has_non_type = std::ranges::any_of(
-          all_names.candidates, [&](const semantic::DeclarationId candidate) {
-            const auto view = checked.find_declaration(candidate);
-            return view && view->vhdl != nullptr
-                && !vhdl_type_declaration_form(view->vhdl->form);
-          });
-
-      std::string reason;
-      if (all_names.status == semantic::CompiledResolutionStatus::unique
-          && package_members.status
-              == semantic::CompiledResolutionStatus::unique
-          && has_type
-          && resolver.vhdl_library_name_visible(
-              spelling, declaration->scope)) {
-        const auto candidate = all_names.candidates.front();
-        if (std::ranges::any_of(package_members.candidates,
-                [&](const semantic::CompiledVhdlPackageMember& member) {
-                    return member.member == candidate;
-                })) {
-          reason = " is hidden by a directly visible library name";
-        }
-      } else if (all_names.status
-              == semantic::CompiledResolutionStatus::ambiguous
-          && package_members.status
-              == semantic::CompiledResolutionStatus::ambiguous
-          && has_type && has_non_type) {
-        reason = " is ambiguous across use-visible declarations";
-      }
-      if (reason.empty()) {
-        continue;
-      }
-
       auto source_id = subtype.type_mark.source;
       if (!source_id.valid()) {
         source_id = declaration->source;
       }
       auto source = compiled_source_span(checked.semantics, source_id);
       diagnostics.error("FSIM-ELAB-VHTYPE-006",
-          "VHDL type mark '" + std::string { spelling } + "'" + reason,
+          "VHDL type mark '" + std::string { spelling }
+              + "' is hidden by a directly visible library name",
           std::move(source));
       valid = false;
     }
@@ -1266,12 +1243,32 @@ static std::optional<CompilationWorkspace> check_project_pass(
       return std::nullopt;
     }
   }
+  // The order check's environment: the caller's units and those of the
+  // mapped libraries loaded for this compile.
+  std::vector<CompiledUnitAvailability> order_environment;
+  if (!checked.mapped_unit_availability.empty()) {
+    order_environment.reserve(
+        available_units.size() + checked.mapped_unit_availability.size());
+    order_environment.insert(order_environment.end(),
+        available_units.begin(), available_units.end());
+    order_environment.insert(order_environment.end(),
+        checked.mapped_unit_availability.begin(),
+        checked.mapped_unit_availability.end());
+  }
   validate_vhdl_analysis_order(
       checked.parsed.units, diagnostics,
-      allow_external_vhdl_architecture_primary && imported == nullptr,
-      imported, available_units);
+      // An architecture is analyzed with its entity in the compile or its
+      // environment (IEEE 1076-2019 13.5; owner 11-23): never left for the
+      // link to analyze.
+      false,
+      imported,
+      order_environment.empty()
+          ? available_units
+          : std::span<const CompiledUnitAvailability> { order_environment });
   validate_vhdl_simulator_api(checked.parsed.units, diagnostics);
-  validate_vhdl_mode_view_interfaces(checked.parsed.units, diagnostics);
+  // The mode view name of a view-based interface (IEEE 1076-2019 6.5.2) is
+  // resolved by name analysis, which reports one that is not visible or
+  // denotes no mode view (FSIM-VHDL-SEM-109; analyze_vhdl_names below).
   validate_vhdl_port_association_modes(checked.parsed.units, diagnostics);
   validate_vhdl_package_body_subprograms(checked.parsed.units, diagnostics);
   // A standard library artifact's packages have no bodies: fsim implements
@@ -1339,26 +1336,10 @@ static std::optional<CompilationWorkspace> check_project_pass(
     // Before link and resolution: the packages' own formals resolve against
     // the hidden natives exactly as user code will see them.
     semantic::stamp_vhdl_native_intrinsics(checked, *bootstrap_standard);
-  } else {
-    // A user instance of a covered generic package (IEEE 1076-2019 4.9:
-    // `package P is new IEEE.FIXED_GENERIC_PKG generic map (...)`): its
-    // items are the template's natives (gate BD2 E2, D-d), stamped in the
-    // edition the instance was analyzed in. One pass over this compile's
-    // new units.
-    const auto& units = checked.vhdl_hir.units();
-    for (std::size_t index = 0; index < units.size(); ++index) {
-      if (units[index].package_instance_template.empty()) {
-        continue;
-      }
-      const auto standard = project::parse_vhdl_standard(units[index].standard);
-      if (!standard) {
-        throw std::logic_error { "VHDL package instance '" + units[index].name
-            + "' has no analyzed VHDL edition" };
-      }
-      semantic::stamp_vhdl_native_instance(
-          checked, index, frontend_vhdl_standard(*standard));
-    }
   }
+  // A design-unit instance of a covered generic package (IEEE 1076-2019
+  // 4.9) needs no stamp pass: semantic analysis copies the template's
+  // declarations with their native stamps (stamp_vhdl_native_intrinsics).
   checked.systemverilog_hir = build_systemverilog_hir(
       checked.parsed,
       checked.semantics,
@@ -1381,13 +1362,11 @@ static std::optional<CompilationWorkspace> check_project_pass(
   }
   remember_compiled_references(checked, source_references);
   if (!identify_compiled_source_units(checked, source_identities, diagnostics)
-      || !validate_and_link_vhdl_compiled_environment(checked, diagnostics,
+      || !link_vhdl_package_completions(checked, diagnostics,
           allow_external_vhdl_architecture_primary)
       || !resolve_compiled_systemverilog_environment(checked, diagnostics)) {
     return std::nullopt;
   }
-  (void)validate_vhdl_mode_view_hir(
-      checked.vhdl_hir, diagnostics);
   if (diagnostics.has_error()) {
     return std::nullopt;
   }
@@ -1399,10 +1378,6 @@ static std::optional<CompilationWorkspace> check_project_pass(
   }
   semantic::refresh_compiled_design_metadata(checked);
   remember_compiled_references(checked, source_references);
-  validate_vhdl_access_prefix_reads(checked, diagnostics);
-  if (diagnostics.has_error()) {
-    return std::nullopt;
-  }
   // Every name of the analyzed VHDL units is resolved by visibility once,
   // here (IEEE 1076-2019 12.3, 12.4, 8.3; gate BD build D3).
   // VHDL primary units of the environment's libraries compiled in another
@@ -1433,8 +1408,30 @@ static std::optional<CompilationWorkspace> check_project_pass(
         dot == std::string::npos ? binding.instance
                                  : binding.instance.substr(dot + 1U))));
   }
+  std::vector<semantic::DeclarationId> library_named_type_marks;
   if (!semantic::analyze_vhdl_names(checked, checked.source_units,
-          diagnostics, available_primaries, bound_labels)) {
+          diagnostics, available_primaries, bound_labels,
+          &library_named_type_marks)) {
+    return std::nullopt;
+  }
+  // The mode views and view-based interfaces (IEEE 1076-2019 6.5.2), on
+  // the view names analysis stored (gate BD2 K3).
+  compose_vhdl_mode_views(checked, checked.source_units);
+  (void)validate_vhdl_mode_view_hir(
+      checked.vhdl_hir, diagnostics);
+  if (diagnostics.has_error()) {
+    return std::nullopt;
+  }
+  // A read through an access-typed formal of mode out before VHDL-2008
+  // (IEEE 1076-1993 6.1): the prefix as name analysis resolved it.
+  validate_vhdl_access_prefix_reads(checked, diagnostics);
+  if (diagnostics.has_error()) {
+    return std::nullopt;
+  }
+  // The conformance of the separately compiled package bodies (IEEE
+  // 1076-2019 4.8, 4.10), on the names analysis and typing stored.
+  if (!validate_vhdl_package_conformance(checked, diagnostics,
+          allow_external_vhdl_architecture_primary)) {
     return std::nullopt;
   }
   vhdl_folding_deferral.reset();
@@ -1446,7 +1443,8 @@ static std::optional<CompilationWorkspace> check_project_pass(
         "source analysis produced invalid compiled-HIR dependencies");
     return std::nullopt;
   }
-  if (!validate_vhdl_type_mark_visibility(checked, diagnostics)) {
+  if (!validate_vhdl_type_mark_visibility(
+          checked, library_named_type_marks, diagnostics)) {
     return std::nullopt;
   }
   semantic::stamp_vhdl_analysis(checked, checked.source_units);

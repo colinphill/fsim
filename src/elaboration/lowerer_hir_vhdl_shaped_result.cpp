@@ -72,11 +72,6 @@ Lowerer::hir_vhdl_shaped_call_profile(
         || declaration->vhdl->callable->return_identifier) {
         return std::nullopt;
     }
-    hir_generic_binding_frames_.push_back(resolution->generic_bindings);
-    struct GenericScope {
-        decltype(hir_generic_binding_frames_)& frames;
-        ~GenericScope() { frames.pop_back(); }
-    } generic_scope { hir_generic_binding_frames_ };
     const auto declared = hir_effective_vhdl_subtype(
         *declaration->vhdl->callable->return_type);
     if (!declared || !declared->unconstrained) {

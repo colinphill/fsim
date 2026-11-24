@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+#include "fsim/semantic/vhdl_subtype_marks.hpp"
 #include "lowerer_internal.hpp"
 #include "fsim/support/stack_growth.hpp"
 
@@ -54,19 +55,6 @@ struct FileImageLeaf {
     return lower_case(separator == std::string_view::npos
             ? spelling
             : spelling.substr(separator + 1U));
-}
-
-// A synthesized element indication of a STD.STANDARD type carries the row it
-// denotes, as analysis stores it for a written mark (12.4, 16.3).
-void set_standard_element_mark(semantic::vhdl::SubtypeIndication& subtype,
-    const support::StandardDeclaration row)
-{
-    semantic::vhdl::Name mark;
-    mark.spelling = subtype.type_mark.spelling;
-    mark.canonical = subtype.type_mark.spelling;
-    mark.standard = row;
-    mark.analyzed = true;
-    subtype.written_type_mark = std::move(mark);
 }
 
 } // namespace
@@ -180,7 +168,7 @@ Lowerer::HirVhdlFileImageResult Lowerer::lower_hir_vhdl_file_image(
                           "real", Row::real }
                     : std::pair<const char*, Row> { "time", Row::time };
                 member.type_mark.spelling = element_spelling;
-                set_standard_element_mark(member, element_row);
+                semantic::vhdl::set_standard_mark(member, element_row);
                 if (element_row == Row::integer) {
                     member.domain = semantic::vhdl::ValueDomain::integer;
                     member.integer_storage_width = 32U;

@@ -646,6 +646,8 @@ struct VerilogPrimitiveInstance {
     SourceSpan span;
 };
 
+struct DesignUnit;
+
 struct GenerateBody {
     // Locally static VHDL constants and SystemVerilog parameters/localparams.
     // These are evaluated in declaration order during generate expansion and
@@ -666,6 +668,10 @@ struct GenerateBody {
     std::vector<GenericSubprogramInstantiation> generic_function_instances;
     std::vector<GenericSubprogramInstantiation> generic_procedure_instances;
     std::vector<PackageInstantiation> package_instances;
+    // VHDL-2008 package declarations of this block or generate declarative
+    // part (IEEE 1076-2019 3.3.2, 11.2, 11.8): declarations of the region,
+    // each with its own nested declarative region (4.7).
+    std::vector<DesignUnit> vhdl_local_packages;
     std::vector<VhdlComponentDeclaration> vhdl_component_declarations;
     std::vector<VhdlAttributeDeclaration> vhdl_attributes;
     std::vector<VhdlGroupDeclaration> vhdl_groups;
@@ -1879,13 +1885,10 @@ struct DesignUnit {
     // lowering. The exact upstream files remain source dependencies.
     std::string standard_package_revision;
     support::VhdlStandardPackageForm standard_package_form { };
-    // A VHDL package or package body the parser expanded from a design-unit
-    // package instantiation (IEEE 1076-2019 4.9) by copying its template.
-    bool vhdl_package_instance_expansion { };
-    // The template of that instantiation as written, lower case
-    // ("ieee.fixed_generic_pkg"; gate BD2 E2: the native intrinsic stamp of
-    // an instance of a precompiled IEEE generic package).
-    std::string vhdl_package_instance_template;
+    // A design-unit package instantiation `package X is new [lib.]G generic
+    // map (...);` (IEEE 1076-2019 4.9, 13.1): the instance unit's template
+    // name and generic map (the unit has no other declarations).
+    std::optional<PackageInstantiation> vhdl_package_instance;
     std::vector<std::string> standard_package_declarations;
     std::vector<std::string> standard_package_operator_profiles;
     // Verilog/SystemVerilog compilation-unit timing context. Empty when no
@@ -1992,6 +1995,11 @@ struct DesignUnit {
     // Local VHDL generic-package instances declared in this unit's declarative
     // region. Interface package formals remain ParameterKind::Package entries.
     std::vector<PackageInstantiation> package_instances;
+    // VHDL-2008 package declarations and package bodies declared in this
+    // package or package body (IEEE 1076-2019 4.7, 4.8): declarations of the
+    // unit's region, each with its own nested declarative region; never
+    // library units (13.1).
+    std::vector<DesignUnit> vhdl_local_packages;
     // Architecture-local component declarations retained in source declaration
     // order for component instantiation and configuration binding.
     std::vector<VhdlComponentDeclaration> vhdl_component_declarations;

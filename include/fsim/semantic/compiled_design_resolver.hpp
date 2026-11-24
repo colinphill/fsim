@@ -262,13 +262,6 @@ struct CompiledVhdlPackageResolution {
     unique() const;
 };
 
-/// A package instance's template and its generic map bound to the template's
-/// generics (IEEE 1076-2008 4.9).
-struct CompiledVhdlPackageInstanceBinding {
-    UnitId template_unit;
-    CompiledBindingFrame generic_bindings;
-};
-
 struct CompiledVhdlCallableResolution {
     DeclarationId key;
     DeclarationId body;
@@ -320,9 +313,9 @@ struct CompiledVhdlDuplicateCallableProfile {
 void note_vhdl_unstored_reference(
     std::string_view site, std::string_view text, ScopeId scope);
 
-/// The same for a stored Name: a name analysis exempted (owner 11-20:
-/// package instances, projected packages; vhdl::AnalysisExemption) is
-/// counted as recorded BD2 residue and never throws.
+/// The same for a stored Name: a name analysis resolved to an entity
+/// without a declaration (vhdl::NameEntity: a served package member, a
+/// library unit) is counted and never throws.
 void note_vhdl_unstored_name(
     std::string_view site, const vhdl::Name& name, ScopeId scope);
 
@@ -406,30 +399,21 @@ public:
         bool same_library_fallback = true,
         std::uint64_t source_order = 0U) const;
 
-    /// Resolve a VHDL named type through source-stable identity, lexical and
-    /// associated-entity visibility, package use clauses, and generic-package
-    /// instances. Ambiguous names deliberately have no selected result.
-    [[nodiscard]] std::optional<TypeId> resolve_vhdl_named_type(
-        std::string_view spelling,
-        std::optional<ScopeId> owner_scope = std::nullopt) const;
-
-    /// Resolve a source-declared VHDL type first, preserving ambiguity, then
-    /// an exact compiler-owned STD.STANDARD type identity from the owning
-    /// unit's predefined environment. Unqualified scalar fallback
-    /// respects the context-declaration and package-STANDARD exceptions to
-    /// implicit visibility. Scalar identities are transient and do not alter
-    /// the persisted HIR builtin-array schema.
-    [[nodiscard]] CompiledVhdlTypeIdentityResolution
-    resolve_vhdl_type_identity(
-        std::string_view spelling,
-        std::optional<ScopeId> owner_scope = std::nullopt) const;
-
     /// What a type mark written in an analyzed unit denotes, as compile-time
     /// name analysis stored it (gate BD D3/D6', IEEE 1076-2019 12.3, 12.4):
     /// the STANDARD type or subtype (Name::standard, 16.3) or the type of the
     /// declaration it selects. No value when `use_scope`'s unit is not
-    /// analyzed or the mark carries no stored result; the caller then has
-    /// only its spelling.
+    /// analyzed or the mark carries no stored result; no type mark is looked
+    /// up by its spelling (gate BD2 K3).
+    ///
+    /// A STANDARD row has no model `type`, by construction rather than by
+    /// omission (gate BD2 K3): STD.STANDARD is served by the compiler, so no
+    /// design holds a declaration of it. The precompiled STD library carries
+    /// TEXTIO and ENV only, a project cannot compile into STD (FSIM-WS-001),
+    /// and a row is never a TypeDefinition; the row (with its scalar or
+    /// builtin array identity) is the type's one identity, and a reader
+    /// needing a TypeId target has none to look up, by spelling or
+    /// otherwise.
     [[nodiscard]] std::optional<CompiledVhdlTypeIdentityResolution>
     stored_vhdl_type_identity(const vhdl::Name& mark, ScopeId use_scope) const;
 
@@ -438,24 +422,20 @@ public:
     /// expressions carry stored results.
     [[nodiscard]] bool vhdl_scope_analyzed(ScopeId scope) const;
 
+    /// The operator name of a unary/binary `expression` of an analyzed unit
+    /// whose operation compile-time typing decided (12.5): the written
+    /// operator symbol, analyzed, selecting the stored declaration (none
+    /// for a predefined operation: only implicit operations / STANDARD rows
+    /// apply). Otherwise the expression's referenced name unchanged (or the
+    /// operator text when it has none).
+    [[nodiscard]] vhdl::Name stored_vhdl_operator_name(
+        const vhdl::Expression& expression) const;
+
     /// The same for a subtype indication: its written type mark, else the
     /// type its type mark targets.
     [[nodiscard]] std::optional<CompiledVhdlTypeIdentityResolution>
     stored_vhdl_type_identity(
         const vhdl::SubtypeIndication& subtype, ScopeId use_scope) const;
-
-    /// The predefined enumeration type a VHDL type mark denotes when the
-    /// compiler provides that type's declaration and the design retains none:
-    /// BOOLEAN, BIT or CHARACTER of STD.STANDARD (IEEE 1076-2019 16.3), or
-    /// STD_ULOGIC, or its subtype STD_LOGIC, of IEEE.STD_LOGIC_1164 (16.7).
-    /// The mark is resolved by the visibility rules at `use_scope` (12.3,
-    /// 12.4): a simple name through the implicit context clause (13.2), a use
-    /// clause or the package's own region, an expanded name through its
-    /// prefix. No value for a mark denoting a retained declaration, whose
-    /// type the caller follows, nor for any other type.
-    [[nodiscard]] std::optional<support::VhdlIntrinsicEnumeration>
-    resolve_vhdl_intrinsic_enumeration(
-        std::string_view spelling, ScopeId use_scope) const;
 
     /// Resolve an unresolved named type through lexical visibility, package
     /// imports, and package re-exports, then apply the active type-parameter
@@ -576,6 +556,10 @@ public:
     resolve_vhdl(const vhdl::Name&, ScopeId use_scope,
         const CompiledDeclarationPredicate& predicate = { }) const;
 
+    /// The declarations analysis stored on an analyzed name, as package
+    /// members (gate BD2 K3: a member of a package instance is its 4.9 copy,
+    /// which analysis selects; no generic environment, no spelling lookup).
+    /// Nothing for a name analysis did not resolve.
     [[nodiscard]] CompiledVhdlPackageResolution
     resolve_vhdl_package_members(const vhdl::Name&, ScopeId use_scope,
         const CompiledDeclarationPredicate& predicate = { }) const;
@@ -586,12 +570,6 @@ public:
     /// visible), and the provided type that type is.
     void complete_vhdl_type_actual(
         vhdl::SubtypeIndication& subtype, ScopeId scope) const;
-
-    /// The template and generic bindings of the package instance declared by
-    /// `instance`; `use_scope` gives the library of an unprefixed template.
-    [[nodiscard]] std::optional<CompiledVhdlPackageInstanceBinding>
-    vhdl_package_instance_binding(DeclarationId instance,
-        ScopeId use_scope) const;
 
     /// The library package unit that the interface-package actual
     /// `actual` (`library.package`) names when no package instance
@@ -624,83 +602,10 @@ public:
     [[nodiscard]] bool vhdl_library_name_visible(
         std::string_view name, ScopeId use_scope) const;
 
-    /// Resolve visibility of a governed standard-package member, including
-    /// compiler-owned VHDL-2019 std.env and std.reflection packages which do
-    /// not have synthetic owning HIR units.
-    [[nodiscard]] bool vhdl_standard_package_member_visible(
-        const vhdl::Name&, ScopeId use_scope) const;
-
-    /// Whether the name denotes a member that a projected standard package
-    /// (fixed, float, Synopsys, VITAL: VhdlStandardPackageForm::projection)
-    /// exports without a declaration in the HIR. The overloads such a use
-    /// clause makes visible are then not all enumerable here (gate BD2
-    /// gives those packages real declarations).
-    [[nodiscard]] bool vhdl_projected_package_member_visible(
-        const vhdl::Name&, ScopeId use_scope) const;
-
-    /// Whether a name denotes `member` of the compiler-provided package
-    /// `library.package` where it is written (IEEE 1076-2019 12.3, 12.4):
-    /// its expanded name `library.package.member`, `package.member` where
-    /// the package name is visible, or the simple name made visible by a use
-    /// clause that no declaration hides.
-    [[nodiscard]] bool vhdl_denotes_provided_package_member(
-        std::string_view spelling, std::string_view library,
-        std::string_view package, std::string_view member,
-        ScopeId use_scope) const;
-
-    /// The compiler-provided type or subtype a type mark denotes where it is
-    /// written (IEEE 1076-2019 12.3, 12.4, 16.3-16.8): a type of a retained
-    /// copy of a provided package, or one whose declaration is not retained;
-    /// none for any other type, a source type of the same simple name
-    /// included.
-    [[nodiscard]] CompiledVhdlProvidedType resolve_vhdl_provided_type(
-        std::string_view spelling, ScopeId use_scope) const;
-
     /// The compiler-provided type a retained type declaration is (16.4,
     /// 16.7, 16.8): its simple name in the package that declares it.
     [[nodiscard]] CompiledVhdlProvidedType vhdl_provided_type_of(
         TypeId type) const;
-
-    /// Whether a simple name denotes package STD.STANDARD at a use site: a
-    /// use clause `use std.standard;` of the unit makes the package name
-    /// directly visible and no declaration of that name hides it (IEEE
-    /// 1076-2019 12.3, 12.4).
-    [[nodiscard]] bool vhdl_standard_package_name_visible(
-        std::string_view name, ScopeId use_scope) const;
-
-    /// Return whether an exact compiler-owned package member is imported
-    /// into a VHDL use scope. Unlike the generic governed-package query,
-    /// this does not accept a same-spelled member from another package.
-    [[nodiscard]] bool vhdl_builtin_package_member_imported(
-        std::string_view library, std::string_view package,
-        std::string_view member, ScopeId use_scope) const;
-
-    /// Whether a use clause of the unit's context (its primary unit's, and the
-    /// contexts they reference) names `library.package.member` or
-    /// `library.package.all` (IEEE 1076-2019 12.4). Says nothing about
-    /// whether the package declares `member`.
-    [[nodiscard]] bool vhdl_package_member_use_clause_names(
-        std::string_view library, std::string_view package,
-        std::string_view member, ScopeId use_scope) const;
-
-    /// Whether `member` of the package is directly visible in `use_scope`
-    /// through a use clause and not hidden there (12.3, 12.4): a selected-name
-    /// use clause or `.all` names it, and no nonoverloadable declaration of the
-    /// designator in a region around the use hides it. With `overloadable`
-    /// (a subprogram, operator or enumeration literal) a homograph-free
-    /// declaration of an overloadable kind does not hide it. The package may be
-    /// compiler-served: the caller says whether it declares the member.
-    [[nodiscard]] bool vhdl_package_member_use_visible(
-        std::string_view library, std::string_view package,
-        std::string_view member, ScopeId use_scope,
-        bool overloadable) const;
-
-    /// Return whether a compiler-owned type spelling, whether retained as
-    /// `std.env.time_record`, selected, or directly imported,
-    /// denotes a visible governed package member in the selected unit's
-    /// context.
-    [[nodiscard]] bool vhdl_builtin_type_visible(
-        std::string_view spelling, ScopeId use_scope) const;
 
     /// Whether a character literal may denote this enumeration literal
     /// declaration (IEEE 1076-2019 9.3.2, 12.5): the context-typed pass
@@ -773,8 +678,6 @@ public:
         std::string_view name) const;
 
 private:
-    [[nodiscard]] bool vhdl_standard_package_member_visible_in(
-        const vhdl::Name&, ScopeId use_scope, bool projected_only) const;
     [[nodiscard]] std::optional<sv::TypeReference> systemverilog_type(
         const sv::TypeReference&, ScopeId use_scope, bool keep_renaming) const;
     [[nodiscard]] std::optional<bool> vhdl_array_shapes_match(
@@ -815,13 +718,6 @@ private:
     // binding frames, so the specialization's memo can keep them.
     [[nodiscard]] bool resolutions_memoizable() const noexcept;
 
-    // resolve_vhdl_provided_type without the specialization's memo.
-    [[nodiscard]] CompiledVhdlProvidedType compute_provided_type(
-        std::string_view spelling, ScopeId use_scope) const;
-    // resolve_vhdl_type_identity without the specialization's memo.
-    [[nodiscard]] CompiledVhdlTypeIdentityResolution
-    compute_vhdl_type_identity(
-        std::string_view spelling, std::optional<ScopeId> owner_scope) const;
 
     const CompiledDesign* design_ { };
     const SpecializedHirUnit* effective_ { };

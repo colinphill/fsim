@@ -561,13 +561,9 @@ std::optional<VhdlDeclarationIdentity> parse_vhdl_declaration_identity(
         || offset_colon + 1U >= last_colon) {
         return std::nullopt;
     }
-    auto position = spelling.substr(
+    const auto position = spelling.substr(
         offset_colon + 1U, last_colon - offset_colon - 1U);
     VhdlDeclarationIdentity identity;
-    if (const auto at = position.find('@'); at != std::string_view::npos) {
-        identity.instance = position.substr(at + 1U);
-        position = position.substr(0U, at);
-    }
     const auto parsed = std::from_chars(
         position.data(), position.data() + position.size(), identity.offset);
     if (parsed.ec != std::errc { }
@@ -593,11 +589,6 @@ bool vhdl_type_in_identity_unit(const CompiledDesign& design,
         return false;
     }
     const auto& owner = *unit->vhdl;
-    if (!identity.instance.empty()) {
-        return support::same_vhdl_identifier(owner.name, identity.instance)
-            || support::same_vhdl_identifier(
-                owner.primary_name, identity.instance);
-    }
     const auto& spans = design.semantics.source_spans();
     if (!owner.source.valid() || owner.source.value() >= spans.size()) {
         return false;
@@ -615,7 +606,6 @@ VhdlIdentityTypeSelection select_vhdl_identity_type(
     using Status = VhdlIdentityTypeSelection::Status;
     const auto& spans = design.semantics.source_spans();
     std::vector<const vhdl::TypeDefinition*> declared;
-    std::vector<const vhdl::TypeDefinition*> relocated;
     for (const auto* type : named) {
         if (type == nullptr || !type->source.valid()
             || type->source.value() >= spans.size()) {
@@ -626,19 +616,13 @@ VhdlIdentityTypeSelection select_vhdl_identity_type(
             return existing->id == type->id;
         };
         if (source.begin.offset != identity.offset
-            || std::ranges::any_of(declared, known)
-            || std::ranges::any_of(relocated, known)) {
+            || std::ranges::any_of(declared, known)) {
             continue;
         }
         if (source.logical_name == identity.source) {
             declared.push_back(type);
-        } else if (!identity.instance.empty()) {
-            relocated.push_back(type);
         }
     }
-    // A loaded design names its sources by their relocated copies while an
-    // instance identity keeps the analysed name; the instance's unit still
-    // selects the declaration.
     const auto in_unit = [&](std::vector<const vhdl::TypeDefinition*> types) {
         std::erase_if(types, [&](const vhdl::TypeDefinition* type) {
             return !vhdl_type_in_identity_unit(design, *type, identity);
@@ -646,11 +630,7 @@ VhdlIdentityTypeSelection select_vhdl_identity_type(
         return types;
     };
     if (declared.empty()) {
-        const auto selected = in_unit(std::move(relocated));
-        return selected.size() == 1U
-            ? VhdlIdentityTypeSelection { Status::unique,
-                  selected.front()->id }
-            : VhdlIdentityTypeSelection { };
+        return { };
     }
     if (declared.size() == 1U) {
         // Without a matching unit the one declaration at the position is
@@ -864,6 +844,8 @@ const CompiledDesign::LookupDependencies& CompiledDesign::dependencies_of(
     { 0x00U, 0x000U, 0x04U }, // model_declaration_names: M:declarations
     { 0x00U, 0x000U, 0x02U }, // model_scope_names: M:scopes
     { 0x06U, 0x000U, 0x02U }, // vhdl_types_by_unit: V:types V:declarations M:scopes
+    { 0x07U, 0x000U, 0x02U }, // vhdl_copy_regions: V:units V:declarations V:types M:scopes
+    { 0x07U, 0x000U, 0x00U }, // vhdl_edition_types: V:units V:declarations V:types
 } };
     return lookup_section_dependencies[static_cast<std::size_t>(section)];
 }
@@ -937,6 +919,10 @@ decltype(auto) CompiledDesign::visit_lookup_section(
         return visitor(std::type_identity<ModelScopeNamesLookup> { });
     case LookupSection::vhdl_types_by_unit:
         return visitor(std::type_identity<VhdlTypesByUnitLookup> { });
+    case LookupSection::vhdl_copy_regions:
+        return visitor(std::type_identity<VhdlCopyRegionsLookup> { });
+    case LookupSection::vhdl_edition_types:
+        return visitor(std::type_identity<VhdlEditionTypesLookup> { });
     case LookupSection::count_:
         break;
     }
@@ -1744,9 +1730,7 @@ bool CompiledDesign::apply_linked_vhdl_expression_annotations(
     for (std::size_t position = 0; position < annotations.size();
         ++position) {
         if (annotations[position].expression
-                != current_expressions[position].id
-            || (annotations[position].name_resolution
-                && !current_expressions[position].referenced_name)) {
+            != current_expressions[position].id) {
             return false;
         }
     }
@@ -1761,13 +1745,6 @@ bool CompiledDesign::apply_linked_vhdl_expression_annotations(
         auto& expression = expressions[position];
         auto& annotation = annotations[position];
         expression.builtin_operator = annotation.builtin_operator;
-        if (!annotation.name_resolution) {
-            continue;
-        }
-        auto& referenced_name = *expression.referenced_name;
-        referenced_name.selected = annotation.name_resolution->selected;
-        referenced_name.overloads.swap(
-            annotation.name_resolution->overloads);
     }
     {
         const auto index = static_cast<std::size_t>(vhdl::HirTable::expressions);

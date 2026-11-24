@@ -5932,34 +5932,49 @@ private:
         return nullptr;
     }
 
-    // The signal GUARD of a guarded block (IEEE 1076-2019 11.2, 11.6): the
-    // implicit signal the frontend declares in a block with a guard
-    // expression. A block with no guard expression has none of its own; with
-    // `assignment`, a guarded signal assignment in it takes the signal GUARD
-    // the design declares in the block or the nearest enclosing region that
-    // does (11.6).
-    [[nodiscard]] Object* guard_signal(Object& block, const bool assignment = false)
+    // The implicit signal GUARD of a guarded block (IEEE 1076-2019 11.2):
+    // the declaration the frontend makes in a block with a guard condition
+    // (vhdl::block_guard_declaration). A block with no guard condition has
+    // none.
+    [[nodiscard]] Object* block_guard_signal(Object& block)
     {
-        const bool guarded_block = block.kind == vhpiBlockStmtK
-            && block.generate != nullptr && block.generate->condition;
-        if (!assignment && !guarded_block) {
+        if (block.kind != vhpiBlockStmtK || block.generate == nullptr) {
             return nullptr;
         }
-        for (auto* region = &block; region != nullptr; region = region->parent) {
-            if (!is_region(*region)) {
-                continue;
-            }
-            for (const auto* const declaration : region->region_declarations) {
-                if (declaration->form == vhdl::DeclarationForm::signal
-                    && same_name(declared_name(*declaration), "guard")) {
-                    return declared(*region, *declaration);
-                }
-            }
-            if (!assignment || guarded_block) {
-                break;
-            }
+        const auto guard = vhdl::block_guard_declaration(*block.generate,
+            [&](const semantic::DeclarationId id) {
+                return hir_.find_declaration(id);
+            });
+        const auto* const declaration
+            = guard ? hir_.find_declaration(*guard) : nullptr;
+        return declaration == nullptr ? nullptr : declared(block, *declaration);
+    }
+
+    // The signal GUARD a guarded signal assignment reads (IEEE 1076-2019
+    // 11.6): the declaration analysis stored for the assignment's implied
+    // name GUARD (a guarded block's implicit GUARD or an explicitly declared
+    // BOOLEAN signal GUARD visible at the statement; gate BD2 K3). None when
+    // the statement is no guarded assignment or analysis found no signal.
+    [[nodiscard]] Object* assignment_guard_signal(
+        Object& owner, const vhdl::Statement& statement)
+    {
+        const auto* guarded = &statement;
+        if (!guarded->guarded_assignment) {
+            guarded = &assignment_of(statement);
         }
-        return nullptr;
+        if (!guarded->guarded_assignment || !guarded->guard) {
+            return nullptr;
+        }
+        const auto* const name = hir_expression(*guarded->guard);
+        if (name == nullptr || !name->referenced_name
+            || !name->referenced_name->analyzed
+            || !name->referenced_name->selected) {
+            return nullptr;
+        }
+        const auto* const declaration
+            = hir_.find_declaration(*name->referenced_name->selected);
+        return declaration == nullptr ? nullptr
+                                      : declaration_object(owner, *declaration);
     }
 
     // The driver the frontend adds to a guarded block for GUARD.
@@ -7667,13 +7682,12 @@ private:
     // (vhpiPortAssocs, vhpiGenericAssocs).
     // Whether an actual is the aggregate the parser makes of the individual
     // associations of one formal (`d(7) => x, d(6 downto 0) => y`).
-    // Whether an actual is the word `open` (IEEE 1076-2019 6.5.7.1).
+    // Whether an actual is the reserved word OPEN (IEEE 1076-2019
+    // 6.5.7.1): a name node that is no name (vhdl::open_actual).
     [[nodiscard]] bool is_open_expression(const semantic::ExpressionId id) const
     {
         const auto* const expression = hir_expression(id);
-        return expression != nullptr
-            && expression->kind == vhdl::ExpressionKind::name
-            && same_name(expression->text, "open");
+        return expression != nullptr && vhdl::open_actual(*expression);
     }
 
     [[nodiscard]] bool is_formal_subelements(
@@ -8411,7 +8425,15 @@ private:
         read(statement.loop_limit);
         read(statement.report);
         read(statement.severity);
-        read(statement.guard);
+        if (statement.guarded_assignment) {
+            // The signal GUARD of a guarded assignment (11.6), as analysis
+            // resolved its implied name GUARD.
+            if (auto* const guard = assignment_guard_signal(owner, statement)) {
+                result.push_back(guard);
+            }
+        } else {
+            read(statement.guard);
+        }
         read(delay_expression(statement.delay));
         read(delay_expression(statement.rejection_limit));
         for (const auto& element : statement.waveform) {
@@ -8459,21 +8481,10 @@ private:
                 }
             }
         } else if (member.statement != nullptr) {
-            collect_statement_reads(member, *member.statement, result, 0U);
             // The equivalent process of a guarded signal assignment reads
-            // the signal GUARD (IEEE 1076-2019 11.6).
-            if (is_signal_assignment(member)
-                && (member.statement->guarded_assignment
-                    || assignment_of(*member.statement).guarded_assignment)) {
-                auto* block = member.parent;
-                while (block != nullptr && !is_region(*block)) {
-                    block = block->parent;
-                }
-                if (auto* const guard
-                    = block == nullptr ? nullptr : guard_signal(*block, true)) {
-                    result.push_back(guard);
-                }
-            }
+            // the signal GUARD (IEEE 1076-2019 11.6): collect_statement_reads
+            // reads the analyzed implied name GUARD of the statement.
+            collect_statement_reads(member, *member.statement, result, 0U);
         }
         return reads_cache_.emplace(&member, std::move(result)).first->second;
     }
@@ -8683,6 +8694,57 @@ private:
         return nullptr;
     }
 
+    // The object a name expression denotes, by the declaration analysis
+    // and typing stored for it (IEEE 1076-2019 12.3, 12.5; gate BD2 K3):
+    // that declaration's object in the region around `scope` or in a
+    // package instance (declaration_object), or the parameter of an
+    // enclosing for generate occurrence (11.8, 19.4.2). The parts of a
+    // selected name after the object (Name::selected_parts) select its
+    // elements (8.3). None for a name analysis did not resolve to a
+    // declaration.
+    [[nodiscard]] Object* stored_name_object(
+        Object& scope, const vhdl::Expression& expression)
+    {
+        const auto& name = expression.referenced_name;
+        if (!name || !name->analyzed || !name->selected) {
+            return nullptr;
+        }
+        const auto* const declaration = hir_.find_declaration(*name->selected);
+        if (declaration == nullptr) {
+            return nullptr;
+        }
+        Object* object = nullptr;
+        if (declaration->form == vhdl::DeclarationForm::generate_parameter) {
+            for (auto* current = &scope; current != nullptr && object == nullptr;
+                 current = current->parent) {
+                if (current->generate != nullptr
+                    && current->generate->parameter == declaration->id) {
+                    object = current->parameter_child;
+                }
+            }
+        } else {
+            object = declaration_object(scope, *declaration);
+        }
+        if (object == nullptr || name->selected_parts == 0U) {
+            return object;
+        }
+        // The element suffixes of `r.f.g`: the text after the parts that
+        // denote the object.
+        std::string_view suffix = name->spelling.empty()
+            ? std::string_view { expression.text }
+            : std::string_view { name->spelling };
+        for (std::uint8_t part { }; part < name->selected_parts; ++part) {
+            const auto split = name_separator(suffix);
+            if (split == std::string_view::npos || suffix[split] != '.') {
+                return nullptr;
+            }
+            suffix.remove_prefix(split + 1U);
+        }
+        const std::string elements { suffix };
+        const auto found = handle_by_name(elements.c_str(), to_handle(object));
+        return found == nullptr ? nullptr : object_of(found);
+    }
+
     // The object an expression stands for: a name that denotes a declared
     // object or a part of one with literal indexes, or an integer literal.
     // Other expressions have no object.
@@ -8700,13 +8762,8 @@ private:
             return call_object(scope, id, *expression->unfolded_call);
         }
         switch (expression->kind) {
-        case vhdl::ExpressionKind::name: {
-            const std::string_view text = expression->referenced_name
-                    && !expression->referenced_name->spelling.empty()
-                ? std::string_view { expression->referenced_name->spelling }
-                : std::string_view { expression->text };
-            return lookup_name(scope, text);
-        }
+        case vhdl::ExpressionKind::name:
+            return stored_name_object(scope, *expression);
         case vhdl::ExpressionKind::index: {
             if (expression->operands.size() < 2U) {
                 return nullptr;
@@ -12468,21 +12525,9 @@ private:
             // The implicit signal GUARD of a guarded block, and of a guarded
             // signal assignment the one of the block that guards it (IEEE
             // 1076-2019 11.2, 11.6, Figure 23, Figure 39).
-            auto* block = object;
-            if (is_signal_assignment(*object)) {
-                const auto& assignment = assignment_of(*object->statement);
-                if (!object->statement->guarded_assignment
-                    && !assignment.guarded_assignment) {
-                    return nullptr;
-                }
-                block = object->parent;
-                while (block != nullptr && !is_region(*block)) {
-                    block = block->parent;
-                }
-            }
-            auto* const guard = block == nullptr
-                ? nullptr
-                : guard_signal(*block, is_signal_assignment(*object));
+            auto* const guard = is_signal_assignment(*object)
+                ? assignment_guard_signal(*object, *object->statement)
+                : block_guard_signal(*object);
             return guard == nullptr ? nullptr : to_handle(guard);
         }
         case vhpiInPort:
@@ -14435,6 +14480,7 @@ private:
             return standard_type("universal_real");
         case Kind::none:
         case Kind::declared:
+        case Kind::served:
             break;
         }
         return nullptr;

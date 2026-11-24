@@ -208,7 +208,81 @@ model `none`; enabled foundation coverage uses
 rejected directly.
 
 The compiled-HIR bundle is schema 14 and embeds semantic schema 9,
-SystemVerilog HIR schema 47, and VHDL HIR schema 29. VHDL HIR schema 29
+SystemVerilog HIR schema 47, and VHDL HIR schema 30. VHDL HIR schema 30
+adds the anchored slots `binding_generic_formal_selected`,
+`binding_port_formal_selected`, `binding_port_conversion_selected` and
+`configuration_component_selected` (the entity formals, the formal-part
+conversion function and the component declaration a configuration item's
+binding indication and component name select, decided at analysis; IEEE
+1076-2019 3.4.3, 6.5.7.1, 7.3.2.2, 12.3), `Declaration::instance_origin` (the template declaration a
+generic-mapped package copy declaration was made from, with its anchored
+slot) and `Unit::package_instance` (the uninstantiated package and generic
+map of a design-unit package instantiation, whose unit scope holds the copy;
+gate BD2 E3, IEEE 1076-2019 4.9), the anchor space `AnchorSpace::scopes` (a
+unit's scopes in preorder) with the slot `declaration_nested_scope` (a
+declaration's region in another unit: the actual instance's region of a
+formal package copy, 6.5.5), the slot `declaration_declared_type` (a
+declaration's model type in another unit: a formal copy's generic type keeps
+its template's interface type, 6.5.3), the slots `declaration_subtype_mark_target` and
+`type_subtype_mark_target` (the model type a subtype indication denotes in
+another unit, stored as decided; 6.3), `AssociationKind::implied` (the
+association analysis makes for a formal generic subprogram an instantiation
+leaves to its default, carrying the subprogram decided at the instantiation;
+6.5.6.2), the declaration forms `package_declaration` and `package_body`
+with the declaration kind `package` (a package declaration or body that is a
+declarative item of a package, package body, block or generate statement,
+whose nested scope holds its generics and declarations; the parser no
+longer makes such packages library units; IEEE 1076-2019 4.7, 4.8, 11.2,
+11.8), `Name::entity` with `entity_library` / `entity_unit` (the named
+entity a name analysis resolved to when it is no declaration: a library, a
+library unit by library and unit name, STD.STANDARD, a served STD package or
+member, a label or generate parameter, an enclosing construct; IEEE
+1076-2019 12.3, 13.1, 13.2) replacing `Name::exemption`,
+`Name::predefined_operation` (the implicitly declared operation an analyzed
+subprogram alias target denotes, which has no declaration: the one the
+alias's signature selects, or the predefined actual of a formal generic
+subprogram a 4.9 copy aliases; IEEE 1076-2019 6.6.3, 6.5.6.2),
+`Name::served_member` (the declaration of the compiler-served STD.REFLECTION
+a served name denotes: a type, subtype, the alias VALUE_CLASS or a TYPE_CLASS
+literal, by its `VhdlReflectionMember` row) and `TypeIdentity::Kind::served`
+with `TypeIdentity::served` (an expression's type when it is a STD.REFLECTION
+type: INDEX, INDEX_VECTOR, TYPE_CLASS, a mirror access or protected type;
+IEEE 1076-2019 16.12), and removes
+`Unit::package_instance_expansion`
+and `Unit::package_instance_template` (the parser's token expansion of
+design-unit instantiations is deleted). In schema 30, `Statement::guard` of a
+guarded assignment holds the implied name GUARD its equivalent process tests,
+resolved by analysis to the signal GUARD visible at the statement (a guarded
+block's implicit GUARD or an explicitly declared signal GUARD; left
+unresolved when none is visible; IEEE 1076-2019 11.2, 11.6). Schema 30 also
+adds `ModeViewElement::record_element`, the position among the elements of
+the view's record type of the element a mode view element designator
+denotes, resolved by that record type at analysis (absent when it denotes
+none, and the view is then not composed); the composer and the elaborator's
+view endpoints index by it and never compare the designator's spelling, and
+a composed view's positions are checked to be distinct and below its element
+count when it is read back (IEEE 1076-2019 6.5.2). Schema 30 also adds
+`Expression::served_method`, the row of the STD.REFLECTION method table
+typing chose for a mirror method call or name (its receiver is the stored
+selection of the call's name; a row past the table is rejected when read
+back), and types `'REFLECT` as the subtype or value mirror it yields with
+`Expression::predefined_attribute` stored, so reflection is lowered by
+these stored results and never by the method's or a type's spelling (IEEE
+1076-2019 16.2.2, 16.12). Schema 30 also adds
+`AggregateAssociation::record_element`: in the group of the individual
+associations `f.e => a` of a block's record port, the position among the
+formal's record type's elements of the element each choice selects,
+resolved by that type at analysis (a nested group's by its element's type),
+which the elaborator's view routes index by; it is rejected on any other
+expression when read back. Analysis also stores the selection of a block
+header's named formals, so elaboration associates a block's ports by the
+selected declaration and an actual by the declaration its name denotes
+(IEEE 1076-2019 6.5.7.1, 8.3, 11.2). An interface package of a block
+header's generic clause has a formal copy, as an entity's or a
+component's has (its declaration's nested scope; IEEE 1076-2019 6.5.5,
+11.2): a name `p.m` written in the block denotes the formal copy's member,
+which the block's specialization maps to the actual instance's copy by
+the copy index (4.9), with no new field. VHDL HIR schema 29
 adds `Unit::package_instance_template`, the template a design-unit package
 instantiation copied (gate BD2 E2: the native intrinsic stamp of instances of
 the precompiled IEEE generic packages, IEEE 1076-2019 4.9). VHDL HIR schema 28

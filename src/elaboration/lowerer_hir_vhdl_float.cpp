@@ -334,11 +334,6 @@ std::string Lowerer::hir_vhdl_template_instance_path(
     if (!scope || !scope->valid() || scope->value() >= scopes.size()) {
         return { };
     }
-    const auto unit = design.find_unit(scopes[scope->value()].unit);
-    if (!unit || unit->vhdl == nullptr
-        || unit->vhdl->package_instance_template.empty()) {
-        return { };
-    }
     // Basic identifiers in lowercase; an extended identifier as written
     // (16.2.5).
     const auto element = [](std::string text) {
@@ -347,8 +342,52 @@ std::string Lowerer::hir_vhdl_template_instance_path(
         }
         return text;
     };
-    return ":" + element(unit->vhdl->library) + ":"
-        + element(unit->vhdl->name) + ":";
+    const auto unit = design.find_unit(scopes[scope->value()].unit);
+    if (!unit || unit->vhdl == nullptr) {
+        return { };
+    }
+    // A library-level instance (4.9, 13.1) is an instance unit: the callee
+    // is a declaration of the copy in the unit's own scope, and the unit is
+    // an element of the full path (16.2.5 full_path_instance_element,
+    // package_simple_name), ":<library>:<unit name>:".
+    if (unit->vhdl->package_instance) {
+        return ":" + element(unit->vhdl->library) + ":"
+            + element(unit->vhdl->name) + ":";
+    }
+    // A local instance (4.9): the callee is a declaration of the copy of
+    // the uninstantiated package, whose region is the nested scope of the
+    // package instantiation declaration in the region that holds it. That
+    // declaration is an element of the full path to the instance, named by
+    // its simple name (IEEE 1076-2019 16.2.5 full_path_instance_element
+    // package_simple_name), so the path is that of any declaration of the
+    // region followed by the instance's name and the closing leader.
+    const auto& copy = scopes[scope->value()];
+    if (!copy.parent) {
+        return { };
+    }
+    const auto holders = design.vhdl_declarations_in_scope(*copy.parent);
+    if (!holders) {
+        return { };
+    }
+    for (const auto holder_id : *holders) {
+        const auto holder = specialized_hir_unit_->find_declaration(holder_id);
+        if (!holder || holder->vhdl == nullptr
+            || holder->vhdl->form
+                != semantic::vhdl::DeclarationForm::package_instance
+            || holder->vhdl->nested_scope != scope) {
+            continue;
+        }
+        const auto expression
+            = specialized_hir_unit_->find_expression(expression_id);
+        const auto use_scope = expression && expression->vhdl != nullptr
+            ? expression->vhdl->scope
+            : semantic::ScopeId { };
+        const auto path = hir_vhdl_path_text(element(holder->vhdl->name),
+            true, holder_id, std::nullopt, use_scope);
+        return path ? *path + ":" : std::string { };
+    }
+    // The uninstantiated package itself: it has no instance path.
+    return { };
 }
 
 std::optional<std::int64_t> Lowerer::hir_vhdl_template_generic(
@@ -382,10 +421,17 @@ std::optional<std::int64_t> Lowerer::hir_vhdl_template_generic(
     // The instance's generic constants are the leading declarations of its
     // scope, one per generic of the template in the template's generic
     // order, each initialized with the instance's actual (or the template's
-    // default where the generic map leaves it out): the parser's expansion
-    // of the package instantiation (4.9) declares them in that order. The
-    // generic is therefore found by its position in the template's generic
-    // list, never by a lookup that could return one of several homographs.
+    // default where the generic map leaves it out). That holds for the copy
+    // of the analyzed template an instantiation makes, local (the instance's
+    // nested scope) or a library-level instance unit (the unit's own scope):
+    // instantiate_vhdl_package copies the template's declarations in table
+    // order, a formal generic constant becoming a constant whose initializer
+    // is the actual or the default (4.9).
+    // The generic is therefore found by its position in the template's
+    // generic list, never by a lookup that could return one of several
+    // homographs; the callee's native declaration (stamped on the template,
+    // carried by the copy field for field) names the template package and
+    // so the list.
     struct GenericPosition {
         std::string_view generic;
         std::size_t position;

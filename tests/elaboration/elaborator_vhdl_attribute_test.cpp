@@ -121,6 +121,7 @@ package custom_arrays is
 end package;
 
 entity Predefined_Object_Subtype is end entity;
+use work.custom_arrays;
 architecture rtl of predefined_object_subtype is
   procedure copy_bit_vector(value : in bit_vector) is
     variable bit_vector_result : value'subtype;
@@ -375,8 +376,8 @@ architecture rtl of array_range_attribute_context is
     variable count : integer := 0;
   begin
     matches := input(reference'range) = reference;
-    first := reference'range'left;
-    last := reference'range'right;
+    first := reference'left;
+    last := reference'right;
     for index in input'range loop
       count := count + 1;
     end loop;
@@ -485,8 +486,8 @@ begin
     assert first_index = Middle_Index and last_index = Last_Index
       report "enumeration array low/high lost their nominal type"
       severity failure;
-    first_index := Data'range'left;
-    last_index := Data'range'right;
+    first_index := Data'left;
+    last_index := Data'right;
     assert first_index = Middle_Index and last_index = Last_Index
       report "enumeration index range bounds lost their nominal type"
       severity failure;
@@ -723,7 +724,7 @@ end architecture;
   assert(!wrong_physical_position_result.ok()
       && has_diagnostic(
           wrong_physical_position_result,
-          "FSIM-ELAB-VHSCALARATTR-001"));
+          "FSIM-VHDL-TYPE-001"));
 
   const auto shadowed_time_position = fsim::frontend::parse_text(
       "vhdl_physical_scalar_position_shadowed_time.vhd",
@@ -747,7 +748,7 @@ end architecture;
   assert(!shadowed_time_position_result.ok()
       && has_diagnostic(
           shadowed_time_position_result,
-          "FSIM-ELAB-VHSCALARATTR-001"));
+          "FSIM-VHDL-TYPE-001"));
 
   const auto wrong_physical_value = fsim::frontend::parse_text(
       "vhdl_physical_scalar_value_wrong_type.vhd",
@@ -816,7 +817,7 @@ end architecture;
       "vhdl_attribute_dimension_outside.vhd",
       matrix,
       "Matrix_T'length(3)",
-      "FSIM-ELAB-VHARRAYATTR-002");
+      "FSIM-VHDL-TYPE-001");
   reject(
       "vhdl_attribute_unconstrained.vhd",
       "  type Open_T is array (natural range <>) of bit;",
@@ -827,7 +828,7 @@ end architecture;
       "  type Matrix_T is array (0 to 1, 3 downto 1) of bit;\n"
       "  signal Dimension : integer;",
       "Matrix_T'length(Dimension)",
-      "FSIM-ELAB-VHARRAYATTR-002");
+      "FSIM-VHDL-TYPE-001");
   reject(
       "vhdl_attribute_scalar_dimension.vhd",
       "  subtype Count_T is integer range 0 to 3;",
@@ -869,13 +870,13 @@ end architecture;
       "vhdl_attribute_array_position.vhd",
       matrix,
       "Matrix_T'pos(0)",
-      "FSIM-ELAB-VHARRAYATTR-001");
+      "FSIM-VHDL-TYPE-001");
   reject(
       "vhdl_attribute_record_prefix.vhd",
       "  type Holder_T is record Value : bit; end record;\n"
       "  signal Holder : Holder_T;",
       "Holder'length",
-      "FSIM-ELAB-VHARRAYATTR-001");
+      "FSIM-VHDL-TYPE-001");
 
   const auto wrong_index_range = fsim::frontend::parse_text(
       "vhdl_array_range_attribute_wrong_index_type.vhd",
@@ -899,7 +900,7 @@ end architecture;
       wrong_index_range.design, "vhdl:work.wrong_index_range(rtl)");
   assert(!wrong_index_range_result.ok()
       && has_diagnostic(
-          wrong_index_range_result, "FSIM-ELAB-VHARRAYSEL-006"));
+          wrong_index_range_result, "FSIM-VHDL-TYPE-001"));
 
   const auto wrong_direction_range = fsim::frontend::parse_text(
       "vhdl_array_range_attribute_wrong_direction.vhd",
@@ -998,9 +999,9 @@ architecture rtl of wide_range_attribute_2019 is
     := (others => '1');
 begin
   check : process
-    variable first : integer;
+    variable first : Wide_Index_T;
   begin
-    first := Data'range'left;
+    first := Data'left;
     assert first = 3000000000
       report "VHDL-2019 wide range attribute was narrowed"
       severity failure;
@@ -1049,7 +1050,7 @@ end architecture;
       "vhdl:work.nested_range_selection(rtl)");
   assert(!nested_range_selection_result.ok()
       && has_diagnostic(
-          nested_range_selection_result, "FSIM-ELAB-VHARRAYSEL-004"));
+          nested_range_selection_result, "FSIM-VHDL-TYPE-001"));
 
   const auto runtime_invalid = fsim::frontend::parse_text(
       "vhdl_attribute_dynamic_successor.vhd",
@@ -1129,7 +1130,7 @@ end architecture;
   assert(
       !recovered_rejected.ok()
       && has_diagnostic(
-          recovered_rejected, "FSIM-ELAB-VHPROFILE-001"));
+          recovered_rejected, "FSIM-VHDL-TYPE-001"));
 }
 
 }  // namespace fsim::tests::elaboration

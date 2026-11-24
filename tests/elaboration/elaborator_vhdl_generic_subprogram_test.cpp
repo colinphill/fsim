@@ -75,7 +75,8 @@ architecture rtl of generic_subprogram_top is
   generic (
     type item_t;
     amount : integer := 1;
-    function apply(value : item_t) return item_t)
+    function apply(value : item_t) return item_t;
+    function "+"(left : item_t; right : integer) return item_t is <>)
   function mapped(value : item_t) return item_t is
   begin
     return apply(value) + amount;
@@ -112,7 +113,8 @@ architecture rtl of generic_subprogram_top is
     type item_t;
     amount : integer := 1;
     function apply(value : item_t) return item_t;
-    procedure publish(value : item_t))
+    procedure publish(value : item_t);
+    function "+"(left : item_t; right : integer) return item_t is <>)
   procedure mapped_update(variable value : inout item_t) is
   begin
     value := apply(value) + amount;
@@ -232,12 +234,29 @@ architecture rtl of invalid_generic_subprograms is
     null;
   end procedure;
 
-  function missing is new absent;
-  function wrong_ordinary is new ordinary;
-  function wrong_kind is new template_procedure;
-  function scoped is new generated.template;
   function incomplete_instance is new incomplete;
   function recursive_instance is new recursive;
+begin
+end architecture;
+)",
+        fsim::frontend::Language::Vhdl2008);
+    assert(invalid.ok());
+    const auto invalid_result =
+        compile_and_elaborate(
+            invalid.design,
+            "vhdl:work.invalid_generic_subprograms(rtl)");
+    assert(!invalid_result.ok());
+    assert(has_diagnostic(invalid_result, "FSIM-ELAB-VHGSUB-004"));
+    // A call of an uninstantiated subprogram outside its own body is an
+    // analysis error (IEEE 1076-2019 4.2.1; owner 11-23).
+    const auto uninstantiated_call = fsim::frontend::parse_text(
+        "invalid-generic-subprogram-call.vhd",
+        R"(
+entity invalid_generic_subprogram_call is
+end entity;
+architecture rtl of invalid_generic_subprogram_call is
+  generic (amount : integer := 1)
+  function incomplete(value : integer) return integer;
 begin
   process
     variable result : integer;
@@ -248,18 +267,57 @@ begin
 end architecture;
 )",
         fsim::frontend::Language::Vhdl2008);
-    assert(invalid.ok());
-    const auto invalid_result =
+    assert(uninstantiated_call.ok());
+    const auto uninstantiated_call_result =
         compile_and_elaborate(
-            invalid.design,
-            "vhdl:work.invalid_generic_subprograms(rtl)");
-    assert(!invalid_result.ok());
-    for (const auto code : {
-             "FSIM-ELAB-VHGSUB-001",
-             "FSIM-ELAB-VHGSUB-003",
-             "FSIM-ELAB-VHGSUB-004",
-             "FSIM-ELAB-VHGSUB-006"}) {
-        assert(has_diagnostic(invalid_result, code));
+            uninstantiated_call.design,
+            "vhdl:work.invalid_generic_subprogram_call(rtl)");
+    assert(!uninstantiated_call_result.ok());
+    assert(has_diagnostic(uninstantiated_call_result, "FSIM-VHDL-TYPE-004"));
+    // An instantiation names an uninstantiated subprogram (IEEE 1076-2019
+    // 4.4): analysis rejects one of an ordinary subprogram.
+    // A function instantiation of a generic procedure names no
+    // uninstantiated function either.
+    for (const auto& [instantiation, name] : {
+             std::pair { "function wrong_ordinary is new ordinary;",
+                 "'ordinary'" },
+             std::pair { "function wrong_kind is new template_procedure;",
+                 "'template_procedure'" } }) {
+      const auto nongeneric = fsim::frontend::parse_text(
+          "invalid-generic-subprogram-nongeneric.vhd",
+          std::string { R"(
+entity invalid_generic_subprograms is
+end entity;
+architecture rtl of invalid_generic_subprograms is
+  function ordinary(value : integer) return integer is
+  begin
+    return value;
+  end function;
+
+  generic (amount : integer := 1)
+  procedure template_procedure(value : integer) is
+  begin
+    null;
+  end procedure;
+
+  )" } + instantiation + R"(
+begin
+end architecture;
+)",
+          fsim::frontend::Language::Vhdl2008);
+      assert(nongeneric.ok());
+      const auto nongeneric_result =
+          compile_and_elaborate(
+              nongeneric.design,
+              "vhdl:work.invalid_generic_subprograms(rtl)");
+      assert(!nongeneric_result.ok());
+      assert(std::ranges::any_of(
+          nongeneric_result.diagnostics,
+          [name](const auto& diagnostic) {
+            return diagnostic.code == "FSIM-VHDL-NAME-001"
+                && diagnostic.message.find(name)
+                    != std::string::npos;
+          }));
     }
     // A recursive call inside a generic subprogram names the enclosing
     // instance, and a selected template name is allowed (IEEE 1076-2008
@@ -269,6 +327,30 @@ end architecture;
              "FSIM-ELAB-VHGSUB-009"}) {
         assert(!has_diagnostic(invalid_result, code));
     }
+
+    // A template name that is not visible, or a selected name whose prefix
+    // is not visible, is rejected by the name analysis (IEEE 1076-2019
+    // 12.3, 12.4) before elaboration.
+    const auto unresolved = fsim::frontend::parse_text(
+        "invalid-generic-subprograms.vhd",
+        R"(
+entity unresolved_generic_subprograms is
+end entity;
+architecture rtl of unresolved_generic_subprograms is
+  function missing is new absent;
+  function scoped is new generated.template;
+begin
+end architecture;
+)",
+        fsim::frontend::Language::Vhdl2008);
+    assert(unresolved.ok());
+    const auto unresolved_result =
+        compile_and_elaborate(
+            unresolved.design,
+            "vhdl:work.unresolved_generic_subprograms(rtl)");
+    assert(!unresolved_result.ok());
+    assert(has_diagnostic(
+        unresolved_result, "FSIM-VHDL-NAME-001"));
 
     const auto mismatched = fsim::frontend::parse_text(
         "mismatched-generic-subprogram.vhd",
@@ -344,7 +426,7 @@ end architecture;
             "vhdl:work.ambiguous_generic_subprogram(rtl)");
     assert(!ambiguous_result.ok());
     assert(has_diagnostic(
-        ambiguous_result, "FSIM-ELAB-VHGSUB-002"));
+        ambiguous_result, "FSIM-VHDL-NAME-002"));
 
     auto cross_language_parent = fsim::frontend::parse_text(
         "cross-language-generic-subprogram.sv",

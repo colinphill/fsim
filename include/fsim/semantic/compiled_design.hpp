@@ -5,6 +5,7 @@
 #include "fsim/semantic/systemverilog_hir.hpp"
 #include "fsim/semantic/vhdl_hir.hpp"
 
+#include <functional>
 #include <initializer_list>
 #include <array>
 #include <atomic>
@@ -202,21 +203,12 @@ struct CompiledSystemVerilogScopeGenvar {
     bool operator==(const CompiledSystemVerilogScopeGenvar&) const = default;
 };
 
-/// Resolved name metadata for one VHDL expression. This is used by the
-/// linked-expression annotation update, which deliberately excludes every
-/// field consumed by the compiled-design lookup indexes.
-struct CompiledVhdlExpressionNameResolution {
-    std::optional<DeclarationId> selected;
-    std::vector<DeclarationId> overloads;
-};
-
 /// Link-phase annotations for one existing VHDL expression identity.
 struct CompiledVhdlExpressionAnnotation {
     ExpressionId expression;
     vhdl::BuiltinOperatorIdentity builtin_operator {
         vhdl::BuiltinOperatorIdentity::none
     };
-    std::optional<CompiledVhdlExpressionNameResolution> name_resolution;
 };
 
 /// Non-owning language dispatch returned by CompiledDesign. Exactly one unit
@@ -675,6 +667,66 @@ public:
     /// scope belongs to `unit` (semantic scope's unit).
     [[nodiscard]] std::span<const std::uint32_t> vhdl_types_of_declaring_unit(
         UnitId unit) const noexcept;
+    /// A region made by a 4.9 copy of an uninstantiated package (IEEE
+    /// 1076-2019 4.9, 6.5.5): the nested scope of a package instantiation
+    /// declaration, the scope of a library-level instance unit, or the formal
+    /// copy of an interface package (a generic_package declaration's nested
+    /// scope). `root` is the copy's own region; scopes nested in it (copied
+    /// subprograms and bodies, nested instances' regions) belong to the
+    /// nearest enclosing root.
+    struct VhdlCopyRegion {
+        ScopeId root;
+        std::optional<DeclarationId> declaration;
+        std::optional<UnitId> unit;
+        bool formal { };
+    };
+    /// The copy region whose root is `scope` or nearest encloses it; none
+    /// for a scope outside every copy.
+    [[nodiscard]] std::optional<VhdlCopyRegion> vhdl_copy_region(
+        ScopeId scope) const noexcept;
+    /// The declaration of the copy region rooted at `root` (or of a copy
+    /// region nested in it) copied from `origin`, any declaration of its
+    /// instance_origin chain; the region's own declaration is preferred over
+    /// a nested region's. For a replaced formal generic subprogram it is the
+    /// alias of the actual the copy declares (6.5.4, 6.5.5).
+    [[nodiscard]] std::optional<DeclarationId> vhdl_copy_of(
+        ScopeId root, DeclarationId origin) const noexcept;
+    /// The copy declarations (table order) of the copy region rooted at
+    /// `root` and of the copy regions nested in it, without the aliases of
+    /// replaced formal generic subprograms (no copies of them, 6.5.4).
+    [[nodiscard]] std::span<const DeclarationId> vhdl_copy_declarations(
+        ScopeId root) const noexcept;
+    /// The copies made in the copy region rooted at `root` (and the copy
+    /// regions nested in it), by id value of every record of their origin
+    /// chains (4.9): declarations, and the TypeDefinitions (paired in order
+    /// per declaration) and values those declarations own. `counterparts`
+    /// also holds the alias standing for each replaced formal generic
+    /// subprogram (6.5.4: the formal's counterpart, no copy of it), as
+    /// vhdl_copy_of answers. Valid until the design changes.
+    struct VhdlCopyMaps {
+        std::unordered_map<std::uint32_t, std::uint32_t> declarations;
+        std::unordered_map<std::uint32_t, std::uint32_t> counterparts;
+        std::unordered_map<std::uint32_t, std::uint32_t> types;
+        std::unordered_map<std::uint32_t, std::uint32_t> values;
+
+        bool operator==(const VhdlCopyMaps&) const = default;
+    };
+    [[nodiscard]] const VhdlCopyMaps* vhdl_copy_maps(ScopeId root) const noexcept;
+    /// The type `edition`'s copy of a compiler-served package declares under
+    /// the name the copy of another edition declares `type` under (every
+    /// edition mixes, owner 11-23: canonical types); nullopt when `type` is
+    /// no compiler-served package's type or `edition`'s copy has none.
+    [[nodiscard]] std::optional<TypeId> vhdl_edition_type(
+        TypeId type, std::string_view edition) const;
+    /// Whether root types `left` and `right` of one elaboration check are one
+    /// type across editions (every edition mixes, owner 11-23): equal, or
+    /// compiler-served types of two editions where the older one's
+    /// counterpart in the newer edition has the newer one as its root
+    /// (`root` follows a type to the root the check compares). Types of one
+    /// edition are compared as they are: in a mixed design a VHDL-1993 check
+    /// keeps STD_LOGIC_VECTOR and STD_ULOGIC_VECTOR apart.
+    [[nodiscard]] bool vhdl_same_root_across_editions(TypeId left, TypeId right,
+        const std::function<std::optional<TypeId>(TypeId)>& root) const;
     /// VHDL declarations (ids, table order) stamped with a native intrinsic
     /// of (package, name), keyed (package << 32) | name; use
     /// vhdl_native_declarations (vhdl_native_identity.hpp).
@@ -697,13 +749,12 @@ public:
     [[nodiscard]] bool lookup_indexes_current() const noexcept;
     /// Apply only linker-owned VHDL expression annotations. The input must
     /// contain one record per expression, in collection order, with matching
-    /// identities. Only builtin_operator and referenced-name resolution
-    /// metadata are changed; the expression vector and all lookup-index
-    /// inputs remain untouched, so a current index may retain its addresses
-    /// while this method advances only its VHDL revision stamp. Returns false
-    /// without mutation if the indexes are stale or the identity contract
-    /// does not match. Successful application consumes each overload vector
-    /// in the supplied records by swapping it into the referenced name.
+    /// identities. Only builtin_operator is changed (names keep what
+    /// compile-time analysis stored; gate BD2 K3); the expression vector and
+    /// all lookup-index inputs remain untouched, so a current index may
+    /// retain its addresses while this method advances only its VHDL
+    /// revision stamp. Returns false without mutation if the indexes are
+    /// stale or the identity contract does not match.
     [[nodiscard]] bool apply_linked_vhdl_expression_annotations(
         std::vector<CompiledVhdlExpressionAnnotation>& annotations);
 
@@ -805,6 +856,8 @@ private:
         model_declaration_names,
         model_scope_names,
         vhdl_types_by_unit,
+        vhdl_copy_regions,
+        vhdl_edition_types,
         count_,
     };
     static constexpr std::size_t lookup_section_count
@@ -1141,6 +1194,42 @@ private:
 
         bool operator==(const VhdlTypesByUnitLookup&) const = default;
     };
+    // Section vhdl_copy_regions (reads V:units V:declarations M:scopes).
+    struct VhdlCopyRegionsLookup {
+        // Owner of a copy region root: declaration / unit id value + 1
+        // (0 = none), and whether it is an interface package's formal copy.
+        struct CopyRoot {
+            std::uint32_t declaration { };
+            std::uint32_t unit { };
+            bool formal { };
+
+            bool operator==(const CopyRoot&) const = default;
+        };
+        std::unordered_map<std::uint32_t, CopyRoot> vhdl_copy_roots;
+        // Every scope of a copy region -> its nearest root scope id value.
+        std::unordered_map<std::uint32_t, std::uint32_t> vhdl_copy_scope_roots;
+        // Root scope id value -> its copies by every record of their origin
+        // chains (declarations, TypeDefinitions, values).
+        std::unordered_map<std::uint32_t, VhdlCopyMaps> vhdl_copy_maps;
+        // Root scope id value -> copy declarations of the region and of the
+        // regions nested in it (table order).
+        std::unordered_map<std::uint32_t, std::vector<DeclarationId>> vhdl_copy_declarations;
+
+        bool operator==(const VhdlCopyRegionsLookup&) const = default;
+    };
+    // Section vhdl_edition_types (reads V:units V:declarations V:types).
+    struct VhdlEditionTypesLookup {
+        // A type or subtype declared immediately in a compiler-served package
+        // (TypeId value) -> "library\0package\0name" (lowercase).
+        std::unordered_map<std::uint32_t, std::string> vhdl_edition_type_keys;
+        // "library\0package\0name\0edition" -> the TypeId value that
+        // edition's copy declares under that name.
+        std::unordered_map<std::string, std::uint32_t> vhdl_edition_types;
+        // The same types (TypeId value) -> the edition of their copy.
+        std::unordered_map<std::uint32_t, std::string> vhdl_edition_type_editions;
+
+        bool operator==(const VhdlEditionTypesLookup&) const = default;
+    };
 
     struct LookupIndexContent
         : VhdlUnitsLookup,
@@ -1174,7 +1263,9 @@ private:
           VhdlExternalPathsLookup,
           ModelDeclarationNamesLookup,
           ModelScopeNamesLookup,
-          VhdlTypesByUnitLookup {
+          VhdlTypesByUnitLookup,
+          VhdlCopyRegionsLookup,
+          VhdlEditionTypesLookup {
         using VhdlIdentifierHash = LookupVhdlIdentifierHash;
         using VhdlIdentifierEqual = LookupVhdlIdentifierEqual;
         using Positions = LookupPositions;
@@ -1404,22 +1495,18 @@ validate_compiled_design(const CompiledDesign&);
 [[nodiscard]] std::string vhdl_instance_ownership_error(
     const CompiledDesign&);
 
-/// A VHDL declaration identity `source:offset[@instance]:name`, as the
-/// parser spells nominal types. `instance` names the design-unit-level
-/// package instance whose expansion declared it (IEEE 1076-2008 4.9).
+/// A VHDL declaration identity `source:offset:name`, as the parser spells
+/// nominal types.
 struct VhdlDeclarationIdentity {
     std::string_view source;
     std::uint64_t offset { };
-    std::string_view instance;
     std::string_view name;
 };
 [[nodiscard]] std::optional<VhdlDeclarationIdentity>
 parse_vhdl_declaration_identity(std::string_view spelling);
 
 /// Whether `type`, declared at `identity`'s position, is the type it names:
-/// one of the named instance's unit, or without an instance one of the unit
-/// whose text declares it. An instance expansion repeats its template's
-/// positions.
+/// one of the unit whose text declares it.
 [[nodiscard]] bool vhdl_type_in_identity_unit(const CompiledDesign& design,
     const vhdl::TypeDefinition& type, const VhdlDeclarationIdentity& identity);
 

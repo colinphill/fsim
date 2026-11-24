@@ -2401,91 +2401,26 @@ end architecture;
         arguments.push_back(source_path.c_str());
         output.str({ });
         error.str({ });
-        const auto status = run_fixture_command(
+        return run_fixture_command(
             static_cast<int>(arguments.size()), arguments.data(),
             production_services, output, error);
+    };
+    {
+        const auto status = compile_vhdl_object(
+            shared_ram_entity_source_text, shared_ram_entity_object_text, false);
         if (status != 0) {
             std::cerr << error.str();
         }
         assert(status == 0);
         assert(error.str().empty());
-    };
-    compile_vhdl_object(
-        shared_ram_entity_source_text, shared_ram_entity_object_text, false);
-    compile_vhdl_object(shared_ram_architecture_source_text,
-        shared_ram_architecture_object_text, true);
-    assert(std::filesystem::remove(shared_ram_entity_source));
-    assert(std::filesystem::remove(shared_ram_architecture_source));
-    project::Config shared_ram_object_config;
-    shared_ram_object_config.base_directory = directory;
-    shared_ram_object_config.project.name = "source-hidden-shared-ram";
-    shared_ram_object_config.project.top = "vhdl:work.artifact_shared_ram(rtl)";
-    shared_ram_object_config.project.time_resolution = "1ns";
-    shared_ram_object_config.build.optimization = project::Optimization::o2;
-    shared_ram_object_config.build.cache_path
-        = directory / "source-hidden-shared-ram-cache";
-    shared_ram_object_config.run.max_deltas = 1000;
-    const std::vector shared_ram_objects {
-        shared_ram_entity_object, shared_ram_architecture_object
-    };
-    for (const auto engine : {
-             app::SimulationEngine::interpreter,
-             app::SimulationEngine::compiled }) {
-        diagnostic::Engine shared_ram_build_diagnostics;
-        auto shared_ram_build = app::build_objects(
-            shared_ram_object_config, shared_ram_objects,
-            shared_ram_build_diagnostics);
-        if (!shared_ram_build) {
-            diagnostic::print_text(std::cerr, shared_ram_build_diagnostics);
-        }
-        assert(shared_ram_build && !shared_ram_build_diagnostics.has_error());
-        app::Simulation shared_ram_simulation {
-            std::move(*shared_ram_build),
-            shared_ram_object_config.run.max_deltas,
-            engine
-        };
-        const auto read_after_first_write
-            = shared_ram_simulation.find_signal(
-                "artifact_shared_ram.read_after_first_write");
-        const auto read_before_second_write
-            = shared_ram_simulation.find_signal(
-                "artifact_shared_ram.read_before_second_write");
-        const auto read_after_second_write
-            = shared_ram_simulation.find_signal(
-                "artifact_shared_ram.read_after_second_write");
-        const auto observed_first
-            = shared_ram_simulation.find_signal(
-                "artifact_shared_ram.observed_first");
-        const auto observed_second
-            = shared_ram_simulation.find_signal(
-                "artifact_shared_ram.observed_second");
-        const auto observed_disjoint_first
-            = shared_ram_simulation.find_signal(
-                "artifact_shared_ram.observed_disjoint_first");
-        const auto observed_disjoint_second
-            = shared_ram_simulation.find_signal(
-                "artifact_shared_ram.observed_disjoint_second");
-        assert(read_after_first_write
-            && read_before_second_write && read_after_second_write
-            && observed_first && observed_second
-            && observed_disjoint_first && observed_disjoint_second);
-        const auto result = shared_ram_simulation.run();
-        assert(result.status == runtime::RunStatus::completed);
-        assert(shared_ram_simulation.read_signal(*read_after_first_write)
-            .to_msb_string() == "10101010");
-        assert(shared_ram_simulation.read_signal(*read_before_second_write)
-            .to_msb_string() == "10101010");
-        assert(shared_ram_simulation.read_signal(*read_after_second_write)
-            .to_msb_string() == "01010101");
-        assert(shared_ram_simulation.read_signal(*observed_first)
-            .to_msb_string() == "10101010");
-        assert(shared_ram_simulation.read_signal(*observed_second)
-            .to_msb_string() == "01010101");
-        assert(shared_ram_simulation.read_signal(*observed_disjoint_first)
-            .to_msb_string() == "00111100");
-        assert(shared_ram_simulation.read_signal(*observed_disjoint_second)
-            .to_msb_string() == "00111100");
     }
+    // An architecture is analyzed with its entity, in the compile or its
+    // environment (IEEE 1076-2019 13.5; owner 11-23): one compiled alone as
+    // an object is refused at compile.
+    assert(compile_vhdl_object(shared_ram_architecture_source_text,
+               shared_ram_architecture_object_text, true)
+        != 0);
+    assert(error.str().find("FSIM-FE-VHORDER-001") != std::string::npos);
 
     auto package_metadata = *vhdl_metadata;
     package_metadata.units = { vhdl_metadata->units[0] };

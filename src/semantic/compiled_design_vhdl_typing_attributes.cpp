@@ -127,7 +127,7 @@ bool defined_in(const Row& row, std::uint16_t year)
     if (cls != TypeClass::record) {
         return false;
     }
-    const auto view = types.regions().design().find_type(type.declared);
+    const auto view = types.design().find_type(type.declared);
     if (!view || view->vhdl == nullptr) {
         throw std::logic_error { "VHDL typing: record type without a definition" };
     }
@@ -290,10 +290,14 @@ std::optional<AttributeProfile> value_profile(const Types& types,
         return profile;
     }
     case PredefinedAttribute::reflect:
-        // T'REFLECT / O'REFLECT (2019): the core types the mirror.
+        // T'REFLECT is STD.REFLECTION.SUBTYPE_MIRROR, O'REFLECT
+        // STD.REFLECTION.VALUE_MIRROR (2019 16.2.2): access types of the
+        // compiler-served package.
         if (cls == TypeClass::none)
             return std::nullopt;
-        return make(attribute, Type { });
+        return make(attribute,
+            Types::served(is_type ? support::VhdlReflectionMember::subtype_mirror
+                                  : support::VhdlReflectionMember::value_mirror));
     default:
         return std::nullopt;
     }

@@ -115,7 +115,6 @@ application_detail::load_object_workspace(
   // package set (the newest standard's); objects of different families are
   // refused here.
   std::optional<application_detail::VhdlMixedEnvironmentPlan> mixed_plan;
-  std::set<std::string> mixed_contexts;
   if (objects.size() > 1U) {
     std::vector<application_detail::VhdlObjectEnvironment> environments;
     bool metadata_complete { true };
@@ -468,18 +467,10 @@ application_detail::load_object_workspace(
         }
       }
       if (mixed_plan) {
-        // Every object carries its compiler libraries, less the packages
-        // another object's copy supplies.
+        // Every object carries its own edition's compiler libraries; the
+        // link keeps one copy per edition (owner 11-23).
         selected_libraries.insert(selected_libraries.end(),
             dependency_libraries.begin(), dependency_libraries.end());
-        for (const auto& dependency : metadata->vhdl_package_dependencies) {
-          const auto key = support::ascii_lower(dependency.package);
-          const auto winner = mixed_plan->winner.find(key);
-          if (winner != mixed_plan->winner.end()
-              && winner->second != object_index) {
-            omitted_packages.push_back(key);
-          }
-        }
       } else {
       first_vhdl_dependency_environment
           = vhdl_dependency_identity.empty();
@@ -550,34 +541,6 @@ application_detail::load_object_workspace(
           "cannot project .fsimobj primary library HIR: "
               + selected_bundle.error);
       return std::nullopt;
-    }
-    if (mixed_plan) {
-      // A compiler context names no dependency: the first object to carry
-      // one supplies it.
-      for (const auto& unit : selected_bundle.design->vhdl_units()) {
-        if (unit.kind != semantic::vhdl::UnitKind::context
-            || unit.standard_package_revision.empty()) {
-          continue;
-        }
-        const auto key = support::ascii_lower(unit.library + "." + unit.name);
-        if (!mixed_contexts.insert(key).second) {
-          omitted_packages.push_back(key);
-        }
-      }
-      if (!omitted_packages.empty()) {
-        auto reduced = semantic::extract_compiled_without_vhdl_packages(
-            *selected_bundle.design, omitted_packages);
-        if (!reduced.ok()) {
-          diagnostics.error(
-              "FSIM-ART-0005",
-              "cannot project .fsimobj compiler dependency HIR: "
-                  + reduced.error);
-          return std::nullopt;
-        }
-        selected_bundle = std::move(reduced);
-        semantic::unstamp_vhdl_units_anchored_to(
-            *selected_bundle.design, omitted_packages);
-      }
     }
     const auto [bundle, inserted] = compiled_bundle_indexes.try_emplace(
         metadata->compiled_hir_checksum, compiled_bundles.size());

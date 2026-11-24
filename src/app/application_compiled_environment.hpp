@@ -82,6 +82,14 @@ compiled_source_unit_identities(CompilationWorkspace&,
     CompilationWorkspace&, const semantic::CompiledDesign&,
     diagnostic::Engine&);
 
+// The units of `local` in the named (mapped) libraries that no design of
+// `mapped` supplies: the compile's own units written into a mapped library,
+// kept when the library's other local records give way to the mapped ones.
+[[nodiscard]] std::vector<semantic::UnitId> local_units_not_supplied(
+    const semantic::CompiledDesign& local,
+    std::span<const std::string> libraries,
+    std::span<const semantic::CompiledDesign> mapped);
+
 [[nodiscard]] bool identify_compiled_source_units(
     CompilationWorkspace&, std::span<const CompiledSourceUnitIdentity>,
     diagnostic::Engine&);

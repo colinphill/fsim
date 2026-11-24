@@ -317,9 +317,9 @@ end architecture;
         "vhdl:work.nested_enumeration_mismatch(rtl)");
     assert(
         !nominal_rejected.ok()
-        && has_diagnostic(nominal_rejected, "FSIM-ELAB-VHENUM-002"));
+        && has_diagnostic(nominal_rejected, "FSIM-VHDL-TYPE-001"));
 
-    const auto invalid = fsim::frontend::parse_text(
+    const auto indefinite = fsim::frontend::parse_text(
         "vhdl_invalid_recursive_composite.vhd",
         R"(
 entity Invalid_Recursive_Composite is
@@ -330,31 +330,69 @@ architecture rtl of invalid_recursive_composite is
   type Indefinite_Record_T is record
     Data : Open_Array_T;
   end record;
+  signal Indefinite_Value : Indefinite_Record_T;
+begin
+end architecture;
+)",
+        fsim::frontend::Language::Vhdl2008);
+    assert(indefinite.ok());
+    const auto rejected_indefinite = compile_and_elaborate(
+        indefinite.design,
+        "vhdl:work.invalid_recursive_composite(rtl)");
+    assert(
+        !rejected_indefinite.ok()
+        && has_diagnostic(rejected_indefinite, "FSIM-ELAB-VHRECORD-001"));
+
+    // A record element naming a type declared later is not visible
+    // (IEEE 1076-2019 12.3, 12.4): analysis rejects it as an unknown name.
+    const auto cyclic = fsim::frontend::parse_text(
+        "vhdl_invalid_recursive_composite_cycle.vhd",
+        R"(
+entity Invalid_Recursive_Composite_Cycle is
+end entity;
+
+architecture rtl of invalid_recursive_composite_cycle is
   type First_T is record
     Next_Value : Second_T;
   end record;
   type Second_T is record
     Prior_Value : First_T;
   end record;
+  signal Cyclic_Value : First_T;
+begin
+end architecture;
+)",
+        fsim::frontend::Language::Vhdl2008);
+    assert(cyclic.ok());
+    const auto rejected_cycle = compile_and_elaborate(
+        cyclic.design,
+        "vhdl:work.invalid_recursive_composite_cycle(rtl)");
+    assert(
+        !rejected_cycle.ok()
+        && has_diagnostic(rejected_cycle, "FSIM-VHDL-NAME-001"));
+
+    const auto unknown = fsim::frontend::parse_text(
+        "vhdl_invalid_recursive_composite_unknown.vhd",
+        R"(
+entity Invalid_Recursive_Composite_Unknown is
+end entity;
+
+architecture rtl of invalid_recursive_composite_unknown is
   type Unknown_Record_T is record
     Missing_Value : Missing_T;
   end record;
-  signal Indefinite_Value : Indefinite_Record_T;
-  signal Cyclic_Value : First_T;
   signal Unknown_Value : Unknown_Record_T;
 begin
 end architecture;
 )",
         fsim::frontend::Language::Vhdl2008);
-    assert(invalid.ok());
-    const auto rejected = compile_and_elaborate(
-        invalid.design,
-        "vhdl:work.invalid_recursive_composite(rtl)");
+    assert(unknown.ok());
+    const auto rejected_unknown = compile_and_elaborate(
+        unknown.design,
+        "vhdl:work.invalid_recursive_composite_unknown(rtl)");
     assert(
-        !rejected.ok()
-        && has_diagnostic(rejected, "FSIM-ELAB-VHRECORD-001")
-        && has_diagnostic(rejected, "FSIM-ELAB-VHTYPE-001")
-        && has_diagnostic(rejected, "FSIM-ELAB-VHTYPE-002"));
+        !rejected_unknown.ok()
+        && has_diagnostic(rejected_unknown, "FSIM-VHDL-NAME-001"));
 }
 
 void test_vhdl_access_type_storage()
@@ -545,7 +583,7 @@ end architecture;
     assert(
         !rejected_cycle.ok()
         && has_diagnostic(
-            rejected_cycle, "FSIM-ELAB-VHACCESS-001"));
+            rejected_cycle, "FSIM-VHDL-NAME-001"));
 
     const auto protected_designated = fsim::frontend::parse_text(
         "invalid_protected_access.vhd",
@@ -596,7 +634,7 @@ end architecture;
     assert(
         !rejected_nominal.ok()
         && has_diagnostic(
-            rejected_nominal, "FSIM-ELAB-VHACCESS-020"));
+            rejected_nominal, "FSIM-VHDL-TYPE-001"));
 
     const auto scalar_nominal_mismatch = fsim::frontend::parse_text(
         "invalid_access_standard_scalar_mismatch.vhd",
@@ -623,7 +661,7 @@ end architecture;
     assert(
         !rejected_scalar_nominal.ok()
         && has_diagnostic(
-            rejected_scalar_nominal, "FSIM-ELAB-VHACCESS-010"));
+            rejected_scalar_nominal, "FSIM-VHDL-TYPE-001"));
 
     const auto package_access_positive = fsim::frontend::parse_text(
         "package_owned_standard_access.vhd",
@@ -690,7 +728,7 @@ end architecture rtl;
         !rejected_package_access_shadow.ok()
         && has_diagnostic(
             rejected_package_access_shadow,
-            "FSIM-ELAB-VHACCESS-010"));
+            "FSIM-VHDL-TYPE-001"));
 
     const auto escaping = fsim::frontend::parse_text(
         "invalid_access_escape.vhd",
@@ -1481,7 +1519,7 @@ begin
     Added <= Local + Offset;
     Scaled <= Local * 2;
     Called <= Scale_Value(Local, 2);
-    Converted <= Distance(7);
+    Converted <= 7 um;
     Ratio <= Local / 1 mm;
     Less <= Local < 3 mm;
     wait;
@@ -1572,7 +1610,7 @@ architecture rtl of physical_leaf is
   end units Distance;
   signal Result : Distance;
 begin
-  Result <= Distance(Scale);
+  Result <= Scale * tick;
 end architecture;
 
 entity Physical_Hierarchy is
@@ -1650,7 +1688,7 @@ end architecture;
         !unknown_unit_result.ok()
         && has_diagnostic(
             unknown_unit_result,
-            "FSIM-ELAB-VHPHYSICAL-006"));
+            "FSIM-VHDL-NAME-001"));
 
     const auto cross_nominal = fsim::frontend::parse_text(
         "vhdl_physical_cross_nominal.vhd",
@@ -1679,7 +1717,36 @@ end architecture;
         !cross_nominal_result.ok()
         && has_diagnostic(
             cross_nominal_result,
-            "FSIM-ELAB-VHPHYSICAL-009"));
+            "FSIM-VHDL-NAME-004"));
+
+    const auto cross_nominal_units = fsim::frontend::parse_text(
+        "vhdl_physical_cross_nominal_units.vhd",
+        R"(
+entity Physical_Cross_Nominal is
+end entity;
+architecture rtl of physical_cross_nominal is
+  type First_Distance is range 0 to 10 units
+    first_tick;
+  end units First_Distance;
+  type Second_Distance is range 0 to 10 units
+    second_tick;
+  end units Second_Distance;
+  signal Source : First_Distance;
+  signal Target : Second_Distance;
+begin
+  Target <= Source;
+end architecture;
+)",
+        fsim::frontend::Language::Vhdl2008);
+    assert(cross_nominal_units.ok());
+    const auto cross_nominal_units_result = compile_and_elaborate(
+        cross_nominal_units.design,
+        "vhdl:work.physical_cross_nominal(rtl)");
+    assert(
+        !cross_nominal_units_result.ok()
+        && has_diagnostic(
+            cross_nominal_units_result,
+            "FSIM-VHDL-TYPE-001"));
 
     const auto invalid_scale = fsim::frontend::parse_text(
         "vhdl_physical_invalid_scale.vhd",
@@ -1847,10 +1914,10 @@ void test_vhdl_revision_expression_elaboration()
     const auto rejected = compile_and_elaborate(
         ambiguous.design, "vhdl:work.revision_ambiguity(rtl)");
     // The bit-string literal's type is ambiguous between the overloads'
-    // formals (IEEE 1076-2019 12.5), reported before overload resolution.
+    // formals (IEEE 1076-2019 12.5), reported by the analysis.
     assert(
         !rejected.ok()
-        && has_diagnostic(rejected, "FSIM-ELAB-VHENUM-004"));
+        && has_diagnostic(rejected, "FSIM-VHDL-TYPE-002"));
 
     const auto legacy_numeric = [&](const std::string_view package,
                                     const std::string_view entity,

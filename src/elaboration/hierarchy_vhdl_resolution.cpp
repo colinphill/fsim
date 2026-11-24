@@ -1298,6 +1298,58 @@ bool HierarchyBuilder::lower_compiled_vhdl_binding_formal_conversions(
     return true;
 }
 
+bool HierarchyBuilder::install_compiled_vhdl_port_check(Lowerer& lowerer,
+    const semantic::SpecializedHirUnit& actual_specialization,
+    const semantic::ExpressionId actual_expression, const SignalId actual,
+    const frontend::IntegerRange& range, const std::string& path,
+    const std::optional<semantic::vhdl::SubtypeIndication>& context,
+    const semantic::vhdl::Unit& owner)
+{
+    if (actual >= design_.signals_.size() || actual >= design_.signal_info_.size()) {
+        return false;
+    }
+    const auto key = std::tuple { actual, range.left, range.right, range.descending };
+    if (vhdl_port_check_of_.contains(key)) {
+        return true;
+    }
+    const auto id = static_cast<SignalId>(design_.signals_.size());
+    const auto& actual_info = design_.signal_info_[actual];
+    SignalInfo info;
+    info.id = id;
+    info.name = path + ".$check";
+    info.origin = support::GeneratedObjectOrigin::actual_adapter;
+    info.width = actual_info.width;
+    info.type_name = actual_info.type_name;
+    info.source_domain = actual_info.source_domain;
+    info.is_signed = actual_info.is_signed;
+    info.nominal_type = actual_info.nominal_type;
+    info.builtin_nominal = actual_info.builtin_nominal;
+    info.hir_type = actual_info.hir_type;
+    info.enumeration_literals = actual_info.enumeration_literals;
+    // The range the conversion checks.
+    if (actual_info.source_domain != frontend::ValueDomain::Integer) {
+        info.enumeration_range
+            = frontend::EnumerationRange { range.left, range.right, range.descending };
+    }
+    if (actual_info.source_domain != frontend::ValueDomain::Logic9) {
+        info.integer_range = range;
+    }
+    const auto& source = design_.signals_[actual];
+    runtime::simir::Signal signal { info.name, source.initial_value,
+        ResolutionKind::none, source.value_kind, std::nullopt,
+        { StrengthRank::pull, StrengthRank::pull } };
+    signal.vhdl_scalar_width = source.vhdl_scalar_width;
+    design_.signal_info_.push_back(std::move(info));
+    design_.signals_.push_back(std::move(signal));
+    vhdl_port_check_signals_.insert(id);
+    if (!lower_compiled_vhdl_input_conversion(lowerer, actual_specialization,
+            actual_expression, id, path, context, owner)) {
+        return false;
+    }
+    vhdl_port_check_of_.emplace(key, id);
+    return true;
+}
+
 bool HierarchyBuilder::lower_compiled_vhdl_input_conversion(
     Lowerer& lowerer,
     const semantic::SpecializedHirUnit& specialization,
@@ -1312,8 +1364,11 @@ bool HierarchyBuilder::lower_compiled_vhdl_input_conversion(
     // takes the actual's effective value through this program whatever the
     // actual; its own drivers resolve to its driving value, one source of
     // the actual (IEEE 1076-2019 14.7.3.2, 14.7.3.3).
+    // A port check signal takes its actual's value through an identity
+    // program that checks the boundary's range.
     if ((!vhdl_conversion_actual(specialization, actual)
-            && !vhdl_function_resolvers_.contains(destination))
+            && !vhdl_function_resolvers_.contains(destination)
+            && !vhdl_port_check_signals_.contains(destination))
         || destination >= design_.signals_.size()
         || design_.signals_[destination].vhdl_resolver) {
         return false;

@@ -22,7 +22,7 @@ SV17-C05-GAP	clause	11	B165-C05	fsim.semantic	fsim.semantic	fsim.application.cla
 SV17-C06-GAP	clause	6,7,21	B165-C06	fsim.frontend	fsim.frontend	fsim.application.sv_containers	governed-17	fsim.application.typed_boundaries+fsim.application.artifact_phases	as6g-delta1000-vcd64-time7200
 SV17-C07-GAP	clause	8,13,17,24,25	B165-C07	fsim.semantic	fsim.semantic	fsim.application.classes	governed-17	fsim.application.typed_boundaries+fsim.application.artifact_phases	as6g-delta1000-vcd64-time7200
 SV17-C08-GAP	clause	18	B165-C08	fsim.frontend	fsim.frontend	fsim.application.expressions	governed-17	fsim.application.typed_boundaries+fsim.application.artifact_phases	as6g-delta1000-vcd64-time7200
-SV17-C09-GAP	clause	23,24,25,26,27,33	B165-C09	fsim.semantic	fsim.semantic	fsim.application.classes	governed-17	fsim.application.typed_boundaries+fsim.application.artifact_phases	as6g-delta1000-vcd64-time7200
+SV17-C09-GAP	clause	23,24,25,26,27,33	B165-C09	fsim.semantic	fsim.semantic	fsim.application.classes_artifacts	governed-17	fsim.application.typed_boundaries+fsim.application.artifact_phases	as6g-delta1000-vcd64-time7200
 SV17-C10-GAP	clause	4,9,10,12,15	B165-C10	fsim.semantic	fsim.semantic	fsim.application.classes	governed-17	fsim.application.typed_boundaries+fsim.application.artifact_phases	as6g-delta1000-vcd64-time7200
 SV17-C11-GAP	clause	4,14,24,30,31	B165-C11	fsim.semantic	fsim.semantic	fsim.application.classes	governed-17	fsim.application.typed_boundaries+fsim.application.artifact_phases	as6g-delta1000-vcd64-time7200
 SV17-C12-GAP	clause	16,17,19	B165-C12	fsim.frontend	fsim.frontend	fsim.application.assertions	governed-17	fsim.application.typed_boundaries+fsim.application.artifact_phases	as6g-delta1000-vcd64-time7200

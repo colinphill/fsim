@@ -179,50 +179,6 @@ std::optional<std::string> read_bytes(const fs::path& path)
         std::istreambuf_iterator<char> { } };
 }
 
-// The source of the generic template of a package instance the build's own
-// parse expands (IEEE 1076-2019 4.9: fixed_pkg and float_pkg instantiate
-// fixed_generic_pkg and float_generic_pkg): the build's own copy under
-// <output>/src/ieee, which the same build compiles as the template package.
-// The copy is named relative to the output directory, as the objects name
-// every source.
-class BuildTemplateProvider final : public fsim::frontend::VhdlTemplateProvider {
-public:
-    BuildTemplateProvider(fs::path output, const VhdlStandard standard)
-        : output_(std::move(output))
-        , standard_(standard)
-    {
-    }
-
-    std::optional<fsim::frontend::VhdlTemplateSource> package_source(
-        const std::string_view library, const std::string_view package,
-        const VhdlStandard standard) const override
-    {
-        if (library != "ieee" || standard != standard_) {
-            return std::nullopt;
-        }
-        const auto relative = fs::path { "src" } / "ieee"
-            / (std::string { package } + ".vhdl");
-        const auto path = output_ / relative;
-        const auto bytes = read_bytes(path);
-        if (!bytes) {
-            return std::nullopt;
-        }
-        // The build copy by the path the library's compile reads it from (a
-        // source of the IEEE set), so the instance's dependency and the
-        // template package's source are one file record.
-        return fsim::frontend::VhdlTemplateSource {
-            .source_name = fsim::support::path_to_utf8(path),
-            .content_digest = fsim::support::Sha256::hex(
-                fsim::support::Sha256::digest(*bytes)),
-            .text = *bytes,
-        };
-    }
-
-private:
-    fs::path output_;
-    VhdlStandard standard_;
-};
-
 // The UVM mode (see the file comment).
 int build_uvm(const std::string_view release_text,
     const std::string& root_text, const std::string& output_text)
@@ -506,13 +462,10 @@ int main(const int argc, const char* const* const argv)
     if (!compile_library("std", std_sources(standard))) {
         return fail("compiling the library STD failed");
     }
-    // The instances fixed_pkg and float_pkg expand their generic templates
-    // from the build's own copies (copied before the parse starts).
-    fsim::frontend::set_vhdl_template_provider(
-        std::make_shared<const BuildTemplateProvider>(output, standard));
-    const bool ieee_compiled = compile_library("ieee", ieee_sources(standard));
-    fsim::frontend::set_vhdl_template_provider(nullptr);
-    if (!ieee_compiled) {
+    // fixed_pkg and float_pkg are design-unit instances of the generic
+    // packages compiled before them in this library (IEEE 1076-2019 4.9,
+    // 13.5): ordinary sources, in dependency order (ieee_sources).
+    if (!compile_library("ieee", ieee_sources(standard))) {
         return fail("compiling the library IEEE failed");
     }
 

@@ -32,6 +32,7 @@
 #include "fsim/diagnostic/diagnostic.hpp"
 #include "fsim/semantic/vhdl_hir.hpp"
 #include "fsim/support/symbol.hpp"
+#include "fsim/support/vhdl_reflection_declarations.hpp"
 #include "fsim/support/vhdl_standard_declaration.hpp"
 
 #include <cstdint>
@@ -69,9 +70,12 @@ enum class TypeClass : std::uint8_t {
 /// StandardDeclaration enumerators (never by the catalog's spellings).
 class Types {
 public:
-    explicit Types(const Regions& regions);
+    /// `target`: the edition whose copies of the compiler-served packages
+    /// the types of the other editions' copies are canonicalized to (every
+    /// edition mixes, owner 11-23); empty for none.
+    explicit Types(const CompiledDesign& design, std::string target = { });
 
-    [[nodiscard]] const Regions& regions() const noexcept { return regions_; }
+    [[nodiscard]] const CompiledDesign& design() const noexcept { return design_; }
 
     /// The class of `type`; none for an invalid type.
     [[nodiscard]] TypeClass class_of(const Type& type) const;
@@ -106,8 +110,22 @@ public:
     /// The base type of the record element named `element` (its symbol);
     /// none when the record has no such element.
     [[nodiscard]] Type record_element(const Type& record, support::SymbolId element) const;
+    /// Whether `record` is a record type with no element named `element`
+    /// (its symbol): false for any other type, or when it has one (whose
+    /// type may still be unknown here).
+    [[nodiscard]] bool lacks_record_element(const Type& record, support::SymbolId element) const;
     /// The designated base type of an access or file type.
     [[nodiscard]] Type designated(const Type& type) const;
+    /// The interface type declaration (6.5.3) an unclassified or private
+    /// generic type `type` is (5.8.2: its implicit operations are "=" and
+    /// "/="), else nullptr. Such a type is the model type the generic type
+    /// declares; it has no type definition (class none). A classified
+    /// generic type (5.8.3-5.8.10) has no type here yet (BD2 E3 H5 scope).
+    [[nodiscard]] const vhdl::Declaration* interface_declaration(const Type& type) const;
+    /// The index/element, designated or element parts of an array, access
+    /// or file interface type (6.5.3, 5.8.8-5.8.10); null for any other.
+    [[nodiscard]] const std::vector<vhdl::SubtypeIndication>* interface_parts(
+        const Type& type) const;
     /// Whether enumeration type `type` has the literal whose designator
     /// symbol is `literal` (an identifier, or a character literal with its
     /// quotes, e.g. the symbol of `'X'`; 5.2.2.1). STANDARD CHARACTER has
@@ -152,24 +170,81 @@ public:
         result.declared = type;
         return result;
     }
+    /// The base type a STD.REFLECTION type mark denotes (2019 16.12;
+    /// subtypes and the alias followed); none for a literal.
+    [[nodiscard]] static Type served(const support::VhdlReflectionMember member) noexcept
+    {
+        Type result;
+        const auto base = support::vhdl_reflection_base_type(member);
+        if (base != support::VhdlReflectionMember::none) {
+            result.kind = Type::Kind::served;
+            result.served = base;
+        }
+        return result;
+    }
+    /// The type of a STD.REFLECTION method's formal or result (16.12).
+    [[nodiscard]] Type of_served_mark(const support::VhdlReflectionTypeMark& mark) const
+    {
+        return mark.served != support::VhdlReflectionMember::none ? served(mark.served)
+                                                                   : of_standard(mark.standard);
+    }
 
     /// The type as a diagnostic names it (its declared name, e.g. INTEGER,
     /// STD_ULOGIC_VECTOR, universal_integer).
     [[nodiscard]] std::string describe(const Type& type) const;
 
 private:
-    const Regions& regions_;
+    const CompiledDesign& design_;
+    std::string target_;
 };
+
+/// The operations of declared type `type` that the implicitly declared
+/// operations of a formal generic type whose actual it is denote (5.8.2-
+/// 5.8.7, 6.5.3; project ruling: the operation of a generic type is the
+/// actual's): each explicit function declared immediately within the
+/// type's region with a predefined operation's designator and profile
+/// (operands of the type; result the type, BOOLEAN or STRING: a homograph
+/// that hides the predefined operation, 12.3), the first in declaration
+/// order, by PredefinedOperation. Empty for any other type.
+[[nodiscard]] std::unordered_map<std::uint8_t, DeclarationId> type_operations(
+    const Types& types, const Type& type);
+
+/// The subtype indication denoting `type` (its type mark, 6.3): a STANDARD
+/// row or the declaration of a declared or interface type; empty for a
+/// universal or absent type.
+[[nodiscard]] std::optional<vhdl::SubtypeIndication> subtype_of(
+    const CompiledDesign& design, const Types& types, const Type& type);
+
+/// The type each anonymous part (interface_type_part, 6.5.3) of the formal
+/// generic type `formal` denotes when `actual` is its actual type
+/// (6.5.7.2): the corresponding index, element or designated type of the
+/// actual, in preorder of the parts.
+struct InterfacePartActual {
+    DeclarationId part;
+    Type type;
+};
+[[nodiscard]] std::vector<InterfacePartActual> interface_part_actuals(
+    const CompiledDesign& design, const Types& types, const vhdl::Declaration& formal,
+    const Type& actual);
 
 /// One subprogram profile (4.2.2, 4.5.2): of an explicit subprogram or
 /// enumeration literal (a parameterless function, 5.2.2.1), of a STANDARD
 /// function row, or of an operation a type declaration implicitly declares.
 struct Profile {
-    enum class Source : std::uint8_t { declaration, standard, implicit };
+    /// served: a method of a protected type, or a TYPE_CLASS literal, of
+    /// the compiler-served STD.REFLECTION (2019 16.12), which have no
+    /// declaration.
+    enum class Source : std::uint8_t { declaration, standard, implicit, served };
     Source source { Source::declaration };
     /// declaration: the subprogram or enumeration literal; implicit: the
-    /// type declaration that declares the operation.
+    /// type declaration that declares the operation (invalid for a type of
+    /// STD.REFLECTION, `served`).
     DeclarationId declaration;
+    /// served: the protected type of the method, or the literal; implicit
+    /// of a STD.REFLECTION type: that type.
+    support::VhdlReflectionMember served { support::VhdlReflectionMember::none };
+    /// served method: its row of support::vhdl_reflection_methods.
+    std::optional<std::uint16_t> served_method;
     /// standard: the function row.
     support::StandardDeclaration standard { support::StandardDeclaration::none };
     /// implicit: the operation.
@@ -206,10 +281,21 @@ public:
     /// and the file operations, each with its operation identity.
     [[nodiscard]] std::vector<Profile> implicit(const vhdl::Declaration& type_declaration,
         support::SymbolId designator, std::uint16_t year) const;
+    /// The operations designated `designator` the STD.REFLECTION type
+    /// `type` implicitly declares (2019 16.12, by its class as above).
+    [[nodiscard]] std::vector<Profile> implicit_served(support::VhdlReflectionMember type,
+        support::SymbolId designator, std::uint16_t year) const;
+    /// The methods designated `designator` of the STD.REFLECTION protected
+    /// type `owner` (16.12, 5.6.2), each with its formals and result.
+    [[nodiscard]] std::vector<Profile> served_methods(support::VhdlReflectionMember owner,
+        support::SymbolId designator) const;
 
     [[nodiscard]] const Types& types() const noexcept { return types_; }
 
 private:
+    [[nodiscard]] std::vector<Profile> implicit_of(const Type& type, DeclarationId owner,
+        support::SymbolId designator, std::uint16_t year) const;
+
     const Types& types_;
 };
 
@@ -287,5 +373,12 @@ struct AttributeProfile {
 [[nodiscard]] bool type_vhdl_expressions(CompiledDesign& design,
     const Regions& regions, const Lookup& lookup, std::span<const UnitId> units,
     diagnostic::Engine& diagnostics);
+
+/// The same for the records of `unit` declared within the region `region`
+/// and the regions it encloses only: an uninstantiated package declared
+/// earlier in the unit that instantiates it (4.9, 13.5: the template is
+/// complete at its end), typed before its copy is made.
+[[nodiscard]] bool type_vhdl_region(CompiledDesign& design, const Regions& regions,
+    const Lookup& lookup, UnitId unit, ScopeId region, diagnostic::Engine& diagnostics);
 
 } // namespace fsim::semantic::vhdl_names

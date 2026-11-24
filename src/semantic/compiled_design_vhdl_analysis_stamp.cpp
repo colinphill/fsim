@@ -2,7 +2,6 @@
 #include "fsim/semantic/compiled_design_vhdl_analysis_stamp.hpp"
 
 #include "fsim/semantic/compiled_design_resolver.hpp"
-#include "fsim/semantic/compiled_design_vhdl_resolution.hpp"
 #include "fsim/support/design_library.hpp"
 #include "fsim/support/payload_checksum.hpp"
 #include "fsim/support/vhdl_identifier.hpp"
@@ -192,6 +191,28 @@ void ensure_lookup_indexes(CompiledDesign& design)
     return support::payload_checksum(state);
 }
 
+// The scopes of `unit` in preorder from its own scope, children in table
+// order (AnchorSpace::scopes ordinals).
+[[nodiscard]] std::vector<ScopeId> unit_scope_order(
+    const CompiledDesign& design, const vhdl::Unit& unit)
+{
+    std::vector<ScopeId> order;
+    if (!unit.scope.valid()) {
+        return order;
+    }
+    std::vector<ScopeId> pending { unit.scope };
+    while (!pending.empty()) {
+        const auto scope = pending.back();
+        pending.pop_back();
+        order.push_back(scope);
+        const auto children = design.scope_children(scope);
+        for (auto child = children.rbegin(); child != children.rend(); ++child) {
+            pending.push_back(*child);
+        }
+    }
+    return order;
+}
+
 // Where a stored reference points, as the stamp records it.
 struct Target {
     enum class Kind : std::uint8_t { same_unit, anchored, recomputed };
@@ -199,8 +220,6 @@ struct Target {
     const vhdl::Unit* unit { };
     AnchorSpace space { AnchorSpace::declarations };
     std::uint32_t ordinal { };
-    /// recomputed: the target is a member of a compiler-projected package.
-    bool projected { };
 };
 
 class AnchorTargets final {
@@ -230,6 +249,24 @@ public:
     {
         const auto view = design_.find_type(id);
         if (!view || view->vhdl == nullptr) {
+            // An unclassified or private interface type (6.5.3, 5.8.2) is
+            // the model type its generic type declaration declares; it has
+            // no type definition to anchor: kept within its own unit, and
+            // anchored elsewhere (a package body's expressions of its
+            // package's generic type) by that generic type declaration.
+            for (const auto declaration : design_.vhdl_declarations_of_type(id)) {
+                const auto generic = design_.find_declaration(declaration);
+                if (generic && generic->vhdl != nullptr
+                    && vhdl::is_interface_type(generic->vhdl->form)) {
+                    const auto unit = scope_unit(design_, generic->vhdl->scope);
+                    if (unit.valid() && unit == owner) {
+                        return { };
+                    }
+                    return this->declaration(declaration, owner);
+                }
+            }
+        }
+        if (!view || view->vhdl == nullptr) {
             throw std::logic_error {
                 "VHDL analysis stamp: a resolved reference names type "
                 + std::to_string(id.value()) + ", which the design lacks"
@@ -246,6 +283,37 @@ public:
         const auto position
             = static_cast<std::uint32_t>(view->vhdl - types.data());
         return classify(unit, owner, AnchorSpace::types, position);
+    }
+
+    /// A region of another unit (Declaration::nested_scope).
+    [[nodiscard]] Target scope(const ScopeId id, const UnitId owner) const
+    {
+        const auto* const record = design_.find_scope(id);
+        if (record == nullptr) {
+            throw std::logic_error {
+                "VHDL analysis stamp: a stored region names scope "
+                + std::to_string(id.value()) + ", which the design lacks"
+            };
+        }
+        const auto unit = record->unit;
+        if (unit.valid() && unit == owner) {
+            return { };
+        }
+        const auto* const target = vhdl_unit(design_, unit);
+        if (target == nullptr
+            || target->standard_package_form == support::VhdlStandardPackageForm::projection) {
+            return { Target::Kind::recomputed };
+        }
+        const auto order = unit_scope_order(design_, *target);
+        const auto found = std::ranges::find(order, id);
+        if (found == order.end()) {
+            throw std::logic_error {
+                "VHDL analysis stamp: a stored region is not a scope of its unit "
+                + describe(*target)
+            };
+        }
+        return { Target::Kind::anchored, target, AnchorSpace::scopes,
+            static_cast<std::uint32_t>(found - order.begin()) };
     }
 
     [[nodiscard]] vhdl::DeclarationAnchor anchor(const Target& target)
@@ -276,9 +344,7 @@ private:
         }
         if (target->standard_package_form
             == support::VhdlStandardPackageForm::projection) {
-            Target result { Target::Kind::recomputed };
-            result.projected = true;
-            return result;
+            return { Target::Kind::recomputed };
         }
         const auto& items = unit_items(design_, *target);
         const auto& positions = space == AnchorSpace::declarations
@@ -305,12 +371,17 @@ struct UnitStamp {
     std::vector<vhdl::DeclarationAnchor> anchors;
     std::vector<vhdl::AnchoredReference> anchored;
     std::vector<vhdl::RecomputedSlot> recomputed;
-    /// Written type marks (slot, absolute item position, part) selecting a
-    /// member of a compiler-projected package: object projection drops the
-    /// selection, so the mark carries that recorded reason (owner 11-20: R2,
-    /// BD2 analyzes those packages' sources).
-    std::vector<std::tuple<AnchoredSlot, std::uint32_t, std::uint32_t>> projected_marks;
 };
+
+// A slot of the unit itself (item 0): the names of its configuration items
+// (vhdl::for_each_component_configuration, part = binding_part).
+[[nodiscard]] constexpr bool unit_slot(const AnchoredSlot slot) noexcept
+{
+    return slot == AnchoredSlot::binding_generic_formal_selected
+        || slot == AnchoredSlot::binding_port_formal_selected
+        || slot == AnchoredSlot::binding_port_conversion_selected
+        || slot == AnchoredSlot::configuration_component_selected;
+}
 
 [[nodiscard]] constexpr bool name_slot(const AnchoredSlot slot) noexcept
 {
@@ -327,7 +398,12 @@ struct UnitStamp {
         || slot == AnchoredSlot::declaration_alias_target_overload
         || slot == AnchoredSlot::statement_procedure_conversion_selected
         || slot == AnchoredSlot::instance_generic_conversion_selected
-        || slot == AnchoredSlot::instance_port_conversion_selected;
+        || slot == AnchoredSlot::instance_port_conversion_selected
+        || slot == AnchoredSlot::declaration_resolution_selected
+        || slot == AnchoredSlot::declaration_resolution_overload
+        || slot == AnchoredSlot::type_resolution_selected
+        || slot == AnchoredSlot::type_resolution_overload
+        || unit_slot(slot);
 }
 
 // The unit items (by ordinal) an anchored slot's item indexes.
@@ -352,9 +428,18 @@ struct UnitStamp {
     case AnchoredSlot::declaration_attribute_designator_selected:
     case AnchoredSlot::declaration_alias_target_selected:
     case AnchoredSlot::declaration_alias_target_overload:
+    case AnchoredSlot::declaration_instance_origin:
+    case AnchoredSlot::declaration_resolution_selected:
+    case AnchoredSlot::declaration_resolution_overload:
+    case AnchoredSlot::declaration_nested_scope:
+    case AnchoredSlot::declaration_declared_type:
+    case AnchoredSlot::declaration_subtype_mark_target:
         return items.declarations;
+    case AnchoredSlot::type_subtype_mark_target:
     case AnchoredSlot::type_subtype_mark_selected:
     case AnchoredSlot::type_index_subtype_selected:
+    case AnchoredSlot::type_resolution_selected:
+    case AnchoredSlot::type_resolution_overload:
         return items.types;
     case AnchoredSlot::expression_resolved_declaration:
     case AnchoredSlot::expression_qualified_mark_selected:
@@ -362,6 +447,11 @@ struct UnitStamp {
     case AnchoredSlot::expression_name_selected:
     case AnchoredSlot::expression_name_overload:
         return items.expressions;
+    case AnchoredSlot::binding_generic_formal_selected:
+    case AnchoredSlot::binding_port_formal_selected:
+    case AnchoredSlot::binding_port_conversion_selected:
+    case AnchoredSlot::configuration_component_selected:
+        break; // the unit itself (unit_slot)
     }
     throw std::logic_error { "VHDL analysis anchors: unknown slot" };
 }
@@ -397,6 +487,21 @@ using NameKey = std::tuple<std::uint8_t, std::uint32_t, std::uint32_t>;
         return { 9U, position, part };
     case AnchoredSlot::instance_port_conversion_selected:
         return { 10U, position, part };
+    case AnchoredSlot::declaration_resolution_selected:
+    case AnchoredSlot::declaration_resolution_overload:
+        return { 11U, position, 0U };
+    case AnchoredSlot::type_resolution_selected:
+        return { 12U, position, part };
+    case AnchoredSlot::type_resolution_overload:
+        return { 12U, position, vhdl::resolution_overload_indication(part) };
+    case AnchoredSlot::binding_generic_formal_selected:
+        return { 13U, position, part };
+    case AnchoredSlot::binding_port_formal_selected:
+        return { 14U, position, part };
+    case AnchoredSlot::binding_port_conversion_selected:
+        return { 15U, position, part };
+    case AnchoredSlot::configuration_component_selected:
+        return { 16U, position, part };
     default:
         return { 4U, position, 0U };
     }
@@ -418,12 +523,6 @@ using NameKey = std::tuple<std::uint8_t, std::uint32_t, std::uint32_t>;
             return;
         }
         if (target.kind == Target::Kind::recomputed) {
-            if (target.projected
-                && (slot == AnchoredSlot::declaration_subtype_mark_selected
-                    || slot == AnchoredSlot::type_subtype_mark_selected)) {
-                stamp.projected_marks.emplace_back(
-                    slot, slot_items(items, slot).at(item), part);
-            }
             // A written type mark into a compiler-served package is not
             // recomputed: the typing of a loaded unit leaves it open.
             if (slot == AnchoredSlot::expression_resolved_declaration
@@ -453,35 +552,50 @@ using NameKey = std::tuple<std::uint8_t, std::uint32_t, std::uint32_t>;
             add(slot, item, targets.declaration(*written->selected, unit.id), part);
         }
     };
+    // The model type of a subtype indication (type_mark.target, 6.3):
+    // anchored as stored; object projection drops a cross-unit TypeId.
+    const auto mark_target = [&](const AnchoredSlot slot, const std::uint32_t item,
+                                 const vhdl::SubtypeIndication& subtype,
+                                 const std::uint32_t part) {
+        if (subtype.type_mark.target.valid()) {
+            add(slot, item, targets.type(subtype.type_mark.target, unit.id), part);
+        }
+    };
     const auto& declarations = design.vhdl_hir.declarations();
     for (std::uint32_t item { }; item < items.declarations.size(); ++item) {
         const auto& declaration = declarations.at(items.declarations[item]);
         using vhdl::AnchoredSlot::declaration_subtype_mark_selected;
+        using vhdl::AnchoredSlot::declaration_subtype_mark_target;
+        const auto both = [&](const vhdl::SubtypeIndication& subtype,
+                              const std::uint32_t part) {
+            mark(declaration_subtype_mark_selected, item, subtype.written_type_mark, part);
+            mark_target(declaration_subtype_mark_target, item, subtype, part);
+        };
         if (declaration.subtype) {
-            mark(declaration_subtype_mark_selected, item,
-                declaration.subtype->written_type_mark, vhdl::subtype_part);
+            both(*declaration.subtype, vhdl::subtype_part);
+            // The parts of an interface type (6.5.3), in preorder.
+            for (std::uint32_t index { };; ++index) {
+                const auto* const part = vhdl::interface_part(*declaration.subtype, index);
+                if (part == nullptr) {
+                    break;
+                }
+                both(*part, vhdl::subtype_component_part + index);
+            }
         }
         if (declaration.callable && declaration.callable->return_type) {
-            mark(declaration_subtype_mark_selected, item,
-                declaration.callable->return_type->written_type_mark,
-                vhdl::return_part);
+            both(*declaration.callable->return_type, vhdl::return_part);
         }
         if (declaration.attribute && declaration.attribute->subtype) {
-            mark(declaration_subtype_mark_selected, item,
-                declaration.attribute->subtype->written_type_mark,
-                vhdl::attribute_part);
+            both(*declaration.attribute->subtype, vhdl::attribute_part);
         }
         if (declaration.alias_signature) {
             const auto& signature = *declaration.alias_signature;
             if (signature.result) {
-                mark(declaration_subtype_mark_selected, item,
-                    signature.result->written_type_mark,
-                    vhdl::alias_result_part);
+                both(*signature.result, vhdl::alias_result_part);
             }
             for (std::uint32_t parameter { };
                 parameter < signature.parameters.size(); ++parameter) {
-                mark(declaration_subtype_mark_selected, item,
-                    signature.parameters[parameter].written_type_mark,
+                both(signature.parameters[parameter],
                     vhdl::alias_parameter_part + parameter);
             }
         }
@@ -490,22 +604,22 @@ using NameKey = std::tuple<std::uint8_t, std::uint32_t, std::uint32_t>;
     for (std::uint32_t item { }; item < items.types.size(); ++item) {
         const auto& type = types.at(items.types[item]);
         using vhdl::AnchoredSlot::type_subtype_mark_selected;
-        mark(type_subtype_mark_selected, item, type.base.written_type_mark,
-            vhdl::base_indication_part);
+        using vhdl::AnchoredSlot::type_subtype_mark_target;
+        const auto both = [&](const vhdl::SubtypeIndication& subtype,
+                              const std::uint32_t part) {
+            mark(type_subtype_mark_selected, item, subtype.written_type_mark, part);
+            mark_target(type_subtype_mark_target, item, subtype, part);
+        };
+        both(type.base, vhdl::base_indication_part);
         if (type.element_subtype) {
-            mark(type_subtype_mark_selected, item,
-                type.element_subtype->written_type_mark,
-                vhdl::element_indication_part);
+            both(*type.element_subtype, vhdl::element_indication_part);
         }
         if (type.designated_subtype) {
-            mark(type_subtype_mark_selected, item,
-                type.designated_subtype->written_type_mark,
-                vhdl::designated_indication_part);
+            both(*type.designated_subtype, vhdl::designated_indication_part);
         }
         for (std::uint32_t element { }; element < type.record_elements.size();
             ++element) {
-            mark(type_subtype_mark_selected, item,
-                type.record_elements[element].subtype.written_type_mark,
+            both(type.record_elements[element].subtype,
                 vhdl::record_element_part + element);
         }
         for (std::uint32_t dimension { };
@@ -623,6 +737,39 @@ using NameKey = std::tuple<std::uint8_t, std::uint32_t, std::uint32_t>;
         conversions(instance.generic_map, AnchoredSlot::instance_generic_conversion_selected);
         conversions(instance.port_map, AnchoredSlot::instance_port_conversion_selected);
     }
+    // The component name and the binding indication's formals of each
+    // configuration item (3.4.3, 7.3.1, 7.3.2.2, 12.3 m, n; 6.5.7.1).
+    vhdl::for_each_component_configuration(unit,
+        [&](const std::uint32_t ordinal, const vhdl::ComponentConfiguration& configuration) {
+            if (ordinal > vhdl::binding_part_limit) {
+                return;
+            }
+            if (configuration.component.analyzed && configuration.component.selected) {
+                add(AnchoredSlot::configuration_component_selected, 0U,
+                    targets.declaration(*configuration.component.selected, unit.id), ordinal);
+            }
+            const auto formals = [&](const std::vector<vhdl::Association>& map,
+                                     const AnchoredSlot slot) {
+                for (std::uint32_t entry { };
+                     entry < map.size() && entry <= vhdl::binding_part_limit; ++entry) {
+                    const auto& formal = map[entry].formal;
+                    if (formal && formal->analyzed && formal->selected) {
+                        add(slot, 0U, targets.declaration(*formal->selected, unit.id),
+                            vhdl::binding_part(ordinal, entry));
+                    }
+                    const auto& conversion = map[entry].conversion;
+                    if (slot == AnchoredSlot::binding_port_formal_selected && conversion
+                        && conversion->analyzed && conversion->selected) {
+                        add(AnchoredSlot::binding_port_conversion_selected, 0U,
+                            targets.declaration(*conversion->selected, unit.id),
+                            vhdl::binding_part(ordinal, entry));
+                    }
+                }
+            };
+            formals(configuration.binding.generic_map,
+                AnchoredSlot::binding_generic_formal_selected);
+            formals(configuration.binding.port_map, AnchoredSlot::binding_port_formal_selected);
+        });
     for (std::uint32_t item { }; item < items.declarations.size(); ++item) {
         const auto& declaration = declarations.at(items.declarations[item]);
         if (declaration.attribute && declaration.attribute->designator
@@ -637,6 +784,66 @@ using NameKey = std::tuple<std::uint8_t, std::uint32_t, std::uint32_t>;
             names(*declaration.alias_target, item,
                 AnchoredSlot::declaration_alias_target_selected,
                 AnchoredSlot::declaration_alias_target_overload);
+        }
+        // A package copy declaration's template declaration (4.9).
+        if (declaration.instance_origin) {
+            add(AnchoredSlot::declaration_instance_origin, item,
+                targets.declaration(*declaration.instance_origin, unit.id));
+        }
+        // A region of another unit the declaration denotes (a formal package
+        // copy: its actual instance's region, 6.5.5).
+        if (declaration.nested_scope) {
+            add(AnchoredSlot::declaration_nested_scope, item,
+                targets.scope(*declaration.nested_scope, unit.id));
+        }
+        // The model type of another unit the declaration declares (6.5.3).
+        if (declaration.declared_type) {
+            add(AnchoredSlot::declaration_declared_type, item,
+                targets.type(*declaration.declared_type, unit.id));
+        }
+        // The resolution function name of the subtype indication (6.3).
+        if (declaration.subtype) {
+            names(declaration.subtype->resolution_function, item,
+                AnchoredSlot::declaration_resolution_selected,
+                AnchoredSlot::declaration_resolution_overload);
+        }
+    }
+    // The resolution function names of a type definition's subtype
+    // indications (array element, designated, record elements; 6.3).
+    for (std::uint32_t item { }; item < items.types.size(); ++item) {
+        const auto& type = types.at(items.types[item]);
+        const auto resolution = [&](const vhdl::SubtypeIndication& subtype,
+                                    const std::uint32_t part) {
+            const auto& name = subtype.resolution_function;
+            if (!name.analyzed) {
+                return;
+            }
+            if (name.selected) {
+                add(AnchoredSlot::type_resolution_selected, item,
+                    targets.declaration(*name.selected, unit.id), part);
+            }
+            if (part > 0xFFFFU || name.overloads.size() > 0x10000U) {
+                throw std::logic_error { "VHDL analysis anchors: a resolution "
+                                         "function overload set past the "
+                                         "anchor part range" };
+            }
+            for (std::uint32_t index { }; index < name.overloads.size(); ++index) {
+                add(AnchoredSlot::type_resolution_overload, item,
+                    targets.declaration(name.overloads[index], unit.id),
+                    vhdl::resolution_overload_part(part, index));
+            }
+        };
+        resolution(type.base, vhdl::base_indication_part);
+        if (type.element_subtype) {
+            resolution(*type.element_subtype, vhdl::element_indication_part);
+        }
+        if (type.designated_subtype) {
+            resolution(*type.designated_subtype, vhdl::designated_indication_part);
+        }
+        for (std::uint32_t element { }; element < type.record_elements.size();
+            ++element) {
+            resolution(type.record_elements[element].subtype,
+                vhdl::record_element_part + element);
         }
     }
     return stamp;
@@ -732,6 +939,15 @@ private:
         }
         return present(declaration.attribute->subtype);
     }
+    if (part >= vhdl::subtype_component_part) {
+        auto* const component = vhdl::interface_part(
+            present(declaration.subtype), part - vhdl::subtype_component_part);
+        if (component == nullptr) {
+            throw std::logic_error { "VHDL analysis anchors: an anchored "
+                                     "interface type part is missing" };
+        }
+        return *component;
+    }
     if (part == vhdl::return_part) {
         if (!declaration.callable) {
             throw std::logic_error { "VHDL analysis anchors: an anchored "
@@ -760,6 +976,9 @@ struct AnchorWrite {
     std::uint32_t position { };
     std::uint32_t target { };
     std::uint32_t part { };
+    /// The target is a declaration (the anchor's space), for a slot that
+    /// may name either space (expression_type_declared).
+    bool declaration_target { };
 };
 
 // Writes an anchored selection or overload into `name`: an overload the
@@ -770,14 +989,19 @@ void rebind_name(vhdl::Name& name, const AnchorWrite& write)
     const auto id = DeclarationId::from_index(write.target);
     if (write.slot == AnchoredSlot::expression_name_selected
         || write.slot == AnchoredSlot::statement_procedure_selected
-        || write.slot == AnchoredSlot::declaration_alias_target_selected) {
+        || write.slot == AnchoredSlot::declaration_alias_target_selected
+        || write.slot == AnchoredSlot::declaration_resolution_selected
+        || write.slot == AnchoredSlot::type_resolution_selected) {
         name.selected = id;
         return;
     }
     if (std::ranges::find(name.overloads, id) != name.overloads.end()) {
         return;
     }
-    const auto position = std::min<std::size_t>(write.part, name.overloads.size());
+    const auto overload = write.slot == AnchoredSlot::type_resolution_overload
+        ? vhdl::resolution_overload_position(write.part)
+        : write.part;
+    const auto position = std::min<std::size_t>(overload, name.overloads.size());
     name.overloads.insert(name.overloads.begin()
             + static_cast<std::ptrdiff_t>(position),
         id);
@@ -828,6 +1052,32 @@ void rebind_name(vhdl::Name& name, const AnchorWrite& write)
         return "generic map conversion.selected";
     case AnchoredSlot::instance_port_conversion_selected:
         return "port map conversion.selected";
+    case AnchoredSlot::declaration_instance_origin:
+        return "instance_origin";
+    case AnchoredSlot::declaration_resolution_selected:
+        return "subtype.resolution_function.selected";
+    case AnchoredSlot::declaration_resolution_overload:
+        return "subtype.resolution_function.overloads";
+    case AnchoredSlot::type_resolution_selected:
+        return "type indication resolution_function.selected";
+    case AnchoredSlot::type_resolution_overload:
+        return "type indication resolution_function.overloads";
+    case AnchoredSlot::declaration_nested_scope:
+        return "nested_scope";
+    case AnchoredSlot::declaration_declared_type:
+        return "declared_type";
+    case AnchoredSlot::declaration_subtype_mark_target:
+        return "subtype.type_mark.target";
+    case AnchoredSlot::type_subtype_mark_target:
+        return "type indication type_mark.target";
+    case AnchoredSlot::binding_generic_formal_selected:
+        return "binding generic map formal.selected";
+    case AnchoredSlot::binding_port_formal_selected:
+        return "binding port map formal.selected";
+    case AnchoredSlot::binding_port_conversion_selected:
+        return "binding port map conversion.selected";
+    case AnchoredSlot::configuration_component_selected:
+        return "component configuration component.selected";
     }
     return "?";
 }
@@ -843,6 +1093,9 @@ void rebind_name(vhdl::Name& name, const AnchorWrite& write)
     case Kind::standard: return "STANDARD." + std::string { support::name(type.standard) };
     case Kind::universal_integer: return "universal_integer";
     case Kind::universal_real: return "universal_real";
+    case Kind::served:
+        return "REFLECTION."
+            + std::string { support::vhdl_reflection_declaration(type.served).designator };
     }
     return "?";
 }
@@ -883,8 +1136,8 @@ void rebind_name(vhdl::Name& name, const AnchorWrite& write)
         + declaration_text(design, name->selected) + " overloads="
         + std::to_string(name->overloads.size()) + " standard="
         + std::to_string(static_cast<unsigned>(name->standard)) + " analyzed="
-        + (name->analyzed ? "1" : "0") + " exemption="
-        + std::to_string(static_cast<unsigned>(name->exemption)) + " symbol="
+        + (name->analyzed ? "1" : "0") + " entity="
+        + std::to_string(static_cast<unsigned>(name->entity)) + " symbol="
         + std::to_string(name->symbol.index()) + " source="
         + std::to_string(name->source.value());
 }
@@ -1065,7 +1318,9 @@ private:
             for (const auto& name : item.selected_names) {
                 const auto parts
                     = support::split_vhdl_selected_name(name.spelling);
-                if (parts.size() < 2U) {
+                // `use L.all` names no particular unit of library L (12.4).
+                if (parts.size() < 2U
+                    || support::same_vhdl_identifier(parts[1], "all")) {
                     continue;
                 }
                 // WORK denotes the unit's own working library (13.2); a
@@ -1078,8 +1333,13 @@ private:
                 } else if (!libraries.contains(library)) {
                     continue;
                 }
-                if (!primary_units.contains(
-                        library + '\0' + identifier(parts[1]))) {
+                const auto key = library + '\0' + identifier(parts[1]);
+                // STD.STANDARD (16.3) and STD.REFLECTION (16.6) are served
+                // by the compiler when the design holds no unit of them;
+                // analysis resolves their names as served, so they are
+                // present.
+                if (!primary_units.contains(key) && key != std::string_view { "std\0standard", 12 }
+                    && key != std::string_view { "std\0reflection", 14 }) {
                     return false;
                 }
             }
@@ -1116,9 +1376,7 @@ void stamp_vhdl_analysis(
     const auto primary_units = primary_unit_keys(design);
     for (std::size_t position { }; position < units.size(); ++position) {
         const auto& unit = units[position];
-        // A package instance's expansion is not analyzed by name analysis
-        // or typing (re-analysis of an instance: gate BD2 V4).
-        if (!unit.analyzed && !unit.package_instance_expansion
+        if (!unit.analyzed
             && unit.standard_package_form
                 != support::VhdlStandardPackageForm::projection
             && unit.id.valid() && sources.contains(unit.id.value())
@@ -1138,21 +1396,6 @@ void stamp_vhdl_analysis(
             stamps.push_back(stamp_unit(design, position, targets));
         }
     }
-    {
-        auto& declarations = design.vhdl_hir.mutable_declarations();
-        auto& types = design.vhdl_hir.mutable_types();
-        for (const auto& stamp : stamps) {
-            for (const auto& [slot, position, part] : stamp.projected_marks) {
-                auto& subtype = slot == AnchoredSlot::declaration_subtype_mark_selected
-                    ? indication(declarations.at(position), part)
-                    : indication(types.at(position), part);
-                if (subtype.written_type_mark) {
-                    subtype.written_type_mark->exemption
-                        = vhdl::AnalysisExemption::projected_package;
-                }
-            }
-        }
-    }
     auto& stamped = design.vhdl_hir.mutable_units();
     for (auto& stamp : stamps) {
         auto& unit = stamped[stamp.position];
@@ -1162,42 +1405,6 @@ void stamp_vhdl_analysis(
         unit.recomputed = std::move(stamp.recomputed);
     }
     // The stamp changes no field the lookup indexes read.
-    design.refresh_lookup_indexes();
-}
-
-void unstamp_vhdl_units_anchored_to(CompiledDesign& design,
-    const std::span<const std::string> omitted_packages)
-{
-    if (omitted_packages.empty()) {
-        return;
-    }
-    std::unordered_set<std::string> omitted;
-    for (const auto& package : omitted_packages) {
-        omitted.insert(support::ascii_lower(package));
-    }
-    const auto anchored_to_omitted = [&](const vhdl::Unit& unit) {
-        return unit.analyzed
-            && std::ranges::any_of(unit.anchors,
-                [&](const vhdl::DeclarationAnchor& anchor) {
-                    return !anchor.extended_primary
-                        && omitted.contains(
-                            support::ascii_lower(
-                                support::normalized_library(anchor.library))
-                            + "." + support::ascii_lower(anchor.primary));
-                });
-    };
-    if (std::ranges::none_of(design.vhdl_hir.units(), anchored_to_omitted)) {
-        return;
-    }
-    for (auto& unit : design.vhdl_hir.mutable_units()) {
-        if (!anchored_to_omitted(unit)) {
-            continue;
-        }
-        unit.analyzed = false;
-        unit.anchors.clear();
-        unit.anchored.clear();
-        unit.recomputed.clear();
-    }
     design.refresh_lookup_indexes();
 }
 
@@ -1247,14 +1454,23 @@ std::string rebind_vhdl_declaration_anchors(
         const auto unit_writes = writes.size();
         bool stale { };
         const auto& owner = unit_items(design, unit);
+        // The table position of a slot's item: the unit itself for a unit
+        // slot (item 0).
+        const auto position_of = [&](const AnchoredSlot slot, const std::uint32_t item)
+            -> std::optional<std::uint32_t> {
+            if (unit_slot(slot)) {
+                return item == 0U ? std::optional { static_cast<std::uint32_t>(unit_index) }
+                                  : std::nullopt;
+            }
+            const auto& positions = slot_items(owner, slot);
+            return item < positions.size() ? std::optional { positions[item] } : std::nullopt;
+        };
         for (const auto& reference : unit.recomputed) {
             if (!name_slot(reference.slot)) {
                 continue;
             }
-            const auto& positions = slot_items(owner, reference.slot);
-            if (reference.item < positions.size()) {
-                incomplete.insert(name_key(reference.slot,
-                    positions[reference.item], reference.part));
+            if (const auto position = position_of(reference.slot, reference.item)) {
+                incomplete.insert(name_key(reference.slot, *position, reference.part));
             }
         }
         // By anchor: the target's ID, or none while the target unit is not
@@ -1278,20 +1494,39 @@ std::string rebind_vhdl_declaration_anchors(
                 // elaborator's own library unit lookup.
                 return std::nullopt;
             }
-            if (matches.size() != 1U) {
+            const auto digest_of = [&](const vhdl::Unit& candidate) -> const std::string& {
+                auto [digest, inserted] = digests.try_emplace(candidate.id.value());
+                if (inserted) {
+                    digest->second = items_digest(design, candidate, unit_items(design, candidate));
+                }
+                return digest->second;
+            };
+            const vhdl::Unit* chosen = matches.size() == 1U ? matches.front() : nullptr;
+            if (chosen == nullptr) {
+                // Compiler-served packages are one per edition in a design
+                // that mixes editions (owner 11-23): the copy the unit was
+                // analyzed against is the one with its content (its
+                // edition's, for copies whose items are alike).
+                for (const auto* const candidate : matches) {
+                    if (candidate->standard_package_revision.empty()
+                        || digest_of(*candidate) != anchor.target_digest) {
+                        continue;
+                    }
+                    if (chosen == nullptr || candidate->standard == unit.standard) {
+                        chosen = candidate;
+                    }
+                }
+            }
+            if (chosen == nullptr) {
                 error = "VHDL unit " + describe(unit)
                     + " was analyzed against library unit " + describe(anchor)
                     + ", of which the linked design holds "
                     + std::to_string(matches.size()) + " units";
                 return std::nullopt;
             }
-            const auto& target = *matches.front();
+            const auto& target = *chosen;
             const auto& items = unit_items(design, target);
-            auto [digest, inserted] = digests.try_emplace(target.id.value());
-            if (inserted) {
-                digest->second = items_digest(design, target, items);
-            }
-            if (digest->second != anchor.target_digest) {
+            if (digest_of(target) != anchor.target_digest) {
                 if (obsolete_units_left_unstamped == 0U) {
                     error = "VHDL unit " + describe(unit)
                         + " is obsolete (IEEE 1076-2019 13.5): library unit "
@@ -1302,6 +1537,18 @@ std::string rebind_vhdl_declaration_anchors(
                 }
                 stale = true;
                 return std::nullopt;
+            }
+            if (anchor.space == AnchorSpace::scopes) {
+                const auto order = unit_scope_order(design, target);
+                if (anchor.ordinal >= order.size()) {
+                    throw std::logic_error {
+                        "VHDL analysis anchors: scope ordinal "
+                        + std::to_string(anchor.ordinal) + " is past the scopes of "
+                        + describe(anchor)
+                    };
+                }
+                resolved[index] = order[anchor.ordinal].value();
+                return resolved[index];
             }
             const auto& positions = anchor.space == AnchorSpace::declarations
                 ? items.declarations
@@ -1336,24 +1583,23 @@ std::string rebind_vhdl_declaration_anchors(
             }
             if (!target) {
                 if (name_slot(reference.slot)) {
-                    const auto& positions = slot_items(owner, reference.slot);
-                    if (reference.item < positions.size()) {
-                        incomplete.insert(name_key(reference.slot,
-                            positions[reference.item], reference.part));
+                    if (const auto position = position_of(reference.slot, reference.item)) {
+                        incomplete.insert(name_key(reference.slot, *position, reference.part));
                     }
                 }
                 continue;
             }
-            const auto& positions = slot_items(owner, reference.slot);
-            if (reference.item >= positions.size()) {
+            const auto position = position_of(reference.slot, reference.item);
+            if (!position) {
                 throw std::logic_error {
                     "VHDL analysis anchors: unit " + describe(unit)
                     + " has no item " + std::to_string(reference.item)
                     + " for its " + slot_name(reference.slot)
                 };
             }
-            writes.push_back({ reference.slot, positions[reference.item],
-                *target, reference.part });
+            writes.push_back({ reference.slot, *position,
+                *target, reference.part,
+                unit.anchors[reference.anchor].space == AnchorSpace::declarations });
         }
         if (stale) {
             writes.resize(unit_writes);
@@ -1380,10 +1626,45 @@ std::string rebind_vhdl_declaration_anchors(
     auto& types = design.vhdl_hir.mutable_types();
     auto& processes = design.vhdl_hir.mutable_processes();
     auto& instances = design.vhdl_hir.mutable_instances();
+    // The component configurations of a unit with unit slots, by the
+    // unit's position, numbered as for_each_component_configuration.
+    std::unordered_map<std::uint32_t, std::vector<vhdl::ComponentConfiguration*>>
+        configurations;
+    const auto configuration_at = [&](const std::uint32_t position,
+                                      const std::uint32_t ordinal) -> vhdl::ComponentConfiguration& {
+        auto [found, inserted] = configurations.try_emplace(position);
+        if (inserted) {
+            vhdl::for_each_component_configuration(
+                design.vhdl_hir.mutable_units().at(position),
+                [&](const std::uint32_t, vhdl::ComponentConfiguration& item) {
+                    found->second.push_back(&item);
+                });
+        }
+        if (ordinal >= found->second.size()) {
+            throw std::logic_error { "VHDL analysis anchors: an anchored "
+                                     "component configuration is missing" };
+        }
+        return *found->second[ordinal];
+    };
     // The Name a sensitivity or attribute designator slot names.
     const auto anchored_name = [&](const AnchorWrite& write) -> vhdl::Name& {
         std::optional<vhdl::Name>* name { };
-        if (write.slot == AnchoredSlot::statement_sensitivity_selected) {
+        if (write.slot == AnchoredSlot::configuration_component_selected) {
+            return configuration_at(write.position, write.part).component;
+        }
+        if (unit_slot(write.slot)) {
+            auto& binding = configuration_at(write.position,
+                vhdl::binding_part_ordinal(write.part)).binding;
+            auto& map = write.slot == AnchoredSlot::binding_generic_formal_selected
+                ? binding.generic_map
+                : binding.port_map;
+            const auto entry = vhdl::binding_part_entry(write.part);
+            if (entry < map.size()) {
+                name = write.slot == AnchoredSlot::binding_port_conversion_selected
+                    ? &map[entry].conversion
+                    : &map[entry].formal;
+            }
+        } else if (write.slot == AnchoredSlot::statement_sensitivity_selected) {
             auto& entries = statements.at(write.position).sensitivities;
             if (write.part < entries.size()) {
                 name = &entries[write.part].name;
@@ -1426,8 +1707,50 @@ std::string rebind_vhdl_declaration_anchors(
         }
         return **name;
     };
+    // The resolution function Name a resolution slot names (6.3).
+    const auto resolution_name = [&](const AnchoredSlot slot,
+                                     const std::uint32_t position,
+                                     const std::uint32_t part) -> vhdl::Name& {
+        if (slot == AnchoredSlot::declaration_resolution_selected
+            || slot == AnchoredSlot::declaration_resolution_overload) {
+            return indication(declarations.at(position), vhdl::subtype_part)
+                .resolution_function;
+        }
+        return indication(types.at(position), part).resolution_function;
+    };
+    // A written type mark bound again (its model type has its own anchor,
+    // *_subtype_mark_target).
+    const auto rebind_mark = [&](vhdl::SubtypeIndication& subtype, const DeclarationId selected) {
+        written_mark(subtype) = selected;
+    };
+    // The model type a subtype indication denotes (6.3), as stored; an
+    // interface type is the model type its generic type declaration
+    // declares (6.5.3).
+    const auto rebind_target = [&](vhdl::SubtypeIndication& subtype, const AnchorWrite& write) {
+        if (write.declaration_target) {
+            const auto* const generic = design.vhdl_hir.find_declaration(
+                DeclarationId::from_index(write.target));
+            if (generic == nullptr || !generic->declared_type) {
+                throw std::logic_error { "VHDL analysis anchors: an anchored "
+                                         "generic type declares no type" };
+            }
+            subtype.type_mark.target = *generic->declared_type;
+            return;
+        }
+        subtype.type_mark.target = TypeId::from_index(write.target);
+    };
     for (const auto& write : writes) {
         switch (write.slot) {
+        case AnchoredSlot::declaration_resolution_selected:
+        case AnchoredSlot::declaration_resolution_overload:
+        case AnchoredSlot::type_resolution_selected:
+        case AnchoredSlot::type_resolution_overload: {
+            const auto key = name_key(write.slot, write.position, write.part);
+            rebind_name(resolution_name(write.slot, write.position, std::get<2>(key)),
+                write);
+            named.insert(key);
+            break;
+        }
         case AnchoredSlot::expression_resolved_declaration:
             expressions.at(write.position).resolved_declaration
                 = DeclarationId::from_index(write.target);
@@ -1449,15 +1772,57 @@ std::string rebind_vhdl_declaration_anchors(
             statements.at(write.position).resolved_procedure
                 = DeclarationId::from_index(write.target);
             break;
-        case AnchoredSlot::declaration_subtype_mark_selected:
-            written_mark(indication(declarations.at(write.position), write.part))
+        case AnchoredSlot::declaration_instance_origin:
+            declarations.at(write.position).instance_origin
                 = DeclarationId::from_index(write.target);
+            break;
+        case AnchoredSlot::declaration_nested_scope:
+            declarations.at(write.position).nested_scope
+                = ScopeId::from_index(write.target);
+            break;
+        case AnchoredSlot::declaration_declared_type:
+            if (write.declaration_target) {
+                // An interface type: the model type its generic type
+                // declaration declares (6.5.3).
+                const auto* const generic = design.vhdl_hir.find_declaration(
+                    DeclarationId::from_index(write.target));
+                if (generic == nullptr || !generic->declared_type) {
+                    throw std::logic_error { "VHDL analysis anchors: an anchored "
+                                             "generic type declares no type" };
+                }
+                declarations.at(write.position).declared_type = *generic->declared_type;
+                break;
+            }
+            declarations.at(write.position).declared_type
+                = TypeId::from_index(write.target);
+            break;
+        case AnchoredSlot::declaration_subtype_mark_selected:
+            rebind_mark(indication(declarations.at(write.position), write.part),
+                DeclarationId::from_index(write.target));
             break;
         case AnchoredSlot::type_subtype_mark_selected:
-            written_mark(indication(types.at(write.position), write.part))
-                = DeclarationId::from_index(write.target);
+            rebind_mark(indication(types.at(write.position), write.part),
+                DeclarationId::from_index(write.target));
+            break;
+        case AnchoredSlot::declaration_subtype_mark_target:
+            rebind_target(indication(declarations.at(write.position), write.part), write);
+            break;
+        case AnchoredSlot::type_subtype_mark_target:
+            rebind_target(indication(types.at(write.position), write.part), write);
             break;
         case AnchoredSlot::expression_type_declared:
+            if (write.declaration_target) {
+                // An interface type: the model type its generic type
+                // declaration declares (6.5.3).
+                const auto* const generic = design.vhdl_hir.find_declaration(
+                    DeclarationId::from_index(write.target));
+                if (generic == nullptr || !generic->declared_type) {
+                    throw std::logic_error { "VHDL analysis anchors: an anchored "
+                                             "generic type declares no type" };
+                }
+                expressions.at(write.position).type.declared = *generic->declared_type;
+                break;
+            }
             expressions.at(write.position).type.declared
                 = TypeId::from_index(write.target);
             break;
@@ -1505,6 +1870,13 @@ std::string rebind_vhdl_declaration_anchors(
             rebind_name(anchored_name(write), write);
             named.insert(name_key(write.slot, write.position, write.part));
             break;
+        case AnchoredSlot::binding_generic_formal_selected:
+        case AnchoredSlot::binding_port_formal_selected:
+        case AnchoredSlot::binding_port_conversion_selected:
+        case AnchoredSlot::configuration_component_selected:
+            anchored_name(write).selected = DeclarationId::from_index(write.target);
+            named.insert(name_key(write.slot, write.position, write.part));
+            break;
         }
     }
     // A name whose every cross-unit selection is bound again is the
@@ -1516,6 +1888,12 @@ std::string rebind_vhdl_declaration_anchors(
         const auto [kind, position, part] = key;
         if (kind == 0U) {
             expressions.at(position).referenced_name->analyzed = true;
+        } else if (kind == 11U) {
+            resolution_name(AnchoredSlot::declaration_resolution_selected,
+                position, 0U).analyzed = true;
+        } else if (kind == 12U) {
+            resolution_name(AnchoredSlot::type_resolution_selected, position,
+                part).analyzed = true;
         } else if (kind == 1U) {
             statements.at(position).procedure.analyzed = true;
         } else {
@@ -1528,6 +1906,10 @@ std::string rebind_vhdl_declaration_anchors(
                 : kind == 8U ? AnchoredSlot::statement_procedure_conversion_selected
                 : kind == 9U ? AnchoredSlot::instance_generic_conversion_selected
                 : kind == 10U ? AnchoredSlot::instance_port_conversion_selected
+                : kind == 13U ? AnchoredSlot::binding_generic_formal_selected
+                : kind == 14U ? AnchoredSlot::binding_port_formal_selected
+                : kind == 15U ? AnchoredSlot::binding_port_conversion_selected
+                : kind == 16U ? AnchoredSlot::configuration_component_selected
                              : AnchoredSlot::declaration_attribute_designator_selected;
             anchored_name({ slot, position, 0U, part }).analyzed = true;
         }
@@ -1563,197 +1945,6 @@ std::string unbound_vhdl_anchor_error(const CompiledDesign& design)
         }
     }
     return { };
-}
-
-std::string verify_stamped_vhdl_analysis(const CompiledDesign& design)
-{
-    const auto& units = design.vhdl_hir.units();
-    // Compared: the stamped units whose analysis context (and anchors'
-    // targets) this link holds; one object linked alone lacks them, and a
-    // fresh resolution there cannot see what analysis saw.
-    const UnitDirectory directory { design };
-    const auto primary_units = primary_unit_keys(design);
-    std::unordered_map<std::uint32_t, const vhdl::Unit*> stamped;
-    for (const auto& unit : units) {
-        if (unit.analyzed && unit.id.valid()
-            && analysis_context_present(design, unit, primary_units)
-            && std::ranges::all_of(unit.anchors,
-                [&](const vhdl::DeclarationAnchor& anchor) {
-                    return !directory.find(anchor).empty();
-                })) {
-            stamped.emplace(unit.id.value(), &unit);
-        }
-    }
-    if (stamped.empty()) {
-        return { };
-    }
-    CompiledDesign fresh { design };
-    for (auto& unit : fresh.vhdl_hir.mutable_units()) {
-        unit.analyzed = false;
-    }
-    // The link resolution keeps what the compile-time typing decided
-    // (interpretation set); the fresh copy recomputes every expression.
-    for (auto& expression : fresh.vhdl_hir.mutable_expressions()) {
-        expression.interpretation = vhdl::Interpretation::none;
-    }
-    try {
-        if (!resolve_vhdl_expression_types(fresh)) {
-            return "the fresh resolution could not refresh its lookup "
-                   "indexes";
-        }
-    } catch (const std::exception& error) {
-        return std::string { "the fresh resolution failed: " } + error.what();
-    }
-    const auto owner = [&](const ScopeId scope) -> const vhdl::Unit* {
-        const auto unit = scope_unit(design, scope);
-        if (!unit.valid()) {
-            return nullptr;
-        }
-        const auto found = stamped.find(unit.value());
-        return found == stamped.end() ? nullptr : found->second;
-    };
-    Differences differences;
-    const auto& stored_expressions = design.vhdl_hir.expressions();
-    const auto& fresh_expressions = fresh.vhdl_hir.expressions();
-    if (stored_expressions.size() != fresh_expressions.size()) {
-        return "the fresh resolution changed the number of expressions";
-    }
-    for (std::size_t index { }; index < stored_expressions.size(); ++index) {
-        const auto& stored = stored_expressions[index];
-        const auto& recomputed = fresh_expressions[index];
-        const auto* unit = owner(stored.scope);
-        if (unit == nullptr) {
-            continue;
-        }
-        const auto item = "expression " + std::to_string(stored.id.value())
-            + " '" + stored.text + "'";
-        // A fresh link resolution sees less than analysis did where its
-        // lookup is weaker (a generic package's protected methods, use
-        // clauses of other units in the link; next-gate-found 11-19): an
-        // undecided fresh result is not compared. A stored result that is
-        // missing or differs is.
-        if (recomputed.resolved_declaration
-            && stored.resolved_declaration != recomputed.resolved_declaration) {
-            differences.add(*unit, item, "resolved_declaration",
-                declaration_text(design, stored.resolved_declaration),
-                declaration_text(fresh, recomputed.resolved_declaration));
-        }
-        // The type of an expression the compile-time typing left alone
-        // (interpretation none) is the link resolution's both times; a typed
-        // expression's type is analysis's and not recomputed here.
-        if (stored.interpretation == vhdl::Interpretation::none && recomputed.type
-            && stored.type != recomputed.type) {
-            differences.add(*unit, item, "type", type_identity_text(stored.type),
-                type_identity_text(recomputed.type));
-        }
-        if (!recomputed.ambiguous_literal
-            && stored.ambiguous_literal != recomputed.ambiguous_literal) {
-            differences.add(*unit, item, "ambiguous_literal",
-                stored.ambiguous_literal ? "true" : "false",
-                recomputed.ambiguous_literal ? "true" : "false");
-        }
-        // What the mark denotes (12.3): its selection, overloads and STANDARD
-        // row; `analyzed` says only who resolved it.
-        const auto denotes = [](const std::optional<vhdl::Name>& mark) {
-            return mark ? std::optional { std::tuple { mark->selected, mark->overloads,
-                              mark->standard } }
-                        : std::nullopt;
-        };
-        if (recomputed.qualified_type_mark
-            && denotes(stored.qualified_type_mark)
-                != denotes(recomputed.qualified_type_mark)) {
-            differences.add(*unit, item, "qualified_type_mark",
-                qualified_text(design, stored.qualified_type_mark),
-                qualified_text(fresh, recomputed.qualified_type_mark));
-        }
-        if (recomputed.denoted_provided_type
-            && stored.denoted_provided_type
-                != recomputed.denoted_provided_type) {
-            differences.add(*unit, item, "denoted_provided_type",
-                provided_text(stored.denoted_provided_type),
-                provided_text(recomputed.denoted_provided_type));
-        }
-    }
-    const auto& stored_statements = design.vhdl_hir.statements();
-    const auto& fresh_statements = fresh.vhdl_hir.statements();
-    for (std::size_t index { };
-         index < stored_statements.size() && index < fresh_statements.size();
-         ++index) {
-        const auto& stored = stored_statements[index];
-        const auto* unit = owner(stored.scope);
-        if (unit != nullptr && fresh_statements[index].resolved_procedure
-            && stored.resolved_procedure
-                != fresh_statements[index].resolved_procedure) {
-            differences.add(*unit,
-                "statement " + std::to_string(stored.id.value()),
-                "resolved_procedure",
-                declaration_text(design, stored.resolved_procedure),
-                declaration_text(
-                    fresh, fresh_statements[index].resolved_procedure));
-        }
-    }
-    const auto& stored_declarations = design.vhdl_hir.declarations();
-    const auto& fresh_declarations = fresh.vhdl_hir.declarations();
-    for (std::size_t index { }; index < stored_declarations.size()
-         && index < fresh_declarations.size();
-         ++index) {
-        const auto& stored = stored_declarations[index];
-        const auto* unit = owner(stored.scope);
-        if (unit == nullptr) {
-            continue;
-        }
-        const auto before = provided_types(stored);
-        const auto after = provided_types(fresh_declarations[index]);
-        if (decided_differences(before, after)) {
-            differences.add(*unit,
-                "declaration " + std::to_string(stored.id.value()) + " '"
-                    + stored.name + "'",
-                "provided_type", provided_list(before),
-                provided_list(after));
-        }
-    }
-    const auto& stored_types = design.vhdl_hir.types();
-    const auto& fresh_types = fresh.vhdl_hir.types();
-    for (std::size_t index { };
-         index < stored_types.size() && index < fresh_types.size(); ++index) {
-        const auto& stored = stored_types[index];
-        const auto declaration = design.find_declaration(stored.declaration);
-        const auto* unit = declaration && declaration->vhdl != nullptr
-            ? owner(declaration->vhdl->scope)
-            : nullptr;
-        if (unit == nullptr) {
-            continue;
-        }
-        const auto before = provided_types(stored);
-        const auto after = provided_types(fresh_types[index]);
-        if (decided_differences(before, after)) {
-            differences.add(*unit,
-                "type " + std::to_string(stored.id.value()) + " '"
-                    + stored.name + "'",
-                "provided_type", provided_list(before),
-                provided_list(after));
-        }
-    }
-    const auto& stored_instances = design.vhdl_hir.instances();
-    const auto& fresh_instances = fresh.vhdl_hir.instances();
-    for (std::size_t index { }; index < stored_instances.size()
-         && index < fresh_instances.size();
-         ++index) {
-        const auto& stored = stored_instances[index];
-        const auto* unit = owner(stored.scope);
-        if (unit == nullptr) {
-            continue;
-        }
-        const auto before = provided_types(stored);
-        const auto after = provided_types(fresh_instances[index]);
-        if (decided_differences(before, after)) {
-            differences.add(*unit,
-                "instance " + std::to_string(stored.id.value()),
-                "provided_type", provided_list(before),
-                provided_list(after));
-        }
-    }
-    return std::move(differences).finish();
 }
 
 } // namespace fsim::semantic

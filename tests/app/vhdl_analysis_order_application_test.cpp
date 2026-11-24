@@ -491,8 +491,8 @@ endmodule
                "vhdl:1993:profiles:revision_consumer")
         != revision_profiles.unit_profiles.end());
 
-    // Standards of one package family mix (1993 package, 2002 consumer);
-    // the 1987-2002 and 2008-2019 families do not.
+    // Every edition mixes (owner 11-23): a newer unit uses an older one
+    // (1993 package, 2002 or 2008 consumer) ...
     auto family_consumer = revision_consumer;
     family_consumer.standard = "2002";
     const auto family_mixed = check(
@@ -501,11 +501,20 @@ endmodule
     assert(family_mixed.accepted);
     assert(family_mixed.codes.empty());
 
-    auto incompatible_consumer = revision_consumer;
-    incompatible_consumer.standard = "2008";
+    auto newer_consumer = revision_consumer;
+    newer_consumer.standard = "2008";
+    const auto newer_mixed = check(
+        directory.path, "newer-package-dependency",
+        { revision_package, newer_consumer });
+    assert(newer_mixed.accepted);
+    assert(newer_mixed.codes.empty());
+
+    // ... but never depends on a user unit of a newer edition.
+    auto newer_package = revision_package;
+    newer_package.standard = "2008";
     expect_code(
-        directory.path, "incompatible-package-dependency",
-        { revision_package, incompatible_consumer },
+        directory.path, "older-consumer-of-newer-package",
+        { newer_package, revision_consumer },
         "FSIM-FE-VHORDER-011");
 
     auto incompatible_reanalysis = revision_package;

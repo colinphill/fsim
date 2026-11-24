@@ -32,8 +32,7 @@ namespace {
         if (formal.selected) {
             return *formal.selected == declaration;
         }
-        if (formal.analyzed
-            && formal.exemption == semantic::vhdl::AnalysisExemption::none) {
+        if (formal.analyzed) {
             return false;
         }
         // BD2 E3/E6: non-analyzed units
@@ -357,15 +356,19 @@ HierarchyBuilder::resolve_compiled_vhdl_associations(
                 && !unspecified_type_formal) {
                 using AssociationDiagnostic
                     = semantic::SpecializedHirAssociationDiagnostic;
+                // 6.5.7.2: the actual of a formal generic type is a subtype
+                // indication. A name that denotes no visible declaration is
+                // GENTYPE-003; a value, or a name of anything but a type or
+                // subtype, is no subtype indication (GENTYPE-002).
                 switch (issue.diagnostic) {
                 case AssociationDiagnostic::missing_type_actual:
                     diagnostic = "FSIM-ELAB-GENTYPE-001";
                     break;
                 case AssociationDiagnostic::invalid_actual:
-                    diagnostic = "FSIM-ELAB-GENTYPE-002";
+                    diagnostic = "FSIM-ELAB-GENTYPE-003";
                     break;
                 case AssociationDiagnostic::value_actual_for_type_parameter:
-                    diagnostic = "FSIM-ELAB-GENTYPE-003";
+                    diagnostic = "FSIM-ELAB-GENTYPE-002";
                     break;
                 default:
                     break;
@@ -433,7 +436,7 @@ HierarchyBuilder::resolve_compiled_vhdl_associations(
         if (issue.diagnostic
             == semantic::SpecializedHirAssociationDiagnostic::
                 value_actual_for_type_parameter) {
-            diagnostic = "FSIM-ELAB-GENTYPE-003";
+            diagnostic = "FSIM-ELAB-GENTYPE-002";
         }
         append_diagnostic(
             std::move(diagnostic), issue.message,
@@ -1281,8 +1284,8 @@ bool HierarchyBuilder::check_compiled_vhdl_binding_local_ports(
     // Every local port of the component instances a binding indication's
     // port map applies to is associated as an actual with at least one
     // formal, as the whole local port or a slice of it (IEEE 1076-2019
-    // 6.5.7.3); the linker's binding-map resolution bound the names of the
-    // locals, so a local port no actual part names is the error.
+    // 6.5.7.3); name analysis bound the names of the locals (12.3 k, l),
+    // so a local port no actual part names is the error.
     if (!component.component || rule.binding.port_map.empty()) {
         return true;
     }

@@ -1365,14 +1365,15 @@ end architecture;
               invalid_local_region, "FSIM-VHDL-UNSUPPORTED-054"),
       "local collisions are targeted; an alias may omit its subtype");
 
+  // A variable of a generate declarative part must be shared (IEEE
+  // 1076-2008 3.3.2, 11.8).
   const auto unsupported_generated_declaration = parse_text(
       "unsupported_generated_declaration.vhd",
       R"(
 architecture rtl of unsupported_generated_declaration is
 begin
   selected: if true generate
-    package unsupported_pkg is
-    end package unsupported_pkg;
+    variable unshared : natural;
   begin
   end generate selected;
 end architecture;
@@ -1387,6 +1388,56 @@ end architecture;
                     == "FSIM-VHDL-UNSUPPORTED-053";
               }),
       "unsupported generated declarations use a stable diagnostic");
+
+  // A package declaration and its body are declarative items of a generate
+  // statement (IEEE 1076-2008 4.7, 4.8, 11.8), with or without a generic
+  // clause: the generate region holds them, no library unit is made.
+  const auto generated_package = parse_text(
+      "generated_package.vhd",
+      R"(
+entity generated_package is
+end entity;
+architecture rtl of generated_package is
+begin
+  selected: if true generate
+    package local_pkg is
+      constant width : natural := 4;
+      function twice(x : natural) return natural;
+    end package local_pkg;
+    package body local_pkg is
+      function twice(x : natural) return natural is
+      begin
+        return 2 * x;
+      end function;
+    end package body local_pkg;
+  begin
+  end generate selected;
+end architecture;
+)",
+      Language::Vhdl2008);
+  require(generated_package.ok(), "generated package declarations parse");
+  const auto generated_architecture = std::ranges::find_if(
+      generated_package.design.units, [](const auto& unit) {
+        return unit.kind == UnitKind::VhdlArchitecture;
+      });
+  require(
+      generated_architecture != generated_package.design.units.end()
+          && generated_architecture->generate_regions.size() == 1U
+          && generated_architecture->generate_regions.front()
+                  .then_body.vhdl_local_packages.size()
+              == 2U
+          && generated_architecture->generate_regions.front()
+                  .then_body.vhdl_local_packages.front()
+                  .primary_name.empty()
+          && generated_architecture->generate_regions.front()
+                  .then_body.vhdl_local_packages.back()
+                  .primary_name
+              == "local_pkg"
+          && std::ranges::none_of(
+              generated_package.design.units, [](const auto& unit) {
+                return unit.kind == UnitKind::VhdlPackage;
+              }),
+      "generated package declarations stay declarative items of the generate");
 
   const auto duplicate_generated_type = parse_text(
       "duplicate_generated_type.vhd",

@@ -7,6 +7,7 @@
 #include "fsim/support/vhdl_standard_enumeration.hpp"
 
 #include <array>
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
@@ -207,10 +208,58 @@ struct StandardLiterals {
 }
 
 // The declarations and type definitions of the design, by id.
-[[nodiscard]] const vhdl::TypeDefinition& definition_of(
-    const Regions& regions, const TypeId id)
+/// 6.5.3, 5.8: an interface type of a generic clause (of a package, 4.7;
+/// a subprogram, 4.2.1; an entity, component or block, 6.5.6.1) that is
+/// unclassified, private (5.8.2) or of a scalar class (scalar, discrete,
+/// integer, physical, floating: 5.8.3-5.8.7), whose implicit operations
+/// are those of its class: the template is typed against the formal, the
+/// instance or specialization substitutes the actual. Array, access and
+/// file interface types (5.8.8-5.8.10) have their index, element or
+/// designated parts (SubtypeIndication::unspecified_components).
+
+/// The class of the operations of a modeled interface type (5.8.2-5.8.7):
+/// none for an unclassified or private one; a discrete or scalar one has
+/// the operations of an enumeration type (relational, MINIMUM, MAXIMUM,
+/// TO_STRING).
+[[nodiscard]] TypeClass interface_class(const vhdl::Declaration& declaration) noexcept
 {
-    const auto view = regions.design().find_type(id);
+    if (!declaration.subtype) {
+        return TypeClass::none;
+    }
+    using Class = vhdl::UnspecifiedTypeClass;
+    switch (declaration.subtype->unspecified_class) {
+    case Class::scalar:
+    case Class::discrete:
+        return TypeClass::enumeration;
+    case Class::integer:
+        return TypeClass::integer;
+    case Class::physical:
+        return TypeClass::physical;
+    case Class::floating:
+        return TypeClass::floating;
+    case Class::array:
+        return TypeClass::array;
+    case Class::access:
+        return TypeClass::access;
+    case Class::file:
+        return TypeClass::file;
+    default:
+        return TypeClass::none;
+    }
+}
+
+/// The type definition of a declared type, or nullptr for an interface type
+/// (6.5.3), which has none.
+[[nodiscard]] const vhdl::TypeDefinition* definition_if(const CompiledDesign& design, const TypeId id)
+{
+    const auto view = design.find_type(id);
+    return view ? view->vhdl : nullptr;
+}
+
+[[nodiscard]] const vhdl::TypeDefinition& definition_of(
+    const CompiledDesign& design, const TypeId id)
+{
+    const auto view = design.find_type(id);
     if (!view || view->vhdl == nullptr) {
         throw std::logic_error { "VHDL typing: type " + std::to_string(id.value())
             + " is not a VHDL type of the design" };
@@ -219,9 +268,9 @@ struct StandardLiterals {
 }
 
 [[nodiscard]] const vhdl::Declaration& declaration_of(
-    const Regions& regions, const DeclarationId id)
+    const CompiledDesign& design, const DeclarationId id)
 {
-    const auto view = regions.design().find_declaration(id);
+    const auto view = design.find_declaration(id);
     if (!view || view->vhdl == nullptr) {
         throw std::logic_error { "VHDL typing: declaration "
             + std::to_string(id.value())
@@ -233,8 +282,11 @@ struct StandardLiterals {
 // Following subtypes, aliases and names to base types (6.3, 6.6.3).
 class Resolver {
 public:
-    explicit Resolver(const Regions& regions) noexcept
-        : regions_ { regions }
+    // `target`: the edition the types are canonicalized to (Types).
+    explicit Resolver(const CompiledDesign& design,
+        const std::string_view target = { }) noexcept
+        : design_ { design }
+        , target_ { target }
     {
     }
 
@@ -250,7 +302,7 @@ public:
                                  || definition.form == vhdl::TypeForm::alias)
             && !definition.scalar_type;
         if (!follows) {
-            return Types::declared(definition.id);
+            return canonical(Types::declared(definition.id), depth);
         }
         return from_subtype(definition.base, depth + 1);
     }
@@ -262,48 +314,67 @@ public:
         const int depth) const
     {
         check(depth);
-        // The written mark D3 resolved where it is written (12.3, 12.4: a
-        // use clause later in the region is not yet in force) denotes the
-        // type; the HIR builder's target is found through every use clause
-        // of the unit's context, whatever its position.
-        // A mark whose stored result is an object prefix (selected_parts,
-        // `rec.f'subtype`) denotes an element of it, not the prefix itself.
-        // Where both denote the same declaration the target is taken: it
-        // names the definition directly, so a chain of subtypes is not
-        // walked one declaration at a time (no fixed depth, 5.2.2).
-        const auto target_view = subtype.type_mark.target.valid()
-            ? regions_.design().find_type(subtype.type_mark.target)
-            : std::nullopt;
-        const auto target_declaration = target_view && target_view->vhdl != nullptr
-            ? std::optional { target_view->vhdl->declaration }
-            : std::nullopt;
-        const auto disagrees = [&](const vhdl::Name& mark) {
-            if (!target_declaration) {
-                return true;
-            }
-            if (mark.standard != SD::none) {
-                return target_declaration->valid();
-            }
-            return !target_declaration->valid() || *target_declaration != *mark.selected;
-        };
-        if (subtype.written_type_mark && subtype.written_type_mark->analyzed
-            && subtype.written_type_mark->selected_parts == 0U
-            && (subtype.written_type_mark->standard != SD::none
-                || subtype.written_type_mark->selected)
-            && disagrees(*subtype.written_type_mark)) {
-            const auto& mark = *subtype.written_type_mark;
-            if (mark.selected && object_form(
-                    declaration_of(regions_, *mark.selected).form)) {
-                return from_object(declaration_of(regions_, *mark.selected), depth + 1);
-            }
-            if (const auto type = from_name(mark, depth + 1)) {
-                return type;
+        // `T'BASE`, `A'ELEMENT`, `A'INDEX(n)`, `P'DESIGNATED_SUBTYPE` (16.2.2,
+        // 16.2.3): the mark (the prefix) gives a type, the attribute a type
+        // of it. 'SUBTYPE takes the object prefix's subtype (from_object).
+        if (subtype.predefined_attribute) {
+            using Attribute = vhdl::PredefinedAttribute;
+            const auto attribute = *subtype.predefined_attribute;
+            if (attribute == Attribute::base || attribute == Attribute::element
+                || attribute == Attribute::index
+                || attribute == Attribute::designated_subtype) {
+                auto prefix_subtype = subtype;
+                prefix_subtype.predefined_attribute.reset();
+                prefix_subtype.predefined_attribute_dimension.reset();
+                const auto prefix = from_subtype(prefix_subtype, depth + 1);
+                if (!prefix) {
+                    return { };
+                }
+                const Types types { design_, std::string { target_ } };
+                switch (attribute) {
+                case Attribute::base:
+                    return prefix; // a Type is a base type (5.1)
+                case Attribute::element:
+                    return types.class_of(prefix) == TypeClass::array ? types.element(prefix)
+                                                                      : Type { };
+                case Attribute::designated_subtype:
+                    return types.class_of(prefix) == TypeClass::access ? types.designated(prefix)
+                                                                       : Type { };
+                default: {
+                    std::size_t dimension { };
+                    if (subtype.predefined_attribute_dimension) {
+                        const auto* const written = design_.vhdl_hir.find_expression(
+                            *subtype.predefined_attribute_dimension);
+                        std::uint64_t value { };
+                        if (written == nullptr
+                            || written->kind != vhdl::ExpressionKind::integer_literal
+                            || std::from_chars(written->text.data(),
+                                   written->text.data() + written->text.size(), value)
+                                    .ec != std::errc { }
+                            || value == 0U) {
+                            return { }; // not a literal: not modeled here
+                        }
+                        dimension = static_cast<std::size_t>(value - 1U);
+                    }
+                    if (types.class_of(prefix) != TypeClass::array
+                        || dimension >= types.dimensions(prefix)) {
+                        return { };
+                    }
+                    return types.index(prefix, dimension);
+                }
+                }
             }
         }
+        // The indication's one answer is its written mark as analysis
+        // resolved it (12.3, 12.4); the target is derived from it (the type
+        // the selected declaration declares), so it names the definition
+        // directly and a chain of subtypes is not walked one declaration at
+        // a time (no fixed depth, 5.2.2). A STANDARD mark or an object
+        // prefix (O'SUBTYPE) names no target.
         if (subtype.type_mark.target.valid()) {
             // A target outside the VHDL type definitions (an interface
             // type's placeholder, 6.5.3) is named by the written type mark.
-            const auto view = regions_.design().find_type(subtype.type_mark.target);
+            const auto view = design_.find_type(subtype.type_mark.target);
             if (view && view->vhdl != nullptr) {
                 return from_definition(*view->vhdl, depth + 1);
             }
@@ -313,9 +384,9 @@ public:
         }
         const auto& mark = *subtype.written_type_mark;
         if (mark.selected && object_form(
-                declaration_of(regions_, *mark.selected).form)) {
+                declaration_of(design_, *mark.selected).form)) {
             // O'SUBTYPE (16.2): the type mark is an object.
-            return from_object(declaration_of(regions_, *mark.selected), depth + 1);
+            return from_object(declaration_of(design_, *mark.selected), depth + 1);
         }
         return from_name(mark, depth + 1);
     }
@@ -326,9 +397,15 @@ public:
         if (name.standard != SD::none) {
             return from_standard(name.standard);
         }
+        // A type mark of the compiler-served STD.REFLECTION (2019 16.12),
+        // which has no declaration: the type its row is or names.
+        if (name.entity == vhdl::NameEntity::served
+            && name.served_member != support::VhdlReflectionMember::none) {
+            return Types::served(name.served_member);
+        }
         if (name.selected) {
             return from_declaration(
-                declaration_of(regions_, *name.selected), depth + 1);
+                declaration_of(design_, *name.selected), depth + 1);
         }
         return { };
     }
@@ -349,15 +426,26 @@ public:
         case vhdl::DeclarationForm::type:
         case vhdl::DeclarationForm::subtype:
         case vhdl::DeclarationForm::generic_type:
+        case vhdl::DeclarationForm::interface_type_part:
             if (!declaration.declared_type) {
+                // A subtype declaration that names no model type (the copy
+                // of a formal generic type in a generic-mapped package, 4.9:
+                // a subtype of the actual): its type is its mark's (6.3).
+                if (declaration.form == vhdl::DeclarationForm::subtype && declaration.subtype) {
+                    return from_subtype(*declaration.subtype, depth + 1);
+                }
                 return { };
             }
-            if (const auto view = regions_.design().find_type(*declaration.declared_type);
+            if (const auto view = design_.find_type(*declaration.declared_type);
                 view && view->vhdl != nullptr) {
                 return from_definition(*view->vhdl, depth + 1);
             }
-            // An interface type (6.5.3) has no type definition: its type is
-            // not known before instantiation.
+            // An interface type (6.5.3) has no type definition: a type of
+            // its own (the model type it declares) with the operations of
+            // its class (5.8).
+            if (vhdl::is_interface_type(declaration.form)) {
+                return Types::declared(*declaration.declared_type);
+            }
             return { };
         case vhdl::DeclarationForm::alias:
             if (!declaration.alias_target) {
@@ -381,7 +469,7 @@ public:
             }
             if (declaration.alias_target && declaration.alias_target->selected) {
                 const auto& target
-                    = declaration_of(regions_, *declaration.alias_target->selected);
+                    = declaration_of(design_, *declaration.alias_target->selected);
                 if (object_form(target.form)
                     || target.form == vhdl::DeclarationForm::alias) {
                     return from_object(target, depth + 1);
@@ -416,14 +504,14 @@ private:
     {
         // BD2 E1 R1: the design's declaration -> listing-type index; its
         // entries are in table order, so the front is the first type.
-        const auto& design = regions_.design();
+        const auto& design = design_;
         const auto entries = design.vhdl_physical_units_declared_by(unit.id);
         const auto result = [&]() -> Type {
             if (entries && !entries->empty()
                 && entries->front().type_position
                     < design.vhdl_hir.types().size()) {
-                return Types::declared(
-                    design.vhdl_hir.types()[entries->front().type_position].id);
+                return canonical(Types::declared(
+                    design.vhdl_hir.types()[entries->front().type_position].id), 0);
             }
             return { };
         }();
@@ -439,7 +527,7 @@ private:
                 }
                 return { };
             }();
-            if (!(old_result == result)) {
+            if (!(canonical(old_result, 0) == result)) {
                 semantic::detail::lookup_shadow_mismatch(
                     "compiled_design_vhdl_typing_types.cpp:Types::of_physical_unit: "
                     "type listing the unit");
@@ -448,7 +536,29 @@ private:
         return result;
     }
 
-    const Regions& regions_;
+    // Every edition mixes (owner 11-23): a type of a compiler-served package
+    // of another edition is the type the target edition's copy declares
+    // under its name (93 STD_LOGIC_VECTOR seen from 2008 is 2008
+    // STD_ULOGIC_VECTOR, the base of 2008 STD_LOGIC_VECTOR), so the typing
+    // of a unit compares one identity per type.
+    [[nodiscard]] Type canonical(const Type& type, const int depth) const
+    {
+        if (target_.empty() || type.kind != Type::Kind::declared) {
+            return type;
+        }
+        const auto counterpart = design_.vhdl_edition_type(type.declared, target_);
+        if (!counterpart || *counterpart == type.declared) {
+            return type;
+        }
+        const auto view = design_.find_type(*counterpart);
+        if (!view || view->vhdl == nullptr) {
+            return type;
+        }
+        return from_definition(*view->vhdl, depth + 1);
+    }
+
+    const CompiledDesign& design_;
+    std::string_view target_;
 };
 
 // 5.2.2.1: whether an enumeration type has character literals.
@@ -458,8 +568,11 @@ private:
     case Type::Kind::standard:
         return type.standard == SD::bit || type.standard == SD::character;
     case Type::Kind::declared:
+        if (definition_if(types.design(), type.declared) == nullptr) {
+            return false;
+        }
         for (const auto& literal :
-            definition_of(types.regions(), type.declared).enumeration_literals) {
+            definition_of(types.design(), type.declared).enumeration_literals) {
             if (!literal.spelling.empty() && literal.spelling.front() == '\'') {
                 return true;
             }
@@ -471,6 +584,48 @@ private:
 }
 
 constexpr int closely_related_limit = 64;
+
+// 16.12: the class of a STD.REFLECTION type (its row's).
+[[nodiscard]] TypeClass served_class(const support::VhdlReflectionMember member) noexcept
+{
+    if (member == support::VhdlReflectionMember::none) {
+        return TypeClass::none;
+    }
+    switch (support::vhdl_reflection_declaration(member).type_class) {
+    case support::VhdlReflectionClass::enumeration:
+        return TypeClass::enumeration;
+    case support::VhdlReflectionClass::integer:
+        return TypeClass::integer;
+    case support::VhdlReflectionClass::array:
+        return TypeClass::array;
+    case support::VhdlReflectionClass::access:
+        return TypeClass::access;
+    case support::VhdlReflectionClass::protected_type:
+        return TypeClass::protected_type;
+    case support::VhdlReflectionClass::none:
+        break;
+    }
+    return TypeClass::none;
+}
+
+// Whether the STD.REFLECTION enumeration type `type` (TYPE_CLASS) declares
+// the literal `literal` (5.2.2.1): the literal rows naming it as their type,
+// by symbol (built once).
+[[nodiscard]] bool served_literal(const support::VhdlReflectionMember type,
+    const support::SymbolId literal)
+{
+    static const auto literals = [] {
+        std::unordered_map<std::uint32_t, support::VhdlReflectionMember> table;
+        for (const auto& row : support::vhdl_reflection_declarations) {
+            if (row.kind == support::VhdlReflectionKind::literal) {
+                table.emplace(support::vhdl_symbol(row.designator).index(), row.related);
+            }
+        }
+        return table;
+    }();
+    const auto found = literals.find(literal.index());
+    return found != literals.end() && found->second == type;
+}
 
 // 9.3.6.
 [[nodiscard]] bool related(const Types& types, const Type& target,
@@ -534,7 +689,7 @@ constexpr int closely_related_limit = 64;
         const auto matched = [&](const Type& from, const Type& in,
                                  const bool from_target) {
             for (const auto& element :
-                definition_of(types.regions(), from.declared).record_elements) {
+                definition_of(types.design(), from.declared).record_elements) {
                 const auto other = types.record_element(
                     in, support::vhdl_symbol(element.name));
                 const auto mine = types.record_element(
@@ -555,8 +710,9 @@ constexpr int closely_related_limit = 64;
 
 } // namespace
 
-Types::Types(const Regions& regions)
-    : regions_ { regions }
+Types::Types(const CompiledDesign& design, std::string target)
+    : design_ { design }
+    , target_ { std::move(target) }
 {
 }
 
@@ -571,10 +727,17 @@ TypeClass Types::class_of(const Type& type) const
         return TypeClass::universal_real;
     case Type::Kind::standard:
         return standard_row(type.standard).type_class;
+    case Type::Kind::served:
+        return served_class(type.served);
     case Type::Kind::declared:
         break;
     }
-    const auto& definition = definition_of(regions_, type.declared);
+    if (definition_if(design_, type.declared) == nullptr) {
+        // An interface type (6.5.3): the class of its operations (5.8).
+        const auto* const interface = interface_declaration(type);
+        return interface == nullptr ? TypeClass::none : interface_class(*interface);
+    }
+    const auto& definition = definition_of(design_, type.declared);
     switch (definition.form) {
     case vhdl::TypeForm::enumeration:
         return TypeClass::enumeration;
@@ -607,7 +770,7 @@ TypeClass Types::class_of(const Type& type) const
             // base is an anonymous type of that class, not INTEGER or REAL).
             return definition.floating_type ? TypeClass::floating : TypeClass::integer;
         }
-        const auto base = Resolver { regions_ }.from_subtype(definition.base, 0);
+        const auto base = Resolver { design_, target_ }.from_subtype(definition.base, 0);
         if (base == type) {
             throw std::logic_error { "VHDL typing: a type is its own base" };
         }
@@ -621,12 +784,12 @@ TypeClass Types::class_of(const Type& type) const
 
 Type Types::of_type_declaration(const vhdl::Declaration& declaration) const
 {
-    return Resolver { regions_ }.from_declaration(declaration, 0);
+    return Resolver { design_, target_ }.from_declaration(declaration, 0);
 }
 
 Type Types::of_subtype(const vhdl::SubtypeIndication& subtype) const
 {
-    return Resolver { regions_ }.from_subtype(subtype, 0);
+    return Resolver { design_, target_ }.from_subtype(subtype, 0);
 }
 
 Type Types::of_standard(const support::StandardDeclaration declaration) const
@@ -636,7 +799,7 @@ Type Types::of_standard(const support::StandardDeclaration declaration) const
 
 Type Types::of_object(const vhdl::Declaration& declaration) const
 {
-    return Resolver { regions_ }.from_object(declaration, 0);
+    return Resolver { design_, target_ }.from_object(declaration, 0);
 }
 
 Type Types::result_of(const vhdl::Declaration& function) const
@@ -675,11 +838,17 @@ std::size_t Types::dimensions(const Type& array) const
     switch (array.kind) {
     case Type::Kind::standard:
         return standard_row(array.standard).type_class == TypeClass::array ? 1U : 0U;
+    case Type::Kind::served:
+        // INDEX_VECTOR (16.12) is the one array type of STD.REFLECTION.
+        return served_class(array.served) == TypeClass::array ? 1U : 0U;
     case Type::Kind::declared:
         if (class_of(array) != TypeClass::array) {
             return 0U;
         }
-        return definition_of(regions_, array.declared).array_dimensions.size();
+        if (const auto* const parts = interface_parts(array)) {
+            return parts->size() - 1U; // the index parts (5.8.8)
+        }
+        return definition_of(design_, array.declared).array_dimensions.size();
     default:
         return 0U;
     }
@@ -693,11 +862,18 @@ Type Types::element(const Type& array) const
         return row.type_class == TypeClass::array ? Resolver::from_standard(row.element)
                                                   : Type { };
     }
+    case Type::Kind::served:
+        return served_class(array.served) == TypeClass::array
+            ? served(support::vhdl_reflection_declaration(array.served).related)
+            : Type { };
     case Type::Kind::declared: {
         if (class_of(array) != TypeClass::array) {
             return { };
         }
-        const auto& definition = definition_of(regions_, array.declared);
+        if (const auto* const parts = interface_parts(array)) {
+            return of_subtype(parts->back()); // 5.8.8
+        }
+        const auto& definition = definition_of(design_, array.declared);
         return definition.element_subtype ? of_subtype(*definition.element_subtype)
                                           : Type { };
     }
@@ -716,11 +892,19 @@ Type Types::index(const Type& array, const std::size_t dimension) const
         }
         return Resolver::from_standard(row.index);
     }
+    case Type::Kind::served:
+        return served_class(array.served) == TypeClass::array && dimension == 0U
+            ? served(support::vhdl_reflection_declaration(array.served).index)
+            : Type { };
     case Type::Kind::declared: {
         if (class_of(array) != TypeClass::array) {
             return { };
         }
-        const auto& ranges = definition_of(regions_, array.declared).array_dimensions;
+        if (const auto* const parts = interface_parts(array)) {
+            return dimension + 1U < parts->size() ? of_subtype((*parts)[dimension])
+                                                  : Type { };
+        }
+        const auto& ranges = definition_of(design_, array.declared).array_dimensions;
         if (dimension >= ranges.size()) {
             return { };
         }
@@ -730,7 +914,7 @@ Type Types::index(const Type& array, const std::size_t dimension) const
         if (ranges[dimension].implied_index_subtype) {
             return { };
         }
-        return Resolver { regions_ }.from_name(ranges[dimension].index_subtype, 0);
+        return Resolver { design_, target_ }.from_name(ranges[dimension].index_subtype, 0);
     }
     default:
         return { };
@@ -742,7 +926,7 @@ Type Types::record_element(const Type& record, const support::SymbolId element) 
     if (record.kind != Type::Kind::declared || class_of(record) != TypeClass::record) {
         return { };
     }
-    for (const auto& candidate : definition_of(regions_, record.declared).record_elements) {
+    for (const auto& candidate : definition_of(design_, record.declared).record_elements) {
         if (support::vhdl_symbol(candidate.name) == element) {
             return of_subtype(candidate.subtype);
         }
@@ -750,12 +934,41 @@ Type Types::record_element(const Type& record, const support::SymbolId element) 
     return { };
 }
 
+bool Types::lacks_record_element(const Type& record, const support::SymbolId element) const
+{
+    if (record.kind != Type::Kind::declared || class_of(record) != TypeClass::record
+        || definition_if(design_, record.declared) == nullptr) {
+        return false;
+    }
+    return std::ranges::none_of(definition_of(design_, record.declared).record_elements,
+        [&](const vhdl::RecordElement& candidate) {
+            return support::vhdl_symbol(candidate.name) == element;
+        });
+}
+
 Type Types::designated(const Type& type) const
 {
+    if (type.kind == Type::Kind::served) {
+        // A mirror access type designates its protected type (16.12).
+        return served_class(type.served) == TypeClass::access
+            ? served(support::vhdl_reflection_declaration(type.served).related)
+            : Type { };
+    }
     if (type.kind != Type::Kind::declared) {
         return { };
     }
-    const auto& definition = definition_of(regions_, type.declared);
+    // An access or file interface type: its designated or element part
+    // (5.8.9, 5.8.10).
+    if (const auto* const parts = interface_parts(type)) {
+        const auto c = class_of(type);
+        return (c == TypeClass::access || c == TypeClass::file) && parts->size() == 1U
+            ? of_subtype(parts->front())
+            : Type { };
+    }
+    if (definition_if(design_, type.declared) == nullptr) {
+        return { };
+    }
+    const auto& definition = definition_of(design_, type.declared);
     switch (class_of(type)) {
     case TypeClass::access:
         return definition.designated_subtype
@@ -780,12 +993,16 @@ bool Types::has_literal(const Type& type, const support::SymbolId literal,
     switch (type.kind) {
     case Type::Kind::standard:
         return standard_has_literal(type.standard, literal, year);
+    case Type::Kind::served:
+        return served_class(type.served) == TypeClass::enumeration
+            && served_literal(type.served, literal);
     case Type::Kind::declared:
-        if (class_of(type) != TypeClass::enumeration) {
+        if (class_of(type) != TypeClass::enumeration
+            || definition_if(design_, type.declared) == nullptr) {
             return false;
         }
         for (const auto& candidate :
-            definition_of(regions_, type.declared).enumeration_literals) {
+            definition_of(design_, type.declared).enumeration_literals) {
             if (support::vhdl_symbol(candidate.spelling) == literal) {
                 return true;
             }
@@ -823,10 +1040,179 @@ std::string Types::describe(const Type& type) const
         return "universal_real";
     case Type::Kind::standard:
         return vhdl_standard_catalog()[support::catalog_row(type.standard)].name;
+    case Type::Kind::served:
+        return std::string { support::vhdl_reflection_declaration(type.served).designator };
     case Type::Kind::declared:
-        return definition_of(regions_, type.declared).name;
+        if (const auto* const interface = interface_declaration(type)) {
+            return interface->name;
+        }
+        return definition_of(design_, type.declared).name;
     }
     return { };
+}
+
+const std::vector<vhdl::SubtypeIndication>* Types::interface_parts(const Type& type) const
+{
+    const auto* const interface = interface_declaration(type);
+    if (interface == nullptr || !interface->subtype
+        || interface->subtype->unspecified_components.empty()) {
+        return nullptr;
+    }
+    return &interface->subtype->unspecified_components;
+}
+
+const vhdl::Declaration* Types::interface_declaration(const Type& type) const
+{
+    if (type.kind != Type::Kind::declared || !type.declared.valid()
+        || definition_if(design_, type.declared) != nullptr) {
+        return nullptr;
+    }
+    const auto& design = design_;
+    for (const auto id : design.vhdl_declarations_of_type(type.declared)) {
+        const auto view = design.find_declaration(id);
+        if (view && view->vhdl != nullptr
+            && vhdl::is_interface_type(view->vhdl->form)) {
+            return view->vhdl;
+        }
+    }
+    return nullptr;
+}
+
+std::optional<vhdl::SubtypeIndication> subtype_of(
+    const CompiledDesign& design, const Types& types, const Type& type)
+{
+    vhdl::Name mark;
+    vhdl::SubtypeIndication result;
+    if (type.kind == Type::Kind::standard) {
+        mark.standard = type.standard;
+        mark.spelling = std::string { support::name(type.standard) };
+    } else if (type.kind == Type::Kind::declared && type.declared.valid()) {
+        if (const auto* const definition = design.vhdl_hir.find_type(type.declared);
+            definition != nullptr && definition->declaration.valid()) {
+            mark.selected = definition->declaration;
+            mark.spelling = definition->name;
+        } else if (const auto* const interface = types.interface_declaration(type)) {
+            mark.selected = interface->id;
+            mark.spelling = interface->name;
+        } else {
+            return std::nullopt;
+        }
+        result.type_mark.target = type.declared;
+    } else {
+        return std::nullopt;
+    }
+    mark.canonical = support::canonical_vhdl_spelling(mark.spelling);
+    if (!mark.text().empty()) {
+        mark.symbol = support::vhdl_symbol(mark.text());
+    }
+    mark.analyzed = true;
+    result.type_mark.spelling = mark.spelling;
+    result.written_type_mark = std::move(mark);
+    return result;
+}
+
+std::vector<InterfacePartActual> interface_part_actuals(
+    const CompiledDesign& design, const Types& types, const vhdl::Declaration& formal,
+    const Type& actual)
+{
+    std::vector<InterfacePartActual> result;
+    const auto walk = [&](const auto& self, const vhdl::SubtypeIndication& owner,
+                          const Type& owner_actual) -> void {
+        const auto& parts = owner.unspecified_components;
+        const auto array = owner.unspecified_class == vhdl::UnspecifiedTypeClass::array;
+        for (std::size_t index { }; index < parts.size(); ++index) {
+            // 5.8.8: the index parts, then the element part; 5.8.9/5.8.10:
+            // the designated or element part.
+            const Type part_actual = !owner_actual ? Type { }
+                : array ? (index + 1U < parts.size() ? types.index(owner_actual, index)
+                                                     : types.element(owner_actual))
+                        : types.designated(owner_actual);
+            const auto& part = parts[index];
+            if (part.written_type_mark && part.written_type_mark->selected) {
+                const auto* const declaration
+                    = design.vhdl_hir.find_declaration(*part.written_type_mark->selected);
+                if (declaration != nullptr
+                    && declaration->form == vhdl::DeclarationForm::interface_type_part
+                    && part_actual) {
+                    result.push_back({ declaration->id, part_actual });
+                }
+            }
+            self(self, part, part_actual);
+        }
+    };
+    if (formal.subtype) {
+        walk(walk, *formal.subtype, actual);
+    }
+    return result;
+}
+
+std::unordered_map<std::uint8_t, DeclarationId> type_operations(
+    const Types& types, const Type& type)
+{
+    std::unordered_map<std::uint8_t, DeclarationId> result;
+    if (type.kind != Type::Kind::declared) {
+        return result;
+    }
+    const auto& design = types.design();
+    const auto* const definition = design.vhdl_hir.find_type(type.declared);
+    const auto* const declared = definition == nullptr
+        ? nullptr : design.vhdl_hir.find_declaration(definition->declaration);
+    const auto members = declared == nullptr
+        ? std::nullopt : design.vhdl_declarations_in_scope(declared->scope);
+    if (!members) {
+        return result;
+    }
+    // The predefined operation, its designator, arity, and result: the
+    // type (T), BOOLEAN or STRING (5.8.2-5.8.7, 9.2).
+    using Op = vhdl::PredefinedOperation;
+    enum class Result : std::uint8_t { type, boolean, string };
+    struct Operator {
+        Op operation;
+        std::string_view designator;
+        std::size_t arity;
+        Result result;
+    };
+    static constexpr Operator operators[] {
+        { Op::eq, "=", 2U, Result::boolean }, { Op::ne, "/=", 2U, Result::boolean },
+        { Op::lt, "<", 2U, Result::boolean }, { Op::le, "<=", 2U, Result::boolean },
+        { Op::gt, ">", 2U, Result::boolean }, { Op::ge, ">=", 2U, Result::boolean },
+        { Op::add, "+", 2U, Result::type }, { Op::subtract, "-", 2U, Result::type },
+        { Op::multiply, "*", 2U, Result::type }, { Op::divide, "/", 2U, Result::type },
+        { Op::modulus, "mod", 2U, Result::type }, { Op::remainder, "rem", 2U, Result::type },
+        { Op::identity, "+", 1U, Result::type }, { Op::negation, "-", 1U, Result::type },
+        { Op::absolute, "abs", 1U, Result::type },
+        { Op::minimum, "minimum", 2U, Result::type }, { Op::maximum, "maximum", 2U, Result::type },
+        { Op::to_string, "to_string", 1U, Result::string },
+    };
+    const auto boolean = Types::standard(support::StandardDeclaration::boolean);
+    const auto string = Types::standard(support::StandardDeclaration::string);
+    for (const auto id : *members) {
+        const auto* const function = design.vhdl_hir.find_declaration(id);
+        if (function == nullptr || !function->callable || !function->callable->function
+            || !function->callable->return_type) {
+            continue;
+        }
+        const auto symbol = support::vhdl_symbol(function->name);
+        for (const auto& candidate : operators) {
+            const auto key = static_cast<std::uint8_t>(candidate.operation);
+            if (result.contains(key) || function->callable->formals.size() != candidate.arity
+                || symbol != support::vhdl_symbol(candidate.designator)) {
+                continue;
+            }
+            const auto& wanted = candidate.result == Result::boolean ? boolean
+                : candidate.result == Result::string                 ? string
+                                                                     : type;
+            const bool operands = std::ranges::all_of(function->callable->formals,
+                [&](const DeclarationId formal) {
+                    const auto* const record = design.vhdl_hir.find_declaration(formal);
+                    return record != nullptr && types.of_object(*record) == type;
+                });
+            if (operands && types.of_subtype(*function->callable->return_type) == wanted) {
+                result.emplace(key, id);
+            }
+        }
+    }
+    return result;
 }
 
 std::uint16_t edition_of(const Regions& regions, const ScopeId scope)

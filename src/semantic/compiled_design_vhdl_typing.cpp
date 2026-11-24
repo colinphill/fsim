@@ -14,12 +14,18 @@
 
 #include "fsim/project/project.hpp"
 #include "fsim/semantic/compiled_design.hpp"
+#include "fsim/semantic/compiled_design_resolver.hpp"
 #include "fsim/semantic/vhdl_hir.hpp"
+#include "fsim/semantic/vhdl_interface_package_map.hpp"
+#include "compiled_design_vhdl_instantiation.hpp"
+#include "fsim/semantic/vhdl_standard_catalog.hpp"
+#include "fsim/semantic/vhdl_standard_declaration.hpp"
 #include "fsim/support/expression_marker.hpp"
 #include "fsim/support/native_filesystem.hpp"
 #include "fsim/support/symbol.hpp"
 #include "fsim/support/vhdl_identifier.hpp"
 
+#include <map>
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
@@ -60,6 +66,9 @@ struct Meaning {
     support::StandardDeclaration standard { support::StandardDeclaration::none };
     vhdl::PredefinedOperation operation { vhdl::PredefinedOperation::none };
     std::optional<vhdl::PredefinedAttribute> attribute;
+    /// A method of a STD.REFLECTION protected type (2019 16.12): its row of
+    /// support::vhdl_reflection_methods (Profile::served_method).
+    std::optional<std::uint16_t> served_method;
     /// The type each operand must have (none: the operand is typed without
     /// a context, or not at all), parallel to the node's operands.
     std::vector<Type> operands;
@@ -119,13 +128,14 @@ struct Interpretations {
 
 class Typing {
 public:
+    // `edition`: the edition of the units typed (Types' canonical target).
     Typing(CompiledDesign& design, const Regions& regions, const Lookup& lookup,
-        diagnostic::Engine& diagnostics)
+        diagnostic::Engine& diagnostics, std::string edition)
         : design_ { design }
         , regions_ { regions }
         , lookup_ { lookup }
         , diagnostics_ { diagnostics }
-        , types_ { regions }
+        , types_ { regions.design(), std::move(edition) }
         , operations_ { types_ }
     {
         auto& expressions = design_.vhdl_hir.mutable_expressions();
@@ -206,6 +216,7 @@ public:
             "compiled_design_vhdl_typing.cpp:Typing::run: declarations of the units");
         for (const auto position : owned_positions(&CompiledVhdlUnitItems::declarations)) {
             type_declaration(design_.vhdl_hir.declarations()[position]);
+            type_alias_target(position);
         }
         shadow_owned(design_.vhdl_hir.types(), &CompiledVhdlUnitItems::types,
             [&](const vhdl::TypeDefinition& type) {
@@ -233,6 +244,24 @@ public:
         for (const auto position : owned_positions(&CompiledVhdlUnitItems::instances)) {
             type_instance(design_.vhdl_hir.instances()[position]);
         }
+        // The binding indications of configuration declarations and
+        // configuration specifications (7.3.2).
+        for (std::size_t position { }; position < design_.vhdl_hir.units().size(); ++position) {
+            const auto& unit = design_.vhdl_hir.units()[position];
+            if (unit.id.valid() && units_.contains(unit.id.value())
+                && (unit.configuration || !unit.component_configurations.empty())) {
+                type_configurations(design_.vhdl_hir.mutable_units()[position]);
+            }
+        }
+        // A design unit that is a package instantiation (4.9).
+        for (const auto& unit : design_.vhdl_hir.units()) {
+            if (!unit.id.valid() || !unit.package_instance) {
+                continue;
+            }
+            if (const auto scope = regions_.unit_scope(unit.id); scope && owned(*scope)) {
+                type_package_map(*unit.package_instance, *scope);
+            }
+        }
         // A physical literal has the type of its unit whatever its context
         // (5.2.4.1, 9.3.2): one left untyped under an unmodeled parent (a
         // projected package's aggregate, BD2) is typed alone.
@@ -242,10 +271,26 @@ public:
             [](const Expression&) { return true; },
             "compiled_design_vhdl_typing.cpp:Typing::run: expressions of the units");
         for (const auto position : owned_positions(&CompiledVhdlUnitItems::expressions)) {
-            const auto& e = design_.vhdl_hir.expressions()[position];
+            auto& e = design_.vhdl_hir.mutable_expressions()[position];
             if (e.marker == support::ExpressionMarker::vhdl_physical
                 && !typed_.contains(e.id.value())) {
                 physical.push_back(e.id);
+            }
+            // A qualified expression's name is its type mark (9.3.5),
+            // whether or not its operand was typed: the name records the
+            // mark as analysis resolved it (record_on_name does so for a
+            // typed one), so no later phase looks it up by its spelling
+            // (gate BD2 K3).
+            if (e.marker == support::ExpressionMarker::vhdl_qualified
+                && e.referenced_name && !e.referenced_name->analyzed
+                && e.qualified_type_mark && e.qualified_type_mark->analyzed) {
+                auto& name = *e.referenced_name;
+                const auto& mark = *e.qualified_type_mark;
+                name.selected = mark.selected;
+                name.overloads = mark.overloads;
+                name.standard = mark.standard;
+                name.selected_parts = mark.selected_parts;
+                name.analyzed = true;
             }
         }
         for (const auto id : physical) {
@@ -277,6 +322,55 @@ private:
             positions.insert(positions.end(), listed.begin(), listed.end());
         }
         std::ranges::sort(positions);
+        // A generic-mapped package copy keeps its template's typing (4.9;
+        // gate BD2 E3): not owned (see owned()).
+        {
+            const auto& hir = design_.vhdl_hir;
+            const auto copy = [&](const std::uint32_t position) {
+                if (table == &CompiledVhdlUnitItems::declarations) {
+                    return regions_.instance_copy(hir.declarations()[position].scope);
+                }
+                if (table == &CompiledVhdlUnitItems::types) {
+                    const auto* owner
+                        = hir.find_declaration(hir.types()[position].declaration);
+                    return owner != nullptr && regions_.instance_copy(owner->scope);
+                }
+                if (table == &CompiledVhdlUnitItems::statements) {
+                    return regions_.instance_copy(hir.statements()[position].scope);
+                }
+                if (table == &CompiledVhdlUnitItems::expressions) {
+                    return regions_.instance_copy(hir.expressions()[position].scope);
+                }
+                if (table == &CompiledVhdlUnitItems::instances) {
+                    return regions_.instance_copy(hir.instances()[position].scope);
+                }
+                return false;
+            };
+            std::erase_if(positions, copy);
+            if (within_) {
+                const auto outside = [&](const std::uint32_t position) {
+                    if (table == &CompiledVhdlUnitItems::declarations) {
+                        return !in_region(hir.declarations()[position].scope);
+                    }
+                    if (table == &CompiledVhdlUnitItems::types) {
+                        const auto* owner
+                            = hir.find_declaration(hir.types()[position].declaration);
+                        return owner == nullptr || !in_region(owner->scope);
+                    }
+                    if (table == &CompiledVhdlUnitItems::statements) {
+                        return !in_region(hir.statements()[position].scope);
+                    }
+                    if (table == &CompiledVhdlUnitItems::expressions) {
+                        return !in_region(hir.expressions()[position].scope);
+                    }
+                    if (table == &CompiledVhdlUnitItems::instances) {
+                        return !in_region(hir.instances()[position].scope);
+                    }
+                    return false;
+                };
+                std::erase_if(positions, outside);
+            }
+        }
         return positions;
     }
 
@@ -310,9 +404,40 @@ private:
 
     [[nodiscard]] bool owned(const ScopeId scope) const
     {
+        if (regions_.instance_copy(scope)) {
+            return false; // a generic-mapped copy (4.9, 4.4; BD2 E3)
+        }
         const auto* unit = regions_.unit_of(scope);
-        return unit != nullptr && unit->id.valid() && units_.contains(unit->id.value());
+        return unit != nullptr && unit->id.valid() && units_.contains(unit->id.value())
+            && in_region(scope);
     }
+
+    /// Whether `scope` is the region this run is limited to or one it
+    /// encloses (type_vhdl_region); always true for a run over whole units.
+    [[nodiscard]] bool in_region(const ScopeId scope) const
+    {
+        if (!within_) {
+            return true;
+        }
+        const auto& scopes = design_.semantics.scopes();
+        std::optional<ScopeId> current = scope;
+        for (std::size_t steps { }; current && steps < 4096U; ++steps) {
+            if (*current == *within_) {
+                return true;
+            }
+            if (current->value() >= scopes.size()) {
+                return false;
+            }
+            current = scopes[current->value()].parent;
+        }
+        return false;
+    }
+
+public:
+    /// Limits the run to the region `region` (type_vhdl_region).
+    void limit_to(const ScopeId region) { within_ = region; }
+
+private:
 
     [[nodiscard]] Expression* node(const ExpressionId id)
     {
@@ -378,13 +503,16 @@ private:
 
     /// Two explicitly declared overloadable homographs (same parameter and
     /// result type profile, 12.3) seen from a reference in `reference`:
-    /// declared immediately within the same declarative region they are one
-    /// subprogram (other homographs there are illegal, 12.3); otherwise a
-    /// homograph in a region enclosing the reference hides one in a region
-    /// further out (12.3) and one only potentially visible through a use
-    /// clause (12.4 a); homographs only potentially visible through use
-    /// clauses, declared in different regions, are both made directly
-    /// visible (12.4 c).
+    /// declared immediately within the same declarative region, a
+    /// subprogram declaration and a subprogram body are one subprogram
+    /// (4.10: the body completes the declaration it conforms to), while
+    /// two declarations or two bodies are distinct homographs (an error
+    /// outside a generic-mapped copy, 12.3; in a copy, 4.9, both stay and a
+    /// call both fit is ambiguous, 12.5); otherwise a homograph in a region
+    /// enclosing the reference hides one in a region further out (12.3) and
+    /// one only potentially visible through a use clause (12.4 a);
+    /// homographs only potentially visible through use clauses, declared in
+    /// different regions, are both made directly visible (12.4 c).
     [[nodiscard]] HomographOrder homograph_order(const DeclarationId first,
         const DeclarationId second, const ScopeId reference) const
     {
@@ -397,7 +525,9 @@ private:
             throw std::logic_error { "VHDL typing: an overload profile names no declaration" };
         }
         if (declarative_region(a->scope) == declarative_region(b->scope)) {
-            return HomographOrder::same;
+            return subprogram_body(first) != subprogram_body(second)
+                ? HomographOrder::same
+                : HomographOrder::both;
         }
         const auto depth_a = enclosing_depth(a->scope, reference);
         const auto depth_b = enclosing_depth(b->scope, reference);
@@ -423,6 +553,37 @@ private:
     [[nodiscard]] Type standard_type(const support::StandardDeclaration row) const
     {
         return Types::standard(row);
+    }
+
+    // Every edition mixes (owner 11-23, rule 6), but a VHDL-1987 subprogram
+    // with a parameter of a file type (a 1987 file parameter is an interface
+    // object of mode IN or OUT, not a file object, 1076-1987 4.3.3) cannot
+    // be called from a unit of another edition.
+    void check_1987_file_parameters(const DeclarationId callee, const ScopeId caller,
+        const SourceSpanId source)
+    {
+        const auto* const declaration = this->declaration(callee);
+        if (declaration == nullptr || !declaration->callable) {
+            return;
+        }
+        const auto* const callee_unit = regions_.unit_of(declaration->scope);
+        const auto* const caller_unit = regions_.unit_of(caller);
+        if (callee_unit == nullptr || caller_unit == nullptr
+            || callee_unit->standard != "1987" || caller_unit->standard == "1987") {
+            return;
+        }
+        for (const auto formal : declaration->callable->formals) {
+            const auto* const record = this->declaration(formal);
+            if (record != nullptr
+                && types_.class_of(types_.of_object(*record)) == TypeClass::file) {
+                error("FSIM-FE-VHORDER-011",
+                    "a VHDL-" + caller_unit->standard + " unit cannot call VHDL-1987 subprogram '"
+                        + declaration->name + "': its parameter '" + record->name
+                        + "' is a VHDL-1987 file parameter",
+                    source);
+                return;
+            }
+        }
     }
 
     // ---- diagnostics -----------------------------------------------------
@@ -500,12 +661,36 @@ private:
         return text;
     }
 
-    [[nodiscard]] static std::string shown(const Expression& expression)
+    /// The expression as a diagnostic names it: its name or text; an
+    /// allocator by `new` and its subtype mark (9.3.7), a physical literal
+    /// by its unit (5.2.4), a qualified expression by its type mark (9.3.5).
+    [[nodiscard]] std::string shown(const Expression& expression)
     {
         if (expression.referenced_name && !expression.referenced_name->spelling.empty()) {
             return expression.referenced_name->spelling;
         }
-        return expression.text;
+        if (!expression.text.empty()) {
+            return expression.text;
+        }
+        if (expression.kind == vhdl::ExpressionKind::aggregate) {
+            return "aggregate";
+        }
+        switch (expression.marker) {
+        case support::ExpressionMarker::vhdl_new:
+        case support::ExpressionMarker::vhdl_new_qualified: {
+            const auto* const allocated
+                = expression.operands.empty() ? nullptr : node(expression.operands.front());
+            return allocated == nullptr || allocated->marker_argument.empty()
+                ? std::string { "new" }
+                : "new " + allocated->marker_argument;
+        }
+        case support::ExpressionMarker::vhdl_physical:
+        case support::ExpressionMarker::vhdl_qualified:
+        case support::ExpressionMarker::vhdl_subtype:
+            return expression.marker_argument;
+        default:
+            return expression.text;
+        }
     }
 
     // ---- candidates ------------------------------------------------------
@@ -543,6 +728,12 @@ private:
     [[nodiscard]] std::vector<Profile> overloads(const support::SymbolId designator,
         const ScopeId scope, const SourceSpanId source, const vhdl::Name* name)
     {
+        // A method of a protected-type object (5.6.2): the subprograms of
+        // that designator the object's protected type declares, selected by
+        // the object's type (8.3), not by visibility.
+        if (name != nullptr && method_name(*name)) {
+            return method_overloads(*name, designator);
+        }
         std::vector<Profile> result;
         const auto edition = year(scope);
         const auto add = [&](Profile profile) {
@@ -593,15 +784,7 @@ private:
         // literal whose parameter and result type profile it matches.
         const auto signature_matches = [&](const vhdl::AliasSignature& signature,
                                            const Profile& profile) {
-            if (signature.parameters.size() != profile.parameters.size()) {
-                return false;
-            }
-            for (std::size_t index { }; index < signature.parameters.size(); ++index) {
-                if (types_.of_subtype(signature.parameters[index]) != profile.parameters[index]) {
-                    return false;
-                }
-            }
-            return !signature.result || types_.of_subtype(*signature.result) == profile.result;
+            return alias_signature_matches(signature, profile);
         };
         // The signatures of the aliases being expanded, outermost first: an
         // alias of an alias (6.6.3, `alias h is to_hex_string [T return
@@ -639,9 +822,22 @@ private:
                     }
                 }
             }
+            for (auto& profile : served_profiles(resolution, named, edition)) {
+                if ((signature == nullptr || signature_matches(*signature, profile))
+                    && admitted(profile)) {
+                    add(std::move(profile));
+                }
+            }
         };
         const auto add_declaration = [&](const vhdl::Declaration* found, const auto& self,
                                          const std::size_t depth) -> void {
+            // A subprogram instance denotes the subprogram its copy declares
+            // (4.4).
+            if (found != nullptr) {
+                if (const auto* const subprogram = vhdl_instance_subprogram(design_, *found)) {
+                    found = subprogram;
+                }
+            }
             if (found != nullptr && found->form == vhdl::DeclarationForm::alias
                 && !found->subtype && found->alias_target) {
                 if (depth > 64U) {
@@ -734,6 +930,50 @@ private:
                 for (auto& profile : operations_.implicit(*type, designator, edition)) {
                     add(std::move(profile));
                 }
+            }
+        }
+        for (auto& profile : served_profiles(resolution, designator, edition)) {
+            add(std::move(profile));
+        }
+        return result;
+    }
+
+    /// The type or subtype of the compiler-served STD.REFLECTION (2019
+    /// 16.12) a type mark `name` denotes as analysis stored it; none for
+    /// any other name (a TYPE_CLASS literal too).
+    [[nodiscard]] static support::VhdlReflectionMember served_mark(const vhdl::Name& name) noexcept
+    {
+        if (name.entity != vhdl::NameEntity::served
+            || name.served_member == support::VhdlReflectionMember::none
+            || support::vhdl_reflection_declaration(name.served_member).kind
+                == support::VhdlReflectionKind::literal) {
+            return support::VhdlReflectionMember::none;
+        }
+        return name.served_member;
+    }
+
+    /// The overloadable entities of STD.REFLECTION (2019 16.12) a
+    /// resolution denotes, which have no declaration: TYPE_CLASS's
+    /// literals (5.2.2.1) and the operations its types implicitly declare
+    /// (5.2.6, 5.3.2.4, 5.4.3).
+    [[nodiscard]] std::vector<Profile> served_profiles(const Resolution& resolution,
+        const support::SymbolId designator, const std::uint16_t edition) const
+    {
+        std::vector<Profile> result;
+        for (const auto member : resolution.served) {
+            const auto& row = support::vhdl_reflection_declaration(member);
+            if (row.kind != support::VhdlReflectionKind::literal) {
+                continue;
+            }
+            Profile literal;
+            literal.source = Profile::Source::served;
+            literal.served = member;
+            literal.result = Types::served(row.related);
+            result.push_back(std::move(literal));
+        }
+        for (const auto type : resolution.served_implicit) {
+            for (auto& profile : operations_.implicit_served(type, designator, edition)) {
+                result.push_back(std::move(profile));
             }
         }
         return result;
@@ -1112,6 +1352,93 @@ private:
         return found != nullptr && found->callable && found->callable->return_type.has_value();
     }
 
+    /// The subtype indication of the formal at `formal` of the declared
+    /// subprogram of `profile` when it is an unspecified type indication of
+    /// a scalar or private class (IEEE 1076-2019 6.5.2, 6.5.3, 5.8.2-5.8.7):
+    /// the formal's type is anonymous, inferred from its actual. Nullptr
+    /// otherwise (array, access and file classes stay open).
+    [[nodiscard]] const vhdl::SubtypeIndication* anonymous_formal_subtype(
+        const Profile& profile, const std::size_t formal) const
+    {
+        if (profile.source != Profile::Source::declaration) {
+            return nullptr;
+        }
+        const auto* const callable = declaration(profile.declaration);
+        if (callable == nullptr || !callable->callable
+            || formal >= callable->callable->formals.size()) {
+            return nullptr;
+        }
+        const auto* const parameter = declaration(callable->callable->formals[formal]);
+        if (parameter == nullptr || !parameter->subtype
+            || parameter->subtype->written_type_mark
+            || !parameter->subtype->unspecified_components.empty()
+            || parameter->subtype->unspecified_array_index_count != 0U) {
+            return nullptr;
+        }
+        using Class = vhdl::UnspecifiedTypeClass;
+        switch (parameter->subtype->unspecified_class) {
+        case Class::private_type:
+        case Class::scalar:
+        case Class::discrete:
+        case Class::integer:
+        case Class::physical:
+        case Class::floating:
+            return &*parameter->subtype;
+        default:
+            return nullptr;
+        }
+    }
+
+    /// The type of the actual `actual` of a formal of the anonymous type of
+    /// class `type_class` (IEEE 1076-2019 6.5.3, 5.8.2-5.8.7): its one
+    /// interpretation of a type of that class. Nullopt when the actual is
+    /// not typed here, has interpretations of several such types, or only a
+    /// universal type (no type to infer).
+    [[nodiscard]] std::optional<Type> inferred_actual_type(const ExpressionId actual,
+        const vhdl::UnspecifiedTypeClass type_class)
+    {
+        const auto admits = [&](const TypeClass of) {
+            using Class = vhdl::UnspecifiedTypeClass;
+            switch (type_class) {
+            case Class::private_type:
+                // 5.8.2: any type but a file or protected type.
+                return of != TypeClass::none && of != TypeClass::file
+                    && of != TypeClass::protected_type
+                    && of != TypeClass::universal_integer
+                    && of != TypeClass::universal_real;
+            case Class::scalar:
+                return of == TypeClass::enumeration || of == TypeClass::integer
+                    || of == TypeClass::physical || of == TypeClass::floating;
+            case Class::discrete:
+                return of == TypeClass::enumeration || of == TypeClass::integer;
+            case Class::integer:
+                return of == TypeClass::integer;
+            case Class::physical:
+                return of == TypeClass::physical;
+            case Class::floating:
+                return of == TypeClass::floating;
+            default:
+                return false;
+            }
+        };
+        const auto& found = interpret(actual);
+        if (found.unmodeled) {
+            return std::nullopt;
+        }
+        std::optional<Type> result;
+        for (const auto& meaning : found.list) {
+            if (!meaning.type || meaning.pseudo != Pseudo::none || meaning.type_mark
+                || !admits(types_.class_of(meaning.type))) {
+                continue;
+            }
+            if (result && *result != meaning.type) {
+                return std::nullopt;
+            }
+            result = meaning.type;
+        }
+        return result;
+    }
+
     /// Applies `profile` to the actuals `operands` with the formal
     /// designators `names` (empty: positional; 6.5.7.1, 4.2.2.1); the
     /// interpretation, or nullopt when the actuals do not fit.
@@ -1122,9 +1449,9 @@ private:
         if (profile.source == Profile::Source::declaration) {
             if (const auto* found = declaration(profile.declaration);
                 found != nullptr && generic_subprogram(*found)) {
-                // A generic subprogram or an instance of one (4.2.1, 4.4):
-                // its profile depends on the instantiation, re-analyzed in
-                // gate BD2 (V4); the call is census-counted, not typed.
+                // An instance of a generic subprogram whose copy is not
+                // made yet (4.4): its profile is the copy's; the call is
+                // census-counted, not typed.
                 Meaning meaning;
                 meaning.type = profile.result;
                 meaning.open = true;
@@ -1181,19 +1508,41 @@ private:
         meaning.type = profile.result;
         // A function whose result type is an interface type (6.5.3) has an
         // unknown result type (BD2, V4).
-        meaning.open = function_profile(profile)
-            && (!profile.result || types_.class_of(profile.result) == TypeClass::none);
+        meaning.open = function_profile(profile) && unknown_type(profile.result);
         meaning.operands.resize(operands.size());
         meaning.formals.resize(operands.size(), vhdl::no_formal);
+        // IEEE 1076-2019 6.5.2, 6.5.3: the anonymous type of a formal
+        // written with an unspecified type indication (`L, R : type is range
+        // <>`) is the type of its actual; formals of one inference identity
+        // denote one type. Actuals that infer no one type leave the call
+        // open: elaboration reports it (FSIM-ELAB-VHUNSPEC-001).
+        std::map<std::string, Type> inferred;
         for (std::size_t index { }; index < count; ++index) {
             const auto formal = *formal_of[index];
-            if (!profile.parameters[formal]
-                || types_.class_of(profile.parameters[formal]) == TypeClass::none) {
-                meaning.open = true; // an interface type (6.5.3): BD2 (V4)
-            }
             // 4.3.2.2: the actual of a partial formal or of a formal with a
             // conversion has the type of that part, or the conversion's.
             auto want = profile.parameters[formal];
+            if (unknown_type(want)) {
+                const auto* const subtype = associations[index]
+                    ? nullptr
+                    : anonymous_formal_subtype(profile, formal);
+                const auto actual_type = subtype != nullptr
+                    ? inferred_actual_type(operands[index + first], subtype->unspecified_class)
+                    : std::nullopt;
+                if (!actual_type) {
+                    meaning.open = true; // a classified interface type (6.5.3, 5.8.3-5.8.10)
+                } else {
+                    const auto key = subtype->unspecified_inference_identity.empty()
+                        ? "#" + std::to_string(formal)
+                        : subtype->unspecified_inference_identity;
+                    const auto [found, inserted] = inferred.emplace(key, *actual_type);
+                    if (!inserted && found->second != *actual_type) {
+                        meaning.open = true;
+                    } else {
+                        want = *actual_type;
+                    }
+                }
+            }
             if (associations[index]) {
                 want = associations[index]->actual;
                 meaning.open = meaning.open || associations[index]->unknown;
@@ -1260,6 +1609,13 @@ private:
             meaning.operation = profile.operation;
             // 9.3.6: P / P of one physical type is a convertible operand.
             break;
+        case Profile::Source::served:
+            // A method of a STD.REFLECTION protected type, or a TYPE_CLASS
+            // literal (2019 16.12): no declaration; the type is stored.
+            meaning.kind = profile.served_method ? Interpretation::function_call
+                                                 : Interpretation::enumeration_literal;
+            meaning.served_method = profile.served_method;
+            break;
         }
         // 9.3.6: P / P of one physical type (universal_integer) is a
         // convertible universal operand; no other predefined operation has
@@ -1306,7 +1662,14 @@ private:
             return result;
         }
         const auto& e = *expression;
-        if (e.user_attribute_value) {
+        // The value of a user-defined attribute name (7.2, 16.2) is the
+        // front end's copy of its specification's expression, qualified by
+        // the attribute's type mark (9.3.5): typed as that qualified
+        // expression, by the mark name analysis resolved. A copy without
+        // the mark is not modeled.
+        if (e.user_attribute_value
+            && (e.marker != Marker::vhdl_qualified || !e.qualified_type_mark
+                || !e.qualified_type_mark->analyzed)) {
             result.unmodeled = true;
             return result;
         }
@@ -1324,6 +1687,23 @@ private:
         }
         case Marker::vhdl_member:
             return member(e);
+        case Marker::vhdl_external:
+            return external(e);
+        case Marker::vhdl_subtype: {
+            // The subtype indication of an allocator or an external name
+            // (9.3.7, 8.7): its type mark as analysis resolved it.
+            const auto type = e.qualified_type_mark ? mark_type(*e.qualified_type_mark) : Type { };
+            if (!type) {
+                result.unmodeled = true;
+                return result;
+            }
+            Meaning meaning;
+            meaning.type = type;
+            meaning.kind = Interpretation::type_mark;
+            meaning.type_mark = true;
+            result.list.push_back(std::move(meaning));
+            return result;
+        }
         case Marker::vhdl_dereference:
             return dereference(e);
         case Marker::vhdl_new:
@@ -1452,8 +1832,13 @@ private:
                 meaning.type = types_.of_object(found);
             }
             meaning.kind = Interpretation::object;
-            meaning.signal = found.form == Form::signal || found.form == Form::port
-                || found.object_class == vhdl::ObjectClass::signal;
+            // A port is a signal (6.5.2); a subprogram formal (also a port
+            // declaration in the HIR) of class variable or file is not.
+            meaning.signal = found.form == Form::signal
+                || found.object_class == vhdl::ObjectClass::signal
+                || (found.form == Form::port
+                    && found.object_class != vhdl::ObjectClass::variable
+                    && found.object_class != vhdl::ObjectClass::file);
             if (!meaning.type) {
                 return std::nullopt;
             }
@@ -1500,6 +1885,16 @@ private:
             result.unmodeled = true;
             return result;
         }
+        // A type or subtype mark of the compiler-served STD.REFLECTION
+        // (2019 16.12), which has no declaration: the type its row names.
+        if (const auto served = served_mark(name); served != support::VhdlReflectionMember::none) {
+            Meaning meaning;
+            meaning.type = Types::served(served);
+            meaning.kind = Interpretation::type_mark;
+            meaning.type_mark = true;
+            result.list.push_back(std::move(meaning));
+            return result;
+        }
         // A member of a package instance or a generic subprogram (4.9,
         // 4.4): typed with the instance in BD2 (V4).
         if (generic_named(parts.back(), e.scope, e.source, name)) {
@@ -1513,17 +1908,25 @@ private:
                 found != nullptr && found->form != vhdl::DeclarationForm::function
                 && !found->callable) {
                 if (auto object = denoted(*found, e.scope)) {
-                    // How many parts name analysis consumed: those up to the
-                    // object's designator (the first part matching it).
+                    // How many parts name analysis consumed: as it stored
+                    // them (Name::selected_parts, the parts up to the
+                    // object), else those up to the object's designator
+                    // (the first part matching it).
                     std::size_t consumed = parts.size();
-                    const auto designator = support::vhdl_symbol(
-                        !found->spelling.empty() && support::is_extended_vhdl_identifier(found->spelling)
-                            ? std::string_view { found->spelling }
-                            : std::string_view { found->name });
-                    for (std::size_t index { }; index < parts.size(); ++index) {
-                        if (parts[index] == designator) {
-                            consumed = index + 1U;
-                            break;
+                    const bool stored_split
+                        = name.selected_parts != 0U && name.selected_parts < parts.size();
+                    if (stored_split) {
+                        consumed = name.selected_parts;
+                    } else {
+                        const auto designator = support::vhdl_symbol(
+                            !found->spelling.empty() && support::is_extended_vhdl_identifier(found->spelling)
+                                ? std::string_view { found->spelling }
+                                : std::string_view { found->name });
+                        for (std::size_t index { }; index < parts.size(); ++index) {
+                            if (parts[index] == designator) {
+                                consumed = index + 1U;
+                                break;
+                            }
                         }
                     }
                     if (object->type_mark) {
@@ -1535,7 +1938,38 @@ private:
                         if (types_.class_of(type) == TypeClass::access) {
                             type = types_.designated(type); // implicit dereference (8.3)
                         }
-                        type = types_.record_element(type, parts[index]);
+                        // The last suffix of a protected-type object is a
+                        // method: a call without actuals (5.6.2, 9.3.4).
+                        if (index + 1U == parts.size() && index == consumed
+                            && types_.class_of(type) == TypeClass::protected_type) {
+                            for (const auto& profile : method_overloads(name, parts[index])) {
+                                if (!function_profile(profile)) {
+                                    continue;
+                                }
+                                if (auto meaning = apply(profile, e.operands, e.argument_symbols, 0U)) {
+                                    result.list.push_back(std::move(*meaning));
+                                }
+                            }
+                            if (result.list.empty()) {
+                                result.unmodeled = true;
+                            }
+                            return result;
+                        }
+                        // `.all` (8.3) is not modeled here.
+                        static const auto all = support::vhdl_symbol("all"); // interned once
+                        if (parts[index] == all) {
+                            type = { };
+                            break;
+                        }
+                        const auto element = types_.record_element(type, parts[index]);
+                        // 8.3: a suffix selecting from an object of a record
+                        // type is the simple name of an element of that
+                        // record type.
+                        if (!element && stored_split
+                            && types_.lacks_record_element(type, parts[index])) {
+                            report_missing_element(e, index);
+                        }
+                        type = element;
                     }
                     if (!type) {
                         result.unmodeled = true;
@@ -1568,10 +2002,9 @@ private:
         const auto designator = parts.back();
         if (parts.size() == 1U && !name.selected && name.overloads.empty()) {
             // A statement label (implicitly declared, 11.1) denotes no
-            // value: the name has no interpretation (12.3, 12.5). Members of
-            // compiler-projected packages are census-counted (BD2).
+            // value: the name has no interpretation (12.3, 12.5).
             const auto visible = lookup_.visible(designator, e.scope, regions_.begin(e.source));
-            if (visible.undeclared && !visible.undeclared_projected
+            if (visible.undeclared
                 && visible.candidates.empty() && visible.units.empty()) {
                 return result;
             }
@@ -1601,17 +2034,200 @@ private:
         return depth;
     }
 
-    /// A generic subprogram or an instance of one (4.2.1, 4.4): its formal
-    /// types depend on the instantiation, re-analyzed in gate BD2 (V4).
-    [[nodiscard]] static bool generic_subprogram(const vhdl::Declaration& found)
+    /// Whether `name` denotes uninstantiated subprograms only (4.2.1): no
+    /// stored selection or overload is anything else, and one is a
+    /// template. Such a name shall not be called except recursively within
+    /// its own body, where the subprogram the template region declares is
+    /// the callee instead.
+    [[nodiscard]] bool names_uninstantiated_only(const vhdl::Name& name) const
     {
         using Form = vhdl::DeclarationForm;
-        return found.form == Form::generic_function_template
-            || found.form == Form::generic_procedure_template
-            || found.form == Form::generic_function_instance
-            || found.form == Form::generic_procedure_instance
-            || found.form == Form::generic_function
-            || found.form == Form::generic_procedure;
+        bool any { };
+        const auto template_declaration = [&](const DeclarationId id) {
+            const auto* found = declaration(id);
+            const bool is_template = found != nullptr
+                && (found->form == Form::generic_function_template
+                    || found->form == Form::generic_procedure_template);
+            any = any || is_template;
+            return is_template;
+        };
+        if (name.selected && !template_declaration(*name.selected)) {
+            return false;
+        }
+        return std::ranges::all_of(name.overloads, template_declaration) && any;
+    }
+
+    /// 8.3: the suffix at `index` (0-based) of the selected name `e`
+    /// selects from an object of a record type but is the simple name of no
+    /// element of that type. The name is wrong in any context it
+    /// is interpreted in (its interpretation is made once, bottom-up), so it
+    /// is reported once, also while a context is typed quietly, with the
+    /// code of that rule (FSIM-ELAB-VHNAME-003, which the elaboration check
+    /// of a name whose first part is the object gives).
+    void report_missing_element(const Expression& e, const std::size_t index)
+    {
+        if (!reported_.insert(e.id.value()).second) {
+            return;
+        }
+        const auto saved = quiet_;
+        quiet_ = 0U;
+        error("FSIM-ELAB-VHNAME-003",
+            "selected name '" + shown(e) + "': suffix " + std::to_string(index + 1U)
+                + " is not the simple name of an element of the record type of the "
+                  "object its prefix denotes (IEEE 1076-2019 8.3)",
+            e.source);
+        quiet_ = saved;
+    }
+
+    /// The call of an uninstantiated subprogram (4.2.1), reported once.
+    void report_uninstantiated_call(const vhdl::Name& name, const std::uint32_t key,
+        const SourceSpanId source)
+    {
+        if (!reported_.insert(key).second) {
+            return;
+        }
+        error("FSIM-VHDL-TYPE-004",
+            "'" + name.spelling + "' denotes an uninstantiated subprogram, which "
+                "shall not be called except recursively within its own body "
+                "(IEEE 1076-2019 4.2.1)",
+            source);
+    }
+
+    /// A subprogram instance whose copy is not made yet (4.4): its profile
+    /// is known only from the copy, so a call of it is open.
+    [[nodiscard]] bool generic_subprogram(const vhdl::Declaration& found) const
+    {
+        // An instance whose copy is made declares an ordinary subprogram.
+        if (vhdl_instance_subprogram(design_, found) != nullptr) {
+            return false;
+        }
+        // A formal generic subprogram (6.5.4) of any generic clause has its
+        // declared profile (in terms of the formal generic types) and is
+        // typed like any subprogram; the instance or specialization
+        // substitutes the actual. An uninstantiated subprogram is no
+        // candidate of a call (4.2.1: it shall not be called, except
+        // recursively within its own body, where the subprogram its
+        // template region declares is visible with its generics as
+        // declared and is the callee; in an instance the copy maps it to
+        // the instance, 4.4); its template declaration has no profile.
+        using Form = vhdl::DeclarationForm;
+        return found.form == Form::generic_function_instance
+            || found.form == Form::generic_procedure_instance;
+    }
+
+    /// 6.6.3: whether the parameter and result type profile of `profile`
+    /// is the one the alias signature `signature` names.
+    [[nodiscard]] bool alias_signature_matches(const vhdl::AliasSignature& signature,
+        const Profile& profile) const
+    {
+        if (signature.parameters.size() != profile.parameters.size()) {
+            return false;
+        }
+        for (std::size_t index { }; index < signature.parameters.size(); ++index) {
+            if (types_.of_subtype(signature.parameters[index]) != profile.parameters[index]) {
+                return false;
+            }
+        }
+        return !signature.result || types_.of_subtype(*signature.result) == profile.result;
+    }
+
+    /// The methods `designator` of the protected type of the object a
+    /// method name's prefix denotes (5.6.2), each as a profile, or the one
+    /// method a method alias's signature names (6.6.3); empty when the
+    /// prefix is no object of a protected type.
+    [[nodiscard]] std::vector<Profile> method_overloads(const vhdl::Name& name,
+        const support::SymbolId designator) const
+    {
+        std::vector<Profile> result;
+        const auto* object = name.selected ? declaration(*name.selected) : nullptr;
+        // 6.6.3: an alias with a signature of a method (`alias inc is
+        // pt.increment [];`) denotes the method of the target's object
+        // whose profile the signature names; the target's suffix is the
+        // method's designator.
+        const vhdl::AliasSignature* signature = nullptr;
+        auto member_designator = designator;
+        if (object != nullptr && object->form == vhdl::DeclarationForm::alias
+            && object->alias_signature) {
+            if (!object->alias_target || !object->alias_target->selected) {
+                return result;
+            }
+            const auto target_parts = selected_parts(*object->alias_target);
+            if (target_parts.size() < 2U) {
+                return result;
+            }
+            signature = &*object->alias_signature;
+            member_designator = target_parts.back();
+            object = declaration(*object->alias_target->selected);
+        }
+        // 6.6.2: an alias of a shared variable of a protected type denotes
+        // the variable.
+        if (object != nullptr && object->form == vhdl::DeclarationForm::alias) {
+            if (object->alias_signature || !object->alias_target
+                || !object->alias_target->selected) {
+                return result;
+            }
+            object = declaration(*object->alias_target->selected);
+        }
+        if (object == nullptr || !object->subtype) {
+            return result;
+        }
+        auto type = types_.of_subtype(*object->subtype);
+        // A mirror of the compiler-served STD.REFLECTION (2019 16.12) is
+        // an access value designating a protected type, implicitly
+        // dereferenced by the selected name (8.3); the methods are the
+        // package's (5.6.2), which have no declarations.
+        if (type.kind == Type::Kind::served && types_.class_of(type) == TypeClass::access) {
+            type = types_.designated(type);
+        }
+        if (type.kind == Type::Kind::served) {
+            if (types_.class_of(type) != TypeClass::protected_type) {
+                return result;
+            }
+            for (auto& profile : operations_.served_methods(type.served, member_designator)) {
+                if (signature == nullptr || alias_signature_matches(*signature, profile)) {
+                    result.push_back(std::move(profile));
+                }
+            }
+            return result;
+        }
+        if (!type || types_.class_of(type) != TypeClass::protected_type) {
+            return result;
+        }
+        const auto* const definition = design_.vhdl_hir.find_type(type.declared);
+        if (definition == nullptr) {
+            return result;
+        }
+        for (const auto id : definition->protected_members) {
+            const auto* const member = declaration(id);
+            if (member != nullptr && member->callable
+                && support::vhdl_symbol(member->name) == member_designator) {
+                auto profile = operations_.of_declaration(*member);
+                if (signature == nullptr || alias_signature_matches(*signature, profile)) {
+                    result.push_back(std::move(profile));
+                }
+            }
+        }
+        return result;
+    }
+
+    /// Whether `name` denotes a method whose profiles typing does not model:
+    /// a method name (or a method alias with a signature, 6.6.3) whose
+    /// object's protected type is not known or declares no such method.
+    [[nodiscard]] bool unmodeled_method(const vhdl::Name& name,
+        const support::SymbolId designator) const
+    {
+        return method_name(name) && method_overloads(name, designator).empty();
+    }
+
+    /// Whether `name` selects a method its object's protected type declares
+    /// (5.6.2; a STD.REFLECTION mirror's too, 16.12): `obj.m(a)` is then a
+    /// call of m with the actuals `a` (9.3.4), or `obj.m` called without
+    /// actuals and its result indexed (8.4), never an indexed name of the
+    /// object (8.3). The function-call path of call() tries both readings.
+    [[nodiscard]] bool selects_method(const vhdl::Name& name,
+        const support::SymbolId designator) const
+    {
+        return method_name(name) && !method_overloads(name, designator).empty();
     }
 
     /// Whether `name` selects a method of a protected-type object (5.6.2):
@@ -1653,7 +2269,10 @@ private:
             const auto* target = declaration(*found->alias_target->selected);
             return target != nullptr && denotes_object(*target);
         }
-        return is_object(*found);
+        // An object (6.4.2): a type, subtype or package prefix of an
+        // expanded name selects a declaration in it (8.3), no method.
+        return vhdl::is_value_object_form(found->form) || found->form == Form::file
+            || found->form == Form::generate_parameter;
     }
 
     /// Whether `name` denotes members of a package fsim serves without
@@ -1672,13 +2291,15 @@ private:
             const auto resolution = expanded(name, scope, source);
             return !resolution
                 || (resolution->candidates.empty() && resolution->implicit.empty()
-                    && resolution->standard.empty());
+                    && resolution->standard.empty() && resolution->served.empty()
+                    && resolution->served_implicit.empty());
         }
         return lookup_.visible(designator, scope, regions_.begin(source)).undeclared;
     }
 
-    /// Whether `name` denotes a generic subprogram, or an instance of one
-    /// (4.2.1, 4.4): its profile is known after instantiation (BD2, V4).
+    /// Whether `name` denotes an instance of a generic subprogram whose copy
+    /// is not made yet (4.4), or `I.F` of a package instance whose copy is
+    /// not made (4.9): the profile is known from the copy.
     [[nodiscard]] bool generic_named(const support::SymbolId designator,
         const ScopeId scope, const SourceSpanId source, const vhdl::Name& name) const
     {
@@ -1687,20 +2308,25 @@ private:
             if (found == nullptr) {
                 return false;
             }
-            // A member of a package instance's copy (4.9) is re-analyzed
-            // with the instance in BD2 (V4), as D3 leaves it.
-            const auto* unit = regions_.unit_of(found->scope);
-            return generic_subprogram(*found)
-                || (unit != nullptr && unit->package_instance_expansion);
+            return generic_subprogram(*found);
         };
         const auto parts = selected_parts(name);
         if (parts.size() > 1U) {
             // `I.F` through a package instance (4.9) selects F of the
             // instance, whose profile follows the instance's generic map.
             const auto prefix = lookup_.visible(parts.front(), scope, regions_.begin(source));
+            // An instance whose generic-mapped package copy (4.9) is made
+            // (its nested scope is declared in the instance's own region)
+            // declares F with the actuals substituted: typed like any name.
             const bool instance = std::ranges::any_of(prefix.candidates, [&](const DeclarationId id) {
                 const auto* found = declaration(id);
-                return found != nullptr && found->form == vhdl::DeclarationForm::package_instance;
+                if (found == nullptr || found->form != vhdl::DeclarationForm::package_instance) {
+                    return false;
+                }
+                const auto copy = found->nested_scope
+                    ? design_.vhdl_copy_region(*found->nested_scope)
+                    : std::nullopt;
+                return !(copy && copy->root == *found->nested_scope);
             });
             return instance || std::ranges::any_of(name.overloads, generic)
                 || (name.selected && generic(*name.selected));
@@ -1880,7 +2506,9 @@ private:
             return result;
         }
         // A type conversion `T(x)` (9.3.6) or an indexed name of an object.
+        const auto served = served_mark(name);
         if (name.standard != support::StandardDeclaration::none
+            || served != support::VhdlReflectionMember::none
             || (name.selected && name.overloads.size() <= 1U)) {
             std::optional<Meaning> prefix;
             if (name.standard != support::StandardDeclaration::none) {
@@ -1888,10 +2516,17 @@ private:
                 mark.type = types_.of_standard(name.standard);
                 mark.type_mark = true;
                 prefix = mark;
+            } else if (served != support::VhdlReflectionMember::none) {
+                // A STD.REFLECTION type mark (2019 16.12): `index(1)`.
+                Meaning mark;
+                mark.type = Types::served(served);
+                mark.type_mark = true;
+                prefix = mark;
             } else if (const auto* found = declaration(*name.selected);
                        found != nullptr && !found->callable
                        && found->form != vhdl::DeclarationForm::enumeration_literal
-                       && !found->alias_signature) {
+                       && !found->alias_signature
+                       && !selects_method(name, parts.back())) {
                 // `rec.field(i)`: the object prefix with its element suffixes.
                 Expression as_name = e;
                 as_name.kind = ExpressionKind::name;
@@ -1982,8 +2617,9 @@ private:
                 return result;
             }
         }
-        // A function call.
-        if (method_name(name) || undeclared(parts.back(), e.scope, e.source, name)
+        // A function call (a method of a protected object too, 5.6.2).
+        if (unmodeled_method(name, parts.back())
+            || undeclared(parts.back(), e.scope, e.source, name)
             || generic_named(parts.back(), e.scope, e.source, name)
             || unmodeled_operand(e, 0U)) {
             result.unmodeled = true;
@@ -2052,6 +2688,9 @@ private:
             }
             if (types_.class_of(type) == TypeClass::array && e.operands.size() == 2U
                 && discrete_ranges(e, 1U)) {
+                if (candidate.type_mark && type != candidate.type) {
+                    continue; // an access type mark takes no index constraint here
+                }
                 const auto want = index_of(type, 0U);
                 const auto cost = operand_cost(e.operands[1], want);
                 if (!cost) {
@@ -2059,7 +2698,11 @@ private:
                 }
                 Meaning meaning;
                 meaning.type = type;
-                meaning.kind = Interpretation::slice;
+                // A type mark with a discrete range is an index constraint
+                // (5.3.2.2): `T(r)` denotes a subtype of T, not a slice (8.5).
+                meaning.kind = candidate.type_mark ? Interpretation::type_mark
+                                                   : Interpretation::slice;
+                meaning.type_mark = candidate.type_mark;
                 meaning.signal = candidate.signal;
                 meaning.operands = { candidate.type, want };
                 meaning.cost = candidate.cost + *cost;
@@ -2111,7 +2754,8 @@ private:
             if (types_.class_of(type) == TypeClass::access) {
                 type = types_.designated(type);
             }
-            if (types_.class_of(type) != TypeClass::array || types_.dimensions(type) != 1U) {
+            if (types_.class_of(type) != TypeClass::array || types_.dimensions(type) != 1U
+                || (candidate.type_mark && type != candidate.type)) {
                 continue;
             }
             const auto want = index_of(type, 0U);
@@ -2122,7 +2766,11 @@ private:
             }
             Meaning meaning;
             meaning.type = type;
-            meaning.kind = Interpretation::slice;
+            // `T(L to R)` with a type mark T is an index constraint
+            // (5.3.2.2): a subtype of T, not a slice (8.5).
+            meaning.kind = candidate.type_mark ? Interpretation::type_mark
+                                               : Interpretation::slice;
+            meaning.type_mark = candidate.type_mark;
             meaning.signal = candidate.signal;
             meaning.operands = { candidate.type, want, want };
             meaning.cost = candidate.cost + *left + *right;
@@ -2228,6 +2876,16 @@ private:
             result.list.push_back(std::move(meaning));
         }
         if (result.list.empty()) {
+            // The unit name is a name (5.2.4.1) resolved by visibility like
+            // any other (12.3): no visible declaration of it is an error.
+            if (resolution.status == Visibility::not_found
+                && !reported_.contains(e.id.value())) {
+                if (quiet_ == 0U) {
+                    reported_.insert(e.id.value());
+                }
+                error("FSIM-VHDL-NAME-001",
+                    "no visible declaration of '" + e.marker_argument + "'", e.source);
+            }
             result.unmodeled = true;
         }
         return result;
@@ -2264,6 +2922,34 @@ private:
         meaning.kind = Interpretation::qualified;
         meaning.operands = { type };
         meaning.formals.resize(1U, vhdl::no_formal);
+        result.list.push_back(std::move(meaning));
+        return result;
+    }
+
+    /// An external name (8.7): the object it denotes has the type of its
+    /// subtype indication's type mark; its path (operand 0) is resolved at
+    /// elaboration, not typed here.
+    Interpretations external(const Expression& e)
+    {
+        Interpretations result;
+        // The subtype indication is operand 1 (a vhdl_subtype node holding
+        // its mark as analysis resolved it).
+        const auto* const subtype = e.operands.size() == 2U ? node(e.operands[1]) : nullptr;
+        const auto* const mark = e.qualified_type_mark ? &*e.qualified_type_mark
+            : subtype != nullptr && subtype->marker == Marker::vhdl_subtype
+                && subtype->qualified_type_mark
+            ? &*subtype->qualified_type_mark
+            : nullptr;
+        const auto type = mark != nullptr ? mark_type(*mark) : Type { };
+        if (!type) {
+            result.unmodeled = true;
+            return result;
+        }
+        Meaning meaning;
+        meaning.type = type;
+        meaning.kind = Interpretation::object;
+        meaning.operands = { Type { }, type };
+        meaning.formals.resize(e.operands.size(), vhdl::no_formal);
         result.list.push_back(std::move(meaning));
         return result;
     }
@@ -2521,7 +3207,7 @@ private:
             }
         }
         if (!meaning.type && !meaning.range && !meaning.type_mark) {
-            result.unmodeled = true; // 'REFLECT, 'CONVERSE
+            result.unmodeled = true; // 'CONVERSE
             return result;
         }
         if (meaning.range) {
@@ -2550,8 +3236,8 @@ private:
         if (found.list.empty() && unmodeled_.contains(id.value())) {
             found.unmodeled = true;
         }
-        if (expected && types_.class_of(expected) == TypeClass::none) {
-            found.unmodeled = true; // an interface type (6.5.3): BD2 (V4)
+        if (expected && unknown_type(expected)) {
+            found.unmodeled = true; // a classified interface type (6.5.3, 5.8.3-5.8.10)
         }
         if (found.unmodeled) {
             unmodeled_.insert(id.value());
@@ -2565,6 +3251,10 @@ private:
             return { };
         }
         if (found.list.empty()) {
+            if (e->referenced_name && names_uninstantiated_only(*e->referenced_name)) {
+                report_uninstantiated_call(*e->referenced_name, id.value(), e->source);
+                return { };
+            }
             if (!reported_.contains(id.value())) {
                 reported_.insert(id.value());
                 error("FSIM-VHDL-TYPE-001",
@@ -2712,6 +3402,9 @@ private:
                 this->condition(operands[index]); // 9.2.9: a condition (?? applies)
                 continue;
             }
+            if (e->marker == Marker::vhdl_external && index == 0U) {
+                continue; // the path, resolved at elaboration (8.7)
+            }
             if (select_inner(chosen, index, operands[index], want)) {
                 continue;
             }
@@ -2724,6 +3417,9 @@ private:
         if (e->kind == ExpressionKind::aggregate) {
             select_aggregate(id, chosen.pseudo == Pseudo::aggregate ? expected : chosen.type, 0U);
         }
+        // After the operands are typed in written order (chosen.operands is
+        // parallel to it).
+        operator_call(*node(id), chosen);
         return node(id)->type;
     }
 
@@ -2790,6 +3486,36 @@ private:
             for (const auto& element : definition->record_elements) {
                 elements.push_back(types_.of_subtype(element.subtype));
             }
+            // The elements a named association's choices denote: each choice
+            // is an element simple name (9.3.3.2), `A | B =>` names several,
+            // selected by the aggregate's type, not by visibility.
+            const auto chosen_elements = [&](const vhdl::AggregateAssociation& association) {
+                std::vector<std::size_t> indexes;
+                const auto add = [&](const std::string_view spelling) {
+                    const auto symbol = support::vhdl_symbol(spelling);
+                    for (std::size_t index { }; index < definition->record_elements.size(); ++index) {
+                        if (support::vhdl_symbol(definition->record_elements[index].name) == symbol) {
+                            indexes.push_back(index);
+                        }
+                    }
+                };
+                if (association.choices.empty()) {
+                    add(association.choice_spelling);
+                    return indexes;
+                }
+                for (const auto choice : association.choices) {
+                    const auto* const named = node(choice);
+                    if (named != nullptr && named->kind == ExpressionKind::name
+                        && named->referenced_name) {
+                        add(named->referenced_name->spelling);
+                    }
+                }
+                return indexes;
+            };
+            const auto element_choice = [](const vhdl::AggregateAssociation& association) {
+                return association.choice_marker == Marker::none
+                    && (!association.choice_spelling.empty() || !association.choices.empty());
+            };
             std::vector<bool> named(elements.size());
             std::size_t position { };
             for (const auto& association : associations) {
@@ -2798,13 +3524,9 @@ private:
                         named[position] = true;
                     }
                     ++position;
-                } else if (!association.choice_spelling.empty()
-                    && association.choice_marker == Marker::none) {
-                    const auto symbol = support::vhdl_symbol(association.choice_spelling);
-                    for (std::size_t index { }; index < definition->record_elements.size(); ++index) {
-                        if (support::vhdl_symbol(definition->record_elements[index].name) == symbol) {
-                            named[index] = true;
-                        }
+                } else if (element_choice(association)) {
+                    for (const auto index : chosen_elements(association)) {
+                        named[index] = true;
                     }
                 }
             }
@@ -2828,10 +3550,34 @@ private:
                             break;
                         }
                     }
-                } else if (!association.choice_spelling.empty()
-                    && association.choice_marker == Marker::none) {
-                    element = types_.record_element(type,
-                        support::vhdl_symbol(association.choice_spelling));
+                } else if (element_choice(association)) {
+                    // 9.3.3.2: the elements several choices name shall have
+                    // one type, that of the element association's value.
+                    bool first = true;
+                    for (const auto index : chosen_elements(association)) {
+                        const auto chosen = types_.record_element(type,
+                            support::vhdl_symbol(definition->record_elements[index].name));
+                        if (first) {
+                            element = chosen;
+                            first = false;
+                        } else if (element != chosen) {
+                            element = { };
+                            break;
+                        }
+                    }
+                    // The choice is an element simple name, selected by the
+                    // aggregate's type (9.3.3.2), not a visible declaration.
+                    for (const auto choice : association.choices) {
+                        if (auto* const named = node(choice);
+                            named != nullptr && named->kind == ExpressionKind::name) {
+                            store_pseudo(choice, Interpretation::member);
+                            if (named->referenced_name) {
+                                named->referenced_name->selected.reset();
+                                named->referenced_name->overloads.clear();
+                                named->referenced_name->analyzed = true;
+                            }
+                        }
+                    }
                 }
                 if (element) {
                     select(association.value, element);
@@ -3102,6 +3848,16 @@ private:
         subtype.written_type_mark = std::move(mark);
     }
 
+    /// No type, or a type the pass does not model: a classified interface
+    /// type (5.8.3-5.8.10). An unclassified or private interface type is
+    /// modeled (its operations are "=" and "/=", 5.8.2).
+    [[nodiscard]] bool unknown_type(const Type& type) const
+    {
+        return !type
+            || (types_.class_of(type) == TypeClass::none
+                && types_.interface_declaration(type) == nullptr);
+    }
+
     void store(Expression& e, const Meaning& meaning, const Type& expected)
     {
         typed_.insert(e.id.value());
@@ -3110,6 +3866,9 @@ private:
         e.resolved_standard = meaning.standard;
         e.predefined_operation = meaning.operation;
         e.predefined_attribute = meaning.attribute;
+        // The STD.REFLECTION method the call selected (16.12): no
+        // declaration exists for it; the lowering decides by the row.
+        e.served_method = meaning.served_method;
         e.resolved_formals.clear();
         if (meaning.kind != Interpretation::operation
             && std::ranges::any_of(meaning.formals, [](const std::uint32_t formal) { return formal != vhdl::no_formal; })) {
@@ -3121,7 +3880,223 @@ private:
                 || meaning.kind == Interpretation::attribute)
             && meaning.declaration.valid()) {
             e.resolved_declaration = meaning.declaration;
+            if (meaning.kind == Interpretation::function_call) {
+                check_1987_file_parameters(meaning.declaration, e.scope, e.source);
+            }
+        } else if (meaning.kind == Interpretation::index && meaning.declaration.valid()) {
+            // `f(i)` read as `f()(i)` (8.4, 4.2.2.1): the element of the
+            // result of a call of f without actuals; f is the callee. An
+            // indexed name of an object records no declaration here.
+            if (const auto* const callee = declaration(meaning.declaration);
+                callee != nullptr && callee->callable) {
+                e.resolved_declaration = meaning.declaration;
+            }
         }
+        record_on_name(e, meaning);
+        // A name that denotes a type (the prefix TIME of TIME'VALUE, 16.2)
+        // and a qualified expression (`time'(x)`, 9.3.5) record the
+        // compiler-provided type their mark denotes (16.3-16.8).
+        if (meaning.kind == Interpretation::type_mark) {
+            stamp_denoted(e, meaning.standard, meaning.declaration);
+        } else if (meaning.kind == Interpretation::qualified) {
+            const auto* const mark = e.qualified_type_mark ? &*e.qualified_type_mark
+                : e.referenced_name                         ? &*e.referenced_name
+                                                            : nullptr;
+            if (mark != nullptr && mark->selected_parts == 0U) {
+                stamp_denoted(e, mark->standard,
+                    mark->selected ? *mark->selected : DeclarationId { });
+            }
+        }
+    }
+
+    /// The name an expression writes records the declaration its
+    /// interpretation selected (12.3, 12.5): the callee, literal, unit,
+    /// attribute or type mark, and a qualified expression's mark. It is
+    /// analyzed from then on, so the link rebinds it and no later phase
+    /// looks it up again by its spelling. A meaning with no declaration (a
+    /// STANDARD row, a predefined operation or attribute) is an analyzed
+    /// name with no selection: resolved_standard, predefined_operation and
+    /// predefined_attribute hold it.
+    void record_on_name(Expression& e, const Meaning& meaning)
+    {
+        if (!e.referenced_name || e.referenced_name->analyzed) {
+            return;
+        }
+        auto& name = *e.referenced_name;
+        // A qualified expression's name is its type mark (9.3.5), never a
+        // method: the mark as analysis resolved it.
+        if (meaning.kind == Interpretation::qualified) {
+            if (e.qualified_type_mark && e.qualified_type_mark->analyzed
+                && &*e.qualified_type_mark != &name) {
+                name.selected = e.qualified_type_mark->selected;
+                name.overloads = e.qualified_type_mark->overloads;
+                name.standard = e.qualified_type_mark->standard;
+                name.selected_parts = e.qualified_type_mark->selected_parts;
+                name.analyzed = true;
+            }
+            return;
+        }
+        // A method name's selection is its prefix object (8.3, 5.6.2);
+        // resolved_declaration holds the method.
+        if (method_name(name)) {
+            return;
+        }
+        std::optional<DeclarationId> selected;
+        switch (meaning.kind) {
+        case Interpretation::function_call:
+        case Interpretation::enumeration_literal:
+        case Interpretation::physical_literal:
+        case Interpretation::attribute:
+        case Interpretation::type_mark:
+            if (meaning.declaration.valid()) {
+                selected = meaning.declaration;
+            }
+            break;
+        case Interpretation::operation:
+            // An implicit operation (5.x): its declaration is the type's,
+            // not a callee the name selects.
+            break;
+        default:
+            return;
+        }
+        if (!selected) {
+            if (meaning.standard == support::StandardDeclaration::none
+                && meaning.operation == vhdl::PredefinedOperation::none
+                && !meaning.attribute) {
+                return;
+            }
+            name.selected.reset();
+            name.overloads.clear();
+            name.analyzed = true;
+            return;
+        }
+        name.selected = selected;
+        name.overloads = { *selected };
+        name.analyzed = true;
+    }
+
+    /// The compiler-provided type a type mark denotes (16.3-16.8), on the
+    /// expression `e` that writes it: a STANDARD row by the row, a declared
+    /// type by its native identity; nothing for another type.
+    void stamp_denoted(Expression& e, const support::StandardDeclaration standard,
+        const DeclarationId declared)
+    {
+        auto provided = standard != support::StandardDeclaration::none
+            ? provided_type_of(standard).value_or(vhdl::ProvidedType::none)
+            : vhdl::ProvidedType::none;
+        if (provided == vhdl::ProvidedType::none && declared.valid()) {
+            const auto* const found = declaration(declared);
+            if (found != nullptr && found->declared_type) {
+                provided = CompiledDesignResolver { design_, UnitId { } }.vhdl_provided_type_of(
+                    *found->declared_type);
+            }
+        }
+        if (provided != vhdl::ProvidedType::none) {
+            e.denoted_provided_type = provided;
+        }
+    }
+
+    /// The operator symbol (9.2) of a predefined operation applied to
+    /// `operands` operands; empty for an operation that is no operator.
+    [[nodiscard]] static std::string_view operator_symbol(
+        const vhdl::PredefinedOperation operation, const std::size_t operands)
+    {
+        using Op = vhdl::PredefinedOperation;
+        switch (operation) {
+        case Op::eq: return "=";
+        case Op::ne: return "/=";
+        case Op::lt: return "<";
+        case Op::le: return "<=";
+        case Op::gt: return ">";
+        case Op::ge: return ">=";
+        case Op::match_eq: return "?=";
+        case Op::match_ne: return "?/=";
+        case Op::match_lt: return "?<";
+        case Op::match_le: return "?<=";
+        case Op::match_gt: return "?>";
+        case Op::match_ge: return "?>=";
+        case Op::logical_and: return "and";
+        case Op::logical_or: return "or";
+        case Op::logical_nand: return "nand";
+        case Op::logical_nor: return "nor";
+        case Op::logical_xor: return "xor";
+        case Op::logical_xnor: return "xnor";
+        case Op::logical_not: return "not";
+        case Op::add: return "+";
+        case Op::subtract: return "-";
+        case Op::multiply: return "*";
+        case Op::divide: return "/";
+        case Op::modulus: return "mod";
+        case Op::remainder: return "rem";
+        case Op::power: return "**";
+        case Op::absolute: return "abs";
+        case Op::identity: return operands == 1U ? "+" : "";
+        case Op::negation: return operands == 1U ? "-" : "";
+        case Op::concatenate: return "&";
+        case Op::shift_sll: return "sll";
+        case Op::shift_srl: return "srl";
+        case Op::shift_sla: return "sla";
+        case Op::shift_sra: return "sra";
+        case Op::shift_rol: return "rol";
+        case Op::shift_ror: return "ror";
+        case Op::condition: return "??";
+        default: return "";
+        }
+    }
+
+    /// A function call whose name denotes a predefined operator through a
+    /// subprogram alias (6.6.3: an alias of an implicitly declared operation
+    /// or of a STANDARD operator), with no declaration of its own: the call
+    /// applies that operator to its actuals, so it becomes the operator node
+    /// the operator symbol call `"+"(l, r)` is (9.2, 4.5.2), its operands in
+    /// formal order.
+    void operator_call(Expression& e, const Meaning& meaning)
+    {
+        // An implicit operation's meaning carries its type's declaration
+        // (5.x), not a subprogram of its own; an explicit function stays a call.
+        if (e.kind != vhdl::ExpressionKind::call
+            || (meaning.kind == Interpretation::function_call && meaning.declaration.valid())
+            || (e.operands.size() != 1U && e.operands.size() != 2U)
+            || (meaning.kind != Interpretation::operation
+                && meaning.kind != Interpretation::function_call)) {
+            return;
+        }
+        std::string_view symbol = operator_symbol(meaning.operation, e.operands.size());
+        if (symbol.empty() && meaning.standard != support::StandardDeclaration::none) {
+            const std::string_view name
+                = vhdl_standard_catalog()[support::catalog_row(meaning.standard)].name;
+            if (name.size() > 2U && name.front() == '"' && name.back() == '"') {
+                symbol = name.substr(1U, name.size() - 2U);
+            }
+        }
+        if (symbol.empty()) {
+            return;
+        }
+        if (meaning.formals.size() == e.operands.size()) {
+            std::vector<ExpressionId> ordered(e.operands.size());
+            std::vector<bool> placed(e.operands.size());
+            bool complete = true;
+            for (std::size_t index { }; index < e.operands.size(); ++index) {
+                const auto formal = meaning.formals[index];
+                if (formal >= ordered.size() || placed[formal]) {
+                    complete = false;
+                    break;
+                }
+                ordered[formal] = e.operands[index];
+                placed[formal] = true;
+            }
+            if (complete) {
+                e.operands = std::move(ordered);
+            }
+        }
+        e.kind = e.operands.size() == 2U ? vhdl::ExpressionKind::binary
+                                         : vhdl::ExpressionKind::unary;
+        e.text = std::string { symbol };
+        e.operator_symbol_call = true;
+        e.argument_names.clear();
+        e.argument_symbols.clear();
+        e.resolved_formals.clear();
+        e.referenced_name.reset();
     }
 
     // ---- contexts ---------------------------------------------------------
@@ -3132,9 +4107,11 @@ private:
     }
 
     /// The constraints of a subtype indication (5.2.1, 5.3.2.2, 6.3).
-    void type_subtype(const vhdl::SubtypeIndication& subtype)
+    /// `declared`: the type an array type declaration defines, whose
+    /// indication (its type definition) is typed against it (5.3.2.1).
+    void type_subtype(const vhdl::SubtypeIndication& subtype, const Type& declared = { })
     {
-        const auto base = types_.of_subtype(subtype);
+        const auto base = declared ? declared : types_.of_subtype(subtype);
         if (!base) {
             return;
         }
@@ -3151,6 +4128,36 @@ private:
                 ? index_of(constrained, index)
                 : base;
             type_range(range, want);
+        }
+        // 5.3.3 record constraints (and 5.3.2.2 array element constraints):
+        // each element constraint's path selects an element by type (8.3),
+        // and its index constraint's bounds are of that element's index
+        // types.
+        for (const auto& element : subtype.element_constraints) {
+            auto current = constrained;
+            for (const auto& step : element.path) {
+                while (current && types_.class_of(current) == TypeClass::array) {
+                    current = types_.element(current);
+                }
+                current = current && types_.class_of(current) == TypeClass::record
+                    ? types_.record_element(current, support::vhdl_symbol(step))
+                    : Type { };
+            }
+            for (std::size_t index { }; index < element.constraints.size(); ++index) {
+                const auto want = current && types_.class_of(current) == TypeClass::array
+                    ? index_of(current, index)
+                    : Type { };
+                if (want) {
+                    type_range(element.constraints[index], want);
+                    continue;
+                }
+                for (const auto& bound : { element.constraints[index].left_expression,
+                         element.constraints[index].right_expression }) {
+                    if (bound) {
+                        unmodeled_.insert(bound->value());
+                    }
+                }
+            }
         }
     }
 
@@ -3186,6 +4193,14 @@ private:
     void type_declaration(const vhdl::Declaration& d)
     {
         using Form = vhdl::DeclarationForm;
+        // A package or subprogram instantiation's generic map (4.9, 4.4,
+        // 6.5.7.2); a call with a generic map is the call of such an
+        // implicit instance (9.3.4).
+        if ((d.form == Form::package_instance || d.form == Form::generic_function_instance
+                || d.form == Form::generic_procedure_instance)
+            && d.package) {
+            type_package_map(*d.package, d.scope, d.form != Form::package_instance);
+        }
         const auto* defined = d.declared_type
             ? design_.vhdl_hir.find_type(*d.declared_type)
             : nullptr;
@@ -3201,7 +4216,15 @@ private:
                 }
             }
         } else if (d.subtype) {
-            type_subtype(*d.subtype);
+            // An array type declaration's indication is its type definition:
+            // its index constraint constrains the type the declaration
+            // defines (5.3.2.1), not a type its mark resolves to (none
+            // before a local declaration's type exists).
+            type_subtype(*d.subtype,
+                defined != nullptr && d.form == Form::type
+                        && defined->form == vhdl::TypeForm::array
+                    ? types_.of_type_declaration(d)
+                    : Type { });
         }
         if (d.callable && d.callable->return_type) {
             type_subtype(*d.callable->return_type);
@@ -3217,6 +4240,31 @@ private:
                     const auto type = types_.of_subtype(*d.subtype);
                     if (type) {
                         (void)select(*d.initializer, type);
+                    } else {
+                        unmodeled_.insert(d.initializer->value());
+                    }
+                }
+                break;
+            case Form::alias:
+                // 6.6.2: an object alias's name denotes an object (an
+                // element, slice or field too) of the base type of the
+                // alias's subtype indication, or, without one, of the
+                // type of that name.
+                if (d.alias_signature) {
+                    unmodeled_.insert(d.initializer->value());
+                } else if (d.subtype) {
+                    const auto type = types_.of_subtype(*d.subtype);
+                    if (type) {
+                        (void)select(*d.initializer, type);
+                    } else {
+                        unmodeled_.insert(d.initializer->value());
+                    }
+                } else {
+                    const auto& named = interpret(*d.initializer);
+                    if (!named.unmodeled && named.list.size() == 1U && named.list.front().type
+                        && named.list.front().pseudo == Pseudo::none
+                        && !named.list.front().type_mark) {
+                        (void)select(*d.initializer, named.list.front().type);
                     } else {
                         unmodeled_.insert(d.initializer->value());
                     }
@@ -3249,6 +4297,138 @@ private:
             if (type) {
                 (void)select(*d.attribute->value, type);
             }
+        }
+    }
+
+    /// 6.6.3: the signature of a subprogram or enumeration literal alias
+    /// selects exactly one of the subprograms or literals its name denotes;
+    /// name analysis stored the whole visible overload set (12.3), the
+    /// alias's stored target is made exact here:
+    ///  - an explicit subprogram or literal: `selected` = overloads = it;
+    ///  - a STD.STANDARD operation (16.3): `standard` = its row, no
+    ///    declaration (readers of an alias target find no declaration);
+    ///  - an operation a type declaration implicitly declares (5.2.6, 9.2):
+    ///    nothing is stored (selected, overloads and standard stay empty:
+    ///    no declaration exists for it, 12.3) and the signature, which
+    ///    selects it, stays the alias's denotation.
+    /// No match, or more than one, is an error. A target whose profiles
+    /// compile-time typing does not model (generic subprograms, projected
+    /// packages, methods of protected objects, unresolved types) stays as
+    /// name analysis stored it.
+    void type_alias_target(const std::size_t position)
+    {
+        using Form = vhdl::DeclarationForm;
+        const auto& alias = design_.vhdl_hir.declarations()[position];
+        if (alias.form != Form::alias || alias.subtype || !alias.alias_signature
+            || !alias.alias_target || !alias.alias_target->analyzed) {
+            return;
+        }
+        const auto& name = *alias.alias_target;
+        const auto parts = selected_parts(name);
+        if (parts.empty() || method_name(name)
+            || undeclared(parts.back(), alias.scope, name.source, name)
+            || generic_named(parts.back(), alias.scope, name.source, name)) {
+            return;
+        }
+        // An alias of an uninstantiated subprogram (4.2.1, 6.6.3): its
+        // template declaration has no profile here; the alias stays as
+        // name analysis stored it.
+        const auto uninstantiated = [&](const DeclarationId id) {
+            const auto* found = declaration(id);
+            return found != nullptr
+                && (found->form == Form::generic_function_template
+                    || found->form == Form::generic_procedure_template);
+        };
+        if (std::ranges::any_of(name.overloads, uninstantiated)
+            || (name.selected && uninstantiated(*name.selected))) {
+            return;
+        }
+        const auto& signature = *alias.alias_signature;
+        std::vector<Type> signature_types;
+        for (const auto& parameter : signature.parameters) {
+            signature_types.push_back(types_.of_subtype(parameter));
+        }
+        Type signature_result;
+        if (signature.result) {
+            signature_result = types_.of_subtype(*signature.result);
+        }
+        if (std::ranges::any_of(signature_types, [&](const Type& type) { return unknown_type(type); })
+            || (signature.result && unknown_type(signature_result))) {
+            return;
+        }
+        const auto candidates = overloads(parts.back(), alias.scope, name.source, &name);
+        if (candidates.empty()) {
+            return;
+        }
+        const auto function_of = [&](const Profile& profile) {
+            if (profile.result) {
+                return true;
+            }
+            if (profile.source != Profile::Source::declaration) {
+                return false;
+            }
+            const auto* found = declaration(profile.declaration);
+            return found != nullptr
+                && (found->form == Form::enumeration_literal
+                    || (found->callable && found->callable->return_type.has_value()));
+        };
+        std::vector<const Profile*> matches;
+        for (const auto& profile : candidates) {
+            const bool function = function_of(profile);
+            if (std::ranges::any_of(profile.parameters, [&](const Type& type) { return unknown_type(type); })
+                || (function && unknown_type(profile.result))) {
+                return; // a profile this analysis does not model
+            }
+            if (function != signature.result.has_value()
+                || profile.parameters != signature_types
+                || (function && profile.result != signature_result)) {
+                continue;
+            }
+            const bool seen = std::ranges::any_of(matches, [&](const Profile* known) {
+                return known->source == profile.source
+                    && known->declaration == profile.declaration
+                    && known->standard == profile.standard
+                    && known->operation == profile.operation
+                    && known->served == profile.served
+                    && known->served_method == profile.served_method;
+            });
+            if (!seen) {
+                matches.push_back(&profile);
+            }
+        }
+        if (matches.size() != 1U) {
+            const bool none = matches.empty();
+            error(none ? "FSIM-VHDL-NAME-001" : "FSIM-VHDL-NAME-002",
+                none ? "the signature of the alias selects no subprogram or enumeration literal its name denotes (IEEE 1076-2019 6.6.3)"
+                     : "the signature of the alias selects more than one subprogram or enumeration literal (IEEE 1076-2019 6.6.3)",
+                name.source);
+            return;
+        }
+        const auto& match = *matches.front();
+        auto& target = *design_.vhdl_hir.mutable_declarations()[position].alias_target;
+        target.selected.reset();
+        target.overloads.clear();
+        target.standard = support::StandardDeclaration::none;
+        target.predefined_operation = vhdl::PredefinedOperation::none;
+        switch (match.source) {
+        case Profile::Source::declaration:
+            target.selected = match.declaration;
+            target.overloads.push_back(match.declaration);
+            break;
+        case Profile::Source::standard:
+            target.standard = match.standard;
+            break;
+        case Profile::Source::implicit:
+            // An implicitly declared operation (5.x, 9.2) has no
+            // declaration: the alias stores which one its signature selected
+            // (its types are the signature's), so no later phase looks the
+            // target up again (gate BD2 K4).
+            target.predefined_operation = match.operation;
+            break;
+        case Profile::Source::served:
+            // A STD.REFLECTION method or literal (2019 16.12) has no
+            // declaration and no stored identity a target could hold.
+            break;
         }
     }
 
@@ -3454,7 +4634,22 @@ private:
             }
         }
         if (s.guard) {
-            condition(*s.guard);
+            // A guarded assignment's implied name GUARD (11.6) that analysis
+            // found no signal for has no meaning to type: elaboration
+            // reports the assignment.
+            const auto* const guard = node(*s.guard);
+            if (s.guarded_assignment && guard != nullptr && guard->referenced_name
+                && !guard->referenced_name->analyzed) {
+                unmodeled_.insert(s.guard->value());
+            } else if (s.guarded_assignment) {
+                // The signal GUARD is a block's implicit GUARD or an
+                // explicitly declared signal of type BOOLEAN (11.6): the name
+                // is no condition, so no condition operator ?? converts it
+                // (9.2.9 applies to conditions only).
+                (void)select(*s.guard, standard_type(support::StandardDeclaration::boolean));
+            } else {
+                condition(*s.guard);
+            }
         }
         type_delay(s.delay);
         type_delay(s.rejection_limit);
@@ -3478,10 +4673,11 @@ private:
         if (parts.empty()) {
             return;
         }
-        if (method_name(s.procedure)
+        if (unmodeled_method(s.procedure, parts.back())
             || undeclared(parts.back(), s.scope, s.source, s.procedure)
             || generic_named(parts.back(), s.scope, s.source, s.procedure)) {
-            // A protected method call (5.6.2): census, not typed yet.
+            // A call of an unmodeled method, of a package fsim serves
+            // undeclared or of a generic subprogram: census, not typed yet.
             for (const auto& argument : s.procedure_arguments) {
                 unmodeled_.insert(argument.actual.value());
             }
@@ -3531,6 +4727,14 @@ private:
                 }
                 return;
             }
+            if (fitting.empty() && names_uninstantiated_only(s.procedure)) {
+                error("FSIM-VHDL-TYPE-004",
+                    "'" + s.procedure.spelling + "' denotes an uninstantiated subprogram, "
+                        "which shall not be called except recursively within its own "
+                        "body (IEEE 1076-2019 4.2.1)",
+                    s.source);
+                return;
+            }
             error(fitting.empty() ? "FSIM-VHDL-TYPE-001" : "FSIM-VHDL-TYPE-002",
                 fitting.empty()
                     ? "no visible procedure '" + s.procedure.spelling + "' fits the actuals (IEEE 1076-2019 12.5)"
@@ -3543,6 +4747,7 @@ private:
         auto& statement = design_.vhdl_hir.mutable_statements()[statement_position(s)];
         if (chosen.declaration.valid() && chosen.operation == vhdl::PredefinedOperation::none) {
             statement.resolved_procedure = chosen.declaration;
+            check_1987_file_parameters(chosen.declaration, s.scope, s.source);
         }
         // 5.4.3, 5.5.2: an implicit operation (DEALLOCATE, a file operation)
         // has no declaration; the operation and the type of its first
@@ -3586,6 +4791,45 @@ private:
                 (void)select(actuals[index], chosen.operands[index]);
             }
         }
+        check_variable_formals(chosen, actuals);
+    }
+
+    /// 6.5.7.1, 4.2.2.2: the actual associated with a formal of class
+    /// variable shall be a variable; a signal is not. Decided on the
+    /// subprogram the call resolved to, whole-formal associations only.
+    void check_variable_formals(const Meaning& chosen, const std::vector<ExpressionId>& actuals)
+    {
+        const auto* callee = chosen.operation == vhdl::PredefinedOperation::none
+                && chosen.declaration.valid()
+            ? declaration(chosen.declaration)
+            : nullptr;
+        if (callee == nullptr || !callee->callable) {
+            return;
+        }
+        for (std::size_t index { }; index < actuals.size() && index < chosen.formals.size(); ++index) {
+            const auto position = chosen.formals[index];
+            if (position == vhdl::no_formal || position >= callee->callable->formals.size()
+                || (index < chosen.inner.size() && chosen.inner[index].valid())) {
+                continue;
+            }
+            const auto* formal = declaration(callee->callable->formals[position]);
+            if (formal == nullptr || formal->object_class != vhdl::ObjectClass::variable) {
+                continue;
+            }
+            const auto& found = interpret(actuals[index]);
+            if (found.unmodeled || found.list.size() != 1U
+                || found.list.front().kind != Interpretation::object || !found.list.front().signal) {
+                continue;
+            }
+            const auto* actual = node(actuals[index]);
+            if (actual != nullptr && !reported_.contains(actuals[index].value())) {
+                reported_.insert(actuals[index].value());
+                error("FSIM-VHDL-ASSOC-001",
+                    "the actual associated with variable formal '" + formal->name
+                        + "' is a signal; it shall be a variable (IEEE 1076-2019 4.2.2.2, 6.5.7.1)",
+                    actual->source);
+            }
+        }
     }
 
     [[nodiscard]] std::size_t statement_position(const vhdl::Statement& s) const
@@ -3594,37 +4838,89 @@ private:
         return static_cast<std::size_t>(&s - statements.data());
     }
 
+    /// Formal generics and ports, each in declaration order (6.5.6.2,
+    /// 6.5.6.3): the formals positional associations denote (6.5.7.1).
+    struct InterfaceClause {
+        std::vector<DeclarationId> generics;
+        std::vector<DeclarationId> ports;
+    };
+
     void type_instance(const vhdl::Instance& instance)
     {
         // An actual is typed by its formal's subtype (6.5.6.2, 6.5.7.1): the
         // formal D3 bound by name (resolve_formals) when the association
-        // names the whole formal and converts nothing. Positional actuals,
-        // partial formals (`f(i)`, `f.x`), formal conversions and formals
-        // of a generic (interface) type are left unmodeled here.
-        for (const auto* map : { &instance.generic_map, &instance.port_map }) {
+        // names the whole formal and converts nothing, or, for a positional
+        // association, the formal at its position in the interface list of
+        // the instantiated entity or component (6.5.7.1: positional
+        // associations precede named ones). The actual of a formal generic
+        // type is a subtype indication (6.5.7.2, select_subtype_actual).
+        // Partial formals (`f(i)`, `f.x`), formal conversions and formals
+        // whose type this generic map does not decide are left unmodeled.
+        type_interface_maps(instance_interface_clause(instance), instance.generic_map,
+            instance.port_map);
+    }
+
+    /// The generic map and port map of a component instantiation or of a
+    /// block header (6.5.6.2, 6.5.6.3, 11.2) whose formals `clause` lists,
+    /// typed as type_instance says.
+    void type_interface_maps(const InterfaceClause& clause,
+        const std::vector<vhdl::Association>& generic_map,
+        const std::vector<vhdl::Association>& port_map)
+    {
+        for (const auto* map : { &generic_map, &port_map }) {
+            const bool ports = map == &port_map;
+            const auto& formals = ports ? clause.ports : clause.generics;
+            std::size_t positional { };
             for (const auto& association : *map) {
+                std::optional<DeclarationId> formal_id;
+                if (!association.formal) {
+                    if (positional < formals.size()) {
+                        formal_id = formals[positional];
+                    }
+                    ++positional;
+                } else if (association.formal->analyzed && association.formal->selected
+                    && !association.formal_conversion
+                    && selected_parts(*association.formal).size() == 1U) {
+                    formal_id = *association.formal->selected;
+                }
                 if (!association.expression) {
                     continue;
                 }
                 const auto id = *association.expression;
+                if (formal_id && association.kind == vhdl::AssociationKind::expression) {
+                    if (const auto* const formal = declaration(*formal_id);
+                        formal != nullptr && formal->form == vhdl::DeclarationForm::generic_package) {
+                        type_package_actual(id);
+                        continue;
+                    }
+                    if (const auto* const formal = declaration(*formal_id);
+                        formal != nullptr && formal->form == vhdl::DeclarationForm::generic_type) {
+                        select_subtype_actual(id);
+                        continue;
+                    }
+                }
                 Type type;
-                if (association.kind == vhdl::AssociationKind::expression
-                    && association.formal && association.formal->analyzed
-                    && association.formal->selected
-                    && !association.formal_conversion
-                    && selected_parts(*association.formal).size() == 1U) {
-                    if (const auto* formal = declaration(*association.formal->selected);
+                if (association.kind == vhdl::AssociationKind::expression && formal_id) {
+                    if (const auto* formal = declaration(*formal_id);
                         formal != nullptr && formal->subtype
                         && (formal->form == vhdl::DeclarationForm::port
                             || formal->form == vhdl::DeclarationForm::generic_constant)) {
-                        // A formal whose type is selected through a generic
-                        // package (6.5.5, `complex_pkg.complex`) has the type
-                        // of the instance bound at elaboration, not the
-                        // template's: the actual's type is not decided here.
-                        const bool instance_type = formal->subtype->written_type_mark
-                            && formal->subtype->written_type_mark->exemption
-                                == vhdl::AnalysisExemption::package_instance;
-                        if (!instance_type) {
+                        // A formal whose type is a member of an interface
+                        // package's formal copy (6.5.5, `complex_pkg.complex`)
+                        // has, in this instance, the type of the actual
+                        // instance this generic map associates (6.5.7.2):
+                        // the copy declaring the same template declaration.
+                        const auto& mark = formal->subtype->written_type_mark;
+                        const auto marked = mark && mark->selected
+                            ? std::optional { *mark->selected }
+                            : std::nullopt;
+                        if (marked && interface_packages_.interface_of(*marked)) {
+                            type = instance_formal_type(generic_map, *marked);
+                        } else if (const auto actual = marked
+                                ? generic_type_in_map(generic_map, formal->scope, *marked)
+                                : std::nullopt) {
+                            type = *actual;
+                        } else {
                             type = types_.of_subtype(*formal->subtype);
                         }
                         // 6.5.7.1: the conversion of an actual associated with
@@ -3649,6 +4945,656 @@ private:
         }
     }
 
+    /// The actual of a formal generic package (6.5.7.2): the name of a
+    /// package instance, which analysis bound to the instance (a library
+    /// unit or a declaration); it is analyzed as it stands.
+    void type_package_actual(const ExpressionId id)
+    {
+        auto* const actual = node(id);
+        if (actual != nullptr && actual->kind == ExpressionKind::name
+            && actual->referenced_name
+            && (actual->referenced_name->selected
+                || actual->referenced_name->entity == vhdl::NameEntity::library_unit)) {
+            actual->referenced_name->analyzed = true;
+            typed_.insert(id.value());
+        } else {
+            unmodeled_.insert(id.value());
+        }
+    }
+
+    /// The generic map of a package or subprogram instantiation (4.9, 4.4,
+    /// 6.5.7.2; the implicit instance of a call with a generic map, 9.3.4),
+    /// typed as an instance's (6.5.6.2, 6.5.7.1): a generic constant's
+    /// actual by its formal's subtype -- for a formal of a generic type of
+    /// the same clause, the type of the subtype this map associates with
+    /// that type (6.5.3); a generic type's actual as a subtype indication
+    /// (select_subtype_actual); an interface package's actual (6.5.7.2: the
+    /// name of a package instance) is the name analysis bound, analyzed as
+    /// it stands. The formals are the template's generic clause in order
+    /// (positional associations precede named ones). Generic subprogram
+    /// formals stay unmodeled here: the instantiation's binder decides
+    /// their actuals (6.5.7.2, Analysis::bind_generic_map).
+    void type_package_map(const vhdl::PackageProfile& profile, const ScopeId scope,
+        const bool subprogram = false)
+    {
+        std::vector<DeclarationId> formals;
+        std::optional<ScopeId> template_scope;
+        if (profile.template_name.selected) {
+            if (const auto* const found = declaration(*profile.template_name.selected);
+                found != nullptr && found->nested_scope) {
+                template_scope = *found->nested_scope;
+            }
+        } else if (!profile.template_name.overloads.empty()) {
+            // An uninstantiated subprogram named by an overloadable name
+            // (4.4, 12.3): the one generic subprogram the name denotes.
+            // Several leave the formals undecided here (the instantiation
+            // chooses its template, Analysis::subprogram_template).
+            std::size_t templates { };
+            for (const auto id : profile.template_name.overloads) {
+                const auto* const found = declaration(id);
+                if (found != nullptr && found->nested_scope
+                    && (found->form == vhdl::DeclarationForm::generic_function_template
+                        || found->form == vhdl::DeclarationForm::generic_procedure_template)) {
+                    template_scope = *found->nested_scope;
+                    ++templates;
+                }
+            }
+            if (templates != 1U) {
+                template_scope.reset();
+            }
+        } else if (!subprogram) {
+            const auto denotation = lookup_.denote_name(
+                profile.template_name, scope, regions_.end(profile.template_name.source));
+            if (denotation.kind == Denotation::Kind::unit) {
+                template_scope = regions_.unit_scope(denotation.unit);
+            } else if (denotation.scope) {
+                template_scope = *denotation.scope;
+            }
+        }
+        if (template_scope) {
+            if (const auto members = design_.vhdl_declarations_in_scope(*template_scope)) {
+                for (const auto id : *members) {
+                    const auto* const member = declaration(id);
+                    if (member != nullptr && member->scope == *template_scope
+                        && vhdl::is_generic_formal(member->form)) {
+                        formals.push_back(id);
+                    }
+                }
+            }
+        }
+        std::size_t positional { };
+        for (const auto& association : profile.generic_map) {
+            std::optional<DeclarationId> formal_id;
+            if (!association.formal) {
+                if (positional < formals.size()) {
+                    formal_id = formals[positional];
+                }
+                ++positional;
+            } else if (association.formal->analyzed && association.formal->selected
+                && !association.formal_conversion
+                && selected_parts(*association.formal).size() == 1U) {
+                formal_id = *association.formal->selected;
+            }
+            if (!association.expression) {
+                continue;
+            }
+            const auto id = *association.expression;
+            const auto* const formal = formal_id ? declaration(*formal_id) : nullptr;
+            if (formal == nullptr || association.kind != vhdl::AssociationKind::expression) {
+                unmodeled_.insert(id.value());
+                continue;
+            }
+            if (formal->form == vhdl::DeclarationForm::generic_package) {
+                type_package_actual(id);
+                continue;
+            }
+            if (formal->form == vhdl::DeclarationForm::generic_type) {
+                select_subtype_actual(id);
+                continue;
+            }
+            if (formal->form != vhdl::DeclarationForm::generic_constant || !formal->subtype) {
+                unmodeled_.insert(id.value());
+                continue;
+            }
+            const auto& mark = formal->subtype->written_type_mark;
+            const auto* const marked = mark && mark->selected ? declaration(*mark->selected) : nullptr;
+            // A formal of a generic type of this clause has, in this
+            // instance, the actual's type (6.5.3, 6.5.7.2); none when the
+            // map does not decide it (no association: an error the binder
+            // reports).
+            const auto actual = marked != nullptr && template_scope
+                ? generic_type_in_map(profile.generic_map, *template_scope, marked->id)
+                : std::nullopt;
+            const auto type = actual ? *actual
+                : marked != nullptr && marked->form == vhdl::DeclarationForm::generic_type
+                ? Type { }
+                : types_.of_subtype(*formal->subtype);
+            if (type && types_.class_of(type) != TypeClass::none) {
+                (void)select(id, type);
+            } else {
+                unmodeled_.insert(id.value());
+            }
+        }
+    }
+
+    /// The interface lists of the entity or component `instance`
+    /// instantiates, each in declaration order (the formals positional
+    /// associations denote, 6.5.7.1); empty when analysis does not decide
+    /// the target (a configuration instance, an unbound name).
+    [[nodiscard]] InterfaceClause instance_interface_clause(const vhdl::Instance& instance)
+    {
+        InterfaceClause clause;
+        if (instance.configuration) {
+            return clause;
+        }
+        if (instance.target.selected) {
+            const auto* const component = declaration(*instance.target.selected);
+            if (component != nullptr && component->form == vhdl::DeclarationForm::component
+                && component->component) {
+                clause.generics = component->component->generics;
+                clause.ports = component->component->ports;
+            }
+            return clause;
+        }
+        const auto denotation = lookup_.denote_name(
+            instance.target, instance.scope, regions_.end(instance.source));
+        if (denotation.kind != Denotation::Kind::unit) {
+            return clause;
+        }
+        const auto scope = regions_.unit_scope(denotation.unit);
+        return scope ? entity_interface_clause(*scope) : clause;
+    }
+
+    /// The formal generics and ports declared in the entity region `scope`,
+    /// each in declaration order (6.5.6.1, 6.5.6.3).
+    [[nodiscard]] InterfaceClause entity_interface_clause(const ScopeId scope)
+    {
+        InterfaceClause clause;
+        const auto members = design_.vhdl_declarations_in_scope(scope);
+        if (!members) {
+            return clause;
+        }
+        for (const auto id : *members) {
+            const auto* const member = declaration(id);
+            if (member == nullptr || member->scope != scope) {
+                continue;
+            }
+            if (member->form == vhdl::DeclarationForm::port) {
+                clause.ports.push_back(id);
+            } else if (vhdl::is_generic_formal(member->form)) {
+                clause.generics.push_back(id);
+            }
+        }
+        return clause;
+    }
+
+    /// The binding indications of the configuration declarations and
+    /// configuration specifications of `unit` (7.3.2): the component
+    /// configurations, at any depth of block configuration.
+    void type_configurations(vhdl::Unit& unit)
+    {
+        for (auto& item : unit.component_configurations) {
+            type_component_configuration(item, unit.scope);
+        }
+        if (unit.configuration) {
+            type_block_configuration(*unit.configuration, unit.scope);
+        }
+    }
+
+    void type_block_configuration(vhdl::BlockConfiguration& block, const ScopeId scope)
+    {
+        for (auto& item : block.components) {
+            type_component_configuration(item, scope);
+        }
+        for (auto& nested : block.blocks) {
+            type_block_configuration(nested, scope);
+        }
+    }
+
+    void type_component_configuration(vhdl::ComponentConfiguration& item,
+        const ScopeId scope)
+    {
+        const auto* const component = item.component.analyzed && item.component.selected
+            ? declaration(*item.component.selected)
+            : nullptr;
+        if (component != nullptr && component->form == vhdl::DeclarationForm::component
+            && component->component && component->nested_scope) {
+            type_binding(item.binding, *component, scope);
+        }
+        if (item.block_configuration) {
+            type_block_configuration(*item.block_configuration, scope);
+        }
+    }
+
+    /// The maps of a binding indication of the component `component`
+    /// (7.3.2.2), typed as an instance's (type_instance) in terms of the
+    /// component's interface: the actual of a formal is typed by the
+    /// formal's subtype, where a formal generic type of the entity denotes
+    /// the subtype the binding's generic map associates with it -- the
+    /// default generic map (7.3.3) associates each local generic with the
+    /// formal of the same simple name -- and a member of an interface
+    /// package's formal copy the corresponding member of the component's
+    /// interface package associated with it (6.5.3, 6.5.5, 6.5.7.2); a
+    /// local named by an actual (12.3 k, l) has its declared subtype, in
+    /// terms of the component's interface types. A formal generic type's
+    /// actual is a subtype indication, an interface package's the name of
+    /// a package. Partial formals, formal conversions and formals the
+    /// binding does not decide stay unmodeled.
+    void type_binding(vhdl::BindingIndication& binding, const vhdl::Declaration& component,
+        const ScopeId scope)
+    {
+        if (binding.kind != vhdl::BindingKind::entity || binding.entity.text().empty()
+            || (binding.generic_map.empty() && binding.port_map.empty())) {
+            return;
+        }
+        const auto denotation = lookup_.denote_name(
+            binding.entity, scope, regions_.end(binding.source));
+        const auto entity = denotation.kind == Denotation::Kind::unit
+            ? regions_.unit_scope(denotation.unit)
+            : std::nullopt;
+        if (!entity) {
+            return;
+        }
+        const auto clause = entity_interface_clause(*entity);
+        for (auto* map : { &binding.generic_map, &binding.port_map }) {
+            const bool ports = map == &binding.port_map;
+            const auto& formals = ports ? clause.ports : clause.generics;
+            std::size_t positional { };
+            for (auto& association : *map) {
+                if (association.formal_conversion) {
+                    type_formal_conversion(association, binding, component, clause);
+                    continue;
+                }
+                std::optional<DeclarationId> formal_id;
+                if (!association.formal) {
+                    if (positional < formals.size()) {
+                        formal_id = formals[positional];
+                    }
+                    ++positional;
+                } else if (association.formal->analyzed && association.formal->selected
+                    && !association.formal_conversion
+                    && selected_parts(*association.formal).size() == 1U) {
+                    formal_id = *association.formal->selected;
+                }
+                if (!association.expression) {
+                    continue;
+                }
+                const auto id = *association.expression;
+                const auto* const formal = formal_id ? declaration(*formal_id) : nullptr;
+                if (formal == nullptr || association.kind != vhdl::AssociationKind::expression) {
+                    unmodeled_.insert(id.value());
+                    continue;
+                }
+                if (formal->form == vhdl::DeclarationForm::generic_package) {
+                    type_package_actual(id);
+                    continue;
+                }
+                if (formal->form == vhdl::DeclarationForm::generic_type) {
+                    select_subtype_actual(id);
+                    continue;
+                }
+                Type type;
+                if (formal->subtype
+                    && (formal->form == vhdl::DeclarationForm::port
+                        || formal->form == vhdl::DeclarationForm::generic_constant)) {
+                    type = binding_formal_type(binding, component, clause, *formal);
+                    // 6.5.7.1: the conversion of an actual associated with
+                    // an out or buffer port converts the formal's value to
+                    // the actual designator's type.
+                    const auto* actual = node(id);
+                    if (formal->form == vhdl::DeclarationForm::port
+                        && (formal->direction == vhdl::Direction::output
+                            || formal->direction == vhdl::Direction::buffer)
+                        && actual != nullptr && actual->kind == ExpressionKind::call) {
+                        type = { };
+                    }
+                }
+                // An interface type of the component (6.5.3) is a type here:
+                // the local it names has that type.
+                if (!unknown_type(type)) {
+                    (void)select(id, type);
+                } else {
+                    unmodeled_.insert(id.value());
+                }
+            }
+        }
+    }
+
+    /// 6.5.7.1: a formal part `f(s)` (Association::formal_conversion, marked
+    /// by name analysis) converts the port `s` to the type of the local it
+    /// is associated with: each call `f(s)` of the group is typed by that
+    /// local's type, and `f` is the function every call selects
+    /// (Association::conversion; a type conversion or calls that do not
+    /// agree leave it open). A port whose type the binding maps (an
+    /// interface type of the entity) leaves its call unmodeled, as does a
+    /// call whose port name analysis did not bind.
+    void type_formal_conversion(vhdl::Association& association,
+        const vhdl::BindingIndication& binding, const vhdl::Declaration& component,
+        const InterfaceClause& clause)
+    {
+        association.conversion.reset();
+        if (!association.expression) {
+            return;
+        }
+        // The group is no value: its elements are typed one by one.
+        unmodeled_.insert(association.expression->value());
+        const auto* const group = node(*association.expression);
+        if (group == nullptr
+            || group->associations.size() != association.formal_conversion_calls.size()) {
+            return;
+        }
+        const auto elements = group->associations; // copy: typing may add nodes
+        std::optional<DeclarationId> function;
+        bool agreed = true;
+        for (std::size_t index { }; index < elements.size(); ++index) {
+            const auto call_id = association.formal_conversion_calls[index];
+            const auto local = select(elements[index].value, Type { });
+            const auto* const call = node(call_id);
+            const auto* const operand = call != nullptr && !call->operands.empty()
+                ? node(call->operands.front())
+                : nullptr;
+            const auto* const port = operand != nullptr && operand->referenced_name
+                    && operand->referenced_name->analyzed && operand->referenced_name->selected
+                ? declaration(*operand->referenced_name->selected)
+                : nullptr;
+            if (!local || port == nullptr || port->form != vhdl::DeclarationForm::port
+                || !port->subtype
+                || binding_formal_type(binding, component, clause, *port)
+                    != types_.of_subtype(*port->subtype)) {
+                unmodeled_.insert(call_id.value());
+                agreed = false;
+                continue;
+            }
+            (void)select(call_id, local);
+            const auto* const typed = node(call_id);
+            const auto chosen = typed != nullptr ? typed->resolved_declaration
+                                                 : std::optional<DeclarationId> { };
+            if (!chosen || (function && *function != *chosen)) {
+                agreed = false;
+                continue;
+            }
+            function = chosen;
+        }
+        if (agreed && function && association.formal) {
+            auto name = *association.formal;
+            name.selected = function;
+            name.overloads.clear();
+            name.analyzed = true;
+            association.conversion = std::move(name);
+        }
+    }
+
+    /// The type, in `binding`, of the entity formal `formal` (binding_type):
+    /// in terms of the interface of `component`; none when the binding does
+    /// not decide it at analysis.
+    [[nodiscard]] Type binding_formal_type(const vhdl::BindingIndication& binding,
+        const vhdl::Declaration& component, const InterfaceClause& clause,
+        const vhdl::Declaration& formal)
+    {
+        const auto& mark = formal.subtype->written_type_mark;
+        const auto marked = mark && mark->selected
+            ? std::optional { *mark->selected }
+            : std::nullopt;
+        // 7.3.3: without a generic map aspect, each formal generic is
+        // associated with the local generic of the same simple name.
+        const auto local_named = [&](const vhdl::Declaration& generic) -> const vhdl::Declaration* {
+            const auto* const region = regions_.find(*component.nested_scope);
+            if (region == nullptr) {
+                return nullptr;
+            }
+            // The generic's designator as the regions key it (15.4).
+            const auto designator = support::vhdl_symbol(
+                !generic.spelling.empty() && support::is_extended_vhdl_identifier(generic.spelling)
+                    ? std::string_view { generic.spelling }
+                    : std::string_view { generic.name });
+            const auto declared = region->declared.find(designator.index());
+            if (declared == region->declared.end()) {
+                return nullptr;
+            }
+            for (const auto id : declared->second) {
+                const auto* const local = declaration(id);
+                if (local != nullptr && local->scope == *component.nested_scope
+                    && vhdl::is_generic_formal(local->form)) {
+                    return local;
+                }
+            }
+            return nullptr;
+        };
+        if (marked) {
+            if (const auto interface = interface_packages_.interface_of(*marked)) {
+                // The component's interface package associated with the
+                // entity's (6.5.7.2): its formal copy holds the counterpart.
+                VhdlInterfaceActuals actuals;
+                if (binding.generic_map.empty()) {
+                    const auto* const generic = declaration(*interface);
+                    const auto* const local = generic != nullptr ? local_named(*generic) : nullptr;
+                    if (local != nullptr && local->form == vhdl::DeclarationForm::generic_package) {
+                        actuals.emplace(interface->value(),
+                            VhdlPackageInstanceActual { local->id, std::nullopt });
+                    }
+                } else {
+                    const auto nested = *component.nested_scope;
+                    actuals = interface_packages_.instance_actuals(binding.generic_map,
+                        clause.generics,
+                        [&](const DeclarationId id) -> std::optional<VhdlPackageInstanceActual> {
+                            const auto* const local = declaration(id);
+                            if (local != nullptr && local->scope == nested
+                                && local->form == vhdl::DeclarationForm::generic_package) {
+                                return VhdlPackageInstanceActual { id, std::nullopt };
+                            }
+                            return std::nullopt;
+                        });
+                }
+                const auto mapped = interface_packages_.counterpart(
+                    *marked, VhdlInterfacePackageMap::actual_of(actuals));
+                const auto* const copy = mapped ? declaration(*mapped) : nullptr;
+                if (copy == nullptr) {
+                    return { };
+                }
+                if (copy->form == vhdl::DeclarationForm::subtype && copy->subtype) {
+                    return types_.of_subtype(*copy->subtype);
+                }
+                return types_.of_type_declaration(*copy);
+            }
+            const auto* const generic = declaration(*marked);
+            if (generic != nullptr && generic->form == vhdl::DeclarationForm::generic_type
+                && generic->scope == formal.scope) {
+                if (!binding.generic_map.empty()) {
+                    return generic_type_in_map(binding.generic_map, formal.scope, *marked)
+                        .value_or(Type { });
+                }
+                const auto* const local = local_named(*generic);
+                return local != nullptr && local->form == vhdl::DeclarationForm::generic_type
+                    ? types_.of_type_declaration(*local)
+                    : Type { };
+            }
+        }
+        return types_.of_subtype(*formal.subtype);
+    }
+
+    /// The type, in an instance with generic map `map` (of an entity,
+    /// component, package or subprogram), of a formal whose subtype is
+    /// marked with `mark` when `mark` is a generic type of the instantiated
+    /// unit (declared in `formal_scope`, the region of its generic clause):
+    /// the base type of the actual subtype the generic map associates with
+    /// it (6.5.3, 6.5.7.2; named, or positional in the order of the generic
+    /// clause, 6.5.7.1); none when the map leaves it undecided at analysis.
+    /// nullopt when `mark` is no generic type of that clause.
+    [[nodiscard]] std::optional<Type> generic_type_in_map(
+        const std::span<const vhdl::Association> map, const ScopeId formal_scope,
+        const DeclarationId mark)
+    {
+        const auto* const generic = declaration(mark);
+        if (generic == nullptr || generic->form != vhdl::DeclarationForm::generic_type
+            || generic->scope != formal_scope) {
+            return std::nullopt;
+        }
+        std::optional<std::size_t> position;
+        if (const auto members = design_.vhdl_declarations_in_scope(formal_scope)) {
+            std::size_t index { };
+            for (const auto id : *members) {
+                if (id == mark) {
+                    position = index;
+                    break;
+                }
+                const auto* const member = declaration(id);
+                if (member != nullptr && vhdl::is_generic_formal(member->form)) {
+                    ++index;
+                }
+            }
+        }
+        const vhdl::Association* bound = nullptr;
+        std::size_t positional { };
+        for (const auto& association : map) {
+            if (association.formal) {
+                if (association.formal->selected && *association.formal->selected == mark) {
+                    bound = &association;
+                    break;
+                }
+                continue;
+            }
+            if (position && positional == *position) {
+                bound = &association;
+                break;
+            }
+            ++positional;
+        }
+        return bound == nullptr ? Type { } : generic_type_actual(*bound);
+    }
+
+    /// The base type of the subtype a generic map associates with a formal
+    /// generic type (6.5.7.2): its subtype indication, or the type mark
+    /// (with an index constraint, `T(7 downto 0)`) the parser kept as an
+    /// expression, or any other subtype indication written as an expression
+    /// (`x'SUBTYPE`, subtype_actual); none for any other actual.
+    [[nodiscard]] Type generic_type_actual(const vhdl::Association& association)
+    {
+        if (association.type) {
+            return types_.of_subtype(*association.type);
+        }
+        if (association.kind != vhdl::AssociationKind::expression || !association.expression) {
+            return { };
+        }
+        const auto* expression = node(*association.expression);
+        if (expression != nullptr && expression->kind == ExpressionKind::slice
+            && !expression->operands.empty()) {
+            expression = node(expression->operands.front());
+        }
+        if (expression == nullptr || !expression->referenced_name
+            || (expression->kind != ExpressionKind::name && expression->kind != ExpressionKind::call
+                && expression->kind != ExpressionKind::index)) {
+            return subtype_actual(*association.expression);
+        }
+        const auto& mark = *expression->referenced_name;
+        if (mark.selected) {
+            const auto* const declared = declaration(*mark.selected);
+            return declared != nullptr
+                    && (declared->form == vhdl::DeclarationForm::type
+                        || declared->form == vhdl::DeclarationForm::subtype
+                        || declared->form == vhdl::DeclarationForm::generic_type)
+                ? types_.of_type_declaration(*declared)
+                : subtype_actual(*association.expression);
+        }
+        return mark.standard != support::StandardDeclaration::none
+            ? types_.of_standard(mark.standard)
+            : subtype_actual(*association.expression);
+    }
+
+    /// The declaration of the interface type (6.5.3) the simple name `e`
+    /// denotes (a formal generic type, or an anonymous part of one, of an
+    /// enclosing generic clause); nullptr for any other expression.
+    [[nodiscard]] const vhdl::Declaration* interface_mark(const Expression& e) const
+    {
+        if (e.kind != ExpressionKind::name || !e.operands.empty() || !e.referenced_name
+            || !e.referenced_name->selected) {
+            return nullptr;
+        }
+        const auto* const found = declaration(*e.referenced_name->selected);
+        return found != nullptr && vhdl::is_interface_type(found->form) && found->declared_type
+            ? found
+            : nullptr;
+    }
+
+    /// The base type of the subtype indication `id` writes as the actual of
+    /// a formal generic type (6.5.7.2: the parser cannot tell a type actual
+    /// from a value): a type mark (6.3), one with an index constraint
+    /// (`T(7 downto 0)`, 5.3.2.2), an attribute name denoting a subtype
+    /// (`x'SUBTYPE`, `T'BASE`, `A'ELEMENT`, 16.2), or an interface type of
+    /// an enclosing generic clause (6.5.3). Typed without context: every
+    /// interpretation must denote one subtype (12.5); none otherwise (an
+    /// actual that is no subtype indication is the binder's error).
+    [[nodiscard]] Type subtype_actual(const ExpressionId id)
+    {
+        const auto* const e = node(id);
+        if (e == nullptr) {
+            return { };
+        }
+        if (const auto* const mark = interface_mark(*e)) {
+            return types_.of_type_declaration(*mark);
+        }
+        const auto& found = interpret(id);
+        if (found.unmodeled) {
+            return { };
+        }
+        Type type;
+        for (const auto& meaning : found.list) {
+            if (!meaning.type_mark || !meaning.type || (type && meaning.type != type)) {
+                return { };
+            }
+            type = meaning.type;
+        }
+        return type;
+    }
+
+    /// Types the actual `id` of a formal generic type (6.5.7.2) as the
+    /// subtype indication it denotes (subtype_actual); unmodeled when it
+    /// denotes none.
+    void select_subtype_actual(const ExpressionId id)
+    {
+        const auto type = subtype_actual(id);
+        auto* const e = node(id);
+        if (e == nullptr || !type) {
+            unmodeled_.insert(id.value());
+            return;
+        }
+        if (const auto* const mark = interface_mark(*e)) {
+            // 6.5.3: the name of a formal generic type denotes that
+            // interface type; no other meaning to select (it is no
+            // overloadable name, 12.3).
+            Meaning meaning;
+            meaning.type = type;
+            meaning.kind = Interpretation::type_mark;
+            meaning.type_mark = true;
+            meaning.declaration = mark->id;
+            store(*e, meaning, type);
+            return;
+        }
+        (void)select(id, type);
+    }
+
+    /// The type, under `generic_map`, of the formal copy member `member` of
+    /// an interface package of the instantiated entity or component, or of
+    /// the block whose header the map is (6.5.5, 6.5.7.2, 11.2); none when
+    /// this generic map does not decide the actual at analysis (positional
+    /// or forwarded interface actuals: elaboration checks them).
+    [[nodiscard]] Type instance_formal_type(const std::vector<vhdl::Association>& generic_map,
+        const DeclarationId member)
+    {
+        // The shared environment builder (D2); positional associations
+        // and forwarded interface actuals are left to elaboration.
+        const auto actuals = interface_packages_.instance_actuals(generic_map, { }, { });
+        const auto actual_of = VhdlInterfacePackageMap::actual_of(actuals);
+        const auto mapped = interface_packages_.counterpart(member, actual_of);
+        const auto* const copy = mapped ? declaration(*mapped) : nullptr;
+        if (copy == nullptr) {
+            return { };
+        }
+        if (copy->form == vhdl::DeclarationForm::subtype && copy->subtype) {
+            return types_.of_subtype(*copy->subtype);
+        }
+        return types_.of_type_declaration(*copy);
+    }
+
     void type_generate(const vhdl::GenerateRegion& region)
     {
         switch (region.kind) {
@@ -3670,12 +5616,73 @@ private:
                             store_parameter_type(*parameter, type);
                         }
                     }
+                    // The parser's iteration scheme over an integer range:
+                    // the compare of the parameter with the right bound and
+                    // the step, of the parameter's type (11.8).
+                    const auto parameter_class = type ? types_.class_of(type) : TypeClass::none;
+                    if (region.parameter && (parameter_class == TypeClass::integer
+                            || parameter_class == TypeClass::universal_integer)) {
+                        condition(*region.condition);
+                        if (region.iteration) {
+                            (void)select(*region.iteration, type);
+                        }
+                    } else {
+                        unmodeled_.insert(region.condition->value());
+                        if (region.iteration) {
+                            unmodeled_.insert(region.iteration->value());
+                        }
+                    }
                 }
             }
             break;
         case vhdl::GenerateKind::selection:
-        case vhdl::GenerateKind::block:
+            // The choices of a case-generate have the type of its selector
+            // (11.8, 10.9): the selector decides alone, each choice (a value
+            // or the bounds of a range) is typed against it.
+            if (region.condition) {
+                const auto selector = select(*region.condition, { });
+                for (const auto& alternative : region.alternatives) {
+                    for (const auto& choice : alternative.choices) {
+                        if (!selector) {
+                            unmodeled_.insert(choice.left.value());
+                            if (choice.right) {
+                                unmodeled_.insert(choice.right->value());
+                            }
+                        } else if (choice.right) {
+                            (void)select(choice.left, selector);
+                            (void)select(*choice.right, selector);
+                        } else {
+                            select_range_or_value(choice.left, selector);
+                        }
+                    }
+                }
+            }
             break;
+        case vhdl::GenerateKind::block: {
+            // The guard condition of a guarded block (11.2): a condition
+            // (9.2.9), the value of the block's implicit GUARD signal.
+            if (region.condition) {
+                condition(*region.condition);
+            }
+            // A block header (11.2): its formal generics and ports are the
+            // region's interface declarations, each in declaration order
+            // (6.5.6.2, 6.5.6.3); the actuals of its generic and port maps
+            // are typed by them as an instance's are.
+            InterfaceClause clause;
+            for (const auto id : region.declarations) {
+                const auto* const member = declaration(id);
+                if (member == nullptr || member->scope != region.scope) {
+                    continue;
+                }
+                if (member->form == vhdl::DeclarationForm::port) {
+                    clause.ports.push_back(id);
+                } else if (vhdl::is_generic_formal(member->form)) {
+                    clause.generics.push_back(id);
+                }
+            }
+            type_interface_maps(clause, region.generic_map, region.port_map);
+            break;
+        }
         }
         for (const auto& nested : region.nested) {
             type_generate(nested);
@@ -3723,8 +5730,12 @@ private:
     const Lookup& lookup_;
     diagnostic::Engine& diagnostics_;
     Types types_;
+    // Names through interface packages (6.5.5; instance_formal_type).
+    VhdlInterfacePackageMap interface_packages_ { design_ };
     Operations operations_;
     std::unordered_set<std::uint32_t> units_;
+    /// The region a run is limited to (type_vhdl_region), none for units.
+    std::optional<ScopeId> within_;
     std::unordered_map<std::uint32_t, std::size_t> expression_index_;
     std::unordered_map<std::uint32_t, DeclarationId> callables_;
     std::unordered_map<std::uint32_t, TypeId> physical_units_;
@@ -3745,8 +5756,33 @@ private:
 bool type_vhdl_expressions(CompiledDesign& design, const Regions& regions, const Lookup& lookup,
     const std::span<const UnitId> units, diagnostic::Engine& diagnostics)
 {
-    Typing typing { design, regions, lookup, diagnostics };
-    return typing.run(units);
+    // Every edition mixes (owner 11-23): the units of each edition are typed
+    // with that edition's view of the compiler-served types (Types), the
+    // oldest first -- a unit depends only on units of its edition or older
+    // (FSIM-FE-VHORDER-011). Four-digit years order as text.
+    std::map<std::string, std::vector<UnitId>> by_edition;
+    for (const auto unit : units) {
+        const auto view = design.find_unit(unit);
+        by_edition[view && view->vhdl != nullptr ? view->vhdl->standard : std::string { }]
+            .push_back(unit);
+    }
+    bool typed = true;
+    for (auto& [edition, group] : by_edition) {
+        Typing typing { design, regions, lookup, diagnostics, edition };
+        typed = typing.run(group) && typed;
+    }
+    return typed;
+}
+
+bool type_vhdl_region(CompiledDesign& design, const Regions& regions, const Lookup& lookup,
+    const UnitId unit, const ScopeId region, diagnostic::Engine& diagnostics)
+{
+    const auto view = design.find_unit(unit);
+    Typing typing { design, regions, lookup, diagnostics,
+        view && view->vhdl != nullptr ? view->vhdl->standard : std::string { } };
+    typing.limit_to(region);
+    const UnitId one[] { unit };
+    return typing.run(one);
 }
 
 } // namespace fsim::semantic::vhdl_names

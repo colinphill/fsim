@@ -907,8 +907,11 @@ verify_generated_behavior(
 const auto generated_callable_baseline = verify_generated_behavior(
     generated_behavior_vhdl_config,
     {"chosen.generated_value", "chosen.mapped_value"},
-    // chosen.local_value is a constant VHPI finds by name.
-    {"1000", "00000000000000000000000000000110", "0110", "0111"},
+    // chosen.local_value is a constant VHPI finds by name; so is the
+    // constant selected_value of the local package instance
+    // chosen.selected_math (IEEE 1076-2019 4.9: the instance declares it).
+    {"1000", "00000000000000000000000000000110", "0110", "0111",
+     "00000000000000000000000000000110"},
     3,
     0,
     {{"chosen.mapped_shift",
@@ -920,8 +923,11 @@ const auto generated_callable_baseline = verify_generated_behavior(
 verify_generated_behavior(
     generated_loop_declarations_vhdl_config,
     {"architecture_value", "lanes[2].generated_value"},
-    // lanes[2].local_value is a constant VHPI finds by name.
-    {"0111", "0110", "00000000000000000000000000000110", "0110"},
+    // lanes[2].local_value is a constant VHPI finds by name; so are the
+    // generic constant bias and the constant selected_value of the local
+    // package instance lanes[2].lane_math (IEEE 1076-2019 4.9).
+    {"0111", "0110", "00000000000000000000000000000110", "0110",
+     "00000000000000000000000000000101", "00000000000000000000000000000110"},
     3);
 verify_generated_behavior(
     generated_range_behavior_vhdl_config,
@@ -1074,7 +1080,8 @@ const auto generated_callable_edited = run_generated_behavior(
 assert(generated_callable_edited.keys != generated_callable_baseline.keys);
 assert((generated_callable_edited.simulation.final_values
         == std::vector<std::string>{
-            "1000", "00000000000000000000000000000110", "0110", "1000"}));
+            "1000", "00000000000000000000000000000110", "0110", "1000",
+            "00000000000000000000000000000110"}));
 #if defined(FSIM_HAS_LLVM)
 assert(generated_callable_edited.simulation.native_cache.hits == 0);
 #endif

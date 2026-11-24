@@ -383,7 +383,6 @@ std::optional<std::string> Lowerer::hir_callable_body_memo_key(
             != frame.static_integer_bindings.end();
     };
     if (!std::ranges::all_of(frame.generic_bindings, static_actual)
-        || !frame.generic_environment.empty()
         || frame.enclosing_callable_invocation_identity
         || !frame.static_variables.empty()
         || !frame.static_string_variables.empty()

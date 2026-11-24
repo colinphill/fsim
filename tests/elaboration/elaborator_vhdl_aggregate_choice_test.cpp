@@ -600,7 +600,7 @@ begin
   end process;
 end architecture;
 )",
-      "FSIM-ELAB-VHAGG-001");
+      "FSIM-VHDL-TYPE-003");
   reject(
       "vhdl_variable_aggregate_target_unqualified_rhs.vhd",
       R"(
@@ -615,7 +615,7 @@ begin
   end process;
 end architecture;
 )",
-      "FSIM-ELAB-VHAGG-001");
+      "FSIM-VHDL-TYPE-003");
 
   const auto same_type_rows = fsim::frontend::parse_text(
       "vhdl_aggregate_same_type_rows.vhd",
@@ -725,7 +725,7 @@ begin
   Value <= (Other_Word_T'(1, 2), Other_Word_T'(3, 4));
 end architecture;
 )",
-      "FSIM-ELAB-VHARRAYAGG-009");
+      "FSIM-VHDL-TYPE-001");
 
   reject(
       "vhdl_aggregate_row_wrong_nominal_type.vhd",
@@ -740,7 +740,7 @@ begin
   Value <= (0 => Other_Row_T'(1, 2), 1 => Other_Row_T'(3, 4));
 end architecture;
 )",
-      "FSIM-ELAB-VHARRAYAGG-009");
+      "FSIM-VHDL-TYPE-001");
 
   reject(
       "vhdl_rank2_aggregate_element_wrong_rank.vhd",
@@ -759,7 +759,7 @@ begin
      1 => (0 => 0, 1 => 0));
 end architecture;
 )",
-      "FSIM-ELAB-VHARRAYAGG-009");
+      "FSIM-VHDL-TYPE-001");
 
   const auto unselected_time_leaf = fsim::frontend::parse_text(
       "vhdl_unselected_time_integer_matrix_leaf.vhd",
@@ -783,6 +783,7 @@ end architecture;
       unselected_time_leaf.design, "vhdl:work.invalid(rtl)");
   assert(!rejected_time_matrix.ok()
       && !rejected_time_matrix.diagnostics.empty());
+  assert(has_diagnostic(rejected_time_matrix, "FSIM-VHDL-TYPE-001"));
 
   reject(
       "vhdl_record_choice_overlap.vhd",
@@ -834,7 +835,7 @@ begin
   Value <= (Mode => Source);
 end architecture;
 )",
-      "FSIM-ELAB-VHAGG-009");
+      "FSIM-VHDL-TYPE-001");
   reject(
       "vhdl_record_element_domain.vhd",
       R"(
@@ -847,7 +848,7 @@ begin
   Value <= (Flag => Source);
 end architecture;
 )",
-      "FSIM-ELAB-VHAGG-009");
+      "FSIM-VHDL-TYPE-001");
   reject(
       "vhdl_array_choice_overlap.vhd",
       R"(
@@ -957,7 +958,7 @@ begin
   Value <= (others => Source);
 end architecture;
 )",
-      "FSIM-ELAB-VHARRAYAGG-009");
+      "FSIM-VHDL-TYPE-001");
 
   reject(
       "vhdl_mixed_aggregate_target_nominal_array.vhd",
@@ -976,7 +977,7 @@ begin
   end process;
 end architecture;
 )",
-      "FSIM-ELAB-HIR-001");
+      "FSIM-VHDL-TYPE-001");
   reject(
       "vhdl_mixed_aggregate_target_character_split.vhd",
       R"(
@@ -992,7 +993,7 @@ begin
   end process;
 end architecture;
 )",
-      "FSIM-ELAB-HIR-001");
+      "FSIM-VHDL-TYPE-001");
   reject(
       "vhdl_array_segment_nominal_mismatch.vhd",
       R"(
@@ -1006,7 +1007,7 @@ begin
   Value <= (Prefix, 7);
 end architecture;
 )",
-      "FSIM-ELAB-VHARRAYAGG-009");
+      "FSIM-VHDL-TYPE-001");
   reject(
       "vhdl_qualified_array_segment_nominal_mismatch.vhd",
       R"(
@@ -1023,7 +1024,7 @@ begin
   end process;
 end architecture;
 )",
-      "FSIM-ELAB-VHARRAYAGG-005");
+      "FSIM-VHDL-TYPE-001");
   reject(
       "vhdl_array_segment_pre2008.vhd",
       R"(
@@ -1036,7 +1037,7 @@ begin
   Value <= (Prefix, 7);
 end architecture;
 )",
-      "FSIM-ELAB-VHARRAYAGG-009",
+      "FSIM-VHDL-TYPE-001",
       fsim::frontend::VhdlStandard::Vhdl1993);
 
   reject(
@@ -1372,7 +1373,7 @@ begin
   Value <= (2 to 1 => right_a);
 end architecture;
 )",
-      "FSIM-ELAB-VHAGG-014");
+      "FSIM-VHDL-TYPE-001");
   reject(
       "vhdl_null_function_result_wrong_enum_row.vhd",
       R"(
@@ -1393,7 +1394,7 @@ begin
   end process;
 end architecture;
 )",
-      "FSIM-ELAB-VHARRAYAGG-014");
+      "FSIM-VHDL-TYPE-001");
   reject(
       "vhdl_null_function_result_wrong_boolean_row.vhd",
       R"(
@@ -1413,7 +1414,7 @@ begin
   end process;
 end architecture;
 )",
-      "FSIM-ELAB-VHARRAYAGG-014");
+      "FSIM-VHDL-TYPE-001");
   const auto null_array_segment_control = fsim::frontend::parse_text(
       "vhdl_null_array_range_empty_segment.vhd",
       R"(
@@ -1619,7 +1620,7 @@ begin
   Value(Bad_Left to Bad_Right) <= "10";
 end architecture;
 )",
-      "FSIM-ELAB-VHARRAYSEL-006");
+      "FSIM-VHDL-TYPE-001");
 
   reject(
       "vhdl_slice_bound_distinct_index_type.vhd",
@@ -1636,7 +1637,7 @@ begin
   Value(Bad_Left to Bad_Right) <= "10";
 end architecture;
 )",
-      "FSIM-ELAB-VHARRAYSEL-006");
+      "FSIM-VHDL-TYPE-001");
 }
 
 }  // namespace fsim::tests::elaboration
@@ -1726,7 +1727,7 @@ begin
   Value <= (Prefix, "0101");
 end architecture;
 )",
-      "FSIM-ELAB-VHARRAYAGG-009");
+      "FSIM-VHDL-TYPE-001");
   reject(
       "vhdl_bit_vector_positional_literal_outside_range.vhd",
       R"(
@@ -1936,7 +1937,7 @@ begin
   end process;
 end architecture;
 )",
-      "FSIM-ELAB-VHARRAYSEL-006");
+      "FSIM-VHDL-TYPE-001");
 
   reject(
       "vhdl_slice_index_range_attribute_wrong_index.vhd",
@@ -2202,7 +2203,7 @@ end architecture;
       !rejected_wrong_enumeration_low_type_choice.ok()
       && has_diagnostic(
           rejected_wrong_enumeration_low_type_choice,
-          "FSIM-ELAB-DYNINDEX-002"));
+          "FSIM-VHDL-TYPE-001"));
 
   const auto wrong_enumeration_index_choice =
       fsim::frontend::parse_text(
@@ -2234,7 +2235,7 @@ end architecture;
       !rejected_wrong_enumeration_index_choice.ok()
       && has_diagnostic(
           rejected_wrong_enumeration_index_choice,
-          "FSIM-ELAB-DYNINDEX-002"));
+          "FSIM-VHDL-TYPE-001"));
 
   const auto dynamic_enumeration_index_choice =
       fsim::frontend::parse_text(
@@ -2366,7 +2367,7 @@ end architecture;
       !rejected_invalid_ieee_std_ulogic_index_choice.ok()
       && has_diagnostic(
           rejected_invalid_ieee_std_ulogic_index_choice,
-          "FSIM-ELAB-VHARRAYAGG-003"));
+          "FSIM-VHDL-TYPE-001"));
 
   const auto shadowed_std_ulogic_index_choice =
       fsim::frontend::parse_text(
@@ -2398,7 +2399,7 @@ end architecture;
       !rejected_shadowed_std_ulogic_index_choice.ok()
       && has_diagnostic(
           rejected_shadowed_std_ulogic_index_choice,
-          "FSIM-ELAB-VHARRAYAGG-003"));
+          "FSIM-VHDL-TYPE-001"));
 }
 
 }  // namespace fsim::tests::elaboration
