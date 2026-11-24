@@ -15,6 +15,7 @@
 #include "fsim/frontend/parser.hpp"
 #include "fsim/semantic/compiled_design_resolver.hpp"
 #include "fsim/semantic/vhdl_native_identity.hpp"
+#include "fsim/support/vhdl_standard_declaration.hpp"
 #include "fsim/support/vhdl_standard_enumeration.hpp"
 
 #include <stdexcept>
@@ -297,17 +298,14 @@ systemverilog_random_distribution_kind(support::SystemTf routine) noexcept;
     support::SystemTf routine) noexcept;
 [[nodiscard]] bool systemverilog_sampled_value_preserves_signal(
     support::SystemTf routine) noexcept;
-[[nodiscard]] std::optional<std::string_view>
-vhdl_logic_string_function_name(std::string_view spelling) noexcept;
+// A call of the STD.STANDARD TO_STRING, TO_OSTRING or TO_HSTRING (IEEE
+// 1076-2019 16.3, their aliases included) or of the implicit TO_STRING of a
+// type (5.7), as typing stored it (12.5): a STRING (never by its spelling).
+[[nodiscard]] bool vhdl_standard_string_call(
+    const semantic::vhdl::Expression& call) noexcept;
 // The static range constraint of an integer subtype, if it has one.
 [[nodiscard]] std::optional<frontend::IntegerRange> vhdl_integer_range(
     const semantic::vhdl::SubtypeIndication& subtype);
-// The target name of a call through a subprogram alias whose target has no
-// declaration, a predefined or IEEE subprogram (IEEE 1076-2008 6.6.3):
-// `alias s is to_string [std_ulogic return string]` makes `s(x)` a call of
-// TO_STRING.
-[[nodiscard]] std::optional<std::string> vhdl_builtin_alias_call_name(
-    const semantic::SpecializedHirUnit&, const semantic::vhdl::Expression&);
 [[nodiscard]] bool vhdl_environment_time_record_subtype(
     const semantic::SpecializedHirUnit&,
     const semantic::vhdl::SubtypeIndication&,
@@ -3917,6 +3915,15 @@ private:
         semantic::ExpressionId expression) const;
     [[nodiscard]] bool is_hir_vhdl_reflection_string_expression(
         semantic::ExpressionId expression) const;
+    // `rs.simple_name(1)` that typing read as the element of the STRING a
+    // parameterless mirror method returns (8.4, 4.2.2.1; 2019 16.12): a
+    // CHARACTER.
+    [[nodiscard]] bool is_hir_vhdl_reflection_string_element(
+        semantic::ExpressionId expression) const;
+    [[nodiscard]] std::optional<RegisterId>
+    lower_hir_vhdl_reflection_string_element(
+        semantic::ExpressionId expression,
+        std::size_t expected_width);
     // A mirror method returning INTEGER, INDEX, NATURAL or DIMENSION
     // (false) or REAL (true).
     [[nodiscard]] std::optional<bool> hir_vhdl_reflection_numeric_result(
@@ -5781,9 +5788,14 @@ private:
     [[nodiscard]] std::optional<StringRegisterId> lower_hir_vhdl_scalar_image(
         RegisterId value, std::size_t width,
         const semantic::vhdl::TypeDefinition* definition, bool builtin_array,
-        std::string_view simple_type, bool real_value,
+        support::StandardDeclaration standard, bool real_value,
         runtime::simir::OutputFormat vector_format, bool image_quotes,
         const frontend::SourceSpan& span);
+    // The STD.STANDARD base type (IEEE 1076-2019 16.3: INTEGER for NATURAL,
+    // TIME for DELAY_LENGTH) a subtype indication denotes through its subtype
+    // chain, by the row the terminal mark stores; none for a declared type.
+    [[nodiscard]] support::StandardDeclaration hir_vhdl_standard_type(
+        const semantic::vhdl::SubtypeIndication& subtype) const;
     // The string representation of a lowered value of `subtype`, including
     // a composite one: `(e1,e2,...)` (IEEE 1076-2019 5.7).
     [[nodiscard]] std::optional<StringRegisterId> lower_hir_vhdl_value_image(

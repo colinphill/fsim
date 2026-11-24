@@ -828,6 +828,14 @@ bool Configuration::remove_binding(const std::string_view instance)
     }) != 0U;
 }
 
+void Configuration::apply_bindings(Config& config) const
+{
+    config.bindings.clear();
+    for (const auto& binding : bindings_) {
+        config.bindings.push_back(binding.entry);
+    }
+}
+
 void Configuration::apply_elaboration_settings(Config& config) const
 {
     config.coverage.fsm_hints.clear();
@@ -838,10 +846,7 @@ void Configuration::apply_elaboration_settings(Config& config) const
     for (const auto& exclusion : exclusions_) {
         config.coverage.exclusions.push_back(exclusion.entry);
     }
-    config.bindings.clear();
-    for (const auto& binding : bindings_) {
-        config.bindings.push_back(binding.entry);
-    }
+    apply_bindings(config);
     if (const auto* resolution = find("elaborate.time_resolution")) {
         config.project.time_resolution = resolution->values.front();
     }

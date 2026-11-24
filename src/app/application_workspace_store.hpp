@@ -39,6 +39,14 @@ struct ArtifactRecord {
     std::filesystem::path path;
     std::vector<std::string> sources;
     std::string fingerprint;
+    // The digest (workspace_bindings_digest) of the project bindings
+    // (fsim::bind) the compile that wrote the object gave name analysis,
+    // when its units hold a VHDL direct entity instantiation (IEEE 1076-2019
+    // 11.7.1), the one construct whose analysis reads them (the box defaults
+    // of a retargeted instance, 6.5.6.2). Empty for an object whose analysis
+    // reads no binding. Elaborate refuses an object whose digest is not that
+    // of its own bindings (FSIM-WS-004).
+    std::string bindings_digest;
     std::vector<OwnedUnit> units;
     std::vector<UnitDependency> dependencies;
 };

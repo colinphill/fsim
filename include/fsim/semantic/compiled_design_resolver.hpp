@@ -252,6 +252,13 @@ struct CompiledVhdlPackageMember {
         const CompiledVhdlPackageMember&) = default;
 };
 
+/// The package units and declarations the use clauses of a VHDL unit make
+/// potentially visible (CompiledDesignResolver::vhdl_use_clause_targets).
+struct CompiledVhdlUseClauseTargets {
+    std::vector<UnitId> packages;
+    std::vector<DeclarationId> declarations;
+};
+
 struct CompiledVhdlPackageResolution {
     CompiledResolutionStatus status {
         CompiledResolutionStatus::not_found
@@ -572,35 +579,28 @@ public:
         vhdl::SubtypeIndication& subtype, ScopeId scope) const;
 
     /// The library package unit that the interface-package actual
-    /// `actual` (`library.package`) names when no package instance
+    /// `actual` names, as name analysis stored it, when no package instance
     /// declaration does: a library-level instance of a generic package is
     /// itself a package unit (IEEE 1076-2008 6.5.5, 6.5.7.2), whose members
     /// are the members of the interface package. Null when the actual names
     /// no such unit.
     [[nodiscard]] const vhdl::Unit* vhdl_library_package_actual(
         ExpressionId actual) const;
+    /// Whether the name, as name analysis stored it, denotes an
+    /// uninstantiated generic package (4.9): a library package unit or a
+    /// package declaration with a generic clause.
+    [[nodiscard]] bool vhdl_names_generic_package_template(
+        const vhdl::Name& name) const;
 
-    /// Return whether a package member is visible from a VHDL unit. Governed
-    /// standard packages expose a compact declaration-name surface instead of
-    /// synthetic callable declarations; this is the canonical visibility
-    /// predicate for both forms.
-    [[nodiscard]] bool vhdl_package_member_visible(
-        const vhdl::Unit& lookup_unit, const vhdl::Unit& package,
-        std::string_view member) const;
-    /// The VHDL units (ids, table order, each once) for which
-    /// vhdl_package_member_visible(lookup_unit, unit, m) can be true for some
-    /// member m: STD.STANDARD, the package of a package body lookup_unit,
-    /// and every unit a use clause `L.P.X` / `P.X` of lookup_unit or its
-    /// primary unit names (through referenced contexts, as that predicate
-    /// visits them). A superset: callers re-apply the predicate (BD2 E1).
-    [[nodiscard]] std::vector<UnitId> vhdl_use_clause_package_units(
+    /// What the use clauses of `lookup_unit` and of its primary unit make
+    /// potentially visible (IEEE 1076-2019 12.4), with the use clauses of
+    /// every context declaration their context references name (13.4,
+    /// transitively), as compile-time name analysis stored them (gate BD2
+    /// K3): the package units a clause `L.P.all` names and the declarations
+    /// a clause `L.P.X` names, each once, in clause order. No clause is
+    /// read by its spelling; a clause analysis did not resolve adds nothing.
+    [[nodiscard]] CompiledVhdlUseClauseTargets vhdl_use_clause_targets(
         const vhdl::Unit& lookup_unit) const;
-
-    /// Return whether a simple library name is directly visible at a VHDL
-    /// use site through the implicit STD/WORK libraries, an explicit library
-    /// clause, or a referenced context declaration.
-    [[nodiscard]] bool vhdl_library_name_visible(
-        std::string_view name, ScopeId use_scope) const;
 
     /// The compiler-provided type a retained type declaration is (16.4,
     /// 16.7, 16.8): its simple name in the package that declares it.

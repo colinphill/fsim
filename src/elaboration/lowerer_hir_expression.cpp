@@ -35,8 +35,8 @@
 #include "fsim/semantic/model.hpp"
 #include "fsim/semantic/systemverilog_hir.hpp"
 #include "fsim/semantic/vhdl_hir.hpp"
-#include "fsim/semantic/vhdl_standard_catalog.hpp"
 #include "fsim/semantic/vhdl_native_identity.hpp"
+#include "fsim/semantic/vhdl_standard_declaration.hpp"
 #include "fsim/support/index_distance.hpp"
 #include "fsim/support/vhdl_identifier.hpp"
 #include "scoped_bindings.hpp"
@@ -261,103 +261,6 @@ bool systemverilog_sampled_value_preserves_signal(
     using Routine = support::SystemTf;
     return routine == Routine::sampled || routine == Routine::past
         || routine == Routine::past_gclk || routine == Routine::future_gclk;
-}
-
-std::optional<std::string_view> vhdl_logic_string_function_name(
-    const std::string_view spelling) noexcept
-{
-    const auto separator = spelling.find_last_of('.');
-    const auto name = spelling.substr(
-        separator == std::string_view::npos ? 0U : separator + 1U);
-    if (name == "to_string" || name == "to_bstring"
-        || name == "to_binary_string" || name == "to_ostring"
-        || name == "to_octal_string" || name == "to_hstring"
-        || name == "to_hex_string") {
-        return name;
-    }
-    return std::nullopt;
-}
-
-std::optional<std::string> vhdl_builtin_alias_call_name(
-    const semantic::SpecializedHirUnit& unit,
-    const semantic::vhdl::Expression& source)
-{
-    if (source.kind != semantic::vhdl::ExpressionKind::call
-        || source.text.find_first_of(".'@:") != std::string::npos) {
-        return std::nullopt;
-    }
-    semantic::vhdl::Name reference;
-    if (source.referenced_name && source.referenced_name->analyzed) {
-        // The call's own analyzed name (12.4) holds the stored result.
-        reference = *source.referenced_name;
-    } else {
-        reference.spelling = source.text;
-        reference.canonical = source.text;
-    }
-    // A call written without a name calls no alias (8.1).
-    if (reference.spelling.empty() && !reference.analyzed) {
-        return std::nullopt;
-    }
-    const semantic::CompiledDeclarationPredicate alias_predicate
-        = [](const semantic::CompiledDeclarationView& candidate) {
-              return candidate.vhdl != nullptr
-                  && candidate.vhdl->form
-                      == semantic::vhdl::DeclarationForm::alias
-                  && candidate.vhdl->alias_signature
-                  && candidate.vhdl->alias_target;
-          };
-    const semantic::CompiledDesignResolver resolver { unit };
-    // Overloaded aliases (`alias s is to_string [integer return string]`
-    // and `[real return string]`) of one predefined subprogram denote that
-    // subprogram's overloads, which the call's actuals select (IEEE
-    // 1076-2008 6.6.3, 4.5.3).
-    std::optional<std::string> builtin;
-    for (const auto candidate : resolver
-             .resolve_vhdl(reference, source.scope, alias_predicate)
-             .candidates) {
-        const auto alias = unit.find_declaration(candidate);
-        if (!alias || alias->vhdl == nullptr || !alias->vhdl->alias_target
-            || alias->vhdl->alias_signature->parameters.size()
-                != source.operands.size()) {
-            continue;
-        }
-        auto target = *alias->vhdl->alias_target;
-        // An analyzed alias target stores the complete visible overload set
-        // (12.3, 6.6.3); only an unanalyzed one is looked up by spelling.
-        if (!target.analyzed) {
-            target.selected.reset();
-            target.overloads.clear();
-            target.analyzed = false;
-        }
-        // A declared target the signature selects resolves as an ordinary
-        // call; the signature selects among the visible homographs (6.6.3),
-        // so declared subprograms of other profiles (FLOAT_PKG TO_STRING
-        // beside `to_string [integer return string]`) do not make the
-        // STANDARD target a declared one.
-        // The exact stored target of an analyzed alias (6.6.3; compile-time
-        // typing selects the one operation the signature denotes): a
-        // STD.STANDARD row is the builtin, no declared one is searched.
-        const bool exact_standard = target.analyzed
-            && target.standard != support::StandardDeclaration::none;
-        const auto declared = exact_standard
-            ? semantic::CompiledDeclarationResolution { }
-            : resolver.resolve_vhdl_callable_candidates(
-                target, alias->vhdl->scope);
-        if (std::ranges::any_of(declared.candidates,
-                [&](const semantic::DeclarationId callable) {
-                    return resolver.vhdl_callable_matches_signature(
-                        *alias->vhdl->alias_signature, alias->vhdl->scope,
-                        callable);
-                })) {
-            return std::nullopt;
-        }
-        auto name = std::string { target.text() };
-        if (builtin && !same_hir_identifier(*builtin, name, true)) {
-            return std::nullopt;
-        }
-        builtin = std::move(name);
-    }
-    return builtin;
 }
 
 RegisterId Lowerer::widen_enumeration_ordinal(const RegisterId source)
@@ -1590,6 +1493,51 @@ PackedLogic4 character_string_value(const std::string_view text)
         bool is_to_string;
     };
 
+    // The STD.STANDARD TO_STRING, TO_OSTRING or TO_HSTRING (IEEE 1076-2019
+    // 16.3; TO_BSTRING, TO_BINARY_STRING, TO_OCTAL_STRING and TO_HEX_STRING
+    // are aliases of them) the typing chose for a call (12.5:
+    // Expression::resolved_standard), or the implicit TO_STRING of a type
+    // (5.7: predefined_operation): the radix of its digits and whether it is
+    // TO_STRING; none for any other call (gate BD2 K3: never the spelling).
+    [[nodiscard]] std::optional<std::pair<VhdlLogicStringRadix, bool>>
+    vhdl_standard_string_function(const semantic::vhdl::Expression& call) noexcept
+    {
+        using SD = support::StandardDeclaration;
+        if (call.predefined_operation
+            == semantic::vhdl::PredefinedOperation::to_string) {
+            return std::pair { VhdlLogicStringRadix::binary, true };
+        }
+        switch (call.resolved_standard) {
+        case SD::to_ostring_bit_vector:
+            return std::pair { VhdlLogicStringRadix::octal, false };
+        case SD::to_hstring_bit_vector:
+            return std::pair { VhdlLogicStringRadix::hexadecimal, false };
+        case SD::to_string_bit_vector:
+        case SD::to_string_boolean:
+        case SD::to_string_bit:
+        case SD::to_string_character:
+        case SD::to_string_severity_level:
+        case SD::to_string_universal_integer:
+        case SD::to_string_universal_real:
+        case SD::to_string_integer:
+        case SD::to_string_real:
+        case SD::to_string_time:
+        case SD::to_string_string:
+        case SD::to_string_boolean_vector:
+        case SD::to_string_integer_vector:
+        case SD::to_string_real_vector:
+        case SD::to_string_time_vector:
+        case SD::to_string_file_open_kind:
+        case SD::to_string_file_open_status:
+        case SD::to_string_real_natural:
+        case SD::to_string_real_string:
+        case SD::to_string_time_time:
+            return std::pair { VhdlLogicStringRadix::binary, true };
+        default:
+            return std::nullopt;
+        }
+    }
+
     struct HirVhdlArraySegmentType {
         semantic::TypeId identity;
         std::string builtin;
@@ -1740,6 +1688,12 @@ PackedLogic4 character_string_value(const std::string_view text)
     }
 
 } // namespace
+
+bool vhdl_standard_string_call(const semantic::vhdl::Expression& call) noexcept
+{
+    return call.kind == semantic::vhdl::ExpressionKind::call
+        && vhdl_standard_string_function(call).has_value();
+}
 
 namespace {
 
@@ -30194,6 +30148,20 @@ bool Lowerer::hir_vhdl_time_expression(
         return false;
     }
     const auto& source = *expression->vhdl;
+    // The type compile-time typing stored decides (12.5; gate BD2 K3): a
+    // STANDARD row is TIME or not, and a declared or served type is never
+    // STD.STANDARD.TIME, whatever it is named (16.3).
+    {
+        using StoredKind = semantic::vhdl::TypeIdentity::Kind;
+        if (source.type.kind == StoredKind::standard) {
+            return semantic::vhdl::standard_base_type(source.type.standard)
+                == support::StandardDeclaration::time;
+        }
+        if (source.type.kind == StoredKind::declared
+            || source.type.kind == StoredKind::served) {
+            return false;
+        }
+    }
     // A normalized physical literal carries its resolved predefined type.
     // Check that marker before a contextual subtype can obscure it.
     if (semantic::vhdl::is_builtin_nominal(source, "time")
@@ -30768,14 +30736,12 @@ std::optional<StringRegisterId> Lowerer::lower_hir_vhdl_runtime_image(
     // Resolve T through its declaration for 'IMAGE, else through the
     // value's subtype, and follow subtypes to the base type definition.
     std::optional<semantic::TypeId> type_id;
-    std::string terminal_spelling;
     std::optional<semantic::vhdl::SubtypeIndication> subtype;
     if (type_prefix) {
         if (const auto selected = hir_referenced_declaration(*type_prefix)) {
             const auto declaration = specialized_hir_unit_->find_declaration(
                 hir_actual_declaration(*selected).value_or(*selected));
             if (declaration && declaration->vhdl != nullptr) {
-                terminal_spelling = declaration->vhdl->name;
                 if (declaration->vhdl->declared_type) {
                     type_id = *declaration->vhdl->declared_type;
                 } else if (declaration->vhdl->subtype) {
@@ -30785,13 +30751,6 @@ std::optional<StringRegisterId> Lowerer::lower_hir_vhdl_runtime_image(
         }
         if (!type_id && !subtype) {
             subtype = hir_vhdl_type_actual(*type_prefix);
-        }
-        if (terminal_spelling.empty()) {
-            if (const auto prefix
-                = specialized_hir_unit_->find_expression(*type_prefix);
-                prefix && prefix->vhdl != nullptr) {
-                terminal_spelling = prefix->vhdl->text;
-            }
         }
     } else {
         // TO_STRING of an array of run-time length (5.7).
@@ -30810,13 +30769,8 @@ std::optional<StringRegisterId> Lowerer::lower_hir_vhdl_runtime_image(
             }
         }
     }
-    if (!type_id && subtype) {
-        if (!subtype->type_mark.spelling.empty()) {
-            terminal_spelling = subtype->type_mark.spelling;
-        }
-        if (subtype->type_mark.target.valid()) {
-            type_id = subtype->type_mark.target;
-        }
+    if (!type_id && subtype && subtype->type_mark.target.valid()) {
+        type_id = subtype->type_mark.target;
     }
     const semantic::vhdl::TypeDefinition* definition { };
     std::set<std::uint32_t> visited;
@@ -30827,51 +30781,35 @@ std::optional<StringRegisterId> Lowerer::lower_hir_vhdl_runtime_image(
             break;
         }
         definition = type->vhdl;
-        if (!definition->name.empty()) {
-            terminal_spelling = definition->name;
-        }
         if ((definition->form != semantic::vhdl::TypeForm::subtype
                 && definition->form != semantic::vhdl::TypeForm::alias)
             || !definition->base.type_mark.target.valid()) {
             break;
         }
-        if (!definition->base.type_mark.spelling.empty()) {
-            terminal_spelling = definition->base.type_mark.spelling;
-        }
         type_id = definition->base.type_mark.target;
     }
-    // A value with no subtype of its own, such as a character literal
-    // (9.3.2), has the type compile-time typing stored for it (12.5): a
-    // STD.STANDARD type row names that type (16.3).
-    if (terminal_spelling.empty() && definition == nullptr && !type_prefix
-        && value_expression && value_expression->vhdl != nullptr
-        && value_expression->vhdl->type.kind
-            == semantic::vhdl::TypeIdentity::Kind::standard
-        && value_expression->vhdl->type.standard
-            != support::StandardDeclaration::none) {
-        terminal_spelling = semantic::vhdl_standard_catalog()
-            [support::catalog_row(value_expression->vhdl->type.standard)]
-                .name;
+    // The STD.STANDARD base type of the value (16.3), which has no type
+    // definition: the type compile-time typing stored for it (12.5; T'(X)
+    // has type T, 9.3.5, and X of T'IMAGE(X) the base type of T, 16.2.2),
+    // else the row its subtype's mark denotes; none for a declared type
+    // (gate BD2 K3: a type is its identity, never its spelling, so a
+    // package's own type named BOOLEAN or TIME is not STANDARD's).
+    using StandardRow = support::StandardDeclaration;
+    // A literal's universal type (9.3.2) is converted to the base type of
+    // T or of the context: the subtype's mark says which.
+    using StoredKind = semantic::vhdl::TypeIdentity::Kind;
+    const auto stored_kind = value_expression && value_expression->vhdl != nullptr
+        ? value_expression->vhdl->type.kind
+        : StoredKind::none;
+    auto standard = StandardRow::none;
+    if (stored_kind == StoredKind::standard) {
+        standard = semantic::vhdl::standard_base_type(
+            value_expression->vhdl->type.standard);
+    } else if (stored_kind != StoredKind::declared
+        && stored_kind != StoredKind::served && subtype) {
+        standard = hir_vhdl_standard_type(*subtype);
     }
-    if (terminal_spelling.empty() && !type_prefix) {
-        // T'(X) has type T (IEEE 1076-2008 9.3.5).
-        if (const auto qualified
-            = specialized_hir_unit_->find_expression(value_id);
-            qualified && qualified->vhdl != nullptr
-            && qualified->vhdl->kind == semantic::vhdl::ExpressionKind::call
-            && qualified->vhdl->marker
-                == support::ExpressionMarker::vhdl_qualified) {
-            terminal_spelling = qualified->vhdl->marker_argument;
-        }
-    }
-    lowercase_ascii(terminal_spelling);
-    const auto simple_type = [&] {
-        // Strip library/package selection.
-        const auto separator = terminal_spelling.find_last_of(".:");
-        return std::string_view { terminal_spelling }.substr(
-            separator == std::string::npos ? 0U : separator + 1U);
-    }();
-    if (support::is_vhdl_time_type_name(simple_type)
+    if (standard == StandardRow::time
         || hir_vhdl_time_expression(value_id)) {
         // A TIME image is the value in the primary unit fs (IEEE 1076-2008
         // 16.2.2).
@@ -30903,7 +30841,7 @@ std::optional<StringRegisterId> Lowerer::lower_hir_vhdl_runtime_image(
     if (definition != nullptr
         && definition->form == semantic::vhdl::TypeForm::physical
         && !definition->physical_units.empty()
-        && !support::is_vhdl_time_type_name(simple_type)) {
+        && standard != StandardRow::time) {
         // The image of a physical value is its position in the primary
         // unit (IEEE 1076-2008 5.2.4.1, 16.2.2).
         const auto physical_width = vhdl_subtype_width(definition->base)
@@ -31006,22 +30944,22 @@ std::optional<StringRegisterId> Lowerer::lower_hir_vhdl_runtime_image(
             : definition;
         return lower_hir_vhdl_scalar_image(*element, 1U,
             image_type != nullptr ? image_type : definition, false,
-            logic ? std::string_view { } : std::string_view { "bit" },
+            logic ? StandardRow::none : StandardRow::bit,
             false, vector_format, image_quotes, span);
     }
-    const bool real_value = simple_type == "real"
+    const bool real_value = standard == StandardRow::real
         || hir_systemverilog_scalar_kind(value_id)
             == frontend::SystemVerilogScalarKind::Real;
     auto width = real_value
         ? std::optional<std::size_t> { 64U }
         : hir_expression_width(value_id, hir_process_scope_);
-    if (!width && simple_type == "character") {
+    if (!width && standard == StandardRow::character) {
         width = 8U;
     }
     // A STD_ULOGIC or BIT scalar, such as an attribute of an IEEE subtype
     // (`X01'LEFT`), is one element wide.
     if (!width
-        && (simple_type == "bit"
+        && (standard == StandardRow::bit
             || vhdl_provided_type_of_definition(
                    *specialized_hir_unit_, definition)
                 == semantic::vhdl::ProvidedType::std_ulogic)) {
@@ -31085,7 +31023,7 @@ std::optional<StringRegisterId> Lowerer::lower_hir_vhdl_runtime_image(
         subtype
             && subtype->builtin_type
                 != semantic::vhdl::BuiltinTypeIdentity::none,
-        simple_type, real_value, vector_format, image_quotes, span);
+        standard, real_value, vector_format, image_quotes, span);
 }
 
 bool Lowerer::hir_vhdl_parenthesized_image_type(
@@ -31210,7 +31148,6 @@ std::optional<StringRegisterId> Lowerer::lower_hir_vhdl_value_image(
 {
     const auto effective = hir_effective_vhdl_subtype(subtype).value_or(subtype);
     const semantic::vhdl::TypeDefinition* definition { };
-    std::string terminal_spelling = effective.type_mark.spelling;
     auto type_id = effective.type_mark.target;
     std::set<std::uint32_t> visited;
     while (type_id.valid() && visited.insert(type_id.value()).second) {
@@ -31219,9 +31156,6 @@ std::optional<StringRegisterId> Lowerer::lower_hir_vhdl_value_image(
             break;
         }
         definition = type->vhdl;
-        if (!definition->name.empty()) {
-            terminal_spelling = definition->name;
-        }
         if (definition->form != semantic::vhdl::TypeForm::subtype
             && definition->form != semantic::vhdl::TypeForm::alias) {
             break;
@@ -31231,12 +31165,10 @@ std::optional<StringRegisterId> Lowerer::lower_hir_vhdl_value_image(
     const auto width = register_width(value);
     if (definition == nullptr
         || !hir_vhdl_parenthesized_image_type(*definition)) {
-        lowercase_ascii(terminal_spelling);
-        const auto separator = terminal_spelling.find_last_of(".:");
+        // A STD.STANDARD scalar by the row its mark denotes (16.3).
         return lower_hir_vhdl_scalar_image(value, width, definition,
             effective.builtin_type != semantic::vhdl::BuiltinTypeIdentity::none,
-            std::string_view { terminal_spelling }.substr(
-                separator == std::string::npos ? 0U : separator + 1U),
+            hir_vhdl_standard_type(effective),
             hir_vhdl_subtype_is_real(effective), vector_format, image_quotes,
             span);
     }
@@ -31960,17 +31892,58 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_composite_string_value(
     return destination;
 }
 
+support::StandardDeclaration Lowerer::hir_vhdl_standard_type(
+    const semantic::vhdl::SubtypeIndication& subtype) const
+{
+    // Follow subtypes and aliases to the indication that ends the chain; a
+    // declared type is no STANDARD type. The terminal mark carries the row
+    // analysis resolved it to (12.3, 12.4; written_type_mark), or the
+    // provided-type identity stamped where it is written.
+    const semantic::vhdl::SubtypeIndication* terminal = &subtype;
+    std::set<std::uint32_t> visited;
+    auto type_id = subtype.type_mark.target;
+    while (specialized_hir_unit_ != nullptr && type_id.valid()
+        && visited.insert(type_id.value()).second) {
+        const auto type = specialized_hir_unit_->find_type(type_id);
+        if (!type || type->vhdl == nullptr) {
+            return support::StandardDeclaration::none;
+        }
+        if (type->vhdl->form != semantic::vhdl::TypeForm::subtype
+            && type->vhdl->form != semantic::vhdl::TypeForm::alias) {
+            return support::StandardDeclaration::none;
+        }
+        terminal = &type->vhdl->base;
+        type_id = terminal->type_mark.target;
+    }
+    if (terminal->written_type_mark
+        && terminal->written_type_mark->standard
+            != support::StandardDeclaration::none) {
+        return semantic::vhdl::standard_base_type(
+            terminal->written_type_mark->standard);
+    }
+    if (const auto row = semantic::standard_declaration_of(
+            terminal->provided_type)) {
+        return semantic::vhdl::standard_base_type(*row);
+    }
+    return support::StandardDeclaration::none;
+}
+
 std::optional<StringRegisterId> Lowerer::lower_hir_vhdl_scalar_image(
     const RegisterId value,
     const std::size_t width,
     const semantic::vhdl::TypeDefinition* definition,
     const bool builtin_array,
-    const std::string_view simple_type,
+    const support::StandardDeclaration standard,
     const bool real_value,
     const runtime::simir::OutputFormat vector_format,
     const bool image_quotes,
     const frontend::SourceSpan& span)
 {
+    using StandardRow = support::StandardDeclaration;
+    // A STD.STANDARD enumeration type other than BOOLEAN, BIT and CHARACTER
+    // (16.3), by its row: no type definition holds its literals.
+    const auto* const standard_enumeration
+        = support::vhdl_standard_enumeration_of(standard);
     const auto domain = register_domain(value);
     const auto destination = allocate_string_register();
     process_.operations.emplace_back(LoadStringConstant {
@@ -32046,9 +32019,8 @@ std::optional<StringRegisterId> Lowerer::lower_hir_vhdl_scalar_image(
             && (domain == frontend::ValueDomain::Logic9
                 || domain == frontend::ValueDomain::Logic4
                 || domain == frontend::ValueDomain::Bit2)
-            && simple_type != "character"
-            && support::find_vhdl_standard_enumeration(simple_type)
-                == nullptr);
+            && standard != StandardRow::character
+            && standard_enumeration == nullptr);
     // Each element of an array of character literals images as its
     // character (IEEE 1076-2008 5.7).
     const auto character_elements = array_value && definition != nullptr
@@ -32152,14 +32124,14 @@ std::optional<StringRegisterId> Lowerer::lower_hir_vhdl_scalar_image(
         return string_quoted(upper());
     }
     if (domain == frontend::ValueDomain::Logic9
-        || simple_type == "bit"
+        || standard == StandardRow::bit
         || vhdl_provided_type_of_definition(*specialized_hir_unit_, definition)
             == semantic::vhdl::ProvidedType::std_ulogic) {
         append_formatted(runtime::simir::OutputFormat::binary, false,
             frontend::SystemVerilogScalarKind::None);
         return quoted(upper());
     }
-    if (simple_type == "character") {
+    if (standard == StandardRow::character) {
         // A graphic character images as itself in apostrophes, a control
         // character as its identifier in lowercase (NUL as "nul", IEEE
         // 1076-2019 16.2.2, 16.3).
@@ -32253,11 +32225,11 @@ std::optional<StringRegisterId> Lowerer::lower_hir_vhdl_scalar_image(
             images.push_back(std::move(image));
         }
     } else if (domain == frontend::ValueDomain::Boolean
-        || simple_type == "boolean") {
+        || standard == StandardRow::boolean) {
         images = { "false", "true" };
-    } else if (const auto* standard
-               = support::find_vhdl_standard_enumeration(simple_type)) {
-        images.assign(standard->literals.begin(), standard->literals.end());
+    } else if (standard_enumeration != nullptr) {
+        images.assign(standard_enumeration->literals.begin(),
+            standard_enumeration->literals.end());
     }
     if (!images.empty()) {
         // Select the literal image by ordinal; the last literal is the
@@ -32300,14 +32272,14 @@ std::optional<StringRegisterId> Lowerer::lower_hir_vhdl_scalar_image(
         return destination;
     }
     if (domain == frontend::ValueDomain::Integer
-        && !support::is_vhdl_time_type_name(simple_type)) {
+        && standard != StandardRow::time) {
         append_formatted(runtime::simir::OutputFormat::decimal, true,
             frontend::SystemVerilogScalarKind::None);
         return destination;
     }
     // A TIME value's image is in the resolution unit (IEEE 1076-2008
     // 16.2.2), as for a scalar 'IMAGE.
-    if (support::is_vhdl_time_type_name(simple_type) && width <= 64U) {
+    if (standard == StandardRow::time && width <= 64U) {
         StringMethod operation;
         operation.operation = StringMethodOperator::format_vhdl_time;
         operation.source = destination;
@@ -32318,10 +32290,14 @@ std::optional<StringRegisterId> Lowerer::lower_hir_vhdl_scalar_image(
         process_.operations.emplace_back(operation);
         return destination;
     }
+    // The type's name, for the diagnostic only.
+    std::string type_name = definition != nullptr ? definition->name
+        : standard != StandardRow::none ? std::string { support::name(standard) }
+                                        : std::string { };
+    lowercase_ascii(type_name);
     report(
         "FSIM-ELAB-VHIMAGE-001",
-        "the runtime image of a value of type '"
-            + std::string { simple_type }
+        "the runtime image of a value of type '" + type_name
             + "' is not yet supported",
         span);
     return std::nullopt;
@@ -33658,12 +33634,11 @@ std::optional<StringRegisterId> Lowerer::lower_hir_string_expression(
                 destination, { *left, *right } });
             return destination;
         }
-        const auto builtin_alias_name
-            = vhdl_builtin_alias_call_name(*specialized_hir_unit_, source);
         // TO_STRING, TO_HSTRING and TO_OSTRING of IEEE.STD_LOGIC_1164 (their
         // aliases included) are identified by the callee's native entry; the
-        // predefined STD.STANDARD forms and a design's own overload by the
-        // call's name.
+        // predefined STD.STANDARD forms and the implicit TO_STRING of a type
+        // by the operation the typing stored (12.5). A design's own overload
+        // is an ordinary function call.
         std::optional<VhdlLogicStringFunction> logic_string_function;
         if (source.kind == semantic::vhdl::ExpressionKind::call) {
             const auto* const native = hir_vhdl_native_callee(expression_id);
@@ -33683,21 +33658,17 @@ std::optional<StringRegisterId> Lowerer::lower_hir_string_expression(
                             : VhdlLogicStringRadix::binary,
                         native->name == Name::to_string };
                 }
-            } else if (const auto standard_name = vhdl_logic_string_function_name(
-                           builtin_alias_name
-                               ? std::string_view { *builtin_alias_name }
-                               : std::string_view { source.text })) {
-                // The STD.STANDARD names: TO_OSTRING and TO_OCTAL_STRING
-                // (TO_O...), TO_HSTRING and TO_HEX_STRING (TO_H...), else
-                // binary.
+            } else if (const auto standard
+                       = vhdl_standard_string_function(source)) {
+                // The name as written, for diagnostics only.
+                const std::string_view written { source.text };
+                const auto separator = written.find_last_of('.');
                 logic_string_function = VhdlLogicStringFunction {
-                    std::string { *standard_name },
-                    standard_name->starts_with("to_o")
-                        ? VhdlLogicStringRadix::octal
-                        : standard_name->starts_with("to_h")
-                        ? VhdlLogicStringRadix::hexadecimal
-                        : VhdlLogicStringRadix::binary,
-                    *standard_name == "to_string" };
+                    std::string { written.substr(
+                        separator == std::string_view::npos
+                            ? 0U
+                            : separator + 1U) },
+                    standard->first, standard->second };
             }
         }
         // A design's own TO_STRING (or TO_HSTRING ...) overload is called

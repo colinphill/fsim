@@ -468,8 +468,11 @@ struct Name {
     support::SymbolId entity_unit;
     /// The number of leading parts of a selected name the stored result
     /// denotes when it is an object prefix and the rest selects elements or
-    /// members by its type (8.3, 8.4: `r.f`, `pt.method`); 0 when the
-    /// stored result denotes the whole name.
+    /// members by its type (8.3, 8.4: `r.f`, `pt.method`), or when it is the
+    /// prefix of a use clause `L.P.all` whose suffix selects every
+    /// declaration of it (12.4: the stored library unit, STD.STANDARD,
+    /// served package or package instance declaration `L.P` denotes); 0
+    /// when the stored result denotes the whole name.
     std::uint8_t selected_parts { };
     /// The labeled or enclosing named construct the leading
     /// `construct_parts` parts of the name denote (8.3: the prefix `L` of
@@ -932,6 +935,11 @@ struct Statement {
     std::string loop_control_label;
     std::optional<ExpressionId> loop_initial;
     std::optional<ExpressionId> loop_limit;
+    /// The type mark of a for loop's discrete range written as a subtype
+    /// indication `T range L to R` (10.10, 5.3.2.2): a name typing reads as
+    /// the type mark the loop parameter's type is; none for a range
+    /// `L to R` and an attribute range (gate BD2 K3, schema 30).
+    std::optional<ExpressionId> loop_range_type;
     bool loop_descending { };
     std::optional<Delay> delay;
     std::optional<DelayMechanism> delay_mechanism;
@@ -1739,8 +1747,48 @@ enum class AnchoredSlot : std::uint8_t {
     /// The component declaration the analyzed component name of the unit's
     /// component configuration `part` selects (3.4.3, 7.3.1); item 0.
     configuration_component_selected,
-    last = configuration_component_selected,
+    /// The selected declaration of an analyzed use clause name of the
+    /// unit's context (Unit::context; IEEE 1076-2019 12.4): the declaration
+    /// a clause `L.P.X` names, or the package instance declaration the
+    /// prefix of a clause `L.P.all` denotes; item 0, part =
+    /// context_part(item position, name position).
+    context_name_selected,
+    /// Overload `o` of that name; part = context_part(item, name, o).
+    context_name_overload,
+    /// The component declaration the analyzed component name of an
+    /// instantiation selects (Instance::target; IEEE 1076-2019 11.7.1,
+    /// 12.3, 12.4); item = the instance's ordinal, part 0.
+    instance_target_selected,
+    /// Overload `part` (its position in Name::overloads) of that name.
+    instance_target_overload,
+    last = instance_target_overload,
 };
+
+/// The part of a context_name_* slot: the context item's position in
+/// Unit::context (high 12 bits), the name's position in its selected_names
+/// (10 bits) and, for an overload, its position in Name::overloads (low 10
+/// bits). A name past these limits is not anchored (it stays unanalyzed
+/// once projected).
+inline constexpr std::uint32_t context_item_limit = 0xFFFU;
+inline constexpr std::uint32_t context_name_limit = 0x3FFU;
+inline constexpr std::uint32_t context_overload_limit = 0x3FFU;
+[[nodiscard]] constexpr std::uint32_t context_part(const std::uint32_t item,
+    const std::uint32_t name, const std::uint32_t overload = 0U) noexcept
+{
+    return (item << 20U) | (name << 10U) | overload;
+}
+[[nodiscard]] constexpr std::uint32_t context_part_item(const std::uint32_t part) noexcept
+{
+    return part >> 20U;
+}
+[[nodiscard]] constexpr std::uint32_t context_part_name(const std::uint32_t part) noexcept
+{
+    return (part >> 10U) & context_name_limit;
+}
+[[nodiscard]] constexpr std::uint32_t context_part_overload(const std::uint32_t part) noexcept
+{
+    return part & context_overload_limit;
+}
 
 /// The part of a binding_*_selected slot: the component configuration's
 /// ordinal (high 16 bits) and the association's position in its map.

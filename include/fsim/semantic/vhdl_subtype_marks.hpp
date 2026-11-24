@@ -112,6 +112,24 @@ inline void set_declared_mark(SubtypeIndication& subtype, const Declaration& dec
     }
 }
 
+/// The base type of the STD.STANDARD type or subtype `row` (16.3: INTEGER of
+/// NATURAL and POSITIVE, TIME of DELAY_LENGTH, the row itself for a type);
+/// none for none.
+[[nodiscard]] constexpr support::StandardDeclaration standard_base_type(
+    const support::StandardDeclaration row) noexcept
+{
+    using SD = support::StandardDeclaration;
+    switch (row) {
+    case SD::natural:
+    case SD::positive:
+        return SD::integer;
+    case SD::delay_length:
+        return SD::time;
+    default:
+        return row;
+    }
+}
+
 /// The index subtype of the STD.STANDARD array type `row` (16.3: POSITIVE of
 /// STRING, NATURAL of BIT_VECTOR, BOOLEAN_VECTOR, INTEGER_VECTOR,
 /// REAL_VECTOR and TIME_VECTOR); none for any other row.

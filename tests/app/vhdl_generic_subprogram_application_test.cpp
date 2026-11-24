@@ -255,6 +255,220 @@ void verify(
       >= 8);
 }
 
+// A project binding (`fsim::bind add INSTANCE -target vhdl:...`, the
+// configuration's project::Binding) retargets a direct entity instantiation.
+// When every binding of the instance's label names one entity, analysis
+// decides the box default of that entity's formal generic subprogram at the
+// instantiation (IEEE 1076-2019 6.5.6.2): the F visible there (x + 10) is
+// B's actual, so B's output F(1) + 100 is 111. When bindings of the label
+// name different entities and the instance relies on a box default, the
+// default cannot be decided for every target: FSIM-VHDL-NAME-005.
+void verify_bound_box_defaults(const std::filesystem::path& directory) {
+  const auto source = directory / "bound_box_default.vhd";
+  {
+    std::ofstream output(source, std::ios::binary);
+    output << R"(
+entity bound_box_a is
+  generic (function f (x : integer) return integer is <>);
+  port (o : out integer);
+end entity;
+architecture rtl of bound_box_a is
+begin
+  o <= f(1);
+end architecture;
+
+entity bound_box_b is
+  generic (function f (x : integer) return integer is <>);
+  port (o : out integer);
+end entity;
+architecture rtl of bound_box_b is
+begin
+  o <= f(1) + 100;
+end architecture;
+
+entity bound_box_c is
+  generic (function f (x : integer) return integer is <>);
+  port (o : out integer);
+end entity;
+architecture rtl of bound_box_c is
+begin
+  o <= f(1) + 200;
+end architecture;
+
+entity bound_box_top is
+end entity;
+architecture rtl of bound_box_top is
+  function f (x : integer) return integer is
+  begin
+    return x + 10;
+  end function;
+  signal s : integer;
+begin
+  u : entity work.bound_box_a(rtl) port map (o => s);
+end architecture;
+
+entity bound_box_nested is
+end entity;
+architecture rtl of bound_box_nested is
+  function f (x : integer) return integer is
+  begin
+    return x + 10;
+  end function;
+  signal s1 : integer;
+  signal s2 : integer;
+begin
+  u : entity work.bound_box_a(rtl) port map (o => s1);
+  blk : block
+  begin
+    u : entity work.bound_box_a(rtl) port map (o => s2);
+  end block;
+end architecture;
+
+entity bound_box_wrapper is
+  port (o : out integer);
+end entity;
+architecture rtl of bound_box_wrapper is
+  function f (x : integer) return integer is
+  begin
+    return x + 10;
+  end function;
+begin
+  u : entity work.bound_box_a(rtl) port map (o => o);
+end architecture;
+
+entity bound_box_pair is
+end entity;
+architecture rtl of bound_box_pair is
+  signal s1 : integer;
+  signal s2 : integer;
+begin
+  w1 : entity work.bound_box_wrapper(rtl) port map (o => s1);
+  w2 : entity work.bound_box_wrapper(rtl) port map (o => s2);
+end architecture;
+)";
+    assert(output.good());
+  }
+  const auto make = [&](const std::string& top,
+                        std::vector<fsim::project::Binding> bindings) {
+    fsim::project::Config config;
+    config.base_directory = directory;
+    config.project.name = top;
+    config.project.top = "vhdl:work." + top + "(rtl)";
+    config.project.time_resolution = "1ns";
+    config.build.optimization = fsim::project::Optimization::o0;
+    config.build.cache_path = directory / ("cache-" + top);
+    config.run.max_deltas = 1000;
+    fsim::project::SourceSet sources;
+    sources.language = fsim::project::Language::vhdl;
+    sources.standard = "2008";
+    sources.library = "work";
+    sources.compilation_unit = "file";
+    sources.files = {source};
+    config.source_sets.push_back(std::move(sources));
+    config.bindings = std::move(bindings);
+    return config;
+  };
+
+  {
+    const auto config = make("bound_box_top",
+        {{"bound_box_top.u", "vhdl:work.bound_box_b(rtl)", std::nullopt}});
+    fsim::diagnostic::Engine diagnostics;
+    auto project = fsim::app::build_project(config, diagnostics);
+    if (!project) {
+      for (const auto& diagnostic : diagnostics.diagnostics()) {
+        std::cerr << diagnostic.code << ": " << diagnostic.message << '\n';
+      }
+    }
+    assert(project);
+    fsim::app::Simulation simulation{
+        std::move(*project), config.run.max_deltas,
+        fsim::app::SimulationEngine::interpreter};
+    const auto result = simulation.run();
+    assert(result.status == fsim::runtime::RunStatus::completed);
+    const auto signal = simulation.find_signal("bound_box_top.s");
+    assert(signal);
+    assert(simulation.read_signal(*signal).to_msb_string() == bits(111));
+  }
+
+  {
+    // A TOP.L binding names the instance L of TOP's own statement part,
+    // not the instance L of a block in it (path TOP.blk.L, 11.2): u is
+    // retargeted to bound_box_b, blk.u stays bound_box_a with the box
+    // default f of the architecture (6.5.6.2).
+    const auto config = make("bound_box_nested",
+        {{"bound_box_nested.u", "vhdl:work.bound_box_b(rtl)", std::nullopt}});
+    fsim::diagnostic::Engine diagnostics;
+    auto project = fsim::app::build_project(config, diagnostics);
+    if (!project) {
+      for (const auto& diagnostic : diagnostics.diagnostics()) {
+        std::cerr << diagnostic.code << ": " << diagnostic.message << '\n';
+      }
+    }
+    assert(project);
+    fsim::app::Simulation simulation{
+        std::move(*project), config.run.max_deltas,
+        fsim::app::SimulationEngine::interpreter};
+    const auto result = simulation.run();
+    assert(result.status == fsim::runtime::RunStatus::completed);
+    const auto bound = simulation.find_signal("bound_box_nested.s1");
+    const auto nested = simulation.find_signal("bound_box_nested.s2");
+    assert(bound && nested);
+    assert(simulation.read_signal(*bound).to_msb_string() == bits(111));
+    assert(simulation.read_signal(*nested).to_msb_string() == bits(11));
+  }
+
+  {
+    // Bindings deeper than TOP.L are ignored by analysis (owner decision
+    // 11-24): both instances u are analyzed as written (entity
+    // bound_box_a), and elaboration, which retargets them, reports that the
+    // box default of the target's formal f cannot be decided.
+    const auto config = make("bound_box_pair",
+        {{"bound_box_pair.w1.u", "vhdl:work.bound_box_b(rtl)", std::nullopt},
+         {"bound_box_pair.w2.u", "vhdl:work.bound_box_c(rtl)", std::nullopt}});
+    fsim::diagnostic::Engine diagnostics;
+    const auto project = fsim::app::build_project(config, diagnostics);
+    assert(!project);
+    const auto retargeted = [&](const std::string_view path,
+                                const std::string_view entity) {
+      return std::ranges::any_of(
+          diagnostics.diagnostics(), [&](const auto& diagnostic) {
+            return diagnostic.code == "FSIM-ELAB-BIND-069"
+                && diagnostic.message.find("'f'") != std::string::npos
+                && diagnostic.message.find(
+                       "instance '" + std::string{path} + "'")
+                    != std::string::npos
+                && diagnostic.message.find(
+                       "entity '" + std::string{entity} + "'")
+                    != std::string::npos;
+          });
+    };
+    // w1 is elaborated first; whether elaboration goes on to w2 after the
+    // error is not what this checks.
+    assert(retargeted("bound_box_pair.w1.u", "bound_box_b"));
+    assert(std::ranges::none_of(
+        diagnostics.diagnostics(), [](const auto& diagnostic) {
+          return diagnostic.code == "FSIM-VHDL-NAME-005";
+        }));
+  }
+
+  {
+    // Two TOP.L bindings of the one instance u naming different entities
+    // (the paths differ only in case, so the configuration keeps both):
+    // analysis cannot decide the box default for every target.
+    const auto config = make("bound_box_top",
+        {{"bound_box_top.u", "vhdl:work.bound_box_b(rtl)", std::nullopt},
+         {"BOUND_BOX_TOP.U", "vhdl:work.bound_box_c(rtl)", std::nullopt}});
+    fsim::diagnostic::Engine diagnostics;
+    const auto project = fsim::app::build_project(config, diagnostics);
+    assert(!project);
+    assert(std::ranges::any_of(
+        diagnostics.diagnostics(), [](const auto& diagnostic) {
+          return diagnostic.code == "FSIM-VHDL-NAME-005"
+              && diagnostic.message.find("'f'") != std::string::npos;
+        }));
+  }
+}
+
 } // namespace
 
 int main() {
@@ -549,5 +763,6 @@ end architecture;
             "generic_subprogram_top.stable_instance"));
 #endif
   }
+  verify_bound_box_defaults(directory.path);
   return 0;
 }

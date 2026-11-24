@@ -94,6 +94,7 @@ checkpoint failures through typed `VhdlVhpi*Error` enums and the bounded
 | `FSIM-WS-001` | error | Workspace storage, object ownership, snapshot selection, or top-level name lookup failed. |
 | `FSIM-WS-002` | error | A compiled object depends on a library definition that changed or was deleted; recompile the consumer. |
 | `FSIM-WS-003` | error, note | A library object was written by an older fsim (format or schema identity differs from this build's). Elaboration reports it as an error; compile leaves the object out of its environment and, only when the compile then fails, adds a note naming the source files to recompile. |
+| `FSIM-WS-004` | error | A compiled object whose units hold a VHDL direct entity instantiation was analyzed under other project bindings (`fsim::bind`) than the elaboration's: the bindings changed since compile, so the box defaults analysis decided for a retargeted instance (IEEE 1076-2019 6.5.6.2) may not be those of its target. Recompile the named sources with the current bindings. |
 | `FSIM-WORKSPACE-004` | error | Catalog object selection does not match validated compiled definitions or selects duplicates. |
 | `FSIM-WS-SC001` | error | Managed SystemC compilation has no source files or repeats the same source through equivalent paths. |
 | `FSIM-WS-SC002` | error | The SystemC workspace source identity, library catalog, managed artifact allocation, or commit cannot be resolved or published. |
@@ -881,6 +882,7 @@ backannotation. See [SDF support](sdf.md) for the format and API contract.
 | `FSIM-VHDL-NAME-002` | error | A VHDL name is ambiguous: potentially visible through more than one use clause (IEEE 1076-2019 12.4), or the signature of an alias matches more than one subprogram or literal (6.6.3). |
 | `FSIM-VHDL-NAME-003` | error | The prefix of a VHDL expanded name has no member with the selected designator (IEEE 1076-2019 8.3). |
 | `FSIM-VHDL-NAME-004` | error | Two declarations immediately within the same VHDL declarative region are homographs and at least one is not overloadable (IEEE 1076-2019 12.3; an architecture or package body extends its primary unit's region, 12.1). |
+| `FSIM-VHDL-NAME-005` | error | A VHDL direct entity instantiation leaves a formal generic subprogram with a box default (`is <>`) unassociated, and the project bindings `TOP.L` of its label (`fsim::bind add TOP.L -target ...`, L an instance of the top design unit's own units; analysis ignores any other path) do not all name the entity declaring it, so the subprogram the default denotes at the instantiation cannot be decided for every target (IEEE 1076-2019 6.5.6.2, 11.7.1); a `sv:` or `systemc:` target names no VHDL entity. |
 | `FSIM-VHDL-TYPE-001` | error | No interpretation of a VHDL expression (operator, function call, literal, attribute, conversion) has the type its complete context requires (IEEE 1076-2019 9.3, 12.5). |
 | `FSIM-VHDL-TYPE-002` | error | More than one interpretation of a VHDL expression fits its complete context (IEEE 1076-2019 12.5). |
 | `FSIM-VHDL-TYPE-003` | error | The type of a VHDL string literal, aggregate, null literal or allocator is not determined by its context (IEEE 1076-2019 9.3.2, 9.3.3.1, 9.3.6). |
@@ -2968,6 +2970,7 @@ scheduler.
 | `FSIM-ELAB-BIND-066` | error | A SystemC module marked as an HDL instance (`fsim::systemc::hdl_module`) has SystemC processes, signals, exports or child modules of its own. |
 | `FSIM-ELAB-BIND-067` | error | A SystemC HDL instance names no SystemVerilog module or VHDL entity of the compiled design. |
 | `FSIM-ELAB-BIND-068` | error | A SystemC HDL instance gives an actual to a name that is not a parameter or generic of its unit, or has a port the unit does not declare or declares with another direction. |
+| `FSIM-ELAB-BIND-069` | error | A VHDL direct entity instantiation that a project binding (`fsim::bind add INSTANCE -target ...`) retargets, and that analysis analyzed as written because the binding's path is not `TOP.L` (an instance `L` of the top design unit's own units), leaves a formal generic subprogram of its target entity to a box default (`is <>`, or an association with `<>`): the subprogram the default denotes is decided at the instantiation by analysis, which did not see the target (IEEE 1076-2019 6.5.6.2). Bind the instance with a `TOP.L` path or associate the formal explicitly. |
 
 ## Time, runtime, trace, and design cache
 

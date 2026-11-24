@@ -499,6 +499,14 @@ bool CompiledDesign::build_extended_lookup_section(
             rebuilt.vhdl_types_by_form[static_cast<std::uint32_t>(
                 vhdl_hir.types()[position].form)].push_back(position);
         }
+        for (std::uint32_t position { }; position < vhdl_hir.types().size(); ++position) {
+            const auto& type = vhdl_hir.types()[position];
+            if (type.form == vhdl::TypeForm::protected_body
+                && type.base.type_mark.target.valid()) {
+                rebuilt.vhdl_protected_bodies_by_type[
+                    type.base.type_mark.target.value()].push_back(position);
+            }
+        }
         return true;
     }
 
@@ -1381,6 +1389,14 @@ std::span<const std::uint32_t> CompiledDesign::vhdl_types_of_form(
 {
     return positions_at(lookup_section(LookupSection::vhdl_type_maps).vhdl_types_by_form,
         static_cast<std::uint32_t>(form));
+}
+
+std::span<const std::uint32_t> CompiledDesign::vhdl_protected_bodies_of(
+    const TypeId type) const noexcept
+{
+    return positions_at(
+        lookup_section(LookupSection::vhdl_type_maps).vhdl_protected_bodies_by_type,
+        type.value());
 }
 
 bool CompiledDesign::systemverilog_modport_declared(

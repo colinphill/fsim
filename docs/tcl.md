@@ -146,6 +146,14 @@ its origin, in the snapshot. When a snapshot is simulated with other settings
 in force, `FSIM-TCL-CFG-003` names the keys that differ; run `fsim elaborate`
 to apply them.
 
+Compilation (`fsim compile`, `fsim check` and the Tcl `compile` command) reads
+the `fsim::bind` bindings too: VHDL analysis decides the box defaults of a
+direct entity instance that a binding retargets from the entity the binding
+names (IEEE 1076-2019 6.5.6.2). Each compiled object whose units hold a VHDL
+direct entity instantiation records a digest of the bindings in force. When
+`fsim elaborate` runs with other bindings, `FSIM-WS-004` names each such
+object and its sources: change the bindings back or recompile those sources.
+
 <!-- fsim-config-keys:begin -->
 | Key | Kind | Default | Purpose |
 | --- | --- | --- | --- |

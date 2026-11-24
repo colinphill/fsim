@@ -448,6 +448,76 @@ void test_scripts_set_coverage_settings(const bool tcl)
     assert(!contains(bare.output, "coverage.exclude"));
 }
 
+// Compile gives the workspace's project bindings (fsim::bind) to analysis,
+// which decides the box defaults of a retargeted direct entity instance from
+// the entity a binding names (IEEE 1076-2019 6.5.6.2), and records their
+// digest with the object; elaborate refuses an object analyzed under other
+// bindings (FSIM-WS-004) until it is compiled again.
+void test_scripts_bindings_recorded_at_compile(const bool tcl)
+{
+    if (!tcl) {
+        return;
+    }
+    Directory directory;
+    const ScopedEnvironment user { "XDG_CONFIG_HOME",
+        fsim::support::path_to_utf8(directory.path / "user").c_str() };
+    const ScopedEnvironment appdata { "APPDATA",
+        fsim::support::path_to_utf8(directory.path / "user").c_str() };
+    const ScopedEnvironment enabled { "FSIM_NO_CONFIG", nullptr };
+    write_file("bound.vhd",
+        "entity leaf is port (o : out integer); end entity;\n"
+        "architecture rtl of leaf is begin o <= 5; end architecture;\n"
+        "entity plus is\n"
+        "  generic (function f (x : integer) return integer is <>);\n"
+        "  port (o : out integer);\n"
+        "end entity;\n"
+        "architecture rtl of plus is begin o <= f(1) + 100; end architecture;\n"
+        "entity times is\n"
+        "  generic (function f (x : integer) return integer is <>);\n"
+        "  port (o : out integer);\n"
+        "end entity;\n"
+        "architecture rtl of times is begin o <= f(1) * 100; end architecture;\n"
+        "entity top is end entity;\n"
+        "architecture t of top is\n"
+        "  function f (x : integer) return integer is\n"
+        "  begin return x + 10; end function;\n"
+        "  signal s : integer;\n"
+        "begin\n"
+        "  u : entity work.leaf(rtl) port map (o => s);\n"
+        "  process begin\n"
+        "    wait for 1 ns; report \"BOUND \" & integer'image(s); wait;\n"
+        "  end process;\n"
+        "end architecture;\n");
+    write_file("fsim.tcl", "fsim::bind add top.u -target vhdl:work.plus(rtl)\n");
+    expect({ "compile", "-q", "--standard", "2019", "bound.vhd" });
+    expect({ "elaborate", "-q", "top(t)" });
+    assert(contains(expect({ "simulate" }).output, "BOUND 111"));
+
+    // Another target, no binding, or no configuration at all: the object was
+    // analyzed under other bindings.
+    write_file("fsim.tcl", "fsim::bind add top.u -target vhdl:work.times(rtl)\n");
+    const auto retargeted = expect({ "elaborate", "-q", "top(t)" }, false);
+    assert(contains(retargeted.error, "FSIM-WS-004"));
+    assert(contains(retargeted.error, "fsim::bind"));
+    const auto unbound = expect({ "--no-config", "elaborate", "-q", "top(t)" }, false);
+    assert(contains(unbound.error, "FSIM-WS-004"));
+
+    // Compiled again under the new bindings, the object elaborates.
+    expect({ "compile", "-q", "--standard", "2019", "bound.vhd" });
+    expect({ "elaborate", "-q", "top(t)" });
+    assert(contains(expect({ "simulate" }).output, "BOUND 1100"));
+
+    // Compiled and elaborated with no bindings, the instance is its entity's.
+    write_file("fsim.tcl", "\n");
+    expect({ "compile", "-q", "--standard", "2019", "bound.vhd" });
+    expect({ "elaborate", "-q", "top(t)" });
+    assert(contains(expect({ "simulate" }).output, "BOUND 5"));
+    // A binding added after compile was not seen by analysis.
+    write_file("fsim.tcl", "fsim::bind add top.u -target vhdl:work.plus(rtl)\n");
+    const auto added = expect({ "elaborate", "-q", "top(t)" }, false);
+    assert(contains(added.error, "FSIM-WS-004"));
+}
+
 } // namespace
 
 int main()
@@ -458,5 +528,6 @@ int main()
     const bool tcl = tcl_available();
     test_scripts_set_command_defaults(tcl);
     test_scripts_set_coverage_settings(tcl);
+    test_scripts_bindings_recorded_at_compile(tcl);
     return 0;
 }

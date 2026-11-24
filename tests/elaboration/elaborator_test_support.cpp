@@ -149,14 +149,14 @@ semantic::CompiledDesign compile_test_design(frontend::ParsedDesign parsed,
         throw std::runtime_error { "test design: source units lost in the link" };
     }
     semantic::refresh_compiled_design_metadata(workspace);
-    std::vector<support::SymbolId> bound_labels;
+    std::vector<semantic::VhdlInstanceBinding> instance_bindings;
     for (const auto& binding : bindings) {
-        const auto dot = binding.instance.rfind('.');
-        bound_labels.push_back(support::vhdl_symbol(support::canonical_vhdl_spelling(
-            dot == std::string::npos ? binding.instance : binding.instance.substr(dot + 1U))));
+        instance_bindings.push_back(semantic::vhdl_instance_binding(binding.instance,
+            binding.target ? std::optional<std::string_view> { *binding.target }
+                           : std::nullopt));
     }
     if (!semantic::analyze_vhdl_names(workspace, workspace.source_units, diagnostics, { },
-            bound_labels)) {
+            instance_bindings)) {
         throw TestDesignAnalysisError { test_design_errors(diagnostics) };
     }
     // The mode views, on the names analysis stored (as the check step).

@@ -3,6 +3,7 @@
 
 #include "fsim/artifact/object.hpp"
 #include "fsim/support/path.hpp"
+#include "fsim/support/payload_checksum.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -597,6 +598,87 @@ bool validate_workspace_dependencies(const WorkspaceCatalogs& catalogs,
         }
     }
     return true;
+}
+
+std::string workspace_bindings_digest(const std::span<const project::Binding> bindings)
+{
+    std::vector<const project::Binding*> ordered;
+    ordered.reserve(bindings.size());
+    for (const auto& binding : bindings) {
+        ordered.push_back(&binding);
+    }
+    std::ranges::sort(ordered, [](const project::Binding* left, const project::Binding* right) {
+        return std::tie(left->instance, left->target, left->resolver)
+            < std::tie(right->instance, right->target, right->resolver);
+    });
+    support::Xxh64 hasher;
+    const auto text = [&](const std::string_view value) {
+        hasher.update(std::to_string(value.size()));
+        hasher.update(":");
+        hasher.update(value);
+    };
+    const auto optional_text = [&](const std::optional<std::string>& value) {
+        if (!value) {
+            hasher.update("-");
+            return;
+        }
+        hasher.update("+");
+        text(*value);
+    };
+    hasher.update("fsim-bindings-v1;");
+    for (const auto* binding : ordered) {
+        text(binding->instance);
+        optional_text(binding->target);
+        optional_text(binding->resolver);
+    }
+    return support::payload_checksum(hasher);
+}
+
+bool vhdl_units_read_bindings(const semantic::CompiledDesign& design,
+    const std::span<const semantic::UnitId> units)
+{
+    const auto& instances = design.vhdl_hir.instances();
+    for (const auto unit : units) {
+        const auto* const items = design.vhdl_unit_items(unit);
+        if (items == nullptr) {
+            continue;
+        }
+        for (const auto position : items->instances) {
+            const auto& instance = instances[position];
+            if (!instance.component && !instance.configuration) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool validate_workspace_bindings(const WorkspaceCatalogs& catalogs,
+    const std::span<const project::Binding> bindings, diagnostic::Engine& diagnostics)
+{
+    const auto current = workspace_bindings_digest(bindings);
+    bool valid = true;
+    for (const auto& catalog : catalogs) {
+        for (const auto& artifact : catalog.artifacts) {
+            if (artifact.kind != workspace::ArtifactKind::Hdl
+                || artifact.bindings_digest.empty()
+                || artifact.bindings_digest == current) {
+                continue;
+            }
+            std::string sources;
+            for (const auto& source : artifact.sources) {
+                sources += (sources.empty() ? "" : ", ") + source;
+            }
+            diagnostics.error("FSIM-WS-004",
+                "object '" + support::path_to_utf8(artifact.path.filename())
+                    + "' of library '" + catalog.location.name
+                    + "' was analyzed under other project bindings (fsim::bind) "
+                      "than this elaboration's: the bindings changed since it was "
+                      "compiled; recompile " + sources);
+            valid = false;
+        }
+    }
+    return valid;
 }
 
 std::vector<workspace::UnitDependency> workspace_dependencies(

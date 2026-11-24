@@ -78,6 +78,18 @@ using semantic::vhdl::TypeForm;
         || !unit.standard_package_revision.empty();
 }
 
+// A type mark analysis resolved to a type or subtype of the compiler-served
+// STD.REFLECTION (IEEE 1076-2019 16.12): the entity it denotes has no
+// declaration, so its stored result is the served member (12.3, 13.1), not
+// a selection (gate BD2 K3). A TYPE_CLASS literal is no type mark.
+[[nodiscard]] bool served_type_mark(const semantic::vhdl::Name& mark) noexcept
+{
+    return mark.entity == semantic::vhdl::NameEntity::served
+        && mark.served_member != support::VhdlReflectionMember::none
+        && support::vhdl_reflection_declaration(mark.served_member).kind
+            != support::VhdlReflectionKind::literal;
+}
+
 enum class ProfileKind : std::uint8_t {
     unknown,
     scalar,
@@ -309,6 +321,13 @@ private:
     {
         if (subtype.type_mark.target.valid()) {
             return subtype.type_mark.target;
+        }
+        // A STD.REFLECTION type mark (2019 16.12) denotes a served type,
+        // which no declaration declares: its stored result is the served
+        // member, never a declared type.
+        if (subtype.written_type_mark
+            && served_type_mark(*subtype.written_type_mark)) {
+            return std::nullopt;
         }
         // A mark of an analyzed unit carries what name analysis resolved
         // (gate BD D3): a STANDARD mark (16.3) denotes no stored type.
@@ -1812,6 +1831,11 @@ private:
             }
             // A STANDARD mark that is no provided type (NATURAL, ...)
             // denotes no retained type (16.3).
+            subtype.written_type_mark = mark;
+            return subtype;
+        } else if (served_type_mark(mark)) {
+            // A STD.REFLECTION type mark (2019 16.12): analysis stored the
+            // served member it denotes, which has no declaration.
             subtype.written_type_mark = mark;
             return subtype;
         } else if (mark.analyzed && mark.overloads.empty()) {
@@ -5133,120 +5157,10 @@ private:
         return false;
     }
 
-    // The design-wide names a use may rely on without a resolver
-    // declaration: physical unit names, enumeration literals (also visible
-    // through an alias of their type, 6.6.3), and any declaration made
-    // visible in ways the resolver does not model (compiler-supplied VITAL
-    // and STD.ENV declarations, selected visibility); labels, design units
-    // and record elements are not declarations.
-    bool design_exempt_name(const std::string_view name)
-    {
-        const auto& design = specialization_.design();
-        const auto physical = design.vhdl_physical_units_named(name);
-        if (physical && !physical->empty()) {
-            return true;
-        }
-        const auto literals = design.vhdl_enumeration_literals_spelled(name);
-        if (literals && !literals->empty()) {
-            return true;
-        }
-        const auto& scopes = design.semantics.scopes();
-        for (const auto id : design.vhdl_declarations_named_ignoring_case(name)) {
-            const auto* declaration = design.vhdl_hir.find_declaration(id);
-            if (declaration == nullptr
-                || !equal_ignoring_ascii_case(declaration->name, name)) {
-                continue;
-            }
-            // Formals and locals of the compiler-served STD and IEEE
-            // packages (`l`, `r`) are never visible by their simple names.
-            const auto unit = declaration->scope.valid()
-                    && declaration->scope.value() < scopes.size()
-                ? design.find_unit(scopes[declaration->scope.value()].unit)
-                : std::nullopt;
-            if (unit && unit->vhdl != nullptr && compiler_served_unit(*unit->vhdl)) {
-                continue;
-            }
-            // Block and generate labels are not values.
-            if (declaration->form == semantic::vhdl::DeclarationForm::generated) {
-                continue;
-            }
-            // A formal or local of a subprogram in another design unit
-            // is visible only within that subprogram.
-            if (unit && unit->vhdl != nullptr && unit->vhdl->id != entity_.id
-                && unit->vhdl->id != architecture_.id
-                && within_subprogram(declaration->scope)) {
-                continue;
-            }
-            return true;
-        }
-        return false;
-    }
-
-    // BD2 E2 shadow (verify only): the design-wide part of the 2ca63ec8
-    // exempt-name set, built by the old whole-table loops, lowercase.
-    const std::unordered_set<std::string>& shadow_design_exempt_names()
-    {
-        if (shadow_design_exempt_names_) {
-            return *shadow_design_exempt_names_;
-        }
-        auto& names = shadow_design_exempt_names_.emplace();
-        const auto add = [&](const std::string_view value) {
-            std::string lowered { value };
-            lowercase_ascii(lowered);
-            names.insert(std::move(lowered));
-        };
-        for (const auto& type : specialization_.design().vhdl_hir.types()) {
-            for (const auto& unit : type.physical_units) {
-                add(unit.name);
-            }
-        }
-        const auto& scopes = specialization_.design().semantics.scopes();
-        for (const auto& declaration :
-            specialization_.design().vhdl_hir.declarations()) {
-            const auto unit = declaration.scope.valid()
-                    && declaration.scope.value() < scopes.size()
-                ? specialization_.design().find_unit(
-                      scopes[declaration.scope.value()].unit)
-                : std::nullopt;
-            if (unit && unit->vhdl != nullptr && compiler_served_unit(*unit->vhdl)) {
-                continue;
-            }
-            if (declaration.form == semantic::vhdl::DeclarationForm::generated) {
-                continue;
-            }
-            if (unit && unit->vhdl != nullptr && unit->vhdl->id != entity_.id
-                && unit->vhdl->id != architecture_.id
-                && shadow_within_subprogram(declaration.scope)) {
-                continue;
-            }
-            add(declaration.name);
-        }
-        for (const auto& type : specialization_.design().vhdl_hir.types()) {
-            for (const auto& literal : type.enumeration_literals) {
-                add(literal.spelling);
-            }
-        }
-        return names;
-    }
-
+    // The names of the validated units' own declarations and generate
+    // parameters, and the STD.ENV status literals, which a use may rely on
+    // without a resolver declaration.
     bool name_exempt(const std::string_view name)
-    {
-        const bool result = name_exempt_indexed(name);
-        if (semantic::detail::verify_lookup_shadow()) {
-            std::string lowered { name };
-            lowercase_ascii(lowered);
-            const bool expected
-                = exempt_names_->contains(lowered)
-                || shadow_design_exempt_names().contains(lowered);
-            if (result != expected) {
-                semantic::detail::lookup_shadow_mismatch(
-                    "vhdl_hir_type_validation.cpp:name_exempt: design-wide exempt names");
-            }
-        }
-        return result;
-    }
-
-    bool name_exempt_indexed(const std::string_view name)
     {
         if (!exempt_names_) {
             exempt_names_.emplace();
@@ -5276,9 +5190,6 @@ private:
                     }
                 }
             }
-            for (const auto& unit : elaboration_detail::vhdl_time_units) {
-                add(unit.first);
-            }
             // STD.ENV directory and file status literals, provided by the
             // compiler without retained declarations (VHDL-2019 16.5).
             for (const auto literal : { "status_ok", "status_not_found",
@@ -5290,19 +5201,7 @@ private:
         }
         std::string lowered { name };
         lowercase_ascii(lowered);
-        if (exempt_names_->contains(lowered)) {
-            return true;
-        }
-        // BD2 E1 R1: the design-wide part of the set (physical unit names,
-        // enumeration literals, declarations visible from other units) is
-        // asked per name through the design's name indexes and memoized.
-        const auto memo = design_exempt_names_.find(lowered);
-        if (memo != design_exempt_names_.end()) {
-            return memo->second;
-        }
-        const bool exempt = design_exempt_name(name);
-        design_exempt_names_.emplace(std::move(lowered), exempt);
-        return exempt;
+        return exempt_names_->contains(lowered);
     }
 
     static bool vhdl_character_control_literal(const std::string_view name)
@@ -6429,8 +6328,11 @@ private:
             : semantic::CompiledDesignResolver { specialization_ }
                   .resolve_vhdl(*target->vhdl->referenced_name, target->vhdl->scope)
                   .unique();
+        // A unit name (typing stored it as a physical literal, 5.2.4.1) is
+        // no object.
         if (!selected && (generate_parameter_name(target->vhdl->text)
-                || physical_unit_name(target->vhdl->text))) {
+                || target->vhdl->interpretation
+                    == semantic::vhdl::Interpretation::physical_literal)) {
             report("FSIM-ELAB-VHASSIGN-002",
                 "the target of a VHDL signal assignment must be a signal",
                 target->vhdl->source.valid() ? target->vhdl->source : source);
@@ -8187,7 +8089,12 @@ private:
                 break;
             }
         }
-        if (name_exempt(expression.text)) {
+        // A name typing interpreted (12.5) denotes the visible meaning it
+        // chose (a unit name, 5.2.4.1; an enumeration literal, 5.2.2.1; a
+        // declaration made visible by selection or a context clause): no
+        // design-wide table of spellings decides it (gate BD2 K3).
+        if (expression.interpretation != semantic::vhdl::Interpretation::none
+            || name_exempt(expression.text)) {
             return;
         }
         // A member of a compiler-provided standard package (a STANDARD row,
@@ -8871,16 +8778,6 @@ private:
         return found;
     }
 
-    bool physical_unit_name(const std::string_view name) const
-    {
-        for (const auto& unit : elaboration_detail::vhdl_time_units) {
-            if (equal_ignoring_ascii_case(name, unit.first)) {
-                return true;
-            }
-        }
-        return !specialization_.vhdl_physical_units_named(name).empty();
-    }
-
     // IEEE 1076-2008 10.6.2.1: the target of a variable assignment denotes a
     // variable (not a signal, constant or constant-class formal).
     void validate_variable_target(const semantic::ExpressionId target_id,
@@ -8928,10 +8825,12 @@ private:
                 if (name_check_ && prefix_id != target_id) {
                     validate_simple_name(*target->vhdl);
                 }
-                // A generate parameter is a constant (11.8); a unit name is
-                // not an object.
+                // A generate parameter is a constant (11.8); a unit name
+                // (typing stored it as a physical literal, 5.2.4.1) is not
+                // an object.
                 if (generate_parameter_name(target->vhdl->text)
-                    || physical_unit_name(target->vhdl->text)) {
+                    || target->vhdl->interpretation
+                        == semantic::vhdl::Interpretation::physical_literal) {
                     report("FSIM-ELAB-VHASSIGN-003",
                         "the target of a VHDL variable assignment must be a variable, not '"
                             + target->vhdl->text + "'",
@@ -13858,18 +13757,18 @@ private:
             const semantic::VhdlInterfaceActualOf parent_actual
                 = [&](const semantic::DeclarationId id)
                 -> std::optional<semantic::VhdlPackageInstanceActual> {
-                for (const auto& identity : specialization_.specialization().actual_identities) {
-                    if (identity.declaration != id || !identity.actual_declaration) {
-                        continue;
-                    }
-                    const auto actual = specialization_.find_declaration(
-                        *identity.actual_declaration);
-                    if (actual && actual->vhdl != nullptr
-                        && actual->vhdl->form
-                            == semantic::vhdl::DeclarationForm::package_instance) {
-                        return semantic::VhdlPackageInstanceActual {
-                            *identity.actual_declaration, std::nullopt };
-                    }
+                const auto* const identity
+                    = specialization_.specialization().actual_identities.find(id);
+                if (identity == nullptr || !identity->actual_declaration) {
+                    return std::nullopt;
+                }
+                const auto actual = specialization_.find_declaration(
+                    *identity->actual_declaration);
+                if (actual && actual->vhdl != nullptr
+                    && actual->vhdl->form
+                        == semantic::vhdl::DeclarationForm::package_instance) {
+                    return semantic::VhdlPackageInstanceActual {
+                        *identity->actual_declaration, std::nullopt };
                 }
                 return std::nullopt;
             };
@@ -15616,13 +15515,11 @@ private:
         local_validation_facts_;
     std::optional<std::unordered_set<std::string>> exempt_names_;
     std::optional<std::unordered_set<std::uint32_t>> shadow_callable_scopes_;
-    std::optional<std::unordered_set<std::string>> shadow_design_exempt_names_;
     std::optional<std::unordered_set<std::uint32_t>> shadow_signal_formals_;
     mutable std::unordered_map<std::uint32_t,
         std::optional<std::unordered_map<std::string,
             std::vector<std::uint32_t>>>>
         loops_by_variable_;
-    std::unordered_map<std::string, bool> design_exempt_names_;
     std::unordered_set<std::string> reported_;
     struct SpecializedSubtype {
         SubtypeIndication subtype;

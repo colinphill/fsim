@@ -716,25 +716,24 @@ std::optional<std::uint64_t> Lowerer::hir_vhdl_reflection_class_literal(
     }
     const auto expression = specialized_hir_unit_->find_expression(
         expression_id);
+    // The TYPE_CLASS literal (2019 16.12, 5.2.2.1) the name denotes as name
+    // analysis stored it (Name::served_member, entity served): its position
+    // is the literal row's (gate BD2 K3: never the designator's spelling).
     if (!expression || expression->vhdl == nullptr
         || expression->vhdl->kind != semantic::vhdl::ExpressionKind::name
-        || (expression->vhdl->referenced_name
-            && (expression->vhdl->referenced_name->selected
-                || !expression->vhdl->referenced_name->overloads.empty()))) {
+        || !expression->vhdl->referenced_name
+        || expression->vhdl->referenced_name->entity
+            != semantic::vhdl::NameEntity::served
+        || expression->vhdl->referenced_name->served_member
+            == support::VhdlReflectionMember::none) {
         return std::nullopt;
     }
-    constexpr auto literals = std::to_array<std::string_view>({
-        "class_enumeration", "class_integer", "class_floating",
-        "class_physical", "class_record", "class_array", "class_access",
-        "class_file", "class_protected",
-    });
-    const auto name = vhdl_simple_name(expression->vhdl->text);
-    for (std::size_t index = 0U; index < literals.size(); ++index) {
-        if (support::same_vhdl_identifier(name, literals[index])) {
-            return index;
-        }
+    const auto& row = support::vhdl_reflection_declaration(
+        expression->vhdl->referenced_name->served_member);
+    if (row.kind != support::VhdlReflectionKind::literal) {
+        return std::nullopt;
     }
-    return std::nullopt;
+    return std::uint64_t { row.position };
 }
 
 std::optional<RegisterId> Lowerer::lower_hir_vhdl_file_call(

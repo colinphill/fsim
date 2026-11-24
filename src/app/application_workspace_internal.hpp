@@ -81,6 +81,28 @@ struct OutdatedObject {
 /// an error.
 void report_outdated_object(diagnostic::Engine&, const OutdatedObject&, bool skipped);
 bool validate_workspace_dependencies(const WorkspaceCatalogs&, diagnostic::Engine&);
+/// The digest of a set of project bindings (fsim::bind) as compile records
+/// it with its objects (workspace::ArtifactRecord::bindings_digest): the
+/// payload checksum ("xxh64:" and sixteen hex digits) of the canonical form,
+/// each binding's instance path, target and resolver in that order, the
+/// bindings sorted by those three fields, every text length-prefixed and an
+/// absent target or resolver distinct from an empty one. The empty set has
+/// a digest of its own.
+[[nodiscard]] std::string workspace_bindings_digest(
+    std::span<const project::Binding> bindings);
+/// Whether name analysis of `units` of `design` reads the project bindings:
+/// one of them holds a VHDL direct entity instantiation (IEEE 1076-2019
+/// 11.7.1), whose label a binding may name; its entity aspect and box
+/// defaults (6.5.6.2) are then decided from the bindings
+/// (semantic::analyze_vhdl_names). No other construct reads them.
+[[nodiscard]] bool vhdl_units_read_bindings(const semantic::CompiledDesign& design,
+    std::span<const semantic::UnitId> units);
+/// FSIM-WS-004: every Hdl object of `catalogs` whose analysis read project
+/// bindings (a nonempty bindings digest) was compiled under `bindings`
+/// (their workspace_bindings_digest). Reports each object compiled under
+/// other bindings, naming the sources to recompile.
+bool validate_workspace_bindings(const WorkspaceCatalogs& catalogs,
+    std::span<const project::Binding> bindings, diagnostic::Engine& diagnostics);
 [[nodiscard]] std::vector<workspace::UnitDependency> workspace_dependencies(
     const semantic::CompiledDesign&, std::span<const semantic::UnitId>,
     const WorkspaceCatalogs&);

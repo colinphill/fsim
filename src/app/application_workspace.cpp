@@ -123,6 +123,12 @@ int handle_workspace_elaborate(const cli::Invocation& invocation, const project:
     if (!selection || !validate_workspace_dependencies(selection->catalogs, diagnostics)) {
         return 1;
     }
+    // Objects whose analysis read project bindings were compiled under the
+    // bindings this elaboration applies (FSIM-WS-004).
+    if (!validate_workspace_bindings(
+            selection->catalogs, selected_config.bindings, diagnostics)) {
+        return 1;
+    }
     std::erase_if(selected_config.library_mappings, [&](const auto& mapping) {
         return !std::ranges::binary_search(
             selection->exported_libraries, mapping.library);

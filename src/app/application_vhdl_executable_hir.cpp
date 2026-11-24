@@ -640,6 +640,10 @@ class VhdlExecutableBuilder final {
         input.loop_initial, loop_range_scope, statement_origin);
     output.loop_limit = expression(
         input.loop_limit, loop_range_scope, statement_origin);
+    if (input.vhdl_loop_range_type) {
+      output.loop_range_type = expression(
+          *input.vhdl_loop_range_type, loop_range_scope, statement_origin);
+    }
     output.loop_descending = input.loop_descending;
     if (input.delay) {
       output.delay = delay(*input.delay, child_scope, statement_origin);

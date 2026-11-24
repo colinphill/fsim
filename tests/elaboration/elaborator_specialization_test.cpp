@@ -1780,9 +1780,12 @@ end architecture;
     assert(has_diagnostic(
         rejected_generic_default, "FSIM-VHDL-NAME-001"));
 
-    auto mixed_actual_sv = fsim::frontend::parse_text(
-        "mixed-actuals.sv",
-        R"(
+    // Each case compiles the shared SV units, the VHDL child, and only the
+    // VHDL host it elaborates: a host's direct instantiation of
+    // work.foreign_* names no VHDL entity unless that case's binding
+    // retargets it (IEEE 1076-2019 11.7.1), and a binding names an instance
+    // of the elaborated hierarchy (FSIM-ELAB-BIND-011).
+    static constexpr std::string_view mixed_actual_sv_source = R"(
 module sv_generic_host(output logic [3:0] q);
   vhdl_bound #(.WIDTH(4), .VALUE(5)) child(.q(q));
 endmodule
@@ -1805,11 +1808,8 @@ module ambiguous_parameter_child #(
 );
   initial q = 1'b0;
 endmodule
-)",
-        fsim::frontend::Language::SystemVerilog2017);
-    auto mixed_actual_vhdl = fsim::frontend::parse_text(
-        "mixed-actuals.vhd",
-        R"(
+)";
+    static constexpr std::string_view mixed_actual_child_source = R"(
 library ieee;
 use ieee.std_logic_1164.all;
 use ieee.numeric_std.all;
@@ -1828,6 +1828,8 @@ begin
   q <= to_unsigned(value, q'length);
 end architecture;
 
+)";
+    static constexpr std::string_view mixed_actual_parameter_host_source = R"(
 library ieee;
 use ieee.std_logic_1164.all;
 use ieee.numeric_std.all;
@@ -1848,6 +1850,8 @@ begin
     );
 end architecture;
 
+)";
+    static constexpr std::string_view mixed_actual_ambiguous_host_source = R"(
 library ieee;
 use ieee.std_logic_1164.all;
 use ieee.numeric_std.all;
@@ -1866,17 +1870,26 @@ begin
       q => q
     );
 end architecture;
-)",
-        fsim::frontend::Language::Vhdl2008);
-    assert(mixed_actual_sv.ok());
-    assert(mixed_actual_vhdl.ok());
-    fsim::frontend::ParsedDesign mixed_actual_design = std::move(mixed_actual_sv.design);
-    mixed_actual_design.units.insert(
-        mixed_actual_design.units.end(),
-        std::make_move_iterator(
-            mixed_actual_vhdl.design.units.begin()),
-        std::make_move_iterator(
-            mixed_actual_vhdl.design.units.end()));
+)";
+    const auto mixed_actual_design_with = [](
+        const std::optional<std::string_view> host) {
+        auto sv = fsim::frontend::parse_text("mixed-actuals.sv",
+            std::string { mixed_actual_sv_source },
+            fsim::frontend::Language::SystemVerilog2017);
+        std::string vhdl_source { mixed_actual_child_source };
+        if (host) {
+            vhdl_source += *host;
+        }
+        auto vhdl = fsim::frontend::parse_text("mixed-actuals.vhd",
+            vhdl_source, fsim::frontend::Language::Vhdl2008);
+        assert(sv.ok());
+        assert(vhdl.ok());
+        fsim::frontend::ParsedDesign design = std::move(sv.design);
+        design.units.insert(design.units.end(),
+            std::make_move_iterator(vhdl.design.units.begin()),
+            std::make_move_iterator(vhdl.design.units.end()));
+        return design;
+    };
 
     const std::vector<fsim::elaboration::Binding>
         sv_to_vhdl_actual_binding {
@@ -1885,7 +1898,7 @@ end architecture;
                 std::nullopt }
         };
     const auto sv_to_vhdl_actual = compile_and_elaborate(
-        mixed_actual_design,
+        mixed_actual_design_with(std::nullopt),
         "sv:work.sv_generic_host",
         sv_to_vhdl_actual_binding);
     if (!sv_to_vhdl_actual.ok()) {
@@ -1925,7 +1938,7 @@ end architecture;
                 std::nullopt }
         };
     const auto vhdl_to_sv_actual = compile_and_elaborate(
-        mixed_actual_design,
+        mixed_actual_design_with(mixed_actual_parameter_host_source),
         "vhdl:work.vhdl_parameter_host(rtl)",
         vhdl_to_sv_actual_binding);
     if (!vhdl_to_sv_actual.ok()) {
@@ -1965,7 +1978,7 @@ end architecture;
                 std::nullopt }
         };
     const auto ambiguous_actual = compile_and_elaborate(
-        mixed_actual_design,
+        mixed_actual_design_with(mixed_actual_ambiguous_host_source),
         "vhdl:work.ambiguous_parameter_host(rtl)",
         ambiguous_actual_binding);
     assert(!ambiguous_actual.ok());

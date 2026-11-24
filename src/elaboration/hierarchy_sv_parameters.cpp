@@ -51,6 +51,8 @@ const char* systemverilog_parameter_diagnostic_code(
     case Diagnostic::package_language_mismatch:
     case Diagnostic::callable_time_dependent:
         return "FSIM-ELAB-PARAM-001";
+    case Diagnostic::callable_box_default_retargeted:
+        return "FSIM-ELAB-BIND-069";
     }
     return "FSIM-ELAB-PARAM-001";
 }

@@ -6,6 +6,12 @@
 #   // fsim: top=<top> [std=<standard>] [lang=<language>]
 #   -- fsim: top=<entity(architecture)> [std=2008]
 #
+# Each bind=<instance>=<target> option becomes a project binding of the
+# workspace configuration script, `fsim::bind add <instance> -target
+# <target>` in the workspace's fsim.tcl, written before the first compile:
+# compile gives the bindings to analysis and records their digest, and
+# elaborate applies the same bindings (FSIM-WS-004 when they differ).
+#
 # A fixture passes when every step succeeds, simulation prints a line that is
 # exactly PASS (or a VHDL report whose text is PASS), and no error, failure,
 # or fatal report is emitted other than the expected ones.
@@ -34,6 +40,7 @@ set(standard "")
 set(language "")
 set(before "")
 set(generics "")
+set(bindings "")
 foreach(line IN LISTS header)
   if(line MATCHES "fsim:(.*)$")
     string(STRIP "${CMAKE_MATCH_1}" options)
@@ -48,6 +55,10 @@ foreach(line IN LISTS header)
       elseif(option MATCHES "^generic=(.+)$")
         # A top-level generic override passed to elaborate as --generic.
         list(APPEND generics --generic "${CMAKE_MATCH_1}")
+      elseif(option MATCHES "^bind=([^=]+)=(.+)$")
+        # A project binding (fsim::bind) retargeting one instance path.
+        string(APPEND bindings
+          "fsim::bind add ${CMAKE_MATCH_1} -target ${CMAKE_MATCH_2}\n")
       elseif(option MATCHES "^before=(.+)$")
         # A source compiled into the same library first, for example to
         # exercise re-analysis of a unit it defines.
@@ -67,6 +78,9 @@ set(workspace
 fsim_test_workspace("${workspace}")
 get_filename_component(fixture_file "${FSIM_FIXTURE}" NAME)
 file(COPY_FILE "${FSIM_FIXTURE}" "${workspace}/${fixture_file}")
+if(NOT bindings STREQUAL "")
+  file(WRITE "${workspace}/fsim.tcl" "${bindings}")
+endif()
 if(NOT before STREQUAL "")
   get_filename_component(fixture_directory "${FSIM_FIXTURE}" DIRECTORY)
   string(REGEX REPLACE "\\.in$" "" before_file "${before}")

@@ -1047,13 +1047,13 @@ private:
         support::GeneratedObjectOrigin implicit_signal_origin
         = support::GeneratedObjectOrigin::actual_adapter);
 
-    // Returned declaration pointers borrow from compiled HIR.
+    // The component declaration the component name `target` of a component
+    // instantiation denotes, as name analysis stored it (IEEE 1076-2019
+    // 11.7.1, 12.3, 12.4; gate BD2 K3): one, or none when the name denotes
+    // no component declaration. The pointer borrows from compiled HIR.
     std::vector<const semantic::vhdl::Declaration*>
     collect_visible_compiled_vhdl_components(
-        const semantic::vhdl::Unit& architecture,
-        const semantic::SpecializedHirUnit& working_specialization,
-        semantic::ScopeId instance_scope,
-        std::string_view target_name);
+        const semantic::vhdl::Name& target) const;
 
     std::vector<CompiledVhdlInstanceMaterialization>
     collect_compiled_vhdl_instance_worklist(
@@ -1257,13 +1257,15 @@ private:
         bool profile_interface,
         const semantic::SpecializedHirUnit& working_specialization) const;
 
+    // Whether a component declaration's generic and port profiles conform
+    // to the entity's formals under the default binding (IEEE 1076-2019
+    // 7.3.3): locals pair with the formals of the same designator, else by
+    // position.
     bool compiled_vhdl_component_profile_matches(
         const semantic::vhdl::Declaration& candidate,
-        bool match_actuals,
         const std::vector<const semantic::vhdl::Declaration*>&
             entity_generics,
         const std::vector<const semantic::vhdl::Declaration*>& entity_ports,
-        const semantic::vhdl::Instance& record,
         const semantic::SpecializedHirUnit& working_specialization) const;
 
     struct CompiledVhdlComponentCandidateSelection {
@@ -1278,7 +1280,6 @@ private:
 
     CompiledVhdlComponentCandidateSelection
     select_compiled_vhdl_component_candidate(
-        const semantic::vhdl::Unit& architecture,
         const semantic::vhdl::Instance& record,
         const semantic::vhdl::Unit* target_entity,
         const semantic::SpecializedHirUnit& working_specialization,
@@ -1322,7 +1323,8 @@ private:
         const semantic::vhdl::Instance& effective_instance,
         const semantic::SpecializedHirUnit& working_specialization,
         const semantic::vhdl::ComponentConfiguration* selected_rule,
-        const semantic::vhdl::Unit* target_entity);
+        const semantic::vhdl::Unit* target_entity,
+        std::string_view instance_path);
 
     // The enclosing region whose objects a generic actual may read when it
     // is evaluated at elaboration (IEEE 1076-2008 14.4.2.1).

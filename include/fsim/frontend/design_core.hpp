@@ -2086,6 +2086,10 @@ struct Statement {
     std::string loop_control_label;
     Expression loop_initial;
     Expression loop_limit;
+    // The type mark of a VHDL for-loop's discrete range written as a
+    // subtype indication `T range L to R` (IEEE 1076-2019 10.10, 5.3.2.2):
+    // the loop parameter's type; absent for `L to R` and attribute ranges.
+    support::RareOptional<Expression> vhdl_loop_range_type;
     // Runtime SystemVerilog for loops may initialize and update different
     // objects. Canonical bounded loops retain the same identifier in both.
     Expression loop_update_target;

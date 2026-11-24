@@ -1467,7 +1467,6 @@ bool CompiledDesign::build_core_lookup_section(
         for (std::size_t position { }; position < vhdl_types.size(); ++position) {
             const auto& type = vhdl_types[position];
             const auto type_position = static_cast<std::uint32_t>(position);
-            rebuilt.vhdl_type_positions_by_name[type.name].push_back(type_position);
             for (std::size_t member { };
                  member < type.enumeration_literals.size(); ++member) {
                 const auto& literal = type.enumeration_literals[member];
@@ -2304,18 +2303,6 @@ bool CompiledDesign::vhdl_scope_in_package(const ScopeId scope,
     const std::string_view package) const noexcept
 {
     return vhdl::is_package(vhdl_scope_unit(scope), library, package);
-}
-
-std::optional<std::span<const std::uint32_t>>
-CompiledDesign::vhdl_type_positions_named(
-    const std::string_view name) const noexcept
-{
-    const auto& positions
-        = lookup_section(LookupSection::vhdl_type_members).vhdl_type_positions_by_name;
-    const auto found = positions.find(name);
-    return found == positions.end()
-        ? std::span<const std::uint32_t> { }
-        : std::span<const std::uint32_t> { found->second };
 }
 
 std::optional<const sv::Unit*>

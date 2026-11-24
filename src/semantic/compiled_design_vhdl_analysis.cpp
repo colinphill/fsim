@@ -127,20 +127,28 @@ class Analysis {
 public:
     Analysis(CompiledDesign& design, diagnostic::Engine& diagnostics,
         const std::span<const VhdlAvailablePrimary> available,
-        const std::span<const support::SymbolId> bound_labels)
+        const std::span<const VhdlInstanceBinding> bindings)
         : design_(design)
         , diagnostics_(diagnostics)
         , regions_(design, available)
         , lookup_(regions_)
         , all_(support::vhdl_symbol("all"))
     {
-        // BD2 E1 R1: a set, asked per instance name.
-        for (const auto label : bound_labels) {
-            bound_labels_.insert(label.index());
+        // BD2 E1 R1: by label, asked per instance name; each label's
+        // bindings in the order given. A binding with no target (a resolver
+        // only) retargets nothing: the instance keeps its entity aspect.
+        for (const auto& binding : bindings) {
+            if (binding.target != VhdlInstanceBinding::Target::none) {
+                bound_labels_[binding.label.index()].push_back(binding);
+            }
         }
         if (semantic::detail::verify_lookup_shadow()) {
             // BD2 E2 shadow (verify only): the 2ca63ec8 vector.
-            shadow_bound_labels_.assign(bound_labels.begin(), bound_labels.end());
+            for (const auto& binding : bindings) {
+                if (binding.target != VhdlInstanceBinding::Target::none) {
+                    shadow_bound_labels_.push_back(binding.label);
+                }
+            }
         }
     }
 
@@ -3285,12 +3293,39 @@ private:
             }
         }
         if (site.instance != nullptr && !site.instance->component
-            && !site.instance->configuration
-            && bound_labels_.contains(
-                support::vhdl_symbol(site.instance->name).index())) {
-            // A project binding names this instance's target (resolved and
-            // checked at elaboration, validate_bindings).
-            return;
+            && !site.instance->configuration) {
+            if (const auto bound = bound_labels_.find(
+                    support::vhdl_symbol(site.instance->name).index());
+                bound != bound_labels_.end()) {
+                // A project binding names this instance's target (resolved
+                // and checked at elaboration, validate_bindings). A binding
+                // `TOP.L` applies only to the instances L of TOP's own units
+                // (the path names the instantiating design unit). A longer
+                // path's parent is an instance label analysis cannot place,
+                // so analysis leaves such an instance as written; elaboration
+                // retargets it (owner decision 11-24). The instance L is the
+                // one in the statement part of TOP's own architecture: an
+                // instance L of a block or generate in it has the path
+                // TOP.B.L (11.2, 11.8), which no TOP.L binding names.
+                const auto* const holder = regions_.unit_of(site.scope);
+                const bool unit_level = holder != nullptr
+                    && site.instance->scope == holder->scope;
+                const auto holder_entity = holder == nullptr ? support::SymbolId { }
+                    : support::vhdl_symbol(holder->kind == vhdl::UnitKind::entity
+                            ? holder->name
+                            : holder->primary_name);
+                std::vector<VhdlInstanceBinding> applying;
+                for (const auto& binding : bound->second) {
+                    if (unit_level && binding.parent_is_top
+                        && binding.parent == holder_entity) {
+                        applying.push_back(binding);
+                    }
+                }
+                if (!applying.empty()) {
+                    bind_retargeted_instance(site, applying);
+                    return;
+                }
+            }
         }
         auto parts = selected_parts(name);
         // A direct instantiation's `L.E(A)` (11.7.1): the architecture is
@@ -3562,6 +3597,158 @@ private:
             entity = candidate;
         }
         return entity;
+    }
+
+    /// A direct entity instantiation (11.7.1) whose label project bindings
+    /// name (project::Binding, `fsim::bind add INSTANCE -target ...`): its
+    /// entity aspect is left unresolved, since the binding names the unit
+    /// elaboration instantiates (validate_bindings, compiled_instance_target).
+    /// When every binding of the label names the same VHDL entity, the
+    /// instance's formals are that entity's and the actual of each formal
+    /// generic subprogram its generic map leaves to a box default is decided
+    /// here, at the instantiation (6.5.6.2: the subprogram with the formal's
+    /// designator visible there whose profile conforms), exactly as for an
+    /// instance of that entity (resolve_formals, bind_instance_subprograms).
+    /// Otherwise nothing is decided here: elaboration binds each instance
+    /// path to its own target, and an instance that relies on a box default
+    /// of an entity one of the bindings names has no decided actual for
+    /// every target (FSIM-VHDL-NAME-005; a `sv:` or `systemc:` target is
+    /// no VHDL entity and decides none).
+    void bind_retargeted_instance(const NameSite& site,
+        const std::vector<VhdlInstanceBinding>& bindings)
+    {
+        auto& instance = *site.instance;
+        const auto* const unit = regions_.unit_of(site.scope);
+        std::vector<UnitId> entities;
+        std::unordered_set<std::uint32_t> named;
+        bool same = !bindings.empty();
+        for (const auto& binding : bindings) {
+            const auto entity = binding_entity(binding, unit);
+            if (!entity) {
+                same = false;
+                continue;
+            }
+            if (named.insert(entity->value()).second) {
+                entities.push_back(*entity);
+            }
+        }
+        if (same && entities.size() == 1U) {
+            Resolution bound;
+            bound.status = Visibility::found;
+            bound.units = { entities.front() };
+            resolve_formals(instance, bound);
+            return;
+        }
+        for (const auto entity : entities) {
+            const auto* const formal = box_default_relied_on(instance, entity);
+            if (formal == nullptr) {
+                continue;
+            }
+            const auto view = design_.find_unit(entity);
+            error("FSIM-VHDL-NAME-005",
+                "the box default of formal generic subprogram '" + formal->name
+                    + "' of entity '" + (view && view->vhdl != nullptr ? view->vhdl->name : "")
+                    + "' cannot be decided at instance '" + instance.name
+                    + "': the project bindings of label '" + instance.name
+                    + "' do not all name that entity (IEEE 1076-2019 6.5.6.2)",
+                instance.source);
+            return;
+        }
+    }
+
+    /// The entity declaration a project binding's `vhdl:[L.]E[(A)]` target
+    /// names, found by its stored symbols in the library units' index
+    /// (13.1): the entity E of library L (WORK, or no library written: the
+    /// library of `from`, the design unit holding the instance, 13.2) with
+    /// the architecture A when one is written. None for any other binding,
+    /// or when no such entity (or more than one) is known.
+    [[nodiscard]] std::optional<UnitId> binding_entity(
+        const VhdlInstanceBinding& binding, const vhdl::Unit* const from) const
+    {
+        if (binding.target != VhdlInstanceBinding::Target::vhdl || from == nullptr
+            || !binding.entity.valid()) {
+            return std::nullopt;
+        }
+        const auto library = binding.library.valid() && binding.library != work_
+            ? binding.library
+            : regions_.library_of(*from);
+        std::optional<UnitId> entity;
+        for (const auto candidate : regions_.primary_units(library, binding.entity, from)) {
+            const auto view = design_.find_unit(candidate);
+            if (!view || view->vhdl == nullptr || view->vhdl->kind != vhdl::UnitKind::entity) {
+                continue;
+            }
+            if (entity) {
+                return std::nullopt;
+            }
+            entity = candidate;
+        }
+        if (entity && binding.architecture.valid()
+            && !regions_.architecture(*entity, binding.architecture)) {
+            return std::nullopt;
+        }
+        return entity;
+    }
+
+    /// The first formal generic subprogram with a box default (6.5.6.2) of
+    /// the generic clause of `entity` that the generic map of `instance`
+    /// leaves to its default: associated by no positional or named
+    /// association (6.5.7.1), or with `open` or `<>`. Nullptr when none.
+    [[nodiscard]] const vhdl::Declaration* box_default_relied_on(
+        const vhdl::Instance& instance, const UnitId entity) const
+    {
+        using Form = vhdl::DeclarationForm;
+        const auto scope = regions_.unit_scope(entity);
+        if (!scope) {
+            return nullptr;
+        }
+        const auto members = design_.vhdl_declarations_in_scope(*scope);
+        if (!members) {
+            return nullptr;
+        }
+        std::vector<const vhdl::Association*> positional;
+        std::unordered_map<std::uint32_t, const vhdl::Association*> by_designator;
+        for (const auto& association : instance.generic_map) {
+            if (!association.formal) {
+                positional.push_back(&association);
+                continue;
+            }
+            const auto parts = selected_parts(*association.formal);
+            if (!parts.empty()) {
+                by_designator.try_emplace(parts.front().index(), &association);
+            }
+        }
+        std::size_t position { };
+        for (const auto id : *members) {
+            const auto view = design_.find_declaration(id);
+            if (!view || view->vhdl == nullptr) {
+                continue;
+            }
+            const auto& generic = *view->vhdl;
+            const auto form = generic.form;
+            if (form != Form::generic_constant && form != Form::generic_type
+                && form != Form::generic_function && form != Form::generic_procedure
+                && form != Form::generic_package) {
+                continue;
+            }
+            const auto index = position++;
+            if ((form != Form::generic_function && form != Form::generic_procedure)
+                || !generic.callable || !generic.callable->default_box) {
+                continue;
+            }
+            const vhdl::Association* association = index < positional.size()
+                ? positional[index]
+                : nullptr;
+            if (association == nullptr) {
+                const auto found = by_designator.find(support::vhdl_symbol(generic.name).index());
+                association = found != by_designator.end() ? found->second : nullptr;
+            }
+            if (association == nullptr || association->kind == vhdl::AssociationKind::open
+                || association->kind == vhdl::AssociationKind::default_box) {
+                return &generic;
+            }
+        }
+        return nullptr;
     }
 
     // 3.4.1-3.4.3: the region the block specification of a block
@@ -4576,7 +4763,19 @@ private:
         }
         for (std::size_t i = 1; i < parts.size(); ++i) {
             if (i + 1 == parts.size() && parts[i] == all_) {
-                return; // `all`: the clause's target, nothing more to resolve
+                // `L.P.all` (12.4): the clause makes every declaration of
+                // what its prefix denotes potentially visible. The prefix's
+                // denotation is stored (a library unit, STD.STANDARD, a
+                // served package or a package instance declaration) with
+                // its part count in selected_parts; a library prefix
+                // (`L.all`) names no one unit and is not stored.
+                if (denotation.kind != Denotation::Kind::library
+                    && resolution.status == Visibility::found) {
+                    store(name, resolution);
+                    name.selected_parts
+                        = static_cast<std::uint8_t>(std::min<std::size_t>(i, 255U));
+                }
+                return;
             }
             resolution = lookup_.member(denotation, parts[i], site.scope);
             if (resolution.status == Visibility::not_found) {
@@ -4591,15 +4790,17 @@ private:
             }
             denotation = lookup_.denote(resolution);
         }
-        // A clause naming a unit (`use L.P;`) denotes no declaration a Name
-        // can hold; only a member of a package or region is stored.
-        if (denotation.kind != Denotation::Kind::unit
-            && denotation.kind != Denotation::Kind::library) {
+        // A clause naming a unit (`use L.P;`; a context reference `context
+        // L.C;`, 13.4) stores the library unit (NameEntity::library_unit), a
+        // clause naming a member of a package or region its declarations; a
+        // library alone names no unit.
+        if (denotation.kind != Denotation::Kind::library) {
             store(name, resolution);
         }
     }
 
-    std::unordered_set<std::uint32_t> bound_labels_;
+    /// By label symbol index: the project bindings of that label.
+    std::unordered_map<std::uint32_t, std::vector<VhdlInstanceBinding>> bound_labels_;
     std::vector<DeclarationId>* library_named_marks_ { };
     // BD2 E2 shadow (verify only): the bound labels as the 2ca63ec8 vector.
     std::vector<support::SymbolId> shadow_bound_labels_;
@@ -4642,6 +4843,7 @@ private:
     Regions regions_;
     Lookup lookup_;
     support::SymbolId all_;
+    support::SymbolId work_ { support::vhdl_symbol("work") };
     bool failed_ { };
     /// complete_written_forms: the direction of the last scalar range of
     /// the types each declaration defines (by declaration id), made once
@@ -4650,6 +4852,51 @@ private:
 };
 
 } // namespace
+
+VhdlInstanceBinding vhdl_instance_binding(
+    const std::string_view instance, const std::optional<std::string_view> target)
+{
+    VhdlInstanceBinding result;
+    const auto dot = support::rfind_outside_vhdl_extended_identifier(instance, '.');
+    result.label = support::vhdl_symbol(
+        dot == std::string_view::npos ? instance : instance.substr(dot + 1U));
+    if (dot != std::string_view::npos) {
+        const auto prefix = instance.substr(0U, dot);
+        const auto above = support::rfind_outside_vhdl_extended_identifier(prefix, '.');
+        result.parent = support::vhdl_symbol(
+            above == std::string_view::npos ? prefix : prefix.substr(above + 1U));
+        result.parent_is_top = above == std::string_view::npos;
+    }
+    if (!target) {
+        return result;
+    }
+    const auto colon = target->find(':');
+    const auto language = colon == std::string_view::npos
+        ? std::string_view { }
+        : target->substr(0U, colon);
+    if (language == "sv" || language == "systemc") {
+        result.target = VhdlInstanceBinding::Target::foreign;
+        return result;
+    }
+    support::VhdlTargetSpelling spelling;
+    if (language != "vhdl"
+        || !support::split_vhdl_target(target->substr(colon + 1U), spelling)
+        || spelling.unit.empty()
+        || (spelling.has_library && spelling.library.empty())
+        || (spelling.has_architecture && spelling.architecture.empty())) {
+        result.target = VhdlInstanceBinding::Target::malformed;
+        return result;
+    }
+    result.target = VhdlInstanceBinding::Target::vhdl;
+    if (spelling.has_library) {
+        result.library = support::vhdl_symbol(spelling.library);
+    }
+    result.entity = support::vhdl_symbol(spelling.unit);
+    if (spelling.has_architecture) {
+        result.architecture = support::vhdl_symbol(spelling.architecture);
+    }
+    return result;
+}
 
 bool instantiate_vhdl_package_bodies(CompiledDesign& design, diagnostic::Engine& diagnostics)
 {
@@ -4660,7 +4907,7 @@ bool instantiate_vhdl_package_bodies(CompiledDesign& design, diagnostic::Engine&
 bool analyze_vhdl_names(CompiledDesign& design, const std::span<const UnitId> units,
     diagnostic::Engine& diagnostics,
     const std::span<const VhdlAvailablePrimary> available,
-    const std::span<const support::SymbolId> bound_labels,
+    const std::span<const VhdlInstanceBinding> bindings,
     std::vector<DeclarationId>* const library_named_type_marks)
 {
     // Gate BD2 E3: the generic-mapped packages of the new units' package
@@ -4695,7 +4942,7 @@ bool analyze_vhdl_names(CompiledDesign& design, const std::span<const UnitId> un
         });
     };
     if (!std::ranges::any_of(units, declares_instances)) {
-        Analysis analysis(design, diagnostics, available, bound_labels);
+        Analysis analysis(design, diagnostics, available, bindings);
         analysis.collect_library_named_marks(library_named_type_marks);
         return analysis.run(units);
     }
@@ -4706,7 +4953,7 @@ bool analyze_vhdl_names(CompiledDesign& design, const std::span<const UnitId> un
         if (batch.empty()) {
             return true;
         }
-        Analysis analysis(design, diagnostics, available, bound_labels);
+        Analysis analysis(design, diagnostics, available, bindings);
         analysis.collect_library_named_marks(library_named_type_marks);
         analysis.use_instance_members(members);
         if (!analysis.run(batch)) {
@@ -4736,7 +4983,7 @@ bool analyze_vhdl_names(CompiledDesign& design, const std::span<const UnitId> un
             if (!analyze_batch()) {
                 return false;
             }
-            Analysis instantiation(design, diagnostics, available, bound_labels);
+            Analysis instantiation(design, diagnostics, available, bindings);
             instantiation.collect_library_named_marks(library_named_type_marks);
             instantiation.use_instance_members(members);
             return instantiation.instantiate_unit(unit, done);
@@ -4746,7 +4993,7 @@ bool analyze_vhdl_names(CompiledDesign& design, const std::span<const UnitId> un
                 return false;
             }
             for (;;) {
-                Analysis instantiation(design, diagnostics, available, bound_labels);
+                Analysis instantiation(design, diagnostics, available, bindings);
                 instantiation.collect_library_named_marks(library_named_type_marks);
                 instantiation.use_instance_members(members);
                 const UnitId one[] { unit };

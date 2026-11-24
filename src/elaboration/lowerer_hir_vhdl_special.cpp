@@ -274,6 +274,11 @@ std::optional<std::vector<ReflectionActual>> reflection_actuals(
     const semantic::vhdl::Expression& source,
     const support::VhdlReflectionMethod& method)
 {
+    // `m(i)` that typing read as `m()(i)` (8.4, 4.2.2.1): the operands
+    // index the result; the call has no actuals.
+    if (source.interpretation == semantic::vhdl::Interpretation::index) {
+        return std::vector<ReflectionActual> { };
+    }
     const auto count = static_cast<std::size_t>(method.parameter_count);
     std::array<std::optional<semantic::ExpressionId>, 3> by_formal { };
     for (std::size_t index { }; index < source.operands.size(); ++index) {
@@ -4162,27 +4167,31 @@ Lowerer::lower_hir_vhdl_environment_expression(
         const auto operand_expression
             = specialized_hir_unit_->find_expression(operand);
         // `GMTIME(LOCALTIME)`: a parameterless calendar call is a
-        // TIME_RECORD (IEEE 1076-2019 16.5.5).
-        const bool nested_calendar = operand_expression
-            && operand_expression->vhdl != nullptr
-            && operand_expression->vhdl->operands.empty()
-            && (equal_ignoring_ascii_case(
-                    simple_name_of(operand_expression->vhdl->text),
-                    "localtime")
-                || equal_ignoring_ascii_case(
-                    simple_name_of(operand_expression->vhdl->text),
-                    "gmtime"));
+        // TIME_RECORD (IEEE 1076-2019 16.5.5); the callee is the STD.ENV
+        // function by its native identity, never its spelling.
+        const auto* const nested_native = operand_expression
+                && operand_expression->vhdl != nullptr
+                && operand_expression->vhdl->operands.empty()
+            ? hir_vhdl_native_callee(operand)
+            : nullptr;
+        const bool nested_calendar = nested_native != nullptr
+            && nested_native->kind == semantic::VhdlNativeKind::function
+            && (nested_native->name == semantic::VhdlNativeName::localtime
+                || nested_native->name == semantic::VhdlNativeName::gmtime);
         const bool record = nested_calendar
             || hir_vhdl_time_record_expression(operand);
+        // A REAL operand (16.3), as typing stored its type (12.5): REAL, or
+        // a universal real literal, else a subtype whose chain ends in REAL.
         const auto operand_subtype = hir_vhdl_expression_subtype(operand);
-        const bool real_time = (operand_expression
+        const auto operand_type = operand_expression
                 && operand_expression->vhdl != nullptr
-                && operand_expression->vhdl->kind
-                    == semantic::vhdl::ExpressionKind::real_literal)
-            || (operand_subtype
-                && (equal_ignoring_ascii_case(
-                        operand_subtype->type_mark.spelling, "real")
-                    || hir_vhdl_subtype_is_real(*operand_subtype)));
+            ? operand_expression->vhdl->type
+            : semantic::vhdl::TypeIdentity { };
+        const bool real_time
+            = operand_type.kind == semantic::vhdl::TypeIdentity::Kind::universal_real
+            || (operand_type.kind == semantic::vhdl::TypeIdentity::Kind::standard
+                && operand_type.standard == support::StandardDeclaration::real)
+            || (operand_subtype && hir_vhdl_subtype_is_real(*operand_subtype));
         const auto argument_name = source.argument_names.empty()
             ? std::string_view { }
             : std::string_view { source.argument_names.front() };
@@ -4544,10 +4553,17 @@ bool Lowerer::is_hir_vhdl_reflection_expression(
         return source.operands.size() == 1U;
     }
     // A method of a mirror's protected type returning a value or a mirror
-    // (16.12); the STRING methods are reflection string expressions.
+    // (16.12); the STRING methods are reflection string expressions, an
+    // element of the STRING one returns (`rs.simple_name(1)`, 8.4) a
+    // CHARACTER value.
     const auto* method = stored_reflection_method(source);
-    return method != nullptr && reflection_receiver(source)
-        && !reflection_string_operation(*method);
+    if (method == nullptr || !reflection_receiver(source)) {
+        return false;
+    }
+    if (source.interpretation == semantic::vhdl::Interpretation::index) {
+        return is_hir_vhdl_reflection_string_element(expression_id);
+    }
+    return !reflection_string_operation(*method);
 }
 
 bool Lowerer::is_hir_vhdl_reflection_boolean_expression(
@@ -4611,7 +4627,97 @@ bool Lowerer::is_hir_vhdl_reflection_string_expression(
     }
     const auto* method = stored_reflection_method(*expression->vhdl);
     return method != nullptr && reflection_receiver(*expression->vhdl)
+        && expression->vhdl->interpretation
+            != semantic::vhdl::Interpretation::index
         && reflection_string_operation(*method).has_value();
+}
+
+bool Lowerer::is_hir_vhdl_reflection_string_element(
+    const semantic::ExpressionId expression_id) const
+{
+    if (specialized_hir_unit_ == nullptr) {
+        return false;
+    }
+    const auto expression = specialized_hir_unit_->find_expression(
+        expression_id);
+    if (!expression || expression->vhdl == nullptr
+        || expression->vhdl->interpretation
+            != semantic::vhdl::Interpretation::index
+        || expression->vhdl->operands.size() != 1U) {
+        return false;
+    }
+    const auto* method = stored_reflection_method(*expression->vhdl);
+    return method != nullptr && reflection_receiver(*expression->vhdl)
+        && reflection_string_operation(*method).has_value();
+}
+
+std::optional<RegisterId> Lowerer::lower_hir_vhdl_reflection_string_element(
+    const semantic::ExpressionId expression_id,
+    const std::size_t expected_width)
+{
+    if (!is_hir_vhdl_reflection_string_element(expression_id)) {
+        return std::nullopt;
+    }
+    const auto expression = specialized_hir_unit_->find_expression(
+        expression_id);
+    const auto& source = *expression->vhdl;
+    // The method's STRING without actuals (the index is no actual, 4.2.2.1).
+    const auto text = lower_hir_vhdl_reflection_string_expression(
+        expression_id);
+    if (!text) {
+        return std::nullopt;
+    }
+    // The STRING a mirror method returns is indexed from 1 (16.12: its
+    // index subtype is POSITIVE); the index must belong to its range (8.4).
+    auto index = lower_hir_expression(source.operands.front(), 32U);
+    if (!index) {
+        return std::nullopt;
+    }
+    if (register_width(*index) != 32U) {
+        index = resize_register(*index, 32U, true);
+    }
+    const auto one = load_integer(1, 32U, frontend::ValueDomain::Integer);
+    const auto offset = allocate_register(32U, frontend::ValueDomain::Integer);
+    process_.operations.emplace_back(IntegerBinary {
+        IntegerBinaryOperator::subtract, offset, *index, one });
+    const auto length = allocate_register(32U, frontend::ValueDomain::Bit2);
+    process_.operations.emplace_back(StringLength { length, *text });
+    const auto zero = load_integer(0, 32U, frontend::ValueDomain::Integer);
+    const auto below = allocate_register(1U, frontend::ValueDomain::Logic4);
+    process_.operations.emplace_back(Binary {
+        BinaryOperator::less_signed, below, offset, zero });
+    const auto beyond = allocate_register(1U, frontend::ValueDomain::Logic4);
+    process_.operations.emplace_back(Binary {
+        BinaryOperator::greater_equal_signed, beyond, offset, length });
+    const auto outside = allocate_register(1U, frontend::ValueDomain::Logic4);
+    process_.operations.emplace_back(Binary {
+        BinaryOperator::bit_or, outside, below, beyond });
+    const auto branch = static_cast<InstructionIndex>(process_.operations.size());
+    process_.operations.emplace_back(Branch {
+        outside, 0U, 0U, UnknownBranchPolicy::when_false });
+    const auto failure = static_cast<InstructionIndex>(process_.operations.size());
+    process_.operations.emplace_back(Report {
+        "index outside of the index range of a STRING",
+        runtime::simir::AssertionSeverity::failure,
+        runtime_source_location(hir_source_span(source.source)),
+    });
+    process_.operations.emplace_back(Halt { false });
+    process_.operations[branch] = Branch {
+        outside, failure,
+        static_cast<InstructionIndex>(process_.operations.size()),
+        UnknownBranchPolicy::when_false,
+    };
+    StringMethod method;
+    method.operation = runtime::simir::StringMethodOperator::getc;
+    method.destination = allocate_register(32U, frontend::ValueDomain::Integer);
+    method.source = *text;
+    method.first = offset;
+    process_.operations.emplace_back(method);
+    const auto character = allocate_register(8U, frontend::ValueDomain::Bit2);
+    process_.operations.emplace_back(Extract { character, method.destination, 0U, 8U });
+    return expected_width == 0U || expected_width == 8U
+        ? character
+        : resize_register(character, expected_width, false);
 }
 
 std::optional<RegisterId>
@@ -4625,6 +4731,10 @@ Lowerer::lower_hir_vhdl_reflection_expression(
         return std::nullopt;
     }
     const auto& source = *expression->vhdl;
+    if (is_hir_vhdl_reflection_string_element(expression_id)) {
+        return lower_hir_vhdl_reflection_string_element(
+            expression_id, expected_width);
+    }
     if (source.kind == semantic::vhdl::ExpressionKind::call
         && source.predefined_attribute
             == semantic::vhdl::PredefinedAttribute::reflect) {
@@ -5175,7 +5285,8 @@ std::optional<StringRegisterId> Lowerer::lower_hir_vhdl_reflection_image(
         return std::nullopt;
     }
     return lower_hir_vhdl_scalar_image(*value, *width, &definition, false,
-        definition.name, false, runtime::simir::OutputFormat::binary,
+        support::StandardDeclaration::none, false,
+        runtime::simir::OutputFormat::binary,
         image_quotes, hir_source_span(expression->vhdl->source));
 }
 

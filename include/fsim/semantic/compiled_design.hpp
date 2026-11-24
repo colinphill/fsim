@@ -407,11 +407,6 @@ public:
     /// lookup can attach nominal type identity for the name.
     [[nodiscard]] std::optional<std::span<const DeclarationId>>
     vhdl_type_declarations_named(std::string_view name) const noexcept;
-    /// Positions in `vhdl_hir.types()` of the type definitions with this
-    /// identifier, in HIR order; disengaged when the lookup indexes are
-    /// stale.
-    [[nodiscard]] std::optional<std::span<const std::uint32_t>>
-    vhdl_type_positions_named(std::string_view name) const noexcept;
     /// The enumeration literals (or physical units) of VHDL type
     /// definitions whose declaration is `declaration`, or whose spelling
     /// matches `name` ignoring ASCII case (a caller compares character
@@ -649,6 +644,12 @@ public:
         ExpressionId expression) const noexcept;
     [[nodiscard]] std::span<const std::uint32_t> vhdl_types_of_form(
         vhdl::TypeForm form) const noexcept;
+    /// The protected type bodies (positions in vhdl_hir.types(), table
+    /// order) whose stored completed type (base.type_mark.target, set by
+    /// the analysis's link of a body to the protected type it completes,
+    /// IEEE 1076-2019 5.6.3) is `type`.
+    [[nodiscard]] std::span<const std::uint32_t> vhdl_protected_bodies_of(
+        TypeId type) const noexcept;
     [[nodiscard]] bool systemverilog_modport_declared(
         std::string_view name) const noexcept;
     /// Every VHDL declaration (table order) whose initializer is
@@ -960,9 +961,6 @@ private:
     };
     // Section vhdl_type_members (reads V:types).
     struct VhdlTypeMembersLookup {
-        std::unordered_map<std::string_view, std::vector<std::uint32_t>,
-            LookupVhdlIdentifierHash, LookupVhdlIdentifierEqual>
-            vhdl_type_positions_by_name;
         LookupVhdlTypeMembersByDeclaration vhdl_enumeration_literals_by_declaration;
         LookupVhdlTypeMembersByName vhdl_enumeration_literals_by_spelling;
         LookupVhdlTypeMembersByDeclaration vhdl_physical_units_by_declaration;
@@ -1138,6 +1136,9 @@ private:
             vhdl_type_by_declaration;
         std::unordered_map<std::uint32_t, LookupPositions> vhdl_types_by_declaration;
         std::unordered_map<std::uint32_t, LookupPositions> vhdl_types_by_form;
+        // Protected type bodies by the type id value they complete.
+        std::unordered_map<std::uint32_t, LookupPositions>
+            vhdl_protected_bodies_by_type;
 
         bool operator==(const VhdlTypeMapsLookup&) const = default;
     };

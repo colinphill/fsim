@@ -2871,6 +2871,16 @@ namespace {
                     && invocation->command == Command::elaborate) {
                     invocation->configuration->apply_elaboration_settings(*config);
                 }
+                // HDL analysis sees the project bindings elaboration applies
+                // (fsim::bind; the box defaults of a retargeted direct
+                // entity instance, IEEE 1076-2019 6.5.6.2). Compile records
+                // their digest with its objects; elaborate refuses objects
+                // analyzed under other bindings (FSIM-WS-004).
+                if (invocation->configuration
+                    && (invocation->command == Command::compile
+                        || invocation->command == Command::check)) {
+                    invocation->configuration->apply_bindings(*config);
+                }
                 apply_overrides(*invocation, *config);
             }
             if (!config.has_value() || diagnostics.has_error()) {

@@ -707,6 +707,7 @@ private:
         expression(node->condition);
         expression(node->loop_initial);
         expression(node->loop_limit);
+        expression(node->loop_range_type);
         if (node->guarded_assignment && node->guard) {
             // The implied name GUARD of a guarded assignment (11.6): a
             // signal GUARD visible at the statement, or none (elaboration

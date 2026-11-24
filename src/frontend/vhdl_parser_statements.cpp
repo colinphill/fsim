@@ -448,6 +448,7 @@ std::optional<Statement> VhdlParser::parse_sequential_statement(
             range_type_mark->vhdl_selected_name_spelling;
         *bound = std::move(qualified);
       }
+      statement.vhdl_loop_range_type = std::move(*range_type_mark);
     }
     expect_keyword("loop", true, "FSIM-VHDL-PARSE-102");
     validate_opening_loop_label(

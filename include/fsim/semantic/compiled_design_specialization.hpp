@@ -4,6 +4,7 @@
 #include "fsim/semantic/compiled_design.hpp"
 #include "fsim/semantic/shared_cache_lock.hpp"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -12,6 +13,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <variant>
 #include <vector>
 
@@ -203,6 +205,12 @@ enum class SpecializedHirAssociationDiagnostic : std::uint8_t {
     callable_language_mismatch,
     package_language_mismatch,
     callable_time_dependent,
+    // A direct entity instantiation retargeted by a project binding analysis
+    // does not apply (owner decision 11-24) relies on the box default of a
+    // formal generic subprogram of its target entity; the default analysis
+    // stored is the one decided for the written entity's formal (IEEE
+    // 1076-2019 6.5.6.2).
+    callable_box_default_retargeted,
 };
 
 struct SpecializedHirAssociationIssue {
@@ -257,7 +265,9 @@ struct SpecializedVhdlGenerateResult {
 /// The actual identities of a specialization overlay. Every derived
 /// specialization (generate occurrences, with_overlay results, template and
 /// class caches) copies its overlay while the actuals rarely change, so
-/// copies share one vector and a mutation detaches it.
+/// copies share one vector and a mutation detaches it. find() answers from
+/// an index by declaration, built once per shared vector on the first
+/// lookup after a mutation.
 class SpecializedHirActualIdentities {
 public:
     using value_type = SpecializedHirActualIdentity;
@@ -292,6 +302,12 @@ public:
     {
         return values();
     }
+    /// The first actual identity (table order) whose formal is
+    /// `declaration`, or null.
+    [[nodiscard]] const value_type* find(DeclarationId declaration) const;
+    /// Replace the first identity of `value`'s formal, or append it when
+    /// there is none (the index is kept).
+    void set(value_type value);
 
     [[nodiscard]] value_type& operator[](const size_type index)
     {
@@ -317,22 +333,42 @@ public:
     }
 
 private:
+    // Position of the first identity of each formal, by declaration id.
+    using Index = std::unordered_map<std::uint32_t, std::uint32_t>;
+    // The shared vector and its index. The index is built by the first
+    // find() after a mutation (readers race only to publish one copy) and
+    // dropped by writable().
+    struct Storage {
+        std::vector<value_type> values;
+        mutable std::atomic<const Index*> index { nullptr };
+
+        Storage() = default;
+        Storage(const Storage& other)
+            : values { other.values }
+        {
+        }
+        Storage& operator=(const Storage&) = delete;
+        ~Storage() { delete index.load(); }
+    };
+
     [[nodiscard]] const std::vector<value_type>& values() const noexcept
     {
         static const std::vector<value_type> empty_values;
-        return values_ == nullptr ? empty_values : *values_;
+        return values_ == nullptr ? empty_values : values_->values;
     }
     [[nodiscard]] std::vector<value_type>& writable()
     {
         if (values_ == nullptr) {
-            values_ = std::make_shared<std::vector<value_type>>();
+            values_ = std::make_shared<Storage>();
         } else if (values_.use_count() != 1) {
-            values_ = std::make_shared<std::vector<value_type>>(*values_);
+            values_ = std::make_shared<Storage>(*values_);
+        } else {
+            delete values_->index.exchange(nullptr);
         }
-        return *values_;
+        return values_->values;
     }
 
-    std::shared_ptr<std::vector<value_type>> values_;
+    std::shared_ptr<Storage> values_;
 };
 
 /// Unit-scoped specialization inputs and the residual HIR records affected by
@@ -581,9 +617,6 @@ public:
         const vhdl::TypeDefinition* type { };
         std::size_t position { };
     };
-    /// The VHDL types named `name` (ignoring ASCII case), in HIR order.
-    [[nodiscard]] std::vector<const vhdl::TypeDefinition*>
-    vhdl_types_named(std::string_view name) const;
     /// The enumeration literals declared by `literal`, or spelled `spelling`
     /// (identifiers ignoring ASCII case, character literals exactly), in HIR
     /// type order.
@@ -599,11 +632,10 @@ public:
     vhdl_physical_units_named(std::string_view name) const;
 
     /// The protected type declaration (form protected_type) or body (form
-    /// protected_body) that pairs with a protected type: of the types that
-    /// share its name, the one declared in the same design unit or package
-    /// (a library-level package instance copies its template's types), else
-    /// the only one. Null when none or several unrelated ones exist (IEEE
-    /// 1076-2008 5.6.2, 5.6.3).
+    /// protected_body) that pairs with a protected type, by the link the
+    /// analysis stores on the body (its base type mark, IEEE 1076-2019
+    /// 5.6.3; each 4.9 copy has its own). Null when none, or several bodies
+    /// complete the type.
     [[nodiscard]] const vhdl::TypeDefinition* vhdl_protected_counterpart(
         const vhdl::TypeDefinition& type, vhdl::TypeForm form) const;
 

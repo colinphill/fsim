@@ -174,6 +174,13 @@ public:
         scripts_.push_back(std::move(script));
     }
 
+    // Puts the project bindings (fsim::bind) into `config`, replacing its
+    // bindings. Compile applies them so that name analysis sees the bindings
+    // elaboration applies (IEEE 1076-2019 6.5.6.2 box defaults of retargeted
+    // direct entity instances); elaborate applies them with the rest of its
+    // settings.
+    void apply_bindings(Config& config) const;
+
     // Puts the script-only settings into an elaboration configuration:
     // the FSM hints, exclusions and bindings in key order, and
     // `elaborate.time_resolution`; records elaboration_record() in it.

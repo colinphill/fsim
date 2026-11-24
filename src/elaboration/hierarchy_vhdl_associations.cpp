@@ -250,6 +250,8 @@ namespace hierarchy_vhdl_associations_detail {
             return "FSIM-ELAB-GENERIC-001";
         case Diagnostic::package_language_mismatch:
             return "FSIM-ELAB-VHPKG-002";
+        case Diagnostic::callable_box_default_retargeted:
+            return "FSIM-ELAB-BIND-069";
         }
         return "FSIM-ELAB-GENERIC-001";
     }
@@ -263,7 +265,8 @@ HierarchyBuilder::resolve_compiled_vhdl_associations(
     const semantic::vhdl::Instance& effective_instance,
     const semantic::SpecializedHirUnit& working_specialization,
     const semantic::vhdl::ComponentConfiguration* const selected_rule,
-    const semantic::vhdl::Unit* const target_entity)
+    const semantic::vhdl::Unit* const target_entity,
+    const std::string_view instance_path)
 {
     CompiledVhdlAssociationResolution result;
     result.generic_bindings
@@ -435,6 +438,37 @@ HierarchyBuilder::resolve_compiled_vhdl_associations(
         }
         if (issue.diagnostic
             == semantic::SpecializedHirAssociationDiagnostic::
+                callable_box_default_retargeted) {
+            // Owner decision 11-24: an instance a project binding deeper
+            // than `TOP.L` retargets keeps the defaults analysis decided for
+            // its written entity; one relying on a box default of its target
+            // is an error, named by its instance path.
+            const auto formal = issue.formal
+                ? compiled_->find_declaration(*issue.formal)
+                : std::nullopt;
+            const auto child = compiled_->find_unit(child_id);
+            const auto* const child_vhdl
+                = child ? child->vhdl : nullptr;
+            append_diagnostic("FSIM-ELAB-BIND-069",
+                "the box default of formal generic subprogram '"
+                    + (formal && formal->vhdl != nullptr
+                            ? formal->vhdl->name
+                            : std::string { })
+                    + "' cannot be decided for instance '"
+                    + std::string { instance_path }
+                    + "' retargeted to entity '"
+                    + (child_vhdl == nullptr ? std::string { }
+                            : child_vhdl->kind
+                                    == semantic::vhdl::UnitKind::entity
+                            ? child_vhdl->name
+                            : child_vhdl->primary_name)
+                    + "': analysis decides box defaults only for project "
+                      "bindings TOP.L (IEEE 1076-2019 6.5.6.2)",
+                issue.source.valid() ? issue.source : record.source);
+            continue;
+        }
+        if (issue.diagnostic
+            == semantic::SpecializedHirAssociationDiagnostic::
                 value_actual_for_type_parameter) {
             diagnostic = "FSIM-ELAB-GENTYPE-002";
         }
@@ -577,308 +611,22 @@ HierarchyBuilder::materialize_compiled_vhdl_component_port_defaults(
 
 std::vector<const semantic::vhdl::Declaration*>
 HierarchyBuilder::collect_visible_compiled_vhdl_components(
-    const semantic::vhdl::Unit& architecture,
-    const semantic::SpecializedHirUnit& working_specialization,
-    const semantic::ScopeId instance_scope,
-    const std::string_view target_name)
+    const semantic::vhdl::Name& target) const
 {
-    std::vector<const semantic::vhdl::Declaration*> visible_components;
-    const auto selected_parts = vhdl_configuration_detail::
-        configuration_name_parts(target_name);
-    if (selected_parts.empty()) {
-        return visible_components;
+    // Visibility decided the component an instantiation names when its unit
+    // was analyzed (12.3: a component declaration hides homographs of
+    // enclosing regions; 12.4: a use-visible one is hidden by a directly
+    // visible one, and use-visible homographs hide each other): the stored
+    // declaration is the one answer, never a lookup by the name's spelling.
+    if (!target.analyzed || !target.selected || target.selected_parts != 0U) {
+        return { };
     }
-    const auto simple_target = selected_parts.back();
-    const auto selected_package = selected_parts.size() >= 2U
-        ? selected_parts[selected_parts.size() - 2U]
-        : std::string_view { };
-    const auto selected_library = selected_parts.size() >= 3U
-        ? selected_parts[selected_parts.size() - 3U]
-        : std::string_view { };
-    const auto& scopes = compiled_->semantics.scopes();
-    const auto& units = compiled_->semantics.units();
-    const auto find_scope = [&](const semantic::ScopeId id) {
-        return semantic::find_by_id(scopes, id);
-    };
-    const auto name_equal = [](
-                                const std::string_view left,
-                                const std::string_view right) {
-        return vhdl_configuration_detail::configuration_name_equal(
-            left, right);
-    };
-    const auto library_equal = [&](
-                                   const std::string_view left,
-                                   const std::string_view right) {
-        return name_equal(
-            left.empty() ? std::string_view { "work" } : left,
-            right.empty() ? std::string_view { "work" } : right);
-    };
-    // The number of declarative regions between the instance and an
-    // architecture-local declaration, if the declaration encloses it.
-    const auto declaration_distance_from_instance = [&](
-                                                        const semantic::ScopeId declaration_scope)
-        -> std::optional<std::size_t> {
-        const auto* declared_scope = find_scope(declaration_scope);
-        if (declared_scope == nullptr) {
-            return std::nullopt;
-        }
-        if (declared_scope->unit != architecture.id) {
-            return std::size_t { };
-        }
-        auto scope = std::optional<semantic::ScopeId> { instance_scope };
-        for (std::size_t depth { };
-            scope && depth <= scopes.size(); ++depth) {
-            if (*scope == declaration_scope) {
-                return depth;
-            }
-            const auto* current = find_scope(*scope);
-            scope = current != nullptr ? current->parent : std::nullopt;
-        }
-        return std::nullopt;
-    };
-    const auto associated_entity = [&](const semantic::vhdl::Unit& owner) {
-        return owner.kind == semantic::vhdl::UnitKind::entity
-            && library_equal(owner.library, architecture.library)
-            && name_equal(owner.name, architecture.primary_name);
-    };
-    const auto effective_library = [&](const std::string_view library,
-                                        const std::string_view owner_library) {
-        return name_equal(library, "work") ? owner_library : library;
-    };
-    const auto selected_package_visible = [&](
-                                                const semantic::vhdl::Unit& package) {
-        if (selected_package.empty()
-            || package.kind != semantic::vhdl::UnitKind::package
-            || !name_equal(package.name, selected_package)) {
-            return false;
-        }
-        if (!selected_library.empty()) {
-            // `lib.pkg.component` needs `lib` visible as a library name.
-            return library_equal(effective_library(
-                                     selected_library, architecture.library),
-                       package.library)
-                && semantic::CompiledDesignResolver { *compiled_,
-                       architecture.id, &working_specialization }
-                       .vhdl_library_name_visible(selected_library, { });
-        }
-
-        std::unordered_set<std::uint32_t> visited_contexts;
-        const auto visit = [&](const auto& self,
-                               const semantic::vhdl::Unit& owner) -> bool {
-            for (const auto& item : owner.context) {
-                if (item.kind == semantic::vhdl::ContextKind::use_clause) {
-                    for (const auto& selected : item.selected_names) {
-                        const auto parts = vhdl_configuration_detail::
-                            configuration_name_parts(
-                                selected.text());
-                        if (parts.empty() || parts.size() > 2U) {
-                            continue;
-                        }
-                        const auto package_library = parts.size() == 2U
-                            ? effective_library(parts.front(), owner.library)
-                            : std::string_view { owner.library };
-                        const auto package_name = parts.back();
-                        if (library_equal(package_library, package.library)
-                            && name_equal(package_name, package.name)) {
-                            return true;
-                        }
-                    }
-                    continue;
-                }
-                if (item.kind
-                    != semantic::vhdl::ContextKind::context_reference) {
-                    continue;
-                }
-                for (const auto& selected : item.selected_names) {
-                    const auto parts = vhdl_configuration_detail::
-                        configuration_name_parts(
-                            selected.text());
-                    if (parts.empty()) {
-                        continue;
-                    }
-                    const auto context_library = parts.size() >= 2U
-                        ? effective_library(
-                              parts[parts.size() - 2U], owner.library)
-                        : std::string_view { owner.library };
-                    // BD2 E1 R2: superset by name ignoring case, old
-                    // predicate unchanged, table order.
-                    const auto candidate_units = compiled_->vhdl_units();
-                    if (semantic::detail::verify_lookup_shadow()) {
-                        // BD2 E2 shadow (verify only): the 2ca63ec8 walk
-                        // over every unit (before the visited-set insert,
-                        // which only the live loop below performs).
-                        const auto passes
-                            = [&](const semantic::vhdl::Unit& candidate) {
-                                  return candidate.kind
-                                      == semantic::vhdl::UnitKind::context
-                                      && library_equal(candidate.library,
-                                          context_library)
-                                      && name_equal(
-                                          candidate.name, parts.back());
-                              };
-                        std::vector<std::size_t> old_contexts;
-                        for (std::size_t position { };
-                             position < candidate_units.size(); ++position) {
-                            if (passes(candidate_units[position])) {
-                                old_contexts.push_back(position);
-                            }
-                        }
-                        std::vector<std::size_t> new_contexts;
-                        for (const auto position :
-                            compiled_->vhdl_units_named_ignoring_case(
-                                parts.back())) {
-                            if (passes(candidate_units[position])) {
-                                new_contexts.push_back(position);
-                            }
-                        }
-                        if (old_contexts != new_contexts) {
-                            semantic::detail::lookup_shadow_mismatch(
-                                "hierarchy_vhdl_associations.cpp:collect_"
-                                "visible_compiled_vhdl_components: context "
-                                "units of a context reference");
-                        }
-                    }
-                    for (const auto candidate_position :
-                        compiled_->vhdl_units_named_ignoring_case(
-                            parts.back())) {
-                        const auto& candidate
-                            = candidate_units[candidate_position];
-                        if (candidate.kind
-                                != semantic::vhdl::UnitKind::context
-                            || !library_equal(
-                                candidate.library, context_library)
-                            || !name_equal(candidate.name, parts.back())
-                            || !visited_contexts.insert(
-                                candidate.id.value()).second) {
-                            continue;
-                        }
-                        if (self(self, candidate)) {
-                            return true;
-                        }
-                    }
-                }
-            }
-            return false;
-        };
-        return visit(visit, architecture);
-    };
-
-    const auto package_component_visible = [&](const semantic::vhdl::Unit& owner) {
-        if (!selected_package.empty()) {
-            return selected_package_visible(owner);
-        }
-        return semantic::CompiledDesignResolver {
-            *compiled_, architecture.id, &working_specialization }
-            .vhdl_package_member_visible(architecture, owner, simple_target);
-    };
-
-    // A component declaration hides homographs in enclosing declarative
-    // regions, and a directly visible one hides use-visible package
-    // components (IEEE 1076-2008 12.3, 12.4). Lower ranks are nearer.
-    std::vector<std::size_t> ranks;
-    if (semantic::detail::verify_lookup_shadow()) {
-        // BD2 E2 shadow (verify only): the 2ca63ec8 walk over every
-        // declaration, compared with the indexed candidates under the same
-        // predicate (the declarations the loop below goes on to examine).
-        std::vector<const semantic::vhdl::Declaration*> old_components;
-        for (const auto& declaration : compiled_->vhdl_hir.declarations()) {
-            if (declaration.component
-                && name_equal(declaration.name, simple_target)) {
-                old_components.push_back(&declaration);
-            }
-        }
-        std::vector<const semantic::vhdl::Declaration*> new_components;
-        for (const auto declaration_id :
-            compiled_->vhdl_declarations_named(simple_target)) {
-            const auto* declaration_record
-                = compiled_->vhdl_hir.find_declaration(declaration_id);
-            if (declaration_record != nullptr && declaration_record->component
-                && name_equal(declaration_record->name, simple_target)) {
-                new_components.push_back(declaration_record);
-            }
-        }
-        if (old_components != new_components) {
-            semantic::detail::lookup_shadow_mismatch(
-                "hierarchy_vhdl_associations.cpp:collect_visible_compiled_"
-                "vhdl_components: component declarations by name");
-        }
+    const auto* const declaration
+        = compiled_->vhdl_hir.find_declaration(*target.selected);
+    if (declaration == nullptr || !declaration->component) {
+        return { };
     }
-    // BD2 E1 R2: the declarations that can match `simple_target` (a superset
-    // under 15.4), in table order; the old predicate is applied unchanged.
-    for (const auto declaration_id :
-        compiled_->vhdl_declarations_named(simple_target)) {
-        const auto* declaration_record
-            = compiled_->vhdl_hir.find_declaration(declaration_id);
-        if (declaration_record == nullptr) {
-            continue;
-        }
-        const auto& declaration = *declaration_record;
-        if (!declaration.component
-            || !name_equal(declaration.name, simple_target)) {
-            continue;
-        }
-        const auto* scope = find_scope(declaration.scope);
-        if (scope == nullptr) {
-            continue;
-        }
-        const auto* unit = semantic::find_by_id(units, scope->unit);
-        if (semantic::detail::verify_lookup_shadow()) {
-            // BD2 E2 shadow (verify only): the 2ca63ec8 find over the units.
-            const auto old_unit
-                = std::ranges::find(units, scope->unit, &semantic::Unit::id);
-            const semantic::Unit* const old_pointer
-                = old_unit == units.end() ? nullptr : &*old_unit;
-            if (old_pointer != unit) {
-                semantic::detail::lookup_shadow_mismatch(
-                    "hierarchy_vhdl_associations.cpp:collect_visible_compiled_"
-                    "vhdl_components: unit of a component's scope");
-            }
-        }
-        if (unit == nullptr) {
-            continue;
-        }
-        const auto owner_unit = compiled_->find_unit(unit->id);
-        const auto* owner = owner_unit ? owner_unit->vhdl : nullptr;
-        if (!selected_package.empty()
-            && (owner == nullptr
-                || owner->kind != semantic::vhdl::UnitKind::package
-                || !name_equal(owner->name, selected_package)
-                || (!selected_library.empty()
-                    && !library_equal(
-                        owner->library,
-                        effective_library(selected_library, architecture.library))))) {
-            continue;
-        }
-        const auto distance = owner != nullptr && owner->id == architecture.id
-            ? declaration_distance_from_instance(declaration.scope)
-            : std::nullopt;
-        if (owner == nullptr
-            || (owner->id == architecture.id && !distance)
-            || (owner->id != architecture.id
-                && !associated_entity(*owner)
-                && !package_component_visible(*owner))) {
-            continue;
-        }
-        if (std::ranges::find(visible_components, &declaration)
-            == visible_components.end()) {
-            visible_components.push_back(&declaration);
-            ranks.push_back(distance ? *distance
-                    : associated_entity(*owner)
-                    ? scopes.size() + 1U
-                    : scopes.size() + 2U);
-        }
-    }
-    if (!ranks.empty()) {
-        const auto nearest = std::ranges::min(ranks);
-        std::vector<const semantic::vhdl::Declaration*> hidden_removed;
-        for (std::size_t index { }; index < ranks.size(); ++index) {
-            if (ranks[index] == nearest) {
-                hidden_removed.push_back(visible_components[index]);
-            }
-        }
-        visible_components = std::move(hidden_removed);
-    }
-    return visible_components;
+    return { declaration };
 }
 
 std::vector<semantic::SourceSpanId>

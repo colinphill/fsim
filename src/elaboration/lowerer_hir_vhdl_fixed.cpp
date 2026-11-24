@@ -3575,7 +3575,7 @@ std::optional<StringRegisterId> HirVhdlFixedKit::text(
     const auto image = [&](const RegisterId vector, const std::size_t bits)
         -> std::optional<StringRegisterId> {
         const auto binary = l.lower_hir_vhdl_scalar_image(vector, bits,
-            nullptr, true, std::string_view { }, false,
+            nullptr, true, support::StandardDeclaration::none, false,
             OutputFormat::binary, false, span);
         if (!binary || group == 0) {
             return binary;

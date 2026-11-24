@@ -1400,17 +1400,19 @@ static std::optional<CompilationWorkspace> check_project_pass(
             unit.name_form == library::VhdlIdentifierForm::extended)),
     });
   }
-  // Instance labels that project bindings rebind (the last path part).
-  std::vector<support::SymbolId> bound_labels;
+  // The instances project bindings retarget (fsim::bind): each binding's
+  // last instance label and its target unit, by symbols.
+  std::vector<semantic::VhdlInstanceBinding> instance_bindings;
+  instance_bindings.reserve(config.bindings.size());
   for (const auto& binding : config.bindings) {
-    const auto dot = binding.instance.rfind('.');
-    bound_labels.push_back(support::vhdl_symbol(support::canonical_vhdl_spelling(
-        dot == std::string::npos ? binding.instance
-                                 : binding.instance.substr(dot + 1U))));
+    instance_bindings.push_back(semantic::vhdl_instance_binding(
+        binding.instance,
+        binding.target ? std::optional<std::string_view> { *binding.target }
+                       : std::nullopt));
   }
   std::vector<semantic::DeclarationId> library_named_type_marks;
   if (!semantic::analyze_vhdl_names(checked, checked.source_units,
-          diagnostics, available_primaries, bound_labels,
+          diagnostics, available_primaries, instance_bindings,
           &library_named_type_marks)) {
     return std::nullopt;
   }

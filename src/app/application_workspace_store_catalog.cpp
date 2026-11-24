@@ -19,11 +19,14 @@ namespace fsim::app::workspace::detail {
 namespace {
 
 // The `metadata.version` of a catalog with the current table schema.
-// Version 5 records each unit's content digest and lets two objects own
-// copies of one unit; version 4 records the order in which artifacts were analyzed; version 3
+// Version 6 records each artifact's project-binding digest
+// (ArtifactRecord::bindings_digest); a catalog of an older version is
+// refused (compile again), so no artifact lacks one. Version 5 records each
+// unit's content digest and lets two objects own copies of one unit;
+// version 4 records the order in which artifacts were analyzed; version 3
 // named each artifact file after its primary unit beside the catalog;
 // version 2 kept read-only `artifacts/r<hex>` trees.
-constexpr int kCatalogSchemaVersion = 5;
+constexpr int kCatalogSchemaVersion = 6;
 
 class PendingCatalog final {
 public:
@@ -99,7 +102,8 @@ bool read_artifacts(Database& database, LibraryCatalog& catalog,
     // In analysis order: VHDL's most recently analyzed architecture of an
     // entity is the later one (IEEE 1076-2008 7.3.3).
     Statement query { database,
-        "SELECT id, kind, path, fingerprint FROM artifacts ORDER BY analyzed", error };
+        "SELECT id, kind, path, fingerprint, bindings FROM artifacts ORDER BY analyzed",
+        error };
     if (!query)
         return false;
     support::sqlite::Step status;
@@ -108,7 +112,8 @@ bool read_artifacts(Database& database, LibraryCatalog& catalog,
         const auto kind = query.integer(1, error);
         auto path = query.text(2, error);
         auto fingerprint = query.text(3, error);
-        if (!id || !kind || !path || !fingerprint || *kind < 0 || *kind > 2
+        auto bindings = query.text(4, error);
+        if (!id || !kind || !path || !fingerprint || !bindings || *kind < 0 || *kind > 2
             || ++count > kMaximumRecords) {
             if (error.empty())
                 error = "workspace library catalog has invalid or excessive artifacts";
@@ -119,6 +124,7 @@ bool read_artifacts(Database& database, LibraryCatalog& catalog,
         record.kind = static_cast<ArtifactKind>(*kind);
         record.path = support::path_from_utf8(*path);
         record.fingerprint = std::move(*fingerprint);
+        record.bindings_digest = std::move(*bindings);
         if (!managed_artifact_path(record)
             || !safe_descendant(catalog.location.directory, record.path, error)
             || !records.emplace(record.id, catalog.artifacts.size()).second) {
@@ -213,12 +219,16 @@ bool read_dependencies(Database& database, LibraryCatalog& catalog,
 bool insert_record(Database& database, const ArtifactRecord& record,
     const int analyzed, std::string& error)
 {
-    Statement artifact { database, "INSERT INTO artifacts VALUES(?, ?, ?, ?, ?)", error };
+    Statement artifact { database,
+        "INSERT INTO artifacts(id, kind, path, fingerprint, analyzed, bindings) "
+        "VALUES(?, ?, ?, ?, ?, ?)",
+        error };
     if (!artifact || !artifact.bind(1, record.id, error)
         || !artifact.bind(2, static_cast<int>(record.kind), error)
         || !artifact.bind(3, support::path_to_utf8(record.path), error)
         || !artifact.bind(4, record.fingerprint, error)
-        || !artifact.bind(5, analyzed, error) || !artifact.finish(error))
+        || !artifact.bind(5, analyzed, error)
+        || !artifact.bind(6, record.bindings_digest, error) || !artifact.finish(error))
         return false;
     for (const auto& source : record.sources) {
         Statement query { database, "INSERT INTO sources VALUES(?, ?)", error };

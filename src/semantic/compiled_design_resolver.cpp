@@ -2,6 +2,7 @@
 #include "fsim/semantic/vhdl_subtype_marks.hpp"
 #include "fsim/semantic/compiled_design_resolver.hpp"
 #include "fsim/support/stack_growth.hpp"
+#include "fsim/support/symbol.hpp"
 #include "fsim/semantic/systemverilog_type_descriptor.hpp"
 #include "fsim/semantic/vhdl_native_identity.hpp"
 #include "fsim/semantic/vhdl_standard_declaration.hpp"
@@ -46,45 +47,29 @@ namespace {
 
 using support::same_vhdl_identifier;
 
-// BD2 E1 R1b: the package declarations (primary units) of a library by name,
-// in table order: the units whose name equals `name` ignoring ASCII case (hub
-// index, a superset of the identifier compare) filtered by the former
-// predicate (package kind, no primary name, same VHDL identifier, the library
-// by its normalized form).
-std::vector<const vhdl::Unit*> vhdl_package_declarations(
-    const CompiledDesign& design, const std::string_view library,
-    const std::string_view name)
+// The primary package units (table order) a name denotes as name analysis
+// stored it (12.3, 13.1: entity library_unit with the unit's library and
+// simple-name symbols), found by the unit-name index and compared by symbol:
+// the uninstantiated package of a package instantiation's or interface
+// package's template name, or a library-level package instance. Empty for a
+// name that denotes a declaration (`selected`) or no library unit.
+std::vector<const vhdl::Unit*> vhdl_stored_package_units(
+    const CompiledDesign& design, const vhdl::Name& name)
 {
     std::vector<const vhdl::Unit*> packages;
-    const auto units = design.vhdl_units();
-    for (const auto position : design.vhdl_units_named_ignoring_case(name)) {
-        const auto& package = units[position];
-        if (package.kind != vhdl::UnitKind::package
-            || !package.primary_name.empty()
-            || !same_vhdl_identifier(package.name, name)
-            || !same_vhdl_identifier(
-                support::normalized_library(package.library), library)) {
-            continue;
-        }
-        packages.push_back(&package);
+    if (name.selected || name.entity != vhdl::NameEntity::library_unit
+        || !name.entity_library.valid() || !name.entity_unit.valid()) {
+        return packages;
     }
-    if (semantic::detail::verify_lookup_shadow()) {
-        // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
-        std::vector<const vhdl::Unit*> old_packages;
-        for (const auto& package : design.vhdl_units()) {
-            if (package.kind != vhdl::UnitKind::package
-                || !package.primary_name.empty()
-                || !same_vhdl_identifier(package.name, name)
-                || !same_vhdl_identifier(
-                    support::normalized_library(package.library), library)) {
-                continue;
-            }
-            old_packages.push_back(&package);
-        }
-        if (old_packages != packages) {
-            semantic::detail::lookup_shadow_mismatch(
-                "compiled_design_resolver.cpp:vhdl_package_declarations: "
-                "package declarations of the name");
+    const auto units = design.vhdl_units();
+    for (const auto position : design.vhdl_units_named_ignoring_case(
+             support::SymbolTable::global().text(name.entity_unit))) {
+        const auto& unit = units[position];
+        if (unit.kind == vhdl::UnitKind::package
+            && unit.primary_name.empty()
+            && support::vhdl_symbol(unit.library) == name.entity_library
+            && support::vhdl_symbol(unit.name) == name.entity_unit) {
+            packages.push_back(&unit);
         }
     }
     return packages;
@@ -1318,34 +1303,16 @@ std::optional<ScopeId> vhdl_protected_declaration_scope(
     if (!owner) {
         return std::nullopt;
     }
-    // BD2 E1 R1: the protected body of the declaration is a type of the
-    // same name (first in HIR order): by the types-by-name index.
+    // The protected body of the declaration: the type definition it
+    // declares of form protected_body (first in HIR order), by the
+    // declaration's index.
     const auto& types = design.vhdl_hir.types();
     const vhdl::TypeDefinition* body = nullptr;
-    for (const auto position :
-        design.vhdl_type_positions_named(record->name)
-            .value_or(std::span<const std::uint32_t> { })) {
+    for (const auto position : design.vhdl_types_declared_by(*owner)) {
         if (position < types.size()
-            && types[position].form == vhdl::TypeForm::protected_body
-            && types[position].declaration == *owner) {
+            && types[position].form == vhdl::TypeForm::protected_body) {
             body = &types[position];
             break;
-        }
-    }
-    if (semantic::detail::verify_lookup_shadow()) {
-        // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
-        const auto old_body = std::ranges::find_if(types,
-            [&](const vhdl::TypeDefinition& candidate) {
-                return candidate.form == vhdl::TypeForm::protected_body
-                    && candidate.declaration == *owner;
-            });
-        const vhdl::TypeDefinition* old_pointer
-            = old_body != types.end() ? &*old_body : nullptr;
-        if (old_pointer != body) {
-            semantic::detail::lookup_shadow_mismatch(
-                "compiled_design_resolver.cpp:"
-                "vhdl_protected_declaration_scope: protected body of the "
-                "declaration");
         }
     }
     const auto declared = body != nullptr
@@ -1673,83 +1640,6 @@ std::string_view effective_vhdl_library(const std::string_view requested,
         : normalized_library(requested);
 }
 
-// The library named by a context reference `[library.]context`, relative
-// to the referencing unit's library (IEEE 1076-2019 13.4).
-std::string_view context_reference_library(
-    const VhdlNameParts& parts, const std::string_view owner_library)
-{
-    return parts.size() >= 2U
-        ? effective_vhdl_library(parts[parts.size() - 2U], owner_library)
-        : normalized_library(owner_library);
-}
-
-bool is_named_vhdl_context(const vhdl::Unit& candidate,
-    const std::string_view library, const std::string_view name)
-{
-    return candidate.kind == vhdl::UnitKind::context
-        && same_vhdl_identifier(normalized_library(candidate.library), library)
-        && vhdl::unit_name_matches(candidate, name);
-}
-
-// BD2 E1 R1b: the units (table order) whose name the spelling can denote: the
-// hub's ignoring-case name positions, queried with the decoded name of an
-// extended spelling, a superset of unit_name_matches.
-std::vector<const vhdl::Unit*> vhdl_units_for_spelling(
-    const CompiledDesign& design, const std::string_view spelling)
-{
-    std::vector<const vhdl::Unit*> candidates;
-    const auto units = design.vhdl_units();
-    const auto decoded = support::is_extended_vhdl_identifier(spelling)
-        ? support::decode_vhdl_identifier(spelling)
-        : std::string { spelling };
-    for (const auto position : design.vhdl_units_named_ignoring_case(decoded)) {
-        candidates.push_back(&units[position]);
-    }
-    return candidates;
-}
-
-// Calls `visitor(context)` for each context declaration a context reference
-// names; stops and returns true when the visitor does.
-template <typename Visitor>
-bool visit_referenced_vhdl_contexts(const CompiledDesign& design,
-    const VhdlNameParts& parts, const std::string_view owner_library,
-    Visitor&& visitor)
-{
-    if (parts.empty()) {
-        return false;
-    }
-    const auto library = context_reference_library(parts, owner_library);
-    if (semantic::detail::verify_lookup_shadow()) {
-        // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
-        std::vector<const vhdl::Unit*> new_contexts;
-        for (const auto* context
-            : vhdl_units_for_spelling(design, parts.back())) {
-            if (is_named_vhdl_context(*context, library, parts.back())) {
-                new_contexts.push_back(context);
-            }
-        }
-        std::vector<const vhdl::Unit*> old_contexts;
-        for (const auto& context : design.vhdl_units()) {
-            if (is_named_vhdl_context(context, library, parts.back())) {
-                old_contexts.push_back(&context);
-            }
-        }
-        if (new_contexts != old_contexts) {
-            semantic::detail::lookup_shadow_mismatch(
-                "compiled_design_resolver.cpp:visit_referenced_vhdl_contexts: "
-                "context units of the name");
-        }
-    }
-    // BD2 E1 R1b: the units of the name (hub index) and the former predicate.
-    for (const auto* context : vhdl_units_for_spelling(design, parts.back())) {
-        if (is_named_vhdl_context(*context, library, parts.back())
-            && visitor(*context)) {
-            return true;
-        }
-    }
-    return false;
-}
-
 // Whether a STANDARD row (16.3) is a discrete type or subtype: one of its
 // enumeration types, INTEGER, NATURAL or POSITIVE (5.2.2, 5.2.3).
 bool standard_discrete_row(const support::StandardDeclaration row) noexcept
@@ -2034,18 +1924,9 @@ CompiledDesignResolver::actual_declaration(
                     }
                     // `f => r.e` associates an element of `r`, not `r`
                     // (IEEE 1076-2008 8.3): the formal does not alias the
-                    // root object the name retains.
-                    const std::string_view spelling
-                        = view->vhdl->referenced_name->canonical;
-                    const auto separator = spelling.find_last_of('.');
-                    const auto root = next
-                        ? find_declaration(*design_, effective_, *next)
-                        : std::nullopt;
-                    if (separator != std::string_view::npos && root
-                        && root->vhdl != nullptr
-                        && !support::same_vhdl_identifier(
-                            spelling.substr(separator + 1U),
-                            root->vhdl->name)) {
+                    // root object the name retains (name analysis stored
+                    // the object prefix's part count).
+                    if (view->vhdl->referenced_name->selected_parts != 0U) {
                         next.reset();
                     }
                 }
@@ -2053,11 +1934,9 @@ CompiledDesignResolver::actual_declaration(
             break;
         }
         if (!next && effective_ != nullptr) {
-            const auto& actuals
-                = effective_->specialization().actual_identities;
-            const auto actual = std::ranges::find(actuals, current,
-                &SpecializedHirActualIdentity::declaration);
-            if (actual != actuals.end()) {
+            if (const auto* const actual
+                = effective_->specialization().actual_identities.find(
+                    current)) {
                 next = actual->actual_declaration;
                 // A materialized type actual is terminal: its expression
                 // was written in the instantiating parent's scope and names
@@ -3815,12 +3694,9 @@ CompiledDesignResolver::systemverilog_type(const sv::TypeReference& input,
         if (effective_ == nullptr) {
             return std::nullopt;
         }
-        const auto& actuals
-            = effective_->specialization().actual_identities;
-        const auto actual = std::ranges::find(
-            actuals, formal,
-            &SpecializedHirActualIdentity::declaration);
-        if (actual == actuals.end()) {
+        const auto* const actual
+            = effective_->specialization().actual_identities.find(formal);
+        if (actual == nullptr) {
             return std::nullopt;
         }
         if (actual->actual_declaration) {
@@ -5043,10 +4919,9 @@ CompiledDesignResolver::compute_effective_vhdl_subtype(
         if (effective_ == nullptr) {
             return std::nullopt;
         }
-        const auto& actuals = effective_->specialization().actual_identities;
-        const auto actual = std::ranges::find(
-            actuals, current, &SpecializedHirActualIdentity::declaration);
-        if (actual == actuals.end()) {
+        const auto* const actual
+            = effective_->specialization().actual_identities.find(current);
+        if (actual == nullptr) {
             return std::nullopt;
         }
         if (!prefer_actual_subtype && actual->vhdl_type) {
@@ -6511,12 +6386,9 @@ CompiledDesignResolver::compute_effective_vhdl_subtype(
                     }
                 }
                 if (effective_ != nullptr) {
-                    const auto& actuals
-                        = effective_->specialization().actual_identities;
-                    const auto actual = std::ranges::find(
-                        actuals, formal,
-                        &SpecializedHirActualIdentity::declaration);
-                    if (actual != actuals.end()) {
+                    if (const auto* const actual
+                        = effective_->specialization().actual_identities.find(
+                            formal)) {
                         return EnumerationActualBinding {
                             true, actual->actual_expression,
                             actual->actual_declaration };
@@ -7803,22 +7675,12 @@ const vhdl::Unit* CompiledDesignResolver::vhdl_library_package_actual(
         return nullptr;
     }
     const auto& source = *expression->vhdl;
-    const auto parts = vhdl_name_parts(source.referenced_name
-            ? source.referenced_name->text()
-            : std::string_view { source.text });
-    if (parts.size() != 2U) {
+    if (!source.referenced_name) {
         return nullptr;
     }
-    const auto lookup_units = vhdl_lookup_units(
-        *design_, selected_unit_, source.scope);
-    if (lookup_units.empty()) {
-        return nullptr;
-    }
-    const auto library = effective_vhdl_library(
-        parts.front(), lookup_units.front()->library);
-    // BD2 E1 R1b: the first package declaration of the name (table order).
+    // The first package unit the stored name denotes (table order).
     for (const auto* package_pointer
-        : vhdl_package_declarations(*design_, library, parts.back())) {
+        : vhdl_stored_package_units(*design_, *source.referenced_name)) {
         const auto& package = *package_pointer;
         // A generic package is a template, not an instance.
         const bool generic = std::ranges::any_of(package.declarations,
@@ -7831,6 +7693,38 @@ const vhdl::Unit* CompiledDesignResolver::vhdl_library_package_actual(
         return generic ? nullptr : &package;
     }
     return nullptr;
+}
+
+bool CompiledDesignResolver::vhdl_names_generic_package_template(
+    const vhdl::Name& name) const
+{
+    if (design_ == nullptr) {
+        return false;
+    }
+    const auto generic_formal = [&](const DeclarationId id) {
+        const auto declaration = find_declaration(*design_, effective_, id);
+        return declaration && declaration->vhdl != nullptr
+            && vhdl::is_generic_formal(declaration->vhdl->form);
+    };
+    if (name.selected) {
+        // A package declaration that is a declarative item (4.7) with a
+        // generic clause (its formals are declared in its nested scope).
+        const auto declaration
+            = find_declaration(*design_, effective_, *name.selected);
+        if (!declaration || declaration->vhdl == nullptr
+            || declaration->vhdl->form
+                != vhdl::DeclarationForm::package_declaration
+            || !declaration->vhdl->nested_scope) {
+            return false;
+        }
+        const auto members
+            = design_->vhdl_declarations_in_scope(*declaration->vhdl->nested_scope);
+        return members && std::ranges::any_of(*members, generic_formal);
+    }
+    return std::ranges::any_of(vhdl_stored_package_units(*design_, name),
+        [&](const vhdl::Unit* const package) {
+            return std::ranges::any_of(package->declarations, generic_formal);
+        });
 }
 
 CompiledVhdlPackageResolution
@@ -7872,221 +7766,91 @@ CompiledDesignResolver::resolve_vhdl_package_members(
     return { status_for(members.size()), std::move(members) };
 }
 
-bool CompiledDesignResolver::vhdl_package_member_visible(
-    const vhdl::Unit& lookup_unit, const vhdl::Unit& package,
-    const std::string_view member) const
-{
-    if (design_ == nullptr
-        || package.kind != vhdl::UnitKind::package
-        || !package.primary_name.empty()) {
-        return false;
-    }
-    // IEEE 1076-2019 13.2 gives every design unit an implicit context
-    // clause naming STD.STANDARD. Keep this package visibility independent
-    // of explicit use clauses; lexical declarations still rank ahead of it.
-    if (same_vhdl_identifier(
-            normalized_library(package.library), "std")
-        && same_vhdl_identifier(package.name, "standard")) {
-        return true;
-    }
-    if (lookup_unit.kind == vhdl::UnitKind::package
-        && !lookup_unit.primary_name.empty()
-        && same_vhdl_identifier(
-            normalized_library(lookup_unit.library),
-            normalized_library(package.library))
-        && same_vhdl_identifier(lookup_unit.name, package.name)) {
-        return true;
-    }
-    std::unordered_set<std::uint32_t> active_contexts;
-    const auto visit = [&](const auto& self,
-                           const vhdl::Unit& owner) -> bool {
-        if (!active_contexts.insert(owner.id.value()).second) {
-            return false;
-        }
-        for (const auto& item : owner.context) {
-            for (const auto& selected : item.selected_names) {
-                const auto parts = vhdl_name_parts(vhdl_spelling(selected));
-                if (item.kind == vhdl::ContextKind::use_clause) {
-                    if (parts.size() != 2U && parts.size() != 3U) {
-                        continue;
-                    }
-                    const auto package_index = parts.size() - 2U;
-                    const auto library = parts.size() == 3U
-                        ? effective_vhdl_library(
-                              parts.front(), owner.library)
-                        : normalized_library(owner.library);
-                    if (same_vhdl_identifier(
-                            library, normalized_library(package.library))
-                        && same_vhdl_identifier(
-                            parts[package_index], package.name)
-                        && (same_vhdl_identifier(parts.back(), "all")
-                            || same_vhdl_identifier(
-                                parts.back(), member))) {
-                        active_contexts.erase(owner.id.value());
-                        return true;
-                    }
-                    continue;
-                }
-                if (item.kind == vhdl::ContextKind::context_reference
-                    && visit_referenced_vhdl_contexts(*design_, parts,
-                        owner.library, [&](const vhdl::Unit& context) {
-                            return self(self, context);
-                        })) {
-                    active_contexts.erase(owner.id.value());
-                    return true;
-                }
-            }
-        }
-        active_contexts.erase(owner.id.value());
-        return false;
-    };
-    if (visit(visit, lookup_unit)) {
-        return true;
-    }
-    const auto entity = primary_vhdl_unit(*design_, lookup_unit);
-    return entity && visit(visit, **entity);
-}
-
-std::vector<UnitId> CompiledDesignResolver::vhdl_use_clause_package_units(
+CompiledVhdlUseClauseTargets CompiledDesignResolver::vhdl_use_clause_targets(
     const vhdl::Unit& lookup_unit) const
 {
-    std::vector<std::uint32_t> positions;
+    CompiledVhdlUseClauseTargets result;
     if (design_ == nullptr) {
-        return { };
+        return result;
     }
+    const auto& symbols = support::SymbolTable::global();
     const auto units = design_->vhdl_units();
-    // Units whose name the written package name can equal under
-    // same_vhdl_identifier (the hub's folded key, queried with the written
-    // and the decoded spelling), with the predicate's own name/library test.
-    const auto add_named = [&](const std::string_view library,
-                               const std::string_view name) {
-        const auto add = [&](const std::string_view key) {
-            for (const auto position : design_->vhdl_units_named_ignoring_case(key)) {
-                const auto& unit = units[position];
-                if (same_vhdl_identifier(library, normalized_library(unit.library))
-                    && same_vhdl_identifier(name, unit.name)) {
-                    positions.push_back(position);
-                }
+    // The units of `kind` a name analysis stored as a library unit (13.1:
+    // its logical library and simple name, interned): found by the unit
+    // name index and compared by symbol. Every edition's unit of that
+    // library and name is one (the stored symbols carry no edition).
+    const auto for_each_stored_unit = [&](const vhdl::Name& name,
+                                          const vhdl::UnitKind kind,
+                                          const auto& visitor) {
+        if (name.entity != vhdl::NameEntity::library_unit
+            || !name.entity_library.valid() || !name.entity_unit.valid()) {
+            return;
+        }
+        for (const auto position :
+            design_->vhdl_units_named_ignoring_case(symbols.text(name.entity_unit))) {
+            const auto& unit = units[position];
+            if (unit.kind == kind && unit.primary_name.empty()
+                && support::vhdl_symbol(unit.library) == name.entity_library
+                && support::vhdl_symbol(unit.name) == name.entity_unit) {
+                visitor(unit);
             }
-        };
-        add(name);
-        if (support::is_extended_vhdl_identifier(name)) {
-            add(support::decode_vhdl_identifier(name));
         }
     };
-    add_named("std", "standard");
-    if (lookup_unit.kind == vhdl::UnitKind::package
-        && !lookup_unit.primary_name.empty()) {
-        add_named(normalized_library(lookup_unit.library), lookup_unit.name);
-    }
-    std::unordered_set<std::uint32_t> active_contexts;
+    std::unordered_set<std::uint32_t> visited;
+    std::unordered_set<std::uint32_t> packages;
+    std::unordered_set<std::uint32_t> declarations;
+    const auto add_declaration = [&](const DeclarationId id) {
+        if (declarations.insert(id.value()).second) {
+            result.declarations.push_back(id);
+        }
+    };
+    // Each unit is visited once: a context that references itself, directly
+    // or through others, adds nothing more (13.4).
     const auto visit = [&](const auto& self, const vhdl::Unit& owner) -> void {
-        if (!active_contexts.insert(owner.id.value()).second) {
+        if (!visited.insert(owner.id.value()).second) {
             return;
         }
         for (const auto& item : owner.context) {
-            for (const auto& selected : item.selected_names) {
-                const auto parts = vhdl_name_parts(vhdl_spelling(selected));
-                if (item.kind == vhdl::ContextKind::use_clause) {
-                    if (parts.size() != 2U && parts.size() != 3U) {
-                        continue;
+            if (item.kind == vhdl::ContextKind::library_clause) {
+                continue;
+            }
+            for (const auto& name : item.selected_names) {
+                if (item.kind == vhdl::ContextKind::context_reference) {
+                    // `context L.C;` stands for the items of C (13.4).
+                    if (name.selected_parts == 0U) {
+                        for_each_stored_unit(name, vhdl::UnitKind::context,
+                            [&](const vhdl::Unit& context) { self(self, context); });
                     }
-                    const auto package_index = parts.size() - 2U;
-                    const std::string library { parts.size() == 3U
-                            ? effective_vhdl_library(parts.front(), owner.library)
-                            : normalized_library(owner.library) };
-                    add_named(library, parts[package_index]);
                     continue;
                 }
-                if (item.kind == vhdl::ContextKind::context_reference) {
-                    // Every referenced context (the predicate stops at the
-                    // first that answers; the superset needs them all).
-                    (void)visit_referenced_vhdl_contexts(*design_, parts,
-                        owner.library, [&](const vhdl::Unit& context) {
-                            self(self, context);
-                            return false;
+                if (name.selected_parts != 0U) {
+                    // `L.P.all`: the stored prefix (selected_parts parts).
+                    for_each_stored_unit(name, vhdl::UnitKind::package,
+                        [&](const vhdl::Unit& package) {
+                            if (packages.insert(package.id.value()).second) {
+                                result.packages.push_back(package.id);
+                            }
                         });
+                    continue;
+                }
+                // `L.P.X`: the declarations X denotes; `use L.P;` names the
+                // unit itself (an entity, no declaration of it).
+                if (name.analyzed) {
+                    if (name.selected) {
+                        add_declaration(*name.selected);
+                    }
+                    for (const auto id : name.overloads) {
+                        add_declaration(id);
+                    }
                 }
             }
         }
-        active_contexts.erase(owner.id.value());
     };
     visit(visit, lookup_unit);
-    if (const auto entity = primary_vhdl_unit(*design_, lookup_unit)) {
-        visit(visit, **entity);
-    }
-    std::ranges::sort(positions);
-    const auto [first, last] = std::ranges::unique(positions);
-    positions.erase(first, last);
-    std::vector<UnitId> result;
-    result.reserve(positions.size());
-    for (const auto position : positions) {
-        result.push_back(units[position].id);
+    if (const auto primary = primary_vhdl_unit(*design_, lookup_unit)) {
+        visit(visit, **primary);
     }
     return result;
-}
-
-bool CompiledDesignResolver::vhdl_library_name_visible(
-    const std::string_view name, const ScopeId use_scope) const
-{
-    if (design_ == nullptr || name.empty()) {
-        return false;
-    }
-    const auto lookup_units = vhdl_lookup_units(
-        *design_, selected_unit_, use_scope);
-    if (lookup_units.empty()) {
-        return false;
-    }
-    const auto implicit = [&](const vhdl::Unit& unit) {
-        return same_vhdl_identifier(name, "std")
-            || same_vhdl_identifier(name, "work")
-            || std::ranges::any_of(
-                unit.predefined_environment.implicit_libraries,
-                [&](const std::string_view candidate) {
-                    return same_vhdl_identifier(candidate, name);
-                });
-    };
-    if (std::ranges::any_of(lookup_units,
-            [&](const vhdl::Unit* unit) {
-                return unit != nullptr && implicit(*unit);
-            })) {
-        return true;
-    }
-
-    std::unordered_set<std::uint32_t> active_contexts;
-    const auto visible_from = [&](const auto& self,
-                                  const vhdl::Unit& context_owner) -> bool {
-        if (!active_contexts.insert(context_owner.id.value()).second) {
-            return false;
-        }
-        for (const auto& item : context_owner.context) {
-            for (const auto& selected : item.selected_names) {
-                const auto parts = vhdl_name_parts(vhdl_spelling(selected));
-                if (item.kind == vhdl::ContextKind::library_clause) {
-                    if (parts.size() == 1U
-                        && same_vhdl_identifier(parts.front(), name)) {
-                        active_contexts.erase(context_owner.id.value());
-                        return true;
-                    }
-                    continue;
-                }
-                if (item.kind == vhdl::ContextKind::context_reference
-                    && visit_referenced_vhdl_contexts(*design_, parts,
-                        context_owner.library, [&](const vhdl::Unit& context) {
-                            return self(self, context);
-                        })) {
-                    active_contexts.erase(context_owner.id.value());
-                    return true;
-                }
-            }
-        }
-        active_contexts.erase(context_owner.id.value());
-        return false;
-    };
-    return std::ranges::any_of(lookup_units,
-        [&](const vhdl::Unit* unit) {
-            return unit != nullptr && visible_from(visible_from, *unit);
-        });
 }
 
 CompiledVhdlProvidedType CompiledDesignResolver::vhdl_provided_type_of(
@@ -8473,10 +8237,9 @@ CompiledDesignResolver::vhdl_generic_type_actual_operations(
             }
         }
         if (effective_ != nullptr) {
-            const auto& actuals = effective_->specialization().actual_identities;
-            const auto actual = std::ranges::find(
-                actuals, formal, &SpecializedHirActualIdentity::declaration);
-            if (actual != actuals.end()) {
+            if (const auto* const actual
+                = effective_->specialization().actual_identities.find(
+                    formal)) {
                 return Actual { actual->vhdl_type ? &*actual->vhdl_type
                                                   : nullptr,
                     actual->actual_declaration };
@@ -8716,12 +8479,9 @@ CompiledDesignResolver::resolve_vhdl_callable(
         if (effective_ == nullptr) {
             return std::nullopt;
         }
-        const auto& actuals
-            = effective_->specialization().actual_identities;
-        const auto actual = std::ranges::find(
-            actuals, formal,
-            &SpecializedHirActualIdentity::declaration);
-        if (actual == actuals.end()) {
+        const auto* const actual
+            = effective_->specialization().actual_identities.find(formal);
+        if (actual == nullptr) {
             return std::nullopt;
         }
         retain_specialization_bindings();
@@ -9242,14 +9002,18 @@ bool CompiledDesignResolver::vhdl_package_templates_match(
         || !right || right->vhdl == nullptr || !right->vhdl->package) {
         return false;
     }
+    // 6.5.5, 6.5.7.2: one uninstantiated package, as name analysis stored
+    // each template name: the same declaration, or the same library unit.
     const auto& left_name = left->vhdl->package->template_name;
     const auto& right_name = right->vhdl->package->template_name;
-    if (left_name.selected && right_name.selected) {
-        return *left_name.selected == *right_name.selected;
+    if (left_name.selected || right_name.selected) {
+        return left_name.selected == right_name.selected;
     }
-    return same_vhdl_identifier(
-        simple_vhdl_name(vhdl_spelling(left_name)),
-        simple_vhdl_name(vhdl_spelling(right_name)));
+    return left_name.entity == vhdl::NameEntity::library_unit
+        && right_name.entity == vhdl::NameEntity::library_unit
+        && left_name.entity_library.valid() && left_name.entity_unit.valid()
+        && left_name.entity_library == right_name.entity_library
+        && left_name.entity_unit == right_name.entity_unit;
 }
 
 bool CompiledDesignResolver::vhdl_package_generic_maps_match(
@@ -9268,28 +9032,14 @@ bool CompiledDesignResolver::vhdl_package_generic_maps_match(
         return true;
     }
 
-    auto owner_library = std::string_view { "work" };
-    if (const auto* scope = find_scope(*design_, left->vhdl->scope)) {
-        if (const auto unit = design_->find_unit(scope->unit);
-            unit && unit->vhdl != nullptr) {
-            owner_library = normalized_library(unit->vhdl->library);
-        }
-    }
-    auto template_name = vhdl_spelling(expected_profile.template_name);
-    auto template_library = owner_library;
-    if (const auto separator = template_name.rfind('.');
-        separator != std::string_view::npos) {
-        template_library = effective_vhdl_library(
-            template_name.substr(0U, separator), owner_library);
-        template_name.remove_prefix(separator + 1U);
-    }
-    // BD2 E1 R1b: exactly one package declaration of that library and name.
+    // The template's generic formals: the stored template unit (both
+    // templates are the one unit, checked above).
     const auto templates
-        = vhdl_package_declarations(*design_, template_library, template_name);
+        = vhdl_stored_package_units(*design_, expected_profile.template_name);
     if (templates.size() != 1U) {
         return false;
     }
-    const auto* template_unit = templates.front();
+    const auto* const template_unit = templates.front();
     std::vector<DeclarationId> formals;
     for (const auto id : template_unit->declarations) {
         const auto declaration = find_declaration(
@@ -9362,12 +9112,9 @@ bool CompiledDesignResolver::vhdl_package_generic_maps_match(
             break;
         }
         if (effective_ != nullptr) {
-            const auto& actuals
-                = effective_->specialization().actual_identities;
-            const auto specialization_actual = std::ranges::find(
-                actuals, *binding.actual_declaration,
-                &SpecializedHirActualIdentity::declaration);
-            if (specialization_actual != actuals.end()) {
+            if (const auto* const specialization_actual
+                = effective_->specialization().actual_identities.find(
+                    *binding.actual_declaration)) {
                 if (specialization_actual->vhdl_type) {
                     return specialization_actual->vhdl_type;
                 }

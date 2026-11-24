@@ -3,6 +3,7 @@
 
 #include "fsim/support/native_filesystem.hpp"
 #include "fsim/support/path.hpp"
+#include "fsim/support/payload_checksum.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -302,6 +303,8 @@ bool valid_record(const ArtifactRecord& record, std::string& error)
 {
     if (!managed_artifact_path(record) || record.fingerprint.empty()
         || record.fingerprint.size() > kMaximumTextBytes
+        || (!record.bindings_digest.empty()
+            && !support::payload_checksum_spelling(record.bindings_digest))
         || record.sources.size() > kMaximumRecords
         || record.units.size() > kMaximumRecords
         || record.dependencies.size() > kMaximumRecords) {

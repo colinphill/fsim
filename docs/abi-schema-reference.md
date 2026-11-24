@@ -15,7 +15,7 @@ fsim v3 distinguishes public native ABIs from persisted development artifacts:
   and append-only. A consumer validates the required prefix before using it.
 - Portable and native artifact readers are exact-current readers. They do not
   migrate, downgrade, infer omitted legacy fields, or dual-write old formats.
-  The workspace library catalog accepts only SQLite schema 4.
+  The workspace library catalog accepts only SQLite schema 6.
 - Portable payloads are independent of the producer host when all declared
   language, standard, compatibility, schema, and content identities match.
 - Native payloads and caches require the exact producer identity. They are
@@ -156,7 +156,7 @@ type information.
 | `.fsimobj` | one SQLite container (kind `fsim-object`) holding format 10, portable schema 16, compiled-HIR bundle 14 | canonical metadata, v3 code-coverage identity, compiled semantic/SV/VHDL HIR, and source paths (relative to the source root: the compiling workspace, or the base directory outside one; absolute only for a Windows source on another drive or share) with content digests and coverage facts, never source text |
 | `.fsimdesign` | one SQLite container (kind `fsim-design`) holding format 18, runtime ABI 1 | roots/bindings/provenance, v3 code-coverage identity, the configuration settings it was elaborated with (key, value, origin), one checksummed hierarchy-path table shared by runtime and DesignIR, and checksummed runtime, semantic, DesignIR, HIR, coverage, UVM, class-specialization, SDF, trace, SystemC, and SCV state. Each payload checksum is `xxh64:` and sixteen lowercase hex digits (XXH64, seed 0; the integrity check simulate repeats at load) or lowercase SHA-256 hex |
 | `.fsimlib` | one SQLite container (kind `fsim-library`) holding canonical TOML format 9, portable schema 16, compiled-HIR bundle 14 | logical-library metadata (format 9 adds `uvm_release`, the precompiled UVM library release the units were compiled against), compiled semantic/SV/VHDL HIR, source paths with content digests and coverage facts (never source text), and optional exact native accelerators |
-| Workspace library catalog | SQLite schema 4 | artifact and dependency indexes with VHDL identifier-form columns; artifacts in analysis order (a recompiled artifact is the most recently analyzed), which selects an entity's latest architecture across files |
+| Workspace library catalog | SQLite schema 6 | artifact and dependency indexes with VHDL identifier-form columns; artifacts in analysis order (a recompiled artifact is the most recently analyzed), which selects an entity's latest architecture across files; each unit's content digest (schema 5); each artifact's project-binding digest (schema 6): `xxh64:` and sixteen lowercase hex digits of the `fsim::bind` bindings the compile gave name analysis (each binding's instance path, target and resolver, length-prefixed, sorted by those fields), recorded when the artifact's units hold a VHDL direct entity instantiation and empty otherwise; elaborate refuses an artifact whose digest is not that of its own bindings (`FSIM-WS-004`). A catalog of an older schema is refused (compile again), so no artifact lacks the digest |
 | `.fsimscobj` | one SQLite container (kind `fsim-systemc-object`) holding format 2, runtime ABI 1, SystemC ABI 4 | one C++20 translation unit, dependency identity, and native object |
 | `.fsimscplugin` | one SQLite container (kind `fsim-systemc-plugin`) holding format 2, runtime ABI 1, SystemC ABI 4 | ordered object identities, link settings, sorted factory schema, and native shared library |
 | Object caches | one SQLite database per cache (`static-kernel.sqlite3`, `compiled-hir.sqlite3` in the cache directory), application id `FSIM`, cache schema 1: one row per entry with its key, `xxh64:<16 hex>` payload checksum, size, last use and payload; a database of another cache schema is rebuilt; LLVM key schema `fsim-llvm-native-object-v169`; ordinary payload compiled-HIR bundle 4 | native-object and compiled-HIR caches; canonical schema-bearing lowercase SHA-256 key; 256 MiB payload ceiling; every load verifies the checksum and a corrupt entry is a miss |
@@ -268,7 +268,12 @@ selection of the call's name; a row past the table is rejected when read
 back), and types `'REFLECT` as the subtype or value mirror it yields with
 `Expression::predefined_attribute` stored, so reflection is lowered by
 these stored results and never by the method's or a type's spelling (IEEE
-1076-2019 16.2.2, 16.12). Schema 30 also adds
+1076-2019 16.2.2, 16.12). Schema 30 also adds `Statement::loop_range_type`,
+the type mark of a for loop's discrete range written as a subtype
+indication `T range L to R`, a name expression typing reads as the type
+mark: the loop parameter's type is its base type and both bounds are typed
+in it, where earlier the parser dropped the mark and the parameter took the
+bounds' type (IEEE 1076-2019 5.3.2.2, 10.10). Schema 30 also adds
 `AggregateAssociation::record_element`: in the group of the individual
 associations `f.e => a` of a block's record port, the position among the
 formal's record type's elements of the element each choice selects,
@@ -277,12 +282,44 @@ which the elaborator's view routes index by; it is rejected on any other
 expression when read back. Analysis also stores the selection of a block
 header's named formals, so elaboration associates a block's ports by the
 selected declaration and an actual by the declaration its name denotes
-(IEEE 1076-2019 6.5.7.1, 8.3, 11.2). An interface package of a block
+(IEEE 1076-2019 6.5.7.1, 8.3, 11.2). A direct entity instantiation whose label the
+project bindings retarget (`fsim::bind add INSTANCE -target ...`) keeps its
+entity aspect unresolved; when every binding of the label names one VHDL
+entity, analysis stores the instance's formals as that entity's and the
+`AssociationKind::implied` actual of each box-default formal generic
+subprogram decided at the instantiation (IEEE 1076-2019 6.5.6.2, 11.7.1),
+with no new field (compiled-HIR cache producer revision 30). An interface package of a block
 header's generic clause has a formal copy, as an entity's or a
 component's has (its declaration's nested scope; IEEE 1076-2019 6.5.5,
 11.2): a name `p.m` written in the block denotes the formal copy's member,
 which the block's specialization maps to the actual instance's copy by
-the copy index (4.9), with no new field. VHDL HIR schema 29
+the copy index (4.9), with no new field. In schema 30, analysis stores the
+denotation of every use clause and context reference name of
+`Unit::context` (IEEE 1076-2019 12.4, 13.4): a clause naming a library unit
+(`use L.P;`, `context L.C;`) records it as `Name::entity` library unit, a
+clause `L.P.X` the declarations X denotes, and a clause `L.P.all` the
+denotation of its prefix `L.P` (a library unit, STD.STANDARD, a served
+package or a package instance declaration) with the prefix's part count in
+`Name::selected_parts`; the elaborator reads the packages and declarations a
+unit's use clauses make potentially visible from these records, through the
+contexts its context references name, and never from a clause's spelling.
+Schema 30 adds the anchored slots `context_name_selected` and
+`context_name_overload` (a context item name's selection and overloads in
+another unit; item 0, part `context_part(item, name[, overload])`) and
+`instance_target_selected` and `instance_target_overload` (the component
+declaration of a package an instantiation's component name selects; IEEE
+1076-2019 11.7.1), so these results survive object projection and the
+elaborator binds a component instance to the stored component declaration.
+A context item's name whose `selected_parts` is not below its part count, a
+library clause's or context reference's name with a nonzero one, and a
+context slot with a nonzero item (or a selection slot with an overload
+position) are rejected when read back. In schema 30, compile-time typing
+also types a name that denotes a formal generic type or an index, element
+or designated part of one as a type mark of that interface type (IEEE
+1076-2019 6.5.3, 5.8), with no new field: a predefined attribute whose
+prefix is such a name (`T'POS(T'HIGH)`, 16.2.2) stores its
+`Expression::predefined_attribute`, interpretation and type, which a
+generic-mapped package copy keeps for the actual (4.9). VHDL HIR schema 29
 adds `Unit::package_instance_template`, the template a design-unit package
 instantiation copied (gate BD2 E2: the native intrinsic stamp of instances of
 the precompiled IEEE generic packages, IEEE 1076-2019 4.9). VHDL HIR schema 28

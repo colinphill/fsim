@@ -194,7 +194,10 @@ public:
         std::ranges::stable_sort(loops, { }, &std::pair<std::size_t, const vhdl::Statement*>::first);
         for (const auto& [depth, statement] : loops) {
             (void)depth;
-            const auto type = select_bounds(*statement->loop_initial, statement->loop_limit);
+            const auto type = statement->loop_range_type
+                ? select_marked_bounds(*statement->loop_range_type,
+                      *statement->loop_initial, statement->loop_limit)
+                : select_bounds(*statement->loop_initial, statement->loop_limit);
             if (!type) {
                 continue;
             }
@@ -1784,6 +1787,12 @@ private:
         switch (found.form) {
         case Form::type:
         case Form::subtype:
+        // An interface type (6.5.3) and an index, element or designated
+        // part of one (5.8.8-5.8.10) are type marks too: the type of their
+        // own the template is typed against (5.8), which a 4.9 copy or a
+        // specialization keeps for the actual (T'POS(T'HIGH), 16.2.2).
+        case Form::generic_type:
+        case Form::interface_type_part:
             meaning.type = types_.of_type_declaration(found);
             meaning.kind = Interpretation::type_mark;
             meaning.type_mark = true;
@@ -2650,6 +2659,9 @@ private:
             meaning.kind = Interpretation::index;
             meaning.declaration = profile.declaration;
             meaning.standard = profile.standard;
+            // A parameterless STD.REFLECTION method (2019 16.12) has no
+            // declaration: the call node stores its method row (store()).
+            meaning.served_method = profile.served_method;
             bool ok = true;
             for (std::size_t dimension { }; dimension < e.operands.size(); ++dimension) {
                 const auto want = index_of(profile.result, dimension);
@@ -2897,6 +2909,12 @@ private:
     {
         if (mark.standard != support::StandardDeclaration::none) {
             return types_.of_standard(mark.standard);
+        }
+        // A type of the compiler-served STD.REFLECTION (2019 16.12), which
+        // has no declaration: the type its stored member is.
+        if (const auto served = served_mark(mark);
+            served != support::VhdlReflectionMember::none) {
+            return Types::served(served);
         }
         if (mark.selected) {
             if (const auto* found = declaration(*mark.selected)) {
@@ -3759,6 +3777,30 @@ private:
             return standard_type(support::StandardDeclaration::integer);
         }
         return { };
+    }
+
+    /// The type of a discrete range written as a subtype indication
+    /// `T range L to R` (5.3.2.2, 10.10): the base type of the type mark
+    /// `mark`, the context in which both bounds are typed; none when the
+    /// mark denotes no subtype (the error is the mark's).
+    Type select_marked_bounds(const ExpressionId mark, const ExpressionId left,
+        const std::optional<ExpressionId> right)
+    {
+        const auto type = subtype_actual(mark);
+        if (!type) {
+            (void)select(mark, { });
+            (void)select(left, { });
+            if (right) {
+                (void)select(*right, { });
+            }
+            return { };
+        }
+        select_subtype_actual(mark);
+        (void)select(left, type);
+        if (right) {
+            (void)select(*right, type);
+        }
+        return type;
     }
 
     /// The type of a discrete range given by two bounds (5.3.2.2, 10.10,

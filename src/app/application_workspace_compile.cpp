@@ -1135,6 +1135,14 @@ static int workspace_compile(const cli::Invocation& invocation, const project::C
             }
         }
     }
+    // The project bindings name analysis was given (fsim::bind), recorded
+    // with each object whose analysis read them (FSIM-WS-004 at elaborate).
+    const auto bindings_digest = workspace_bindings_digest(config.bindings);
+    std::vector<bool> reads_bindings;
+    reads_bindings.reserve(groups->size());
+    for (const auto& group : *groups) {
+        reads_bindings.push_back(vhdl_units_read_bindings(checked, group.units));
+    }
     std::vector<workspace::ArtifactRecord> records;
     records.reserve(groups->size());
     // Each object is published before the next is projected, so only one
@@ -1197,6 +1205,9 @@ static int workspace_compile(const cli::Invocation& invocation, const project::C
         }
         record->sources = group.sources;
         record->fingerprint = metadata->compilation_digest;
+        if (reads_bindings[group_index]) {
+            record->bindings_digest = bindings_digest;
+        }
         for (const auto& unit : metadata->units) {
             const auto owner = group.unit_sources.find(workspace::unit_identity(unit));
             if (owner == group.unit_sources.end()) {

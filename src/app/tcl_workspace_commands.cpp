@@ -588,6 +588,12 @@ namespace {
         config.source_sets.assign(1, std::move(*source_set));
         config.project.top.clear();
         config.project.tops.clear();
+        // HDL analysis sees the session's project bindings (fsim::bind),
+        // the ones elaborate applies; the objects record their digest
+        // (FSIM-WS-004).
+        if (invocation.configuration) {
+            invocation.configuration->apply_bindings(config);
+        }
         return config;
     }
 

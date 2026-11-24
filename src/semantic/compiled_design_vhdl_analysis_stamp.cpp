@@ -374,13 +374,21 @@ struct UnitStamp {
 };
 
 // A slot of the unit itself (item 0): the names of its configuration items
-// (vhdl::for_each_component_configuration, part = binding_part).
+// (vhdl::for_each_component_configuration, part = binding_part) and of its
+// context items (Unit::context, part = context_part).
+[[nodiscard]] constexpr bool context_slot(const AnchoredSlot slot) noexcept
+{
+    return slot == AnchoredSlot::context_name_selected
+        || slot == AnchoredSlot::context_name_overload;
+}
+
 [[nodiscard]] constexpr bool unit_slot(const AnchoredSlot slot) noexcept
 {
     return slot == AnchoredSlot::binding_generic_formal_selected
         || slot == AnchoredSlot::binding_port_formal_selected
         || slot == AnchoredSlot::binding_port_conversion_selected
-        || slot == AnchoredSlot::configuration_component_selected;
+        || slot == AnchoredSlot::configuration_component_selected
+        || context_slot(slot);
 }
 
 [[nodiscard]] constexpr bool name_slot(const AnchoredSlot slot) noexcept
@@ -403,6 +411,8 @@ struct UnitStamp {
         || slot == AnchoredSlot::declaration_resolution_overload
         || slot == AnchoredSlot::type_resolution_selected
         || slot == AnchoredSlot::type_resolution_overload
+        || slot == AnchoredSlot::instance_target_selected
+        || slot == AnchoredSlot::instance_target_overload
         || unit_slot(slot);
 }
 
@@ -423,6 +433,8 @@ struct UnitStamp {
     case AnchoredSlot::instance_port_formal_selected:
     case AnchoredSlot::instance_generic_conversion_selected:
     case AnchoredSlot::instance_port_conversion_selected:
+    case AnchoredSlot::instance_target_selected:
+    case AnchoredSlot::instance_target_overload:
         return items.instances;
     case AnchoredSlot::declaration_subtype_mark_selected:
     case AnchoredSlot::declaration_attribute_designator_selected:
@@ -451,6 +463,8 @@ struct UnitStamp {
     case AnchoredSlot::binding_port_formal_selected:
     case AnchoredSlot::binding_port_conversion_selected:
     case AnchoredSlot::configuration_component_selected:
+    case AnchoredSlot::context_name_selected:
+    case AnchoredSlot::context_name_overload:
         break; // the unit itself (unit_slot)
     }
     throw std::logic_error { "VHDL analysis anchors: unknown slot" };
@@ -502,6 +516,13 @@ using NameKey = std::tuple<std::uint8_t, std::uint32_t, std::uint32_t>;
         return { 15U, position, part };
     case AnchoredSlot::configuration_component_selected:
         return { 16U, position, part };
+    case AnchoredSlot::context_name_selected:
+    case AnchoredSlot::context_name_overload:
+        return { 17U, position,
+            vhdl::context_part(vhdl::context_part_item(part), vhdl::context_part_name(part)) };
+    case AnchoredSlot::instance_target_selected:
+    case AnchoredSlot::instance_target_overload:
+        return { 18U, position, 0U };
     default:
         return { 4U, position, 0U };
     }
@@ -724,6 +745,10 @@ using NameKey = std::tuple<std::uint8_t, std::uint32_t, std::uint32_t>;
         };
         formals(instance.generic_map, AnchoredSlot::instance_generic_formal_selected);
         formals(instance.port_map, AnchoredSlot::instance_port_formal_selected);
+        // The component an instantiation names (11.7.1): a component
+        // declaration of a package (12.4) is in another unit.
+        names(instance.target, item, AnchoredSlot::instance_target_selected,
+            AnchoredSlot::instance_target_overload);
         const auto conversions = [&](const std::vector<vhdl::Association>& map,
                                      const AnchoredSlot slot) {
             for (std::uint32_t entry { }; entry < map.size(); ++entry) {
@@ -770,6 +795,30 @@ using NameKey = std::tuple<std::uint8_t, std::uint32_t, std::uint32_t>;
                 AnchoredSlot::binding_generic_formal_selected);
             formals(configuration.binding.port_map, AnchoredSlot::binding_port_formal_selected);
         });
+    // The selection and overload set of each analyzed name of the unit's
+    // context items (12.4: what a use clause names); a name past the
+    // context_part limits is left to object projection.
+    for (std::uint32_t item { };
+         item < unit.context.size() && item <= vhdl::context_item_limit; ++item) {
+        const auto& clause_names = unit.context[item].selected_names;
+        for (std::uint32_t entry { };
+             entry < clause_names.size() && entry <= vhdl::context_name_limit; ++entry) {
+            const auto& name = clause_names[entry];
+            if (!name.analyzed || name.overloads.size() > vhdl::context_overload_limit + 1U) {
+                continue;
+            }
+            if (name.selected) {
+                add(AnchoredSlot::context_name_selected, 0U,
+                    targets.declaration(*name.selected, unit.id),
+                    vhdl::context_part(item, entry));
+            }
+            for (std::uint32_t index { }; index < name.overloads.size(); ++index) {
+                add(AnchoredSlot::context_name_overload, 0U,
+                    targets.declaration(name.overloads[index], unit.id),
+                    vhdl::context_part(item, entry, index));
+            }
+        }
+    }
     for (std::uint32_t item { }; item < items.declarations.size(); ++item) {
         const auto& declaration = declarations.at(items.declarations[item]);
         if (declaration.attribute && declaration.attribute->designator
@@ -991,7 +1040,9 @@ void rebind_name(vhdl::Name& name, const AnchorWrite& write)
         || write.slot == AnchoredSlot::statement_procedure_selected
         || write.slot == AnchoredSlot::declaration_alias_target_selected
         || write.slot == AnchoredSlot::declaration_resolution_selected
-        || write.slot == AnchoredSlot::type_resolution_selected) {
+        || write.slot == AnchoredSlot::type_resolution_selected
+        || write.slot == AnchoredSlot::context_name_selected
+        || write.slot == AnchoredSlot::instance_target_selected) {
         name.selected = id;
         return;
     }
@@ -1000,6 +1051,8 @@ void rebind_name(vhdl::Name& name, const AnchorWrite& write)
     }
     const auto overload = write.slot == AnchoredSlot::type_resolution_overload
         ? vhdl::resolution_overload_position(write.part)
+        : write.slot == AnchoredSlot::context_name_overload
+        ? vhdl::context_part_overload(write.part)
         : write.part;
     const auto position = std::min<std::size_t>(overload, name.overloads.size());
     name.overloads.insert(name.overloads.begin()
@@ -1078,6 +1131,14 @@ void rebind_name(vhdl::Name& name, const AnchorWrite& write)
         return "binding port map conversion.selected";
     case AnchoredSlot::configuration_component_selected:
         return "component configuration component.selected";
+    case AnchoredSlot::context_name_selected:
+        return "context item name.selected";
+    case AnchoredSlot::context_name_overload:
+        return "context item name.overloads";
+    case AnchoredSlot::instance_target_selected:
+        return "instance target.selected";
+    case AnchoredSlot::instance_target_overload:
+        return "instance target.overloads";
     }
     return "?";
 }
@@ -1707,6 +1768,18 @@ std::string rebind_vhdl_declaration_anchors(
         }
         return **name;
     };
+    // The context item name a context slot names (Unit::context, 12.4).
+    const auto context_name = [&](const std::uint32_t position,
+                                  const std::uint32_t part) -> vhdl::Name& {
+        auto& context = design.vhdl_hir.mutable_units().at(position).context;
+        const auto item = vhdl::context_part_item(part);
+        const auto entry = vhdl::context_part_name(part);
+        if (item >= context.size() || entry >= context[item].selected_names.size()) {
+            throw std::logic_error { "VHDL analysis anchors: an anchored "
+                                     "context item name is missing" };
+        }
+        return context[item].selected_names[entry];
+    };
     // The resolution function Name a resolution slot names (6.3).
     const auto resolution_name = [&](const AnchoredSlot slot,
                                      const std::uint32_t position,
@@ -1877,6 +1950,16 @@ std::string rebind_vhdl_declaration_anchors(
             anchored_name(write).selected = DeclarationId::from_index(write.target);
             named.insert(name_key(write.slot, write.position, write.part));
             break;
+        case AnchoredSlot::context_name_selected:
+        case AnchoredSlot::context_name_overload:
+            rebind_name(context_name(write.position, write.part), write);
+            named.insert(name_key(write.slot, write.position, write.part));
+            break;
+        case AnchoredSlot::instance_target_selected:
+        case AnchoredSlot::instance_target_overload:
+            rebind_name(instances.at(write.position).target, write);
+            named.insert(name_key(write.slot, write.position, write.part));
+            break;
         }
     }
     // A name whose every cross-unit selection is bound again is the
@@ -1896,6 +1979,10 @@ std::string rebind_vhdl_declaration_anchors(
                 part).analyzed = true;
         } else if (kind == 1U) {
             statements.at(position).procedure.analyzed = true;
+        } else if (kind == 17U) {
+            context_name(position, part).analyzed = true;
+        } else if (kind == 18U) {
+            instances.at(position).target.analyzed = true;
         } else {
             const auto slot = kind == 2U
                 ? AnchoredSlot::statement_sensitivity_selected

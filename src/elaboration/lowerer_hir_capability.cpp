@@ -11,6 +11,7 @@
 #include "fsim/semantic/vhdl_standard_catalog.hpp"
 #include "fsim/support/symbol.hpp"
 #include "fsim/support/vhdl_standard_declaration.hpp"
+#include "fsim/semantic/vhdl_standard_declaration.hpp"
 #include "fsim/frontend/coverage_resolution.hpp"
 #include "fsim/frontend/parser.hpp"
 #include "fsim/semantic/systemverilog_class_specialization.hpp"
@@ -13895,16 +13896,21 @@ bool Lowerer::hir_expression_is_string(
             && hir_vhdl_path_attribute(expression_id)) {
             return true;
         }
-        if (source.kind == semantic::vhdl::ExpressionKind::call
-            && vhdl_logic_string_function_name(source.text)) {
+        // TO_STRING, TO_OSTRING and TO_HSTRING (5.7, 16.3; their aliases
+        // too, 6.6.3) by the operation typing stored or the IEEE callee's
+        // native entry; a design's own overload by its result type below.
+        if (vhdl_standard_string_call(source)) {
             return true;
         }
-        if (const auto aliased = source.kind
-                    == semantic::vhdl::ExpressionKind::call
-                ? vhdl_builtin_alias_call_name(*specialized_hir_unit_, source)
-                : std::nullopt;
-            aliased && vhdl_logic_string_function_name(*aliased)) {
-            return true;
+        if (source.kind == semantic::vhdl::ExpressionKind::call) {
+            const auto* const native = hir_vhdl_native_callee(expression_id);
+            if (native != nullptr
+                && native->kind == semantic::VhdlNativeKind::function
+                && (native->name == semantic::VhdlNativeName::to_string
+                    || native->name == semantic::VhdlNativeName::to_ostring
+                    || native->name == semantic::VhdlNativeName::to_hstring)) {
+                return true;
+            }
         }
         // A function name without actuals is a call (IEEE 1076-2008 9.3.4).
         // Keep a retained object declaration authoritative: looking only for
@@ -14668,6 +14674,66 @@ Lowerer::hir_vhdl_attribute_profile(
         return std::nullopt;
     }
     const auto& source = *expression->vhdl;
+    // 'POS, 'VAL, 'SUCC, 'PRED, 'LEFTOF and 'RIGHTOF of STD.REFLECTION's
+    // enumeration type TYPE_CLASS (2019 16.12, 16.2.2; VALUE_CLASS is its
+    // alias), which has no type definition: the prefix's type as typing
+    // stored it (12.5) names it, never its spelling. A value is held as its
+    // position, 0 to that of CLASS_PROTECTED, the last literal (5.2.2.1),
+    // in the bits a TYPE_CLASS literal takes.
+    if (source.operands.size() == 2U && source.predefined_attribute) {
+        const auto prefix = specialized_hir_unit_->find_expression(
+            source.operands.front());
+        using Attribute = semantic::vhdl::PredefinedAttribute;
+        std::optional<HirVhdlAttributeKind> kind;
+        switch (*source.predefined_attribute) {
+        case Attribute::pos:
+            kind = HirVhdlAttributeKind::position;
+            break;
+        case Attribute::val:
+            kind = HirVhdlAttributeKind::value;
+            break;
+        case Attribute::succ:
+        case Attribute::rightof:
+            kind = HirVhdlAttributeKind::successor;
+            break;
+        case Attribute::pred:
+        case Attribute::leftof:
+            kind = HirVhdlAttributeKind::predecessor;
+            break;
+        default:
+            break;
+        }
+        if (kind && prefix && prefix->vhdl != nullptr
+            && prefix->vhdl->type.kind
+                == semantic::vhdl::TypeIdentity::Kind::served
+            && support::vhdl_reflection_base_type(prefix->vhdl->type.served)
+                == support::VhdlReflectionMember::type_class) {
+            const auto value = source.operands.back();
+            const auto value_width = hir_expression_width(value, process_scope);
+            if (!value_width || *value_width == 0U) {
+                return fail(HirVhdlAttributeFailure::enumeration_profile);
+            }
+            const auto last = static_cast<std::uint64_t>(
+                support::vhdl_reflection_declaration(
+                    support::VhdlReflectionMember::class_protected)
+                    .position);
+            HirVhdlAttributeProfile result;
+            result.kind = *kind;
+            result.value = value;
+            result.value_width = *value_width;
+            result.lower_bound = 0;
+            result.upper_bound = static_cast<std::int64_t>(last);
+            if (*kind == HirVhdlAttributeKind::position) {
+                // 'POS is universal_integer (16.2.2).
+                result.width = 32U;
+                result.domain = frontend::ValueDomain::Integer;
+            } else {
+                result.width = static_cast<std::size_t>(std::bit_width(last));
+                result.domain = frontend::ValueDomain::Bit2;
+            }
+            return result;
+        }
+    }
     const auto typed_scalar_constant = [&](
         const semantic::vhdl::SubtypeIndication& subtype,
             const std::int64_t value)
@@ -15421,9 +15487,6 @@ Lowerer::hir_vhdl_attribute_profile(
         return frame.type.width;
     }();
 
-    auto terminal_spelling = std::string_view {
-        prefix_profile->subtype.type_mark.spelling
-    };
     auto terminal_scope = process_scope;
     if (prefix_profile->declaration) {
         const auto declaration = specialized_hir_unit_->find_declaration(
@@ -15446,11 +15509,25 @@ Lowerer::hir_vhdl_attribute_profile(
     if (terminal_chain.builtin != semantic::vhdl::BuiltinTypeIdentity::none) {
         terminal_builtin = terminal_chain.builtin;
     }
-    terminal_spelling = terminal_chain.spelling;
     terminal_scope = terminal_chain.scope;
     const auto terminal_type = terminal_chain.type;
     const auto* const terminal_definition = terminal_chain.definition;
-    terminal_spelling = simple_name_of(terminal_spelling);
+    // The STD.STANDARD type or subtype (16.3) that ends the prefix's subtype
+    // chain, which has no declaration: the row its mark stores (12.3, 12.4;
+    // gate BD2 K3: never the mark's spelling); none for a declared type.
+    const auto terminal_standard = [&] {
+        const auto* const mark = terminal_chain.terminal;
+        if (mark == nullptr || terminal_type.valid()) {
+            return support::StandardDeclaration::none;
+        }
+        if (mark->written_type_mark
+            && mark->written_type_mark->standard
+                != support::StandardDeclaration::none) {
+            return mark->written_type_mark->standard;
+        }
+        return semantic::standard_declaration_of(mark->provided_type)
+            .value_or(support::StandardDeclaration::none);
+    }();
     const auto predefined_array = [&] {
         if (terminal_type.valid()) {
             return false;
@@ -16423,11 +16500,8 @@ Lowerer::hir_vhdl_attribute_profile(
             *terminal_definition->scalar_range);
     }
     if (!scalar_range
-        && (same_hir_identifier(
-                prefix_profile->subtype.type_mark.spelling, "bit", true)
-            || same_hir_identifier(
-                prefix_profile->subtype.type_mark.spelling,
-                "boolean", true))) {
+        && (terminal_standard == support::StandardDeclaration::bit
+            || terminal_standard == support::StandardDeclaration::boolean)) {
         scalar_range = semantic::vhdl::RangeConstraint {
             semantic::vhdl::RangeKind::enumeration,
             0,
@@ -16440,9 +16514,9 @@ Lowerer::hir_vhdl_attribute_profile(
         };
     }
     const auto* standard_enumeration
-        = support::find_vhdl_standard_enumeration(terminal_spelling);
+        = support::vhdl_standard_enumeration_of(terminal_standard);
     if (!scalar_range
-        && (same_hir_identifier(terminal_spelling, "character", true)
+        && (terminal_standard == support::StandardDeclaration::character
             || standard_enumeration != nullptr)) {
         // Predefined enumerations without a HIR definition (IEEE 1076-2019
         // 16.3): CHARACTER has 256 positions, the others their literals'.
@@ -16479,16 +16553,12 @@ Lowerer::hir_vhdl_attribute_profile(
         };
     }
     if (!scalar_range) {
-        const bool integer = same_hir_identifier(
-            terminal_spelling, "integer", true);
-        const bool natural = same_hir_identifier(
-            terminal_spelling, "natural", true);
-        const bool positive = same_hir_identifier(
-            terminal_spelling, "positive", true);
-        const bool time = same_hir_identifier(
-            terminal_spelling, "time", true);
-        const bool delay_length = same_hir_identifier(
-            terminal_spelling, "delay_length", true);
+        using SD = support::StandardDeclaration;
+        const bool integer = terminal_standard == SD::integer;
+        const bool natural = terminal_standard == SD::natural;
+        const bool positive = terminal_standard == SD::positive;
+        const bool time = terminal_standard == SD::time;
+        const bool delay_length = terminal_standard == SD::delay_length;
         if (time || delay_length) {
             // TIME spans the 64-bit femtosecond count; DELAY_LENGTH is its
             // nonnegative subtype (IEEE 1076-2008 16.3).
@@ -17805,6 +17875,10 @@ std::optional<frontend::ValueDomain> Lowerer::hir_expression_domain(
     if (hir_vhdl_boolean_loop_parameter(expression_id)
         || is_hir_vhdl_reflection_boolean_expression(expression_id)) {
         return frontend::ValueDomain::Boolean;
+    }
+    // A CHARACTER of a mirror method's STRING (16.12, 8.4).
+    if (is_hir_vhdl_reflection_string_element(expression_id)) {
+        return frontend::ValueDomain::Bit2;
     }
     if (const auto numeric = hir_vhdl_reflection_numeric_result(
             expression_id);
@@ -21798,6 +21872,10 @@ std::optional<std::size_t> Lowerer::compute_hir_expression_width(
         || is_hir_vhdl_reflection_boolean_expression(expression_id)) {
         return 1U;
     }
+    // A CHARACTER of a mirror method's STRING (16.12, 8.4).
+    if (is_hir_vhdl_reflection_string_element(expression_id)) {
+        return 8U;
+    }
     if (const auto numeric = hir_vhdl_reflection_numeric_result(
             expression_id)) {
         return *numeric ? 64U : 32U;
@@ -24481,6 +24559,19 @@ Lowerer::hir_vhdl_conversion_profile(
             break;
         default: break;
         }
+        // TYPE_CLASS (16.12.2) is an enumeration type: its values are the
+        // literal positions, as the TYPE_CLASS attribute profile lays them.
+        if (support::vhdl_reflection_base_type(stored_type_mark->served_member)
+            == Reflection::type_class) {
+            const auto last = static_cast<std::uint64_t>(
+                support::vhdl_reflection_declaration(
+                    Reflection::class_protected)
+                    .position);
+            return HirVhdlConversionProfile {
+                static_cast<std::size_t>(std::bit_width(last)),
+                frontend::ValueDomain::Bit2, false, std::nullopt
+            };
+        }
     }
     if (row == SD::integer || row == SD::natural || row == SD::positive) {
         const auto width = static_cast<std::size_t>(
@@ -24611,14 +24702,21 @@ Lowerer::hir_vhdl_conversion_profile(
     }
     // A type mark that denotes a generic type of a package instance
     // (`pi.t'(1)`) has the subtype that instance binds (IEEE 1076-2008
-    // 6.5.7.2).
+    // 6.5.7.2); one that denotes a type or subtype of STD.STANDARD or
+    // STD.REFLECTION, which has no declaration (2019 16.3, 16.12), the
+    // subtype its stored row gives, whether the mark is a simple or an
+    // expanded name (12.3, 12.4; gate BD2 K3: never by its spelling).
     const auto marked = selected
         ? specialized_hir_unit_->find_declaration(*selected)
         : std::nullopt;
+    const bool provided_mark = !selected && stored_type_mark
+        && ((analyzed_mark && stored_type_mark->standard != SD::none)
+            || stored_type_mark->entity
+                == semantic::vhdl::NameEntity::served);
     if ((marked && marked->vhdl != nullptr
             && marked->vhdl->form
                 == semantic::vhdl::DeclarationForm::generic_type)
-        || (!selected && type_name.find('.') != std::string_view::npos)) {
+        || provided_mark) {
         semantic::vhdl::SubtypeIndication mark;
         mark.type_mark.spelling = std::string { type_name };
         mark.type_mark.source = source.source;

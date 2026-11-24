@@ -757,6 +757,31 @@ bool declaration_belongs_to(const CompiledDesign& design,
         && design.semantics.scopes()[scope.value()].unit == unit;
 }
 
+// The VHDL entity declaration whose region holds `declaration` (a generic or
+// port of its interface lists, IEEE 1076-2019 3.2.2), by the declaration's
+// stored scope; none when another unit holds it (a component declaration's
+// local generics belong to the unit declaring the component).
+std::optional<UnitId> declaring_vhdl_entity(
+    const CompiledDesign& design, const DeclarationId declaration)
+{
+    if (!declaration.valid()
+        || declaration.value() >= design.semantics.declarations().size()) {
+        return std::nullopt;
+    }
+    const auto scope
+        = design.semantics.declarations()[declaration.value()].scope;
+    if (!scope.valid() || scope.value() >= design.semantics.scopes().size()) {
+        return std::nullopt;
+    }
+    const auto unit_id = design.semantics.scopes()[scope.value()].unit;
+    const auto unit = design.find_unit(unit_id);
+    if (!unit || unit->vhdl == nullptr
+        || unit->vhdl->kind != vhdl::UnitKind::entity) {
+        return std::nullopt;
+    }
+    return unit_id;
+}
+
 const vhdl::Unit* primary_entity(
     const CompiledDesign& design, const vhdl::Unit& architecture)
 {
@@ -13460,13 +13485,19 @@ private:
             if (intrinsic) {
                 last_ordinal
                     = support::vhdl_intrinsic_enumeration_last(*intrinsic);
-            } else if (scalar == Scalar::severity_level
-                || scalar == Scalar::file_open_kind
-                || scalar == Scalar::file_open_status
-                || scalar == Scalar::range_direction) {
+            } else {
+                // The STANDARD type declaration the stored scalar identity
+                // is (16.3), by its row.
+                using Row = support::StandardDeclaration;
+                const auto row = scalar == Scalar::severity_level
+                    ? Row::severity_level
+                    : scalar == Scalar::file_open_kind ? Row::file_open_kind
+                    : scalar == Scalar::file_open_status
+                    ? Row::file_open_status
+                    : scalar == Scalar::range_direction ? Row::range_direction
+                                                       : Row::none;
                 if (const auto* enumeration
-                    = support::find_vhdl_standard_enumeration(
-                        vhdl_standard_scalar_declaration_name(scalar))) {
+                    = support::vhdl_standard_enumeration_of(row)) {
                     last_ordinal = static_cast<std::int64_t>(
                                        enumeration->literals.size())
                         - 1;
@@ -16676,6 +16707,11 @@ struct AssociationActual {
     const sv::TypeReference* systemverilog_type { };
     const vhdl::SubtypeIndication* vhdl_type { };
     SourceSpanId source;
+    /// A VHDL association analysis made for a formal generic subprogram
+    /// left to its default (vhdl::AssociationKind::implied, 6.5.6.2), and
+    /// the formal analysis decided it for (Name::selected of its formal).
+    bool implied { };
+    std::optional<DeclarationId> stored_formal;
 };
 
 void append_identity_component(
@@ -17762,8 +17798,12 @@ std::string vhdl_type_identity(const CompiledDesign& design,
     return result;
 }
 
+// `row`: the STANDARD declaration (16.3) name analysis stored for the mark
+// (none when there is no stored name); a natively provided STANDARD
+// enumeration is recognized by it, never by its spelling.
 InferredVhdlTypeClass vhdl_builtin_type_class(
-    const std::string_view spelling, const vhdl::ValueDomain domain)
+    const std::string_view spelling, const vhdl::ValueDomain domain,
+    const support::StandardDeclaration row = support::StandardDeclaration::none)
 {
     const auto separator = spelling.find_last_of('.');
     const auto name = spelling.substr(separator == std::string_view::npos
@@ -17794,7 +17834,7 @@ InferredVhdlTypeClass vhdl_builtin_type_class(
     if (support::equal_ignoring_ascii_case(name, "boolean")
         || support::equal_ignoring_ascii_case(name, "bit")
         || support::equal_ignoring_ascii_case(name, "character")
-        || support::find_vhdl_standard_enumeration(name) != nullptr) {
+        || support::vhdl_standard_enumeration_of(row) != nullptr) {
         return InferredVhdlTypeClass::discrete;
     }
     if (domain == vhdl::ValueDomain::boolean
@@ -17863,8 +17903,9 @@ InferredVhdlTypeClass vhdl_subtype_class(
             active.erase(subtype.type_mark.target);
         }
     }
-    return vhdl_builtin_type_class(
-        subtype.type_mark.spelling, subtype.domain);
+    return vhdl_builtin_type_class(subtype.type_mark.spelling, subtype.domain,
+        subtype.written_type_mark ? subtype.written_type_mark->standard
+                                  : support::StandardDeclaration::none);
 }
 
 InferredVhdlTypeClass vhdl_subtype_class(
@@ -18159,7 +18200,7 @@ std::optional<InferredVhdlTypeActual> vhdl_type_mark_actual(
         }
     } else {
         if (vhdl_builtin_type_class(
-                type_name, vhdl::ValueDomain::unknown)
+                type_name, vhdl::ValueDomain::unknown, reference.standard)
             == InferredVhdlTypeClass::unknown) {
             return std::nullopt;
         }
@@ -18204,7 +18245,7 @@ std::optional<InferredVhdlTypeActual> vhdl_type_mark_actual(
             ? vhdl_declaration_type_class(
                   design, *declaration, type_name)
             : vhdl_builtin_type_class(
-                  type_name, vhdl::ValueDomain::unknown),
+                  type_name, vhdl::ValueDomain::unknown, reference.standard),
         std::nullopt,
         std::move(subtype) };
 }
@@ -18607,7 +18648,7 @@ std::vector<AssociationActual> association_actuals(
                     : std::nullopt,
                 association_kind(actual.kind), actual.expression,
                 actual.type ? &*actual.type : nullptr, nullptr,
-                actual.source });
+                actual.source, false, std::nullopt });
         }
     } else if (instance.vhdl != nullptr) {
         const auto& actuals
@@ -18623,7 +18664,9 @@ std::vector<AssociationActual> association_actuals(
                     : std::nullopt,
                 association_kind(actual.kind), actual.expression,
                 nullptr, actual.type ? &*actual.type : nullptr,
-                actual.source });
+                actual.source,
+                actual.kind == vhdl::AssociationKind::implied,
+                actual.formal ? actual.formal->selected : std::nullopt });
         }
     }
     return result;
@@ -18955,6 +18998,19 @@ SpecializedHirAssociationResult resolve_specialized_hir_associations_impl(
             continue;
         }
         std::size_t formal_index = formals.size();
+        // Owner decision 11-24: analysis applies only the project bindings
+        // `TOP.L`, so an instance a deeper path retargets was analyzed as
+        // written. The actual analysis decided for a formal generic
+        // subprogram left to its default (6.5.6.2) is then the one of the
+        // written entity's formal: the declaring entity of the stored formal
+        // (by its scope) is not the entity elaborated. A component's local
+        // generic is no entity's: its default binding associates the
+        // entity's formals with the locals (7.3.3).
+        const auto stale_entity = instance.vhdl != nullptr
+                && !instance.vhdl->component && actual.implied
+                && actual.stored_formal
+            ? declaring_vhdl_entity(design, *actual.stored_formal)
+            : std::nullopt;
         if (actual.formal) {
             saw_named = true;
             std::optional<std::size_t> found_index;
@@ -18972,6 +19028,11 @@ SpecializedHirAssociationResult resolve_specialized_hir_associations_impl(
                 found_index = index;
             }
             if (!found_index) {
+                if (stale_entity) {
+                    // The entity elaborated has no such formal: the written
+                    // map leaves nothing of it to a default.
+                    continue;
+                }
                 reject(actual,
                     SpecializedHirAssociationDiagnostic::invalid_actual,
                     "unknown compiled association formal '"
@@ -19004,6 +19065,42 @@ SpecializedHirAssociationResult resolve_specialized_hir_associations_impl(
                 continue;
             }
             formal_index = positional++;
+        }
+        if (stale_entity
+            && declaring_vhdl_entity(design, formals[formal_index].declaration)
+                != stale_entity) {
+            // The formal of the entity elaborated is left to its own default.
+            // A box default is decided at the instantiation, by analysis,
+            // which did not see this target: an error. Any other default is
+            // the formal's own (the unassociated formals below).
+            const auto declaration = design.find_declaration(
+                formals[formal_index].declaration);
+            if (!bound[formal_index] && declaration
+                && declaration->vhdl != nullptr
+                && declaration->vhdl->callable
+                && declaration->vhdl->callable->default_box) {
+                bound[formal_index] = true;
+                const auto entity_id = declaring_vhdl_entity(
+                    design, formals[formal_index].declaration);
+                const auto entity = entity_id
+                    ? design.find_unit(*entity_id)
+                    : std::optional<CompiledUnitView> { };
+                reject(actual,
+                    SpecializedHirAssociationDiagnostic::
+                        callable_box_default_retargeted,
+                    "the box default of formal generic subprogram '"
+                        + std::string { formals[formal_index].name }
+                        + "' cannot be decided for instance '"
+                        + instance.vhdl->name + "' retargeted to entity '"
+                        + (entity && entity->vhdl != nullptr
+                                ? entity->vhdl->name
+                                : std::string { })
+                        + "': analysis decides box defaults only for project "
+                          "bindings TOP.L (IEEE 1076-2019 6.5.6.2)",
+                    formals[formal_index].declaration,
+                    declaration->vhdl->callable->function);
+            }
+            continue;
         }
         if (bound[formal_index]) {
             reject(actual,
@@ -20460,57 +20557,58 @@ namespace {
 
 } // namespace
 
-std::vector<const vhdl::TypeDefinition*>
-SpecializedHirUnit::vhdl_types_named(const std::string_view name) const
+const SpecializedHirActualIdentity* SpecializedHirActualIdentities::find(
+    const DeclarationId declaration) const
 {
-    std::vector<const vhdl::TypeDefinition*> result;
-    const auto named = [&](const vhdl::TypeDefinition& type) {
-        return support::equal_ignoring_ascii_case(type.name, name);
-    };
-    // A replacement may be renamed, so the overlay is read directly and the
-    // design's name index only for types it does not replace.
-    for (const auto& type : vhdl_types_.get()) {
-        if (named(type)) {
-            result.push_back(&type);
+    if (values_ == nullptr) {
+        return nullptr;
+    }
+    const auto& entries = values_->values;
+    const auto* index = values_->index.load(std::memory_order_acquire);
+    if (index == nullptr) {
+        auto built = std::make_unique<Index>();
+        built->reserve(entries.size());
+        for (std::size_t position { }; position < entries.size(); ++position) {
+            built->try_emplace(entries[position].declaration.value(),
+                static_cast<std::uint32_t>(position));
+        }
+        const Index* expected = nullptr;
+        if (values_->index.compare_exchange_strong(expected, built.get(),
+                std::memory_order_acq_rel, std::memory_order_acquire)) {
+            index = built.release();
+        } else {
+            index = expected;
         }
     }
-    const auto& types = design_->vhdl_hir.types();
-    const auto consider = [&](const vhdl::TypeDefinition& type) {
-        if (named(type)
-            && find_replacement(vhdl_types_.get(), type.id) == nullptr) {
-            result.push_back(&type);
-        }
-    };
-    const auto first_design_type = result.size();
-    for (const auto position : design_->vhdl_type_positions_named(name)
-             .value_or(std::span<const std::uint32_t> { })) {
-        if (position < types.size()) {
-            consider(types[position]);
-        }
+    const auto found = index->find(declaration.value());
+    return found == index->end() || found->second >= entries.size()
+        ? nullptr
+        : &entries[found->second];
+}
+
+void SpecializedHirActualIdentities::set(value_type value)
+{
+    if (values_ == nullptr) {
+        values_ = std::make_shared<Storage>();
+    } else if (values_.use_count() != 1) {
+        values_ = std::make_shared<Storage>(*values_);
     }
-    if (detail::verify_lookup_shadow()) {
-        // BD2 E2 shadow (verify only): the 2ca63ec8 fallback loop.
-        std::vector<const vhdl::TypeDefinition*> old_result;
-        for (const auto& type : types) {
-            if (named(type)
-                && find_replacement(vhdl_types_.get(), type.id) == nullptr) {
-                old_result.push_back(&type);
-            }
-        }
-        const std::vector<const vhdl::TypeDefinition*> new_result(
-            result.begin() + static_cast<std::ptrdiff_t>(first_design_type),
-            result.end());
-        if (old_result != new_result) {
-            detail::lookup_shadow_mismatch(
-                "compiled_design_specialization.cpp:"
-                "SpecializedHirUnit::vhdl_types_named: types of the name");
-        }
+    // The storage is this object's alone: find() builds its index, which
+    // this update keeps (a replacement has the same formal).
+    auto& entries = values_->values;
+    if (const auto* const existing = find(value.declaration)) {
+        entries[static_cast<std::size_t>(existing - entries.data())]
+            = std::move(value);
+        return;
     }
-    if (!vhdl_types_.get().empty()) {
-        std::ranges::stable_sort(result, { },
-            [](const vhdl::TypeDefinition* type) { return type->id.value(); });
+    const auto key = value.declaration.value();
+    const auto position = static_cast<std::uint32_t>(entries.size());
+    entries.push_back(std::move(value));
+    // The index was allocated non-const by find().
+    if (auto* const index = const_cast<Index*>(
+            values_->index.load(std::memory_order_acquire))) {
+        index->try_emplace(key, position);
     }
-    return result;
 }
 
 std::vector<SpecializedHirUnit::VhdlTypeMember>
@@ -20588,18 +20686,24 @@ const vhdl::TypeDefinition* SpecializedHirUnit::vhdl_protected_counterpart(
         || type.form != vhdl::TypeForm::protected_type) {
         return nullptr;
     }
-    // The body that completes `type`: among the types of its designator (a
-    // body has the type's simple name), the one whose stored link is it.
+    // The body that completes `type`: the one whose stored link is it, by
+    // the design's index of those links (a replacement keeps its
+    // original's id, so this view's record is read and checked).
+    const auto& types = design_->vhdl_hir.types();
     const vhdl::TypeDefinition* selected = nullptr;
-    for (const auto* candidate : vhdl_types_named(type.name)) {
-        if (candidate->form != vhdl::TypeForm::protected_body
-            || completed(*candidate) != type.id) {
+    for (const auto position : design_->vhdl_protected_bodies_of(type.id)) {
+        const auto candidate = position < types.size()
+            ? find_type(types[position].id)
+            : std::nullopt;
+        if (!candidate || candidate->vhdl == nullptr
+            || candidate->vhdl->form != vhdl::TypeForm::protected_body
+            || completed(*candidate->vhdl) != type.id) {
             continue;
         }
-        if (selected != nullptr && selected->id != candidate->id) {
+        if (selected != nullptr && selected->id != candidate->vhdl->id) {
             return nullptr;
         }
-        selected = candidate;
+        selected = candidate->vhdl;
     }
     return selected;
 }
@@ -21212,14 +21316,7 @@ SpecializedHirUnit SpecializedHirUnit::with_local_actual_identities(
 {
     auto overlay = specialization_;
     for (const auto& actual : actuals) {
-        const auto existing = std::ranges::find(
-            overlay.actual_identities, actual.declaration,
-            &SpecializedHirActualIdentity::declaration);
-        if (existing == overlay.actual_identities.end()) {
-            overlay.actual_identities.push_back(actual);
-        } else {
-            *existing = actual;
-        }
+        overlay.actual_identities.set(actual);
     }
     auto result = with_overlay(std::move(overlay));
     // The local generics (a component's, a block's; 6.5.6.1, 11.2) are

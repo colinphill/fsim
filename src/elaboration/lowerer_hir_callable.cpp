@@ -19808,9 +19808,23 @@ Lowerer::compute_hir_vhdl_function_call(
         const bool method_alias = object && object->vhdl != nullptr
             && object->vhdl->form == semantic::vhdl::DeclarationForm::alias
             && object->vhdl->alias_signature && object->vhdl->alias_target;
-        const bool object_prefix = called.selected_parts != 0U && object
-            && object->vhdl != nullptr && !object->vhdl->callable
-            && object->vhdl->form != semantic::vhdl::DeclarationForm::alias;
+        // An object alias (no signature) denotes the object its stored
+        // target selects (6.6.2): `qa.get` with `alias qa is q` is a
+        // method of q.
+        auto denoted = object;
+        while (denoted && denoted->vhdl != nullptr
+            && denoted->vhdl->form == semantic::vhdl::DeclarationForm::alias
+            && !denoted->vhdl->alias_signature
+            && denoted->vhdl->alias_target
+            && denoted->vhdl->alias_target->analyzed
+            && denoted->vhdl->alias_target->selected
+            && *denoted->vhdl->alias_target->selected != denoted->vhdl->id) {
+            denoted = specialized_hir_unit_->find_declaration(
+                *denoted->vhdl->alias_target->selected);
+        }
+        const bool object_prefix = called.selected_parts != 0U && denoted
+            && denoted->vhdl != nullptr && !denoted->vhdl->callable
+            && denoted->vhdl->form != semantic::vhdl::DeclarationForm::alias;
         if (method_alias || object_prefix) {
             if (auto method = hir_vhdl_stored_candidate(
                     hir_vhdl_protected_method_resolutions(

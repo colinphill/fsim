@@ -4,6 +4,7 @@
 #include "fsim/app/artifact_schema.hpp"
 #include "fsim/semantic/compiled_design_linker.hpp"
 #include "fsim/support/symbol.hpp"
+#include "fsim/support/vhdl_identifier.hpp"
 
 namespace fsim::app {
 namespace codec_detail {
@@ -127,6 +128,36 @@ namespace codec_detail {
                     [](const semantic::vhdl::AggregateAssociation& association) {
                         return association.record_element.has_value();
                     })) {
+                return false;
+            }
+        }
+        // A use clause `L.P.all` stores the denotation of its prefix with
+        // the prefix's part count (Name::selected_parts; IEEE 1076-2019
+        // 12.4): below the name's part count. A library clause's or a
+        // context reference's name stores no prefix.
+        if constexpr (std::same_as<Value, semantic::vhdl::ContextItem>) {
+            for (const auto& name : value.selected_names) {
+                if (name.selected_parts != 0U
+                    && (value.kind != semantic::vhdl::ContextKind::use_clause
+                        || name.selected_parts
+                            >= support::split_vhdl_selected_name(name.text()).size())) {
+                    return false;
+                }
+            }
+        }
+        // A context item name's anchored selection is a slot of the unit
+        // itself (item 0); a selection's part has no overload position,
+        // and an instance's component name selection has part 0.
+        if constexpr (std::same_as<Value, semantic::vhdl::AnchoredReference>) {
+            using Slot = semantic::vhdl::AnchoredSlot;
+            if ((value.slot == Slot::context_name_selected
+                    || value.slot == Slot::context_name_overload)
+                && (value.item != 0U
+                    || (value.slot == Slot::context_name_selected
+                        && semantic::vhdl::context_part_overload(value.part) != 0U))) {
+                return false;
+            }
+            if (value.slot == Slot::instance_target_selected && value.part != 0U) {
                 return false;
             }
         }
