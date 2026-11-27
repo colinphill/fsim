@@ -185,7 +185,8 @@ def vendored_problems(directory, label, suffix=".vhdl"):
     problems = []
     directory = Path(directory)
     sums = read_sums(directory)
-    present = sorted(str(p.relative_to(directory))
+    # SHA256SUMS names use '/', whatever the host's path separator.
+    present = sorted(p.relative_to(directory).as_posix()
                      for p in directory.rglob("*" + suffix))
     if present != sorted(sums):
         problems.append("%s: files %s differ from SHA256SUMS %s" %
