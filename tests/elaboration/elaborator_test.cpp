@@ -69,8 +69,10 @@ int main()
     // FSIM_ELABORATION_KEEP_GOING=1 (POSIX): each test runs in its own
     // child process, so a failing assertion does not hide the tests after
     // it; every failure is listed at the end.
+#if !defined(_WIN32)
     const bool keep_going
         = std::getenv("FSIM_ELABORATION_KEEP_GOING") != nullptr;
+#endif
     std::vector<std::string_view> failed;
     std::size_t executed { };
     const auto run = [&](const std::string_view name, const auto function) {
