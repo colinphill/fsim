@@ -60,18 +60,6 @@ template <class Maps>
     auto result = found == maps.specialization_by_role.end()
         ? std::string { }
         : found->second->declaration_identity;
-    if (semantic::detail::verify_lookup_shadow()) {
-        // BD2 E2 shadow (verify only): the 2ca63ec8 find.
-        const auto& specializations = maps.uvm.specializations;
-        const auto old_found = std::ranges::find(specializations, role,
-            &semantic::sv::ClassSpecialization::uvm_role);
-        const auto old_result = old_found == specializations.end()
-            ? std::string { } : old_found->declaration_identity;
-        if (old_result != result) {
-            semantic::detail::lookup_shadow_mismatch(
-                "application_simulation_impl_uvm.cpp:uvm_role_class: class by role");
-        }
-    }
     return result;
 }
 
@@ -85,18 +73,6 @@ template <class Maps>
     const auto result = found == maps.specializations_by_declaration.end()
         ? support::UvmRole::none
         : found->second.front()->uvm_role;
-    if (semantic::detail::verify_lookup_shadow()) {
-        // BD2 E2 shadow (verify only): the 2ca63ec8 find.
-        const auto& specializations = maps.uvm.specializations;
-        const auto old_found = std::ranges::find(specializations, identity,
-            &semantic::sv::ClassSpecialization::declaration_identity);
-        const auto old_result = old_found == specializations.end()
-            ? support::UvmRole::none : old_found->uvm_role;
-        if (old_result != result) {
-            semantic::detail::lookup_shadow_mismatch(
-                "application_simulation_impl_uvm.cpp:uvm_declared_role: role by declaration identity");
-        }
-    }
     return result;
 }
 
@@ -104,32 +80,11 @@ template <class Maps>
 // variable with role `role`; empty when the design does not declare it.
 template <class Maps>
 [[nodiscard]] std::string uvm_package_variable_path(
-    const Maps& maps, const semantic::sv::Hir& hir, const support::UvmRole role)
+    const Maps& maps, const semantic::sv::Hir&, const support::UvmRole role)
 {
     const auto found = maps.uvm_package_variable_paths.find(role);
     auto result = found == maps.uvm_package_variable_paths.end()
         ? std::string { } : found->second;
-    if (semantic::detail::verify_lookup_shadow()) {
-        // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
-        std::string old_result;
-        for (const auto& unit : hir.units()) {
-            if (!support::uvm_library(unit.uvm_role))
-                continue;
-            for (const auto id : unit.declarations) {
-                const auto* declaration = hir.find_declaration(id);
-                if (declaration != nullptr && declaration->uvm_role == role) {
-                    old_result = unit.name + "." + declaration->name;
-                    break;
-                }
-            }
-            if (!old_result.empty())
-                break;
-        }
-        if (old_result != result) {
-            semantic::detail::lookup_shadow_mismatch(
-                "application_simulation_impl_uvm.cpp:uvm_package_variable_path: path by role");
-        }
-    }
     return result;
 }
 
@@ -701,22 +656,6 @@ void Simulation::Impl::seed_uvm_coreservice(
     const auto& specializations = run_lookup();
     const auto owner_found
         = specializations.specializations_by_declaration.find(owner);
-    if (semantic::detail::verify_lookup_shadow()) {
-        // BD2 E2 shadow (verify only): the 2ca63ec8 find.
-        const auto& table = built.compiled_systemverilog_class_specializations;
-        const auto old_class = std::ranges::find(table, owner,
-            &semantic::sv::ClassSpecialization::declaration_identity);
-        const semantic::sv::ClassSpecialization* const old_pointer
-            = old_class == table.end() ? nullptr : &*old_class;
-        const semantic::sv::ClassSpecialization* const new_pointer
-            = owner_found
-                == specializations.specializations_by_declaration.end()
-            ? nullptr : owner_found->second.front();
-        if (old_pointer != new_pointer) {
-            semantic::detail::lookup_shadow_mismatch(
-                "application_simulation_impl_uvm.cpp:seed_uvm_coreservice: class by declaration identity");
-        }
-    }
     if (owner_found == specializations.specializations_by_declaration.end()
         || owner_found->second.front()->uvm_role != support::UvmRole::coreservice
         || std::ranges::none_of(owner_found->second.front()->properties,

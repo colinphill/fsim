@@ -1507,14 +1507,6 @@ use ieee.numeric_std.all;
 entity generated_vhdl_bad_block_nonvalue is
 end entity;
 architecture rtl of generated_vhdl_bad_block_nonvalue is
-  function wrong_function(value : boolean) return boolean is
-  begin
-    return value;
-  end function;
-  procedure wrong_procedure(value : boolean) is
-  begin
-    null;
-  end procedure;
   package other_math is new work.generated_vhdl_other_block_math
     generic map (bias => 3);
 begin
@@ -1522,26 +1514,6 @@ begin
     generic (type item_t);
   begin
   end block missing_type_scope;
-
-  wrong_function_scope: block is
-    generic (
-      type item_t;
-      function transform(value : item_t) return item_t);
-    generic map (
-      item_t => integer,
-      transform => wrong_function);
-  begin
-  end block wrong_function_scope;
-
-  wrong_procedure_scope: block is
-    generic (
-      type item_t;
-      procedure publish(value : item_t));
-    generic map (
-      item_t => integer,
-      publish => wrong_procedure);
-  begin
-  end block wrong_procedure_scope;
 
   wrong_package_scope: block is
     generic (
@@ -2867,10 +2839,68 @@ endmodule
     assert(!bad_block_nonvalue.ok());
     for (const auto code : {
              "FSIM-ELAB-GENTYPE-001",
-             "FSIM-ELAB-VHFUNC-005",
-             "FSIM-ELAB-VHPROC-005",
              "FSIM-ELAB-VHPKG-007"}) {
       assert(has_diagnostic(bad_block_nonvalue, code));
+    }
+
+    // A block's generic subprogram actual whose profile does not conform
+    // to the formal's is an analysis error (IEEE 1076-2019 6.5.7.2): its
+    // own source, so the other units analyze clean.
+    const auto bad_block_subprograms = fsim::frontend::parse_text(
+        "generated-bad-block-subprograms.vhd",
+        R"(
+entity generated_vhdl_bad_block_subprograms is
+end entity;
+architecture rtl of generated_vhdl_bad_block_subprograms is
+  function wrong_function(value : boolean) return boolean is
+  begin
+    return value;
+  end function;
+  procedure wrong_procedure(value : boolean) is
+  begin
+    null;
+  end procedure;
+begin
+  wrong_function_scope: block is
+    generic (
+      type item_t;
+      function transform(value : item_t) return item_t);
+    generic map (
+      item_t => integer,
+      transform => wrong_function);
+  begin
+  end block wrong_function_scope;
+
+  wrong_procedure_scope: block is
+    generic (
+      type item_t;
+      procedure publish(value : item_t));
+    generic map (
+      item_t => integer,
+      publish => wrong_procedure);
+  begin
+  end block wrong_procedure_scope;
+end architecture;
+)",
+        fsim::frontend::Language::Vhdl2008);
+    assert(bad_block_subprograms.ok());
+    const auto bad_block_subprograms_result = compile_and_elaborate(
+        bad_block_subprograms.design,
+        "vhdl:work.generated_vhdl_bad_block_subprograms(rtl)");
+    assert(!bad_block_subprograms_result.ok());
+    for (const auto formal : { "'transform'", "'publish'" }) {
+      const auto reported = std::ranges::any_of(
+          bad_block_subprograms_result.diagnostics,
+          [&](const auto& diagnostic) {
+            return diagnostic.code == "FSIM-VHDL-INST-005"
+                && diagnostic.message.find(formal) != std::string::npos;
+          });
+      if (!reported) {
+        for (const auto& diagnostic : bad_block_subprograms_result.diagnostics) {
+          std::cerr << diagnostic.code << ": " << diagnostic.message << '\n';
+        }
+      }
+      assert(reported);
     }
 
     const auto bad_block_generic = compile_and_elaborate(

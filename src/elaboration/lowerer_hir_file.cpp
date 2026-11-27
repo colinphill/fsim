@@ -7,6 +7,7 @@
 #include "fsim/frontend/output_format.hpp"
 #include "fsim/runtime/file_scanning.hpp"
 #include "fsim/semantic/vhdl_native_identity.hpp"
+#include "fsim/semantic/vhdl_subtype_marks.hpp"
 #include "fsim/support/vhdl_identifier.hpp"
 #include "fsim/support/stack_growth.hpp"
 
@@ -122,30 +123,6 @@ enum class FileProcedure : std::uint8_t {
     owrite,
     sread
 };
-
-// The predefined file operations of a file type (IEEE 1076-2019 5.5.2): they
-// have no declaration of their own, so a call is recognized by its spelling
-// and its operands. Every STD.TEXTIO, IEEE.STD_LOGIC_1164 and Synopsys
-// IEEE.STD_LOGIC_TEXTIO procedure is a native declaration instead
-// (file_native_procedure).
-// An analyzed unit stores the predefined operation of a procedure call on the
-// Statement (Statement::predefined_operation, gate BD2 E1), so the spelling
-// is read only for a call the typing did not decide and a unit analysis did
-// not type (BD2 E6).
-[[nodiscard]] FileProcedure vhdl_file_procedure_name(
-    const std::string_view name) noexcept
-{
-    const auto simple = vhdl_simple_name(name);
-    return simple == "file_open" ? FileProcedure::file_open
-        : simple == "file_close" ? FileProcedure::file_close
-        : simple == "read" ? FileProcedure::read
-        : simple == "write" ? FileProcedure::write
-        : simple == "flush" ? FileProcedure::flush
-        : simple == "file_rewind" ? FileProcedure::file_rewind
-        : simple == "file_seek" ? FileProcedure::file_seek
-        : simple == "file_truncate" ? FileProcedure::file_truncate
-        : FileProcedure::none;
-}
 
 // The file procedure an implicitly declared operation of a procedure call is
 // (IEEE 1076-2019 5.5.2); none for any other operation.
@@ -328,6 +305,23 @@ struct VhdlFileFunction {
         : *position == 2        ? std::string_view { "a" }
         : *position == 3        ? std::string_view { "r+" }
                                 : std::string_view { };
+}
+
+// The STD.STANDARD base type of a VHDL value (IEEE 1076-2008 16.3): the one
+// compile-time typing stored on it (12.5), else `subtype_row`, the STANDARD
+// row its subtype's type mark denotes (Lowerer::hir_vhdl_standard_type,
+// 12.3); none for a type of the design or another package. Never read from
+// a spelling.
+support::StandardDeclaration vhdl_value_standard_type(
+    const semantic::vhdl::Expression* expression,
+    const support::StandardDeclaration subtype_row)
+{
+    if (expression != nullptr
+        && expression->type.kind
+            == semantic::vhdl::TypeIdentity::Kind::standard) {
+        return semantic::vhdl::standard_base_type(expression->type.standard);
+    }
+    return subtype_row;
 }
 
 } // namespace
@@ -995,37 +989,11 @@ bool Lowerer::is_hir_vhdl_file_statement(
                    statement->vhdl->predefined_operation)
             != FileProcedure::none;
     }
-    const auto name = vhdl_file_procedure_name(
-        statement->vhdl->procedure.canonical.empty()
-            ? statement->vhdl->procedure.spelling
-            : statement->vhdl->procedure.canonical);
-    // A call the typing did not decide (generic file types, BD2 E4) and a
-    // unit analysis did not type (BD2 E6) have no stored identity: the
-    // spelling decides, and predefined READ, WRITE and FLUSH take a file
-    // object (IEEE 1076-2019 5.5.2) where the TEXTIO ones take a line.
-    if (name == FileProcedure::none) {
-        return false;
-    }
-    if (name != FileProcedure::read && name != FileProcedure::write
-        && name != FileProcedure::flush) {
-        return true;
-    }
-    if (statement->vhdl->procedure_arguments.empty()) {
-        return name != FileProcedure::flush;
-    }
-    const auto first = statement->vhdl->procedure_arguments.front().actual;
-    const auto selected = hir_referenced_declaration(first);
-    const auto declaration = selected
-        ? specialized_hir_unit_->find_declaration(*selected)
-        : std::nullopt;
-    return declaration && declaration->vhdl != nullptr
-        && (declaration->vhdl->form
-                == semantic::vhdl::DeclarationForm::file
-            || declaration->vhdl->object_class
-                == semantic::vhdl::ObjectClass::file
-            || hir_string_binding(
-                   *selected, statement->vhdl->scope, false)
-                .has_value());
+    // The predefined file operations (IEEE 1076-2019 5.5.2) have no
+    // declaration: a call of one is the implicit operation typing stored
+    // above. A call with neither stored identity is no file operation (gate
+    // BD2 E8: never decided by the procedure's spelling).
+    return false;
 }
 
 Lowerer::HirStringFormatStatus
@@ -3603,6 +3571,78 @@ std::optional<RegisterId> Lowerer::lower_hir_systemverilog_file_call(
     return std::nullopt;
 }
 
+std::optional<semantic::DeclarationId> Lowerer::hir_vhdl_file_object(
+    const semantic::ExpressionId expression) const
+{
+    if (specialized_hir_unit_ == nullptr) {
+        return std::nullopt;
+    }
+    // An object alias of a file denotes that file (IEEE 1076-2008 6.6.2).
+    auto declaration = hir_target_declaration(expression);
+    std::unordered_set<std::uint32_t> visited;
+    while (declaration && visited.insert(declaration->value()).second) {
+        const auto record = specialized_hir_unit_->find_declaration(
+            *declaration);
+        if (!record || record->vhdl == nullptr) {
+            return std::nullopt;
+        }
+        if (record->vhdl->form == semantic::vhdl::DeclarationForm::alias) {
+            declaration = hir_vhdl_alias_object(*declaration);
+            continue;
+        }
+        if (record->vhdl->form == semantic::vhdl::DeclarationForm::file
+            || record->vhdl->object_class
+                == semantic::vhdl::ObjectClass::file) {
+            return declaration;
+        }
+        return std::nullopt;
+    }
+    return std::nullopt;
+}
+
+bool Lowerer::hir_vhdl_standard_output_file(
+    const semantic::ExpressionId expression) const
+{
+    const auto declared = hir_vhdl_file_object(expression);
+    if (!declared) {
+        return false;
+    }
+    // A file opened on STD_OUTPUT, the logical name std.textio gives
+    // OUTPUT, is that same host file (IEEE 1076-2008 16.4).
+    const auto file = specialized_hir_unit_->find_declaration(*declared);
+    if (file && file->vhdl != nullptr
+        && semantic::vhdl_native_is(*file->vhdl,
+            semantic::VhdlNativePackage::std_textio,
+            semantic::VhdlNativeName::output)) {
+        return true;
+    }
+    if (!file || file->vhdl == nullptr
+        || file->vhdl->form != semantic::vhdl::DeclarationForm::file
+        || !file->vhdl->initializer) {
+        return false;
+    }
+    return hir_vhdl_standard_output_logical_name(*file->vhdl->initializer);
+}
+
+bool Lowerer::hir_vhdl_standard_output_logical_name(
+    const semantic::ExpressionId logical_name) const
+{
+    // The host file logical name (IEEE 1076-2008 5.5.2, 16.4).
+    const auto value
+        = specialized_hir_unit_->evaluate_string_expression(logical_name);
+    return value && *value == "STD_OUTPUT";
+}
+
+bool Lowerer::hir_vhdl_standard_input_logical_name(
+    const semantic::ExpressionId logical_name) const
+{
+    // The host file logical name of the host standard input, the one
+    // std.textio gives INPUT (IEEE 1076-2008 5.5.2, 16.4).
+    const auto value
+        = specialized_hir_unit_->evaluate_string_expression(logical_name);
+    return value && *value == "STD_INPUT";
+}
+
 bool Lowerer::lower_hir_vhdl_file_statement(
     const semantic::StatementId statement_id)
 {
@@ -3631,10 +3671,9 @@ bool Lowerer::lower_hir_vhdl_file_statement(
         name = file_predefined_procedure(call.predefined_operation);
         predefined = true;
     } else {
-        // Spelling: a call the typing did not decide (BD2 E4) and a unit
-        // analysis did not type (BD2 E6); the caller decided
-        // is_hir_vhdl_file_statement first.
-        name = vhdl_file_procedure_name(call.procedure.text());
+        // Neither stored identity (is_hir_vhdl_file_statement): no file
+        // operation (gate BD2 E8: never decided by spelling).
+        name = FileProcedure::none;
     }
     if (name == FileProcedure::none) {
         return false;
@@ -3712,7 +3751,7 @@ bool Lowerer::lower_hir_vhdl_file_statement(
     };
     const auto file_binding = [&](const semantic::ExpressionId value)
         -> std::optional<HirRuntimeBinding> {
-        const auto declaration_id = hir_target_declaration(value);
+        const auto declaration_id = hir_vhdl_file_object(value);
         const auto declaration = declaration_id
             ? specialized_hir_unit_->find_declaration(*declaration_id)
             : std::nullopt;
@@ -3753,7 +3792,7 @@ bool Lowerer::lower_hir_vhdl_file_statement(
                     *stored->vhdl->element_subtype);
             }
         }
-        const auto declaration_id = hir_target_declaration(value);
+        const auto declaration_id = hir_vhdl_file_object(value);
         const auto declaration = declaration_id
             ? specialized_hir_unit_->find_declaration(*declaration_id)
             : std::nullopt;
@@ -3777,7 +3816,7 @@ bool Lowerer::lower_hir_vhdl_file_statement(
             *type->vhdl->element_subtype);
     };
     const auto standard_text_file = [&](const semantic::ExpressionId value) {
-        const auto declaration_id = hir_target_declaration(value);
+        const auto declaration_id = hir_vhdl_file_object(value);
         const auto declaration = declaration_id
             ? specialized_hir_unit_->find_declaration(*declaration_id)
             : std::nullopt;
@@ -3795,7 +3834,7 @@ bool Lowerer::lower_hir_vhdl_file_statement(
     // 1076-2019 16.4); a file type declared `is file of string` is another
     // type (5.5.1) and matches none of them.
     const auto textio_text_file = [&](const semantic::ExpressionId value) {
-        const auto declaration_id = hir_target_declaration(value);
+        const auto declaration_id = hir_vhdl_file_object(value);
         const auto declaration = declaration_id
             ? specialized_hir_unit_->find_declaration(*declaration_id)
             : std::nullopt;
@@ -3805,28 +3844,7 @@ bool Lowerer::lower_hir_vhdl_file_statement(
                 == semantic::vhdl::ProvidedType::textio_text;
     };
     const auto standard_output = [&](const semantic::ExpressionId value) {
-        if (const auto declared = hir_target_declaration(value)) {
-            // A file opened on STD_OUTPUT, the logical name std.textio
-            // gives OUTPUT, is that same host file (IEEE 1076-2008 16.4).
-            const auto file = specialized_hir_unit_->find_declaration(
-                *declared);
-            if (file && file->vhdl != nullptr
-                && semantic::vhdl_native_is(*file->vhdl,
-                    semantic::VhdlNativePackage::std_textio,
-                    semantic::VhdlNativeName::output)) {
-                return true;
-            }
-            if (!file || file->vhdl == nullptr
-                || file->vhdl->form != semantic::vhdl::DeclarationForm::file
-                || !file->vhdl->initializer) {
-                return false;
-            }
-            const auto logical_name
-                = specialized_hir_unit_->evaluate_string_expression(
-                    *file->vhdl->initializer);
-            return logical_name && *logical_name == "STD_OUTPUT";
-        }
-        return false;
+        return hir_vhdl_standard_output_file(value);
     };
     enum class TextioScalarClass : std::uint8_t {
         unsupported,
@@ -3910,24 +3928,30 @@ bool Lowerer::lower_hir_vhdl_file_statement(
         if (!subtype) {
             return TextioScalarClass::unsupported;
         }
-        const auto subtype_name = vhdl_simple_name(
-            subtype->type_mark.spelling);
-        if (subtype_name == "character") {
+        // The STD.STANDARD type typing gave the value (IEEE 1076-2008 12.5,
+        // 16.3), else the provided type its subtype's mark denotes (12.3);
+        // never a spelling.
+        const auto standard = vhdl_value_standard_type(
+            expression ? expression->vhdl : nullptr,
+            hir_vhdl_standard_type(*subtype));
+        switch (standard) {
+        case support::StandardDeclaration::character:
             return TextioScalarClass::character;
-        }
-        if (subtype_name == "integer" || subtype_name == "natural"
-            || subtype_name == "positive") {
+        case support::StandardDeclaration::integer:
             return TextioScalarClass::integer;
-        }
-        if (subtype_name == "boolean") {
+        case support::StandardDeclaration::boolean:
             return TextioScalarClass::boolean;
-        }
-        if (subtype_name == "bit") {
+        case support::StandardDeclaration::bit:
             return TextioScalarClass::bit;
+        case support::StandardDeclaration::bit_vector:
+            return TextioScalarClass::bit_vector;
+        default:
+            break;
         }
         if (const auto logic9 = logic9_class(subtype->type_mark.target)) {
             return *logic9;
         }
+        // Another enumeration type has no TextIO image here.
         auto type_id = subtype->type_mark.target;
         std::unordered_set<std::uint32_t> visiting;
         while (type_id.valid()
@@ -3935,13 +3959,6 @@ bool Lowerer::lower_hir_vhdl_file_statement(
             const auto type = specialized_hir_unit_->find_type(type_id);
             if (!type || type->vhdl == nullptr) {
                 break;
-            }
-            const auto type_name = vhdl_simple_name(type->vhdl->name);
-            if (type_name == "character") {
-                return TextioScalarClass::character;
-            }
-            if (type_name == "bit_vector") {
-                return TextioScalarClass::bit_vector;
             }
             if (type->vhdl->form
                 == semantic::vhdl::TypeForm::enumeration) {
@@ -3952,21 +3969,7 @@ bool Lowerer::lower_hir_vhdl_file_statement(
                     != semantic::vhdl::TypeForm::alias) {
                 break;
             }
-            const auto base_name = vhdl_simple_name(
-                type->vhdl->base.type_mark.spelling);
-            if (base_name == "character") {
-                return TextioScalarClass::character;
-            }
-            if (base_name == "bit_vector") {
-                return TextioScalarClass::bit_vector;
-            }
             type_id = type->vhdl->base.type_mark.target;
-        }
-        if (subtype->domain == semantic::vhdl::ValueDomain::bit2
-            && subtype->executable_width
-            && *subtype->executable_width > 1U
-            && subtype_name == "bit_vector") {
-            return TextioScalarClass::bit_vector;
         }
         return subtype->domain == semantic::vhdl::ValueDomain::integer
             ? TextioScalarClass::integer
@@ -4154,12 +4157,18 @@ bool Lowerer::lower_hir_vhdl_file_statement(
             const auto status_subtype = status_actual
                 ? hir_vhdl_expression_subtype(*status_actual)
                 : std::nullopt;
-            const auto status_type = status_subtype
-                ? vhdl_simple_name(
-                      status_subtype->type_mark.spelling)
-                : std::string_view { };
+            // An object of type FILE_OPEN_STATUS (16.3), by its stored
+            // type identity.
+            const auto status_expression = status_actual
+                ? specialized_hir_unit_->find_expression(*status_actual)
+                : std::nullopt;
+            const auto status_type = vhdl_value_standard_type(
+                status_expression ? status_expression->vhdl : nullptr,
+                status_subtype ? hir_vhdl_standard_type(*status_subtype)
+                               : support::StandardDeclaration::none);
             if (!status_binding || !status_binding->local
-                || status_type != "file_open_status") {
+                || status_type
+                    != support::StandardDeclaration::file_open_status) {
                 return fail("FSIM-ELAB-VHFILE-008",
                     "file_open status actual must be a writable "
                     "file_open_status object");
@@ -4463,18 +4472,18 @@ bool Lowerer::lower_hir_vhdl_file_statement(
                     if (!subtype) {
                         return false;
                     }
-                    const auto is_time_name = [](const std::string_view name) {
-                        return name == "time" || name == "delay_length";
-                    };
-                    if (is_time_name(vhdl_simple_name(
-                            subtype->type_mark.spelling))) {
+                    // TIME or a subtype of it (DELAY_LENGTH), by the
+                    // stored type identity (16.3).
+                    const auto typed
+                        = specialized_hir_unit_->find_expression(*value);
+                    if (vhdl_value_standard_type(
+                            typed ? typed->vhdl : nullptr,
+                            hir_vhdl_standard_type(*subtype))
+                        == support::StandardDeclaration::time) {
                         return true;
                     }
-                    const auto* base = semantic::vhdl_base_type_definition(
-                        *specialized_hir_unit_, subtype->type_mark.target);
-                    return base != nullptr
-                        && base->form == semantic::vhdl::TypeForm::physical
-                        && is_time_name(vhdl_simple_name(base->name));
+                    // A subtype of TIME declared in the design.
+                    return hir_vhdl_time_expression(*value);
                 };
                 if (value_class == TextioScalarClass::integer
                     && time_target()) {
@@ -4665,16 +4674,16 @@ bool Lowerer::lower_hir_vhdl_file_statement(
         // IEEE 1076-2008 16.4: WRITE of TIME takes a UNIT and WRITE of
         // REAL takes DIGITS as the fifth parameter.
         const bool time_value = hir_vhdl_time_expression(*value);
-        const auto value_type_name = [&] {
+        // REAL by the value's stored type identity (16.3).
+        const auto value_standard_type = [&] {
             const auto subtype = hir_vhdl_expression_subtype(*value);
-            if (!subtype) {
-                return std::string { };
-            }
-            auto name = std::string_view { subtype->type_mark.spelling };
-            name = simple_name_of(name);
-            return std::string { name };
+            const auto typed = specialized_hir_unit_->find_expression(*value);
+            return vhdl_value_standard_type(typed ? typed->vhdl : nullptr,
+                subtype ? hir_vhdl_standard_type(*subtype)
+                        : support::StandardDeclaration::none);
         }();
-        const bool real_value = value_type_name == "real"
+        const bool real_value
+            = value_standard_type == support::StandardDeclaration::real
             || hir_systemverilog_scalar_kind(*value)
                 == frontend::SystemVerilogScalarKind::Real
             || hir_vhdl_expression_is_real(*value);
@@ -5013,8 +5022,10 @@ bool Lowerer::lower_hir_vhdl_file_statement(
                     = vhdl_expression != nullptr
                     && vhdl_expression->kind
                         == semantic::vhdl::ExpressionKind::integer_literal
-                    && vhdl_expression->builtin_nominal
-                    && vhdl_expression->nominal_type == "time"
+                    && vhdl_expression->type.kind
+                        == semantic::vhdl::TypeIdentity::Kind::standard
+                    && vhdl_expression->type.standard
+                        == support::StandardDeclaration::time
                     && vhdl_expression->folded
                     && vhdl_expression->referenced_name
                     && !vhdl_expression->referenced_name->selected
@@ -5222,14 +5233,22 @@ bool Lowerer::lower_hir_vhdl_file_statement(
         const auto user_enumeration = [&] {
             const auto subtype = hir_vhdl_expression_subtype(*value);
             // Nor does it for the STANDARD enumerations SEVERITY_LEVEL,
-            // FILE_OPEN_KIND and FILE_OPEN_STATUS.
-            if (subtype) {
-                const auto mark = lowercase_ascii_copy(
-                    simple_name_of(subtype->type_mark.spelling));
-                if (mark == "severity_level" || mark == "file_open_kind"
-                    || mark == "file_open_status") {
-                    return true;
-                }
+            // FILE_OPEN_KIND and FILE_OPEN_STATUS; it does for BIT,
+            // BOOLEAN and CHARACTER (by the stored type identity, 16.3).
+            const auto typed = specialized_hir_unit_->find_expression(*value);
+            switch (vhdl_value_standard_type(typed ? typed->vhdl : nullptr,
+                subtype ? hir_vhdl_standard_type(*subtype)
+                        : support::StandardDeclaration::none)) {
+            case support::StandardDeclaration::severity_level:
+            case support::StandardDeclaration::file_open_kind:
+            case support::StandardDeclaration::file_open_status:
+                return true;
+            case support::StandardDeclaration::bit:
+            case support::StandardDeclaration::boolean:
+            case support::StandardDeclaration::character:
+                return false;
+            default:
+                break;
             }
             auto type_id = subtype ? subtype->type_mark.target
                                    : semantic::TypeId { };
@@ -5241,11 +5260,8 @@ bool Lowerer::lower_hir_vhdl_file_statement(
                 }
                 if (type->vhdl->form
                     == semantic::vhdl::TypeForm::enumeration) {
-                    const auto name = vhdl_simple_name(type->vhdl->name);
                     return !semantic::vhdl_native_logic9(
-                               *specialized_hir_unit_, type_id)
-                        && name != "bit" && name != "boolean"
-                        && name != "character";
+                        *specialized_hir_unit_, type_id);
                 }
                 if (type->vhdl->form != semantic::vhdl::TypeForm::subtype
                     && type->vhdl->form

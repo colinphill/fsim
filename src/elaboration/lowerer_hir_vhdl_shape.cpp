@@ -6,6 +6,7 @@
 // an expression names (its declared subtype, the actual a formal or port takes
 // its bounds from, an alias's object) and the selections applied to it.
 #include "fsim/semantic/vhdl_subtype_marks.hpp"
+#include "fsim/support/trace.hpp"
 #include "lowerer_internal.hpp"
 
 #include <limits>
@@ -23,13 +24,10 @@ namespace {
     using semantic::vhdl::RangeConstraint;
     using semantic::vhdl::RangeKind;
 
-    // FSIM_VHDL_SHAPE_TRACE prints composed shapes; read once, as shape
-    // queries run for most VHDL expressions.
+    // The hir-vhdl-shape channel records composed shapes.
     bool vhdl_shape_trace()
     {
-        static const bool enabled
-            = std::getenv("FSIM_VHDL_SHAPE_TRACE") != nullptr;
-        return enabled;
+        return support::trace_enabled(support::TraceChannel::hir_vhdl_shape);
     }
 
     template <typename Range>
@@ -486,33 +484,6 @@ bool Lowerer::hir_vhdl_contextual_result_local(
     return false;
 }
 
-std::optional<semantic::vhdl::SubtypeIndication>
-Lowerer::hir_vhdl_bound_formal_subtype(
-    const semantic::DeclarationId formal) const
-{
-    for (auto frame = hir_generic_binding_frames_.rbegin();
-         frame != hir_generic_binding_frames_.rend(); ++frame) {
-        const auto bound = std::ranges::find(*frame, formal,
-            &semantic::CompiledActualBinding::formal);
-        if (bound == frame->end()) {
-            continue;
-        }
-        const auto declaration = specialized_hir_unit_ != nullptr
-            ? specialized_hir_unit_->find_declaration(formal)
-            : std::nullopt;
-        // Only an object's binding carries its actual's subtype; a generic
-        // type's carries the type it denotes.
-        if (!bound->vhdl_type || !declaration || declaration->vhdl == nullptr
-            || declaration->vhdl->form
-                == semantic::vhdl::DeclarationForm::generic_type) {
-            return std::nullopt;
-        }
-        return hir_effective_vhdl_subtype(*bound->vhdl_type)
-            .value_or(*bound->vhdl_type);
-    }
-    return std::nullopt;
-}
-
 std::optional<Lowerer::HirVhdlShape> Lowerer::hir_vhdl_object_facts(
     const semantic::DeclarationId declaration,
     const std::size_t dimensions) const
@@ -546,70 +517,23 @@ std::optional<Lowerer::HirVhdlShape> Lowerer::hir_vhdl_object_facts(
         formal = true;
         object.element_constraints = *constraints;
     }
-    // A formal a shape proof binds to a call's actual has that actual's
-    // subtype (IEEE 1076-2008 4.2.2.2).
-    if (!formal) {
-        if (const auto bound = hir_vhdl_bound_formal_subtype(declaration)) {
-            auto shape = hir_vhdl_subtype_shape(*bound, hir_process_scope_);
-            if (shape && shape->complete()
-                && (!shape->ranges.empty()
-                    || !shape->element_constraints.empty())) {
-                return shape;
-            }
-        }
-    }
+    // A formal of a call a shape proof reads, or of a body lowered in its
+    // call's derived parameter unit, has its actual's subtype in its own
+    // declaration there (IEEE 1076-2008 4.2.2.2; K4 B3), which
+    // hir_vhdl_object_shape reads before these facts.
+
     // An object alias whose subtype indication leaves index ranges or
     // element bounds open takes them from the aliased object
     // (IEEE 1076-2008 6.6.2).
     if (!formal) {
         if (const auto aliased = hir_vhdl_alias_object(declaration)) {
-            // A formal bound to its call's actual has that actual's shape.
-            std::optional<HirVhdlShape> shape;
-            for (auto frame = hir_generic_binding_frames_.rbegin();
-                 !shape && frame != hir_generic_binding_frames_.rend();
-                 ++frame) {
-                const auto bound = std::ranges::find(*frame, *aliased,
-                    &semantic::CompiledActualBinding::formal);
-                if (bound != frame->end()) {
-                    if (bound->expression) {
-                        shape = hir_vhdl_shape(*bound->expression);
-                    }
-                    break;
-                }
-            }
-            if (!shape) {
-                shape = hir_vhdl_object_shape(*aliased, hir_process_scope_);
-            }
-            if (shape) {
+            // An aliased formal's shape is its declaration's in the derived
+            // parameter unit (K4 B3); an aliased generic constant's is its
+            // actual's (below, through hir_vhdl_object_shape).
+            if (auto shape
+                = hir_vhdl_object_shape(*aliased, hir_process_scope_)) {
                 return shape;
             }
-        }
-    }
-    // A generic constant of an unconstrained array subtype has the shape
-    // of the actual its instance binds (IEEE 1076-2008 6.5.6.2); a literal
-    // or aggregate actual takes the generic's subtype as its context.
-    if (!formal) {
-        for (auto frame = hir_generic_binding_frames_.rbegin();
-             frame != hir_generic_binding_frames_.rend(); ++frame) {
-            const auto bound = std::ranges::find(*frame, declaration,
-                &semantic::CompiledActualBinding::formal);
-            if (bound == frame->end()) {
-                continue;
-            }
-            const auto declared = specialized_hir_unit_ != nullptr
-                ? specialized_hir_unit_->find_declaration(declaration)
-                : std::nullopt;
-            if (bound->expression && declared && declared->vhdl != nullptr
-                && declared->vhdl->form
-                    == semantic::vhdl::DeclarationForm::generic_constant
-                && declared->vhdl->subtype) {
-                auto shape = hir_vhdl_contextual_shape(*bound->expression,
-                    *declared->vhdl->subtype, declared->vhdl->scope);
-                if (shape && shape->complete()) {
-                    return shape;
-                }
-            }
-            break;
         }
     }
     if (!formal) {
@@ -942,7 +866,8 @@ std::optional<Lowerer::HirVhdlShape> Lowerer::compute_hir_vhdl_shape(
     std::optional<HirVhdlShape> facts;
     const bool concatenation
         = (source.kind == Kind::concatenation && source.operands.size() >= 2U)
-        || (source.kind == Kind::binary && source.text == "&"
+        || (source.kind == Kind::binary
+            && source.operator_symbol == support::VhdlOperator::concat
             && source.operands.size() == 2U);
     // A function call, with or without actuals, has its result's shape
     // (IEEE 1076-2008 10.13).
@@ -974,52 +899,24 @@ std::optional<Lowerer::HirVhdlShape> Lowerer::compute_hir_vhdl_shape(
     // operators (9.2.4) of one-dimensional arrays: the result has the
     // index range of the operand (the left one, when both are arrays), so
     // a formal that takes the result for its actual has its bounds.
-    // Overloads outside STD.STANDARD choose their own result subtype.
+    // Whether the predefined operation applies is typing's decision
+    // (12.5; applied_operator): an explicitly declared overload chooses
+    // its own result subtype, and an undecided node takes no predefined
+    // rule by its symbol (gate BD2 E7.1).
+    const auto applied = semantic::vhdl::applied_operator(source);
+    const auto applied_symbol = applied.application
+            == semantic::vhdl::OperatorApplication::predefined
+        ? semantic::vhdl::operator_of_predefined(
+              applied.operation, source.operands.size())
+        : support::VhdlOperator::none;
     const auto shifting = source.kind == Kind::binary
-        && source.operands.size() == 2U
-        && (equal_ignoring_ascii_case(source.text, "sll")
-            || equal_ignoring_ascii_case(source.text, "srl")
-            || equal_ignoring_ascii_case(source.text, "sla")
-            || equal_ignoring_ascii_case(source.text, "sra")
-            || equal_ignoring_ascii_case(source.text, "rol")
-            || equal_ignoring_ascii_case(source.text, "ror"));
+        && source.operands.size() == 2U && support::is_shift(applied_symbol);
     const auto predefined_array_operator
-        = ((source.kind == Kind::unary && source.operands.size() == 1U
-               && equal_ignoring_ascii_case(source.text, "not"))
-              || (source.kind == Kind::binary && source.operands.size() == 2U
-                  && (equal_ignoring_ascii_case(source.text, "and")
-                      || equal_ignoring_ascii_case(source.text, "or")
-                      || equal_ignoring_ascii_case(source.text, "nand")
-                      || equal_ignoring_ascii_case(source.text, "nor")
-                      || equal_ignoring_ascii_case(source.text, "xor")
-                      || equal_ignoring_ascii_case(source.text, "xnor")))
-              || shifting)
-        && (source.builtin_operator
-                == semantic::vhdl::BuiltinOperatorIdentity::none
-            // The linker marks every logical operator STD_LOGIC_1164 makes
-            // visible; one with an operand of a predefined vector
-            // (BIT_VECTOR, BOOLEAN_VECTOR: no declared type) is the
-            // predefined operator of that type.
-            || std::ranges::any_of(source.operands, [&](const auto operand) {
-                   const auto operand_subtype = hir_vhdl_expression_subtype(operand);
-                   using Identity = semantic::vhdl::BuiltinTypeIdentity;
-                   return operand_subtype
-                       && (operand_subtype->builtin_type == Identity::std_standard_bit_vector
-                           || operand_subtype->builtin_type
-                               == Identity::std_standard_boolean_vector);
-               }))
-        && [&] {
-               const auto selected = source.referenced_name
-                   ? source.referenced_name->selected
-                   : std::nullopt;
-               const auto overload = selected
-                   ? specialized_hir_unit_->find_declaration(*selected)
-                   : std::nullopt;
-               return !overload || overload->vhdl == nullptr
-                   || !overload->vhdl->scope.valid()
-                   || specialized_hir_unit_->design().vhdl_scope_in_package(
-                       overload->vhdl->scope, "std", "standard");
-           }();
+        = (source.kind == Kind::unary && source.operands.size() == 1U
+              && applied_symbol == support::VhdlOperator::not_)
+        || (source.kind == Kind::binary && source.operands.size() == 2U
+            && support::is_logical(applied_symbol))
+        || shifting;
     // A concatenation of predefined vectors (BIT_VECTOR) names no declared
     // array type; the result has its array operands' type, whose bounds the
     // concatenation sets itself (9.2.5).
@@ -1377,24 +1274,27 @@ std::optional<Lowerer::HirVhdlShape> Lowerer::compute_hir_vhdl_shape(
     }
     // FSIM_VHDL_SHAPE_TRACE prints each composed shape.
     if (vhdl_shape_trace()) {
-        std::cerr << "[fsim-vhdl-shape] expression=" << expression_id.value()
-                  << " kind=" << static_cast<int>(source.kind) << " text="
-                  << source.text << " facts=" << facts.has_value();
+        std::string record = "expression="
+            + std::to_string(expression_id.value()) + " kind="
+            + std::to_string(static_cast<int>(source.kind)) + " text="
+            + source.text + " facts=" + (facts.has_value() ? "1" : "0");
         if (result) {
-            std::cerr << " ranges=";
+            record += " ranges=";
             for (const auto& range : result->ranges) {
                 if (range) {
-                    std::cerr << range->left << (range->descending ? "d" : "a")
-                              << range->right << ',';
+                    record += std::to_string(range->left)
+                        + (range->descending ? "d" : "a")
+                        + std::to_string(range->right) + ',';
                 } else {
-                    std::cerr << "?,";
+                    record += "?,";
                 }
             }
-            std::cerr << " elements=" << result->element_constraints.size();
+            record += " elements="
+                + std::to_string(result->element_constraints.size());
         } else {
-            std::cerr << " none";
+            record += " none";
         }
-        std::cerr << '\n';
+        support::trace(support::TraceChannel::hir_vhdl_shape, record);
     }
     return result;
 }
@@ -1517,16 +1417,20 @@ Lowerer::hir_vhdl_initialized_object_subtype(
                 initializer, declared, scope);
         }
         if (vhdl_shape_trace()) {
-            std::cerr << "[fsim-vhdl-shape] initialized expression="
-                      << initializer.value() << " open="
-                      << (open ? static_cast<int>(open->ranges.size()) : -1)
-                      << " mark=" << declared.type_mark.spelling << "/"
-                      << declared.type_mark.target.valid() << "/"
-                      << static_cast<int>(hir_vhdl_subtype_chain(
-                             declared, scope).builtin)
-                      << " named=" << named.has_value() << " width="
-                      << (width ? static_cast<long long>(*width) : -1LL)
-                      << '\n';
+            support::trace(support::TraceChannel::hir_vhdl_shape,
+                "initialized expression="
+                    + std::to_string(initializer.value()) + " open="
+                    + std::to_string(open
+                            ? static_cast<int>(open->ranges.size())
+                            : -1)
+                    + " mark=" + declared.type_mark.spelling + "/"
+                    + (declared.type_mark.target.valid() ? "1" : "0") + "/"
+                    + std::to_string(static_cast<int>(
+                        hir_vhdl_subtype_chain(declared, scope).builtin))
+                    + " named=" + (named.has_value() ? "1" : "0")
+                    + " width="
+                    + std::to_string(
+                        width ? static_cast<long long>(*width) : -1LL));
         }
         if (named) {
             HirVhdlShape contextual;
@@ -1630,11 +1534,11 @@ std::optional<Lowerer::HirVhdlShape> Lowerer::hir_vhdl_contextual_shape(
     auto contextual = subtype ? hir_vhdl_subtype_shape(*subtype, scope)
                               : std::nullopt;
     if (vhdl_shape_trace()) {
-        std::cerr << "[fsim-vhdl-shape] contextual expression="
-                  << expression_id.value() << " context="
-                  << context.type_mark.spelling << " subtype="
-                  << subtype.has_value() << " complete="
-                  << (contextual && contextual->complete()) << '\n';
+        support::trace(support::TraceChannel::hir_vhdl_shape,
+            "contextual expression=" + std::to_string(expression_id.value())
+                + " context=" + context.type_mark.spelling + " subtype="
+                + (subtype.has_value() ? "1" : "0") + " complete="
+                + (contextual && contextual->complete() ? "1" : "0"));
     }
     return contextual && contextual->complete() ? contextual : shape;
 }

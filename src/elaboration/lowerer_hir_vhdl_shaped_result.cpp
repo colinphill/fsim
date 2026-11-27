@@ -7,35 +7,37 @@
 #include "lowerer_internal.hpp"
 
 #include <optional>
-#include <string_view>
 #include <utility>
 
 namespace fsim::elaboration {
 namespace {
 
 using semantic::vhdl::ExpressionKind;
+using Attribute = semantic::vhdl::PredefinedAttribute;
 
-std::optional<VhdlShapedAttribute> shaped_attribute(const std::string_view text)
+// The array attribute (16.2.3) typing stored for an attribute name (12.5).
+std::optional<VhdlShapedAttribute> shaped_attribute(
+    const semantic::vhdl::Expression& node)
 {
-    if (text == "'left") {
+    if (!node.predefined_attribute) {
+        return std::nullopt;
+    }
+    switch (*node.predefined_attribute) {
+    case Attribute::left:
         return VhdlShapedAttribute::left;
-    }
-    if (text == "'right") {
+    case Attribute::right:
         return VhdlShapedAttribute::right;
-    }
-    if (text == "'low") {
+    case Attribute::low:
         return VhdlShapedAttribute::low;
-    }
-    if (text == "'high") {
+    case Attribute::high:
         return VhdlShapedAttribute::high;
-    }
-    if (text == "'length") {
+    case Attribute::length:
         return VhdlShapedAttribute::length;
-    }
-    if (text == "'ascending") {
+    case Attribute::ascending:
         return VhdlShapedAttribute::ascending;
+    default:
+        return std::nullopt;
     }
-    return std::nullopt;
 }
 
 } // namespace
@@ -55,7 +57,7 @@ Lowerer::hir_vhdl_shaped_call_profile(
         || (expression->vhdl->kind != ExpressionKind::call
             && expression->vhdl->kind != ExpressionKind::unary
             && expression->vhdl->kind != ExpressionKind::binary)
-        || expression->vhdl->text.starts_with('\'')
+        || expression->vhdl->predefined_attribute
         || expression->vhdl->marker != support::ExpressionMarker::none
         || expression->vhdl->text.starts_with('@')) {
         return std::nullopt;
@@ -92,9 +94,11 @@ std::optional<ContainerRegisterId> Lowerer::lower_hir_vhdl_shaped_call(
     const semantic::ExpressionId expression_id,
     const HirVhdlShapedProfile& profile)
 {
-    hir_vhdl_shaped_call_request_ = std::pair { expression_id.value(), profile };
+    // A call among another shaped call's actuals keeps that call's request.
+    auto outer = std::exchange(hir_vhdl_shaped_call_request_,
+        std::pair { expression_id.value(), profile });
     const auto value = lower_hir_function_call_value(expression_id, 0U);
-    hir_vhdl_shaped_call_request_.reset();
+    hir_vhdl_shaped_call_request_ = std::move(outer);
     if (!value || !value->container || value->container->type != profile.type) {
         return std::nullopt;
     }
@@ -182,7 +186,7 @@ Lowerer::lower_hir_vhdl_shaped_range_use(
     // `f(x)'left`: the call is evaluated and its result's range read.
     if (source.kind == ExpressionKind::call && !source.operands.empty()
         && source.operands.size() <= 2U) {
-        const auto attribute = shaped_attribute(source.text);
+        const auto attribute = shaped_attribute(source);
         if (!attribute || !call_prefix(source.operands.front())) {
             return std::nullopt;
         }
@@ -210,11 +214,56 @@ Lowerer::lower_hir_vhdl_shaped_range_use(
     }
     const auto selector = specialized_hir_unit_->find_expression(
         source.operands[1]);
+    // `f(x)(i)`: an element of a call's result whose bounds are those of
+    // the value its function returns (4.2.1, 8.4): the call is evaluated
+    // and the element its index names read, the index checked against the
+    // result's range.
+    if (call_prefix(source.operands.front())
+        && !(selector && selector->vhdl != nullptr
+            && selector->vhdl->kind == ExpressionKind::call
+            && (selector->vhdl->predefined_attribute == Attribute::range
+                || selector->vhdl->predefined_attribute
+                    == Attribute::reverse_range))) {
+        const auto profile = hir_vhdl_shaped_call_profile(
+            source.operands.front());
+        if (!profile) {
+            return std::nullopt;
+        }
+        const auto container = lower_hir_vhdl_shaped_call(
+            source.operands.front(), *profile);
+        const auto index = container
+            ? lower_hir_expression(source.operands[1],
+                  hir_expression_width(source.operands[1], hir_process_scope_)
+                      .value_or(32U))
+            : std::nullopt;
+        if (!index) {
+            return std::optional<RegisterId> { };
+        }
+        const auto width = profile->element_width;
+        // A STRING's element is read as the CHARACTER scalar it is.
+        const auto destination = allocate_register(width,
+            profile->element_domain == frontend::ValueDomain::String
+                ? frontend::ValueDomain::Bit2
+                : profile->element_domain);
+        VhdlShaped operation;
+        operation.operation = VhdlShapedOperation::element_read;
+        operation.target = *container;
+        operation.source = *container;
+        operation.value = destination;
+        operation.operands.push_back(*index);
+        operation.width = static_cast<std::uint32_t>(width);
+        process_.operations.emplace_back(std::move(operation));
+        return std::optional { expected_width != 0U && expected_width != width
+                ? resize_register(destination, expected_width,
+                      profile->element_signed)
+                : destination };
+    }
     if (!selector || selector->vhdl == nullptr
         || selector->vhdl->kind != ExpressionKind::call
         || selector->vhdl->operands.empty()
-        || (selector->vhdl->text != "'range"
-            && selector->vhdl->text != "'reverse_range")) {
+        || (selector->vhdl->predefined_attribute != Attribute::range
+            && selector->vhdl->predefined_attribute
+                != Attribute::reverse_range)) {
         return std::nullopt;
     }
     const auto range_prefix = selector->vhdl->operands.front();
@@ -260,7 +309,8 @@ Lowerer::lower_hir_vhdl_shaped_range_use(
         return std::optional<RegisterId> { };
     }
     // The slice's direction is the prefix's (8.5).
-    const bool reverse = selector->vhdl->text == "'reverse_range";
+    const bool reverse
+        = selector->vhdl->predefined_attribute == Attribute::reverse_range;
     const auto ascending = resize_register(
         query(*container, VhdlShapedAttribute::ascending, *selected, 1U), 32U,
         false);

@@ -84,10 +84,12 @@ bool validate_workspace_dependencies(const WorkspaceCatalogs&, diagnostic::Engin
 /// The digest of a set of project bindings (fsim::bind) as compile records
 /// it with its objects (workspace::ArtifactRecord::bindings_digest): the
 /// payload checksum ("xxh64:" and sixteen hex digits) of the canonical form,
-/// each binding's instance path, target and resolver in that order, the
-/// bindings sorted by those three fields, every text length-prefixed and an
-/// absent target or resolver distinct from an empty one. The empty set has
-/// a digest of its own.
+/// each binding's instance path exactly as written (so any edit of its
+/// spelling, the case of a letter included, changes the digest and the
+/// objects must be compiled again, FSIM-WS-004), target and resolver in that
+/// order, the bindings sorted by those three fields, every text
+/// length-prefixed and an absent target or resolver distinct from an empty
+/// one. The empty set has a digest of its own.
 [[nodiscard]] std::string workspace_bindings_digest(
     std::span<const project::Binding> bindings);
 /// Whether name analysis of `units` of `design` reads the project bindings:

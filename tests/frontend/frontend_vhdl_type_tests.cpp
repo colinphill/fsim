@@ -125,12 +125,16 @@ end architecture;
       UnitKind::VhdlEntity, "integer_subtypes");
   require(constrained_entity != nullptr &&
               constrained_entity->ports.size() == 4 &&
-              constrained_entity->ports[0].type.integer_range &&
-              constrained_entity->ports[0].type.integer_range->left == 0 &&
-              constrained_entity->ports[0].type.integer_range->right ==
-                  std::numeric_limits<std::int32_t>::max() &&
-              constrained_entity->ports[1].type.integer_range &&
-              constrained_entity->ports[1].type.integer_range->left == 1 &&
+              // NATURAL and POSITIVE are integer marks whose range is the
+              // resolved STANDARD row's (analysis, IEEE 1076-2008 12.3):
+              // the parser decides no range from the spelling.
+              constrained_entity->ports[0].type.domain ==
+                  ValueDomain::Integer &&
+              !constrained_entity->ports[0].type.integer_range &&
+              constrained_entity->ports[0].type.width() == 32 &&
+              constrained_entity->ports[1].type.domain ==
+                  ValueDomain::Integer &&
+              !constrained_entity->ports[1].type.integer_range &&
               constrained_entity->ports[2].type.integer_range &&
               constrained_entity->ports[2].type.integer_range->left == -5 &&
               constrained_entity->ports[2].type.integer_range->right == 7 &&
@@ -141,7 +145,7 @@ end architecture;
               constrained_entity->ports[3].type.integer_range->right == -2 &&
               constrained_entity->ports[3].type.integer_range->descending &&
               constrained_entity->ports[3].type.width() == 32,
-          "integer subtype HIR retains fixed width, bounds, and direction");
+          "integer subtype HIR retains fixed width, explicit bounds, and direction");
 }
 
 void test_vhdl_subtype_declarations() {
@@ -214,9 +218,10 @@ end architecture;
               package.type_aliases[5].type.integer_range &&
               package.type_aliases[5].type.integer_range->left == 0 &&
               package.type_aliases[5].type.integer_range->right == 15 &&
-              package.type_aliases[5].type.integer_base_range &&
-              package.type_aliases[5].type.integer_base_range->left == 0,
-          "built-in integer subtype HIR retains derived and base constraints");
+              // The base range is the resolved mark's (analysis, IEEE
+              // 1076-2008 12.3), never one decided by its spelling.
+              !package.type_aliases[5].type.integer_base_range,
+          "built-in integer subtype HIR retains its derived constraint");
   require(package.type_aliases[6].type.named_type == "count_base_t" &&
               package.parameters.size() == 1 &&
               package.parameters[0].type.named_type == "count_t" &&

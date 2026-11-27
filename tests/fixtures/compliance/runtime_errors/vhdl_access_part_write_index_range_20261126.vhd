@@ -1,0 +1,26 @@
+-- fsim-expect-run: top=vhdl_access_part_write_index_range_20261126 std=2008
+-- fsim-expect-text: VHDL integer subtype range check failed
+-- SPDX-License-Identifier: Apache-2.0
+-- IEEE 1076-2008 8.4, 10.6.2.1: an index of an element written through an
+-- access value must belong to the index range of the designated object.
+-- Vivado xsim 2025.2.1 stops with an out-of-bound index error.
+entity vhdl_access_part_write_index_range_20261126 is
+end entity;
+
+architecture sim of vhdl_access_part_write_index_range_20261126 is
+    type a4 is array (0 to 3) of integer;
+    type pa4 is access a4;
+begin
+    process
+        variable p : pa4 := new a4'(1, 2, 3, 4);
+        variable j : integer := 0;
+    begin
+        wait for 1 ns;
+        for k in 1 to 4 loop
+            j := j + 1;
+        end loop;
+        p(j) := 7;
+        report "an out-of-range element was written" severity failure;
+        wait;
+    end process;
+end architecture;

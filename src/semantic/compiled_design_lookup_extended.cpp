@@ -192,8 +192,17 @@ bool CompiledDesign::build_extended_lookup_section(
             if (record.scope.valid()) {
                 rebuilt.systemverilog_classes_by_scope[record.scope.value()]
                     .push_back(position);
-                rebuilt.systemverilog_classes_by_scope_and_name[
-                    scope_name_key(record.scope, record.name)].push_back(position);
+                // A class is named in the scope that declares it, its
+                // body's parent (IEEE 1800-2023 8.3, 23.9); record.scope is
+                // the class body.
+                const auto& declaring = record.scope.value() < scope_count
+                    ? scopes[record.scope.value()].parent
+                    : std::nullopt;
+                if (declaring && declaring->valid()) {
+                    rebuilt.systemverilog_classes_by_scope_and_name[
+                        scope_name_key(*declaring, record.name)]
+                        .push_back(position);
+                }
             }
             if (record.base && !record.base->declaration_identity.empty()) {
                 rebuilt.systemverilog_classes_by_base[
@@ -549,6 +558,8 @@ bool CompiledDesign::build_extended_lookup_section(
                     == sv::Statement::ImmediateDirective::cover;
             if (statement.kind == sv::StatementKind::task_call
                 && (statement.task_marker == support::ExpressionMarker::sv_task
+                    || statement.task_marker
+                        == support::ExpressionMarker::sv_base_method
                     || statement.task_marker
                         == support::ExpressionMarker::sv_static_task)
                 && statement.origin.valid()) {

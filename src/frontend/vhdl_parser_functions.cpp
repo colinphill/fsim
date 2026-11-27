@@ -1,29 +1,27 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "vhdl_parser_internal.hpp"
+#include "fsim/support/vhdl_identifier.hpp"
 
 namespace fsim::frontend {
 
-namespace {
-
-// The case-folded lexical elements of a subprogram specification, used to
-// check that a body conforms to its declaration (IEEE 1076-1993 2.7).
-[[nodiscard]] std::string vhdl_specification_lexemes(
-    const std::vector<Token>& tokens, const std::size_t begin,
-    const std::size_t end)
+std::string vhdl_lexical_elements(const std::vector<Token>& tokens,
+    const std::size_t begin, const std::size_t end)
 {
   std::string result;
   for (auto index = begin; index < end && index < tokens.size(); ++index) {
-    if (!result.empty()) {
+    if (index != begin) {
       result.push_back('\x1f');
     }
     const auto& token = tokens[index];
     result += token.kind == TokenKind::Identifier
-            || token.kind == TokenKind::StringLiteral
-        ? detail::ascii_lower(token.text)
+            || (token.kind == TokenKind::StringLiteral && index == begin)
+        ? support::canonical_vhdl_spelling(token.text)
         : token.text;
   }
   return result;
 }
+
+namespace {
 
 // A subprogram body whose earlier declaration in the same region has the
 // same designator and formal type marks must repeat its specification's
@@ -293,8 +291,16 @@ void VhdlParser::parse_vhdl_generic_subprogram(
     const bool allow_declaration) {
   DesignUnit generic_interface;
   generic_interface.language = Language::Vhdl2008;
+  // The generic clause belongs to the subprogram specification (IEEE
+  // 1076-2019 4.2.1), so it takes part in conformance (4.10).
+  const auto generic_start = position() - 1U;
   parse_vhdl_generics(
       generic_interface, start, false);
+  const auto generic_lexemes = vhdl_lexical_elements(
+      tokens_, generic_start, position());
+  const auto with_generic_clause = [&](std::string& lexemes) {
+    lexemes = generic_lexemes + '\x1f' + lexemes;
+  };
   if (generic_interface.parameters.empty()) {
     error(
         start,
@@ -330,6 +336,7 @@ void VhdlParser::parse_vhdl_generic_subprogram(
     const auto function_start = previous();
     auto function = parse_vhdl_function(
         function_start, pure, allow_declaration);
+    with_generic_clause(function.vhdl_specification_lexemes);
     // Generic functions overload by parameter and result type profile
     // (IEEE 1076-2008 4.5.1).
     const auto duplicate = std::ranges::any_of(
@@ -362,6 +369,7 @@ void VhdlParser::parse_vhdl_generic_subprogram(
     const auto procedure_start = previous();
     auto procedure = parse_vhdl_procedure(
         procedure_start, allow_declaration);
+    with_generic_clause(procedure.vhdl_specification_lexemes);
     const auto duplicate = std::ranges::any_of(
         unit.generic_procedure_templates,
         [&](const auto& existing) {
@@ -960,7 +968,7 @@ FunctionDeclaration VhdlParser::parse_vhdl_function(
         "std_logic, string, or visible subtype results");
   }
 
-  function.vhdl_specification_lexemes = vhdl_specification_lexemes(
+  function.vhdl_specification_lexemes = vhdl_lexical_elements(
       tokens_, specification_start, position());
   if (match(TokenKind::Semicolon)) {
     function.defined = false;
@@ -1009,7 +1017,8 @@ FunctionDeclaration VhdlParser::parse_vhdl_function(
             function.functions,
             function.procedures,
             function.vhdl_attributes,
-            function.vhdl_groups)) {
+            function.vhdl_groups,
+            &function.vhdl_local_packages)) {
       continue;
     }
     if (!match_keyword("variable", true)) {
@@ -1247,7 +1256,7 @@ ProcedureDeclaration VhdlParser::parse_vhdl_procedure(
     procedure.name = vhdl_name(name.text);
   }
   procedure.arguments = parse_vhdl_procedure_parameters();
-  procedure.vhdl_specification_lexemes = vhdl_specification_lexemes(
+  procedure.vhdl_specification_lexemes = vhdl_lexical_elements(
       tokens_, specification_start, position());
 
   if (match(TokenKind::Semicolon)) {
@@ -1295,7 +1304,8 @@ ProcedureDeclaration VhdlParser::parse_vhdl_procedure(
             procedure.functions,
             procedure.procedures,
             procedure.vhdl_attributes,
-            procedure.vhdl_groups)) {
+            procedure.vhdl_groups,
+            &procedure.vhdl_local_packages)) {
       continue;
     }
     if (!match_keyword("variable", true)) {

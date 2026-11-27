@@ -43,8 +43,8 @@ if(NOT compile_result STREQUAL "0")
     "${fixture_name} compile failed (${compile_result}):\n${compile_output}\n"
     "workspace: ${workspace}")
 endif()
-if(compile_output MATCHES "FSIM-ELAB-VHCALL-001" OR
-   compile_output MATCHES "FSIM-ELAB-VHCALL-003")
+if(compile_output MATCHES "FSIM-VHDL-ASSOC-003" OR
+   compile_output MATCHES "FSIM-VHDL-ASSOC-002")
   message(FATAL_ERROR
     "${fixture_name} compile reported a signal-actual analysis error:\n"
     "${compile_output}\nworkspace: ${workspace}")
@@ -68,8 +68,8 @@ if(NOT elaborate_output MATCHES "FSIM-ELAB-VHFUNC-010")
     "${fixture_name} elaboration failed without the expected VHFUNC-010:\n"
     "${elaborate_output}\nworkspace: ${workspace}")
 endif()
-if(elaborate_output MATCHES "FSIM-ELAB-VHCALL-001" OR
-   elaborate_output MATCHES "FSIM-ELAB-VHCALL-003")
+if(elaborate_output MATCHES "FSIM-VHDL-ASSOC-003" OR
+   elaborate_output MATCHES "FSIM-VHDL-ASSOC-002")
   message(FATAL_ERROR
     "${fixture_name} elaboration promoted a legal signal actual to an "
     "analysis error:\n${elaborate_output}\nworkspace: ${workspace}")

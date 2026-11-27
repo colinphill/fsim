@@ -14,6 +14,7 @@
 #include "fsim/support/vhdl_entity_class.hpp"
 #include "fsim/support/uvm_role.hpp"
 #include "fsim/support/vhdl_formal_conversion.hpp"
+#include "fsim/support/vhdl_operator.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -109,6 +110,7 @@ enum class ExpressionKind {
 // `text` contains the identifier/literal/operator/callee. Operands retain
 // source order for language-independent lowering.
 struct Type;
+struct VhdlAliasSignature;
 
 // One identifier of a selected or scoped name as the parser read it
 // (`a.b.c`, `p::c::f`; IEEE 1800-2023 8.23, 23.6, 23.7): `scoped` when `::`
@@ -168,6 +170,12 @@ struct Expression {
     // A VHDL operator symbol written as a function call (`"not"(s)`), which
     // may name a port conversion function (IEEE 1076-2008 6.5.7.1).
     bool vhdl_operator_symbol_call { };
+    // The operator symbol a VHDL operator node was written with (IEEE
+    // 1076-2019 9.2), assigned once by the parser from the token it read
+    // (gate BD2 E7.0); none on every other node (a range or slice
+    // direction, a SystemVerilog node). `text` keeps the symbol for
+    // display.
+    support::VhdlOperator vhdl_operator { support::VhdlOperator::none };
     // Exact token spelling for a VHDL selected name containing an extended
     // identifier. `text` remains the decoded lowering spelling.
     std::optional<std::string> vhdl_selected_name_spelling;
@@ -207,11 +215,11 @@ struct Expression {
     // the member, or the class itself for a constructor or $cast; empty for
     // every other marker and for a built-in or library intrinsic payload.
     std::string marker_owner;
-    // A VHDL user-defined attribute occurrence replaced by the value of its
-    // specification (IEEE 1076-2008 6.7): `nominal_type` then holds the
-    // specified entity and the designator, `entity:designator`, from which
-    // the declared attribute subtype is recovered.
-    bool vhdl_user_attribute_value { };
+    // The signature after the prefix of a VHDL attribute name
+    // `f [t return r]'a` (IEEE 1076-2019 8.6): it selects one of the
+    // overloaded subprograms or enumeration literals the prefix names.
+    // Unset on every other node.
+    std::shared_ptr<const VhdlAliasSignature> vhdl_attribute_signature;
     // The data type of `type(data_type)` (IEEE 1800-2017 6.23); a
     // `type(expression)` keeps its expression as the only operand.
     std::shared_ptr<const Type> systemverilog_type_operand;
@@ -1201,6 +1209,13 @@ struct TypeAliasDeclaration {
     std::optional<SourceSpan> vhdl_incomplete_span { };
 };
 
+// The signature of a subprogram alias, `[t1, t2 return r]` (IEEE
+// 1076-2008 4.5.3): the type marks of the parameters and of the result.
+struct VhdlAliasSignature {
+    std::vector<Type> parameters;
+    std::optional<Type> result;
+};
+
 struct VhdlAttributeDeclaration {
     std::string name;
     Type type;
@@ -1214,6 +1229,9 @@ struct VhdlAttributeDeclaration {
     support::VhdlEntityClass entity_class_kind { support::VhdlEntityClass::none };
     support::VhdlEntityNameList name_list {
         support::VhdlEntityNameList::designators };
+    // The signature of each entity designator (IEEE 1076-2019 7.2), parallel
+    // to entity_names; none for a designator written without one.
+    std::vector<std::optional<VhdlAliasSignature>> entity_signatures;
 };
 
 struct VhdlGroupDeclaration {
@@ -1398,13 +1416,6 @@ struct ProcedureArgument {
 
 // A lexical VHDL block-port alias created during generate expansion. The
 // alias name is scope-qualified while `actual` names the enclosing signal.
-// The signature of a subprogram alias, `[t1, t2 return r]` (IEEE
-// 1076-2008 4.5.3): the type marks of the parameters and of the result.
-struct VhdlAliasSignature {
-    std::vector<Type> parameters;
-    std::optional<Type> result;
-};
-
 struct SignalAliasDeclaration {
     std::string name;
     std::string actual;
@@ -1658,6 +1669,9 @@ struct ParameterDeclaration {
     // Its full declaration must appear in the corresponding package body.
     bool vhdl_deferred { };
     std::optional<SourceSpan> vhdl_completion_span;
+    // A VHDL package constant: the lexical elements of its subtype
+    // indication (IEEE 1076-2019 4.10; see vhdl_lexical_elements).
+    std::string vhdl_subtype_lexemes;
     // A hidden parameter that carries a parameter of the interface connected
     // to an interface port (IEEE 1800-2023 25.5): the port (with the nested
     // instance names that lead to the interface) and the parameter's name in
@@ -1978,6 +1992,7 @@ struct Sensitivity {
 
 struct CaseAlternative;
 struct FunctionDeclaration;
+struct DesignUnit;
 struct SystemVerilogConcurrentAssertion;
 struct ProcedureDeclaration;
 
@@ -2392,6 +2407,10 @@ struct Process {
     std::vector<TypeAliasDeclaration> type_aliases;
     std::vector<SignalAliasDeclaration> signal_aliases;
     std::vector<PackageInstantiation> package_instances;
+    // VHDL-2008 package declarations and package bodies of this declarative
+    // part (IEEE 1076-2008 4.7, 4.8, 11.3; 4.3 for a subprogram body): each
+    // a declaration of the region with its own nested declarative region.
+    std::vector<DesignUnit> vhdl_local_packages;
     std::vector<FunctionDeclaration> functions;
     std::vector<ProcedureDeclaration> procedures;
     std::vector<VariableDeclaration> variables;
@@ -2437,6 +2456,10 @@ struct FunctionDeclaration {
     std::vector<TypeAliasDeclaration> type_aliases;
     std::vector<SignalAliasDeclaration> signal_aliases;
     std::vector<PackageInstantiation> package_instances;
+    // VHDL-2008 package declarations and package bodies of this declarative
+    // part (IEEE 1076-2008 4.7, 4.8, 11.3; 4.3 for a subprogram body): each
+    // a declaration of the region with its own nested declarative region.
+    std::vector<DesignUnit> vhdl_local_packages;
     std::vector<FunctionDeclaration> functions;
     std::vector<ProcedureDeclaration> procedures;
     std::vector<VariableDeclaration> variables;

@@ -245,6 +245,11 @@ def standard_args(language: str, standard: str | None) -> list[str]:
 
 
 # sv-tests cases whose expected result contradicts IEEE 1800, by path.
+# A variable declared with an initializer in a static task, function or
+# block needs an explicit `static` or `automatic` (fsim FSIM-SV-SEM-480).
+SV_TESTS_STATIC_INITIALIZER = ("declares a variable with an initializer in a "
+    "static task, function or block without an explicit 'static' or "
+    "'automatic' keyword, which 6.21 requires (IEEE 1800-2023 6.21)")
 SV_TESTS_NONSTANDARD = {
     "chapter-16/16.2--assert0-uvm.sv": "expects a deferred assertion to "
         "see a nonblocking update made in the same time step; its expression "
@@ -252,6 +257,43 @@ SV_TESTS_NONSTANDARD = {
     "chapter-16/16.7--sequence-and-uvm.sv": "expects the attempt started "
         "at the first clock to pass although '##0 gnt2' samples gnt2 low "
         "there; the test notes every simulator fails it (IEEE 1800-2023 16.9)",
+    "chapter-11/11.4.14.3--unpack_stream-sim.sv": SV_TESTS_STATIC_INITIALIZER,
+    "chapter-11/11.4.14.3--unpack_stream.sv": SV_TESTS_STATIC_INITIALIZER,
+    "chapter-11/11.4.14.3--unpack_stream_inv.sv": SV_TESTS_STATIC_INITIALIZER,
+    "chapter-11/11.4.14.3--unpack_stream_pad-sim.sv": SV_TESTS_STATIC_INITIALIZER,
+    "chapter-11/11.4.14.3--unpack_stream_pad.sv": SV_TESTS_STATIC_INITIALIZER,
+    "chapter-12/12.7.4--while.sv": SV_TESTS_STATIC_INITIALIZER,
+    "chapter-12/12.7.5--dowhile.sv": SV_TESTS_STATIC_INITIALIZER,
+    "chapter-13/13.3.1--task-static.sv": SV_TESTS_STATIC_INITIALIZER,
+    "chapter-13/13.4.2--function-static.sv": SV_TESTS_STATIC_INITIALIZER,
+    "chapter-15/15.4--mailbox-blocking.sv": SV_TESTS_STATIC_INITIALIZER,
+    "chapter-15/15.4--mailbox-non-blocking.sv": SV_TESTS_STATIC_INITIALIZER,
+    "chapter-18/18.17.2--if-else-production-statements_0.sv": SV_TESTS_STATIC_INITIALIZER,
+    "chapter-18/18.17.2--if-else-production-statements_2.sv": SV_TESTS_STATIC_INITIALIZER,
+    "chapter-18/18.17.3--case-production-statements_0.sv": SV_TESTS_STATIC_INITIALIZER,
+    "chapter-18/18.17.6--aborting-productions-break-and-return_0.sv": SV_TESTS_STATIC_INITIALIZER,
+    "chapter-20/20.15--dist_chi_square.sv": SV_TESTS_STATIC_INITIALIZER,
+    "chapter-20/20.15--dist_erlang.sv": SV_TESTS_STATIC_INITIALIZER,
+    "chapter-20/20.15--dist_exponential.sv": SV_TESTS_STATIC_INITIALIZER,
+    "chapter-20/20.15--dist_normal.sv": SV_TESTS_STATIC_INITIALIZER,
+    "chapter-20/20.15--dist_poisson.sv": SV_TESTS_STATIC_INITIALIZER,
+    "chapter-20/20.15--dist_t.sv": SV_TESTS_STATIC_INITIALIZER,
+    "chapter-20/20.15--dist_uniform.sv": SV_TESTS_STATIC_INITIALIZER,
+    "chapter-20/20.9--countbits.sv": SV_TESTS_STATIC_INITIALIZER,
+    "chapter-20/20.9--onehot.sv": SV_TESTS_STATIC_INITIALIZER,
+    "chapter-20/20.9--onehot0.sv": SV_TESTS_STATIC_INITIALIZER,
+    "chapter-21/21.2--display-boh.sv": SV_TESTS_STATIC_INITIALIZER,
+    "chapter-21/21.2--display.sv": SV_TESTS_STATIC_INITIALIZER,
+    "chapter-21/21.2--write-boh.sv": SV_TESTS_STATIC_INITIALIZER,
+    "chapter-21/21.2--write.sv": SV_TESTS_STATIC_INITIALIZER,
+    "chapter-6/6.19.5.1--enum_first.sv": SV_TESTS_STATIC_INITIALIZER,
+    "chapter-6/6.19.5.2--enum_last.sv": SV_TESTS_STATIC_INITIALIZER,
+    "chapter-6/6.19.5.3--enum_next.sv": SV_TESTS_STATIC_INITIALIZER,
+    "chapter-6/6.19.5.4--enum_prev.sv": SV_TESTS_STATIC_INITIALIZER,
+    "chapter-6/6.19.5.5--enum_num.sv": SV_TESTS_STATIC_INITIALIZER,
+    "chapter-6/6.19.5.6--enum_name.sv": SV_TESTS_STATIC_INITIALIZER,
+    "chapter-8/8.7--constructor.sv": SV_TESTS_STATIC_INITIALIZER,
+    "chapter-8/8.7--constructor_param.sv": SV_TESTS_STATIC_INITIALIZER,
 }
 
 
@@ -2253,6 +2295,13 @@ VESTS_OUT_OF_SCOPE = {
         "RANGE denotes a range, not a scalar type or subtype "
         "(IEEE 1076-1993 14.1)"
     ),
+    **{("ashenden/compliant", name): (
+        "out of scope: a process declarative item reads a port's value "
+        "during elaboration; the value of an object read in such an "
+        "expression shall be defined when it is read, and a port has no "
+        "value until initialization (IEEE 1076-1993 12.3, 1076-2019 14.4.1 "
+        "and NOTE 1, 14.7.5.2)"
+    ) for name in ("ch_10_alu-b.vhd", "ch_19_join-b.vhd")},
     ("billowitch/non_compliant/analyzer_failure", "tc300.vhd"): (
         "out of scope: expects compile-time detection of REAL range "
         "overflow; REAL bounds are host-dependent and implementations "
@@ -2419,6 +2468,18 @@ NVC_NONSTANDARD = {
         "function whose parameter subtype is unconstrained; it shall define "
         "the index constraint (IEEE 1076-2008 5.3.2.2)"
        for name in ("conv20", "conv21")},
+    "issue1405": "the initial value of a constant declared in an "
+        "architecture calls a method of the protected type of a shared "
+        "variable (`constant k : integer := v.get;`); it is an error if a "
+        "primary that denotes a shared variable, or a method of the "
+        "protected type of a shared variable, is evaluated during the "
+        "elaboration of a declarative item (IEEE 1076-2008 and 1076-2019 "
+        "14.4.1)",
+    "issue1621": "binds a VHPI foreign procedure through a locally declared "
+        "`attribute foreign : string;`, which hides STD.STANDARD.FOREIGN; the "
+        "specification decorates the procedure with that user attribute, which "
+        "has no foreign semantics; only the predefined FOREIGN attribute does "
+        "(IEEE 1076-2008 7.2, 12.3, 16.2, 20.2.4)",
     "issue705": "selects with overlapping matching choices (\"111\" and "
         "\"1--\"); for a STD_ULOGIC matching selection it is an error if the "
         "predefined ?= of two distinct choices gives '1' (IEEE 1076-2019 "
@@ -2808,6 +2869,11 @@ VHDL_COMPLIANCE_SKIP = {
     # IEEE 1076-2019 5.6.1: a protected type declaration needs a body.
     "vhdl_2019/tb_034.vhd": "out of scope: declares a protected type without "
         "a protected type body (IEEE 1076-2019 5.6.1)",
+    # IEEE 1076-2019 16.2.2: 'BASE is allowed only as the prefix of the name
+    # of another attribute (owner decision 11-26; xsim rejects it too).
+    "vhdl_2019/tb_018.vhd": "out of scope: uses T'BASE as a type mark; "
+        "'BASE is allowed only as the prefix of the name of another attribute "
+        "(IEEE 1076-2019 16.2.2)",
 }
 
 

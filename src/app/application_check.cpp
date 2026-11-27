@@ -217,22 +217,6 @@ bool vhdl_type_declaration_form(
       || form == Form::generic_type;
 }
 
-// BD2 E2 shadow (verify only): the 2ca63ec8 scope lookup, a find by id over
-// every scope.
-void scope_lookup_shadow(const CompilationWorkspace& checked,
-    const semantic::ScopeId id, const semantic::Scope* const answer) {
-  if (!semantic::detail::verify_lookup_shadow()) {
-    return;
-  }
-  const auto& scopes = checked.semantics.scopes();
-  const auto found = std::ranges::find(scopes, id, &semantic::Scope::id);
-  const auto* const old_answer = found == scopes.end() ? nullptr : &*found;
-  if (old_answer != answer) {
-    semantic::detail::lookup_shadow_mismatch(
-        "application_check.cpp:find_scope: scope by id");
-  }
-}
-
 bool vhdl_declaration_directly_visible(
     const CompilationWorkspace& checked,
     const semantic::UnitId use_unit,
@@ -242,7 +226,6 @@ bool vhdl_declaration_directly_visible(
   const auto find_scope = [&](const semantic::ScopeId id)
       -> const semantic::Scope* {
     const auto* const answer = checked.find_scope(id);
-    scope_lookup_shadow(checked, id, answer);
     return answer;
   };
   const auto candidate = checked.find_declaration(candidate_id);
@@ -292,7 +275,6 @@ bool validate_vhdl_type_mark_visibility(
   const auto find_scope = [&](const semantic::ScopeId id)
       -> const semantic::Scope* {
     const auto* const answer = checked.find_scope(id);
-    scope_lookup_shadow(checked, id, answer);
     return answer;
   };
   std::unordered_set<std::uint32_t> noted;
@@ -1028,32 +1010,6 @@ static std::optional<CompilationWorkspace> check_project_pass(
         }
       }
     }
-    if (semantic::detail::verify_lookup_shadow()) {
-      // BD2 E2 shadow (verify only): the 2ca63ec8 forward search for the
-      // next primary unit of the same source file and key.
-      for (std::size_t earlier = 0; earlier < ordered_units.size(); ++earlier) {
-        if (!vhdl_primary(ordered_units[earlier].unit)) {
-          continue;
-        }
-        const auto key = unit_key(ordered_units[earlier].unit);
-        auto old_later = no_later;
-        for (auto later = earlier + 1U; later < ordered_units.size(); ++later) {
-          const auto& candidate = ordered_units[later].unit;
-          if (ordered_units[later].source_order
-                  != ordered_units[earlier].source_order
-              || !vhdl_primary(candidate) || unit_key(candidate) != key) {
-            continue;
-          }
-          old_later = later;
-          break;
-        }
-        if (old_later != next_primary[earlier]) {
-          semantic::detail::lookup_shadow_mismatch(
-              "application_check.cpp:check_project_pass: next primary VHDL "
-              "unit of the same source and key");
-        }
-      }
-    }
     for (std::size_t earlier = 0; earlier < ordered_units.size(); ++earlier) {
       const auto& unit = ordered_units[earlier].unit;
       if (!vhdl_primary(unit)) {
@@ -1265,12 +1221,14 @@ static std::optional<CompilationWorkspace> check_project_pass(
       order_environment.empty()
           ? available_units
           : std::span<const CompiledUnitAvailability> { order_environment });
-  validate_vhdl_simulator_api(checked.parsed.units, diagnostics);
+  // A STD.ENV declaration used in the wrong category or with no matching
+  // association profile is an overload resolution error of the analysis
+  // (IEEE 1076-2019 12.5, FSIM-VHDL-TYPE-001): its subprograms are real
+  // declarations of the precompiled package (16.5).
   // The mode view name of a view-based interface (IEEE 1076-2019 6.5.2) is
   // resolved by name analysis, which reports one that is not visible or
   // denotes no mode view (FSIM-VHDL-SEM-109; analyze_vhdl_names below).
   validate_vhdl_port_association_modes(checked.parsed.units, diagnostics);
-  validate_vhdl_package_body_subprograms(checked.parsed.units, diagnostics);
   // A standard library artifact's packages have no bodies: fsim implements
   // them (IEEE 1076-2019 16; the package bodies of STD and IEEE are the
   // tool's), so their deferred constants complete natively.
@@ -1433,7 +1391,7 @@ static std::optional<CompilationWorkspace> check_project_pass(
   // The conformance of the separately compiled package bodies (IEEE
   // 1076-2019 4.8, 4.10), on the names analysis and typing stored.
   if (!validate_vhdl_package_conformance(checked, diagnostics,
-          allow_external_vhdl_architecture_primary)) {
+          allow_external_vhdl_architecture_primary, checked.source_units)) {
     return std::nullopt;
   }
   vhdl_folding_deferral.reset();

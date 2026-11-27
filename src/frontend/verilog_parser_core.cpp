@@ -163,6 +163,7 @@ VerilogParser::VerilogParser(
     SystemVerilogPackageAssertionLookup package_assertion_lookup)
     : ParserBase(std::move(lexed.tokens),
                  std::move(lexed.diagnostics)),
+      source_identities_(std::move(lexed.source_identities)),
       language_(language_for_standard_revision(standard_revision)),
       standard_revision_(standard_revision),
       compatibility_profile_(std::move(compatibility_profile)),
@@ -747,6 +748,31 @@ void hash_text(support::Xxh64& state, const std::string_view text)
 
 } // namespace
 
+// A `__FILE__` expansion spells the name of the file the preprocessor read,
+// which depends on where the project lies; a digest takes the file's
+// identity (source_identities_) in its place, as the compiled design does
+// when it relocates the text to the file's logical name.
+std::string VerilogParser::location_independent_text(const Token& token) const
+{
+    const std::string_view source { token.span.source_name };
+    const auto identity = source_identities_.find(source);
+    if (identity == source_identities_.end()) {
+        return token.text;
+    }
+    if (token.generated_text == GeneratedTextKind::systemverilog_file_macro) {
+        return identity->second;
+    }
+    auto value = decode_systemverilog_string_literal(token.text)
+                     .value_or(token.text);
+    if (!source.empty()) {
+        for (auto at = value.find(source); at != std::string::npos;
+             at = value.find(source, at + identity->second.size())) {
+            value.replace(at, source.size(), identity->second);
+        }
+    }
+    return value;
+}
+
 void VerilogParser::record_unit_digests(ParsedDesign& design,
     const std::size_t begin, const std::size_t first_unit)
 {
@@ -762,7 +788,11 @@ void VerilogParser::record_unit_digests(ParsedDesign& design,
         const auto& token = tokens_[index];
         hash_number(state, static_cast<std::uint64_t>(token.kind));
         hash_number(state, static_cast<std::uint64_t>(token.generated_text));
-        hash_text(state, token.text);
+        if (token.generated_text == GeneratedTextKind::none) {
+            hash_text(state, token.text);
+        } else {
+            hash_text(state, location_independent_text(token));
+        }
     }
     const auto digest = state.finish();
     if (design.units.size() <= first_unit) {
@@ -838,9 +868,15 @@ DesignUnit& VerilogParser::compilation_unit_package(const Token& start) {
         std::tie(unit.time_unit, unit.time_precision)
             = compilation_unit_time_scale();
         // The design file names its compilation unit, so separately compiled
-        // files keep separate $unit scopes.
+        // files keep separate $unit scopes. A file the caller identifies is
+        // named by its identity (relative to the project), not by where the
+        // project lies, so the compiled bytes are the same in every copy.
+        const auto identity = source_identities_.find(physical_source(start.span));
+        const std::string_view unit_source = identity == source_identities_.end()
+            ? std::string_view { start.span.source_name }
+            : std::string_view { identity->second };
         std::uint64_t hash = 1469598103934665603ULL;
-        for (const char character : std::string_view { start.span.source_name }) {
+        for (const char character : unit_source) {
             hash = (hash ^ static_cast<unsigned char>(character))
                 * 1099511628211ULL;
         }

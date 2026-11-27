@@ -6,15 +6,18 @@
 #include "fsim/diagnostic/diagnostic.hpp"
 #include "fsim/semantic/compiled_design.hpp"
 #include "fsim/semantic/compiled_design_resolver.hpp"
+#include "fsim/semantic/compiled_design_vhdl_analysis.hpp"
 #include "fsim/semantic/vhdl_native_intrinsics.hpp"
+#include "fsim/support/symbol.hpp"
 #include "fsim/support/vhdl_identifier.hpp"
 
 #include <cstdint>
 #include <map>
 #include <optional>
-#include <set>
 #include <string>
 #include <string_view>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -45,129 +48,32 @@ namespace {
         return found ? found->vhdl : nullptr;
     }
 
-    const vh::Declaration* package_constant(const semantic::CompiledDesign& design,
-        const vh::Unit& package, const std::string_view name)
+    /// The constant declarations of a package body, by designator (15.4:
+    /// one interned symbol per identifier; 4.8: a deferred constant's full
+    /// declaration has its identifier), built once per body. Each entry
+    /// is the first such declaration of `region` (any region when none).
+    using BodyConstants = std::unordered_map<std::uint32_t, const vh::Declaration*>;
+
+    [[nodiscard]] BodyConstants body_constants(const semantic::CompiledDesign& design,
+        const std::vector<semantic::DeclarationId>& declarations,
+        const std::optional<semantic::ScopeId> region)
     {
-        const auto key = support::canonical_vhdl_spelling(name);
-        for (const auto id : package.declarations) {
+        BodyConstants result;
+        for (const auto id : declarations) {
             const auto* candidate = declaration(design, id);
             if (candidate != nullptr && candidate->form == vh::DeclarationForm::constant
-                && support::canonical_vhdl_spelling(candidate->name) == key) {
-                return candidate;
+                && (!region || candidate->scope == *region)) {
+                result.try_emplace(support::vhdl_symbol(candidate->name).index(), candidate);
             }
         }
-        return nullptr;
+        return result;
     }
 
-    bool same_expression(const semantic::CompiledDesign& design,
-        const std::optional<semantic::ExpressionId> left,
-        const std::optional<semantic::ExpressionId> right)
+    [[nodiscard]] const vh::Declaration* body_constant(
+        const BodyConstants& constants, const vh::Declaration& specification)
     {
-        if (!left || !right) {
-            return left.has_value() == right.has_value();
-        }
-        using Pair = std::pair<semantic::ExpressionId, semantic::ExpressionId>;
-        std::vector<Pair> pending { { *left, *right } };
-        std::set<Pair> visited;
-        while (!pending.empty()) {
-            const auto pair = pending.back();
-            pending.pop_back();
-            if (pair.first == pair.second || !visited.insert(pair).second) {
-                continue;
-            }
-            const auto a = design.find_expression(pair.first);
-            const auto b = design.find_expression(pair.second);
-            if (!a || !b || a->vhdl == nullptr || b->vhdl == nullptr) {
-                return false;
-            }
-            const auto& x = *a->vhdl;
-            const auto& y = *b->vhdl;
-            if (x.kind != y.kind || x.decoded_string != y.decoded_string
-                || x.marker != y.marker
-                || x.marker_argument != y.marker_argument
-                || x.operands.size() != y.operands.size()
-                || x.associations.size() != y.associations.size()
-                || x.argument_names.size() != y.argument_names.size()) {
-                return false;
-            }
-            if (x.kind == vh::ExpressionKind::string_literal) {
-                if (x.text != y.text) {
-                    return false;
-                }
-            } else if (support::canonical_vhdl_spelling(x.text)
-                != support::canonical_vhdl_spelling(y.text)) {
-                return false;
-            }
-            for (std::size_t index = 0; index < x.argument_names.size(); ++index) {
-                if (support::canonical_vhdl_spelling(x.argument_names[index])
-                    != support::canonical_vhdl_spelling(
-                        y.argument_names[index])) {
-                    return false;
-                }
-            }
-            for (std::size_t index = 0; index < x.operands.size(); ++index) {
-                pending.emplace_back(x.operands[index], y.operands[index]);
-            }
-            for (std::size_t index = 0; index < x.associations.size(); ++index) {
-                const auto& x_association = x.associations[index];
-                const auto& y_association = y.associations[index];
-                if (x_association.choices.size() != y_association.choices.size()
-                    || support::canonical_vhdl_spelling(
-                           x_association.choice_spelling)
-                        != support::canonical_vhdl_spelling(
-                            y_association.choice_spelling)) {
-                    return false;
-                }
-                pending.emplace_back(x_association.value, y_association.value);
-                for (std::size_t choice = 0; choice < x_association.choices.size(); ++choice) {
-                    pending.emplace_back(x_association.choices[choice],
-                        y_association.choices[choice]);
-                }
-            }
-        }
-        return true;
-    }
-
-    bool same_constraints(const semantic::CompiledDesign& design,
-        const vh::SubtypeIndication& left, const vh::SubtypeIndication& right)
-    {
-        if (left.constraints.size() != right.constraints.size()) {
-            return false;
-        }
-        for (std::size_t index = 0; index < left.constraints.size(); ++index) {
-            const auto& a = left.constraints[index];
-            const auto& b = right.constraints[index];
-            if (a.kind != b.kind || a.left != b.left || a.right != b.right
-                || a.descending != b.descending || a.null != b.null
-                || !same_expression(design, a.left_expression, b.left_expression)
-                || !same_expression(design, a.right_expression, b.right_expression)) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    bool subtype_conforms(const semantic::CompiledDesign& design,
-        const semantic::CompiledDesignResolver& resolver,
-        const vh::Declaration& specification, const vh::Declaration& body)
-    {
-        if (!specification.subtype || !body.subtype) {
-            return false;
-        }
-        const auto& a = *specification.subtype;
-        const auto& b = *body.subtype;
-        if (!resolver.vhdl_subtype_profiles_match(
-                a, specification.scope, b, body.scope)
-            || support::canonical_vhdl_spelling(a.type_mark.spelling)
-                != support::canonical_vhdl_spelling(b.type_mark.spelling)
-            || support::canonical_vhdl_spelling(a.resolution_function.spelling)
-                != support::canonical_vhdl_spelling(
-                    b.resolution_function.spelling)) {
-            return false;
-        }
-        const auto effective_a = resolver.effective_vhdl_subtype(a, specification.scope).value_or(a);
-        const auto effective_b = resolver.effective_vhdl_subtype(b, body.scope).value_or(b);
-        return same_constraints(design, effective_a, effective_b);
+        const auto found = constants.find(support::vhdl_symbol(specification.name).index());
+        return found != constants.end() ? found->second : nullptr;
     }
 
     struct Package {
@@ -198,14 +104,14 @@ namespace {
         return pass != PackagePass::completions;
     }
 
+    // `completion`: the constant declaration of the package body with the
+    // specification's identifier, or for a deferred constant of a package
+    // that is a declarative item, the full declaration analysis linked.
     void validate_constant(const semantic::CompiledDesign& design,
-        const vh::Unit& package, const vh::Unit* body,
+        const vh::Declaration* completion,
         const vh::Declaration& specification, diagnostic::Engine& diagnostics,
         std::vector<Completion>& completions, const PackagePass pass)
     {
-        const auto* completion = body != nullptr
-            ? package_constant(design, *body, specification.name)
-            : nullptr;
         if (!specification.deferred) {
             if (completion != nullptr && pairs(pass)) {
                 diagnostics.error("FSIM-FE-VHDECL-003",
@@ -225,8 +131,7 @@ namespace {
             return;
         }
         if (conforms(pass)) {
-            const semantic::CompiledDesignResolver resolver { design, package.id };
-            if (!subtype_conforms(design, resolver, specification, *completion)) {
+            if (!semantic::vhdl_specifications_conform(design, specification, *completion)) {
                 diagnostics.error("FSIM-FE-VHDECL-002",
                     "full declaration of deferred VHDL package constant '"
                         + specification.name
@@ -240,34 +145,6 @@ namespace {
         }
     }
 
-    bool callable_names_conform(const semantic::CompiledDesign& design,
-        const vh::Declaration& specification, const vh::Declaration& body,
-        const bool lexical)
-    {
-        const auto& a = *specification.callable;
-        const auto& b = *body.callable;
-        if (a.pure != b.pure || a.formals.size() != b.formals.size()) {
-            return false;
-        }
-        // Before VHDL-2008 the specifications are formed by the same
-        // sequence of lexical elements (IEEE 1076-1993 2.7).
-        if (lexical && !a.specification_lexemes.empty()
-            && !b.specification_lexemes.empty()
-            && a.specification_lexemes != b.specification_lexemes) {
-            return false;
-        }
-        for (std::size_t index = 0; index < a.formals.size(); ++index) {
-            const auto* left = declaration(design, a.formals[index]);
-            const auto* right = declaration(design, b.formals[index]);
-            if (left == nullptr || right == nullptr
-                || support::canonical_vhdl_spelling(left->name)
-                    != support::canonical_vhdl_spelling(right->name)) {
-                return false;
-            }
-        }
-        return true;
-    }
-
     void validate_callable(const semantic::CompiledDesign& design,
         const vh::Unit& package, const vh::Declaration& specification,
         diagnostic::Engine& diagnostics)
@@ -279,13 +156,231 @@ namespace {
             && resolution.candidates.size() == 1U) {
             body = declaration(design, resolution.candidates.front().body);
         }
+        // The body's specification conforms to the declaration's (IEEE
+        // 1076-2019 4.10; 1076-1993 2.7).
         if (body == nullptr || !body->callable
-            || !callable_names_conform(design, specification, *body,
-                package.standard < std::string_view { "2008" })) {
+            || !semantic::vhdl_specifications_conform(design, specification, *body)) {
             diagnostics.error("FSIM-FE-VHDECL-004",
                 "VHDL package subprogram '" + specification.name
                     + "' has no unique conforming body",
                 source_span(design, specification.source));
+        }
+    }
+
+    /// The generic subprogram bodies of a package body (IEEE 1076-2019
+    /// 4.2.1, 4.8), by designator.
+    using TemplateBodies = std::unordered_map<std::uint32_t,
+        std::vector<const vh::Declaration*>>;
+
+    [[nodiscard]] TemplateBodies template_bodies(
+        const semantic::CompiledDesign& design, const vh::Unit& body)
+    {
+        TemplateBodies result;
+        for (const auto id : body.declarations) {
+            const auto* item = declaration(design, id);
+            if (item != nullptr
+                && (item->form == vh::DeclarationForm::generic_function_template
+                    || item->form == vh::DeclarationForm::generic_procedure_template)) {
+                result[support::vhdl_symbol(item->name).index()].push_back(item);
+            }
+        }
+        return result;
+    }
+
+    /// A generic subprogram declared in a package: one of the generic
+    /// subprograms of its designator and kind its package body declares is
+    /// its body, whose generic list and subprogram specification conform to
+    /// it (IEEE 1076-2019 4.8, 4.10), as for a subprogram
+    /// (validate_callable).
+    void validate_template(const semantic::CompiledDesign& design,
+        const vh::Declaration& specification, const TemplateBodies& bodies,
+        diagnostic::Engine& diagnostics)
+    {
+        const auto found = bodies.find(support::vhdl_symbol(specification.name).index());
+        if (found != bodies.end()) {
+            for (const auto* body : found->second) {
+                if (body->form == specification.form
+                    && semantic::vhdl_specifications_conform(design, specification, *body)) {
+                    return;
+                }
+            }
+        }
+        diagnostics.error("FSIM-FE-VHDECL-004",
+            "VHDL package subprogram '" + specification.name
+                + "' has no unique conforming body",
+            source_span(design, specification.source));
+    }
+
+    // Each subprogram a protected type declaration declares has one body in
+    // its protected type body whose specification conforms to it (IEEE
+    // 1076-2019 5.6.2, 5.6.3, 4.10), decided as a package subprogram's body
+    // is (validate_callable): the designator, the profile and the formal
+    // names. A body may declare more subprograms, private to it.
+    void validate_protected_bodies(const semantic::CompiledDesign& design,
+        diagnostic::Engine& diagnostics)
+    {
+        for (const auto& body : design.vhdl_hir.types()) {
+            if (body.form != vh::TypeForm::protected_body
+                || !body.base.written_type_mark
+                || !body.base.written_type_mark->analyzed
+                || !body.base.written_type_mark->selected) {
+                continue;
+            }
+            const auto* const body_declaration = declaration(design, body.declaration);
+            // A generic-mapped copy (4.9) is completed as its template is.
+            if (body_declaration == nullptr || body_declaration->instance_origin) {
+                continue;
+            }
+            const auto* const scope = design.find_scope(body_declaration->scope);
+            const auto unit = scope != nullptr ? design.find_unit(scope->unit) : std::nullopt;
+            if (!unit || unit->vhdl == nullptr
+                || !unit->vhdl->standard_package_revision.empty()) {
+                continue;
+            }
+            const auto* const type_declaration
+                = declaration(design, *body.base.written_type_mark->selected);
+            const auto* const type = type_declaration != nullptr
+                    && type_declaration->declared_type
+                ? design.vhdl_hir.find_type(*type_declaration->declared_type)
+                : nullptr;
+            if (type == nullptr || type->form != vh::TypeForm::protected_type) {
+                continue;
+            }
+            // The body's subprograms by designator (15.4: one interned
+            // symbol per identifier).
+            std::unordered_multimap<std::uint32_t, const vh::Declaration*> bodies;
+            for (const auto id : body.protected_members) {
+                const auto* const candidate = declaration(design, id);
+                if (candidate != nullptr && candidate->callable
+                    && candidate->callable->defined) {
+                    bodies.emplace(support::vhdl_symbol(candidate->name).index(), candidate);
+                }
+            }
+            for (const auto id : type->protected_members) {
+                const auto* const member = declaration(design, id);
+                if (member == nullptr || !member->callable || member->callable->defined
+                    || (member->form != vh::DeclarationForm::function
+                        && member->form != vh::DeclarationForm::procedure)) {
+                    continue;
+                }
+                std::size_t conforming { };
+                const auto [first, last]
+                    = bodies.equal_range(support::vhdl_symbol(member->name).index());
+                for (auto candidate = first; candidate != last; ++candidate) {
+                    if (candidate->second->form == member->form
+                        && semantic::vhdl_specifications_conform(
+                            design, *member, *candidate->second)) {
+                        ++conforming;
+                    }
+                }
+                if (conforming != 1U) {
+                    diagnostics.error("FSIM-FE-VHDECL-005",
+                        std::string { "VHDL protected " }
+                            + (member->form == vh::DeclarationForm::function ? "function"
+                                                                             : "procedure")
+                            + " '" + member->name + "' of protected type '" + type_declaration->name
+                            + "' has no unique conforming body in its protected type body",
+                        source_span(design, member->source));
+                }
+            }
+        }
+    }
+
+    // Gate BD2 E5: each package declaration that is a declarative item
+    // (IEEE 1076-2019 4.7: of a package declaration or body, an
+    // architecture, a block or generate statement, a process or subprogram)
+    // has its package body in the same declarative part (4.8), which
+    // completes its deferred constants (VHDECL-001..003) and its subprogram
+    // declarations (4.10, VHDECL-004), as for a library package. The body
+    // and the completions are the ones compile-time analysis linked
+    // (Declaration::completion: name analysis pairs the body with the
+    // package, 12.1 d; complete_local_packages); none is found by name.
+    // `checked` holds the units whose packages are checked: those whose
+    // bodies this compile analyzed (a package declared in a library package
+    // declaration has its body in that package's body, 13.5: analyzed
+    // with it or later).
+    void validate_local_packages(const semantic::CompiledDesign& design,
+        diagnostic::Engine& diagnostics,
+        const std::unordered_set<std::uint32_t>& checked)
+    {
+        std::vector<Completion> linked;
+        for (const auto& unit : design.vhdl_units()) {
+            if (!unit.standard_package_revision.empty()
+                || !checked.contains(unit.id.value())) {
+                continue;
+            }
+            const auto* const items = design.vhdl_unit_items(unit.id);
+            if (items == nullptr) {
+                continue;
+            }
+            for (const auto position : items->declarations) {
+                const auto& package = design.vhdl_hir.declarations()[position];
+                // A generic-mapped copy (4.9) is completed as its template.
+                if (package.form != vh::DeclarationForm::package_declaration
+                    || package.instance_origin || !package.nested_scope) {
+                    continue;
+                }
+                const auto* body = package.completion
+                    ? declaration(design, *package.completion)
+                    : nullptr;
+                if (body != nullptr
+                    && (body->form != vh::DeclarationForm::package_body
+                        || !body->nested_scope)) {
+                    body = nullptr;
+                }
+                const auto constants = body != nullptr
+                    ? body_constants(design, body->children, body->nested_scope)
+                    : BodyConstants { };
+                // The generic subprogram bodies of the package body, by
+                // designator (validate_template, as for a library package).
+                TemplateBodies templates;
+                if (body != nullptr) {
+                    for (const auto id : body->children) {
+                        const auto* const candidate = declaration(design, id);
+                        if (candidate != nullptr && candidate->scope == *body->nested_scope
+                            && (candidate->form == vh::DeclarationForm::generic_function_template
+                                || candidate->form
+                                    == vh::DeclarationForm::generic_procedure_template)) {
+                            templates[support::vhdl_symbol(candidate->name).index()].push_back(
+                                candidate);
+                        }
+                    }
+                }
+                for (const auto id : package.children) {
+                    const auto* const item = declaration(design, id);
+                    if (item == nullptr || item->scope != *package.nested_scope
+                        || item->instance_origin) {
+                        continue;
+                    }
+                    if (item->form == vh::DeclarationForm::constant) {
+                        const auto* completion = item->deferred
+                            ? (item->completion ? declaration(design, *item->completion)
+                                                : nullptr)
+                            : body_constant(constants, *item);
+                        validate_constant(design, completion, *item, diagnostics, linked,
+                            PackagePass::both);
+                    } else if ((item->form == vh::DeclarationForm::function
+                                   || item->form == vh::DeclarationForm::procedure)
+                        && item->callable && !item->callable->defined) {
+                        const auto* const completion = item->completion
+                            ? declaration(design, *item->completion)
+                            : nullptr;
+                        // Its body conforms to it (4.10).
+                        if (completion == nullptr || !completion->callable
+                            || !completion->callable->defined
+                            || !semantic::vhdl_specifications_conform(
+                                design, *item, *completion)) {
+                            diagnostics.error("FSIM-FE-VHDECL-004",
+                                "VHDL package subprogram '" + item->name
+                                    + "' has no unique conforming body",
+                                source_span(design, item->source));
+                        }
+                    } else if (item->form == vh::DeclarationForm::generic_function_template
+                        || item->form == vh::DeclarationForm::generic_procedure_template) {
+                        validate_template(design, *item, templates, diagnostics);
+                    }
+                }
+            }
         }
     }
 
@@ -295,7 +390,7 @@ namespace {
 
     bool check_vhdl_packages(semantic::CompiledDesign& design,
         diagnostic::Engine& diagnostics, const bool allow_missing_package_bodies,
-        const PackagePass pass)
+        const PackagePass pass, const std::span<const semantic::UnitId> source_units = { })
     {
         std::map<std::string, Package> packages;
         for (const auto& unit : design.vhdl_units()) {
@@ -338,6 +433,12 @@ namespace {
                 }
                 continue;
             }
+            const auto bodies = package.body != nullptr && conforms(pass)
+                ? template_bodies(design, *package.body)
+                : TemplateBodies { };
+            const auto constants = package.body != nullptr
+                ? body_constants(design, package.body->declarations, std::nullopt)
+                : BodyConstants { };
             for (const auto id : specification.declarations) {
                 const auto* item = declaration(design, id);
                 // A copy of a generic-mapped package (IEEE 1076-2019 4.9: a
@@ -349,15 +450,54 @@ namespace {
                     continue;
                 }
                 if (item->form == vh::DeclarationForm::constant) {
-                    validate_constant(design, specification, package.body, *item,
-                        diagnostics, completions, pass);
+                    validate_constant(design,
+                        package.body != nullptr ? body_constant(constants, *item) : nullptr,
+                        *item, diagnostics, completions, pass);
                 } else if ((item->form == vh::DeclarationForm::function
                                || item->form == vh::DeclarationForm::procedure)
                     && item->callable && !item->callable->defined
                     && conforms(pass)) {
                     validate_callable(design, specification, *item, diagnostics);
+                } else if ((item->form == vh::DeclarationForm::generic_function_template
+                               || item->form == vh::DeclarationForm::generic_procedure_template)
+                    && conforms(pass)) {
+                    validate_template(design, *item, bodies, diagnostics);
                 }
             }
+        }
+        if (conforms(pass)) {
+            validate_protected_bodies(design, diagnostics);
+        }
+        // The packages that are declarative items are checked where
+        // compile-time analysis linked them, after the analysis of the
+        // units that declare them and their bodies (13.5). A library unit
+        // keeps no link into another one (a package declared in a library
+        // package declaration and its body in the package body): the design
+        // an elaboration loads has none until its instance-body copy links
+        // them again (complete_local_packages), so the check is not repeated
+        // there.
+        if (pass == PackagePass::conformance) {
+            // The analyzed units other than library package declarations,
+            // and the library package declaration of each analyzed package
+            // body (13.5).
+            std::unordered_set<std::uint32_t> analyzed;
+            for (const auto unit : source_units) {
+                analyzed.insert(unit.value());
+            }
+            std::unordered_set<std::uint32_t> checked;
+            for (const auto& unit : design.vhdl_units()) {
+                if (analyzed.contains(unit.id.value())
+                    && !(unit.kind == vh::UnitKind::package && unit.primary_name.empty())) {
+                    checked.insert(unit.id.value());
+                }
+            }
+            for (const auto& [key, package] : packages) {
+                if (package.specification != nullptr && package.body != nullptr
+                    && analyzed.contains(package.body->id.value())) {
+                    checked.insert(package.specification->id.value());
+                }
+            }
+            validate_local_packages(design, diagnostics, checked);
         }
         if (diagnostics.has_error()) {
             return false;
@@ -398,10 +538,11 @@ bool link_vhdl_package_completions(
 
 bool validate_vhdl_package_conformance(
     semantic::CompiledDesign& design, diagnostic::Engine& diagnostics,
-    const bool allow_missing_package_bodies)
+    const bool allow_missing_package_bodies,
+    const std::span<const semantic::UnitId> source_units)
 {
     return check_vhdl_packages(design, diagnostics,
-        allow_missing_package_bodies, PackagePass::conformance);
+        allow_missing_package_bodies, PackagePass::conformance, source_units);
 }
 
 } // namespace fsim::app::application_detail

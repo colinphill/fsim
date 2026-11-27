@@ -25,6 +25,27 @@ using detail::vhdl_name;
 [[nodiscard]] std::optional<std::int64_t>
 simple_vhdl_integer_constant(const Expression& expression);
 
+/// An operator node (IEEE 1076-2019 9.2) of `kind` Unary or Binary: its
+/// operator identity is `op`, assigned here once (gate BD2 E7.0), and its
+/// text the operator's symbol, kept for display. Every VHDL operator node
+/// the parser makes, written or synthesized, is made by this function.
+[[nodiscard]] inline Expression vhdl_operator_node(const ExpressionKind kind,
+    const support::VhdlOperator op, std::vector<Expression> operands,
+    SourceSpan span)
+{
+    Expression expression { kind, std::string { support::vhdl_operator_text(op) },
+        std::move(operands), std::move(span) };
+    expression.vhdl_operator = op;
+    return expression;
+}
+
+/// The lexical elements of tokens [begin, end) as stored for the
+/// conformance rules (IEEE 1076-2019 4.10), separated by '\x1f': a basic
+/// identifier folded to lower case (15.4), an operator symbol designator at
+/// `begin` folded likewise, every other element as written.
+[[nodiscard]] std::string vhdl_lexical_elements(
+    const std::vector<Token>& tokens, std::size_t begin, std::size_t end);
+
 class VhdlParser final : private detail::ParserBase {
 public:
     explicit VhdlParser(
@@ -58,24 +79,6 @@ private:
   std::string parse_vhdl_call_generic_map(
       const Token& name, std::string canonical, bool procedure);
   void flush_pending_call_instances(DesignUnit& unit);
-  // Type mark of each attribute declared so far, by attribute name;
-  // STANDARD declares FOREIGN (IEEE 1076-2008 16.3).
-  std::unordered_map<std::string, std::string> vhdl_declared_attributes_ {
-      {"foreign", "string"}};
-  // Attribute specification values of one attribute, read in place of
-  // `name'attribute`: by entity name, and the `others` / `all` lists by
-  // entity class (IEEE 1076-2008 7.2).
-  struct VhdlAttributeValues {
-    std::unordered_map<std::string, Expression> named;
-    std::unordered_map<std::string, Expression> others_by_class;
-    std::unordered_map<std::string, Expression> all_by_class;
-    // The latest `others` / `all` value of any class, for a prefix whose
-    // entity class the parser does not record.
-    std::optional<Expression> latest_others;
-    std::optional<Expression> latest_all;
-  };
-  std::unordered_map<std::string, VhdlAttributeValues> vhdl_attribute_values_;
-
   Token expect_identifier(std::string_view description);
 
   bool require_vhdl_standard(const Token& token, VhdlStandard minimum,
@@ -149,7 +152,6 @@ private:
   DesignUnit parse_vhdl_library_package_instance(const Token &start);
 
   DesignUnit parse_entity(const Token &start);
-  void record_primary_use_names(const std::string &key);
 
   DesignUnit parse_vhdl_configuration(const Token &start);
 
@@ -304,7 +306,15 @@ private:
       std::vector<TypeAliasDeclaration> &type_aliases,
       std::vector<SignalAliasDeclaration> &aliases,
       const Token &start);
-  void parse_vhdl_shared_variable(DesignUnit &unit, const Token &start);
+  // `shared variable ...;` of a package (4.7, 6.4.2.4); with `shared`
+  // false, `variable ...;` of a package declared in a process statement,
+  // subprogram body or protected type body (4.7: its variables are
+  // ordinary variables), after the `variable` token.
+  void parse_vhdl_shared_variable(DesignUnit &unit, const Token &start,
+                                  bool shared = true);
+  // The depth of package declarations and bodies being parsed inside a
+  // process statement, subprogram body or protected type body (4.7).
+  unsigned vhdl_sequential_local_package_depth_ { };
   void parse_vhdl_file_declaration(std::vector<VariableDeclaration> &files,
                                    const Token &start);
   bool parse_vhdl_local_nonobject_declaration(
@@ -316,7 +326,13 @@ private:
       std::vector<FunctionDeclaration> &functions,
       std::vector<ProcedureDeclaration> &procedures,
       std::vector<VhdlAttributeDeclaration> &attributes,
-      std::vector<VhdlGroupDeclaration> &groups);
+      std::vector<VhdlGroupDeclaration> &groups,
+      std::vector<DesignUnit> *local_packages = nullptr);
+  // IEEE 1076-2008 4.7: a package declaration in a subprogram body, process
+  // statement or protected type body (at any depth) declares no shared
+  // variable, signal, disconnection specification or PSL declaration
+  // (FSIM-VHDL-SEM-131).
+  void check_vhdl_sequential_local_package(const DesignUnit &package);
   void validate_vhdl_local_declaration_names(
       const std::vector<ParameterDeclaration> &constants,
       const std::vector<TypeAliasDeclaration> &type_aliases,
@@ -435,7 +451,7 @@ private:
 
   struct BinaryOperation {
     int precedence;
-    std::string name;
+    support::VhdlOperator op;
     std::size_t token_count{1};
   };
 
@@ -462,28 +478,6 @@ private:
   std::unordered_map<std::string, TypeDeclarationKind> vhdl_named_type_kinds_;
   // Package declarations and bodies declared in a package declarative region
   // (IEEE 1076-2008 4.7, 4.8), emitted as units after their enclosing unit.
-  // The selected names of the use clauses visible to the unit being parsed:
-  // those of its context clause, and those of its declarative regions as
-  // they are read (IEEE 1076-2019 12.4); reset for every library unit.
-  std::vector<std::string> context_use_names_;
-  std::vector<std::string> region_use_names_;
-  // The use-clause names (context clause and declarative region) of each
-  // primary unit parsed so far, keyed "entity:<name>" or "package:<name>": the
-  // context clause of a primary unit applies to its secondary units (IEEE
-  // 1076-2019 13.1, 12.4). `secondary_primary_key_` names the primary of the
-  // architecture or package body being parsed.
-  std::map<std::string, std::vector<std::string>> primary_use_names_;
-  std::optional<std::string> secondary_primary_key_;
-  // An attribute that a use clause makes visible: its type mark, or nullopt
-  // when no package named by a use clause declares it; `unknown` is set when
-  // a named package's declarations are not available to the parser (a
-  // package of another source file), so the specification is not decided here.
-  struct VisibleAttribute {
-    std::optional<std::string> type_mark;
-    bool unknown { };
-  };
-  [[nodiscard]] VisibleAttribute vhdl_attribute_from_use_clauses(
-      const std::string& name) const;
   // The identity of a declaration begun at `start`: its source position and
   // name.
   std::string vhdl_declaration_identity(const Token &start,

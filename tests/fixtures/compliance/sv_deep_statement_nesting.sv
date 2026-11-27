@@ -2018,7 +2018,7 @@ module sv_deep_statement_nesting;
   endtask
 
   initial begin
-    deep_class object = new;
+    static deep_class object = new;
     if (depth >= 0)
     if (depth >= 0)
     if (depth >= 0)

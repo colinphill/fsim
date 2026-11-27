@@ -673,10 +673,9 @@ end architecture;
             .to_msb_string()
         == "ULH-1");
 
-    const auto invalid_vhdl_subtypes =
-        fsim::frontend::parse_text(
-            "invalid_vhdl_subtypes.vhd",
-            R"(
+    // A range constraint outside its base subtype (IEEE 1076-2019 5.2.1)
+    // is an analysis error: `fsim compile` reports it and stops.
+    constexpr std::string_view invalid_vhdl_subtypes_source = R"(
 package Invalid_Subtype_Types is
   subtype Imported_Count_T is natural range 2 to 9;
   subtype Imported_Vector_T is bit_vector(3 downto 0);
@@ -697,27 +696,47 @@ architecture rtl of invalid_vhdl_subtypes is
   subtype Bad_Count_T is Count_Base_T range 0 to 4;
   subtype Null_Count_T is integer range 3 to 2;
   subtype Vector_T is bit_vector(3 downto 0);
-  subtype Reconstraint_T is Vector_T(1 downto 0);
+  -- A reconstrained Vector_T is FSIM-VHDL-TYPE-006 (analysis_errors).
 begin
 end architecture;
-)",
+)";
+    constexpr std::string_view bad_count_subtype
+        = "  subtype Bad_Count_T is Count_Base_T range 0 to 4;\n";
+    const auto invalid_vhdl_subtypes =
+        fsim::frontend::parse_text(
+            "invalid_vhdl_subtypes.vhd",
+            invalid_vhdl_subtypes_source,
             fsim::frontend::Language::Vhdl2008);
     assert(invalid_vhdl_subtypes.ok());
+    assert(has_compile_code(
+        compile_diagnostics(invalid_vhdl_subtypes.design),
+        "FSIM-ELAB-VHSUBTYPE-002"));
+    // Without that subtype, analysis reports only the package constant: its
+    // locally static initial value is outside its subtype (IEEE 1076-2008
+    // 6.4.2.2, 9.4.2), decided when the package is analyzed as in an
+    // architecture. The generic defaults outside their subtypes are
+    // elaboration errors, and so is the package constant when the design
+    // is elaborated without the analysis rules.
+    const auto elaborated_vhdl_subtypes = fsim::frontend::parse_text(
+        "invalid_vhdl_subtype_values.vhd",
+        without_text(invalid_vhdl_subtypes_source, bad_count_subtype),
+        fsim::frontend::Language::Vhdl2008);
+    assert(elaborated_vhdl_subtypes.ok());
+    {
+        const auto analysis
+            = compile_diagnostics(elaborated_vhdl_subtypes.design);
+        assert(analysis.size() == 1U
+            && analysis.front().code == "FSIM-ELAB-VHRANGE-003");
+    }
     const auto rejected_vhdl_subtypes =
         compile_and_elaborate(
-            invalid_vhdl_subtypes.design,
+            elaborated_vhdl_subtypes.design,
             "vhdl:work.invalid_vhdl_subtypes(rtl)");
     assert(!rejected_vhdl_subtypes.ok());
     const bool all_subtype_diagnostics =
-        has_diagnostic(
-            rejected_vhdl_subtypes,
-            "FSIM-ELAB-VHSUBTYPE-002")
-        && has_diagnostic(
-            rejected_vhdl_subtypes,
-            "FSIM-ELAB-VHSUBTYPE-004")
         // A null integer subtype is legal; only objects of it are
         // rejected (IEEE 1076-2008 5.2.1).
-        && has_diagnostic(
+        has_diagnostic(
             rejected_vhdl_subtypes,
             "FSIM-ELAB-PKG-006")
         && has_diagnostic(
@@ -732,9 +751,10 @@ end architecture;
     }
     assert(all_subtype_diagnostics);
 
-    // A range constraint whose bounds are not of the BOOLEAN type, and an
-    // index constraint on the scalar type BIT, have no interpretation
-    // (IEEE 1076-2019 5.2.1, 5.3.2.2, 12.5): analysis rejects both.
+    // A range constraint whose bounds are not of the BOOLEAN type has no
+    // interpretation (IEEE 1076-2019 5.2.1, 12.5): analysis rejects it. An
+    // index constraint on the scalar type BIT is FSIM-VHDL-TYPE-006
+    // (5.3.2.2, 6.3; analysis_errors/vhdl_index_constraint_scalar_type).
     const auto mistyped_vhdl_subtypes =
         fsim::frontend::parse_text(
             "mistyped_vhdl_subtypes.vhd",
@@ -744,7 +764,6 @@ end entity;
 
 architecture rtl of mistyped_vhdl_subtypes is
   subtype Bad_Scalar_T is boolean range 0 to 1;
-  subtype Bad_Packed_T is bit(3 downto 0);
 begin
 end architecture;
 )",
@@ -755,7 +774,7 @@ end architecture;
             mistyped_vhdl_subtypes.design,
             "vhdl:work.mistyped_vhdl_subtypes(rtl)");
     assert(!rejected_mistyped_vhdl_subtypes.ok());
-    for (const auto* type_name : {"has type BOOLEAN", "has type BIT"}) {
+    for (const auto* type_name : {"has type BOOLEAN"}) {
       assert(std::ranges::count_if(
           rejected_mistyped_vhdl_subtypes.diagnostics,
           [type_name](const auto& diagnostic) {
@@ -1370,16 +1389,15 @@ end architecture;
                 });
         }));
 
-    const auto invalid_constrained_vhdl_enumerations =
-        fsim::frontend::parse_text(
-            "invalid_constrained_vhdl_enumerations.vhd",
-            R"(
+    // A range constraint outside its base subtype (IEEE 1076-2019 5.2.1)
+    // is an analysis error: `fsim compile` reports it and stops.
+    constexpr std::string_view invalid_constrained_vhdl_enumerations_source
+        = R"(
 package Invalid_Constrained_State_Types is
   type State_T is (Idle, Load, Running, Done);
   type Other_T is (Cold, Hot);
   subtype Active_T is State_T range Load to Done;
   subtype Null_T is State_T range Done to Load;
-  subtype Outside_T is Active_T range Idle to Running;
   constant Bad_Constant : Active_T := Idle;
 end package;
 
@@ -1387,23 +1405,40 @@ use work.invalid_constrained_state_types.all;
 entity invalid_constrained_enumeration_execution is
 end entity;
 architecture rtl of invalid_constrained_enumeration_execution is
+  subtype Outside_T is Active_T range Idle to Running;
 begin
 end architecture;
-)",
+)";
+    constexpr std::string_view outside_enumeration_subtype
+        = "  subtype Outside_T is Active_T range Idle to Running;\n";
+    const auto invalid_constrained_vhdl_enumerations =
+        fsim::frontend::parse_text(
+            "invalid_constrained_vhdl_enumerations.vhd",
+            invalid_constrained_vhdl_enumerations_source,
             fsim::frontend::Language::Vhdl2008);
     assert(invalid_constrained_vhdl_enumerations.ok());
+    assert(has_compile_code(
+        compile_diagnostics(invalid_constrained_vhdl_enumerations.design),
+        "FSIM-ELAB-VHENUMRANGE-003"));
+    // A null enumeration subtype (Null_T) is legal: a range constraint
+    // that defines a null range is compatible with any subtype (IEEE
+    // 1076-2019 5.2.1). Without Outside_T the source compiles, and the
+    // constant outside its subtype is an elaboration error.
+    const auto elaborated_constrained_vhdl_enumerations
+        = fsim::frontend::parse_text(
+            "invalid_constrained_vhdl_enumeration_values.vhd",
+            without_text(invalid_constrained_vhdl_enumerations_source,
+                outside_enumeration_subtype),
+            fsim::frontend::Language::Vhdl2008);
+    assert(elaborated_constrained_vhdl_enumerations.ok());
+    assert(compile_diagnostics(
+        elaborated_constrained_vhdl_enumerations.design).empty());
     const auto rejected_constrained_vhdl_enumerations =
         compile_and_elaborate(
-            invalid_constrained_vhdl_enumerations.design,
+            elaborated_constrained_vhdl_enumerations.design,
             "vhdl:work.invalid_constrained_enumeration_execution(rtl)");
     assert(
         !rejected_constrained_vhdl_enumerations.ok()
-        && has_diagnostic(
-            rejected_constrained_vhdl_enumerations,
-            "FSIM-ELAB-VHENUMRANGE-002")
-        && has_diagnostic(
-            rejected_constrained_vhdl_enumerations,
-            "FSIM-ELAB-VHENUMRANGE-003")
         && has_diagnostic(
             rejected_constrained_vhdl_enumerations,
             "FSIM-ELAB-PKG-006"));
@@ -1860,10 +1895,11 @@ end architecture;
         && generic_value_info.integer_range->left == -4
         && generic_value_info.integer_range->right == 4);
 
-    const auto invalid_integer_constraints =
-        fsim::frontend::parse_text(
-            "invalid_integer_constraints.vhd",
-            R"(
+    // A signal of a null range subtype: its driving and effective values
+    // shall belong to its subtype (IEEE 1076-2019 14.7.3.4), and none
+    // does. A range outside NATURAL is the subtype constraint rule (5.2.1).
+    // Both are analysis errors: `fsim compile` reports them and stops.
+    constexpr std::string_view invalid_integer_constraints_source = R"(
 entity invalid_integer_constraints is
 end entity;
 architecture rtl of invalid_integer_constraints is
@@ -1875,20 +1911,36 @@ architecture rtl of invalid_integer_constraints is
 begin
   assigned <= 0;
 end architecture;
-)",
+)";
+    constexpr std::string_view invalid_integer_subtypes
+        = "  signal outside_base : natural range -1 to 2;\n"
+          "  signal null_range : integer range 3 to -2;\n";
+    const auto invalid_integer_constraints =
+        fsim::frontend::parse_text(
+            "invalid_integer_constraints.vhd",
+            invalid_integer_constraints_source,
             fsim::frontend::Language::Vhdl2008);
     assert(invalid_integer_constraints.ok());
+    const auto compiled_integer_constraints
+        = compile_diagnostics(invalid_integer_constraints.design);
+    assert(has_compile_code(
+        compiled_integer_constraints, "FSIM-ELAB-INTEGER-002"));
+    assert(has_compile_code(
+        compiled_integer_constraints, "FSIM-ELAB-VHSUBTYPE-002"));
+    // Without those signals the source compiles; the static value outside
+    // POSITIVE is an elaboration error.
+    const auto elaborated_integer_constraints = fsim::frontend::parse_text(
+        "invalid_integer_values.vhd",
+        without_text(invalid_integer_constraints_source,
+            invalid_integer_subtypes),
+        fsim::frontend::Language::Vhdl2008);
+    assert(elaborated_integer_constraints.ok());
+    assert(compile_diagnostics(elaborated_integer_constraints.design).empty());
     const auto rejected_integer_constraints =
         compile_and_elaborate(
-            invalid_integer_constraints.design,
+            elaborated_integer_constraints.design,
             "vhdl:work.invalid_integer_constraints(rtl)");
     assert(!rejected_integer_constraints.ok());
-    assert(has_diagnostic(
-        rejected_integer_constraints,
-        "FSIM-ELAB-INTEGER-002"));
-    assert(has_diagnostic(
-        rejected_integer_constraints,
-        "FSIM-ELAB-INTEGER-003"));
     assert(has_diagnostic(
         rejected_integer_constraints,
         "FSIM-ELAB-INTEGER-004"));

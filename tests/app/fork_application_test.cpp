@@ -235,7 +235,7 @@ module fork_processes;
     return 1'b1;
   endfunction
   initial begin : root
-    logic [7:0] shared = 0;
+    static logic [7:0] shared = 0;
     result = 0;
     automatic_capture = 0;
     launch_result = launch_capture(8'h3c, 1'b0);

@@ -21,7 +21,7 @@ module tb;
   bit two_state;
   child u_child(.value(q), .inverted(child_y));
   initial begin
-    logic local_state = 1'b0;
+    static logic local_state = 1'b0;
     q = local_state;
     #2 local_state = 1'b1;
     q = local_state;
@@ -572,8 +572,8 @@ module class_top;
   endfunction
   function static logic [136:0] module_wide_remember(
       input logic [136:0] candidate);
-    logic initialized = 0;
-    logic [136:0] retained = 0;
+    static logic initialized = 0;
+    static logic [136:0] retained = 0;
     if (!initialized) begin
       retained = candidate;
       initialized = 1;

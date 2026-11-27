@@ -48,26 +48,9 @@ public:
         // The record lives in `records_` (the HIR's own table, held
         // mutably by the walker); the indexed find returns its address.
         // A table without a find (the units) answers from the caller.
-        Record* const result = finder_ == nullptr
+        return finder_ == nullptr
             ? nullptr
             : const_cast<Record*>((hir_.*finder_)(id));
-        if (finder_ != nullptr && semantic::detail::verify_lookup_shadow()) {
-            // BD2 E2 shadow (verify only): the 2ca63ec8 per-walker index
-            // (the first record of each id, built from the whole table).
-            const Record* old_found = nullptr;
-            for (const auto& record : records_) {
-                if (record.id.value() == id.value()) {
-                    old_found = &record;
-                    break;
-                }
-            }
-            if (old_found != result) {
-                semantic::detail::lookup_shadow_mismatch(
-                    "compiled_design_vhdl_analysis_walk.cpp:Table::find: "
-                    "record of an id");
-            }
-        }
-        return result;
     }
 
     [[nodiscard]] std::vector<Record>& table() const noexcept { return records_; }
@@ -111,30 +94,6 @@ public:
                 &unit, units_.table().data() + units_.table().size())
             && unit.id == (&unit)->id) {
             owner = const_cast<vhdl::Unit*>(&unit);
-        }
-        if (semantic::detail::verify_lookup_shadow()) {
-            // BD2 E2 shadow (verify only): the 2ca63ec8 Table::find on the
-            // units (dense hit, else the first record of the id).
-            const vhdl::Unit* old_owner = nullptr;
-            if (unit.id.valid()) {
-                const auto& table = units_.table();
-                if (unit.id.value() < table.size()
-                    && table[unit.id.value()].id == unit.id) {
-                    old_owner = &table[unit.id.value()];
-                } else {
-                    for (const auto& record : table) {
-                        if (record.id.value() == unit.id.value()) {
-                            old_owner = &record;
-                            break;
-                        }
-                    }
-                }
-            }
-            if (old_owner != owner) {
-                semantic::detail::lookup_shadow_mismatch(
-                    "compiled_design_vhdl_analysis_walk.cpp:Walker::walk: "
-                    "owner unit of an id");
-            }
         }
         if (owner == nullptr) {
             return;
@@ -238,7 +197,7 @@ private:
         }
         NameSite site { &name, scope_override_.value_or(scope), role };
         site.locals = binding_locals_;
-        visit_(site);
+        deliver(site);
     }
 
     /// The uninstantiated package of a package instantiation, with the
@@ -251,7 +210,7 @@ private:
         }
         NameSite site { &name, scope_override_.value_or(scope), NameRole::ordinary };
         site.generic_map = &map;
-        visit_(site);
+        deliver(site);
     }
 
     void emit(std::optional<vhdl::Name>& name, const ScopeId scope,
@@ -278,8 +237,21 @@ private:
         if (node == nullptr || !seen_expressions_.insert(id.value()).second) {
             return;
         }
+        // A user-defined attribute name typing gave its value (7.2): the
+        // value is a copy of the specification's, whose names were
+        // resolved where its text is written; the prefix was resolved
+        // where the attribute name is (12.3, 12.4). Nothing in it is read
+        // again here.
+        if (node->user_attribute_value) {
+            return;
+        }
         if (!skip_own_name) {
             own_name(*node);
+        }
+        // The type marks of the signature after an attribute name's prefix
+        // (8.6, 4.5.3), resolved by visibility.
+        if (node->attribute_signature) {
+            signature(*node->attribute_signature, node->scope);
         }
         // The type mark of an external name's subtype indication (8.7), as
         // written; set by analysis, a type mark is resolved by visibility.
@@ -305,10 +277,39 @@ private:
             expression(node.operands[index], path);
         }
         for (const auto& association : node.associations) {
-            // The choices of a group of individually associated formal
-            // subelements (marker vhdl_formal_subelements, 6.5.7.1) are
-            // formal designators: context-resolved. Only the actuals follow.
-            if (node.marker != support::ExpressionMarker::vhdl_formal_subelements) {
+            // The choices of a group the front end made of a formal part
+            // `f(e) =>` or `f.e =>` (marker vhdl_formal_subelements,
+            // 6.5.7.1) are formal parts. In a group of a formal f of the
+            // target (formal_part()), a choice marked vhdl_array_choice is
+            // the index expression or discrete range of an indexed or slice
+            // name (`f(i + 1)`, `f(C0)`, `f(d'range)`, 8.4, 8.5): an
+            // expression whose names are resolved by visibility at the
+            // association, not in the region of an actual part (12.3 k, l);
+            // so are those of the groups nested in it (`f(1)(2)`). Every
+            // other choice is context-resolved: a record element simple
+            // name, or the formal designator `s` of a conversion `f(s)`
+            // (6.5.7.1) whose f is no formal of the target.
+            if (node.marker == support::ExpressionMarker::vhdl_formal_subelements) {
+                if (indexed_groups_.contains(node.id.value())) {
+                    if (association.choice_marker
+                        == support::ExpressionMarker::vhdl_array_choice) {
+                        const auto saved_scope = scope_override_;
+                        const auto saved_locals = binding_locals_;
+                        scope_override_.reset();
+                        binding_locals_.reset();
+                        for (const auto choice : association.choices) {
+                            expression(choice);
+                        }
+                        scope_override_ = saved_scope;
+                        binding_locals_ = saved_locals;
+                    }
+                    if (const auto* const nested = expressions_.find(association.value);
+                        nested != nullptr
+                        && nested->marker == support::ExpressionMarker::vhdl_formal_subelements) {
+                        indexed_groups_.insert(association.value.value());
+                    }
+                }
+            } else {
                 for (const auto choice : association.choices) {
                     // A choice that is a plain name (kind name, no operand)
                     // may be a record element (AggregateAssociation::
@@ -434,6 +435,17 @@ private:
 
     // ---- delays, ranges, subtypes ----
 
+    // The type marks of a signature (4.5.3).
+    void signature(vhdl::AliasSignature& value, const ScopeId scope)
+    {
+        for (auto& parameter : value.parameters) {
+            subtype(parameter, scope);
+        }
+        if (value.result) {
+            subtype(*value.result, scope);
+        }
+    }
+
     void delay(const vhdl::Delay& value)
     {
         const auto one = [&](const std::optional<vhdl::DelayValue>& part) {
@@ -473,7 +485,7 @@ private:
             site.indication = &value;
             site.declaration = owner;
             site.locals = binding_locals_;
-            visit_(site);
+            deliver(site);
         }
         emit(value.resolution_function, scope, NameRole::ordinary);
         expression(value.predefined_attribute_dimension);
@@ -507,8 +519,29 @@ private:
     // f(s) whose `f` is not a name of the actual's scope (6.5.7.1).
     void association(vhdl::Association& value, const ScopeId scope)
     {
+        formal_part(value);
         expression(value.expression);
         subtype(value.type, scope);
+    }
+
+    // 6.5.7.1: the front end makes the same group (marker
+    // vhdl_formal_subelements) of an indexed or slice formal `f(C0) =>`,
+    // `f(d'range) =>` and of a formal conversion `f(s) =>`; which it is
+    // depends on whether f is a formal of the target. Analysis decides that
+    // by the target's interface before the walk reaches the map
+    // (resolve_formals for an instance, resolve_block_formals for a block,
+    // resolve_binding_formals for a binding indication) and stores it: a
+    // formal it bound (Association::formal analyzed, the formal's
+    // declaration selected) that converts nothing. Only that group's
+    // choices are index expressions (children()). A map whose formals are
+    // decided later (a subprogram call's, by its typing) keeps its choices
+    // context-resolved.
+    void formal_part(const vhdl::Association& value)
+    {
+        if (value.expression && value.formal && value.formal->analyzed
+            && value.formal->selected && !value.formal_conversion) {
+            indexed_groups_.insert(value.expression->value());
+        }
     }
 
     void associations(std::vector<vhdl::Association>& values, const ScopeId scope)
@@ -636,10 +669,16 @@ private:
             subtype(node->attribute->subtype, scope);
             // A specification's attribute designator denotes a visible
             // attribute declaration (7.2).
-            emit(node->attribute->designator, scope, NameRole::ordinary);
+            emit(node->attribute->designator, scope, NameRole::attribute_designator);
             // An attribute specification's entity designators denote named
             // entities declared immediately within the same declarative
-            // part (7.2): resolved there by context, not by visibility.
+            // part (7.2): resolved there by context, not by visibility. The
+            // type marks of their signatures are resolved by visibility.
+            for (auto& entity_signature : node->attribute->entity_signatures) {
+                if (entity_signature) {
+                    signature(*entity_signature, scope);
+                }
+            }
             expression(node->attribute->value);
         }
         if (node->group) {
@@ -665,7 +704,7 @@ private:
                     scope_override_.value_or(scope), NameRole::mode_view };
                 site.declaration = node->id;
                 site.locals = binding_locals_;
-                visit_(site);
+                deliver(site);
             }
             mode_view_elements(node->interface_view->elements, scope);
         }
@@ -792,7 +831,7 @@ private:
         // The component, entity or configuration an instantiation names
         // (11.7.1); labels and formals are not names resolved here.
         if (!node->target.text().empty()) {
-            visit_(NameSite { &node->target, node->scope,
+            deliver(NameSite { &node->target, node->scope,
                 NameRole::unit_reference, node });
         }
         associations(node->generic_map, node->scope);
@@ -873,6 +912,7 @@ private:
                 if (association.kind != vhdl::AssociationKind::expression) {
                     continue;
                 }
+                formal_part(association);
                 const auto saved = scope_override_;
                 scope_override_ = *component->nested_scope;
                 expression(association.expression);
@@ -987,7 +1027,7 @@ private:
             NameRole::unit_reference };
         site.binding = &binding;
         site.region = &entity;
-        visit_(site);
+        deliver(site);
         return entity;
     }
 
@@ -1002,12 +1042,22 @@ private:
         const std::optional<ScopeId> within)
     {
         std::optional<ScopeId> region;
+        // 3.4.2: the generate specification of a block configuration within
+        // another (`for g(k - 1)`) is a static expression, a discrete range
+        // or an alternative label of the generate statement. Its names are
+        // resolved as the enclosing block configuration's items are (12.3),
+        // before this block configuration is registered with the block it
+        // configures (the generate statement's region declares nothing the
+        // specification sees).
+        if (value.generate_index && within) {
+            generate_specification(*value.generate_index);
+        }
         if (!value.block.text().empty()) {
             NameSite site { &value.block, scope, NameRole::block_specification };
             site.within = within;
             site.configured_text = value.source;
             site.region = &region;
-            visit_(site);
+            deliver(site);
         }
         if (!region) {
             block_configuration(value, scope);
@@ -1019,6 +1069,28 @@ private:
         for (auto& nested : value.blocks) {
             configured_block(nested, scope, region);
         }
+    }
+
+    // The generate specification `id` of a block configuration (3.4.2). A
+    // simple or expanded name may be an alternative label of an if or case
+    // generate statement, which no visibility finds: it is resolved without
+    // an error, and only a declaration found is stored
+    // (NameRole::generate_specification). Any other expression's names
+    // denote values and are resolved as an expression's.
+    void generate_specification(const ExpressionId id)
+    {
+        auto* const node = expressions_.find(id);
+        if (node == nullptr) {
+            return;
+        }
+        if (node->kind == vhdl::ExpressionKind::name && node->operands.empty()
+            && node->referenced_name) {
+            if (seen_expressions_.insert(id.value()).second) {
+                emit(*node->referenced_name, node->scope, NameRole::generate_specification);
+            }
+            return;
+        }
+        expression(id);
     }
 
     // A component configuration of a configuration declaration (3.4.3): the
@@ -1034,7 +1106,7 @@ private:
     {
         std::optional<ScopeId> locals;
         if (!value.component.text().empty()) {
-            visit_(NameSite { &value.component, block, NameRole::configuration_component });
+            deliver(NameSite { &value.component, block, NameRole::configuration_component });
             const auto* const component = value.component.analyzed && value.component.selected
                 ? declarations_.find(*value.component.selected)
                 : nullptr;
@@ -1058,9 +1130,10 @@ private:
                     subtype(*association.type, scope);
                 }
                 // The choices of a group of individually associated formal
-                // subelements (6.5.7.1) are formal parts: children() skips
-                // them and visits the actuals.
+                // subelements (6.5.7.1) are formal parts: children() visits
+                // only the index expressions of a formal of the entity.
                 if (association.kind == vhdl::AssociationKind::expression) {
+                    formal_part(association);
                     expression(association.expression);
                 }
             }
@@ -1111,7 +1184,26 @@ private:
         }
     }
 
+    // Delivers a site to the visitor. A Name whose source text and region
+    // equal those of a Name delivered before in this walk is the same
+    // occurrence of the text, projected into the HIR twice (a type
+    // declaration's own subtype indication and its type definition's base,
+    // scalar range and index constraints are built from the same source):
+    // it is resolved like the first, with the same result, and marked
+    // repeated, so that the visitor reports it once (NameSite::repeated).
+    void deliver(NameSite site)
+    {
+        if (site.name != nullptr && site.name->source.valid()) {
+            const auto key = (static_cast<std::uint64_t>(site.name->source.value()) << 32U)
+                | site.scope.value();
+            site.repeated = !delivered_.insert(key).second;
+        }
+        visit_(site);
+    }
+
     const std::function<void(const NameSite&)>& visit_;
+    // The source spans and regions of the Names delivered (deliver()).
+    std::unordered_set<std::uint64_t> delivered_;
     std::vector<StatementId>* unresolved_loop_controls_ { };
     // Moves an expression to the region its names are read in (visit_names).
     const std::function<void(ExpressionId, ScopeId)>* move_scope_ { };
@@ -1136,6 +1228,10 @@ private:
     std::unordered_set<std::uint32_t> seen_declarations_;
     std::unordered_set<std::uint32_t> seen_types_;
     std::unordered_set<std::uint32_t> seen_expressions_;
+    // The individual-association groups (marker vhdl_formal_subelements)
+    // of a formal of the target, whose vhdl_array_choice choices are index
+    // expressions (formal_part()).
+    std::unordered_set<std::uint32_t> indexed_groups_;
     std::unordered_set<std::uint32_t> seen_statements_;
     std::unordered_set<std::uint32_t> seen_processes_;
     std::unordered_set<std::uint32_t> seen_instances_;

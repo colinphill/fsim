@@ -24,7 +24,7 @@ module sv_randomize_uniform_samples;
   int failures;
 
   initial begin
-    sv_randomize_uniform_samples_c object = new;
+    static sv_randomize_uniform_samples_c object = new;
     bit [31:0] w;
     int seen_x;
     int seen_z;

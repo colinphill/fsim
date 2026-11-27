@@ -506,34 +506,13 @@ private:
         // entries are in table order, so the front is the first type.
         const auto& design = design_;
         const auto entries = design.vhdl_physical_units_declared_by(unit.id);
-        const auto result = [&]() -> Type {
-            if (entries && !entries->empty()
-                && entries->front().type_position
-                    < design.vhdl_hir.types().size()) {
-                return canonical(Types::declared(
-                    design.vhdl_hir.types()[entries->front().type_position].id), 0);
-            }
-            return { };
-        }();
-        if (semantic::detail::verify_lookup_shadow()) {
-            // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
-            const auto old_result = [&]() -> Type {
-                for (const auto& definition : design.vhdl_hir.types()) {
-                    for (const auto& listed : definition.physical_units) {
-                        if (listed.declaration == unit.id) {
-                            return Types::declared(definition.id);
-                        }
-                    }
-                }
-                return { };
-            }();
-            if (!(canonical(old_result, 0) == result)) {
-                semantic::detail::lookup_shadow_mismatch(
-                    "compiled_design_vhdl_typing_types.cpp:Types::of_physical_unit: "
-                    "type listing the unit");
-            }
+        if (entries && !entries->empty()
+            && entries->front().type_position
+                < design.vhdl_hir.types().size()) {
+            return canonical(Types::declared(
+                design.vhdl_hir.types()[entries->front().type_position].id), 0);
         }
-        return result;
+        return { };
     }
 
     // Every edition mixes (owner 11-23): a type of a compiler-served package
@@ -683,9 +662,11 @@ constexpr int closely_related_limit = 64;
         return true;
     }
     if (target_class == TypeClass::record && operand_class == TypeClass::record
-        && year >= 2008U) {
-        // 2008 and 2019 9.3.6: each element has a matching element (9.2.3:
-        // the same simple name) in the other type, with closely related types.
+        && year >= 2019U) {
+        // 1076-2019 9.3.6 (record types are closely related only from 2019;
+        // 1076-2008 9.3.6 relates abstract numeric and array types): each
+        // element has a matching element (9.2.3: the same simple name) in the
+        // other type, with closely related types.
         const auto matched = [&](const Type& from, const Type& in,
                                  const bool from_target) {
             for (const auto& element :
@@ -709,6 +690,19 @@ constexpr int closely_related_limit = 64;
 }
 
 } // namespace
+
+vhdl::TypeIdentity vhdl_base_type_of(
+    const CompiledDesign& design, const vhdl::SubtypeIndication& subtype)
+{
+    // Asked by name analysis (homographs, 12.3) while marks may still be
+    // unresolved or erroneous: a mark that names no type, or a chain that
+    // refers to itself, has no known base type here (its error is typing's).
+    try {
+        return Types { design }.of_subtype(subtype);
+    } catch (const std::logic_error&) {
+        return { };
+    }
+}
 
 Types::Types(const CompiledDesign& design, std::string target)
     : design_ { design }

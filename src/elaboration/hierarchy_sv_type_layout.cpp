@@ -140,6 +140,119 @@ std::optional<std::int64_t> sized_range_bound(
     return width_aware();
 }
 
+std::optional<PackedElementViolation> systemverilog_packed_element_violation(
+    const semantic::SpecializedHirUnit& specialization,
+    const semantic::sv::TypeReference& type, const semantic::ScopeId scope)
+{
+    const auto builtin = [](const semantic::sv::TypeReference& reference) {
+        return !reference.packed_over_named_type
+            && reference.container_element_types.empty()
+            && (!reference.names_type()
+                || (reference.builtin != support::SystemVerilogBuiltinType::none
+                    && reference.builtin
+                        != support::SystemVerilogBuiltinType::void_type)
+                || reference.net_kind != support::SystemVerilogNetKind::none);
+    };
+    const auto& design = specialization.design();
+    std::unordered_set<std::uint32_t> visiting;
+    const auto check = [&](const auto& self,
+                           const semantic::SpecializedHirUnit& unit,
+                           const semantic::sv::TypeReference& reference,
+                           const semantic::ScopeId use_scope,
+                           const bool class_members)
+        -> std::optional<PackedElementViolation> {
+        if (builtin(reference)) {
+            return std::nullopt;
+        }
+        const auto effective = semantic::CompiledDesignResolver { unit }
+                                   .effective_systemverilog_type(
+                                       reference, use_scope);
+        // The dimensions stay uncomposed over the name when its actual is
+        // not a packed type; also on a typedef the type selects.
+        if ((reference.packed_over_named_type && !effective)
+            || (effective && effective->packed_over_named_type)) {
+            const auto& over = effective && effective->packed_over_named_type
+                    && !effective->target.spelling.empty()
+                ? effective->target.spelling
+                : reference.target.spelling;
+            return PackedElementViolation { over, { } };
+        }
+        const auto& resolved = effective ? *effective : reference;
+        for (const auto& element : resolved.container_element_types) {
+            if (auto found = support::with_stack([&] {
+                    return self(self, unit, element, use_scope, class_members);
+                })) {
+                return found;
+            }
+        }
+        if (resolved.target.target.valid()
+            && visiting.insert(resolved.target.target.value()).second) {
+            const auto definition = unit.find_type(resolved.target.target);
+            if (definition && definition->systemverilog != nullptr) {
+                const auto declared = unit.find_declaration(
+                    definition->systemverilog->declaration);
+                const auto member_scope = declared
+                        && declared->systemverilog != nullptr
+                    ? declared->systemverilog->scope
+                    : use_scope;
+                for (const auto& member : definition->systemverilog->members) {
+                    const semantic::SystemVerilogMemberType member_type {
+                        resolved, member.type };
+                    if (auto found = support::with_stack([&] {
+                            return self(self, unit, *member_type, member_scope,
+                                class_members);
+                        })) {
+                        if (found->member.empty()) {
+                            found->member = member.name;
+                        }
+                        return found;
+                    }
+                }
+            }
+            visiting.erase(resolved.target.target.value());
+        }
+        // A parameterized class's properties are typed by its parameters,
+        // which the class type's actuals bind (8.25); the handles among them
+        // are not followed further.
+        if (!class_members || resolved.class_identity.empty()) {
+            return std::nullopt;
+        }
+        const auto* declaration
+            = design.systemverilog_class(resolved.class_identity);
+        if (declaration == nullptr
+            || std::ranges::none_of(declaration->parameters,
+                &semantic::sv::ClassParameter::type_parameter)) {
+            return std::nullopt;
+        }
+        // Only a property typed by dimensions over a name, or by a named
+        // type other than a class, can declare such dimensions.
+        if (std::ranges::none_of(declaration->properties,
+                [&](const semantic::sv::ClassProperty& property) {
+                    return !builtin(property.type)
+                        && property.type.class_identity.empty();
+                })) {
+            return std::nullopt;
+        }
+        const auto derived = unit.with_class_scope_actuals(
+            semantic::CompiledDesignResolver { unit }
+                .systemverilog_class_scope_actuals(*declaration, resolved));
+        if (derived == nullptr) {
+            return std::nullopt;
+        }
+        for (const auto& property : declaration->properties) {
+            if (auto found = self(self, *derived, property.type,
+                    declaration->scope, false)) {
+                if (found->member.empty()) {
+                    found->member = property.name;
+                }
+                return found;
+            }
+        }
+        return std::nullopt;
+    };
+    return check(check, specialization, type, scope, true);
+}
+
 std::optional<std::size_t> systemverilog_declaration_width(
     const semantic::SpecializedHirUnit& working_specialization,
     const semantic::sv::Declaration& declaration)
@@ -332,8 +445,10 @@ std::optional<std::size_t> systemverilog_declaration_width(
                             == semantic::sv::TypeForm::tagged_union;
                         tagged_member_depth += tagged ? 1U : 0U;
                         for (const auto& member : record.members) {
+                            const semantic::SystemVerilogMemberType
+                                member_type { reference, member.type };
                             const auto member_width
-                                = self(self, member.type);
+                                = self(self, *member_type);
                             if (!member_width || *member_width == 0U
                                 || (!union_layout
                                     && *member_width
@@ -612,7 +727,9 @@ systemverilog_vpi_declared_type(
                     || record->form == Form::packed_union;
                 aggregate.is_signed = aggregate.packed && record->base.signed_value;
                 for (const auto& member : record->members) {
-                    auto child = support::with_stack([&] { return self(self, member.type, record_scope, depth + 1U); });
+                    const semantic::SystemVerilogMemberType member_type {
+                        input, member.type };
+                    auto child = support::with_stack([&] { return self(self, *member_type, record_scope, depth + 1U); });
                     if (!child) {
                         return std::nullopt;
                     }
@@ -1430,7 +1547,9 @@ std::optional<runtime::SystemVerilogVpiTypespec> systemverilog_vpi_typespec(
                 aggregate.tagged = record->form == Form::tagged_union;
                 aggregate.is_signed = aggregate.packed && record->base.signed_value;
                 for (const auto& member : record->members) {
-                    auto child = support::with_stack([&] { return self(self, member.type, record_scope, depth + 1U); });
+                    const semantic::SystemVerilogMemberType member_type {
+                        input, member.type };
+                    auto child = support::with_stack([&] { return self(self, *member_type, record_scope, depth + 1U); });
                     if (!child) {
                         return std::nullopt;
                     }
@@ -1621,8 +1740,11 @@ std::optional<ContainerType> systemverilog_container_type(
                              const semantic::ScopeId scope)
         -> std::optional<ContainerType> {
         auto candidate = unresolved;
-        if (!candidate.container_form && !candidate.target.target.valid()
-            && candidate.names_type()) {
+        // A type typed in a class unit (`T` of `V::s_t`, IEEE 1800-2023
+        // 8.25.1) denotes its actual there, though it names a target.
+        if (!candidate.container_form
+            && ((!candidate.target.target.valid() && candidate.names_type())
+                || candidate.class_scope_unit)) {
             candidate = semantic::CompiledDesignResolver {
                 working_specialization
             }.effective_systemverilog_type(candidate, scope)
@@ -1943,8 +2065,10 @@ std::optional<ContainerType> systemverilog_container_type(
                         result.element_types.push_back(packed_leaf(1U));
                         continue;
                     }
-                    auto member_type = self(self, member.type, true,
-                        definition_scope(type, scope));
+                    auto member_type = self(self,
+                        *semantic::SystemVerilogMemberType {
+                            candidate, member.type },
+                        true, definition_scope(type, scope));
                     if (!member_type) {
                         visiting.erase(
                             candidate.target.target.value());
@@ -1964,7 +2088,9 @@ std::optional<ContainerType> systemverilog_container_type(
                 std::uint64_t width { };
                 bool two_state = !candidate.four_state;
                 for (const auto& member : type.members) {
-                    const auto member_type = self(self, member.type,
+                    const auto member_type = self(self,
+                        *semantic::SystemVerilogMemberType {
+                            candidate, member.type },
                         false, definition_scope(type, scope));
                     if (!member_type
                         || member_type->fixed
@@ -2012,8 +2138,11 @@ std::optional<ContainerType> systemverilog_container_type(
                 }
                 return result;
             }
-            auto base = self(self, type.base, box_leaf,
-                definition_scope(type, scope));
+            // A typedef's base, typed in the class unit the reference
+            // carries (semantic::SystemVerilogMemberType).
+            auto base = self(self,
+                *semantic::SystemVerilogMemberType { candidate, type.base },
+                box_leaf, definition_scope(type, scope));
             visiting.erase(candidate.target.target.value());
             if (!base) {
                 return std::nullopt;

@@ -10,8 +10,6 @@
 
 #include <algorithm>
 #include <cstdint>
-#include <cstdio>
-#include <cstdlib>
 #include <exception>
 #include <stdexcept>
 #include <iostream>
@@ -95,7 +93,8 @@ std::optional<PackedLogic4> HierarchyBuilder::evaluate_compiled_vhdl_value(
     const std::string& path,
     SignalMap& signals,
     ReadOnlySignalSet& read_only_signals,
-    ContainerMap& container_objects)
+    ContainerMap& container_objects,
+    const std::optional<runtime::simir::VhdlShapedAttribute> bound)
 {
     if (destination >= design_.signals_.size()) {
         return std::nullopt;
@@ -124,8 +123,11 @@ std::optional<PackedLogic4> HierarchyBuilder::evaluate_compiled_vhdl_value(
             return compiled_vhdl_package_constant_signal(
                 specialization, constant);
         });
-    auto process = lowerer.lower_hir_input_actual(expression, destination,
-        frontend::Language::Vhdl2008, path, 0U, subtype);
+    auto process = bound
+        ? lowerer.lower_hir_vhdl_result_bound(
+              expression, destination, *bound, path)
+        : lowerer.lower_hir_input_actual(expression, destination,
+              frontend::Language::Vhdl2008, path, 0U, subtype);
     // A part of the program that could not be lowered (a callable body
     // reports and is left out) leaves no value to evaluate.
     if (!process || lowerer.has_generated_processes()
@@ -237,24 +239,6 @@ std::optional<SignalId> HierarchyBuilder::run_compiled_vhdl_elaboration_program(
             [&](const SignalId signal) {
                 return vhdl_unprotected_shared_signals_.contains(signal);
             });
-    if (semantic::detail::verify_lookup_shadow()) {
-        // BD2 E2 shadow (verify only): the 2ca63ec8 walk over every
-        // container object, whose only effect on `compact` was to fail when
-        // a change signal is not a valid signal (rename's range check).
-        bool old_all_valid { true };
-        for (const auto& object : design_.container_objects_) {
-            if (object.change_signal
-                && *object.change_signal >= design_.signals_.size()) {
-                old_all_valid = false;
-            }
-        }
-        if (old_all_valid
-            != design_.container_change_signals_below(design_.signals_.size())) {
-            semantic::detail::lookup_shadow_mismatch(
-                "hierarchy_vhdl_elaboration_evaluation.cpp:run_compiled_vhdl_"
-                "elaboration_program: container change signals in range");
-        }
-    }
     if (memoize_early) {
         // Operations name only the first named_signals signals, so those are
         // the signals a structural comparison can index.
@@ -297,28 +281,9 @@ std::optional<SignalId> HierarchyBuilder::run_compiled_vhdl_elaboration_program(
     auto result_image = result;
     compact = compact && (!result_image || rename(*result_image));
     // A value-only program whose result is a signal it names, reading no
-    // shared variable, is kept among the programs already run.
-    const bool memoize = value != nullptr && compact && result_image
-        && *result_image < named_signals
-        && elaboration_program_memoizable(compacted)
-        && std::ranges::none_of(
-            std::span { sources }.first(named_signals),
-            [&](const SignalId signal) {
-                return vhdl_unprotected_shared_signals_.contains(signal);
-            });
-    if (memoize != memoize_early) {
-        static const bool verify = [] {
-            const char* verify_value
-                = std::getenv("FSIM_VERIFY_LOOKUP_INDEXES");
-            return verify_value != nullptr && verify_value[0] == '1';
-        }();
-        if (verify) {
-            std::fprintf(stderr,
-                "FSIM_VERIFY_LOOKUP_INDEXES: elaboration program memo "
-                "decision disagrees with the walk\n");
-            std::abort();
-        }
-    }
+    // shared variable, is kept among the programs already run (the decision
+    // made before the walk).
+    const bool memoize = memoize_early;
     sequence.resize(named_sequence);
     std::vector<runtime::simir::Signal> signals;
     if (compact) {
@@ -492,10 +457,12 @@ std::optional<std::int64_t> HierarchyBuilder::evaluate_compiled_vhdl_integer(
     SignalMap& signals,
     ReadOnlySignalSet& read_only_signals,
     ContainerMap& container_objects,
-    const frontend::ValueDomain domain)
+    const frontend::ValueDomain domain,
+    const std::optional<runtime::simir::VhdlShapedAttribute> bound)
 {
-    if (const auto folded
-        = specialization.evaluate_integral_expression(expression)) {
+    if (const auto folded = bound
+            ? std::nullopt
+            : specialization.evaluate_integral_expression(expression)) {
         return folded;
     }
     const bool boolean = domain == frontend::ValueDomain::Boolean;
@@ -528,7 +495,7 @@ std::optional<std::int64_t> HierarchyBuilder::evaluate_compiled_vhdl_integer(
     });
     const auto value = evaluate_compiled_vhdl_value(specialization,
         expression, scratch, std::nullopt, path, signals, read_only_signals,
-        container_objects);
+        container_objects, bound);
     if (design_.signals_.size() != design_.signal_info_.size()) {
         throw std::logic_error(
             "VHDL elaboration-time evaluation left signal records unpaired");

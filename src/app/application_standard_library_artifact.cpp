@@ -257,6 +257,48 @@ std::filesystem::path standard_library_artifact_directory()
     return support::path_from_utf8(FSIM_STANDARD_LIBRARY_BUILD_DIR);
 }
 
+bool is_standard_library_source_name(const std::filesystem::path& name)
+{
+    return !name.empty() && !name.has_root_path()
+        && *name.begin() == std::filesystem::path {
+               std::string { standard_library_source_root } };
+}
+
+std::optional<std::filesystem::path> standard_library_source_name(
+    const std::filesystem::path& path)
+{
+    if (path.empty()) {
+        return std::nullopt;
+    }
+    const auto root = standard_library_artifact_directory();
+    if (root.empty()) {
+        return std::nullopt;
+    }
+    const auto relative = support::detail::normalized_absolute_path(path)
+        .lexically_relative(support::detail::normalized_absolute_path(root));
+    if (relative.empty() || relative.has_root_path()
+        || *relative.begin() == std::filesystem::path { ".." }
+        || relative == std::filesystem::path { "." }) {
+        return std::nullopt;
+    }
+    return std::filesystem::path { std::string { standard_library_source_root } }
+        / relative;
+}
+
+std::optional<std::filesystem::path> standard_library_source_file(
+    const std::filesystem::path& name)
+{
+    if (!is_standard_library_source_name(name)) {
+        return std::nullopt;
+    }
+    auto result = standard_library_artifact_directory();
+    for (auto component = std::next(name.begin()); component != name.end();
+         ++component) {
+        result /= *component;
+    }
+    return result.lexically_normal();
+}
+
 std::vector<StandardLibraryLocation> standard_library_locations()
 {
     std::vector<StandardLibraryLocation> result;

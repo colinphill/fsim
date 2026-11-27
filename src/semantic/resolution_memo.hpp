@@ -83,6 +83,23 @@ struct ResolutionMemo {
     /// kind and expression.
     std::unordered_map<std::uint64_t, std::optional<DeclarationId>>
         named_declarations;
+
+    /// The actual a VHDL block statement's generic map associates with one
+    /// of the block's formal generics (IEEE 1076-2008 11.2, 6.5.6.2, 6.5.7.2).
+    struct VhdlBlockGenericActual {
+        /// The actual expression, written in the enclosing region of the
+        /// same unit; none when the map leaves the formal unassociated or
+        /// associates `open` (its default then applies).
+        std::optional<ExpressionId> expression;
+        /// The formal is associated in parts (individual association), or
+        /// by a formal part analysis did not decide: no whole actual.
+        bool individual { };
+    };
+    using VhdlBlockGenericActuals
+        = std::unordered_map<std::uint32_t, VhdlBlockGenericActual>;
+    /// Every formal generic of a block statement of the unit, by
+    /// declaration; built once (vhdl_block_generic_actuals).
+    std::shared_ptr<const VhdlBlockGenericActuals> vhdl_block_generic_actuals;
 };
 
 /// The spellings through which a resolution at `use_scope` in a generate

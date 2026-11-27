@@ -21,31 +21,66 @@ enum class CompiledResolutionStatus : std::uint8_t {
     invalid,
 };
 
-/// One parser-independent actual binding. The same record is used by
-/// specialization overlays and by nested generic callable/package frames so
-/// formal-to-actual forwarding has one semantic representation.
-struct CompiledActualBinding {
-    DeclarationId formal;
-    std::optional<ExpressionId> expression;
-    std::optional<DeclarationId> actual_declaration;
-    std::optional<sv::TypeReference> systemverilog_type;
-    std::optional<vhdl::SubtypeIndication> vhdl_type;
-
-    friend bool operator==(const CompiledActualBinding&,
-        const CompiledActualBinding&) = default;
-};
-
-using CompiledBindingFrame = std::vector<CompiledActualBinding>;
 using CompiledDeclarationPredicate =
     std::function<bool(const CompiledDeclarationView&)>;
 
 /// The typedef `X::name` selects through type parameter X bound to a class,
-/// and the frame binding that class's parameters to its actuals.
+/// and the actuals that class's parameters take, which the typedef is
+/// resolved and sized under (SpecializedHirUnit::with_class_scope_actuals,
+/// gate BD2 K4).
 struct CompiledClassScopedTypedef {
     sv::TypeReference type;
     ScopeId scope;
-    CompiledBindingFrame frame;
+    std::vector<SpecializedHirActualIdentity> actuals;
+    // The type parameter X, the class type it denotes where the name is
+    // resolved, and the type the typedef declares (its TypeDefinition).
+    DeclarationId formal;
+    sv::TypeReference owner;
+    std::optional<TypeId> declared_type;
 };
+
+/// The type of a member of the structure or union `aggregate` names, as a
+/// reader that walks the members takes it (IEEE 1800-2023 7.2, 7.3): when
+/// `aggregate` was resolved in the unit a class scope's actuals derive
+/// (`V::ps_t` with V bound to a class specialization, 8.25.1;
+/// sv::TypeReference::class_scope_unit), the member typed in that unit: its
+/// bounds folded there and the unit carried, so every resolver resolves it
+/// there; otherwise the member as written. Every reader of member types takes
+/// them from here (gate BD2 K4: analysis makes no per-specialization copies
+/// of member types). It may hold the typed member it points to, so it is
+/// neither copied nor moved.
+class SystemVerilogMemberType {
+public:
+    SystemVerilogMemberType(
+        const sv::TypeReference& aggregate, const sv::TypeReference& member);
+    SystemVerilogMemberType(const SystemVerilogMemberType&) = delete;
+    SystemVerilogMemberType& operator=(const SystemVerilogMemberType&) = delete;
+
+    [[nodiscard]] const sv::TypeReference& operator*() const noexcept
+    {
+        return *type_;
+    }
+    [[nodiscard]] const sv::TypeReference* operator->() const noexcept
+    {
+        return type_;
+    }
+
+private:
+    std::optional<sv::TypeReference> typed_;
+    const sv::TypeReference* type_;
+};
+
+/// The unit the expressions written in the structure or union `aggregate`
+/// names evaluate in, its member initializers among them (IEEE 1800-2023
+/// 7.2.2): the class unit it was resolved in (`V::s_t`, 8.25.1;
+/// sv::TypeReference::class_scope_unit), otherwise `unit`.
+[[nodiscard]] inline const SpecializedHirUnit& systemverilog_member_unit(
+    const sv::TypeReference& aggregate,
+    const SpecializedHirUnit& unit) noexcept
+{
+    const auto* const class_unit = aggregate.class_scope_unit.unit();
+    return class_unit != nullptr ? *class_unit : unit;
+}
 
 /// A VHDL type, subtype or generic type declaration.
 [[nodiscard]] inline bool is_vhdl_type_declaration(
@@ -246,7 +281,6 @@ struct CompiledVhdlPackageMember {
     // instance (IEEE 1076-2008 4.9).
     std::vector<DeclarationId> enclosing_package_instances;
     UnitId template_unit;
-    CompiledBindingFrame generic_bindings;
 
     friend bool operator==(const CompiledVhdlPackageMember&,
         const CompiledVhdlPackageMember&) = default;
@@ -274,7 +308,6 @@ struct CompiledVhdlCallableResolution {
     DeclarationId body;
     std::optional<DeclarationId> package_instance;
     std::vector<DeclarationId> enclosing_package_instances;
-    CompiledBindingFrame generic_bindings;
 
     friend bool operator==(const CompiledVhdlCallableResolution&,
         const CompiledVhdlCallableResolution&) = default;
@@ -296,15 +329,10 @@ struct CompiledVhdlCallableResolutionResult {
 void normalize_vhdl_callable_resolutions(
     std::vector<CompiledVhdlCallableResolution>&);
 
-struct CompiledVhdlDuplicateCallableProfile {
-    DeclarationId first;
-    DeclarationId duplicate;
-    bool function { };
-};
-
 /// Non-owning lookup over immutable compiled HIR and, when supplied, one
-/// effective specialization. Binding frames are ordered outermost to
-/// innermost; the newest frame has precedence over the specialization overlay.
+/// effective specialization, whose actual identities bind every formal a
+/// reader sees: instance generics and parameters, derived parameter units
+/// and class specialization units alike (gate BD2 K4).
 /// Candidate vectors remain available for overload and ambiguity diagnostics.
 // Whether the genvar of a loop generate between `use_scope` and the scope
 // of a declaration named `name` hides that declaration (IEEE 1800-2017
@@ -315,8 +343,8 @@ struct CompiledVhdlDuplicateCallableProfile {
 /// Gate BD D6': an elaboration site found no stored result (vhdl::Name::
 /// analyzed/selected/overloads/standard, Expression::type/resolved_*, a
 /// written type mark) for `text` in an analyzed VHDL unit: an internal
-/// error (std::logic_error; owner 11-20, strict default). Recorded first in
-/// FSIM_D6_LOOKUP_CENSUS=<file> when set.
+/// error (std::logic_error; owner 11-20, strict default). Recorded first on
+/// the vhdl-lookup trace channel (FSIM_TRACE=vhdl-lookup).
 void note_vhdl_unstored_reference(
     std::string_view site, std::string_view text, ScopeId scope);
 
@@ -329,10 +357,8 @@ void note_vhdl_unstored_name(
 class CompiledDesignResolver final {
 public:
     CompiledDesignResolver(const CompiledDesign&, UnitId selected_unit,
-        const SpecializedHirUnit* effective = nullptr,
-        std::span<const CompiledBindingFrame> binding_frames = { });
-    explicit CompiledDesignResolver(const SpecializedHirUnit&,
-        std::span<const CompiledBindingFrame> binding_frames = { });
+        const SpecializedHirUnit* effective = nullptr);
+    explicit CompiledDesignResolver(const SpecializedHirUnit&);
 
     // Folds a VHDL bound expression the specialization cannot evaluate,
     // such as an attribute of a formal whose actual a caller knows.
@@ -352,12 +378,31 @@ public:
         const CompiledDeclarationPredicate& predicate = { },
         bool systemverilog_same_library_fallback = true) const;
 
-    /// Resolve one retained SystemVerilog name, preferring valid linked
-    /// identities before applying lexical and package visibility.
+    /// The declarations one retained SystemVerilog name denotes, as
+    /// analysis stored them (Name::selected, Name::overloads; gate BD2 K3):
+    /// those `predicate` accepts, of declarations in generate blocks the
+    /// one the specialization keeps. Never looks the spelling up: a name
+    /// with no stored result is not_found, recorded on the sv-lookup trace
+    /// channel with `reader`.
     [[nodiscard]] CompiledDeclarationResolution
     resolve_systemverilog_name(const sv::Name&, ScopeId use_scope,
         const CompiledDeclarationPredicate& predicate = { },
+        std::string_view reader = "unnamed reader") const;
+
+    /// Analysis only (the binder that stores Name::selected): what one
+    /// retained SystemVerilog name denotes by visibility (IEEE 1800-2023
+    /// 23.9, 26.3, 3.12.1), checking the parse-time selection against the
+    /// imports and compilation-unit declarations that hide it.
+    [[nodiscard]] CompiledDeclarationResolution
+    analyze_systemverilog_name(const sv::Name&, ScopeId use_scope,
+        const CompiledDeclarationPredicate& predicate = { },
         bool same_library_fallback = true) const;
+
+    /// Analysis only: whether a genvar of a generate block around
+    /// `use_scope` hides the declaration the name selected at parse time
+    /// (IEEE 1800-2023 27.4): the name then denotes the genvar.
+    [[nodiscard]] bool systemverilog_selection_hidden_by_genvar(
+        const sv::Name&, ScopeId use_scope) const;
 
     /// Resolve the declaration denoted by a SystemVerilog name expression.
     /// Decoded dotted packed aggregate names return their root declaration
@@ -460,11 +505,35 @@ public:
         const sv::TypeReference&, ScopeId use_scope) const;
 
     /// `X::name` where type parameter X is bound to a class: the typedef
-    /// that class declares, to be resolved under the returned frame (IEEE
-    /// 1800-2017 8.25.1).
+    /// that class declares, to be resolved in the unit its actuals derive
+    /// (IEEE 1800-2017 8.25.1).
     [[nodiscard]] std::optional<CompiledClassScopedTypedef>
     systemverilog_type_parameter_scoped_typedef(
         const sv::TypeReference&, ScopeId use_scope) const;
+
+    /// The class handle type of the class whose class_declaration_identity
+    /// is `identity` (Name::selected_class: a class name as a type actual,
+    /// IEEE 1800-2023 8.25), written at `source`.
+    [[nodiscard]] std::optional<sv::TypeReference>
+    systemverilog_class_handle_type(
+        std::string_view identity, SourceSpanId source) const;
+
+    /// The type a dependent name `V::t` (V a type parameter, analysis marks
+    /// it Name::class_scoped) denotes in this resolver's specialization,
+    /// where V is bound (IEEE 1800-2023 8.25.1, 6.20.3): the typedef of the
+    /// class V's actual binds, resolved in that class's specialization unit
+    /// and sized there, so the type means the same in any unit it is passed
+    /// to. None when V is not bound here.
+    [[nodiscard]] std::optional<sv::TypeReference>
+    systemverilog_dependent_type(const sv::Name&, ScopeId use_scope) const;
+
+    /// The actuals the class type `owner` (`E#(e_t)`) binds the parameters
+    /// of its class `declaration` to, for the unit its members resolve in
+    /// (SpecializedHirUnit::with_class_scope_actuals, IEEE 1800-2023 8.25).
+    /// A parameter left to its default has none.
+    [[nodiscard]] std::vector<SpecializedHirActualIdentity>
+    systemverilog_class_scope_actuals(const sv::ClassDeclaration& declaration,
+        const sv::TypeReference& owner) const;
 
     /// Resolve type parameters and aliases to their executable base while
     /// retaining declarators contributed at each use site. Concrete aggregate
@@ -477,8 +546,9 @@ public:
         const sv::TypeReference&, ScopeId use_scope) const;
 
     /// Resolve a VHDL subtype through lexical/package visibility and the
-    /// active generic-type and interface-package bindings.  Array and record
-    /// layouts are completed when every residual bound is locally static.
+    /// specialization's generic-type and interface-package actuals.  Array
+    /// and record layouts are completed when every residual bound is
+    /// locally static.
     [[nodiscard]] std::optional<vhdl::SubtypeIndication>
     effective_vhdl_subtype(
         const vhdl::SubtypeIndication&, ScopeId use_scope) const;
@@ -498,9 +568,10 @@ public:
         TypeId expected_type, ExpressionId expression) const;
 
     /// Compare the retained constraints of two array subtypes after applying
-    /// lexical/package visibility and active generic bindings.  A disengaged
-    /// result means that the pair is not an array pair or still has a
-    /// residual shape; false identifies a complete, incompatible shape.
+    /// lexical/package visibility and the specialization's generic actuals.
+    /// A disengaged result means that the pair is not an array pair or
+    /// still has a residual shape; false identifies a complete,
+    /// incompatible shape.
     [[nodiscard]] std::optional<bool> vhdl_array_shapes_match(
         const vhdl::SubtypeIndication& left, ScopeId left_scope,
         const vhdl::SubtypeIndication& right, ScopeId right_scope) const;
@@ -633,61 +704,49 @@ public:
     [[nodiscard]] CompiledVhdlCallableResolutionResult
     resolve_vhdl_callable(DeclarationId requested) const;
 
-    /// Resolve a named default callable, or all conforming directly visible
-    /// callables when `name` is null (the VHDL box default).
-    [[nodiscard]] CompiledVhdlCallableResolutionResult
-    resolve_vhdl_default_callable(DeclarationId expected,
-        ScopeId use_scope, const vhdl::Name* name = nullptr) const;
-
-    /// Compare callable profiles after applying the active generic type
-    /// bindings. This is the canonical profile predicate for visibility,
-    /// duplicate-profile, and interface-subprogram binding decisions.
+    /// Whether two callables conform (IEEE 1076-2019 4.10) after the
+    /// specialization's generic type actuals are applied: both functions or
+    /// both procedures, each parameter of the same class and mode and of
+    /// the same subtype (vhdl_subtype_profiles_match), and, with
+    /// `include_function_result`, the same result subtype.
     [[nodiscard]] bool vhdl_callable_profile_matches(
         DeclarationId expected, DeclarationId candidate,
         bool include_function_result = true) const;
-
-    /// Return whether two callable declarations are homographs. Interface
-    /// modes and object classes do not distinguish VHDL overload profiles;
-    /// unspecified formals overlap every concrete subtype they accept.
-    [[nodiscard]] bool vhdl_callable_profiles_homographic(
-        DeclarationId left, DeclarationId right) const;
 
     /// Canonical interface-package checks over compiled HIR and the active
     /// specialization environment.
     [[nodiscard]] bool vhdl_package_templates_match(
         DeclarationId expected, DeclarationId actual) const;
+    /// Whether the package instance `actual` conforms to the generic map of
+    /// the interface package `expected` (IEEE 1076-2008 6.5.7.2). The formal
+    /// map is read in `formal_side`, the specialization of the unit that
+    /// declares `expected` (its generic actuals bind the earlier generics
+    /// the map reads, 6.5.6.2), or in this resolver's when null; the
+    /// actual's map is read in this resolver's.
     [[nodiscard]] bool vhdl_package_generic_maps_match(
-        DeclarationId expected, DeclarationId actual) const;
+        DeclarationId expected, DeclarationId actual,
+        const SpecializedHirUnit* formal_side = nullptr) const;
 
     /// Interface procedure actuals are required to be time-free and may not
     /// perform signal assignment. This walks nested HIR statements.
     [[nodiscard]] bool vhdl_procedure_is_time_free(
         DeclarationId procedure) const;
 
-    [[nodiscard]] std::vector<CompiledVhdlDuplicateCallableProfile>
-    duplicate_vhdl_callable_profiles(
-        std::span<const DeclarationId> declarations) const;
-
-    [[nodiscard]] std::optional<CompiledBindingFrame>
-    bind_vhdl_generics(std::span<const DeclarationId> formals,
-        std::span<const vhdl::Association> associations,
-        ScopeId use_scope = { }) const;
-
     [[nodiscard]] std::optional<CompiledUnitView>
     find_systemverilog_package(std::string_view library,
         std::string_view name) const;
 
 private:
+    /// `stored_declaration`: the declaration the reference names, as analysis
+    /// stored it (a scoped name's type-parameter qualifier, gate BD2 K3),
+    /// selected instead of looking the reference's spelling up.
     [[nodiscard]] std::optional<sv::TypeReference> systemverilog_type(
-        const sv::TypeReference&, ScopeId use_scope, bool keep_renaming) const;
+        const sv::TypeReference&, ScopeId use_scope, bool keep_renaming,
+        std::optional<DeclarationId> stored_declaration = std::nullopt) const;
     [[nodiscard]] std::optional<bool> vhdl_array_shapes_match(
         const vhdl::SubtypeIndication& left, ScopeId left_scope,
         const vhdl::SubtypeIndication& right, ScopeId right_scope,
         bool compare_lengths) const;
-
-    [[nodiscard]] bool vhdl_callable_profiles_match(
-        DeclarationId expected, DeclarationId candidate,
-        bool include_function_result, bool compare_interface_modes) const;
 
     // SystemVerilog statements with import items that open `scope`, in
     // statement order: the design's lookup index, or a local index built
@@ -706,23 +765,18 @@ private:
         const vhdl::SubtypeIndication&, ScopeId use_scope,
         detail::ResolutionMemo& family) const;
 
-    // The explicit operators `name` denotes for the actual types of the
-    // generic types visible at `use_scope` under the binding frames: those
-    // declared with each actual's type in its declarative region (IEEE
-    // 1076-2019 5.8, 6.5.3.1, 12.3).
-    [[nodiscard]] std::vector<DeclarationId>
-    vhdl_generic_type_actual_operations(
-        const vhdl::Name& name, ScopeId use_scope) const;
-
-    // Whether results read only the design, the specialization and the
-    // binding frames, so the specialization's memo can keep them.
+    // Whether results read only the design and the specialization, so the
+    // specialization's memo can keep them.
     [[nodiscard]] bool resolutions_memoizable() const noexcept;
 
 
     const CompiledDesign* design_ { };
     const SpecializedHirUnit* effective_ { };
+    // effective_ when it is a class unit (sv::ClassScopeUnit) this resolver
+    // resolves in: a class scope whose actuals it already binds selects in
+    // it again, not in a unit derived from it (resolution is idempotent).
+    std::shared_ptr<const SpecializedHirUnit> class_unit_;
     UnitId selected_unit_;
-    std::span<const CompiledBindingFrame> binding_frames_;
     const BoundaryFallback* boundary_fallback_ { };
     mutable std::vector<ExpressionId> resolving_expression_names_;
 };

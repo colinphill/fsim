@@ -74,6 +74,7 @@ set(FSIM_EXPECTED_PATHS
   "${FSIM_STAGE}/${FSIM_INCLUDEDIR}/fsim/api.h"
   "${FSIM_STAGE}/${FSIM_INCLUDEDIR}/fsim/diagnostic/diagnostic.hpp"
   "${FSIM_STAGE}/${FSIM_INCLUDEDIR}/fsim/semantic/hierarchy_path.hpp"
+  "${FSIM_STAGE}/${FSIM_INCLUDEDIR}/fsim/semantic/lookup_verify.hpp"
   "${FSIM_STAGE}/${FSIM_INCLUDEDIR}/fsim/semantic/model.hpp"
   "${FSIM_STAGE}/${FSIM_INCLUDEDIR}/fsim/runtime/native_plugin_abi.h"
   "${FSIM_STAGE}/${FSIM_INCLUDEDIR}/fsim/runtime/tf_plugin_abi.h"
@@ -187,7 +188,7 @@ if(NOT FSIM_SOURCE_DIGEST STREQUAL FSIM_INSTALLED_DIGEST)
     "installed public header changed: diagnostic/diagnostic.hpp")
 endif()
 
-foreach(FSIM_SEMANTIC_HEADER IN ITEMS hierarchy_path.hpp model.hpp)
+foreach(FSIM_SEMANTIC_HEADER IN ITEMS hierarchy_path.hpp lookup_verify.hpp model.hpp)
   file(SHA256
     "${FSIM_SOURCE_DIR}/include/fsim/semantic/${FSIM_SEMANTIC_HEADER}"
     FSIM_SOURCE_DIGEST)

@@ -339,6 +339,16 @@ Lowerer::HirVhdlIntrinsicAttempt Lowerer::lower_hir_vhdl_synopsys_misc_function(
     if (!is_hir_vhdl_synopsys_misc_function(expression_id)) {
         return { };
     }
+    // An argument whose bounds are known only when it is evaluated is
+    // passed to the package's body (hir_vhdl_runtime_shaped_argument).
+    if (const auto arguments = hir_vhdl_synopsys_misc_actuals(expression_id);
+        arguments
+        && std::ranges::any_of(*arguments,
+            [&](const std::optional<semantic::ExpressionId> argument) {
+                return argument && hir_vhdl_runtime_shaped_argument(*argument);
+            })) {
+        return { };
+    }
     using Name = semantic::VhdlNativeName;
     using Domain = frontend::ValueDomain;
     const auto* const native = hir_vhdl_native_callee(expression_id);

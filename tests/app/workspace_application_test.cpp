@@ -2289,6 +2289,61 @@ void test_package_first_compile()
     assert(invoke({ "compile", "--quiet", "bad_actual.sv" }).output.empty());
     rejected(elaborate({ "pf_bad_m" }, "default", false), "FSIM-ELAB-SVTYPEPARAM-005");
     rejected(elaborate({ "pf_bad_p" }, "default", false), "FSIM-ELAB-SVTYPEPARAM-005");
+    // The same rule through a typedef the signal's type selects: a class
+    // typedef `U [2:0]` (selected as V::arr_t) or a module typedef `U [1:0]`.
+    write_file("bad_typedef.sv",
+        "class pf_e #(type U = bit); typedef U [2:0] arr_t; endclass\n"
+        "module pf_cm #(type V = pf_e#(bit)); V::arr_t a; endmodule\n"
+        "module pf_tm #(type U = bit); typedef U [1:0] t; t x; endmodule\n"
+        "module pf_bad_c; pf_cm #(pf_e#(shortint)) a(); endmodule\n"
+        "module pf_bad_t; pf_tm #(int) a(); endmodule\n"
+        "module pf_good_ct; pf_cm #(pf_e#(logic)) a(); pf_tm #(logic) b(); endmodule\n");
+    assert(invoke({ "compile", "--quiet", "bad_typedef.sv" }).output.empty());
+    rejected(elaborate({ "pf_bad_c" }, "default", false), "FSIM-ELAB-SVTYPEPARAM-005");
+    rejected(elaborate({ "pf_bad_t" }, "default", false), "FSIM-ELAB-SVTYPEPARAM-005");
+    elaborate({ "pf_good_ct" });
+    // The same rule for every declaration kind: automatic and static
+    // variables, task locals, function formals and results, packed
+    // structure members, class properties, and a class typedef selected
+    // with its actuals written in place.
+    write_file("bad_kinds.sv",
+        "module pf_ka #(type U = bit); initial begin automatic U [1:0] v; end endmodule\n"
+        "module pf_ks #(type U = bit); initial begin static U [1:0] v; end endmodule\n"
+        "module pf_kt #(type U = bit); task automatic t; U [1:0] v; endtask endmodule\n"
+        "module pf_kf #(type U = bit);\n"
+        "  function automatic bit f(input U [1:0] a); return 1'b0; endfunction\n"
+        "endmodule\n"
+        "module pf_kr #(type U = bit);\n"
+        "  function automatic U [1:0] f(); return '0; endfunction\n"
+        "endmodule\n"
+        "module pf_kp #(type U = bit); typedef struct packed { U [1:0] f; } s_t; s_t s;\n"
+        "endmodule\n"
+        "class pf_kc #(type U = bit); U [1:0] p; endclass\n"
+        "module pf_kh #(type U = bit); pf_kc #(U) h; endmodule\n"
+        "module pf_bad_ka; pf_ka #(int) a(); endmodule\n"
+        "module pf_bad_ks; pf_ks #(int) a(); endmodule\n"
+        "module pf_bad_kt; pf_kt #(int) a(); endmodule\n"
+        "module pf_bad_kf; pf_kf #(int) a(); endmodule\n"
+        "module pf_bad_kr; pf_kr #(int) a(); endmodule\n"
+        "module pf_bad_kp; pf_kp #(byte) a(); endmodule\n"
+        "module pf_bad_kh; pf_kh #(real) a(); endmodule\n"
+        "class pf_kd #(type T = bit); typedef T [1:0] t; endclass\n"
+        "module pf_bad_kd; pf_kd#(int)::t a; endmodule\n");
+    assert(invoke({ "compile", "--quiet", "bad_kinds.sv" }).output.empty());
+    for (const auto* const top : { "pf_bad_ka", "pf_bad_ks", "pf_bad_kt",
+             "pf_bad_kf", "pf_bad_kr", "pf_bad_kp", "pf_bad_kh", "pf_bad_kd" }) {
+        rejected(elaborate({ top }, "default", false), "FSIM-ELAB-SVTYPEPARAM-005");
+    }
+    // Integer types of predefined width and type references take no packed
+    // dimensions (7.4.1, A.2.2.1).
+    write_file("bad_atom.sv", "module pf_bad_atom; int [1:0] v; endmodule\n");
+    rejected(invoke({ "compile", "--quiet", "bad_atom.sv" }, false), "FSIM-SV-SEM-424");
+    write_file("bad_local_atom.sv",
+        "module pf_bad_local_atom; initial begin byte [1:0] v; end endmodule\n");
+    rejected(invoke({ "compile", "--quiet", "bad_local_atom.sv" }, false), "FSIM-SV-SEM-424");
+    write_file("bad_type_ref.sv",
+        "module pf_bad_type_ref; logic [3:0] a; type(a) [1:0] v; endmodule\n");
+    rejected(invoke({ "compile", "--quiet", "bad_type_ref.sv" }, false), "FSIM-SV-SEM-424");
 }
 
 int main(const int argc, const char* const* argv)

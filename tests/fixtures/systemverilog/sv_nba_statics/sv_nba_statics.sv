@@ -37,8 +37,8 @@ module top;
 
   initial begin
     static int s = 1;
-    int u = 1;
-    int w = 2;
+    static int u = 1;
+    static int w = 2;
     int r;
     int k;
     $display("sns init %0d %0d %0d q=%0d,%0d dyn=%0d,%0d", arr[0], arr[1],

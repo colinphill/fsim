@@ -9,6 +9,7 @@
 #include "fsim/support/vhdl_standard_package_form.hpp"
 #include "fsim/support/vhdl_formal_conversion.hpp"
 #include "fsim/support/vhdl_identifier.hpp"
+#include "fsim/support/vhdl_operator.hpp"
 #include "fsim/support/vhdl_reflection_declarations.hpp"
 #include "fsim/support/vhdl_standard_declaration.hpp"
 
@@ -752,6 +753,8 @@ struct AggregateAssociation {
     }
 };
 
+struct AliasSignature;
+
 struct Expression {
     ExpressionId id;
     ScopeId scope;
@@ -772,6 +775,14 @@ struct Expression {
     // with, decided once from the reserved word when the HIR is built
     // (gate BD F121c). `text` keeps the word for display only.
     WrittenRangeDirection range_direction { WrittenRangeDirection::none };
+    // An operator node (kind unary or binary, not a range): the operator
+    // symbol it was written with (IEEE 1076-2019 9.2), assigned once by the
+    // parser and copied by the HIR builders like range_direction (gate BD2
+    // E7.0); none on every other node. It is the lexical identity: the
+    // designator overload resolution looks up (12.3, 12.5). What applies,
+    // a predefined operation or a declared function, is typing's result
+    // (applied_operator). `text` keeps the symbol for display only.
+    support::VhdlOperator operator_symbol { support::VhdlOperator::none };
     std::string nominal_type;
     // `nominal_type` names a predefined type the tool supplies (frontend
     // Type::builtin_nominal).
@@ -794,10 +805,17 @@ struct Expression {
     // callable profile yields one consistent type per implicit formal.
     std::vector<std::string> inferred_type_identities;
     bool unspecified_type_inference_unique { };
-    // A user-defined attribute occurrence replaced by the value of its
-    // specification (frontend Expression::vhdl_user_attribute_value);
-    // `nominal_type` then holds `entity:designator`.
+    // A user-defined attribute name `x'a` (IEEE 1076-2019 8.6, 7.2) whose
+    // value typing gave it: the node is the qualified expression of the
+    // attribute declaration's type mark (6.7, 9.3.5), as analysis resolved
+    // it where the attribute is declared, whose operand is a copy of the
+    // value of the attribute specification that decorates the named entity
+    // the prefix denotes (7.2).
     bool user_attribute_value { };
+    // The signature after the prefix of an attribute name (8.6), on the
+    // attribute name node `x [t return r]'a`: it selects one of the
+    // overloaded subprograms or enumeration literals the prefix names.
+    support::RareOptional<AliasSignature> attribute_signature;
     ResidualDependencies dependencies;
     bool folded { };
     BuiltinOperatorIdentity builtin_operator {
@@ -849,6 +867,16 @@ struct Expression {
     /// declaration. The receiver is referenced_name->selected (the mirror
     /// object, selected_parts > 0). Unset for any other node.
     std::optional<std::uint16_t> served_method;
+    /// The implicit dereferences typing decided for this node (IEEE
+    /// 1076-2019 8.1: a prefix of an access type is appropriate for the
+    /// designated type; 8.3, 8.4, 8.5, 16.2): bit 0, the prefix of this
+    /// indexed name, slice name, selected element (marker vhdl_member),
+    /// attribute name or method call, its operand 0 or the object its own
+    /// name denotes, is an access value whose designated object is used;
+    /// bit i (1 to 63), in the node's own selected name, the value denoted
+    /// by its parts before part i is. Explicit `.all` sets none. 0 for
+    /// any other node.
+    std::uint64_t implicit_dereferences { };
 };
 
 struct DelayValue {
@@ -1053,6 +1081,13 @@ struct SubtypeIndication {
     }
 };
 
+// The signature of a subprogram alias (IEEE 1076-2008 4.5.3, 6.6.3): the
+// type marks that select the aliased overloads.
+struct AliasSignature {
+    std::vector<SubtypeIndication> parameters;
+    std::optional<SubtypeIndication> result;
+};
+
 // Applies `owner`'s element constraints addressed to `step` ("" for its
 // array element, a record element's simple name otherwise) to `element`, the
 // element's declared subtype.  Deeper constraints move onto the element.
@@ -1200,16 +1235,23 @@ struct CallableProfile {
     bool function { };
     bool pure { };
     bool defined { };
-    // Named by a FOREIGN attribute specification in its declarative region
-    // (IEEE 1076-2019 14.4.1, 20.4.2): its body is never executed.
+    // Decorated with the FOREIGN attribute of STD.STANDARD (IEEE 1076-2019
+    // 7.2, 16.3, 20.2.4), as typing decided at analysis: a declaration an
+    // attribute specification of FOREIGN decorates, and the body completing
+    // such a declaration (4.10). Its body is never executed (14.4.1,
+    // 20.4.2).
     bool foreign { };
+    // The value of that specification when it is a string literal (the
+    // binding of 20.2.4: "VHPI library model" or "VHPIDIRECT ...").
+    support::RareOptional<std::string> foreign_value;
     std::optional<Name> default_callable;
     bool default_box { };
     std::optional<SubtypeIndication> return_type;
     std::optional<DeclarationId> return_identifier;
     std::vector<DeclarationId> formals;
-    // Case-folded lexical elements of the specification (IEEE 1076-1993
-    // 2.7 conformance); empty when unknown.
+    // The lexical elements of the specification (IEEE 1076-2019 4.10; a
+    // generic subprogram's generic clause first), separated by '\x1f',
+    // basic identifiers folded (15.4); empty when unknown.
     std::string specification_lexemes;
 };
 
@@ -1237,6 +1279,9 @@ struct AttributeProfile {
     // The entity designators of a specification; empty for `all` and
     // `others`, which name_list records (IEEE 1076-2019 7.2).
     std::vector<Name> entity_names;
+    // The signature of each entity designator (7.2, 4.5.3), parallel to
+    // entity_names; none for a designator written without one.
+    std::vector<std::optional<AliasSignature>> entity_signatures;
     std::string entity_class;
     std::optional<ExpressionId> value;
     support::VhdlEntityClass entity_class_kind { support::VhdlEntityClass::none };
@@ -1302,13 +1347,6 @@ struct ModeViewInterfaceProfile {
     bool converse { };
 };
 
-// The signature of a subprogram alias (IEEE 1076-2008 4.5.3, 6.6.3): the
-// type marks that select the aliased overloads.
-struct AliasSignature {
-    std::vector<SubtypeIndication> parameters;
-    std::optional<SubtypeIndication> result;
-};
-
 struct Declaration {
     DeclarationId id;
     ScopeId scope;
@@ -1348,6 +1386,10 @@ struct Declaration {
     std::optional<ModeViewProfile> mode_view;
     std::optional<ModeViewInterfaceProfile> interface_view;
     bool deferred { };
+    // A package constant (deferred or full): the lexical elements of its
+    // subtype indication, compared with the other declaration's by the
+    // conformance rules (IEEE 1076-2019 4.8, 4.10). Absent elsewhere.
+    support::RareOptional<std::string> subtype_lexemes;
     std::optional<DeclarationId> completion;
     std::optional<SourceSpanId> completion_source;
     // A full type declaration that completes an incomplete type declaration
@@ -1650,7 +1692,8 @@ enum class AnchoredSlot : std::uint8_t {
     /// The written type mark's selected declaration of a subtype indication
     /// of a declaration (6.3); item = the declaration's ordinal, part =
     /// which one (subtype_part, return_part, alias_result_part, then alias
-    /// signature parameter i at alias_parameter_part + i; attribute_part).
+    /// signature parameter i at alias_parameter_part + i; attribute_part;
+    /// entity_signature_indication_part).
     declaration_subtype_mark_selected,
     /// The written type mark's selected declaration of a subtype indication
     /// of a type definition; item = the type's ordinal, part = which one
@@ -1842,6 +1885,19 @@ inline constexpr std::uint32_t attribute_part = 0xFFFFFFFFU;
 /// indication's interface type parts (6.5.3), at subtype_component_part +
 /// i; above every alias signature parameter part, below attribute_part.
 inline constexpr std::uint32_t subtype_component_part = 0x40000000U;
+/// The type mark of entry `entry` of the signature of entity designator
+/// `designator` of an attribute specification (7.2,
+/// AttributeProfile::entity_signatures): parameter i at entry i, the
+/// result at entity_signature_result; above every interface type part,
+/// below attribute_part. A designator at or past the limit is not anchored.
+inline constexpr std::uint32_t entity_signature_part = 0x80000000U;
+inline constexpr std::uint32_t entity_signature_result = 0xFFFU;
+inline constexpr std::uint32_t entity_signature_designator_limit = 0x7FFFFU;
+[[nodiscard]] constexpr std::uint32_t entity_signature_indication_part(
+    const std::uint32_t designator, const std::uint32_t entry) noexcept
+{
+    return entity_signature_part | (designator << 12U) | entry;
+}
 
 /// The interface type part (IEEE 1076-2019 6.5.3) of `owner` at preorder
 /// position `index` (a part, then its own parts); null past the last.
@@ -1922,6 +1978,12 @@ struct Unit {
     std::string compatibility_profile;
     PredefinedEnvironment predefined_environment;
     std::string standard_package_revision;
+    /// The value of the FOREIGN attribute (STD.STANDARD, 16.3) an attribute
+    /// specification in an architecture's declarative part decorates the
+    /// architecture with (7.2, 20.2.4), as typing decided at analysis; none
+    /// when no specification decorates it or its value is no string
+    /// literal.
+    support::RareOptional<std::string> foreign_value;
     /// How a compiler-served unit was made (none for user units).
     support::VhdlStandardPackageForm standard_package_form { };
     std::vector<std::string> standard_package_declarations;
@@ -2027,6 +2089,27 @@ void for_each_component_configuration(UnitType& unit, const Visit& visit)
         || form == DeclarationForm::generic_function
         || form == DeclarationForm::generic_procedure
         || form == DeclarationForm::generic_package;
+}
+
+/// Whether the port `formal` of a block statement, associated by an
+/// association of kind `association` with an actual of kind `actual`,
+/// denotes the part of a signal its actual names (IEEE 1076-2008 6.5.6.3,
+/// 6.5.7.1, 11.2): an output or buffer port associated with an element
+/// (index name) or a slice of a signal drives that part through its own
+/// drivers, as an alias of the part would (6.6.2). Analysis rewrites the
+/// names of such a port to its actual (complete_part_alias_names) and
+/// elaboration declares the port as an alias of it; both decide by this
+/// one rule.
+[[nodiscard]] constexpr bool block_port_denotes_actual_part(
+    const Declaration& formal, const AssociationKind association,
+    const ExpressionKind actual) noexcept
+{
+    return formal.form == DeclarationForm::port
+        && (formal.direction == Direction::output
+            || formal.direction == Direction::buffer)
+        && association == AssociationKind::expression
+        && (actual == ExpressionKind::slice
+            || actual == ExpressionKind::index);
 }
 
 [[nodiscard]] inline bool positional_aggregate(
@@ -2273,7 +2356,7 @@ void unify_mixed_standards(Hir& hir, std::string_view newest_standard);
 /// The 'FOREIGN binding of an architecture in one of the forms 20.2.4
 /// allows, or nullopt when the architecture is not decorated with it.
 [[nodiscard]] std::optional<ForeignArchitectureBinding>
-foreign_architecture_binding(const Hir& hir, const Unit& architecture);
+foreign_architecture_binding(const Unit& architecture);
 
 /// The independently serialized top-level collections whose relationships
 /// cannot be validated by checking individual ID ranges alone.
@@ -2298,6 +2381,191 @@ void intern_names(Hir& hir);
     const Expression& expression) noexcept
 {
     return expression.range_direction;
+}
+
+// ---- operators (gate BD2 E7.0) -------------------------------------------
+
+/// The predefined operation (9.2) an operator symbol denotes when applied
+/// to `arity` operands, by the operator alone: + and - are identity and
+/// negation with one operand (9.2.6), a logical operator with one is the
+/// reduction (9.2.2), and ?? exists only unary (9.2.9). none when the
+/// symbol has no form of that arity. It is a mapping of symbols, not a
+/// decision: which operation applies is typing's (applied_operator).
+[[nodiscard]] constexpr PredefinedOperation predefined_operation_of(
+    const support::VhdlOperator op, const std::size_t arity) noexcept
+{
+    using Op = support::VhdlOperator;
+    using P = PredefinedOperation;
+    if (arity == 1U ? !support::has_unary_form(op)
+            : arity == 2U ? !support::has_binary_form(op)
+                          : true) {
+        return P::none;
+    }
+    switch (op) {
+    case Op::none: return P::none;
+    case Op::condition: return P::condition;
+    case Op::and_: return P::logical_and;
+    case Op::or_: return P::logical_or;
+    case Op::nand: return P::logical_nand;
+    case Op::nor: return P::logical_nor;
+    case Op::xor_: return P::logical_xor;
+    case Op::xnor: return P::logical_xnor;
+    case Op::eq: return P::eq;
+    case Op::ne: return P::ne;
+    case Op::lt: return P::lt;
+    case Op::le: return P::le;
+    case Op::gt: return P::gt;
+    case Op::ge: return P::ge;
+    case Op::match_eq: return P::match_eq;
+    case Op::match_ne: return P::match_ne;
+    case Op::match_lt: return P::match_lt;
+    case Op::match_le: return P::match_le;
+    case Op::match_gt: return P::match_gt;
+    case Op::match_ge: return P::match_ge;
+    case Op::sll: return P::shift_sll;
+    case Op::srl: return P::shift_srl;
+    case Op::sla: return P::shift_sla;
+    case Op::sra: return P::shift_sra;
+    case Op::rol: return P::shift_rol;
+    case Op::ror: return P::shift_ror;
+    case Op::plus: return arity == 1U ? P::identity : P::add;
+    case Op::minus: return arity == 1U ? P::negation : P::subtract;
+    case Op::concat: return P::concatenate;
+    case Op::times: return P::multiply;
+    case Op::divide: return P::divide;
+    case Op::mod: return P::modulus;
+    case Op::rem: return P::remainder;
+    case Op::power: return P::power;
+    case Op::abs: return P::absolute;
+    case Op::not_: return P::logical_not;
+    }
+    return P::none;
+}
+
+/// The operator symbol of a predefined operation applied to `arity`
+/// operands (the inverse of predefined_operation_of); none for an
+/// operation that is no operator (MINIMUM, TO_STRING, the file
+/// operations) or has no form of that arity.
+[[nodiscard]] constexpr support::VhdlOperator operator_of_predefined(
+    const PredefinedOperation operation, const std::size_t arity) noexcept
+{
+    using Op = support::VhdlOperator;
+    using P = PredefinedOperation;
+    Op op = Op::none;
+    switch (operation) {
+    case P::eq: op = Op::eq; break;
+    case P::ne: op = Op::ne; break;
+    case P::lt: op = Op::lt; break;
+    case P::le: op = Op::le; break;
+    case P::gt: op = Op::gt; break;
+    case P::ge: op = Op::ge; break;
+    case P::match_eq: op = Op::match_eq; break;
+    case P::match_ne: op = Op::match_ne; break;
+    case P::match_lt: op = Op::match_lt; break;
+    case P::match_le: op = Op::match_le; break;
+    case P::match_gt: op = Op::match_gt; break;
+    case P::match_ge: op = Op::match_ge; break;
+    case P::logical_and: op = Op::and_; break;
+    case P::logical_or: op = Op::or_; break;
+    case P::logical_nand: op = Op::nand; break;
+    case P::logical_nor: op = Op::nor; break;
+    case P::logical_xor: op = Op::xor_; break;
+    case P::logical_xnor: op = Op::xnor; break;
+    case P::logical_not: op = Op::not_; break;
+    case P::add: op = Op::plus; break;
+    case P::subtract: op = Op::minus; break;
+    case P::multiply: op = Op::times; break;
+    case P::divide: op = Op::divide; break;
+    case P::modulus: op = Op::mod; break;
+    case P::remainder: op = Op::rem; break;
+    case P::power: op = Op::power; break;
+    case P::absolute: op = Op::abs; break;
+    case P::identity: op = arity == 1U ? Op::plus : Op::none; break;
+    case P::negation: op = arity == 1U ? Op::minus : Op::none; break;
+    case P::concatenate: op = Op::concat; break;
+    case P::shift_sll: op = Op::sll; break;
+    case P::shift_srl: op = Op::srl; break;
+    case P::shift_sla: op = Op::sla; break;
+    case P::shift_sra: op = Op::sra; break;
+    case P::shift_rol: op = Op::rol; break;
+    case P::shift_ror: op = Op::ror; break;
+    case P::condition: op = Op::condition; break;
+    default: break;
+    }
+    return predefined_operation_of(op, arity) == operation ? op : Op::none;
+}
+
+/// What typing decided an operator node applies (12.5).
+enum class OperatorApplication : std::uint8_t {
+    /// A predefined operation (9.2; an implicitly declared operation of a
+    /// type, 5.x, or a STANDARD operator, 16.3): AppliedOperator::operation.
+    predefined,
+    /// An explicitly declared function of the operator's designator
+    /// (4.5.2): Expression::resolved_declaration.
+    declared,
+    /// Typing left the node without either: the node is not typed (an
+    /// unmodeled operand, a classified interface type, an operator a
+    /// package without declarations supplies) or it is no operator node.
+    /// A reader never folds it, never counts it static and never takes a
+    /// predefined path for it by its symbol.
+    undecided,
+};
+
+struct AppliedOperator {
+    OperatorApplication application { OperatorApplication::undecided };
+    PredefinedOperation operation { PredefinedOperation::none };
+};
+
+/// The operator a declaration of STD.STANDARD (16.3) designates when its
+/// designator is an operator symbol (4.2): the implicitly declared
+/// operations of the STANDARD types, which typing records as the row
+/// (Expression::resolved_standard) rather than as a PredefinedOperation;
+/// none for any other row. Read from the catalog's designator once
+/// (src/semantic/vhdl_standard_declaration.cpp), then an O(1) table.
+[[nodiscard]] support::VhdlOperator standard_operator_symbol(
+    support::StandardDeclaration declaration) noexcept;
+
+/// The operation an operator node (or any node typing typed as an
+/// operation) applies, from typing's stored results only (12.5;
+/// Typing::store): resolved_declaration -> declared;
+/// predefined_operation -> predefined; a STANDARD row whose designator is
+/// an operator symbol (16.3: a predefined operator of a STANDARD type) ->
+/// predefined, the operation that operator denotes with the node's number
+/// of operands; otherwise undecided. Never reads the node's operator
+/// symbol or text.
+[[nodiscard]] inline AppliedOperator applied_operator(
+    const Expression& expression) noexcept
+{
+    if (expression.resolved_declaration) {
+        return { OperatorApplication::declared, PredefinedOperation::none };
+    }
+    if (expression.predefined_operation != PredefinedOperation::none) {
+        return { OperatorApplication::predefined, expression.predefined_operation };
+    }
+    if (expression.resolved_standard != support::StandardDeclaration::none) {
+        const auto operation = predefined_operation_of(
+            standard_operator_symbol(expression.resolved_standard),
+            expression.operands.size());
+        if (operation != PredefinedOperation::none) {
+            return { OperatorApplication::predefined, operation };
+        }
+    }
+    return { };
+}
+
+/// The verify-mode invariant of the operator identity (gate BD2 E7.0,
+/// checked by the HIR builders under FSIM_VERIFY_LOOKUP_INDEXES=1): the
+/// stored operator_symbol is the operator the node's text spells on a
+/// unary or binary node (none on a range node), and none on any other.
+[[nodiscard]] inline bool operator_symbol_agrees_with_text(
+    const Expression& expression) noexcept
+{
+    if (expression.kind != ExpressionKind::unary
+        && expression.kind != ExpressionKind::binary) {
+        return expression.operator_symbol == support::VhdlOperator::none;
+    }
+    return expression.operator_symbol
+        == support::vhdl_operator_of_symbol(expression.text);
 }
 
 } // namespace fsim::semantic::vhdl

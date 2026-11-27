@@ -1,0 +1,10 @@
+#c formal vhpiportdeclk r actual vhpisigdeclk sc
+#c formal vhpiconvfunck inv actual vhpisigdeclk sd
+#c formal vhpitypeconvk level actual vhpisigdeclk sq
+#c signal vhpisigdeclk sc
+#c signal vhpisigdeclk sd
+#c signal vhpisigdeclk sq
+#c statement vhpiprocessstmtk drive
+#c statement vhpicompinststmtk u
+#c 5 ns sc=0 sd=1 sq=-3
+#c 15 ns sc=1 sd=0 sq=7

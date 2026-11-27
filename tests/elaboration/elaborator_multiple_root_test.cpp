@@ -187,7 +187,7 @@ module scalar_leaf #(
     return scratch;
   endfunction
   function static time accumulate_time(input time value);
-    time retained = 1;
+    static time retained = 1;
     retained = retained + value;
     return retained;
   endfunction

@@ -14,6 +14,7 @@
 #include "fsim/semantic/compiled_design_resolver.hpp"
 #include "fsim/semantic/vhdl_native_identity.hpp"
 #include "fsim/semantic/vhdl_standard_declaration.hpp"
+#include "fsim/project/project.hpp"
 
 #include <algorithm>
 #include <array>
@@ -164,50 +165,165 @@ public:
             id, active_expressions, active_declarations);
     }
 
+    // IEEE 1076-2019 9.4.3: whether an expression is globally static, by
+    // the locally_static_expression rules with the primaries 9.4.3 adds
+    // (globally_).
+    [[nodiscard]] bool globally_static(const semantic::ExpressionId id) const
+    {
+        const bool saved = globally_;
+        globally_ = true;
+        std::unordered_set<std::uint32_t> active_expressions;
+        std::unordered_set<std::uint32_t> active_declarations;
+        const bool result = locally_static_expression(
+            id, active_expressions, active_declarations);
+        globally_ = saved;
+        return result;
+    }
+
+    // The set evaluated_before_run answers from (one walk).
+    [[nodiscard]] std::unordered_set<std::uint32_t> take_evaluated_before_run()
+    {
+        if (!evaluated_expressions_) {
+            collect_evaluated_expressions();
+        }
+        auto result = std::move(*evaluated_expressions_);
+        evaluated_expressions_.reset();
+        return result;
+    }
+
     [[nodiscard]] std::vector<VhdlHirTypeValidationIssue> run()
     {
-        // IEEE.MATH_COMPLEX and the VHDL-2019 reflection API are
-        // compiler-supplied without retained declarations; STD.ENV and
-        // IEEE.MATH_REAL are real declarations of the precompiled libraries.
-        for (const auto* unit : { &entity_, &architecture_ }) {
-            if (unit->standard == "2019") {
-                name_check_ = false;
-            }
-            for (const auto& item : unit->context) {
-                for (const auto& name : item.selected_names) {
-                    for (const auto* spelling : { &name.spelling, &name.canonical }) {
-                        std::string lowered { *spelling };
-                        lowercase_ascii(lowered);
-                        if (lowered.find("math_complex") != std::string::npos) {
-                            name_check_ = false;
-                        }
-                        // MATH_COMPLEX overloads "mod" and "**".
-                        if (lowered.find("math_complex") != std::string::npos) {
-                            operator_check_ = false;
-                        }
-                    }
-                }
-            }
-        }
         collect_unit_types(entity_);
         collect_unit_types(architecture_);
         validate_unit_objects(entity_);
         validate_unit_objects(architecture_);
-        validate_attribute_specifications();
         validate_actual_types();
         for (const auto id : relevant_types_) {
             const auto type = specialization_.find_type(
                 semantic::TypeId::from_index(id));
-            if (type && type->vhdl != nullptr) {
+            // At analysis a package's types are its own analysis's
+            // (run_declared_types): reported once, in the package.
+            if (type && type->vhdl != nullptr
+                && !(analysis_ && declared_in_package(*type->vhdl))) {
                 validate_type_definition(*type->vhdl);
             }
         }
         validate_operations();
         validate_instance_boundaries();
+        if (analysis_) {
+            validate_generate_staticness(architecture_.generates);
+            validate_generic_map_subtypes();
+        }
+        return std::move(issues_);
+    }
+
+    // A package declaration or body (4.7, 4.8) as analyzed, by the rules
+    // run() applies to an architecture: the objects the unit declares
+    // (5.2.1, 6.4.2), each type it declares whether or not an object uses
+    // it (5.2, 5.3.2; a type of another unit is that unit's to check), and
+    // the declarations, statements and expressions of its subprograms,
+    // nested packages and protected type bodies, all regions of this one
+    // unit (selected_scope compares the unit). The template of a generic
+    // package is checked as written: a rule that needs the value of a
+    // formal generic (9.4.3) or its actual type reports nothing at
+    // analysis.
+    [[nodiscard]] std::vector<VhdlHirTypeValidationIssue> run_package()
+    {
+        collect_unit_types(entity_);
+        validate_unit_objects(entity_);
+        for (const auto id : relevant_types_) {
+            const auto type = specialization_.find_type(
+                semantic::TypeId::from_index(id));
+            if (type && type->vhdl != nullptr
+                && declaring_unit(*type->vhdl) == entity_.id) {
+                validate_type_definition(*type->vhdl);
+            }
+        }
+        validate_operations();
+        return std::move(issues_);
+    }
+
+    // The generic-mapped packages (4.9) of a package unit as elaborated
+    // (14.4.1, 14.2): the regions of its package instantiations' copies,
+    // under the instances' actuals (a design-unit instance is one copy;
+    // the body copy is made at elaboration, 13.5), by the rules run()
+    // applies to an architecture at elaboration. Each object declared in a
+    // copy region (6.4.2) and each type a copy declares or an object of it
+    // uses (5.2, 5.3.2), then the declarations, statements and expressions
+    // of the copies' subprograms, nested packages and protected bodies. A
+    // formal copy (6.5.5) is not elaborated; subprogram completion (4.10)
+    // is the template's rule.
+    [[nodiscard]] std::vector<VhdlHirTypeValidationIssue> run_package_copies()
+    {
+        copies_ = true;
+        const auto& design = specialization_.design();
+        for (const auto position : selected_items().declarations) {
+            // The declarations of the copied package and package body
+            // regions (and of nested packages and protected type bodies),
+            // as an architecture's declarative part; not a subprogram's.
+            const auto& stored = design.vhdl_hir.declarations()[position];
+            if (within_subprogram(stored.scope)) {
+                continue;
+            }
+            if (stored.declared_type) {
+                collect_type(*stored.declared_type);
+            }
+            if (stored.subtype) {
+                collect_subtype(*stored.subtype);
+            }
+            using Form = semantic::vhdl::DeclarationForm;
+            if (stored.form == Form::signal || stored.form == Form::constant
+                || stored.form == Form::variable) {
+                validate_object(stored);
+            }
+        }
+        for (const auto id : relevant_types_) {
+            const auto type = specialization_.find_type(
+                semantic::TypeId::from_index(id));
+            if (type && type->vhdl != nullptr
+                && selected_scope(type_declaration_scope(*type->vhdl))) {
+                validate_type_definition(*type->vhdl);
+            }
+        }
+        validate_operations();
         return std::move(issues_);
     }
 
 private:
+    // Whether a scope is one this run validates: a region of the entity or
+    // the architecture (one unit for a package); for run_package_copies,
+    // within a copy region of a package instantiation, not a formal copy.
+    [[nodiscard]] bool selected_scope(const semantic::ScopeId scope) const
+    {
+        const auto& scopes = specialization_.design().semantics.scopes();
+        if (!scope.valid() || scope.value() >= scopes.size()
+            || (scopes[scope.value()].unit != entity_.id
+                && scopes[scope.value()].unit != architecture_.id)) {
+            return false;
+        }
+        if (!copies_) {
+            return true;
+        }
+        const auto region = specialization_.design().vhdl_copy_region(scope);
+        return region && !region->formal;
+    }
+
+    // The design unit whose region declares a type (its declaration's
+    // scope's unit); invalid for a type no declaration declares.
+    semantic::UnitId declaring_unit(const TypeDefinition& type) const
+    {
+        const auto* scope
+            = specialization_.design().find_scope(type_declaration_scope(type));
+        return scope != nullptr ? scope->unit : semantic::UnitId { };
+    }
+
+    bool declared_in_package(const TypeDefinition& type) const
+    {
+        const auto unit = specialization_.design().find_unit(declaring_unit(type));
+        return unit && unit->vhdl != nullptr
+            && unit->vhdl->kind == semantic::vhdl::UnitKind::package;
+    }
+
     // The whole-HIR sets that do not depend on the specialization's actuals,
     // derived on first use and kept on the shared lowering index when there
     // is one.
@@ -319,6 +435,37 @@ private:
     std::optional<semantic::TypeId> subtype_type(
         const SubtypeIndication& subtype) const
     {
+        // A type mark that is a type-yielding attribute name keeps its
+        // prefix as the written mark (IEEE 1076-2019 16.2.2, 16.2.3): it
+        // denotes the attribute's subtype, not the prefix's type.
+        if (subtype.predefined_attribute) {
+            using Attribute = semantic::vhdl::PredefinedAttribute;
+            const auto attribute = *subtype.predefined_attribute;
+            if (attribute == Attribute::index) {
+                // T'INDEX(N): an index subtype of array T, which is
+                // discrete (5.3.2.1) and has no array, access or file
+                // model type.
+                return std::nullopt;
+            }
+            if (attribute == Attribute::element
+                || attribute == Attribute::designated_subtype) {
+                auto prefix = subtype;
+                prefix.predefined_attribute.reset();
+                prefix.predefined_attribute_dimension.reset();
+                const auto* definition
+                    = root_type_definition(subtype_type(prefix));
+                if (definition == nullptr) {
+                    return std::nullopt;
+                }
+                // A'ELEMENT: the element subtype of array A (5.3.2.1);
+                // T'DESIGNATED_SUBTYPE: the designated subtype of access
+                // or file type T (5.4.1, 5.5.1).
+                const auto& part = attribute == Attribute::element
+                    ? definition->element_subtype
+                    : definition->designated_subtype;
+                return part ? subtype_type(*part) : std::nullopt;
+            }
+        }
         if (subtype.type_mark.target.valid()) {
             return subtype.type_mark.target;
         }
@@ -510,6 +657,25 @@ private:
         select(&SelectedItems::statements, &Items::statements);
         select(&SelectedItems::processes, &Items::processes);
         select(&SelectedItems::instances, &Items::instances);
+        if (copies_) {
+            // run_package_copies: only the items of the copy regions.
+            const auto& hir = design.vhdl_hir;
+            const auto keep = [&](std::vector<std::uint32_t>& positions,
+                                  const auto& collection, const auto scope_of) {
+                std::erase_if(positions, [&](const std::uint32_t position) {
+                    return !selected_scope(scope_of(collection[position]));
+                });
+            };
+            const auto scope = [](const auto& item) { return item.scope; };
+            keep(items.declarations, hir.declarations(), scope);
+            keep(items.expressions, hir.expressions(), scope);
+            keep(items.statements, hir.statements(), scope);
+            keep(items.processes, hir.processes(), scope);
+            keep(items.instances, hir.instances(), scope);
+            keep(items.types, hir.types(), [&](const TypeDefinition& type) {
+                return type_declaration_scope(type);
+            });
+        }
         return items;
     }
 
@@ -544,6 +710,7 @@ private:
         return selected(specialization_.design().vhdl_hir.statements(),
             selected_items().statements);
     }
+private:
     [[nodiscard]] auto unit_processes() const
     {
         return selected(specialization_.design().vhdl_hir.processes(),
@@ -603,50 +770,12 @@ private:
     bool contextual_result_declaration(
         const semantic::DeclarationId id) const
     {
-        const bool result = callable_lists_child(id, true);
-        if (semantic::detail::verify_lookup_shadow()) {
-            // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
-            const bool expected = std::ranges::any_of(
-                specialization_.design().vhdl_hir.declarations(),
-                [&](const auto& stored) {
-                    const auto declaration
-                        = specialization_.find_declaration(stored.id);
-                    return declaration && declaration->vhdl != nullptr
-                        && declaration->vhdl->callable
-                        && declaration->vhdl->callable->return_identifier
-                        && *declaration->vhdl->callable->return_identifier
-                            == id;
-                });
-            if (result != expected) {
-                semantic::detail::lookup_shadow_mismatch(
-                    "vhdl_hir_type_validation.cpp:contextual_result_declaration: callable by return identifier");
-            }
-        }
-        return result;
+        return callable_lists_child(id, true);
     }
 
     bool subprogram_formal(const semantic::DeclarationId id) const
     {
-        const bool result = callable_lists_child(id, false);
-        if (semantic::detail::verify_lookup_shadow()) {
-            // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
-            const bool expected = std::ranges::any_of(
-                specialization_.design().vhdl_hir.declarations(),
-                [&](const auto& stored) {
-                    const auto declaration
-                        = specialization_.find_declaration(stored.id);
-                    return declaration && declaration->vhdl != nullptr
-                        && declaration->vhdl->callable
-                        && std::ranges::find(
-                               declaration->vhdl->callable->formals, id)
-                            != declaration->vhdl->callable->formals.end();
-                });
-            if (result != expected) {
-                semantic::detail::lookup_shadow_mismatch(
-                    "vhdl_hir_type_validation.cpp:subprogram_formal: callable by formal");
-            }
-        }
-        return result;
+        return callable_lists_child(id, false);
     }
 
     bool contextual_result_prefix(
@@ -724,20 +853,24 @@ private:
         // the call's concrete result shape before emitting the attribute,
         // or read it from the result at run time. An operator a user
         // function overloads (`"+"(a, b)`) is such a call too.
-        if (prefix && prefix->vhdl != nullptr
-            && (prefix->vhdl->kind == semantic::vhdl::ExpressionKind::call
-                || prefix->vhdl->kind == semantic::vhdl::ExpressionKind::unary
-                || prefix->vhdl->kind
-                    == semantic::vhdl::ExpressionKind::binary)
-            && prefix->vhdl->referenced_name
-            && operator_name_of(*prefix->vhdl, *prefix->vhdl->referenced_name)
-                   .selected) {
-            // An operator expression's declared function is the stored 12.5
-            // result (Expression::resolved_declaration), not a selection.
-            const auto function = specialization_.find_declaration(
-                *operator_name_of(
-                    *prefix->vhdl, *prefix->vhdl->referenced_name)
-                     .selected);
+        // The called function is the one typing chose (12.5;
+        // Expression::resolved_declaration), also for an overloaded name.
+        const auto called = [&]() -> std::optional<semantic::DeclarationId> {
+            if (!prefix || prefix->vhdl == nullptr
+                || (prefix->vhdl->kind != semantic::vhdl::ExpressionKind::call
+                    && prefix->vhdl->kind != semantic::vhdl::ExpressionKind::unary
+                    && prefix->vhdl->kind != semantic::vhdl::ExpressionKind::binary)) {
+                return std::nullopt;
+            }
+            if (prefix->vhdl->resolved_declaration) {
+                return prefix->vhdl->resolved_declaration;
+            }
+            return prefix->vhdl->referenced_name
+                ? operator_name_of(*prefix->vhdl, *prefix->vhdl->referenced_name).selected
+                : std::nullopt;
+        }();
+        if (called) {
+            const auto function = specialization_.find_declaration(*called);
             if (function && function->vhdl != nullptr
                 && function->vhdl->form
                     == semantic::vhdl::DeclarationForm::function
@@ -2211,6 +2344,13 @@ private:
         }
         auto unconstrained = original;
         unconstrained.constraints.clear();
+        // The index constraint of an access subtype constrains the
+        // designated subtype (IEEE 1076-2019 5.4.1, 6.3): no constraint of
+        // the access type itself.
+        if (const auto* access = root_definition(unconstrained);
+            access != nullptr && access->form == TypeForm::access) {
+            return;
+        }
         const auto base = profile(unconstrained, constraint_scope);
         const auto source = subtype.constraints.front().source.valid()
             ? subtype.constraints.front().source
@@ -2316,6 +2456,14 @@ private:
         if (!left || !right || !base.minimum || !base.maximum) {
             return;
         }
+        // A range constraint that defines a null range is compatible with
+        // any subtype of its type (IEEE 1076-2008 5.2.1), as for an index
+        // constraint above.
+        if (constraint.null
+            || (!constraint.direction_from_bounds
+                && (constraint.descending ? *left < *right : *left > *right))) {
+            return;
+        }
         const auto base_low = std::min(*base.minimum, *base.maximum);
         const auto base_high = std::max(*base.minimum, *base.maximum);
         const auto derived_low = std::min(*left, *right);
@@ -2378,43 +2526,6 @@ private:
             if (declaration->vhdl->subtype) {
                 collect_subtype(*declaration->vhdl->subtype);
             }
-        }
-    }
-
-    // IEEE 1076-2008 5.2.1, 5.3.2.1: both bounds of a range have the same
-    // type, integer or floating point in a scalar type definition.
-    void validate_range_bound_types(
-        const std::optional<RangeConstraint>& range,
-        const bool scalar_definition, const semantic::SourceSpanId fallback)
-    {
-        if (!range) {
-            return;
-        }
-        const auto bound_type = [&](const std::optional<std::int64_t> value,
-                                    const std::optional<semantic::ExpressionId> id) {
-            if (id) {
-                return operand_type(*id);
-            }
-            return value ? OperandType { OperandClass::integer, { } } : OperandType { };
-        };
-        const auto left = bound_type(range->left, range->left_expression);
-        const auto right = bound_type(range->right, range->right_expression);
-        if (!known_class(left.kind) || !known_class(right.kind)) {
-            return;
-        }
-        // The bounds of an integer or floating type definition need only
-        // be of some integer or floating type (IEEE 1076-1993 3.1.2, 3.1.4).
-        const auto mismatch = left.kind != right.kind
-            || (!scalar_definition && left.kind == OperandClass::enumeration
-                && roots_conflict(left.root, right.root))
-            || (scalar_definition && !integer_or_floating_class(left.kind));
-        if (mismatch) {
-            report("FSIM-ELAB-VHRANGE-001",
-                "the bounds of a VHDL range must have the same type"
-                    + std::string { scalar_definition
-                            ? ", integer or floating point"
-                            : "" },
-                range->source.valid() ? range->source : fallback);
         }
     }
 
@@ -2484,10 +2595,13 @@ private:
         }
         auto type = subtype_type(subtype);
         if (!type) {
-            return subtype.provided_type
-                    == semantic::CompiledVhdlProvidedType::string
-                || subtype.provided_type
-                    == semantic::CompiledVhdlProvidedType::bit_vector;
+            // The provided type of an attribute mark is its prefix's
+            // (subtype_type): it says nothing of the attribute's subtype.
+            return !subtype.predefined_attribute
+                && (subtype.provided_type
+                        == semantic::CompiledVhdlProvidedType::string
+                    || subtype.provided_type
+                        == semantic::CompiledVhdlProvidedType::bit_vector);
         }
         std::unordered_set<std::uint32_t> visiting;
         while (type && visiting.insert(type->value()).second) {
@@ -2538,31 +2652,6 @@ private:
         });
     }
 
-    // Whether `candidate` is declared in the region of `from` or an
-    // enclosing one.
-    bool type_visible_from(const TypeDefinition& candidate, const TypeDefinition& from) const
-    {
-        const auto declaration = specialization_.find_declaration(candidate.declaration);
-        const auto user = specialization_.find_declaration(from.declaration);
-        if (!declaration || declaration->vhdl == nullptr || !user || user->vhdl == nullptr) {
-            return false;
-        }
-        const auto& scopes = specialization_.design().semantics.scopes();
-        auto scope = user->vhdl->scope;
-        // Each step moves to the parent scope, so the walk ends.
-        while (scope.valid() && scope.value() < scopes.size()) {
-            if (scope == declaration->vhdl->scope) {
-                return true;
-            }
-            const auto parent = scopes[scope.value()].parent;
-            if (!parent) {
-                break;
-            }
-            scope = *parent;
-        }
-        return false;
-    }
-
     // Whether an expression reads a port, signal or variable.
     bool reads_signal_or_variable(const semantic::ExpressionId id, const std::size_t depth = 0U) const
     {
@@ -2585,31 +2674,6 @@ private:
         return std::ranges::any_of(value.operands, [&](const semantic::ExpressionId operand) {
             return support::with_stack([&] { return reads_signal_or_variable(operand, depth + 1U); });
         });
-    }
-
-    // Whether a range bound is a type mark rather than an expression.
-    bool names_type(const semantic::ExpressionId id) const
-    {
-        const auto found = specialization_.find_expression(id);
-        if (!found || found->vhdl == nullptr
-            || found->vhdl->kind != semantic::vhdl::ExpressionKind::name) {
-            return false;
-        }
-        if (!found->vhdl->referenced_name || !found->vhdl->referenced_name->selected) {
-            // STD.STANDARD's scalar types are not retained as declarations:
-            // the name denotes one where it is written (12.3, 12.4).
-            const auto provided = provided_type(*found->vhdl);
-            const auto kind = builtin_operand_class(provided);
-            return kind == OperandClass::integer
-                || kind == OperandClass::floating
-                || kind == OperandClass::physical
-                || kind == OperandClass::enumeration;
-        }
-        const auto declaration = specialization_.find_declaration(
-            *found->vhdl->referenced_name->selected);
-        return declaration && declaration->vhdl != nullptr
-            && (declaration->vhdl->form == semantic::vhdl::DeclarationForm::type
-                || declaration->vhdl->form == semantic::vhdl::DeclarationForm::subtype);
     }
 
     void validate_type_bounds(const TypeDefinition& type)
@@ -2716,54 +2780,11 @@ private:
                 "protected type, or contain one",
                 type.source);
         }
-        if (type.form == TypeForm::scalar) {
-            validate_range_bound_types(type.scalar_range, true, type.source);
-        }
-        if ((type.form == TypeForm::subtype || type.form == TypeForm::alias)
-            && type.base.constraints.size() == 1U) {
-            validate_range_bound_types(
-                type.base.constraints.front(), false, type.source);
-            // A range of an integer or floating base has numeric bounds
-            // (`type t is range false to true` is kept as an INTEGER
-            // subtype).
-            auto unconstrained = type.base;
-            unconstrained.constraints.clear();
-            const auto base = subtype_operand_type(unconstrained, 0U);
-            const auto& range = type.base.constraints.front();
-            const auto non_numeric = [&](const std::optional<semantic::ExpressionId> id) {
-                if (!id) {
-                    return false;
-                }
-                const auto kind = operand_type(*id).kind;
-                if (kind == OperandClass::enumeration || kind == OperandClass::array
-                    || kind == OperandClass::record || kind == OperandClass::access) {
-                    return true;
-                }
-                // A relational or logical operation yields BOOLEAN or BIT.
-                const auto found = specialization_.find_expression(*id);
-                if (!found || found->vhdl == nullptr
-                    || found->vhdl->kind != semantic::vhdl::ExpressionKind::binary) {
-                    return false;
-                }
-                const auto& operation = found->vhdl->text;
-                return operation == "=" || operation == "/=" || operation == "<"
-                    || operation == "<=" || operation == ">" || operation == ">="
-                    || operation == "and" || operation == "or" || operation == "nand"
-                    || operation == "nor" || operation == "xor" || operation == "xnor";
-            };
-            if (integer_or_floating_class(base.kind)
-                && (non_numeric(range.left_expression)
-                    || non_numeric(range.right_expression))) {
-                report("FSIM-ELAB-VHRANGE-001",
-                    "the bounds of a VHDL range must have the same type, "
-                    "integer or floating point",
-                    range.source.valid() ? range.source : type.source);
-            }
-        }
+        // The bound types of a range (5.2.1, 5.2.3.1, 5.2.5.1, 5.3.2.2) are
+        // typing's decision (FSIM-VHDL-RANGE-001, FSIM-VHDL-TYPE-001/002;
+        // gate BD2 K5).
         if (type.form == TypeForm::array) {
             for (const auto& dimension : type.array_dimensions) {
-                validate_range_bound_types(
-                    dimension.constraint, false, dimension.source);
                 if (dimension.constraint) {
                     const auto& range = *dimension.constraint;
                     // An anonymous discrete range (`array (a to b)`) carries a
@@ -2784,47 +2805,12 @@ private:
                         return a.begin.line == b.begin.line && a.begin.column == b.begin.column
                             && a.end.line == b.end.line && a.end.column == b.end.column;
                     }();
-                    // IEEE 1076-2008 5.3.2.2: the type of an anonymous
-                    // discrete range is determined from its bounds alone.
-                    const auto literal = [&](const std::optional<semantic::ExpressionId> id)
-                        -> std::string {
-                        const auto found = id ? specialization_.find_expression(*id) : std::nullopt;
-                        return found && found->vhdl != nullptr
-                                && found->vhdl->kind == semantic::vhdl::ExpressionKind::name
-                            ? found->vhdl->text
-                            : std::string { };
-                    };
-                    const auto left_literal = literal(range.left_expression);
-                    const auto right_literal = literal(range.right_expression);
-                    if (implicit_index && !left_literal.empty()
-                        && !right_literal.empty()) {
-                        std::size_t owners { };
-                        for (const auto& member :
-                            specialization_.vhdl_enumeration_literals_spelled(left_literal)) {
-                            const auto& candidate = *member.type;
-                            if (std::ranges::any_of(candidate.enumeration_literals,
-                                    [&](const auto& entry) {
-                                        return equal_ignoring_ascii_case(
-                                            entry.spelling, right_literal);
-                                    })
-                                && type_visible_from(candidate, type)) {
-                                ++owners;
-                            }
-                        }
-                        if (owners > 1U) {
-                            report("FSIM-ELAB-VHRANGE-001",
-                                "the type of a VHDL discrete range is ambiguous",
-                                range.source.valid() ? range.source : type.source);
-                        }
-                    }
+                    // The type of an anonymous discrete range and whether a
+                    // bound is an expression (5.3.2.2, 5.2.1) are typing's
+                    // decisions (FSIM-VHDL-TYPE-002, FSIM-VHDL-NAME-007).
                     const auto source = range.source.valid() ? range.source
                         : dimension.source.valid()          ? dimension.source
                                                             : type.source;
-                    if ((range.left_expression && names_type(*range.left_expression))
-                        || (range.right_expression && names_type(*range.right_expression))) {
-                        report("FSIM-ELAB-VHRANGE-005",
-                            "a VHDL range bound is an expression, not a type mark", source);
-                    }
                     // The bounds of an index constraint have the index type.
                     using Provided = semantic::CompiledVhdlProvidedType;
                     const auto index_provided
@@ -3251,6 +3237,21 @@ private:
             declaration.scope);
         validate_composite_initializer(declaration, subtype);
         const auto object = profile(subtype, declaration.scope);
+        // The driving and effective values of a scalar signal belong to its
+        // subtype (IEEE 1076-2019 14.7.3.4), from initialization on
+        // (14.7.5.2 c): a signal of a null range subtype has no value they
+        // can take.
+        if (object.kind == ProfileKind::integer
+            && (declaration.form == semantic::vhdl::DeclarationForm::signal
+                || declaration.form == semantic::vhdl::DeclarationForm::port)
+            && null_scalar_range(*declaration.subtype)) {
+            report("FSIM-ELAB-INTEGER-002",
+                "VHDL signal '" + declaration.name
+                    + "' has a null integer subtype: no value belongs to it "
+                      "(IEEE 1076-2019 14.7.3.4)",
+                declaration.source);
+            return;
+        }
         if (object.kind != ProfileKind::array) {
             return;
         }
@@ -3264,9 +3265,10 @@ private:
             return;
         }
         // An unconstrained constant takes its bounds from its value (IEEE
-        // 1076-2008 5.3.2.2).
+        // 1076-2008 5.3.2.2); a deferred constant from the value of its full
+        // declaration in the package body (4.8).
         if (declaration.form == semantic::vhdl::DeclarationForm::constant
-            && declaration.initializer) {
+            && (declaration.initializer || declaration.deferred)) {
             return;
         }
         // So do a VHDL-2019 signal and variable (6.4.2.3, 6.4.2.4).
@@ -3292,262 +3294,70 @@ private:
         }
     }
 
-    // IEEE 1076-1993 5.1: an attribute specification names entities of its
-    // entity class declared in the same declarative part by simple names;
-    // `others` and `all` come last for an attribute and class; the value
-    // has the attribute's type.
-    void validate_attribute_specifications()
+    // Whether the range constraint that applies to a scalar subtype
+    // indication (its own, else the nearest of the named subtypes and the
+    // type it denotes) is a null range with static bounds (5.2.1).
+    bool null_scalar_range(const SubtypeIndication& indication) const
+    {
+        const auto is_null = [&](const semantic::vhdl::RangeConstraint& range) {
+            const auto left = bound(range.left, range.left_expression);
+            const auto right = bound(range.right, range.right_expression);
+            return !range.direction_from_bounds && left && right
+                && (range.descending ? *left < *right : *left > *right);
+        };
+        const auto scalar = [](const semantic::vhdl::RangeConstraint& range) {
+            return range.kind != semantic::vhdl::RangeKind::array_index;
+        };
+        const SubtypeIndication* current = &indication;
+        std::unordered_set<std::uint32_t> visiting;
+        while (current != nullptr) {
+            for (const auto& range : current->constraints) {
+                if (scalar(range)) {
+                    return is_null(range);
+                }
+            }
+            const auto id = subtype_type(*current);
+            const auto* const definition = id ? type_definition(*id) : nullptr;
+            if (definition == nullptr || !visiting.insert(definition->id.value()).second) {
+                return false;
+            }
+            if (definition->form == TypeForm::subtype || definition->form == TypeForm::alias) {
+                current = &definition->base;
+                continue;
+            }
+            return definition->scalar_range && is_null(*definition->scalar_range);
+        }
+        return false;
+    }
+
+    // The range or index constraint of the subtype indication of each
+    // constant, signal and variable `select` chooses is compatible with the
+    // subtype its type mark denotes (IEEE 1076-2019 5.2.1, 5.3.2.2; IEEE
+    // 1076-1993 3.1, 3.2.1.1): validate_constraints, the rule
+    // validate_object applies to the objects the unit declares itself.
+    // At analysis a bound that is not locally static is unknown; at
+    // elaboration a globally static bound has its elaborated value.
+    template <typename Select>
+    void validate_object_constraints(const Select& select)
     {
         using Form = semantic::vhdl::DeclarationForm;
-        const auto& scopes = specialization_.design().semantics.scopes();
-        const auto& vhdl_hir = specialization_.design().vhdl_hir;
-        const auto visible_in = [&](const semantic::ScopeId inner,
-                                    const semantic::ScopeId outer) {
-            return semantic::scope_distance(
-                specialization_.design().semantics, inner, outer)
-                .has_value();
-        };
-        const auto class_forms = [](const support::VhdlEntityClass entity_class)
-            -> std::vector<Form> {
-            switch (entity_class) {
-            case support::VhdlEntityClass::signal:
-                return { Form::signal, Form::port };
-            case support::VhdlEntityClass::variable:
-                return { Form::variable };
-            case support::VhdlEntityClass::constant:
-                return { Form::constant, Form::generic_constant };
-            case support::VhdlEntityClass::type:
-                return { Form::type };
-            case support::VhdlEntityClass::subtype:
-                return { Form::subtype };
-            default:
-                return { };
-            }
-        };
-        std::set<std::tuple<std::uint32_t, std::string, std::string>>
-            closed;
-        const auto local_scope = [&](const semantic::ScopeId scope) {
-            return scope.valid() && scope.value() < scopes.size()
-                && (scopes[scope.value()].unit == entity_.id
-                    || scopes[scope.value()].unit == architecture_.id);
-        };
-        // BD2 E1 R1: the entity's and architecture's declarations, in HIR
-        // order, not every declaration of the design.
-        if (semantic::detail::verify_lookup_shadow()) {
-            // BD2 E2 shadow (verify only): the 2ca63ec8 loop over every
-            // declaration; the local attribute specifications, in order.
-            std::vector<const semantic::vhdl::Declaration*> expected;
-            for (const auto& declaration : vhdl_hir.declarations()) {
-                if (declaration.form != Form::attribute_specification
-                    || !declaration.attribute
-                    || !local_scope(declaration.scope)) {
-                    continue;
-                }
-                expected.push_back(&declaration);
-            }
-            std::vector<const semantic::vhdl::Declaration*> actual;
-            for (const auto& declaration : unit_declarations()) {
-                if (declaration.form != Form::attribute_specification
-                    || !declaration.attribute
-                    || !local_scope(declaration.scope)) {
-                    continue;
-                }
-                actual.push_back(&declaration);
-            }
-            if (expected != actual) {
-                semantic::detail::lookup_shadow_mismatch(
-                    "vhdl_hir_type_validation.cpp:validate_attribute_specifications: unit declarations");
-            }
-        }
-        for (const auto& declaration : unit_declarations()) {
-            if (declaration.form != Form::attribute_specification
-                || !declaration.attribute || !local_scope(declaration.scope)) {
+        for (const auto& stored : unit_declarations()) {
+            if (!stored.subtype
+                || (stored.form != Form::constant
+                    && stored.form != Form::signal
+                    && stored.form != Form::variable)
+                || (analysis_ && stored.formal_conversion_signal)
+                || !select(stored)) {
                 continue;
             }
-            const auto& profile = *declaration.attribute;
-            std::string attribute_name { declaration.name };
-            std::string entity_class { profile.entity_class };
-            for (auto* text : { &attribute_name, &entity_class }) {
-                std::ranges::transform(*text, text->begin(),
-                    [](const unsigned char c) {
-                        return static_cast<char>(std::tolower(c));
-                    });
-            }
-            const auto key = std::tuple { declaration.scope.value(),
-                attribute_name, entity_class };
-            const auto forms = class_forms(profile.entity_class_kind);
-            if (profile.name_list != support::VhdlEntityNameList::designators) {
-                closed.insert(key);
-            }
-            for (const auto& entity : profile.entity_names) {
-                const auto& spelling = entity.spelling;
-                if (closed.contains(key)) {
-                    report("FSIM-ELAB-VHATTR-016",
-                        "an attribute specification for '" + spelling
-                            + "' follows one for others or all",
-                        declaration.source);
-                    continue;
-                }
-                if (forms.empty()) {
-                    continue;
-                }
-                if (spelling.find('.') != std::string::npos) {
-                    report("FSIM-ELAB-VHATTR-016",
-                        "an attribute specification names entities by "
-                        "simple names",
-                        declaration.source);
-                    continue;
-                }
-                bool declared_here { };
-                bool declared_later { };
-                bool class_match { };
-                bool visible { };
-                const auto& spans = specialization_.design().semantics.source_spans();
-                const auto follows = [&](const semantic::SourceSpanId later,
-                                         const semantic::SourceSpanId earlier) {
-                    if (!later.valid() || !earlier.valid() || later.value() >= spans.size()
-                        || earlier.value() >= spans.size()
-                        || spans[later.value()].file != spans[earlier.value()].file) {
-                        return false;
-                    }
-                    const auto& a = spans[later.value()].begin;
-                    const auto& b = spans[earlier.value()].begin;
-                    return a.line > b.line || (a.line == b.line && a.column > b.column);
-                };
-                if (semantic::detail::verify_lookup_shadow()) {
-                    // BD2 E2 shadow (verify only): the 2ca63ec8 loop; the
-                    // declarations of this name, in table order.
-                    std::vector<const semantic::vhdl::Declaration*> expected;
-                    for (const auto& candidate : vhdl_hir.declarations()) {
-                        if (!equal_ignoring_ascii_case(
-                                candidate.name, spelling)) {
-                            continue;
-                        }
-                        expected.push_back(&candidate);
-                    }
-                    std::vector<const semantic::vhdl::Declaration*> actual;
-                    for (const auto candidate_id :
-                        specialization_.design()
-                            .vhdl_declarations_named_ignoring_case(spelling)) {
-                        const auto* candidate_record
-                            = vhdl_hir.find_declaration(candidate_id);
-                        if (candidate_record == nullptr
-                            || !equal_ignoring_ascii_case(
-                                candidate_record->name, spelling)) {
-                            continue;
-                        }
-                        actual.push_back(candidate_record);
-                    }
-                    if (expected != actual) {
-                        semantic::detail::lookup_shadow_mismatch(
-                            "vhdl_hir_type_validation.cpp:validate_attribute_specifications: declarations by name");
-                    }
-                }
-                for (const auto candidate_id :
-                    specialization_.design().vhdl_declarations_named_ignoring_case(spelling)) {
-                    const auto* candidate_record
-                        = vhdl_hir.find_declaration(candidate_id);
-                    if (candidate_record == nullptr
-                        || !equal_ignoring_ascii_case(
-                            candidate_record->name, spelling)) {
-                        continue;
-                    }
-                    const auto& candidate = *candidate_record;
-                    if (candidate.scope == declaration.scope
-                        && candidate.form != Form::attribute_specification
-                        && follows(candidate.source, declaration.source)) {
-                        declared_later = true;
-                        continue;
-                    }
-                    if (candidate.scope == declaration.scope) {
-                        declared_here = true;
-                        // A subprogram formal's class follows its mode and
-                        // explicit class, which the HIR form does not keep.
-                        class_match = class_match
-                            || std::ranges::find(forms, candidate.form)
-                                != forms.end()
-                            || subprogram_formal(candidate.id);
-                    }
-                    visible = visible
-                        || visible_in(declaration.scope, candidate.scope);
-                }
-                if (!declared_here && declared_later) {
-                    // IEEE 1076-1993 5.1: the named entity is declared
-                    // before the attribute specification.
-                    report("FSIM-ELAB-VHATTR-016",
-                        "attribute specification names '" + spelling
-                            + "' before its declaration",
-                        declaration.source);
-                } else if (declared_here && !class_match) {
-                    report("FSIM-ELAB-VHATTR-016",
-                        "'" + spelling + "' is not of entity class "
-                            + entity_class,
-                        declaration.source);
-                } else if (!declared_here && !visible) {
-                    report("FSIM-ELAB-VHATTR-016",
-                        "attribute specification names undeclared '"
-                            + spelling + "'",
-                        declaration.source);
-                }
-            }
-            if (!profile.value) {
+            const auto declaration
+                = specialization_.find_declaration(stored.id);
+            if (!declaration || declaration->vhdl == nullptr
+                || !declaration->vhdl->subtype) {
                 continue;
             }
-            const auto value = specialization_.find_expression(*profile.value);
-            semantic::vhdl::Name attribute_reference;
-            attribute_reference.spelling = declaration.name;
-            attribute_reference.canonical = declaration.name;
-            // The designator as name analysis resolved it (7.2).
-            if (profile.designator && profile.designator->analyzed) {
-                attribute_reference = *profile.designator;
-            } else if (profile.designator) {
-                semantic::note_vhdl_unstored_name(
-                    "Validator::validate_attribute_specifications",
-                    *profile.designator, declaration.scope);
-            } else {
-                semantic::note_vhdl_unstored_reference(
-                    "Validator::validate_attribute_specifications",
-                    declaration.name, declaration.scope);
-            }
-            const semantic::CompiledDeclarationPredicate attribute_declaration
-                = [](const semantic::CompiledDeclarationView& candidate) {
-                      return candidate.vhdl != nullptr
-                          && candidate.vhdl->form
-                              == Form::attribute_declaration;
-                  };
-            const auto resolved_attribute
-                = semantic::CompiledDesignResolver { specialization_ }
-                      .resolve_vhdl(attribute_reference, declaration.scope,
-                          attribute_declaration)
-                      .unique();
-            const auto resolved_view = resolved_attribute
-                ? specialization_.find_declaration(*resolved_attribute)
-                : std::nullopt;
-            const semantic::vhdl::Declaration* attribute
-                = resolved_view && resolved_view->vhdl != nullptr
-                    ? resolved_view->vhdl
-                    : nullptr;
-            if (!value || value->vhdl == nullptr
-                || attribute == nullptr || !attribute->attribute
-                || !attribute->attribute->subtype) {
-                continue;
-            }
-            const auto expected
-                = subtype_operand_type(*attribute->attribute->subtype, 0U).kind;
-            using Kind = semantic::vhdl::ExpressionKind;
-            if (value->vhdl->kind == Kind::aggregate) {
-                validate_aggregate(
-                    *profile.value, *attribute->attribute->subtype);
-            }
-            if ((expected == OperandClass::floating
-                    && value->vhdl->kind == Kind::integer_literal)
-                || (expected == OperandClass::integer
-                    && value->vhdl->kind == Kind::real_literal)) {
-                report("FSIM-ELAB-VHATTR-016",
-                    "the value of attribute '" + declaration.name
-                        + "' does not have the attribute's type",
-                    value->vhdl->source);
-            }
+            validate_constraints(*declaration->vhdl->subtype,
+                declaration->vhdl->source, declaration->vhdl->scope);
         }
     }
 
@@ -3590,6 +3400,30 @@ private:
                 *actual.vhdl_type,
                 actual_source,
                 specialization_.scope());
+        }
+    }
+
+    // The subtype indication a generic map associates with a formal generic
+    // type (IEEE 1076-2019 6.5.7.2) obeys the rules of any subtype
+    // indication (5.2.1, 5.3.2.2): decided at analysis from the instance's
+    // own association, the rule validate_actual_types applies to each
+    // specialization's actuals at elaboration.
+    void validate_generic_map_subtypes()
+    {
+        for (const auto instance_id : architecture_.instances) {
+            const auto instance = specialization_.find_instance(
+                instance_id);
+            if (!instance || instance->vhdl == nullptr) {
+                continue;
+            }
+            for (const auto& association : instance->vhdl->generic_map) {
+                if (association.kind != semantic::vhdl::AssociationKind::type
+                    || !association.type) {
+                    continue;
+                }
+                validate_constraints(*association.type, association.source,
+                    instance->vhdl->scope);
+            }
         }
     }
 
@@ -3717,6 +3551,10 @@ private:
         return stored;
     }
 
+    // The result subtype of the function typing chose for the call or
+    // operation (12.5; Expression::resolved_declaration, gate BD2 K5):
+    // none for an implicitly declared operation or a node typing left
+    // unmodeled. `matching_callable`: a declared function was chosen.
     std::optional<SubtypeIndication> function_result_subtype(
         const semantic::vhdl::Expression& expression,
         bool* matching_callable = nullptr) const
@@ -3729,92 +3567,21 @@ private:
             || expression.kind == semantic::vhdl::ExpressionKind::binary;
         if ((expression.kind != semantic::vhdl::ExpressionKind::call
                 && !operator_expression)
-            || !expression.referenced_name
             || expression.marker != support::ExpressionMarker::none
-            || expression.text.find('\'') != std::string::npos) {
+            || !expression.resolved_declaration) {
             return std::nullopt;
         }
-        const semantic::CompiledDesignResolver resolver { specialization_ };
-        // An operation that applies an implicitly declared operation
-        // (12.5; Expression::predefined_operation) matches no declared
-        // callable.
-        if (operator_expression && !expression.resolved_declaration
-            && expression.predefined_operation
-                != semantic::vhdl::PredefinedOperation::none) {
+        const auto declaration
+            = specialization_.find_declaration(*expression.resolved_declaration);
+        if (!declaration || declaration->vhdl == nullptr || !declaration->vhdl->callable
+            || !declaration->vhdl->callable->function
+            || !declaration->vhdl->callable->return_type) {
             return std::nullopt;
         }
-        const auto candidates = resolver.resolve_vhdl_callables(
-            operator_name_of(expression, *expression.referenced_name),
-            expression.scope).candidates;
-        std::vector<std::pair<std::string, semantic::ExpressionId>> actuals;
-        actuals.reserve(expression.operands.size());
-        for (std::size_t index { }; index < expression.operands.size(); ++index) {
-            actuals.emplace_back(index < expression.argument_names.size()
-                    ? expression.argument_names[index]
-                    : std::string { },
-                expression.operands[index]);
+        if (matching_callable != nullptr) {
+            *matching_callable = true;
         }
-        std::optional<semantic::DeclarationId> matched;
-        for (const auto& candidate : candidates) {
-            const auto declaration = specialization_.find_declaration(
-                candidate.body);
-            if (!declaration || declaration->vhdl == nullptr
-                || !declaration->vhdl->callable
-                || !declaration->vhdl->callable->function
-                || !declaration->vhdl->callable->return_type
-                || !callable_accepts(candidate.body, actuals)) {
-                continue;
-            }
-            if (operator_expression) {
-                const auto& formals = declaration->vhdl->callable->formals;
-                if (formals.size() != expression.operands.size()) {
-                    continue;
-                }
-                bool compatible = true;
-                for (std::size_t index { }; index < formals.size(); ++index) {
-                    const auto formal = specialization_.find_declaration(
-                        formals[index]);
-                    if (!formal || formal->vhdl == nullptr
-                        || !formal->vhdl->subtype) {
-                        compatible = false;
-                        break;
-                    }
-                    const auto expected = subtype_operand_type(
-                        *formal->vhdl->subtype, 0U);
-                    const auto actual_subtype = expression_subtype(
-                        expression.operands[index]);
-                    const auto given = actual_subtype
-                        ? subtype_operand_type(*actual_subtype, 0U)
-                        : operand_type(expression.operands[index]);
-                    if (expected.kind != OperandClass::unknown
-                        && given.kind != OperandClass::unknown
-                        && types_conflict(expected, given)) {
-                        compatible = false;
-                        break;
-                    }
-                }
-                if (!compatible) {
-                    continue;
-                }
-            }
-            if (matching_callable != nullptr) {
-                *matching_callable = true;
-            }
-            if (matched && *matched != candidate.body) {
-                return std::nullopt;
-            }
-            matched = candidate.body;
-        }
-        if (!matched) {
-            return std::nullopt;
-        }
-        const auto declaration = specialization_.find_declaration(*matched);
-        return declaration && declaration->vhdl != nullptr
-                && declaration->vhdl->callable
-                && declaration->vhdl->callable->return_type
-            ? std::optional { specialized_subtype(
-                  *declaration->vhdl->callable->return_type) }
-            : std::nullopt;
+        return specialized_subtype(*declaration->vhdl->callable->return_type);
     }
 
     std::optional<SubtypeIndication> operator_result_subtype(
@@ -3854,8 +3621,8 @@ private:
             if (shape.kind != ProfileKind::array
                 || shape.dimensions.size() != 1U
                 || element_type.kind != OperandClass::enumeration
-                || (element_type.root != "bit"
-                    && element_type.root != "boolean")) {
+                || (element_type.provided != semantic::CompiledVhdlProvidedType::bit
+                    && element_type.provided != semantic::CompiledVhdlProvidedType::boolean)) {
                 continue;
             }
             const auto array_type = subtype_operand_type(*subtype, 0U);
@@ -3968,67 +3735,69 @@ private:
             if (parts.size() >= 3U) {
                 // BD2 E1 R1b: packages by name (units_named), then the exact
                 // identifier rule.
-                const auto package = std::ranges::any_of(
-                    units_named(parts[1].spelling),
-                    [&](const std::uint32_t position) {
-                        const auto& unit = unit_at(position);
-                        return unit.kind
-                                == semantic::vhdl::UnitKind::package
-                            && unit.primary_name.empty()
-                            && same_identifier(unit.library,
-                                parts[0].spelling)
-                            && same_identifier(unit.name,
-                                parts[1].spelling);
+                const auto package = semantic::checked_find(
+                    "vhdl_hir_type_validation.cpp:selected object prefix: "
+                    "library.package",
+                    [&] {
+                        return std::ranges::any_of(
+                            units_named(parts[1].spelling),
+                            [&](const std::uint32_t position) {
+                                const auto& unit = unit_at(position);
+                                return unit.kind
+                                        == semantic::vhdl::UnitKind::package
+                                    && unit.primary_name.empty()
+                                    && same_identifier(unit.library,
+                                        parts[0].spelling)
+                                    && same_identifier(unit.name,
+                                        parts[1].spelling);
+                            });
+                    },
+                    [&] {
+                        const auto& units
+                            = specialization_.design().vhdl_units();
+                        return std::ranges::any_of(
+                            units, [&](const semantic::vhdl::Unit& unit) {
+                                return unit.kind
+                                        == semantic::vhdl::UnitKind::package
+                                    && unit.primary_name.empty()
+                                    && same_identifier(unit.library,
+                                        parts[0].spelling)
+                                    && same_identifier(unit.name,
+                                        parts[1].spelling);
+                            });
                     });
-                if (semantic::detail::verify_lookup_shadow()) {
-                    // BD2 E2 shadow (verify only): the 2ca63ec8 find_if.
-                    const auto& units = specialization_.design().vhdl_units();
-                    const auto old_package = std::ranges::find_if(
-                        units, [&](const semantic::vhdl::Unit& unit) {
-                            return unit.kind
-                                    == semantic::vhdl::UnitKind::package
-                                && unit.primary_name.empty()
-                                && same_identifier(unit.library,
-                                    parts[0].spelling)
-                                && same_identifier(unit.name,
-                                    parts[1].spelling);
-                        });
-                    if ((old_package != units.end()) != package) {
-                        semantic::detail::lookup_shadow_mismatch(
-                            "vhdl_hir_type_validation.cpp:selected object prefix: library.package");
-                    }
-                }
                 if (package) {
                     prefix_size = 3U;
                 }
             }
             if (!prefix_size && parts.size() >= 2U) {
-                const auto package = std::ranges::any_of(
-                    units_named(parts[0].spelling),
-                    [&](const std::uint32_t position) {
-                        const auto& unit = unit_at(position);
-                        return unit.kind
-                                == semantic::vhdl::UnitKind::package
-                            && unit.primary_name.empty()
-                            && same_identifier(unit.name,
-                                parts[0].spelling);
+                const auto package = semantic::checked_find(
+                    "vhdl_hir_type_validation.cpp:selected object prefix: "
+                    "package",
+                    [&] {
+                        return std::ranges::any_of(
+                            units_named(parts[0].spelling),
+                            [&](const std::uint32_t position) {
+                                const auto& unit = unit_at(position);
+                                return unit.kind
+                                        == semantic::vhdl::UnitKind::package
+                                    && unit.primary_name.empty()
+                                    && same_identifier(unit.name,
+                                        parts[0].spelling);
+                            });
+                    },
+                    [&] {
+                        const auto& units
+                            = specialization_.design().vhdl_units();
+                        return std::ranges::any_of(
+                            units, [&](const semantic::vhdl::Unit& unit) {
+                                return unit.kind
+                                        == semantic::vhdl::UnitKind::package
+                                    && unit.primary_name.empty()
+                                    && same_identifier(unit.name,
+                                        parts[0].spelling);
+                            });
                     });
-                if (semantic::detail::verify_lookup_shadow()) {
-                    // BD2 E2 shadow (verify only): the 2ca63ec8 find_if.
-                    const auto& units = specialization_.design().vhdl_units();
-                    const auto old_package = std::ranges::find_if(
-                        units, [&](const semantic::vhdl::Unit& unit) {
-                            return unit.kind
-                                    == semantic::vhdl::UnitKind::package
-                                && unit.primary_name.empty()
-                                && same_identifier(unit.name,
-                                    parts[0].spelling);
-                        });
-                    if ((old_package != units.end()) != package) {
-                        semantic::detail::lookup_shadow_mismatch(
-                            "vhdl_hir_type_validation.cpp:selected object prefix: package");
-                    }
-                }
                 if (package) {
                     prefix_size = 2U;
                 }
@@ -4175,22 +3944,6 @@ private:
             auto result = operator_result_subtype(value);
             operator_result_subtypes_.emplace(id.value(), result);
             return result;
-        }
-        if (value.user_attribute_value) {
-            // The attribute name `x'weight` stores the attribute
-            // declaration it denotes (12.3, 12.5): its subtype is the type
-            // of the value.
-            if (value.resolved_declaration) {
-                const auto attribute = specialization_.find_declaration(
-                    *value.resolved_declaration);
-                if (attribute && attribute->vhdl != nullptr
-                    && attribute->vhdl->attribute
-                    && attribute->vhdl->attribute->subtype) {
-                    return *attribute->vhdl->attribute->subtype;
-                }
-            }
-            return resolve_vhdl_user_attribute_subtype(
-                specialization_, value.nominal_type, value.scope);
         }
         if (value.kind == semantic::vhdl::ExpressionKind::call) {
             if (const auto result = function_result_subtype(value)) {
@@ -4530,6 +4283,14 @@ private:
         // The type of a string literal, which only its context decides: it
         // has no root, but conflicts with any other root.
         bool literal { };
+        // The compiler-provided root type (16.3, 16.7, 16.8) the root
+        // names, from the provided type stored for the mark (or the typed
+        // fact: BOOLEAN of a relation, CHARACTER of a control literal);
+        // none for a design type and an unknown root. The operand rules
+        // decide by it, never by the root's text.
+        semantic::CompiledVhdlProvidedType provided {
+            semantic::CompiledVhdlProvidedType::none
+        };
     };
 
     // Two roots denote different types. Predefined types are named, types
@@ -4688,6 +4449,33 @@ private:
         }
     }
 
+    // The provided root type of a provided type or subtype (16.3: INTEGER
+    // of NATURAL and POSITIVE, TIME of DELAY_LENGTH; 16.7: STD_ULOGIC of
+    // STD_LOGIC), the one builtin_root names.
+    static semantic::CompiledVhdlProvidedType builtin_root_type(
+        const semantic::CompiledVhdlProvidedType type)
+    {
+        using Provided = semantic::CompiledVhdlProvidedType;
+        switch (type) {
+        case Provided::natural:
+        case Provided::positive:
+            return Provided::integer;
+        case Provided::delay_length:
+            return Provided::time;
+        case Provided::std_logic:
+            return Provided::std_ulogic;
+        default:
+            return type;
+        }
+    }
+
+    // The operand type of a provided type or subtype of class `kind`.
+    static OperandType builtin_operand_type(const OperandClass kind,
+        const semantic::CompiledVhdlProvidedType type)
+    {
+        return { kind, builtin_root(type), false, builtin_root_type(type) };
+    }
+
     OperandType subtype_operand_type(
         const SubtypeIndication& subtype, const std::size_t depth) const
     {
@@ -4695,6 +4483,7 @@ private:
         if (scalar_class(result.kind)) {
             if (const auto declared = declared_scalar_root(subtype)) {
                 result.root = *declared;
+                result.provided = semantic::CompiledVhdlProvidedType::none;
             }
         }
         return result;
@@ -4731,17 +4520,16 @@ private:
                 type = subtype_type(link->base);
             }
             const auto kind = builtin_operand_class(provided);
-            return { kind,
-                kind == OperandClass::unknown
-                    ? std::string { }
-                    : builtin_root(provided) };
+            return kind == OperandClass::unknown
+                ? OperandType { kind, std::string { } }
+                : builtin_operand_type(kind, provided);
         }
         if (library_type(*definition)) {
             const auto provided = semantic::CompiledDesignResolver {
                 specialization_ }.vhdl_provided_type_of(definition->id);
             const auto named = builtin_operand_class(provided);
             if (named != OperandClass::unknown) {
-                return { named, builtin_root(provided) };
+                return builtin_operand_type(named, provided);
             }
         }
         auto root = "#" + std::to_string(definition->id.value());
@@ -4809,7 +4597,8 @@ private:
             }
             return { OperandClass::floating, { } };
         case Kind::boolean_literal:
-            return { OperandClass::enumeration, "boolean" };
+            return builtin_operand_type(OperandClass::enumeration,
+                semantic::CompiledVhdlProvidedType::boolean);
         case Kind::string_literal:
             return { OperandClass::array, { }, true };
         case Kind::logic_literal:
@@ -4975,7 +4764,8 @@ private:
                 && (!value.referenced_name
                     || !value.referenced_name->selected)
                 && vhdl_character_control_literal(value.text)) {
-                return { OperandClass::enumeration, "character" };
+                return builtin_operand_type(OperandClass::enumeration,
+                    semantic::CompiledVhdlProvidedType::character);
             }
             // A loop parameter is retained as an INTEGER constant without a
             // value, whatever its discrete range's type.
@@ -5017,6 +4807,8 @@ private:
                 if (result.kind == OperandClass::integer) {
                     if (const auto root = declared_scalar_root(declared_subtype)) {
                         result.root = *root;
+                        result.provided
+                            = semantic::CompiledVhdlProvidedType::none;
                     }
                 }
                 return result;
@@ -5083,60 +4875,10 @@ private:
             .candidates.empty();
     }
 
-    // Names the resolver does not model as declarations at every use:
-    // generate parameters, the unit's own declarations, and physical unit
-    // names (`x := sec;`).
-    // Whether a generate statement of the units under check iterates a
-    // parameter of this name.
-    bool generate_iterator(const std::string_view name) const
-    {
-        const auto search = [&](const auto& self,
-                                const std::vector<semantic::vhdl::GenerateRegion>& regions)
-            -> bool {
-            return std::ranges::any_of(regions, [&](const semantic::vhdl::GenerateRegion& region) {
-                return equal_ignoring_ascii_case(region.iterator, name)
-                    || self(self, region.nested);
-            });
-        };
-        return search(search, entity_.generates) || search(search, architecture_.generates);
-    }
-
-    // BD2 E2 shadow (verify only): the 2ca63ec8 within_subprogram, with its
-    // set of nested scopes of every callable declaration.
-    bool shadow_within_subprogram(semantic::ScopeId scope)
-    {
-        if (!shadow_callable_scopes_) {
-            shadow_callable_scopes_.emplace();
-            for (const auto& candidate : specialization_.design().vhdl_hir.declarations()) {
-                if (candidate.callable && candidate.nested_scope) {
-                    shadow_callable_scopes_->insert(candidate.nested_scope->value());
-                }
-            }
-        }
-        const auto& scopes = specialization_.design().semantics.scopes();
-        while (scope.valid() && scope.value() < scopes.size()) {
-            if (shadow_callable_scopes_->contains(scope.value())) {
-                return true;
-            }
-            const auto parent = scopes[scope.value()].parent;
-            if (!parent) {
-                break;
-            }
-            scope = *parent;
-        }
-        return false;
-    }
-
     // Whether a scope lies within a subprogram body or declaration.
     bool within_subprogram(const semantic::ScopeId scope)
     {
-        const bool result = within_subprogram_indexed(scope);
-        if (semantic::detail::verify_lookup_shadow()
-            && result != shadow_within_subprogram(scope)) {
-            semantic::detail::lookup_shadow_mismatch(
-                "vhdl_hir_type_validation.cpp:within_subprogram: callable scope");
-        }
-        return result;
+        return within_subprogram_indexed(scope);
     }
 
     bool within_subprogram_indexed(semantic::ScopeId scope)
@@ -5155,53 +4897,6 @@ private:
             scope = *parent;
         }
         return false;
-    }
-
-    // The names of the validated units' own declarations and generate
-    // parameters, and the STD.ENV status literals, which a use may rely on
-    // without a resolver declaration.
-    bool name_exempt(const std::string_view name)
-    {
-        if (!exempt_names_) {
-            exempt_names_.emplace();
-            const auto add = [&](const std::string_view value) {
-                std::string lowered { value };
-                lowercase_ascii(lowered);
-                exempt_names_->insert(std::move(lowered));
-            };
-            const auto add_generates = [&](const auto& self,
-                                           const std::vector<semantic::vhdl::GenerateRegion>& regions)
-                -> void {
-                for (const auto& region : regions) {
-                    if (!region.iterator.empty()) {
-                        add(region.iterator);
-                    }
-                    self(self, region.nested);
-                }
-            };
-            for (const auto* unit : { &entity_, &architecture_ }) {
-                add_generates(add_generates, unit->generates);
-                for (const auto id : unit->declarations) {
-                    const auto declaration = specialization_.find_declaration(id);
-                    if (declaration && declaration->vhdl != nullptr
-                        && declaration->vhdl->form
-                            != semantic::vhdl::DeclarationForm::generated) {
-                        add(declaration->vhdl->name);
-                    }
-                }
-            }
-            // STD.ENV directory and file status literals, provided by the
-            // compiler without retained declarations (VHDL-2019 16.5).
-            for (const auto literal : { "status_ok", "status_not_found",
-                     "status_no_directory", "status_item_exists",
-                     "status_not_empty", "status_no_file",
-                     "status_access_denied", "status_error" }) {
-                add(literal);
-            }
-        }
-        std::string lowered { name };
-        lowercase_ascii(lowered);
-        return exempt_names_->contains(lowered);
     }
 
     static bool vhdl_character_control_literal(const std::string_view name)
@@ -5296,64 +4991,6 @@ private:
             return { OperandClass::integer, { } };
         }
         return { };
-    }
-
-    // IEEE 1076-1993 7.3.5: a conversion between array types requires the
-    // index types of each dimension to be closely related: the same type, or
-    // both integer types.
-    void validate_array_conversion(const semantic::vhdl::Expression& expression)
-    {
-        if (expression.operands.size() != 1U || !expression.referenced_name) {
-            return;
-        }
-        const auto mark = expression.referenced_name->text();
-        // The type mark as analysis stored it (gate BD2 K3); K3 deletes the
-        // spelling read of a unit not analyzed.
-        const auto stored = stored_mark_type(*expression.referenced_name, expression.scope);
-        const auto target_id = stored ? *stored : std::optional<semantic::TypeId> { };
-        const auto operand = operand_type(expression.operands.front());
-        if (!target_id || !operand.root.starts_with('#')) {
-            return;
-        }
-        const auto array_of = [&](const semantic::TypeId id)
-            -> const TypeDefinition* {
-            const auto* base
-                = semantic::vhdl_base_type_definition(specialization_, id);
-            return base != nullptr && base->form == TypeForm::array
-                ? base
-                : nullptr;
-        };
-        std::uint32_t operand_id { };
-        const auto digits = std::string_view { operand.root }.substr(1U);
-        if (std::from_chars(digits.data(), digits.data() + digits.size(), operand_id).ec
-            != std::errc { }) {
-            return;
-        }
-        const auto* target = array_of(*target_id);
-        const auto* source = array_of(semantic::TypeId::from_index(operand_id));
-        if (target == nullptr || source == nullptr || target == source
-            || target->array_dimensions.size() != source->array_dimensions.size()) {
-            return;
-        }
-        const auto index_type = [&](const semantic::vhdl::ArrayDimension& dimension) {
-            return dimension_index_type(dimension, expression.scope);
-        };
-        for (std::size_t index { }; index < target->array_dimensions.size(); ++index) {
-            const auto left = index_type(target->array_dimensions[index]);
-            const auto right = index_type(source->array_dimensions[index]);
-            if (left.kind == OperandClass::unknown || right.kind == OperandClass::unknown) {
-                continue;
-            }
-            const bool related = left.kind == OperandClass::integer
-                ? right.kind == OperandClass::integer
-                : !types_conflict(left, right);
-            if (!related) {
-                report("FSIM-ELAB-VHCONV-006",
-                    "a VHDL array type conversion requires closely related index types",
-                    expression.source);
-                return;
-            }
-        }
     }
 
     // IEEE 1076-2008 9.3.5: a qualified expression's operand has the type
@@ -5494,8 +5131,11 @@ private:
                     }
                 }
             }
-            const auto comparable = scalar_class(expected.kind)
-                || expected.kind == OperandClass::record;
+            // An operand typing selected against the type mark has its type
+            // (9.3.5, 12.5; gate BD2 K5): only an unmodeled one is checked.
+            const auto comparable = (scalar_class(expected.kind)
+                                        || expected.kind == OperandClass::record)
+                && expression.interpretation == semantic::vhdl::Interpretation::none;
             if (comparable && actual.kind != OperandClass::unknown
                 && actual.kind != OperandClass::null
                 && types_conflict(actual, expected)) {
@@ -5506,88 +5146,9 @@ private:
             }
             return;
         }
-        if (expression.marker != support::ExpressionMarker::none
-            || !expression.referenced_name) {
-            return;
-        }
-        // Whether the call is a type conversion (9.3.6) is what the
-        // compile-time typing stored (12.5). An attribute name (16.2; the
-        // front end's call node of the designator `'attr`) is never one:
-        // its designator is no name resolved by visibility, so it is not
-        // looked up (gate BD2 K3). Any other call is a conversion when the
-        // name analysis stored for it denotes a type or subtype.
-        if (expression.interpretation != semantic::vhdl::Interpretation::none) {
-            if (expression.interpretation
-                != semantic::vhdl::Interpretation::conversion) {
-                return;
-            }
-        } else if (semantic::vhdl::attribute_name_node(expression)) {
-            return;
-        }
-        const semantic::CompiledDeclarationPredicate type_declaration
-            = [](const semantic::CompiledDeclarationView& candidate) {
-                  using Form = semantic::vhdl::DeclarationForm;
-                  return candidate.vhdl != nullptr
-                      && (candidate.vhdl->form == Form::type
-                          || candidate.vhdl->form == Form::subtype);
-              };
-        if (!semantic::CompiledDesignResolver { specialization_ }
-                 .resolve_vhdl(*expression.referenced_name, expression.scope,
-                     type_declaration)
-                 .unique()) {
-            return;
-        }
-        validate_array_conversion(expression);
-        const auto operand = specialization_.find_expression(expression.operands.front());
-        if (expression.operands.size() > 1U
-            || (operand && operand->vhdl != nullptr
-            && (operand->vhdl->kind == semantic::vhdl::ExpressionKind::string_literal
-                || operand->vhdl->kind == semantic::vhdl::ExpressionKind::aggregate
-                || operand->vhdl->marker == support::ExpressionMarker::vhdl_null
-                || operand->vhdl->marker == support::ExpressionMarker::vhdl_new
-                || operand->vhdl->marker
-                    == support::ExpressionMarker::vhdl_new_qualified))) {
-            report("FSIM-ELAB-VHCONV-005",
-                "the operand of a VHDL type conversion cannot be a string "
-                "literal, aggregate, allocator or null",
-                expression.source);
-            return;
-        }
-        // The operand's type is determined without the context: an
-        // enumeration literal of two visible types is ambiguous.
-        if (operand && operand->vhdl != nullptr
-            && operand->vhdl->kind == semantic::vhdl::ExpressionKind::name
-            && operand->vhdl->text.find('.') == std::string::npos) {
-            const auto& scopes = specialization_.design().semantics.scopes();
-            const auto visible_here = [&](const semantic::ScopeId declared) {
-                for (auto scope = expression.scope; scope.valid() && scope.value() < scopes.size();) {
-                    if (scope == declared) {
-                        return true;
-                    }
-                    if (!scopes[scope.value()].parent) {
-                        break;
-                    }
-                    scope = *scopes[scope.value()].parent;
-                }
-                return false;
-            };
-            std::size_t owners { };
-            for (const auto& member :
-                specialization_.vhdl_enumeration_literals_spelled(operand->vhdl->text)) {
-                const auto declaration
-                    = specialization_.find_declaration(member.type->declaration);
-                if (declaration && declaration->vhdl != nullptr
-                    && visible_here(declaration->vhdl->scope)) {
-                    ++owners;
-                }
-            }
-            if (owners > 1U) {
-                report("FSIM-ELAB-VHCONV-005",
-                    "the operand of a VHDL type conversion is an enumeration literal of "
-                    "more than one type",
-                    expression.source);
-            }
-        }
+        // A type conversion's operand count and operand form (9.3.6) and its
+        // index types (IEEE 1076-1993 7.3.5) are typing's decisions
+        // (FSIM-VHDL-CONV-001/002, FSIM-VHDL-TYPE-002/003; gate BD2 K5).
     }
 
     bool locally_static_subtype(
@@ -5832,14 +5393,30 @@ private:
         return declaration_is_native_ieee_function(candidate.key);
     }
 
+    // Whether an operation of STD_LOGIC_1164, NUMERIC_BIT, NUMERIC_STD,
+    // NUMERIC_BIT_UNSIGNED or NUMERIC_STD_UNSIGNED makes a locally static
+    // primary in the unit that owns `scope`: from VHDL-2008 (9.4.2 e); in
+    // VHDL-1987 to -2002 only an implicitly defined operator does (1076-1993
+    // and -2002 7.4.1 d). A scope of no unit keeps the later rule.
+    [[nodiscard]] bool ieee_operations_locally_static(const semantic::ScopeId scope) const
+    {
+        const auto* const unit = specialization_.design().vhdl_scope_unit(scope);
+        if (unit == nullptr) {
+            return true;
+        }
+        const auto standard = project::parse_vhdl_standard(unit->standard);
+        return !standard || *standard >= project::VhdlStandard::vhdl_2008;
+    }
+
     // Every candidate of a call or operator is a native IEEE function and
     // one of them takes `arity` operands (overload resolution picks among
-    // them; every one is locally static).
+    // them; every one is locally static), in a unit whose edition counts
+    // such a call as locally static (ieee_operations_locally_static).
     bool native_ieee_callables_static(
         const std::vector<semantic::CompiledVhdlCallableResolution>& candidates,
-        const std::size_t arity) const
+        const std::size_t arity, const semantic::ScopeId scope) const
     {
-        return !candidates.empty()
+        return !candidates.empty() && ieee_operations_locally_static(scope)
             && std::ranges::all_of(candidates,
                 [&](const auto& candidate) {
                     return exact_ieee_callable(candidate);
@@ -5867,68 +5444,160 @@ private:
     bool locally_static_operator(
         const semantic::vhdl::Expression& expression) const
     {
-        // An operator that applies an implicitly
-        // declared operation (9.2, 12.5; Expression::predefined_operation)
-        // has no declaration to look up.
-        if (expression.resolved_declaration.has_value() == false
-            && expression.predefined_operation
-                != semantic::vhdl::PredefinedOperation::none
-            && (expression.kind == semantic::vhdl::ExpressionKind::unary
-                || expression.kind == semantic::vhdl::ExpressionKind::binary)) {
+        // What typing decided the operator applies (12.5;
+        // vhdl::applied_operator, gate BD2 E7.1), never its symbol: an
+        // implicitly defined operation is locally static with locally static
+        // operands (9.4.2 b), as is an operation of the IEEE packages 9.4.2
+        // names (native_ieee_callables_static, on the function typing
+        // chose); any other declared function is not, nor is an operator
+        // typing left undecided.
+        if (expression.kind != semantic::vhdl::ExpressionKind::unary
+            && expression.kind != semantic::vhdl::ExpressionKind::binary) {
+            return false;
+        }
+        switch (semantic::vhdl::applied_operator(expression).application) {
+        case semantic::vhdl::OperatorApplication::predefined:
             return true;
-        }
-        semantic::vhdl::Name operation_name;
-        if (expression.referenced_name) {
-            operation_name = *expression.referenced_name;
-        } else {
-            operation_name.spelling = expression.text;
-            operation_name.canonical = expression.text;
-        }
-        const auto resolver
-            = semantic::CompiledDesignResolver { specialization_ };
-        const auto resolutions = resolver.resolve_vhdl_callables(
-            operator_name_of(expression, operation_name), expression.scope);
-        if (!resolutions.candidates.empty()) {
+        case semantic::vhdl::OperatorApplication::declared: {
             const auto arity
                 = expression.kind == semantic::vhdl::ExpressionKind::unary
                 ? std::size_t { 1U }
                 : std::size_t { 2U };
             return native_ieee_callables_static(
-                resolutions.candidates, arity);
+                semantic::CompiledDesignResolver { specialization_ }
+                    .resolve_vhdl_callable(*expression.resolved_declaration)
+                    .candidates,
+                arity, expression.scope);
         }
-        if (operation_name.selected || !operation_name.overloads.empty()) {
+        case semantic::vhdl::OperatorApplication::undecided:
             return false;
-        }
-        if (!resolver.resolve_vhdl_callable_candidates(
-                         operator_name_of(expression, operation_name),
-                         expression.scope)
-                .candidates.empty()) {
-            return false;
-        }
-        const auto is_operator = [&](const auto operators) {
-            return std::ranges::any_of(
-                operators, [&](const std::string_view op) {
-                    return equal_ignoring_ascii_case(expression.text, op);
-                });
-        };
-        if (expression.kind == semantic::vhdl::ExpressionKind::unary) {
-            constexpr auto implicit_unary = std::array<std::string_view, 4> {
-                "+", "-", "abs", "not"
-            };
-            return is_operator(implicit_unary);
-        }
-        if (expression.kind == semantic::vhdl::ExpressionKind::binary) {
-            constexpr auto implicit_binary
-                = std::array<std::string_view, 20> {
-                      "+", "-", "*", "/", "mod", "rem", "**", "=",
-                      "/=", "<", "<=", ">", ">=", "and", "or",
-                      "nand", "nor", "xor", "xnor", "&"
-                  };
-            return is_operator(implicit_binary);
         }
         return false;
     }
 
+
+    // IEEE 1076-2019 9.4.3 (globally_): whether the call node `expression`
+    // (a function call, attribute name, selected element, qualified
+    // expression, type conversion or physical literal) is a globally static
+    // primary. The predefined attribute and the callee are typing's.
+    bool globally_static_call(const semantic::ExpressionId id,
+        const semantic::vhdl::Expression& expression,
+        std::unordered_set<std::uint32_t>& active_expressions,
+        std::unordered_set<std::uint32_t>& active_declarations,
+        const std::size_t depth) const
+    {
+        (void)id;
+        using Marker = support::ExpressionMarker;
+        using A = semantic::vhdl::PredefinedAttribute;
+        const auto operand_static = [&](const semantic::ExpressionId operand) {
+            return support::with_stack([&] { return locally_static_expression(
+                operand, active_expressions, active_declarations, depth + 1U); });
+        };
+        const auto operands_from = [&](const std::size_t first) {
+            return std::ranges::all_of(
+                std::span { expression.operands }.subspan(
+                    std::min(first, expression.operands.size())),
+                operand_static);
+        };
+        if (expression.predefined_attribute) {
+            switch (*expression.predefined_attribute) {
+            // 9.4.3 l): not the signal attributes that are functions; the
+            // attributes that are signals (16.2.4) are no constants.
+            case A::event: case A::active: case A::last_event:
+            case A::last_active: case A::last_value: case A::driving:
+            case A::driving_value: case A::stable: case A::quiet:
+            case A::transaction: case A::delayed:
+                return false;
+            // 9.4.3 j), k): a value of the prefix's subtype or name; any
+            // prefix appropriate for a globally static attribute (a signal,
+            // a constant, a type, a variable) is taken as one.
+            case A::left: case A::right: case A::high: case A::low:
+            case A::range: case A::reverse_range: case A::length:
+            case A::ascending: case A::simple_name: case A::instance_name:
+            case A::path_name: case A::subtype: case A::element:
+            case A::base: case A::index: case A::designated_subtype:
+                return operands_from(1U);
+            default:
+                // A function of a type mark (T'POS(X)) or of an object's
+                // value (O'IMAGE, 1076-2019 16.2.2): every operand.
+                return operands_from(0U);
+            }
+        }
+        // 9.4.3 s), n), a): a selected element, a qualified expression, a
+        // physical literal.
+        if (expression.marker == Marker::vhdl_member
+            || expression.marker == Marker::vhdl_qualified
+            || expression.marker == Marker::vhdl_physical) {
+            return !expression.operands.empty() && operands_from(0U);
+        }
+        if (expression.marker != Marker::none) {
+            return false;
+        }
+        // 9.4.3 o): a type conversion, as typing interpreted the node.
+        if (expression.interpretation == semantic::vhdl::Interpretation::conversion) {
+            return operands_from(0U);
+        }
+        // 9.4.3 s): an element of a constant indexed in the call form (the
+        // object's name with one actual per index, 8.4).
+        if (expression.interpretation == semantic::vhdl::Interpretation::index
+            && expression.referenced_name && expression.referenced_name->selected) {
+            const auto object = specialization_.find_declaration(
+                *expression.referenced_name->selected);
+            using Form = semantic::vhdl::DeclarationForm;
+            return object && object->vhdl != nullptr
+                && (object->vhdl->form == Form::constant
+                    || object->vhdl->form == Form::generic_constant)
+                && operands_from(0U);
+        }
+        // 9.4.3 i): a call of a pure function with globally static actuals;
+        // NOW is impure (16.3).
+        if (expression.resolved_declaration) {
+            const auto callee = specialization_.find_declaration(
+                *expression.resolved_declaration);
+            return callee && callee->vhdl != nullptr && callee->vhdl->callable
+                && callee->vhdl->callable->function && callee->vhdl->callable->pure
+                && operands_from(0U);
+        }
+        if (expression.resolved_standard != support::StandardDeclaration::none) {
+            return expression.resolved_standard != support::StandardDeclaration::now_time
+                && expression.resolved_standard
+                    != support::StandardDeclaration::now_delay_length
+                && operands_from(0U);
+        }
+        return false;
+    }
+
+    // The operator of a unary or binary node `expression` (id `id`) in a
+    // static expression: 9.4.2 (locally_static_operator; before VHDL-2008,
+    // IEEE 1076-1993 7.4.1 / 2002 7.4.1, an implicitly defined operator
+    // whose operands and result are scalar), or with globally_ 9.4.3 (an
+    // operator that denotes a pure function).
+    bool static_operator(const semantic::ExpressionId id,
+        const semantic::vhdl::Expression& expression) const
+    {
+        if (globally_) {
+            if (locally_static_operator(expression)) {
+                return true;
+            }
+            const auto callee = expression.resolved_declaration
+                ? specialization_.find_declaration(*expression.resolved_declaration)
+                : std::nullopt;
+            return callee && callee->vhdl != nullptr && callee->vhdl->callable
+                && callee->vhdl->callable->function && callee->vhdl->callable->pure;
+        }
+        if (!locally_static_operator(expression)) {
+            return false;
+        }
+        if (ieee_operations_locally_static(expression.scope)) {
+            return true;
+        }
+        // An operand or result of a known class that is not scalar (5.1).
+        const auto composite = [&](const semantic::ExpressionId node) {
+            const auto kind = operand_type(node).kind;
+            return known_class(kind) && !scalar_class(kind) && kind != OperandClass::null;
+        };
+        return !composite(id) && std::ranges::none_of(expression.operands, composite);
+    }
 
     bool locally_static_expression(
         const semantic::ExpressionId id,
@@ -5947,7 +5616,14 @@ private:
         if (!view || view->vhdl == nullptr) {
             return finish(false);
         }
-        const auto& expression = *view->vhdl;
+        // A literal normalization folded from a function call keeps that
+        // call (unfolded_call): the value is known, but the expression is
+        // the call, static only as 9.4.2 makes the call (a call of a
+        // user-declared function is not locally static, 9.4.2 g).
+        const auto& expression
+            = view->vhdl->folded && view->vhdl->unfolded_call != nullptr
+            ? *view->vhdl->unfolded_call
+            : *view->vhdl;
         const auto all_operands_static = [&] {
             return std::ranges::all_of(
                 expression.operands,
@@ -5965,16 +5641,41 @@ private:
         case Kind::boolean_literal:
         case Kind::logic_literal:
         case Kind::string_literal:
-            return finish(!equal_ignoring_ascii_case(
-                expression.nominal_type, "time"));
+            // 9.4.3 a): a literal of type TIME is globally static.
+            // The literal's type is the one typing stored (12.5), never
+            // the spelling of its unit.
+            return finish(globally_
+                || expression.type.kind
+                    != semantic::vhdl::TypeIdentity::Kind::standard
+                || expression.type.standard
+                    != support::StandardDeclaration::time);
         case Kind::name: {
-            // An enumeration literal of STD.STANDARD (16.3: TRUE, NOTE, '0',
-            // ...) that compile-time typing chose is a literal (9.4.2 a).
-            if (expression.interpretation
-                    == semantic::vhdl::Interpretation::enumeration_literal
-                && expression.resolved_standard
-                    != support::StandardDeclaration::none) {
+            // 9.4.3: a type mark (the prefix of T'POS(X), T'IMAGE(X)) is no
+            // primary that denotes an object or a function.
+            if (globally_
+                && expression.interpretation
+                    == semantic::vhdl::Interpretation::type_mark) {
                 return finish(true);
+            }
+            // An enumeration literal that compile-time typing chose is a
+            // literal (9.4.2 a): one of STD.STANDARD (16.3: TRUE, NOTE,
+            // '0', ...), a declared one, or a VALUE_CLASS / SUBTYPE_CLASS
+            // literal of STD.REFLECTION (2019 16.12), which has no
+            // declaration.
+            if (expression.interpretation
+                == semantic::vhdl::Interpretation::enumeration_literal) {
+                return finish(true);
+            }
+            // 9.4.3 i): a call of a pure function without actual
+            // parameters (a function name used as a value, 9.3.4), as
+            // typing resolved it (NOW is impure, 16.3).
+            if (globally_ && expression.resolved_declaration) {
+                const auto callee = specialization_.find_declaration(
+                    *expression.resolved_declaration);
+                if (callee && callee->vhdl != nullptr && callee->vhdl->callable
+                    && callee->vhdl->callable->function) {
+                    return finish(callee->vhdl->callable->pure);
+                }
             }
             const auto declaration_id = expression.referenced_name
                     && expression.referenced_name->selected
@@ -5993,15 +5694,47 @@ private:
             bool result { };
             if (declaration && declaration->vhdl != nullptr) {
                 const auto& stored = *declaration->vhdl;
+                const auto& scopes = specialization_.design().semantics.scopes();
+                const bool loop_parameter = stored.scope.valid()
+                    && stored.scope.value() < scopes.size()
+                    && scopes[stored.scope.value()].role
+                        == semantic::ScopeRole::loop_parameters;
                 if (stored.form == Form::enumeration_literal) {
                     result = true;
+                } else if (globally_) {
+                    // 9.4.3 c), d), e), f): a generic constant, a generate
+                    // parameter, a constant (deferred too; a loop parameter
+                    // is none, 10.10), an alias of a globally static
+                    // primary; a type or subtype names no object.
+                    if (stored.form == Form::alias && stored.alias_target
+                        && stored.alias_target->selected
+                        && !stored.alias_signature) {
+                        const auto target = specialization_.find_declaration(
+                            *stored.alias_target->selected);
+                        result = target && target->vhdl != nullptr
+                            && (target->vhdl->form == Form::constant
+                                || target->vhdl->form == Form::generic_constant
+                                || target->vhdl->form == Form::generate_parameter);
+                    } else {
+                        result = (stored.form == Form::constant && !loop_parameter)
+                            || (stored.callable && stored.callable->function
+                                && stored.callable->pure)
+                            || stored.form == Form::generic_constant
+                            || stored.form == Form::generate_parameter
+                            || stored.form == Form::type
+                            || stored.form == Form::subtype;
+                    }
                 } else if (stored.form == Form::constant
                     && !stored.deferred && stored.initializer
                     && stored.subtype) {
-                    result = support::with_stack([&] { return locally_static_subtype(
-                                 *stored.subtype, stored.scope,
-                                 active_expressions, active_declarations,
-                                 depth + 1U); })
+                    // IEEE 1076-1993 7.4.1 b) (2002 7.4.1 b): a constant
+                    // initialized with a locally static expression,
+                    // whatever its subtype (2008 9.4.2 b adds the subtype).
+                    result = (!ieee_operations_locally_static(expression.scope)
+                                 || support::with_stack([&] { return locally_static_subtype(
+                                     *stored.subtype, stored.scope,
+                                     active_expressions, active_declarations,
+                                     depth + 1U); }))
                         && support::with_stack([&] { return locally_static_expression(
                             *stored.initializer, active_expressions,
                             active_declarations, depth + 1U); });
@@ -6014,7 +5747,7 @@ private:
         // operators unless they are the exact pure IEEE declarations.
         case Kind::unary:
             return finish(expression.operands.size() == 1U
-                && locally_static_operator(expression)
+                && static_operator(id, expression)
                 && all_operands_static());
         case Kind::binary: {
             if (expression.operands.size() != 2U) {
@@ -6029,10 +5762,20 @@ private:
                 // its direction is not looked up (gate BD2 K3).
                 return finish(all_operands_static());
             }
-            return finish(locally_static_operator(expression)
+            return finish(static_operator(id, expression)
                 && all_operands_static());
         }
         case Kind::call: {
+            if (globally_) {
+                return finish(globally_static_call(id, expression,
+                    active_expressions, active_declarations, depth));
+            }
+            // IEEE 1076-1993 7.4.1 (2002 7.4.1): a selected name is no
+            // locally static primary before VHDL-2008 (9.4.2 p).
+            if (expression.marker == support::ExpressionMarker::vhdl_member
+                && !ieee_operations_locally_static(expression.scope)) {
+                return finish(false);
+            }
             const auto conversion_subtype = [&](const auto& name)
                 -> std::optional<SubtypeIndication> {
                 const auto selected = name.selected;
@@ -6095,6 +5838,13 @@ private:
                     && named->vhdl->referenced_name
                     && standard_scalar(*named->vhdl->referenced_name);
             };
+            // A selected name whose prefix is a locally static primary
+            // (9.4.2 p): `F.E` selects an element of a value, it calls
+            // nothing, and its prefix decides.
+            if (expression.marker == support::ExpressionMarker::vhdl_member) {
+                return finish(expression.operands.size() == 1U
+                    && all_operands_static());
+            }
             // A physical literal of a type other than TIME (9.4.2 a).
             if (expression.marker == support::ExpressionMarker::vhdl_physical
                 && expression.operands.size() == 1U
@@ -6139,15 +5889,22 @@ private:
                 const auto target = expression.qualified_type_mark
                     ? conversion_subtype(*expression.qualified_type_mark)
                     : std::nullopt;
-                return finish(target
-                    && support::with_stack([&] { return locally_static_subtype(
-                        *target, expression.scope, active_expressions,
-                        active_declarations, depth + 1U); })
+                // IEEE 1076-1993 7.4.1 h) (2002 7.4.1 h): before VHDL-2008
+                // only the operand decides (9.4.2 i adds the type mark).
+                return finish((!ieee_operations_locally_static(expression.scope)
+                                  || (target
+                                      && support::with_stack([&] { return locally_static_subtype(
+                                          *target, expression.scope, active_expressions,
+                                          active_declarations, depth + 1U); })))
                     && support::with_stack([&] { return locally_static_expression(
                         expression.operands.front(), active_expressions,
                         active_declarations, depth + 1U); }));
             }
-            // The predefined attribute typing stored (16.2, 12.5).
+            // The predefined attribute typing stored (16.2, 12.5): a value
+            // attribute of a locally static subtype (9.4.2 e), and a
+            // function attribute of a locally static subtype whose actual
+            // is locally static (9.4.2 f; IEEE 1076-1993 7.4.1 e): T'POS(X),
+            // T'VAL(X), T'SUCC(X), T'PRED(X), T'LEFTOF(X), T'RIGHTOF(X).
             if (const auto attribute = expression.predefined_attribute;
                 attribute
                 && (*attribute == semantic::vhdl::PredefinedAttribute::left
@@ -6156,7 +5913,14 @@ private:
                     || *attribute == semantic::vhdl::PredefinedAttribute::high
                     || *attribute == semantic::vhdl::PredefinedAttribute::length
                     || *attribute
-                        == semantic::vhdl::PredefinedAttribute::ascending)) {
+                        == semantic::vhdl::PredefinedAttribute::ascending
+                    || *attribute == semantic::vhdl::PredefinedAttribute::pos
+                    || *attribute == semantic::vhdl::PredefinedAttribute::val
+                    || *attribute == semantic::vhdl::PredefinedAttribute::succ
+                    || *attribute == semantic::vhdl::PredefinedAttribute::pred
+                    || *attribute == semantic::vhdl::PredefinedAttribute::leftof
+                    || *attribute
+                        == semantic::vhdl::PredefinedAttribute::rightof)) {
                 if (expression.operands.empty()) {
                     return finish(false);
                 }
@@ -6187,10 +5951,13 @@ private:
                 const auto target
                     = conversion_subtype(*expression.referenced_name);
                 if (target) {
-                    return finish(support::with_stack([&] { return locally_static_subtype(
+                    // IEEE 1076-1993 7.4.1 i) (2002 7.4.1 i): before
+                    // VHDL-2008 only the expression decides (9.4.2 j).
+                    return finish((!ieee_operations_locally_static(expression.scope)
+                                      || support::with_stack([&] { return locally_static_subtype(
                                       *target, expression.scope,
                                       active_expressions,
-                                      active_declarations, depth + 1U); })
+                                      active_declarations, depth + 1U); }))
                         && support::with_stack([&] { return locally_static_expression(
                             expression.operands.front(),
                             active_expressions, active_declarations,
@@ -6201,19 +5968,30 @@ private:
                 *expression.referenced_name, expression.scope);
             return finish(native_ieee_callables_static(
                               resolutions.candidates,
-                              expression.operands.size())
+                              expression.operands.size(), expression.scope)
                 && all_operands_static());
         }
+        // IEEE 1076-1993 7.4.1 (2002 7.4.1): an indexed name, a slice
+        // name, an aggregate, and an operator whose operands are arrays (a
+        // concatenation) are not locally static before VHDL-2008, which
+        // adds them (9.4.2 l, m, n, o); each is globally static (9.4.3 g,
+        // h, s) in every edition.
         case Kind::index:
             return finish(expression.operands.size() >= 2U
+                && (globally_ || ieee_operations_locally_static(expression.scope))
                 && all_operands_static());
         case Kind::slice:
             return finish(expression.operands.size() == 3U
+                && (globally_ || ieee_operations_locally_static(expression.scope))
                 && all_operands_static());
         case Kind::concatenation:
             return finish(!expression.operands.empty()
+                && (globally_ || ieee_operations_locally_static(expression.scope))
                 && all_operands_static());
         case Kind::aggregate:
+            if (!globally_ && !ieee_operations_locally_static(expression.scope)) {
+                return finish(false);
+            }
             return finish(std::ranges::all_of(
                 expression.associations, [&](const auto& association) {
                     return support::with_stack([&] { return locally_static_expression(
@@ -6317,10 +6095,14 @@ private:
             target_id = part->vhdl->operands.front();
         }
         const auto target = specialization_.find_expression(target_id);
+        // A selected name (8.3) is checked by the object analysis stored for
+        // it: the whole name's (an expanded name) or its prefix's (an
+        // element of a record object, `r.f`: Name::selected_parts).
         if (!target || target->vhdl == nullptr
             || target->vhdl->kind != semantic::vhdl::ExpressionKind::name
             || !target->vhdl->referenced_name
-            || target->vhdl->text.find('.') != std::string::npos) {
+            || (target->vhdl->text.find('.') != std::string::npos
+                && !target->vhdl->referenced_name->selected)) {
             return;
         }
         const auto selected = target->vhdl->referenced_name->selected
@@ -6349,6 +6131,20 @@ private:
                 || declaration->vhdl->object_class == semantic::vhdl::ObjectClass::constant)) {
             report("FSIM-ELAB-VHASSIGN-002",
                 "the target of a VHDL signal assignment must be a signal",
+                target->vhdl->source.valid() ? target->vhdl->source : source);
+            return;
+        }
+        // 6.5.2: a port or signal parameter of mode in is not updated by a
+        // signal assignment (a force of its effective value, 10.5.2.1, is
+        // another statement).
+        if (declaration && declaration->vhdl != nullptr
+            && declaration->vhdl->form == Form::port
+            && declaration->vhdl->object_class == semantic::vhdl::ObjectClass::signal
+            && declaration->vhdl->direction == semantic::vhdl::Direction::input
+            && !declaration->vhdl->linkage) {
+            report("FSIM-ELAB-VHASSIGN-002",
+                "the target of a VHDL signal assignment cannot be '"
+                    + declaration->vhdl->name + "', an interface signal of mode in",
                 target->vhdl->source.valid() ? target->vhdl->source : source);
         }
     }
@@ -6613,247 +6409,12 @@ private:
             && selected_record->vhdl->object_class
                 == semantic::vhdl::ObjectClass::signal
             && subprogram_formal(*selected);
-        if (semantic::detail::verify_lookup_shadow()) {
-            // BD2 E2 shadow (verify only): the 2ca63ec8 set of signal
-            // formals of every callable.
-            if (!shadow_signal_formals_) {
-                shadow_signal_formals_.emplace();
-                for (const auto& declaration :
-                    specialization_.design().vhdl_hir.declarations()) {
-                    if (!declaration.callable) {
-                        continue;
-                    }
-                    for (const auto formal : declaration.callable->formals) {
-                        const auto record = specialization_.find_declaration(formal);
-                        if (record && record->vhdl != nullptr
-                            && record->vhdl->object_class
-                                == semantic::vhdl::ObjectClass::signal) {
-                            shadow_signal_formals_->insert(formal.value());
-                        }
-                    }
-                }
-            }
-            const bool expected
-                = selected && shadow_signal_formals_->contains(selected->value());
-            if (signal_formal != expected) {
-                semantic::detail::lookup_shadow_mismatch(
-                    "vhdl_hir_type_validation.cpp:validate_formal_signal_attribute: signal formals");
-            }
-        }
         if (signal_formal) {
             report("FSIM-ELAB-VHATTR-012",
                 "the attribute " + expression.text
                     + " of a formal signal parameter cannot be read",
                 expression.source);
         }
-    }
-
-    // IEEE 1076-2008 9.3.4, 4.2.2.1: each formal of the called function is
-    // associated with exactly one actual, or has a default.
-    // Whether a subprogram accepts actuals given as (formal name or empty
-    // for positional, actual): every association names a formal once, each
-    // formal without a default is associated, and a scalar actual has its
-    // formal's type (IEEE 1076-2008 4.2.2.1, 6.5.7.1).
-    // The formal an association `name(formal) => actual` converts, where
-    // `name` is no formal of the callable (IEEE 1076-2008 6.5.7.1): the
-    // parser groups it as an individual association of `name` whose one
-    // choice is the formal. Only an out or inout formal has a formal part
-    // conversion.
-    std::optional<std::size_t> formal_part_conversion(
-        std::span<const semantic::DeclarationId> formals,
-        const std::string_view name, const semantic::ExpressionId actual) const
-    {
-        const auto aggregate = specialization_.find_expression(actual);
-        if (name.find_first_of(".(") != std::string_view::npos || !aggregate
-            || aggregate->vhdl == nullptr
-            || aggregate->vhdl->kind != semantic::vhdl::ExpressionKind::aggregate
-            || aggregate->vhdl->associations.size() != 1U
-            || aggregate->vhdl->associations.front().choices.size() != 1U) {
-            return std::nullopt;
-        }
-        const auto choice = specialization_.find_expression(
-            aggregate->vhdl->associations.front().choices.front());
-        if (!choice || choice->vhdl == nullptr
-            || choice->vhdl->kind != semantic::vhdl::ExpressionKind::name) {
-            return std::nullopt;
-        }
-        for (std::size_t index { }; index < formals.size(); ++index) {
-            const auto formal = specialization_.find_declaration(formals[index]);
-            if (formal && formal->vhdl != nullptr
-                && equal_ignoring_ascii_case(formal->vhdl->name, choice->vhdl->text)) {
-                using Direction = semantic::vhdl::Direction;
-                const auto direction = formal->vhdl->direction;
-                if (direction != Direction::output && direction != Direction::inout) {
-                    return std::nullopt;
-                }
-                // The conversion function has one parameter of the formal's
-                // type and returns the actual's type (6.5.7.1). The typing
-                // stored its result on the folded group (Expression::
-                // referenced_name: the functions whose parameter has the
-                // formal's type, or the type mark); a type conversion or a
-                // group without one refutes nothing.
-                if (!aggregate->vhdl->referenced_name
-                    || aggregate->vhdl->referenced_name->overloads.empty()) {
-                    return index;
-                }
-                const auto actual_type = operand_type(
-                    aggregate->vhdl->associations.front().value);
-                const auto conforms = [&](const semantic::DeclarationId body) {
-                    const auto function = specialization_.find_declaration(body);
-                    if (!function || function->vhdl == nullptr
-                        || !function->vhdl->callable
-                        || !function->vhdl->callable->function
-                        || !function->vhdl->callable->return_type
-                        || function->vhdl->callable->formals.size() != 1U) {
-                        return false;
-                    }
-                    const auto parameter = specialization_.find_declaration(
-                        function->vhdl->callable->formals.front());
-                    if (!parameter || parameter->vhdl == nullptr
-                        || !parameter->vhdl->subtype || !formal->vhdl->subtype) {
-                        return true;
-                    }
-                    const auto parameter_type
-                        = subtype_operand_type(*parameter->vhdl->subtype, 0U);
-                    const auto formal_type
-                        = subtype_operand_type(*formal->vhdl->subtype, 0U);
-                    const auto result_type = subtype_operand_type(
-                        *function->vhdl->callable->return_type, 0U);
-                    const auto conflict = [&](const OperandType& left,
-                                              const OperandType& right) {
-                        return scalar_class(left.kind) && scalar_class(right.kind)
-                            && types_conflict(left, right);
-                    };
-                    // An inout formal's actual part may itself apply a
-                    // conversion function to its designator (`F1(b) =>
-                    // F2(x)`, 6.5.7.1), so the actual written has the
-                    // formal's type, not F1's result.
-                    return !conflict(parameter_type, formal_type)
-                        && (direction == Direction::inout
-                            || !conflict(result_type, actual_type));
-                };
-                if (std::ranges::none_of(
-                        aggregate->vhdl->referenced_name->overloads, conforms)) {
-                    return std::nullopt;
-                }
-                return index;
-            }
-        }
-        return std::nullopt;
-    }
-
-    bool callable_accepts(const semantic::DeclarationId body,
-        const std::vector<std::pair<std::string, semantic::ExpressionId>>& actuals) const
-    {
-        const auto declaration = specialization_.find_declaration(body);
-        if (!declaration || declaration->vhdl == nullptr
-            || !declaration->vhdl->callable) {
-            return true;
-        }
-        const auto& formals = declaration->vhdl->callable->formals;
-        std::vector<bool> associated(formals.size(), false);
-        const auto type_matches = [&](const semantic::DeclarationId formal,
-                                      const semantic::ExpressionId actual) {
-            const auto formal_declaration = specialization_.find_declaration(formal);
-            if (!formal_declaration || formal_declaration->vhdl == nullptr
-                || !formal_declaration->vhdl->subtype) {
-                return true;
-            }
-            // 4.2.2.3, 6.5.7.1: a signal formal takes a signal actual, and a
-            // variable formal takes a variable (not a signal).
-            if (const auto actual_expression = specialization_.find_expression(actual);
-                actual_expression && actual_expression->vhdl != nullptr
-                && actual_expression->vhdl->kind == semantic::vhdl::ExpressionKind::name
-                && actual_expression->vhdl->referenced_name
-                && actual_expression->vhdl->referenced_name->selected) {
-                const auto object = specialization_.find_declaration(
-                    *actual_expression->vhdl->referenced_name->selected);
-                using Form = semantic::vhdl::DeclarationForm;
-                using Class = semantic::vhdl::ObjectClass;
-                if (object && object->vhdl != nullptr) {
-                    const bool signal_object = object->vhdl->form == Form::signal
-                        || (object->vhdl->form == Form::port
-                            && object->vhdl->object_class == Class::signal);
-                    const bool variable_object = object->vhdl->form == Form::variable
-                        || (object->vhdl->form == Form::port
-                            && object->vhdl->object_class == Class::variable);
-                    const auto formal_class = formal_declaration->vhdl->object_class;
-                    if ((formal_class == Class::variable && signal_object)
-                        || (formal_class == Class::signal && variable_object)) {
-                        return false;
-                    }
-                }
-            }
-            // 9.3.3.3: an aggregate with OTHERS needs a constrained context,
-            // which an unconstrained formal does not give.
-            if (const auto aggregate = specialization_.find_expression(actual);
-                aggregate && aggregate->vhdl != nullptr
-                && aggregate->vhdl->kind == semantic::vhdl::ExpressionKind::aggregate
-                && unconstrained_array_subtype(*formal_declaration->vhdl->subtype)
-                && std::ranges::any_of(aggregate->vhdl->associations,
-                    [&](const semantic::vhdl::AggregateAssociation& association) {
-                        return choice_is_others(association);
-                    })) {
-                return false;
-            }
-            const auto previous_mark_scope = mark_scope_;
-            mark_scope_ = formal_declaration->vhdl->scope;
-            const auto expected = subtype_operand_type(*formal_declaration->vhdl->subtype, 0U);
-            mark_scope_ = previous_mark_scope;
-            const auto given = operand_type(actual);
-            return !scalar_class(expected.kind) || !scalar_class(given.kind)
-                || (!types_conflict(given, expected));
-        };
-        for (std::size_t index { }; index < actuals.size(); ++index) {
-            const auto& [name, actual] = actuals[index];
-            if (name.empty()) {
-                if (index >= formals.size() || associated[index]) {
-                    return false;
-                }
-                associated[index] = true;
-                if (!type_matches(formals[index], actual)) {
-                    return false;
-                }
-                continue;
-            }
-            const auto formal = std::ranges::find_if(formals, [&](const auto id) {
-                const auto formal_declaration = specialization_.find_declaration(id);
-                // A partial association names a subelement (`f.x => a`).
-                const auto base = std::string_view { name }.substr(
-                    0U, std::string_view { name }.find_first_of(".("));
-                return formal_declaration && formal_declaration->vhdl != nullptr
-                    && equal_ignoring_ascii_case(formal_declaration->vhdl->name, base);
-            });
-            if (formal == formals.end()) {
-                // `f(formal) => actual` converts an out or inout formal
-                // (IEEE 1076-2008 6.5.7.1).
-                const auto converted = formal_part_conversion(formals, name, actual);
-                if (!converted || associated[*converted]) {
-                    return false;
-                }
-                associated[*converted] = true;
-                continue;
-            }
-            const auto position = static_cast<std::size_t>(formal - formals.begin());
-            if (associated[position]
-                && name.find_first_of(".(") == std::string::npos) {
-                return false;
-            }
-            associated[position] = true;
-            if (name.find_first_of(".(") == std::string::npos
-                && !type_matches(*formal, actual)) {
-                return false;
-            }
-        }
-        for (std::size_t index { }; index < formals.size(); ++index) {
-            const auto formal_declaration = specialization_.find_declaration(formals[index]);
-            if (!associated[index]
-                && (!formal_declaration || formal_declaration->vhdl == nullptr
-                    || !formal_declaration->vhdl->initializer)) {
-                return false;
-            }
-        }
-        return true;
     }
 
     void validate_aggregate_actuals(
@@ -6913,45 +6474,28 @@ private:
         }
     }
 
-    // The procedure call statement form of validate_call_arity.
+    // The aggregate actuals and variable formals of a procedure call, for
+    // the procedure typing chose (12.5; Statement::resolved_procedure, gate
+    // BD2 K5). Whether some procedure accepts the actuals is typing's
+    // decision.
     void validate_procedure_call(const semantic::vhdl::Statement& statement)
     {
         if (statement.kind != semantic::vhdl::StatementKind::procedure_call
-            || statement.procedure.spelling.empty()
-            || statement.procedure.spelling.find_first_of(".'") != std::string::npos) {
-            return;
-        }
-        const semantic::CompiledDesignResolver resolver { specialization_ };
-        const auto visible = resolver.resolve_vhdl(statement.procedure, statement.scope);
-        if (visible.candidates.empty()
-            || !std::ranges::all_of(visible.candidates, [&](const auto id) {
-                   const auto declaration = specialization_.find_declaration(id);
-                   return declaration && declaration->vhdl != nullptr
-                       && declaration->vhdl->callable
-                       && !declaration->vhdl->callable->function;
-               })) {
-            return;
-        }
-        const auto candidates = resolver.resolve_vhdl_callables(
-            statement.procedure, statement.scope).candidates;
-        if (candidates.empty()) {
+            || !statement.resolved_procedure) {
             return;
         }
         // Compiler-served STD and IEEE subprograms have overloads the
         // design does not retain (STD.TEXTIO); their calls are left alone.
+        const auto declaration = specialization_.find_declaration(*statement.resolved_procedure);
         const auto& scopes = specialization_.design().semantics.scopes();
-        if (std::ranges::any_of(candidates, [&](const auto& candidate) {
-                const auto declaration = specialization_.find_declaration(candidate.body);
-                if (!declaration || declaration->vhdl == nullptr
-                    || !declaration->vhdl->scope.valid()
-                    || declaration->vhdl->scope.value() >= scopes.size()) {
-                    return true;
-                }
-                const auto unit = specialization_.design().find_unit(
-                    scopes[declaration->vhdl->scope.value()].unit);
-                return unit && unit->vhdl != nullptr
-                    && compiler_served_unit(*unit->vhdl);
-            })) {
+        if (!declaration || declaration->vhdl == nullptr
+            || !declaration->vhdl->scope.valid()
+            || declaration->vhdl->scope.value() >= scopes.size()) {
+            return;
+        }
+        if (const auto unit = specialization_.design().find_unit(
+                scopes[declaration->vhdl->scope.value()].unit);
+            unit && unit->vhdl != nullptr && compiler_served_unit(*unit->vhdl)) {
             return;
         }
         std::vector<std::pair<std::string, semantic::ExpressionId>> actuals;
@@ -6963,23 +6507,9 @@ private:
                     : std::string { },
                 association.actual);
         }
-        std::set<semantic::DeclarationId> accepted;
-        for (const auto& candidate : candidates) {
-            if (callable_accepts(candidate.body, actuals)) {
-                accepted.insert(candidate.body);
-            }
-        }
-        if (accepted.empty()) {
-            report("FSIM-ELAB-VHCALL-002",
-                "no visible procedure '" + statement.procedure.spelling
-                    + "' has formals matching this call's actuals",
-                statement.source);
-        } else if (accepted.size() == 1U) {
-            validate_aggregate_actuals(
-                *accepted.begin(), actuals);
-            if (analysis_) {
-                validate_variable_formal_actuals(statement);
-            }
+        validate_aggregate_actuals(*statement.resolved_procedure, actuals);
+        if (analysis_) {
+            validate_variable_formal_actuals(statement);
         }
     }
 
@@ -7093,48 +6623,6 @@ private:
         }
     }
 
-    // IEEE 1076-2008 12.3: a declaration is visible only after it; a call
-    // that precedes every declaration of its subprogram name is undeclared.
-    bool called_before_declaration(const semantic::vhdl::Expression& name,
-        const semantic::SourceSpanId source)
-    {
-        if (!name.referenced_name || name.text.empty() || name.marker
-            != support::ExpressionMarker::none
-            || name.text.find_first_of(".'") != std::string::npos) {
-            return false;
-        }
-        // Compile-time name analysis decided the visibility (12.3) of an
-        // analyzed name; a generic-mapped package copy (4.9) keeps its
-        // template's names, whose text positions are the template's.
-        if (name.referenced_name->analyzed) {
-            return false;
-        }
-        const semantic::CompiledDesignResolver resolver { specialization_ };
-        const auto visible = resolver.resolve_vhdl(*name.referenced_name, name.scope);
-        const auto& spans = specialization_.design().semantics.source_spans();
-        const auto after_call = [&](const semantic::DeclarationId id) {
-            const auto declaration = specialization_.find_declaration(id);
-            if (!declaration || declaration->vhdl == nullptr || !declaration->vhdl->callable
-                || !declaration->vhdl->source.valid() || !source.valid()
-                || declaration->vhdl->source.value() >= spans.size()
-                || source.value() >= spans.size()) {
-                return false;
-            }
-            const auto& declared = spans[declaration->vhdl->source.value()];
-            const auto& used = spans[source.value()];
-            return declared.file == used.file
-                && (declared.begin.line > used.begin.line
-                    || (declared.begin.line == used.begin.line
-                        && declared.begin.column > used.begin.column));
-        };
-        if (visible.candidates.empty() || !std::ranges::all_of(visible.candidates, after_call)) {
-            return false;
-        }
-        report("FSIM-ELAB-VHNAME-002",
-            "VHDL subprogram '" + name.text + "' is called before its declaration", source);
-        return true;
-    }
-
     // IEEE 1076-1993 2.1.1.1: before VHDL-2008 a formal of mode out is not
     // read, so an out access formal cannot be dereferenced (`x.f`).
     void validate_out_access_dereference(const semantic::vhdl::Expression& expression)
@@ -7149,52 +6637,42 @@ private:
         }
         const auto prefix = std::string_view { expression.text }.substr(0U, dot);
         const auto& scopes = specialization_.design().semantics.scopes();
-        if (semantic::detail::verify_lookup_shadow()) {
-            // BD2 E2 shadow (verify only): the 2ca63ec8 loop over every
-            // declaration; the declarations the body goes on to test.
-            const auto passes = [&](const semantic::vhdl::Declaration& declaration) {
-                return !(declaration.direction != semantic::vhdl::Direction::output
-                    || !declaration.subtype
-                    || (declaration.form != semantic::vhdl::DeclarationForm::variable
-                        && declaration.form != semantic::vhdl::DeclarationForm::port)
-                    || !equal_ignoring_ascii_case(declaration.name, prefix));
-            };
-            std::vector<const semantic::vhdl::Declaration*> expected;
-            for (const auto& declaration :
-                specialization_.design().vhdl_hir.declarations()) {
-                if (passes(declaration)) {
-                    expected.push_back(&declaration);
-                }
-            }
-            std::vector<const semantic::vhdl::Declaration*> actual;
-            for (const auto candidate_id :
-                specialization_.design().vhdl_declarations_named_ignoring_case(prefix)) {
-                const auto* record
-                    = specialization_.design().vhdl_hir.find_declaration(candidate_id);
-                if (record != nullptr && passes(*record)) {
-                    actual.push_back(record);
-                }
-            }
-            if (expected != actual) {
-                semantic::detail::lookup_shadow_mismatch(
-                    "vhdl_hir_type_validation.cpp:validate_out_access_dereference: declarations by name");
-            }
-        }
-        for (const auto candidate_id :
-            specialization_.design().vhdl_declarations_named_ignoring_case(prefix)) {
-            const auto* candidate_record
-                = specialization_.design().vhdl_hir.find_declaration(candidate_id);
-            if (candidate_record == nullptr) {
-                continue;
-            }
-            const auto& declaration = *candidate_record;
-            if (declaration.direction != semantic::vhdl::Direction::output
+        // BD2 E1 R1: the declarations of this name (design name index); the
+        // ones the loop goes on to test.
+        const auto passes = [&](const semantic::vhdl::Declaration& declaration) {
+            return !(declaration.direction != semantic::vhdl::Direction::output
                 || !declaration.subtype
                 || (declaration.form != semantic::vhdl::DeclarationForm::variable
                     && declaration.form != semantic::vhdl::DeclarationForm::port)
-                || !equal_ignoring_ascii_case(declaration.name, prefix)) {
-                continue;
-            }
+                || !equal_ignoring_ascii_case(declaration.name, prefix));
+        };
+        const auto candidates = semantic::checked_find(
+            "vhdl_hir_type_validation.cpp:validate_out_access_dereference: "
+            "declarations by name",
+            [&] {
+                std::vector<const semantic::vhdl::Declaration*> actual;
+                for (const auto candidate_id : specialization_.design()
+                         .vhdl_declarations_named_ignoring_case(prefix)) {
+                    const auto* record = specialization_.design()
+                                             .vhdl_hir.find_declaration(candidate_id);
+                    if (record != nullptr && passes(*record)) {
+                        actual.push_back(record);
+                    }
+                }
+                return actual;
+            },
+            [&] {
+                std::vector<const semantic::vhdl::Declaration*> expected;
+                for (const auto& declaration :
+                    specialization_.design().vhdl_hir.declarations()) {
+                    if (passes(declaration)) {
+                        expected.push_back(&declaration);
+                    }
+                }
+                return expected;
+            });
+        for (const auto* candidate_record : candidates) {
+            const auto& declaration = *candidate_record;
             const auto* definition = root_definition(*declaration.subtype);
             if (definition == nullptr || definition->form != TypeForm::access) {
                 continue;
@@ -7236,9 +6714,6 @@ private:
         }
         const auto visible = resolver.resolve_vhdl(
             *expression.referenced_name, expression.scope);
-        if (called_before_declaration(expression, expression.source)) {
-            return;
-        }
         // IEEE 1076-2008 4.2: a procedure call is a statement, never an
         // expression.
         if (!visible.candidates.empty()
@@ -7253,20 +6728,12 @@ private:
                 expression.source);
             return;
         }
-        // An indexed object, a type conversion or anything not a function
-        // leaves the call to other rules.
-        if (visible.candidates.empty()
-            || !std::ranges::all_of(visible.candidates, [&](const auto id) {
-                   const auto declaration = specialization_.find_declaration(id);
-                   return declaration && declaration->vhdl != nullptr
-                       && declaration->vhdl->callable
-                       && declaration->vhdl->callable->function;
-               })) {
-            return;
-        }
-        const auto candidates = resolver.resolve_vhdl_callables(
-            *expression.referenced_name, expression.scope).candidates;
-        if (candidates.empty()) {
+        // Whether a function accepts the actuals (FSIM-VHDL-TYPE-001), and
+        // the signal and aggregate actuals of its formals
+        // (FSIM-VHDL-ASSOC-002/003), are typing's decisions (gate BD2 K5);
+        // the aggregates of the chosen function's formals are checked here.
+        if (expression.interpretation != semantic::vhdl::Interpretation::function_call
+            || !expression.resolved_declaration) {
             return;
         }
         std::vector<std::pair<std::string, semantic::ExpressionId>> actuals;
@@ -7276,190 +6743,74 @@ private:
                     : std::string { },
                 expression.operands[index]);
         }
-        const auto accepts = [&](const semantic::DeclarationId body) {
-            if (callable_accepts(body, actuals)) {
-                return true;
-            }
-            // `f(i, j)` is an indexed name of the parameterless call `f`
-            // when every formal has a default and the result is an array of
-            // that rank (IEEE 1076-2008 8.4, 4.2.2.1).
-            const auto declaration = specialization_.find_declaration(body);
-            if (!declaration || declaration->vhdl == nullptr
-                || !declaration->vhdl->callable
-                || !declaration->vhdl->callable->return_type
-                || !expression.argument_names.empty()
-                || !std::ranges::all_of(declaration->vhdl->callable->formals,
-                    [&](const semantic::DeclarationId formal) {
-                        const auto record
-                            = specialization_.find_declaration(formal);
-                        return record && record->vhdl != nullptr
-                            && record->vhdl->initializer.has_value();
-                    })) {
-                return false;
-            }
-            const auto* definition = root_definition(
-                *declaration->vhdl->callable->return_type);
-            return definition != nullptr && definition->form == TypeForm::array
-                && definition->array_dimensions.size() == actuals.size();
-        };
-        std::set<semantic::DeclarationId> accepted;
-        for (const auto& candidate : candidates) {
-            if (accepts(candidate.body)) {
-                accepted.insert(candidate.body);
-            }
-        }
-        const auto signal_formal_mismatch = [&] {
-            // A raw overload set is ambiguous even when no candidate accepts
-            // the actuals. Only classify the signal association when there is
-            // one declaration whose formal mapping is unambiguous.
-            if (candidates.size() != 1U) {
-                return false;
-            }
-            const auto body
-                = specialization_.find_declaration(candidates.front().body);
-            if (!body || body->vhdl == nullptr || !body->vhdl->callable) {
-                return false;
-            }
-            const auto& formals = body->vhdl->callable->formals;
-            const bool native_callee
-                = semantic::vhdl_native_of(*body->vhdl) != nullptr;
-            const auto signal_name = [&](semantic::ExpressionId id) {
-                for (;;) {
-                    const auto actual = specialization_.find_expression(id);
-                    if (!actual || actual->vhdl == nullptr) {
-                        return true;
-                    }
-                    if ((actual->vhdl->kind
-                                == semantic::vhdl::ExpressionKind::index
-                            || actual->vhdl->kind
-                                == semantic::vhdl::ExpressionKind::slice)
-                        && !actual->vhdl->operands.empty()) {
-                        id = actual->vhdl->operands.front();
-                        continue;
-                    }
-                    if (actual->vhdl->kind
-                            != semantic::vhdl::ExpressionKind::name
-                        || !actual->vhdl->referenced_name) {
-                        return false;
-                    }
-                    // A selected name of a record element (`rec.clk`, 8.3)
-                    // has no stored selection before gate BD D3. A native
-                    // IEEE callee (RISING_EDGE, FALLING_EDGE, 16.7) lowers
-                    // its signal operand itself and rejects any other
-                    // object (FSIM-ELAB-045); for every other callee the
-                    // name is not known to be a signal name.
-                    if (!actual->vhdl->referenced_name->selected) {
-                        return native_callee;
-                    }
-                    auto declaration = specialization_.find_declaration(
-                        *actual->vhdl->referenced_name->selected);
-                    // An object alias of a signal denotes that signal and is
-                    // a signal name (6.6.1, 6.6.2): follow the stored alias
-                    // target; an unresolved target is not guessed (true).
-                    for (std::size_t depth { };
-                        declaration && declaration->vhdl != nullptr
-                        && declaration->vhdl->form
-                            == semantic::vhdl::DeclarationForm::alias
-                        && declaration->vhdl->alias_target
-                        && !declaration->vhdl->alias_signature;
-                        ++depth) {
-                        if (depth > 64U
-                            || !declaration->vhdl->alias_target->selected) {
-                            return true;
-                        }
-                        declaration = specialization_.find_declaration(
-                            *declaration->vhdl->alias_target->selected);
-                    }
-                    return !declaration || declaration->vhdl == nullptr
-                        || declaration->vhdl->form
-                            == semantic::vhdl::DeclarationForm::signal
-                        || declaration->vhdl->form
-                            == semantic::vhdl::DeclarationForm::port
-                        || declaration->vhdl->object_class
-                            == semantic::vhdl::ObjectClass::signal;
-                }
-                return true;
-            };
-            for (std::size_t index { };
-                index < actuals.size() && index < formals.size(); ++index) {
-                if (!actuals[index].first.empty()) {
-                    break;
-                }
-                const auto formal = specialization_.find_declaration(
-                    formals[index]);
-                if (formal && formal->vhdl != nullptr
-                    && formal->vhdl->object_class
-                        == semantic::vhdl::ObjectClass::signal
-                    && !signal_name(actuals[index].second)) {
-                    report("FSIM-ELAB-VHCALL-003",
-                        "the actual for signal formal '" + formal->vhdl->name
-                            + "' of function '" + expression.text
-                            + "' is not a signal name",
-                        expression.source);
-                    return true;
-                }
-            }
-            return false;
-        };
-        if (accepted.empty()) {
-            if (signal_formal_mismatch()) {
-                return;
-            }
-            report("FSIM-ELAB-VHCALL-001",
-                "no visible function '" + expression.text
-                    + "' has formals matching this call's actuals",
-                expression.source);
-            return;
-        }
-        if (accepted.size() == 1U) {
-            validate_aggregate_actuals(
-                *accepted.begin(), actuals);
-        }
-        // A formal of class signal is associated with a signal name (IEEE
-        // 1076-1993 2.1.1.2).
-        (void)signal_formal_mismatch();
+        validate_aggregate_actuals(*expression.resolved_declaration, actuals);
     }
 
-    // IEEE 1076-2008 4.2.1: a subprogram declared in a declarative part has
-    // a body in the same declarative part.
+    // IEEE 1076-2019 4.2.1 (1076-2008 4.2.1): a subprogram declared in a
+    // declarative part has its body in the same declarative part, a package
+    // body's included. A package declaration's subprograms have their bodies
+    // in its package body (4.8: FSIM-FE-VHDECL-004), a protected type
+    // declaration's in its protected type body (5.6.3: FSIM-FE-VHDECL-005).
+    // The body is the one compile-time analysis linked to the declaration
+    // (Declaration::completion: the body of the same region with its
+    // designator and a profile of the same types, 4.10; gate BD2 E5), or
+    // for a generic-mapped copy the copy of its template's body (4.9). An
+    // uninstantiated subprogram (a generic subprogram, 4.2.1) is completed
+    // by the generic subprogram body analysis linked to it (4.10); the
+    // subprogram specification in its own region is part of it, not a
+    // declaration of the declarative part.
     void validate_subprogram_bodies(
         const std::function<bool(semantic::ScopeId)>& selected_scope)
     {
-        // BD2 E1 R1: the unit's own declarations (selected_scope still
-        // decides); the bodies are looked up by name.
         const auto& hir = specialization_.design().vhdl_hir;
-        // A protected type's methods have their bodies in the protected type
-        // body, which may be in a package body.
         const auto& protected_methods = validation_facts().protected_methods;
-        if (semantic::detail::verify_lookup_shadow()) {
-            // BD2 E2 shadow (verify only): the 2ca63ec8 loop over every
-            // declaration; the declarations the body goes on to test.
-            const auto passes = [&](const semantic::vhdl::Declaration& declaration) {
-                return !protected_methods.contains(declaration.id.value())
-                    && !(!declaration.callable || declaration.callable->defined
-                        || !selected_scope(declaration.scope)
-                        || (declaration.form != semantic::vhdl::DeclarationForm::function
-                            && declaration.form != semantic::vhdl::DeclarationForm::procedure));
-            };
-            std::vector<const semantic::vhdl::Declaration*> expected;
-            for (const auto& declaration : hir.declarations()) {
-                if (passes(declaration)) {
-                    expected.push_back(&declaration);
-                }
+        // The regions of the package declarations that are declarative items
+        // of the unit (4.7), and the unit's own region when it is a package
+        // declaration.
+        std::unordered_set<std::uint32_t> package_regions;
+        for (const auto& declaration : unit_declarations()) {
+            if (declaration.form == semantic::vhdl::DeclarationForm::package_declaration
+                && declaration.nested_scope) {
+                package_regions.insert(declaration.nested_scope->value());
             }
-            std::vector<const semantic::vhdl::Declaration*> actual;
-            for (const auto& declaration : unit_declarations()) {
-                if (passes(declaration)) {
-                    actual.push_back(&declaration);
-                }
+        }
+        if (architecture_.kind == semantic::vhdl::UnitKind::package
+            && architecture_.primary_name.empty() && architecture_.scope.valid()) {
+            package_regions.insert(architecture_.scope.value());
+        }
+        using Form = semantic::vhdl::DeclarationForm;
+        const auto generic_subprogram = [](const semantic::vhdl::Declaration& declaration) {
+            return declaration.form == Form::generic_function_template
+                || declaration.form == Form::generic_procedure_template;
+        };
+        // The subprogram specification of a subprogram, or of an
+        // uninstantiated subprogram: the last declaration of its region.
+        const auto specification = [&](const semantic::vhdl::Declaration& declaration)
+            -> const semantic::vhdl::Declaration* {
+            if (!generic_subprogram(declaration)) {
+                return declaration.callable ? &declaration : nullptr;
             }
-            if (expected != actual) {
-                semantic::detail::lookup_shadow_mismatch(
-                    "vhdl_hir_type_validation.cpp:validate_subprogram_bodies: unit declarations");
+            const auto* const subprogram = declaration.children.empty()
+                ? nullptr
+                : hir.find_declaration(declaration.children.back());
+            return subprogram != nullptr && subprogram->callable ? subprogram : nullptr;
+        };
+        // The regions of the unit's uninstantiated subprograms.
+        std::unordered_set<std::uint32_t> template_regions;
+        for (const auto& declaration : unit_declarations()) {
+            if (generic_subprogram(declaration) && declaration.nested_scope) {
+                template_regions.insert(declaration.nested_scope->value());
             }
         }
         for (const auto& declaration : unit_declarations()) {
-            if (protected_methods.contains(declaration.id.value())) {
+            const auto* const subprogram = specification(declaration);
+            if (subprogram == nullptr || subprogram->callable->defined
+                || (declaration.form != Form::function && declaration.form != Form::procedure
+                    && !generic_subprogram(declaration))
+                || !selected_scope(declaration.scope)
+                || protected_methods.contains(declaration.id.value())
+                || package_regions.contains(declaration.scope.value())
+                || template_regions.contains(declaration.scope.value())) {
                 continue;
             }
             // A copy (4.9) of a natively implemented template subprogram:
@@ -7477,76 +6828,17 @@ private:
             // A subprogram of an interface package's formal copy (6.5.5) is
             // a declaration of the actual instance, whose copy has the body
             // (6.5.7.2); the formal copy never gets one.
-            if (declaration.callable && !declaration.callable->defined
-                && formal_copy(declaration.scope)) {
+            if (formal_copy(declaration.scope)) {
                 continue;
             }
-            if (!declaration.callable || declaration.callable->defined
-                || !selected_scope(declaration.scope)
-                || (declaration.form != semantic::vhdl::DeclarationForm::function
-                    && declaration.form != semantic::vhdl::DeclarationForm::procedure)) {
-                continue;
-            }
-            // A protected type's methods have their bodies in the protected
-            // type body, another region of the same design unit.
-            const auto& scopes = specialization_.design().semantics.scopes();
-            const auto unit_of = [&](const semantic::ScopeId scope) {
-                return scope.valid() && scope.value() < scopes.size()
-                    ? std::optional { scopes[scope.value()].unit }
-                    : std::nullopt;
-            };
-            // A body in a nested region (a block or process inside the
-            // declaring architecture) declares a different subprogram.
-            const auto nested_in_declaring_region = [&](semantic::ScopeId scope) {
-                while (scope.valid() && scope.value() < scopes.size()) {
-                    const auto parent = scopes[scope.value()].parent;
-                    if (!parent) {
-                        return false;
-                    }
-                    if (*parent == declaration.scope) {
-                        return true;
-                    }
-                    scope = *parent;
-                }
-                return false;
-            };
-            // A declaration whose completion is a subprogram body (a
-            // generic-mapped package copy, 4.9) has that body.
             const auto* const completion = declaration.completion
                 ? hir.find_declaration(*declaration.completion)
                 : nullptr;
-            const auto has_body = (completion != nullptr && completion->callable
-                                      && completion->callable->defined)
-                || std::ranges::any_of(
-                specialization_.design().vhdl_declarations_named_ignoring_case(declaration.name),
-                [&](const semantic::DeclarationId other_id) {
-                const auto& other = *hir.find_declaration(other_id);
-                return other.callable && other.callable->defined
-                    && equal_ignoring_ascii_case(other.name, declaration.name)
-                    && (other.scope == declaration.scope
-                        || (unit_of(other.scope) == unit_of(declaration.scope)
-                            && !nested_in_declaring_region(other.scope)));
-            });
-            if (semantic::detail::verify_lookup_shadow()) {
-                // BD2 E2 shadow (verify only): the 2ca63ec8 any_of over
-                // every declaration (the E3 completion clause is not part of
-                // the converted scan: both sides take it).
-                const auto old_has_body = (completion != nullptr && completion->callable
-                                              && completion->callable->defined)
-                    || std::ranges::any_of(
-                    hir.declarations(), [&](const auto& other) {
-                    return other.callable && other.callable->defined
-                        && equal_ignoring_ascii_case(other.name, declaration.name)
-                        && (other.scope == declaration.scope
-                            || (unit_of(other.scope) == unit_of(declaration.scope)
-                                && !nested_in_declaring_region(other.scope)));
-                });
-                if (old_has_body != has_body) {
-                    semantic::detail::lookup_shadow_mismatch(
-                        "vhdl_hir_type_validation.cpp:validate_subprogram_bodies: body by name");
-                }
-            }
-            if (!has_body) {
+            const auto* const body = completion != nullptr
+                    && generic_subprogram(*completion) == generic_subprogram(declaration)
+                ? specification(*completion)
+                : nullptr;
+            if (body == nullptr || !body->callable->defined) {
                 report("FSIM-ELAB-VHBODY-001",
                     "VHDL subprogram '" + declaration.name
                         + "' is declared without a body in the same declarative part",
@@ -7555,29 +6847,39 @@ private:
         }
     }
 
+    // Whether the type mark of `subtype` denotes STD.TEXTIO's TEXT (16.4):
+    // the declaration name analysis stored for it, through aliases (6.6.3),
+    // is the native TEXT of the compiler-served TEXTIO package (its stored
+    // native identity, never the mark's spelling).
+    bool textio_text_mark(const SubtypeIndication& subtype) const
+    {
+        if (!subtype.written_type_mark || !subtype.written_type_mark->selected) {
+            return false;
+        }
+        auto selected = subtype.written_type_mark->selected;
+        std::unordered_set<std::uint32_t> visited;
+        while (selected && visited.insert(selected->value()).second) {
+            const auto declaration = specialization_.find_declaration(*selected);
+            if (!declaration || declaration->vhdl == nullptr) {
+                return false;
+            }
+            if (declaration->vhdl->form != semantic::vhdl::DeclarationForm::alias) {
+                const auto* const native = semantic::vhdl_native_of(*declaration->vhdl);
+                return native != nullptr
+                    && semantic::vhdl_native_provided_type(*native)
+                    == semantic::vhdl::ProvidedType::textio_text;
+            }
+            selected = declaration->vhdl->alias_target
+                ? declaration->vhdl->alias_target->selected
+                : std::nullopt;
+        }
+        return false;
+    }
+
     // The VHDL revision of the design unit that contains a scope.
     std::string_view unit_standard(const semantic::ScopeId scope) const
     {
-        const auto result = unit_standard_indexed(scope);
-        if (semantic::detail::verify_lookup_shadow()) {
-            // BD2 E2 shadow (verify only): the 2ca63ec8 loop over the units.
-            const auto& scopes = specialization_.design().semantics.scopes();
-            std::string_view expected = architecture_.standard;
-            if (scope.valid() && scope.value() < scopes.size()) {
-                const auto unit = scopes[scope.value()].unit;
-                for (const auto& candidate : specialization_.design().vhdl_hir.units()) {
-                    if (candidate.id == unit) {
-                        expected = candidate.standard;
-                        break;
-                    }
-                }
-            }
-            if (result != expected) {
-                semantic::detail::lookup_shadow_mismatch(
-                    "vhdl_hir_type_validation.cpp:unit_standard: unit by identity");
-            }
-        }
-        return result;
+        return unit_standard_indexed(scope);
     }
 
     std::string_view unit_standard_indexed(const semantic::ScopeId scope) const
@@ -7595,531 +6897,13 @@ private:
         return architecture_.standard;
     }
 
-    // Whether the entity or component an instance names declares a type,
-    // subprogram or package generic, whose actual is not a value.
-    bool instance_has_type_generic(const semantic::vhdl::Instance& instance) const
-    {
-        const bool result = instance_has_type_generic_indexed(instance);
-        if (semantic::detail::verify_lookup_shadow()) {
-            // BD2 E2 shadow (verify only): the 2ca63ec8 loops.
-            const auto& hir = specialization_.design().vhdl_hir;
-            auto target = std::string_view { instance.target.spelling };
-            if (const auto open = target.find('('); open != std::string_view::npos) {
-                target = target.substr(0U, open);
-            }
-            const auto name = simple_name_of(target);
-            std::vector<semantic::ScopeId> scopes;
-            for (const auto& unit : hir.units()) {
-                if (unit.kind == semantic::vhdl::UnitKind::entity
-                    && equal_ignoring_ascii_case(unit.name, name)) {
-                    scopes.push_back(unit.scope);
-                }
-            }
-            for (const auto& declaration : hir.declarations()) {
-                if (declaration.form == semantic::vhdl::DeclarationForm::component
-                    && equal_ignoring_ascii_case(declaration.name, name)
-                    && declaration.nested_scope) {
-                    scopes.push_back(*declaration.nested_scope);
-                }
-            }
-            const bool expected = std::ranges::any_of(hir.declarations(),
-                [&](const semantic::vhdl::Declaration& declaration) {
-                    using Form = semantic::vhdl::DeclarationForm;
-                    return (declaration.form == Form::generic_type
-                               || declaration.form == Form::generic_package
-                               || declaration.form == Form::generic_function
-                               || declaration.form == Form::generic_procedure)
-                        && std::ranges::find(scopes, declaration.scope) != scopes.end();
-                });
-            if (result != expected) {
-                semantic::detail::lookup_shadow_mismatch(
-                    "vhdl_hir_type_validation.cpp:instance_has_type_generic: generics by scope");
-            }
-        }
-        return result;
-    }
-
-    bool instance_has_type_generic_indexed(
-        const semantic::vhdl::Instance& instance) const
-    {
-        const auto& hir = specialization_.design().vhdl_hir;
-        auto target = std::string_view { instance.target.spelling };
-        if (const auto open = target.find('('); open != std::string_view::npos) {
-            target = target.substr(0U, open);
-        }
-        const auto name = simple_name_of(target);
-        std::vector<semantic::ScopeId> scopes;
-        // BD2 E1 R1: the named entities' and components' scopes by name, then
-        // the generics declared in those scopes by scope.
-        for (const auto position : units_named(name)) {
-            const auto& unit = unit_at(position);
-            if (unit.kind == semantic::vhdl::UnitKind::entity
-                && equal_ignoring_ascii_case(unit.name, name)) {
-                scopes.push_back(unit.scope);
-            }
-        }
-        for (const auto id :
-            specialization_.design().vhdl_declarations_named_ignoring_case(name)) {
-            const auto* declaration = hir.find_declaration(id);
-            if (declaration != nullptr
-                && declaration->form == semantic::vhdl::DeclarationForm::component
-                && equal_ignoring_ascii_case(declaration->name, name)
-                && declaration->nested_scope) {
-                scopes.push_back(*declaration->nested_scope);
-            }
-        }
-        for (const auto scope : scopes) {
-            const auto members
-                = specialization_.design().vhdl_declarations_in_scope(scope);
-            if (!members) {
-                continue;
-            }
-            for (const auto id : *members) {
-                const auto* declaration = hir.find_declaration(id);
-                using Form = semantic::vhdl::DeclarationForm;
-                if (declaration != nullptr
-                    && (declaration->form == Form::generic_type
-                        || declaration->form == Form::generic_package
-                        || declaration->form == Form::generic_function
-                        || declaration->form == Form::generic_procedure)) {
-                    return true;
-                }
-            }
-        }
-        return false;
-    }
-
-    // IEEE 1076-2008 12.3: a simple name in an expression denotes a visible
-    // declaration (not a label or a design unit).
-    void validate_value_name(const semantic::ExpressionId id,
-        const bool allow_type_mark = false)
-    {
-        const auto expression = specialization_.find_expression(id);
-        if (expression && expression->vhdl != nullptr) {
-            validate_simple_name(*expression->vhdl, allow_type_mark);
-            validate_selected_element(*expression->vhdl);
-        }
-    }
-
-    // The object that the prefix `prefix_text` of a selected name `v.f`
-    // denotes, from what name analysis stored on the whole name (12.3, 8.3):
-    // the analysis stops at an object prefix, so the stored selection is that
-    // object; a selection of another designator (a package member `p.c`) is
-    // no object prefix. Returns false when the name carries no analysis
-    // result.
-    bool stored_prefix_object(
-        const std::optional<semantic::vhdl::Name>& name,
-        const semantic::ScopeId /*scope*/, const std::string_view prefix_text,
-        std::optional<semantic::DeclarationId>& object) const
-    {
-        object.reset();
-        if (!name || !name->analyzed) {
-            return false;
-        }
-        if (name->selected) {
-            const auto declaration
-                = specialization_.find_declaration(*name->selected);
-            if (declaration && declaration->vhdl != nullptr
-                && support::vhdl_symbol(declaration->vhdl->name)
-                    == support::vhdl_symbol(prefix_text)) {
-                object = name->selected;
-            }
-        }
-        return true;
-    }
-
-    // Whether name analysis stored that the prefix of the name denotes a
-    // labeled or enclosing named construct (IEEE 1076-2019 8.3, 11.3, 10.1;
-    // Name::construct, gate BD2 E1).
-    static bool construct_label_prefix(
-        const std::optional<semantic::vhdl::Name>& name) noexcept
-    {
-        return name && name->construct_parts != 0U
-            && name->construct.kind != semantic::vhdl::ConstructKind::none;
-    }
-
-    // IEEE 1076-2008 8.3: a selected name whose prefix is an object denotes
-    // an element of a record (or the object an access value designates).
-    void validate_selected_element(const semantic::vhdl::Expression& expression)
-    {
-        if (expression.kind != semantic::vhdl::ExpressionKind::name
-            || expression.text.find('\'') != std::string::npos
-            || expression.marker != support::ExpressionMarker::none) {
-            return;
-        }
-        const std::string_view text { expression.text };
-        const auto separator = text.find('.');
-        if (separator == std::string_view::npos || separator == 0U) {
-            return;
-        }
-        std::optional<semantic::DeclarationId> selected;
-        if (!stored_prefix_object(expression.referenced_name, expression.scope,
-                text.substr(0U, separator), selected)) {
-            // A process or statement label declares nothing, so analysis
-            // stores no object for it: the prefix of an expanded name
-            // `P.x` denotes that construct (8.3), not an object. Whether
-            // the name is allowed there is the construct rule's decision
-            // (FSIM-ELAB-VHNAME-014), not an element selection.
-            if (construct_label_prefix(expression.referenced_name)) {
-                return;
-            }
-            // Analysis resolved the name to an entity with no declaration
-            // (a library, a design unit such as a package instance named as
-            // a generic-map actual, a label: 8.3, 12.3): it denotes no
-            // object, so no element is selected.
-            if (expression.referenced_name
-                && expression.referenced_name->entity
-                    != semantic::vhdl::NameEntity::none) {
-                return;
-            }
-            semantic::vhdl::Name prefix;
-            prefix.spelling = std::string { text.substr(0U, separator) };
-            prefix.canonical = prefix.spelling;
-            // The name carries no stored prefix object.
-            semantic::note_vhdl_unstored_reference(
-                "Validator::validate_selected_element", prefix.spelling,
-                expression.scope);
-            selected = semantic::CompiledDesignResolver { specialization_ }
-                           .resolve_vhdl(prefix, expression.scope)
-                           .unique();
-        }
-        const auto declaration = selected
-            ? specialization_.find_declaration(*selected)
-            : std::nullopt;
-        using Form = semantic::vhdl::DeclarationForm;
-        if (!declaration || declaration->vhdl == nullptr
-            || !declaration->vhdl->subtype
-            || (declaration->vhdl->form != Form::variable
-                && declaration->vhdl->form != Form::signal
-                && declaration->vhdl->form != Form::constant
-                && declaration->vhdl->form != Form::port)) {
-            return;
-        }
-        auto subtype = specialized_subtype(*declaration->vhdl->subtype);
-        auto remaining = text.substr(separator + 1U);
-        while (!remaining.empty()) {
-            const auto next = remaining.find('.');
-            const auto member = remaining.substr(0U, next);
-            const auto* definition = root_definition(subtype);
-            if (definition == nullptr
-                || (definition->form != TypeForm::record
-                    && definition->form != TypeForm::array
-                    && definition->form != TypeForm::scalar
-                    && definition->form != TypeForm::enumeration
-                    && definition->form != TypeForm::physical)) {
-                return;
-            }
-            const auto element = definition->form == TypeForm::record
-                ? std::ranges::find_if(definition->record_elements,
-                      [&](const semantic::vhdl::RecordElement& candidate) {
-                          return equal_ignoring_ascii_case(candidate.name, member);
-                      })
-                : definition->record_elements.end();
-            if (element == definition->record_elements.end()) {
-                report("FSIM-ELAB-VHNAME-003",
-                    "'" + std::string { member }
-                        + "' is not an element of the selected VHDL object",
-                    expression.source);
-                return;
-            }
-            subtype = record_member_subtype(subtype, *element);
-            if (next == std::string_view::npos) {
-                return;
-            }
-            remaining.remove_prefix(next + 1U);
-        }
-    }
-
-    // IEEE 1076-2008 9.1: a label, an architecture name or an entity name
-    // is not a primary, so it cannot be an actual of a generic or port map.
-    void validate_label_actual(const semantic::ExpressionId id)
-    {
-        const auto expression = specialization_.find_expression(id);
-        if (!expression || expression->vhdl == nullptr
-            || expression->vhdl->kind != semantic::vhdl::ExpressionKind::name
-            || expression->vhdl->text.empty()
-            || expression->vhdl->text.find_first_of(".'@") != std::string::npos
-            || !expression->vhdl->referenced_name) {
-            return;
-        }
-        // Name analysis stored the construct the whole name denotes
-        // (Name::construct, gate BD2 E1); labels and objects share one
-        // declarative region, so a stored construct is the visible meaning.
-        const auto& name = *expression->vhdl->referenced_name;
-        if (name.construct_parts != 1U) {
-            return;
-        }
-        using Kind = semantic::vhdl::ConstructKind;
-        switch (name.construct.kind) {
-        case Kind::entity:
-        case Kind::architecture:
-        case Kind::process:
-        case Kind::block:
-        case Kind::generate:
-        case Kind::loop:
-        case Kind::statement:
-        case Kind::instance:
-            break;
-        default:
-            return;
-        }
-        report("FSIM-ELAB-VHNAME-015",
-            "VHDL label or design unit name '" + expression->vhdl->text
-                + "' is not a value and cannot be an actual",
-            expression->vhdl->source);
-    }
-
-    // IEEE 1076-2008 12.2: a loop parameter is visible only within its loop
-    // statement; it is retained as a constant without a value.
-    bool loop_parameter_outside_loop(const semantic::DeclarationId id,
-        const semantic::vhdl::Expression& expression) const
-    {
-        const bool result = loop_parameter_outside_loop_indexed(id, expression);
-        if (semantic::detail::verify_lookup_shadow()) {
-            // BD2 E2 shadow (verify only): the 2ca63ec8 loop over every
-            // statement.
-            const auto declaration = specialization_.find_declaration(id);
-            bool expected { };
-            if (declaration && declaration->vhdl != nullptr
-                && declaration->vhdl->form == semantic::vhdl::DeclarationForm::constant
-                && !declaration->vhdl->initializer
-                && declaration->vhdl->source.valid()
-                && expression.source.valid()) {
-                for (const auto& statement :
-                    specialization_.design().vhdl_hir.statements()) {
-                    if (statement.kind == semantic::vhdl::StatementKind::loop
-                        && equal_ignoring_ascii_case(statement.loop_variable, declaration->vhdl->name)
-                        && statement.source.valid()
-                        && source_is_within(declaration->vhdl->source, statement.source)) {
-                        expected = !source_is_within(expression.source, statement.source);
-                        break;
-                    }
-                }
-            }
-            if (result != expected) {
-                semantic::detail::lookup_shadow_mismatch(
-                    "vhdl_hir_type_validation.cpp:loop_parameter_outside_loop: loop by parameter name");
-            }
-        }
-        return result;
-    }
-
-    bool loop_parameter_outside_loop_indexed(const semantic::DeclarationId id,
-        const semantic::vhdl::Expression& expression) const
-    {
-        const auto declaration = specialization_.find_declaration(id);
-        if (!declaration || declaration->vhdl == nullptr
-            || declaration->vhdl->form != semantic::vhdl::DeclarationForm::constant
-            || declaration->vhdl->initializer || !declaration->vhdl->source.valid()
-            || !expression.source.valid()) {
-            return false;
-        }
-        // BD2 E1 R1: a loop parameter is declared inside its loop, so the
-        // loop is a statement of the unit holding the parameter. That
-        // unit's loops come from a map by parameter name, built once per
-        // unit and validator.
-        const auto& all_scopes = specialization_.design().semantics.scopes();
-        if (!declaration->vhdl->scope.valid()
-            || declaration->vhdl->scope.value() >= all_scopes.size()) {
-            return false;
-        }
-        const auto holder = all_scopes[declaration->vhdl->scope.value()].unit;
-        auto& loops_by_variable = loops_by_variable_[holder.value()];
-        if (!loops_by_variable) {
-            auto& map = loops_by_variable.emplace();
-            const auto& all = specialization_.design().vhdl_hir.statements();
-            const auto* items = specialization_.design().vhdl_unit_items(holder);
-            for (const auto position : items->statements) {
-                const auto& stored = all[position];
-                if (stored.kind == semantic::vhdl::StatementKind::loop) {
-                    std::string lowered { stored.loop_variable };
-                    lowercase_ascii(lowered);
-                    map[std::move(lowered)].push_back(position);
-                }
-            }
-        }
-        std::string wanted { declaration->vhdl->name };
-        lowercase_ascii(wanted);
-        const auto loops = loops_by_variable->find(wanted);
-        if (loops == loops_by_variable->end()) {
-            return false;
-        }
-        for (const auto position : loops->second) {
-            const auto& statement
-                = specialization_.design().vhdl_hir.statements()[position];
-            if (statement.kind == semantic::vhdl::StatementKind::loop
-                && equal_ignoring_ascii_case(statement.loop_variable, declaration->vhdl->name)
-                && statement.source.valid()
-                && source_is_within(declaration->vhdl->source, statement.source)) {
-                return !source_is_within(expression.source, statement.source);
-            }
-        }
-        return false;
-    }
-
-    void validate_simple_name(const semantic::vhdl::Expression& expression,
-        const bool allow_type_mark = false)
-    {
-        if (expression.kind != semantic::vhdl::ExpressionKind::name
-            || !expression.referenced_name || expression.text.empty()
-            || expression.marker != support::ExpressionMarker::none
-            || expression.text.find_first_of(".'") != std::string::npos) {
-            return;
-        }
-        const auto& reference = *expression.referenced_name;
-        if (reference.selected) {
-            // A type, subtype or component name is not a value (IEEE
-            // 1076-2008 9.1: a primary is not a type mark alone).
-            const auto declaration = specialization_.find_declaration(*reference.selected);
-            using Form = semantic::vhdl::DeclarationForm;
-            if (declaration && declaration->vhdl != nullptr
-                && (((declaration->vhdl->form == Form::type
-                         || declaration->vhdl->form == Form::subtype)
-                        && !allow_type_mark)
-                    || declaration->vhdl->form == Form::component
-                    || (declaration->vhdl->form == Form::package_instance
-                        && !allow_type_mark)
-                    || declaration->vhdl->form == Form::generated)) {
-                report("FSIM-ELAB-VHNAME-004",
-                    "VHDL name '" + expression.text
-                        + "' denotes a type, subtype or design unit, not a value",
-                    expression.source);
-            }
-            if (loop_parameter_outside_loop(*reference.selected, expression)) {
-                report("FSIM-ELAB-VHNAME-002",
-                    "VHDL loop parameter '" + expression.text
-                        + "' is not visible outside its loop",
-                    expression.source);
-            }
-            return;
-        }
-        if (!reference.overloads.empty()) {
-            return;
-        }
-        // Literals of STD.STANDARD types the compiler provides natively.
-        constexpr std::array predefined_literals {
-            std::string_view { "now" },
-            std::string_view { "true" }, std::string_view { "false" },
-        };
-        const bool standard_enumeration_literal = std::ranges::any_of(
-            support::vhdl_standard_enumerations(), [&](const auto& type) {
-                return support::vhdl_standard_enumeration_position(
-                    type, expression.text).has_value();
-            });
-        const semantic::CompiledDesignResolver resolver { specialization_ };
-        if (standard_enumeration_literal
-            || std::ranges::any_of(predefined_literals, [&](const auto literal) {
-                return equal_ignoring_ascii_case(expression.text, literal);
-            })
-            || builtin_operand_class(
-                   provided_type(expression))
-                != OperandClass::unknown
-            || vhdl_character_control_literal(expression.text)) {
-            return;
-        }
-        // Every declaration of the name is a loop parameter whose loop does
-        // not enclose this use (a generate parameter is not retained as a
-        // declaration).
-        if (!generate_iterator(expression.text)) {
-            bool loop_parameters_only { };
-            if (semantic::detail::verify_lookup_shadow()) {
-                // BD2 E2 shadow (verify only): the 2ca63ec8 loop over every
-                // declaration; the declarations of this name, in order.
-                std::vector<const semantic::vhdl::Declaration*> expected;
-                for (const auto& declaration :
-                    specialization_.design().vhdl_hir.declarations()) {
-                    if (equal_ignoring_ascii_case(declaration.name, expression.text)) {
-                        expected.push_back(&declaration);
-                    }
-                }
-                std::vector<const semantic::vhdl::Declaration*> actual;
-                for (const auto candidate_id :
-                    specialization_.design().vhdl_declarations_named_ignoring_case(expression.text)) {
-                    const auto* record
-                        = specialization_.design().vhdl_hir.find_declaration(candidate_id);
-                    if (record != nullptr
-                        && equal_ignoring_ascii_case(record->name, expression.text)) {
-                        actual.push_back(record);
-                    }
-                }
-                if (expected != actual) {
-                    semantic::detail::lookup_shadow_mismatch(
-                        "vhdl_hir_type_validation.cpp:validate_simple_name: declarations by name");
-                }
-            }
-            // BD2 E1 R1: the declarations of this name, by the design's name
-            // index (table order).
-            for (const auto candidate_id :
-                specialization_.design().vhdl_declarations_named_ignoring_case(expression.text)) {
-                const auto* candidate_record
-                    = specialization_.design().vhdl_hir.find_declaration(candidate_id);
-                if (candidate_record == nullptr
-                    || !equal_ignoring_ascii_case(candidate_record->name, expression.text)) {
-                    continue;
-                }
-                const auto& declaration = *candidate_record;
-                if (!loop_parameter_outside_loop(declaration.id, expression)) {
-                    loop_parameters_only = false;
-                    break;
-                }
-                loop_parameters_only = true;
-            }
-            if (loop_parameters_only
-                && resolver.resolve_vhdl(reference, expression.scope).candidates.empty()) {
-                report("FSIM-ELAB-VHNAME-002",
-                    "VHDL loop parameter '" + expression.text
-                        + "' is not visible outside its loop",
-                    expression.source);
-                return;
-            }
-        }
-        // A literal of a STD.STANDARD enumeration type has no declaration
-        // to select; the typing pass stored the type it denotes (IEEE
-        // 1076-2019 16.3, 9.3.2), which covers the literals the 2019
-        // edition adds (READ_WRITE_MODE, STATE_OPEN, STATE_CLOSED).
-        if (expression.type.kind == semantic::vhdl::TypeIdentity::Kind::standard) {
-            using S = support::StandardDeclaration;
-            switch (expression.type.standard) {
-            case S::boolean: case S::bit: case S::character:
-            case S::severity_level: case S::file_open_kind:
-            case S::file_open_status: case S::file_open_state:
-            case S::file_origin_kind: case S::range_direction:
-                return;
-            default:
-                break;
-            }
-        }
-        // A name typing interpreted (12.5) denotes the visible meaning it
-        // chose (a unit name, 5.2.4.1; an enumeration literal, 5.2.2.1; a
-        // declaration made visible by selection or a context clause): no
-        // design-wide table of spellings decides it (gate BD2 K3).
-        if (expression.interpretation != semantic::vhdl::Interpretation::none
-            || name_exempt(expression.text)) {
-            return;
-        }
-        // A member of a compiler-provided standard package (a STANDARD row,
-        // a served member) has no HIR declaration: analysis resolved the
-        // name and stored what it denotes (gate BD2 K3), never looked up by
-        // its spelling.
-        if (reference.standard != support::StandardDeclaration::none
-            || reference.entity != semantic::vhdl::NameEntity::none
-            || !resolver.resolve_vhdl(reference, expression.scope).candidates.empty()
-            || !resolver.resolve_vhdl_callables(reference, expression.scope)
-                    .candidates.empty()) {
-            return;
-        }
-        report("FSIM-ELAB-VHNAME-002",
-            "VHDL name '" + expression.text + "' does not denote a visible declaration",
-            expression.source);
-    }
-
-    // IEEE 1076-2008 10.5.2.1, 10.6.2.1: the value assigned to a scalar
-    // target has the target's type.
+    // IEEE 1076-2008 10.5.2.1, 10.6.2.1: the value assigned to a target has
+    // the target's type, which typing decides (FSIM-VHDL-TYPE-001); an
+    // aggregate target's associations are checked here.
     void validate_assignment_type(const semantic::ExpressionId target_id,
         const semantic::ExpressionId value_id, const semantic::SourceSpanId source)
     {
-        // An indexed or sliced target may be a slice by a subtype name
-        // (`v(2)(idx)`); only whole objects and record elements are checked.
+        (void)source;
         const auto target_expression = specialization_.find_expression(target_id);
         if (!target_expression || target_expression->vhdl == nullptr) {
             return;
@@ -8143,54 +6927,6 @@ private:
                     "an independently determined array or record type",
                     value->vhdl->source);
             }
-            return;
-        }
-        if (target_expression->vhdl->kind
-            != semantic::vhdl::ExpressionKind::name) {
-            return;
-        }
-        const auto target = operand_type(target_id);
-        const auto value = operand_type(value_id);
-        if (!scalar_class(target.kind) && target.kind != OperandClass::array
-            && target.kind != OperandClass::record) {
-            return;
-        }
-        // A scalar value (a parenthesized one, as `(25)`, is not an
-        // aggregate) is not of a composite type.
-        if (!scalar_class(target.kind) && scalar_class(value.kind)) {
-            const auto expression = specialization_.find_expression(value_id);
-            report("FSIM-ELAB-VHASSIGN-001",
-                "a scalar value is assigned to a VHDL target of a composite type",
-                expression && expression->vhdl != nullptr
-                    ? expression->vhdl->source
-                    : source);
-            return;
-        }
-        // An allocator or `null` is an access value (9.3.7).
-        if (!scalar_class(target.kind)) {
-            if (value.kind == OperandClass::access || value.kind == OperandClass::null) {
-                const auto expression = specialization_.find_expression(value_id);
-                report("FSIM-ELAB-VHASSIGN-001",
-                    "an access value is assigned to a VHDL target that is not of an "
-                    "access type",
-                    expression && expression->vhdl != nullptr
-                        ? expression->vhdl->source
-                        : source);
-            }
-            return;
-        }
-        if (value.kind == OperandClass::unknown) {
-            return;
-        }
-        const auto mismatch = types_conflict(target, value);
-        if (mismatch) {
-            const auto expression = specialization_.find_expression(value_id);
-            report("FSIM-ELAB-VHASSIGN-001",
-                "the value assigned to a VHDL scalar target does not have the "
-                "target's type",
-                expression && expression->vhdl != nullptr
-                    ? expression->vhdl->source
-                    : source);
         }
     }
 
@@ -8489,7 +7225,8 @@ private:
                         const auto operand = operand_type(
                             found->vhdl->operands.front());
                         if (operand.kind == OperandClass::enumeration
-                            && (operand.root == "boolean" || operand.root == "bit")) {
+                            && (operand.provided == semantic::CompiledVhdlProvidedType::boolean
+                                || operand.provided == semantic::CompiledVhdlProvidedType::bit)) {
                             actual = operand;
                         }
                     }
@@ -8503,7 +7240,8 @@ private:
                 && (found->vhdl->text == "=" || found->vhdl->text == "/="
                     || found->vhdl->text == "<" || found->vhdl->text == "<="
                     || found->vhdl->text == ">" || found->vhdl->text == ">=")) {
-                actual = { OperandClass::enumeration, "boolean" };
+                actual = builtin_operand_type(OperandClass::enumeration,
+                    semantic::CompiledVhdlProvidedType::boolean);
             }
             return !scalar_class(expected.kind)
                 || actual.kind == OperandClass::unknown
@@ -8816,15 +7554,16 @@ private:
                 prefix_id = target->vhdl->operands.front();
                 continue;
             }
+            // A selected name (8.3) is checked by the object analysis stored
+            // for it: the whole name's (an expanded name) or its prefix's (an
+            // element of a record object, `r.f`: Name::selected_parts).
             if (target->vhdl->kind != semantic::vhdl::ExpressionKind::name
                 || !target->vhdl->referenced_name
-                || target->vhdl->text.find('.') != std::string::npos) {
+                || (target->vhdl->text.find('.') != std::string::npos
+                    && !target->vhdl->referenced_name->selected)) {
                 return;
             }
             if (!target->vhdl->referenced_name->selected) {
-                if (name_check_ && prefix_id != target_id) {
-                    validate_simple_name(*target->vhdl);
-                }
                 // A generate parameter is a constant (11.8); a unit name
                 // (typing stored it as a physical literal, 5.2.4.1) is not
                 // an object.
@@ -8851,10 +7590,26 @@ private:
                 || found.form == Form::generate_parameter // a constant (11.8)
                 || found.form == Form::function || found.form == Form::procedure
                 || (found.form == Form::port && found.object_class != Class::variable);
+            // An element selected through an access value (8.3: `p.f`, an
+            // implicit dereference) is part of the designated object, a
+            // variable whatever the access object's class or mode.
+            if (target->vhdl->referenced_name->selected_parts != 0U && found.subtype) {
+                const auto* const root = root_definition(*found.subtype);
+                if (root != nullptr && root->form == TypeForm::access) {
+                    return;
+                }
+            }
             if (not_variable) {
                 report("FSIM-ELAB-VHASSIGN-003",
                     "the target of a VHDL variable assignment must be a variable, not '"
                         + found.name + "'",
+                    source);
+            } else if (found.form == Form::port && found.object_class == Class::variable
+                && found.direction == semantic::vhdl::Direction::input) {
+                // 6.5.2: a variable parameter of mode in is not updated.
+                report("FSIM-ELAB-VHASSIGN-003",
+                    "the target of a VHDL variable assignment cannot be '" + found.name
+                        + "', an interface variable of mode in",
                     source);
             }
             return;
@@ -8920,7 +7675,7 @@ private:
                 const auto low = std::min(*left, *right);
                 const auto high = std::max(*left, *right);
                 if (!specialization_.design().vhdl_wide_integer()
-                    && type.root == "integer"
+                    && type.provided == semantic::CompiledVhdlProvidedType::integer
                     && (low < std::numeric_limits<std::int32_t>::min()
                         || high > std::numeric_limits<std::int32_t>::max())) {
                     report("FSIM-ELAB-VHRANGE-002",
@@ -8965,13 +7720,108 @@ private:
         }
     }
 
+    // IEEE 1076-2019 10.9: each simple expression given as a choice, and
+    // each bound of a discrete range given as one, of a case statement (an
+    // ordinary or a matching one, and the case statement a selected signal
+    // or variable assignment is equivalent to, 10.5.4) is locally static,
+    // by the 9.4.2 of the unit's edition (locally_static). A discrete
+    // subtype indication or a range attribute name as a choice is not
+    // decided here. Reports FSIM-ELAB-VHDLCASE-001 and is false when the
+    // choice is not locally static.
+    bool locally_static_choice(const semantic::ExpressionId choice)
+    {
+        const auto found = specialization_.find_expression(choice);
+        if (!found || found->vhdl == nullptr) {
+            return true;
+        }
+        const auto& expression = *found->vhdl;
+        if (expression.interpretation == semantic::vhdl::Interpretation::type_mark
+            || (expression.predefined_attribute
+                && (*expression.predefined_attribute
+                        == semantic::vhdl::PredefinedAttribute::range
+                    || *expression.predefined_attribute
+                        == semantic::vhdl::PredefinedAttribute::reverse_range))) {
+            return true;
+        }
+        const bool range = expression.operands.size() == 2U
+            && ((expression.kind == semantic::vhdl::ExpressionKind::binary
+                    && expression.range_direction
+                        != semantic::vhdl::WrittenRangeDirection::none)
+                || (expression.kind == semantic::vhdl::ExpressionKind::call
+                    && support::vhdl_case_range(expression.marker)));
+        const bool is_static = range
+            ? locally_static(expression.operands.front())
+                && locally_static(expression.operands.back())
+            : locally_static(choice);
+        if (!is_static) {
+            report("FSIM-ELAB-VHDLCASE-001",
+                "a VHDL case choice is not a locally static expression "
+                "(IEEE 1076-2019 10.9, 9.4.2)",
+                expression.source);
+        }
+        return is_static;
+    }
+
+    // IEEE 1076-2019 11.8: the expression of a case generate statement and
+    // each simple expression and bound of a discrete range given as one of
+    // its choices are globally static (9.4.3), as is the condition of an if
+    // generate statement. Reports FSIM-ELAB-GEN-016.
+    void validate_generate_staticness(
+        const std::vector<semantic::vhdl::GenerateRegion>& regions)
+    {
+        const auto check = [&](const semantic::ExpressionId id, const char* what) {
+            if (globally_static(id)) {
+                return;
+            }
+            const auto found = specialization_.find_expression(id);
+            report("FSIM-ELAB-GEN-016",
+                std::string { "the " } + what
+                    + " is not a globally static expression (IEEE 1076-2019 11.8, 9.4.3)",
+                found && found->vhdl != nullptr ? found->vhdl->source
+                                                : semantic::SourceSpanId { });
+        };
+        for (const auto& region : regions) {
+            if (region.kind == semantic::vhdl::GenerateKind::selection) {
+                if (region.condition) {
+                    check(*region.condition, "expression of a VHDL case generate statement");
+                }
+                for (const auto& alternative : region.alternatives) {
+                    if (alternative.is_default) {
+                        continue;
+                    }
+                    for (const auto& choice : alternative.choices) {
+                        check(choice.left, "choice of a VHDL case generate alternative");
+                        if (choice.right) {
+                            check(*choice.right,
+                                "choice of a VHDL case generate alternative");
+                        }
+                    }
+                }
+            } else if (region.kind == semantic::vhdl::GenerateKind::conditional
+                && region.condition) {
+                check(*region.condition, "condition of a VHDL if generate statement");
+            }
+            support::with_stack([&] { validate_generate_staticness(region.nested); });
+        }
+    }
+
     // IEEE 1076-2008 10.9: a case expression is discrete or a
     // one-dimensional character array; each choice has its type, lies in
     // its (locally static) subtype, and an array choice has its length.
     void validate_case(const semantic::vhdl::Statement& statement)
     {
         if (statement.kind != semantic::vhdl::StatementKind::selection
-            || !statement.condition || statement.matching_case) {
+            || !statement.condition) {
+            return;
+        }
+        if (statement.matching_case) {
+            for (const auto& alternative : statement.alternatives) {
+                for (const auto choice : alternative.choices) {
+                    if (!alternative.is_default && !locally_static_choice(choice)) {
+                        return;
+                    }
+                }
+            }
             return;
         }
         const auto selector_type = operand_type(*statement.condition);
@@ -8983,7 +7833,8 @@ private:
             && selector->vhdl->text == "&" && selector->vhdl->operands.size() == 2U
             && std::ranges::all_of(selector->vhdl->operands, [&](const semantic::ExpressionId id) {
                    const auto type = operand_type(id);
-                   return type.kind == OperandClass::enumeration && type.root == "boolean";
+                   return type.kind == OperandClass::enumeration
+                       && type.provided == semantic::CompiledVhdlProvidedType::boolean;
                })) {
             report("FSIM-ELAB-VHDLCASE-007",
                 "a VHDL case expression must be of a discrete type or a one-dimensional "
@@ -9117,6 +7968,9 @@ private:
                         found->vhdl->source);
                     return false;
                 }
+            }
+            if (!locally_static_choice(choice)) {
+                return false;
             }
             const auto type = operand_type(choice);
             if (type.kind != OperandClass::unknown && selector_type.kind != OperandClass::unknown
@@ -9351,6 +8205,53 @@ private:
                 }
             }
         }
+        // 6.6.2 c) 2), 14.4.2.6 (1076-1993 4.3.3.1, 12.3.1.5): an alias of
+        // a whole array object whose subtype indication defines index
+        // ranges views the object with them, and has a matching element
+        // for each element of the object: each such index range has the
+        // length of the object's. Checked here when both are static; an
+        // object whose range only the elaboration of a call gives (an
+        // unconstrained formal) is checked when the alias is elaborated
+        // (Lowerer::lower_hir_vhdl_alias_element_check).
+        if (!alias.initializer) {
+            const auto lengths = [&](const SubtypeIndication& written,
+                                     const semantic::ScopeId scope) {
+                std::vector<std::optional<std::int64_t>> result;
+                const auto effective = specialized_subtype(written, scope);
+                for (const auto& constraint : effective.constraints) {
+                    if (constraint.kind != semantic::vhdl::RangeKind::array_index) {
+                        continue;
+                    }
+                    const auto left = constraint.left ? constraint.left
+                        : constraint.left_expression
+                        ? evaluate_integral(*constraint.left_expression)
+                        : std::nullopt;
+                    const auto right = constraint.right ? constraint.right
+                        : constraint.right_expression
+                        ? evaluate_integral(*constraint.right_expression)
+                        : std::nullopt;
+                    result.push_back(left && right && !constraint.direction_from_bounds
+                            ? std::optional { std::max<std::int64_t>(0,
+                                  (constraint.descending ? *left - *right : *right - *left) + 1) }
+                            : std::nullopt);
+                }
+                return result;
+            };
+            const auto viewed = lengths(*alias.subtype, alias.scope);
+            const auto object = lengths(*target->vhdl->subtype, target->vhdl->scope);
+            if (viewed.size() == object.size()) {
+                for (std::size_t dimension { }; dimension < viewed.size(); ++dimension) {
+                    if (viewed[dimension] && object[dimension]
+                        && *viewed[dimension] != *object[dimension]) {
+                        report("FSIM-ELAB-VHALIAS-003",
+                            "VHDL alias '" + alias.name
+                                + "' does not have one element for each element of the named object",
+                            alias.source);
+                        return;
+                    }
+                }
+            }
+        }
         // An element or slice target has the type of that name.
         const auto expected = alias.initializer
             ? operand_type(*alias.initializer)
@@ -9477,15 +8378,6 @@ private:
         }
         const auto [left, right, descending] = *bounds;
         validate_slice_prefix(target->vhdl->operands.front(), source);
-        // A slice is an array: a scalar value cannot be assigned to it.
-        {
-            const auto value_kind = operand_type(value_id).kind;
-            if (scalar_class(value_kind)) {
-                report("FSIM-ELAB-VHASSIGN-001",
-                    "a scalar value cannot be assigned to a VHDL slice", source);
-                return;
-            }
-        }
         if (const auto context = slice_assignment_context(target_id)) {
             validate_aggregate(value_id, *context);
         }
@@ -9554,55 +8446,6 @@ private:
                 scope = *scopes[scope.value()].parent;
             }
         }
-        if (semantic::detail::verify_lookup_shadow()) {
-            // BD2 E2 shadow (verify only): the 2ca63ec8 loops over every
-            // declaration.
-            std::unordered_set<std::uint32_t> enclosing;
-            for (auto scope = statement.scope; scope.valid() && scope.value() < scopes.size();) {
-                enclosing.insert(scope.value());
-                if (!scopes[scope.value()].parent) {
-                    break;
-                }
-                scope = *scopes[scope.value()].parent;
-            }
-            const semantic::vhdl::Declaration* old_function = nullptr;
-            for (const auto& declaration : specialization_.design().vhdl_hir.declarations()) {
-                if (declaration.callable && declaration.callable->function
-                    && declaration.callable->return_type && declaration.nested_scope
-                    && declaration.nested_scope == statement.scope) {
-                    old_function = &declaration;
-                    break;
-                }
-            }
-            if (old_function == nullptr) {
-                // The nearest enclosing function body.
-                std::size_t best = std::numeric_limits<std::size_t>::max();
-                for (const auto& declaration : specialization_.design().vhdl_hir.declarations()) {
-                    if (!declaration.callable || !declaration.callable->function
-                        || !declaration.callable->return_type || !declaration.nested_scope
-                        || !enclosing.contains(declaration.nested_scope->value())) {
-                        continue;
-                    }
-                    std::size_t depth { };
-                    for (auto scope = statement.scope; scope.valid() && scope.value() < scopes.size()
-                         && scope != *declaration.nested_scope;
-                         ++depth) {
-                        if (!scopes[scope.value()].parent) {
-                            break;
-                        }
-                        scope = *scopes[scope.value()].parent;
-                    }
-                    if (depth < best) {
-                        best = depth;
-                        old_function = &declaration;
-                    }
-                }
-            }
-            if (old_function != function) {
-                semantic::detail::lookup_shadow_mismatch(
-                    "vhdl_hir_type_validation.cpp:validate_return_value: enclosing function");
-            }
-        }
         if (function == nullptr) {
             return;
         }
@@ -9667,7 +8510,7 @@ private:
         const auto provided = provided_type(index_name, scope);
         if (provided == Provided::character || provided == Provided::boolean
             || provided == Provided::bit) {
-            return { OperandClass::enumeration, builtin_root(provided) };
+            return builtin_operand_type(OperandClass::enumeration, provided);
         }
         return { };
     }
@@ -9819,7 +8662,8 @@ private:
             // (NUMERIC_STD).
             if (known_class(operand.kind) && !numeric_class(operand.kind)
                 && !(operand.kind == OperandClass::array
-                    && !operand.root.starts_with('#') && operand.root != "string")) {
+                    && !operand.root.starts_with('#')
+                    && operand.provided != semantic::CompiledVhdlProvidedType::string)) {
                 reject();
             }
             return;
@@ -9847,7 +8691,8 @@ private:
             };
             const auto standard_vector = [](const OperandType& operand) {
                 return operand.kind == OperandClass::array
-                    && (operand.root == "string" || operand.root == "bit_vector");
+                    && (operand.provided == semantic::CompiledVhdlProvidedType::string
+                        || operand.provided == semantic::CompiledVhdlProvidedType::bit_vector);
             };
             if ((library_array(left) || library_array(right))
                 && !(standard_vector(left) && standard_vector(right))) {
@@ -9922,8 +8767,8 @@ private:
             || architecture_.standard == "2002";
         const auto no_arithmetic = [&](const OperandType& operand) {
             return operand.kind == OperandClass::array
-                && (operand.root == "string"
-                    || (pre_2008 && operand.root == "bit_vector"));
+                && (operand.provided == semantic::CompiledVhdlProvidedType::string
+                    || (pre_2008 && operand.provided == semantic::CompiledVhdlProvidedType::bit_vector));
         };
         const auto literal = [](const OperandType& operand) {
             return operand.kind == OperandClass::array && operand.literal;
@@ -9968,7 +8813,7 @@ private:
         if (power) {
             if (left.kind == OperandClass::physical
                 || right.kind != OperandClass::integer
-                || (!right.root.empty() && right.root != "integer")) {
+                || (!right.root.empty() && right.provided != semantic::CompiledVhdlProvidedType::integer)) {
                 reject();
             }
             return;
@@ -10516,14 +9361,21 @@ private:
             return std::ranges::any_of(standard_arrays,
                 [&](const auto& entry) { return entry.first == name; });
         };
-        const auto standard_revision_available = [&](const std::string_view name) {
-            return (name != "boolean_vector" && name != "integer_vector"
-                    && name != "real_vector" && name != "time_vector")
-                || unit_standard(scope) >= std::string_view { "2008" };
-        };
         const auto standard_qualified_name = [&](const std::string_view name) {
             return std::ranges::find_if(standard_arrays,
                 [&](const auto& entry) { return entry.first == name; })->second;
+        };
+        // BOOLEAN_VECTOR, INTEGER_VECTOR, REAL_VECTOR and TIME_VECTOR are
+        // declared in STANDARD from VHDL-2008 on (16.3), by the provided
+        // type the table entry is.
+        const auto standard_revision_available = [&](const std::string_view name) {
+            using Provided = semantic::CompiledVhdlProvidedType;
+            const auto type = standard_qualified_name(name);
+            return (type != Provided::boolean_vector
+                       && type != Provided::integer_vector
+                       && type != Provided::real_vector
+                       && type != Provided::time_vector)
+                || unit_standard(scope) >= std::string_view { "2008" };
         };
         if (target) {
             // A retained array declaration is authoritative, including a
@@ -10583,6 +9435,45 @@ private:
                 }
                 return std::nullopt;
             }
+        }
+        // A mark analysis decided denotes the STANDARD declaration it
+        // stored (12.3, 16.3): a predefined array, or no array at all.
+        if (subtype.written_type_mark && subtype.written_type_mark->analyzed
+            && subtype.written_type_mark->standard
+                != support::StandardDeclaration::none) {
+            using Provided = semantic::CompiledVhdlProvidedType;
+            std::optional<Provided> provided;
+            switch (subtype.written_type_mark->standard) {
+            case support::StandardDeclaration::string:
+                provided = Provided::string;
+                break;
+            case support::StandardDeclaration::bit_vector:
+                provided = Provided::bit_vector;
+                break;
+            case support::StandardDeclaration::boolean_vector:
+                provided = Provided::boolean_vector;
+                break;
+            case support::StandardDeclaration::integer_vector:
+                provided = Provided::integer_vector;
+                break;
+            case support::StandardDeclaration::real_vector:
+                provided = Provided::real_vector;
+                break;
+            case support::StandardDeclaration::time_vector:
+                provided = Provided::time_vector;
+                break;
+            default:
+                break;
+            }
+            if (!provided
+                || ((*provided == Provided::boolean_vector
+                        || *provided == Provided::integer_vector
+                        || *provided == Provided::real_vector
+                        || *provided == Provided::time_vector)
+                    && unit_standard(scope) < std::string_view { "2008" })) {
+                return std::nullopt;
+            }
+            return provided;
         }
         auto spelling = std::string_view { subtype.type_mark.spelling };
         const bool compiler_owned = subtype.type_mark.builtin_declaration;
@@ -10846,8 +9737,8 @@ private:
                     >= specialization_.design().semantics.scopes().size()) {
                 return false;
             }
-            return specialization_.design().vhdl_scope_in_package(
-                       declaration->vhdl->scope, "std", "standard")
+            return specialization_.design().vhdl_scope_in_standard_package(
+                       declaration->vhdl->scope)
                 && equal_ignoring_ascii_case(
                     declaration->vhdl->name, predefined->name)
                 && members_allowed();
@@ -10919,13 +9810,29 @@ private:
             semantic::vhdl::set_standard_mark(result, *row);
             return result;
         }
-        // BD2 V4: only an array with no retained declaration (a bundle that
-        // omits the IEEE package) reaches this; an analyzed unit's native
-        // arrays are declarations and take array_element_subtype.
-        result.type_mark.spelling = element == Provided::std_logic
-            ? "ieee.std_logic_1164.std_logic"
-            : "ieee.std_logic_1164.std_ulogic";
+        // An array the compiler identifies without its declaration (a
+        // predefined vector identity, BuiltinTypeIdentity) has the element
+        // type of IEEE.STD_LOGIC_1164 (16.7): the native declaration the
+        // design holds, by identity (gate BD2 E2), never a spelled mark.
+        // A design without the package keeps the provided type alone, which
+        // decides the element's profile (builtin_profile).
         result.provided_type = element;
+        const auto native_name = element == Provided::std_logic
+            ? semantic::VhdlNativeName::std_logic
+            : semantic::VhdlNativeName::std_ulogic;
+        for (const auto id : semantic::vhdl_native_declarations(
+                 specialization_.design(),
+                 semantic::VhdlNativePackage::ieee_std_logic_1164,
+                 native_name)) {
+            const auto declaration = specialization_.find_declaration(id);
+            if (declaration && declaration->vhdl != nullptr
+                && declaration->vhdl->declared_type) {
+                result.type_mark.target = *declaration->vhdl->declared_type;
+                result.type_mark.spelling = declaration->vhdl->name;
+                semantic::vhdl::set_declared_mark(result, *declaration->vhdl);
+                break;
+            }
+        }
         return result;
     }
 
@@ -12707,6 +11614,33 @@ private:
             if (!selected) {
                 return false;
             }
+            // An alias of a whole object whose subtype indication is absent
+            // or unconstrained is viewed with the object's index ranges
+            // (IEEE 1076-2008 6.6.2 c) 1), 2), d)); an element or slice
+            // target (the alias's initializer) has its own.
+            for (std::size_t depth { }; depth < 64U; ++depth) {
+                const auto alias = specialization_.find_declaration(*selected);
+                if (!alias || alias->vhdl == nullptr
+                    || alias->vhdl->form != semantic::vhdl::DeclarationForm::alias
+                    || alias->vhdl->alias_signature || alias->vhdl->initializer
+                    || alias->vhdl->declared_type || !alias->vhdl->alias_target
+                    || !alias->vhdl->alias_target->selected
+                    || alias->vhdl->alias_target->selected_parts != 0U) {
+                    break;
+                }
+                if (alias->vhdl->subtype) {
+                    const auto viewed = profile(
+                        *alias->vhdl->subtype, alias->vhdl->scope);
+                    if (viewed.kind != ProfileKind::array
+                        || std::ranges::any_of(viewed.dimensions,
+                            [](const ArrayDimensionProfile& dimension) {
+                                return dimension.constrained;
+                            })) {
+                        break;
+                    }
+                }
+                selected = alias->vhdl->alias_target->selected;
+            }
             const auto selected_id = *selected;
             // A formal's unconstrained bounds come from each actual; this
             // applies to both the formal itself and a selected element.
@@ -13326,8 +12260,11 @@ private:
 
     // A static index of an object of a constrained STRING subtype must lie
     // in its index range (IEEE 1076-2008 8.4).
-    void validate_string_index(const semantic::ExpressionId id)
+    void validate_string_index(const semantic::ExpressionId id, const bool evaluated)
     {
+        if (!evaluated) {
+            return;
+        }
         const auto expression = specialization_.find_expression(id);
         if (!expression || expression->vhdl == nullptr) {
             return;
@@ -13365,8 +12302,16 @@ private:
             return;
         }
         const auto& subtype = *declaration->vhdl->subtype;
-        if (!equal_ignoring_ascii_case(
-                simple_name_of(subtype.type_mark.spelling), "string")
+        // STD.STANDARD's STRING (16.3), by the row analysis stored for the
+        // type mark (12.3) or the builtin identity the resolution pass
+        // stamped on the indication, never by the mark's spelling.
+        const bool standard_string
+            = (subtype.written_type_mark && subtype.written_type_mark->analyzed
+                  && subtype.written_type_mark->standard
+                      == support::StandardDeclaration::string)
+            || subtype.builtin_type
+                == semantic::vhdl::BuiltinTypeIdentity::std_standard_string;
+        if (!standard_string
             || subtype.constraints.size() != 1U
             || subtype.constraints.front().kind
                 != semantic::vhdl::RangeKind::array_index) {
@@ -13393,11 +12338,16 @@ private:
         }
     }
 
-    void validate_selection(const semantic::ExpressionId id)
+    // `evaluated`: whether the selection is evaluated before the run
+    // (evaluated_before_run); an index or slice bound outside the index
+    // range, or a slice of the other direction, is reported only then
+    // (8.4, 8.5). The rules of the selection's form (the number of indices,
+    // the index types) hold wherever it is written.
+    void validate_selection(const semantic::ExpressionId id, const bool evaluated)
     {
         const auto selected = array_selection(id);
         if (!selected) {
-            validate_string_index(id);
+            validate_string_index(id, evaluated);
             return;
         }
         const auto selected_profile = profile(
@@ -13566,8 +12516,9 @@ private:
                                     < *dimension.minimum
                                 || std::max(*left, *right)
                                     > *dimension.maximum);
-                        if (outside
-                            || descending != dimension.descending) {
+                        if (evaluated
+                            && (outside
+                                || descending != dimension.descending)) {
                             report(
                                 "FSIM-ELAB-VHARRAYSEL-004",
                                 "VHDL array range has incompatible "
@@ -13629,10 +12580,11 @@ private:
                         || (dimension.maximum
                             && (std::max(*left, *right)
                                 > *dimension.maximum)));
-                if (outside
-                    || (dimension.constrained
-                        && dimension.direction_known
-                        && dimension.descending != descending)) {
+                if (evaluated
+                    && (outside
+                        || (dimension.constrained
+                            && dimension.direction_known
+                            && dimension.descending != descending))) {
                     report(
                         "FSIM-ELAB-VHARRAYSEL-004",
                         "VHDL array slice has incompatible direction, "
@@ -13682,7 +12634,7 @@ private:
                 value = static_cast<std::int64_t>(
                     static_cast<unsigned char>(literal->vhdl->text[1]));
             }
-            if (value
+            if (evaluated && value
                 && ((dimension.null_known && dimension.null)
                     || (dimension.minimum
                         && *value < *dimension.minimum)
@@ -13853,16 +12805,373 @@ private:
         }
     }
 
+    // IEEE 1076-2008 8.4, 8.5, 9.2.7: an index value outside the index
+    // range, a slice outside its prefix's index range or of the other
+    // direction, and a division by zero are errors of the EVALUATION of the
+    // name or operation. They are reported before the run (owner decision
+    // 11-26, option B) only for an expression of this set:
+    // (a) what elaboration evaluates: the initial values and the subtype
+    //     indications of the objects of an elaborated declarative part
+    //     (14.4.1, 14.4.2.5 b; a process declarative part, 14.5.5 a), the
+    //     constraints of its type and subtype declarations (14.4.2.3), the
+    //     values of its attribute specifications (14.4.2.x), the actuals of
+    //     generic and port maps (14.3, 14.4.2.7) and the parameters, ranges
+    //     and conditions of generate statements (14.5.3); not a subprogram
+    //     body (14.4.2.2: its declarative part is elaborated at each call,
+    //     14.6) or a protected type body (elaborated with each object);
+    // (b) an access certain to execute: a process statement part (a
+    //     concurrent statement's equivalent process included, 11.4-11.6)
+    //     runs until it suspends when the simulation is initialized
+    //     (14.7.5.2), so a statement before its first wait, if, case or
+    //     loop statement (or procedure call, which can wait), and the
+    //     condition or selector of the first such statement, are
+    //     evaluated then.
+    // Within both, an expression is followed through its operands and
+    // associations, except the right operand of a short-circuit operator
+    // (9.2.2) and the alternatives of a conditional expression, which are
+    // evaluated only on some values. Anything else is left to the run-time
+    // checks of the operation when (and if) it is evaluated. One walk per
+    // validator (unit, package or package copy), keyed by ExpressionId.
+    [[nodiscard]] bool evaluated_before_run(const semantic::ExpressionId id) const
+    {
+        if (!evaluated_expressions_) {
+            collect_evaluated_expressions();
+        }
+        return evaluated_expressions_->contains(id.value());
+    }
+
+    void collect_evaluated_expressions() const
+    {
+        auto& evaluated = evaluated_expressions_.emplace();
+        const auto& design = specialization_.design();
+        const auto& scopes = design.semantics.scopes();
+        // The regions elaborated only when an object of a protected type is
+        // (5.6.3) or a sequential block statement executes (2019 10.15);
+        // subprogram regions are found by callable_of_scope.
+        std::unordered_set<std::uint32_t> deferred_regions;
+        for (const auto& type : unit_types()) {
+            if (type.form != TypeForm::protected_body) {
+                continue;
+            }
+            const auto body = specialization_.find_declaration(type.declaration);
+            if (body && body->vhdl != nullptr && body->vhdl->nested_scope) {
+                deferred_regions.insert(body->vhdl->nested_scope->value());
+            }
+        }
+        for (const auto& statement : unit_statements()) {
+            if (statement.kind == semantic::vhdl::StatementKind::block
+                && statement.nested_scope) {
+                deferred_regions.insert(statement.nested_scope->value());
+            }
+        }
+        // Whether a scope lies in such a region or a subprogram, memoized
+        // for each scope of the walked chain.
+        std::unordered_map<std::uint32_t, bool> deferred_scopes;
+        std::vector<std::uint32_t> chain;
+        const auto deferred = [&](semantic::ScopeId scope) {
+            chain.clear();
+            bool result = false;
+            while (scope.valid() && scope.value() < scopes.size()) {
+                if (const auto known = deferred_scopes.find(scope.value());
+                    known != deferred_scopes.end()) {
+                    result = known->second;
+                    break;
+                }
+                chain.push_back(scope.value());
+                if (deferred_regions.contains(scope.value())
+                    || design.callable_of_scope(scope)) {
+                    result = true;
+                    break;
+                }
+                const auto& parent = scopes[scope.value()].parent;
+                if (!parent) {
+                    break;
+                }
+                scope = *parent;
+            }
+            for (const auto at : chain) {
+                deferred_scopes.emplace(at, result);
+            }
+            return result;
+        };
+        std::vector<semantic::ExpressionId> pending;
+        const auto add = [&](const std::optional<semantic::ExpressionId> id) {
+            if (id && id->valid()) {
+                pending.push_back(*id);
+            }
+        };
+        const auto drain = [&] {
+            using Kind = semantic::vhdl::ExpressionKind;
+            using Operator = support::VhdlOperator;
+            while (!pending.empty()) {
+                const auto id = pending.back();
+                pending.pop_back();
+                if (!evaluated.insert(id.value()).second) {
+                    continue;
+                }
+                const auto expression = specialization_.find_expression(id);
+                if (!expression || expression->vhdl == nullptr) {
+                    continue;
+                }
+                const auto& value = *expression->vhdl;
+                // A conditional expression (2019 9.3.x) or conditional
+                // variable assignment value (10.6.3; the parser's `?:`
+                // node: condition, then the alternatives): only the first
+                // condition is certainly evaluated.
+                if (value.kind == Kind::conditional) {
+                    continue;
+                }
+                if (value.kind == Kind::call && value.text == "?:") {
+                    if (!value.operands.empty()) {
+                        add(value.operands.front());
+                    }
+                    continue;
+                }
+                // 9.2.2: the predefined AND, OR, NAND and NOR of BIT and
+                // BOOLEAN evaluate the right operand only when the left one
+                // does not decide the result (a node of unknown type is
+                // treated so too).
+                const bool short_circuit = value.kind == Kind::binary
+                    && value.operands.size() == 2U
+                    && (value.operator_symbol == Operator::and_
+                        || value.operator_symbol == Operator::or_
+                        || value.operator_symbol == Operator::nand
+                        || value.operator_symbol == Operator::nor)
+                    && !value.resolved_declaration
+                    && (value.type.kind == semantic::vhdl::TypeIdentity::Kind::none
+                        || (value.type.kind
+                                == semantic::vhdl::TypeIdentity::Kind::standard
+                            && (value.type.standard == support::StandardDeclaration::boolean
+                                || value.type.standard == support::StandardDeclaration::bit)));
+                const auto operands = short_circuit ? std::size_t { 1U }
+                                                    : value.operands.size();
+                for (std::size_t operand { }; operand < operands; ++operand) {
+                    add(value.operands[operand]);
+                }
+                for (const auto& association : value.associations) {
+                    for (const auto choice : association.choices) {
+                        add(choice);
+                    }
+                    add(association.value);
+                }
+            }
+        };
+        const auto add_range = [&](const RangeConstraint& range) {
+            add(range.left_expression);
+            add(range.right_expression);
+        };
+        const auto add_subtype = [&](const SubtypeIndication& subtype) {
+            for (const auto& range : subtype.constraints) {
+                add_range(range);
+            }
+            for (const auto& element : subtype.element_constraints) {
+                for (const auto& range : element.constraints) {
+                    add_range(range);
+                }
+            }
+            add(subtype.predefined_attribute_dimension);
+        };
+        const auto add_associations
+            = [&](const std::vector<semantic::vhdl::Association>& associations) {
+                  for (const auto& association : associations) {
+                      add(association.expression);
+                      if (association.type) {
+                          add_subtype(*association.type);
+                      }
+                  }
+              };
+        // (a) The declarations of the elaborated declarative parts.
+        using Form = semantic::vhdl::DeclarationForm;
+        for (const auto& declaration : unit_declarations()) {
+            if (!selected_scope(declaration.scope) || deferred(declaration.scope)) {
+                continue;
+            }
+            switch (declaration.form) {
+            case Form::constant:
+            case Form::variable:
+            case Form::signal:
+            case Form::file:
+            case Form::generic_constant:
+            case Form::port:
+            case Form::alias:
+            case Form::type:
+            case Form::subtype:
+            case Form::attribute_specification:
+            case Form::package_instance:
+                break;
+            default:
+                continue;
+            }
+            add(declaration.initializer);
+            add(declaration.file_open_kind);
+            if (declaration.subtype) {
+                add_subtype(*declaration.subtype);
+            }
+            if (declaration.attribute) {
+                add(declaration.attribute->value);
+            }
+            if (declaration.package) {
+                add_associations(declaration.package->generic_map);
+            }
+            if (declaration.declared_type) {
+                if (const auto* const type = type_definition(*declaration.declared_type)) {
+                    add_subtype(type->base);
+                    if (type->scalar_range) {
+                        add_range(*type->scalar_range);
+                    }
+                    for (const auto& dimension : type->array_dimensions) {
+                        if (dimension.constraint) {
+                            add_range(*dimension.constraint);
+                        }
+                    }
+                    if (type->element_subtype) {
+                        add_subtype(*type->element_subtype);
+                    }
+                    if (type->designated_subtype) {
+                        add_subtype(*type->designated_subtype);
+                    }
+                    for (const auto& element : type->record_elements) {
+                        add_subtype(element.subtype);
+                    }
+                }
+            }
+            drain();
+        }
+        for (const auto& instance : unit_instances()) {
+            if (selected_scope(instance.scope) && !deferred(instance.scope)) {
+                add_associations(instance.generic_map);
+                add_associations(instance.port_map);
+                drain();
+            }
+        }
+        // (b) What a process statement part certainly evaluates before it
+        // first suspends.
+        const auto certain = [&](const std::span<const semantic::StatementId> statements) {
+            using Kind = semantic::vhdl::StatementKind;
+            for (const auto id : statements) {
+                const auto found = specialization_.find_statement(id);
+                if (!found || found->vhdl == nullptr) {
+                    break;
+                }
+                const auto& statement = *found->vhdl;
+                bool next = true;
+                switch (statement.kind) {
+                case Kind::signal_assignment:
+                case Kind::variable_assignment:
+                case Kind::force:
+                case Kind::release:
+                    // A guarded assignment's equivalent process tests GUARD
+                    // first (11.6).
+                    if (statement.guarded_assignment) {
+                        next = false;
+                        break;
+                    }
+                    add(statement.target);
+                    add(statement.value);
+                    for (const auto& element : statement.waveform) {
+                        if (!element.disconnect) {
+                            add(element.value);
+                        }
+                        if (element.delay) {
+                            add(element.delay->primary.expression);
+                        }
+                    }
+                    break;
+                case Kind::assertion:
+                    // The report and severity expressions are evaluated
+                    // only when the condition is FALSE (10.3).
+                    add(statement.condition);
+                    break;
+                case Kind::report:
+                    add(statement.report);
+                    add(statement.severity);
+                    break;
+                case Kind::null_statement:
+                    break;
+                case Kind::conditional:
+                case Kind::selection:
+                    add(statement.condition);
+                    next = false;
+                    break;
+                case Kind::loop:
+                    add(statement.loop_initial);
+                    add(statement.loop_limit);
+                    next = false;
+                    break;
+                case Kind::procedure_call:
+                    for (const auto& argument : statement.procedure_arguments) {
+                        add(argument.actual);
+                    }
+                    next = false;
+                    break;
+                default:
+                    next = false;
+                    break;
+                }
+                drain();
+                if (!next) {
+                    break;
+                }
+            }
+        };
+        for (const auto& process : unit_processes()) {
+            if (!selected_scope(process.scope) || deferred(process.scope)) {
+                continue;
+            }
+            for (const auto& sensitivity : process.sensitivities) {
+                add(sensitivity.expression);
+            }
+            drain();
+            certain(process.statements);
+        }
+        // The concurrent statements (each its own equivalent process) and
+        // the generate and block statements of the units.
+        const auto concurrent = [&](const std::vector<semantic::StatementId>& statements) {
+            for (const auto id : statements) {
+                certain(std::span { &id, 1U });
+            }
+        };
+        const auto generates = [&](const auto& self,
+                                   const std::vector<semantic::vhdl::GenerateRegion>& regions)
+            -> void {
+            for (const auto& region : regions) {
+                if (selected_scope(region.scope) && !deferred(region.scope)) {
+                    add(region.initial);
+                    add(region.condition);
+                    add(region.iteration);
+                    for (const auto& alternative : region.alternatives) {
+                        for (const auto& choice : alternative.choices) {
+                            add(choice.left);
+                            add(choice.right);
+                        }
+                    }
+                    add_associations(region.generic_map);
+                    add_associations(region.port_map);
+                    drain();
+                    concurrent(region.concurrent_statements);
+                }
+                self(self, region.nested);
+            }
+        };
+        for (const auto* const unit : { &entity_, &architecture_ }) {
+            concurrent(unit->concurrent_statements);
+            generates(generates, unit->generates);
+            if (entity_.id == architecture_.id) {
+                break;
+            }
+        }
+    }
+
     void validate_operations()
     {
         const auto selected_scope = [&](const semantic::ScopeId scope) {
-            const auto& scopes
-                = specialization_.design().semantics.scopes();
-            return scope.valid() && scope.value() < scopes.size()
-                && (scopes[scope.value()].unit == entity_.id
-                    || scopes[scope.value()].unit == architecture_.id);
+            return this->selected_scope(scope);
         };
-        validate_subprogram_bodies(selected_scope);
+        // run_package_copies: the completion of a copy's subprograms is
+        // decided on the template (4.10, 4.9).
+        if (!copies_) {
+            validate_subprogram_bodies(selected_scope);
+        }
         for (const auto& stored : unit_declarations()) {
             using Form = semantic::vhdl::DeclarationForm;
             // IEEE 1076-2008 6.6.2: an object alias's subtype has the type of
@@ -13876,31 +13185,10 @@ private:
                     || stored.form == Form::signal || stored.form == Form::generic_constant
                     || (stored.form == Form::port
                         && stored.object_class == semantic::vhdl::ObjectClass::signal))) {
+                // 6.4.2: the initial value's type is typing's decision
+                // (FSIM-VHDL-TYPE-001); its aggregate associations are
+                // checked here.
                 validate_aggregate(*stored.initializer, *stored.subtype);
-                // 6.4.2: an initial value has the object's type.
-                const auto expected = subtype_operand_type(*stored.subtype, 0U);
-                const auto given = operand_type(*stored.initializer);
-                if (scalar_class(expected.kind) && scalar_class(given.kind)
-                    && types_conflict(given, expected)) {
-                    report("FSIM-ELAB-VHASSIGN-001",
-                        "the initial value of VHDL object '" + stored.name
-                            + "' does not have its type",
-                        stored.source);
-                }
-                // An access object's initializer is an access value (or the
-                // universal null access value). A qualified designated
-                // record value such as CELL'(...) is not an allocator and
-                // cannot initialize LINK; requiring the access type here
-                // prevents silently accepting the missing `new`.
-                if (expected.kind == OperandClass::access
-                    && given.kind != OperandClass::access
-                    && given.kind != OperandClass::null
-                    && given.kind != OperandClass::unknown) {
-                    report("FSIM-ELAB-VHASSIGN-001",
-                        "the initial value of VHDL access object '"
-                            + stored.name + "' is not an access value",
-                        stored.source);
-                }
             }
             // 6.7: an attribute is not of an access or file type.
             if (stored.form == Form::attribute_declaration && stored.attribute
@@ -13938,46 +13226,47 @@ private:
             const auto* root = root_definition(*stored.subtype);
             validate_declaration_ranges(stored);
             // 6.5.2: an interface constant or signal is not of a file type.
+            // VHDL-1987 has no interface file declaration: a subprogram
+            // parameter of a file type is a variable parameter (IEEE
+            // 1076-1987 4.3.3, 2.1.1).
+            const bool file_parameter_1987
+                = stored.object_class == semantic::vhdl::ObjectClass::variable
+                && unit_standard(stored.scope) == "1987";
             if ((stored.form == Form::generic_constant
                     || (stored.form == Form::port
-                        && stored.object_class != semantic::vhdl::ObjectClass::file))
+                        && stored.object_class != semantic::vhdl::ObjectClass::file
+                        && !file_parameter_1987))
                 && ((root != nullptr && root->form == TypeForm::file)
                     // STD.TEXTIO's TEXT has no HIR type definition.
                     || (root == nullptr && !stored.subtype->type_mark.target.valid()
-                        && equal_ignoring_ascii_case(simple_name_of(stored.subtype->type_mark.spelling),
-                            "text")))) {
+                        && textio_text_mark(*stored.subtype)))) {
                 report("FSIM-ELAB-VHFILE-016",
                     "VHDL interface object '" + stored.name
                         + "' cannot be of a file type",
                     stored.source);
             }
         }
-        // IEEE 1076-2008 5.2.1: the bounds of a range constraint are
-        // expressions, so a type, label or design-unit name is not a bound.
-        if (name_check_) {
-            for (const auto& type : unit_types()) {
-                const auto declaration = specialization_.find_declaration(type.declaration);
-                if (!declaration || declaration->vhdl == nullptr
-                    || !selected_scope(declaration->vhdl->scope) || !type.scalar_range) {
-                    continue;
-                }
-                for (const auto bound : { type.scalar_range->left_expression,
-                         type.scalar_range->right_expression }) {
-                    if (bound) {
-                        validate_value_name(*bound);
-                    }
-                }
-            }
-        }
         // IEEE 1076-2008 6.4.2.1, 6.5.2: only variables are of access types.
         for (const auto& stored : unit_declarations()) {
             using Form = semantic::vhdl::DeclarationForm;
             // Subprogram formals are kept as ports of their object class;
-            // a variable-class formal may be of an access type.
+            // a variable-class formal may be of an access type, an interface
+            // constant (a formal of mode in with no class, 4.2.2.1) may not
+            // (6.5.2, every edition: 1987 4.3.3, 1993 4.3.2). An interface
+            // constant has mode in (6.5.2): a formal of mode inout or out
+            // with no class is a variable (4.2.2.1). The formals of the
+            // predefined "=" and "/=" of an access type are declared by no
+            // declaration.
+            const bool interface_constant = stored.form == Form::port
+                && stored.object_class == semantic::vhdl::ObjectClass::constant
+                && stored.direction != semantic::vhdl::Direction::output
+                && stored.direction != semantic::vhdl::Direction::inout
+                && stored.direction != semantic::vhdl::Direction::buffer;
             if (!stored.subtype || !selected_scope(stored.scope)
                 || (stored.form != Form::signal && stored.form != Form::constant
                     && !(stored.form == Form::port
                         && stored.object_class == semantic::vhdl::ObjectClass::signal)
+                    && !interface_constant
                     && stored.form != Form::generic_constant)) {
                 continue;
             }
@@ -13986,29 +13275,6 @@ private:
                 report("FSIM-ELAB-VHACCESS-030",
                     "only a VHDL variable can be of an access type",
                     stored.source);
-            }
-        }
-        if (name_check_) {
-            using Form = semantic::vhdl::DeclarationForm;
-            for (const auto& stored : unit_declarations()) {
-                // Interface defaults are checked only when used.
-                if (stored.initializer && selected_scope(stored.scope)
-                    && (stored.form == Form::signal || stored.form == Form::variable
-                        || stored.form == Form::constant)) {
-                    validate_value_name(*stored.initializer);
-                }
-                // The bounds of an object's index constraint are values.
-                if (stored.subtype && selected_scope(stored.scope)
-                    && (stored.form == Form::signal || stored.form == Form::variable
-                        || stored.form == Form::constant)) {
-                    for (const auto& range : stored.subtype->constraints) {
-                        for (const auto bound : { range.left_expression, range.right_expression }) {
-                            if (bound) {
-                                validate_value_name(*bound);
-                            }
-                        }
-                    }
-                }
             }
         }
         // Types declared in processes and subprograms are not object types of
@@ -14023,11 +13289,18 @@ private:
                 validate_type_bounds(*type->vhdl);
             }
         }
-        struct InactiveGenerateBranch {
-            semantic::ScopeId body_scope;
-            semantic::ScopeId active_else_scope;
-        };
-        std::vector<InactiveGenerateBranch> inactive_generate_branches;
+        // The generate branches that are not elaborated (14.5.3), indexed
+        // by scope: a scope is inactive when the count of inactive branch
+        // bodies on its ancestor chain (itself included) exceeds the count
+        // of the retained else arms of those branches on it. Each scope's
+        // count is the sum of its own entries and its parent's, memoized
+        // once the branches are all collected: O(1) per scope after one
+        // walk of its chain, never a scan of the branches.
+        std::unordered_map<std::uint32_t, std::int64_t> inactive_branch_bodies;
+        std::unordered_map<std::uint32_t, std::int64_t> inactive_branch_else_arms;
+        std::unordered_map<std::uint32_t, std::int64_t> inactive_branch_counts;
+        std::vector<std::uint32_t> inactive_branch_chain;
+        bool inactive_branches_collected = false;
         std::unordered_set<std::uint32_t> generate_condition_expressions;
         // A generate condition can share its branch scope, but remains active
         // because it decides whether that branch exists.
@@ -14070,15 +13343,56 @@ private:
             }
             return false;
         };
+        const auto inactive_branch_count = [&](const semantic::ScopeId scope) {
+            const auto& scopes
+                = specialization_.design().semantics.scopes();
+            const auto own = [&](const std::uint32_t at) {
+                std::int64_t count { };
+                if (const auto body = inactive_branch_bodies.find(at);
+                    body != inactive_branch_bodies.end()) {
+                    count += body->second;
+                }
+                if (const auto arm = inactive_branch_else_arms.find(at);
+                    arm != inactive_branch_else_arms.end()) {
+                    count -= arm->second;
+                }
+                return count;
+            };
+            // The chain from `scope` up to the first scope whose count is
+            // known (memoized), or to the root.
+            std::int64_t count { };
+            inactive_branch_chain.clear();
+            auto current = scope;
+            std::size_t remaining = scopes.size();
+            while (current.valid() && current.value() < scopes.size()
+                && remaining > 0U) {
+                --remaining;
+                if (inactive_branches_collected) {
+                    if (const auto known
+                        = inactive_branch_counts.find(current.value());
+                        known != inactive_branch_counts.end()) {
+                        count = known->second;
+                        break;
+                    }
+                }
+                inactive_branch_chain.push_back(current.value());
+                const auto& parent = scopes[current.value()].parent;
+                if (!parent) {
+                    break;
+                }
+                current = *parent;
+            }
+            for (auto at = inactive_branch_chain.rbegin();
+                at != inactive_branch_chain.rend(); ++at) {
+                count += own(*at);
+                if (inactive_branches_collected) {
+                    inactive_branch_counts.emplace(*at, count);
+                }
+            }
+            return count;
+        };
         const auto inactive_generate_scope = [&](const semantic::ScopeId scope) {
-            return std::ranges::any_of(
-                inactive_generate_branches,
-                [&](const InactiveGenerateBranch& branch) {
-                    return is_within_scope(scope, branch.body_scope)
-                        && (!branch.active_else_scope.valid()
-                            || !is_within_scope(
-                                scope, branch.active_else_scope));
-                });
+            return inactive_branch_count(scope) > 0;
         };
         const auto collect_inactive_generate_branches =
             [&](const auto& self,
@@ -14104,9 +13418,20 @@ private:
                         }
                         if (region.scope.valid()) {
                             // The retained else arm is represented as a nested
-                            // scope under the then arm in VHDL HIR.
-                            inactive_generate_branches.push_back(
-                                { region.scope, else_scope });
+                            // scope under the then arm in VHDL HIR: a scope
+                            // within it is not within this inactive branch.
+                            // An else arm enclosing the body leaves no scope
+                            // of the branch inactive; one outside it changes
+                            // nothing.
+                            const bool else_encloses_body = else_scope.valid()
+                                && is_within_scope(region.scope, else_scope);
+                            if (!else_encloses_body) {
+                                ++inactive_branch_bodies[region.scope.value()];
+                                if (else_scope.valid()
+                                    && is_within_scope(else_scope, region.scope)) {
+                                    ++inactive_branch_else_arms[else_scope.value()];
+                                }
+                            }
                         }
                     }
                 }
@@ -14115,6 +13440,27 @@ private:
         };
         collect_inactive_generate_branches(
             collect_inactive_generate_branches, architecture_.generates);
+        inactive_branches_collected = true;
+        // The objects of the blocks, generate statements, processes and
+        // subprograms of the unit (validate_unit_objects checks those the
+        // entity and architecture declare themselves); a generate branch
+        // that is not elaborated elaborates none of its declarations
+        // (14.5.3).
+        {
+            std::unordered_set<std::uint32_t> unit_objects;
+            for (const auto id : entity_.declarations) {
+                unit_objects.insert(id.value());
+            }
+            for (const auto id : architecture_.declarations) {
+                unit_objects.insert(id.value());
+            }
+            validate_object_constraints(
+                [&](const semantic::vhdl::Declaration& declaration) {
+                    return selected_scope(declaration.scope)
+                        && !unit_objects.contains(declaration.id.value())
+                        && !inactive_generate_scope(declaration.scope);
+                });
+        }
         // Both sequential loops and iterative generate regions have discrete
         // parameter ranges. Share the existing bound/type checks so their
         // rules cannot drift apart.
@@ -14233,28 +13579,8 @@ private:
                 && statement.value) {
                 validate_return_value(statement);
             }
-            // IEEE 1076-2008 10.2, 10.5.2.1: a timeout and a waveform delay are
-            // of type TIME.
-            const auto validate_delay = [&](const semantic::vhdl::Delay& delay) {
-                for (const auto* value : { &delay.primary }) {
-                    if (!value->expression) {
-                        continue;
-                    }
-                    const auto type = operand_type(*value->expression);
-                    if (type.kind == OperandClass::unknown) {
-                        continue;
-                    }
-                    if (type.kind != OperandClass::physical
-                        || (!type.root.empty() && type.root != "time")) {
-                        report("FSIM-ELAB-VHTIME-004",
-                            "a VHDL delay or timeout must be of type TIME",
-                            value->source);
-                    }
-                }
-            };
-            if (statement.delay) {
-                validate_delay(*statement.delay);
-            }
+            // IEEE 1076-2008 10.2, 10.5.2.1: a timeout and a waveform delay
+            // are of type TIME, which typing decides (FSIM-VHDL-TYPE-001).
             // 10.5.2.1: the static delays of a waveform's elements increase.
             {
                 std::optional<long double> previous;
@@ -14287,11 +13613,6 @@ private:
                     previous = time;
                 }
             }
-            for (const auto& element : statement.waveform) {
-                if (element.delay) {
-                    validate_delay(*element.delay);
-                }
-            }
             // IEEE 1076-1993 1.1.1.2: a port of mode out is not read before
             // VHDL-2008 (attributes are checked separately).
             if (before_2008()) {
@@ -14319,38 +13640,11 @@ private:
                     }
                 }
             }
-            if (name_check_) {
-                if (statement.value) {
-                    validate_value_name(*statement.value);
-                }
-                if (statement.condition) {
-                    validate_value_name(*statement.condition);
-                }
-                for (const auto& element : statement.waveform) {
-                    if (!element.disconnect && element.value.valid()) {
-                        validate_value_name(element.value);
-                    }
-                    if (element.delay && element.delay->primary.expression) {
-                        validate_value_name(*element.delay->primary.expression);
-                    }
-                }
-                // Case and selected-assignment choices are values or
-                // discrete ranges, which a subtype name denotes (IEEE
-                // 1076-2008 9.3.3.1, 10.9).
-                for (const auto& alternative : statement.alternatives) {
-                    for (const auto choice : alternative.choices) {
-                        validate_value_name(choice, true);
-                    }
-                }
-            }
             if (statement.kind
                     == semantic::vhdl::StatementKind::variable_assignment
                 && statement.target && statement.value) {
                 validate_assignment_type(
                     *statement.target, *statement.value, statement.source);
-                if (name_check_) {
-                    validate_value_name(*statement.target);
-                }
                 validate_variable_target(*statement.target, statement.source);
                 validate_slice_assignment(*statement.target, *statement.value,
                     statement.source);
@@ -14590,9 +13884,6 @@ private:
                             *statement.target, element.value, statement.source);
                     }
                 }
-                if (name_check_) {
-                    validate_value_name(*statement.target);
-                }
             }
             if (statement.kind == semantic::vhdl::StatementKind::loop) {
                 validate_range_bounds(
@@ -14816,52 +14107,6 @@ private:
                 prefix_id = prefix->vhdl->operands.front();
             }
         }
-        if (semantic::detail::verify_lookup_shadow()) {
-            // BD2 E2 shadow (verify only): the 2ca63ec8 loop over every
-            // expression of the design. The set is read for the unit's
-            // expressions only, so compare it on them (and demand that the
-            // new set holds no other expression).
-            std::unordered_set<std::uint32_t> old_selections;
-            for (const auto& stored :
-                specialization_.design().vhdl_hir.expressions()) {
-                if (stored.kind != semantic::vhdl::ExpressionKind::call
-                    || stored.operands.empty()
-                    || !(semantic::vhdl::is_scalar_bound_attribute(stored.text)
-                        || stored.text == "'length" || stored.text == "'range"
-                        || stored.text == "'reverse_range"
-                        || stored.text == "'ascending"
-                        || stored.text == "'element"
-                        || stored.text == "'subtype")) {
-                    continue;
-                }
-                auto prefix_id = stored.operands.front();
-                for (auto prefix = specialization_.find_expression(prefix_id);
-                    prefix && prefix->vhdl != nullptr
-                    && (prefix->vhdl->kind == semantic::vhdl::ExpressionKind::index
-                        || (prefix->vhdl->kind
-                                == semantic::vhdl::ExpressionKind::call
-                            && prefix->vhdl->marker
-                                == support::ExpressionMarker::vhdl_member))
-                    && !prefix->vhdl->operands.empty()
-                    && old_selections.insert(prefix_id.value()).second;
-                    prefix = specialization_.find_expression(prefix_id)) {
-                    prefix_id = prefix->vhdl->operands.front();
-                }
-            }
-            for (const auto& stored : unit_expressions()) {
-                if (old_selections.contains(stored.id.value())
-                    != attribute_prefix_selections.contains(stored.id.value())) {
-                    semantic::detail::lookup_shadow_mismatch(
-                        "vhdl_hir_type_validation.cpp:validate_operations: attribute prefix selections");
-                }
-            }
-            for (const auto id : attribute_prefix_selections) {
-                if (!old_selections.contains(id)) {
-                    semantic::detail::lookup_shadow_mismatch(
-                        "vhdl_hir_type_validation.cpp:validate_operations: attribute prefix selections");
-                }
-            }
-        }
         const auto& linkage_uses = validation_facts().linkage_uses;
         for (const auto& stored : unit_expressions()) {
             const auto effective = specialization_.find_expression(stored.id);
@@ -14938,26 +14183,20 @@ private:
                     && !attribute_prefix_selections.contains(
                         expression.id.value())
                     && !inactive_generate_scope(expression.scope)) {
-                    validate_selection(expression.id);
+                    validate_selection(expression.id,
+                        evaluated_before_run(expression.id));
                 }
             }
-            if (operator_check_) {
+            // An operator typing interpreted has operands of the types its
+            // chosen operation takes (9.2, 12.5; gate BD2 K5): only a node
+            // typing left unmodeled is checked here.
+            if (expression.interpretation == semantic::vhdl::Interpretation::none) {
                 validate_predefined_operator(expression);
             }
             validate_formal_signal_attribute(expression);
             validate_out_port_attribute(expression);
-            // 8.3: `.all` designates the object of an access value.
-            if (expression.kind == semantic::vhdl::ExpressionKind::call
-                && expression.marker
-                    == support::ExpressionMarker::vhdl_dereference && expression.operands.size() == 1U) {
-                const auto prefix = operand_type(expression.operands.front());
-                if (prefix.kind != OperandClass::unknown && prefix.kind != OperandClass::access
-                    && prefix.kind != OperandClass::null) {
-                    report("FSIM-ELAB-VHACCESS-033",
-                        "the prefix of a VHDL .all name is not of an access type",
-                        expression.source);
-                }
-            }
+            // 8.3: the prefix of `.all` is of an access type: typing's
+            // decision (FSIM-VHDL-TYPE-001).
             // 9.3.3.3: an aggregate takes its type from the context, which two
             // aggregate operands of a relational operator do not give.
             const auto is_aggregate_operand
@@ -15054,40 +14293,31 @@ private:
                         expression.operands[aggregate_index], *context);
                 }
             }
-            if (expression.kind == semantic::vhdl::ExpressionKind::binary
-                && expression.operands.size() == 2U
-                && (expression.text == "=" || expression.text == "/="
-                    || expression.text == "<" || expression.text == "<="
-                    || expression.text == ">" || expression.text == ">=")
-                && std::ranges::all_of(expression.operands, [&](const semantic::ExpressionId id) {
-                       const auto operand = specialization_.find_expression(id);
-                       return operand && operand->vhdl != nullptr
-                           && operand->vhdl->kind == semantic::vhdl::ExpressionKind::aggregate;
-                   })
-                && std::ranges::none_of(expression.operands,
-                    [&](const semantic::ExpressionId id) {
-                        return expression_subtype(id).has_value();
-                    })) {
-                report("FSIM-ELAB-VHAGG-020",
-                    "the type of a VHDL aggregate operand of a relational operator "
-                    "cannot be determined",
-                    expression.source);
-            }
-            // IEEE 1076-2008 9.2.7: division by a static zero is an error.
+            // 9.3.3.3: two aggregate operands of a relational operator
+            // give no context for their type: typing finds the operator
+            // ambiguous (FSIM-VHDL-TYPE-002).
+            // IEEE 1076-2008 9.2.7, 5.2.3.1: a division, MOD or REM by zero
+            // is an error of the evaluation of the operation: reported
+            // before the run for a division evaluated then
+            // (evaluated_before_run) whose operands are static (a static
+            // divisor of value zero: a literal, a constant, or a generic
+            // under its actual); otherwise the error occurs if and when the
+            // operation is evaluated.
             if (expression.kind == semantic::vhdl::ExpressionKind::binary
                 && expression.operands.size() == 2U
                 && (expression.text == "/" || expression.text == "mod"
                     || expression.text == "rem")
-                && predefined_operator(expression)) {
+                && predefined_operator(expression)
+                && evaluated_before_run(expression.id)) {
                 const auto divisor = specialization_.find_expression(expression.operands.back());
                 const bool zero = divisor && divisor->vhdl != nullptr
-                    && ((divisor->vhdl->kind == semantic::vhdl::ExpressionKind::integer_literal
-                            && evaluate_integral(
-                                   expression.operands.back()) == std::optional<std::int64_t> { 0 })
-                        || (divisor->vhdl->kind == semantic::vhdl::ExpressionKind::real_literal
-                            && std::strtod(divisor->vhdl->text.c_str(), nullptr) == 0.0));
-                // Only a static division is evaluated at analysis; otherwise
-                // the error occurs if and when the operation is evaluated.
+                    && ((divisor->vhdl->kind == semantic::vhdl::ExpressionKind::real_literal
+                            && std::strtod(divisor->vhdl->text.c_str(), nullptr) == 0.0)
+                        || (divisor->vhdl->kind != semantic::vhdl::ExpressionKind::real_literal
+                            && operand_type(expression.operands.back()).kind
+                                != OperandClass::floating
+                            && evaluate_integral(expression.operands.back())
+                                == std::optional<std::int64_t> { 0 }));
                 const auto dividend = specialization_.find_expression(expression.operands.front());
                 const bool static_dividend = dividend && dividend->vhdl != nullptr
                     && (dividend->vhdl->kind == semantic::vhdl::ExpressionKind::real_literal
@@ -15099,81 +14329,13 @@ private:
                         expression.source);
                 }
             }
-            // IEEE 1076-2008 9.2.3: `'0' = '1'` compares two literals that are
-            // both BIT and CHARACTER values, so the operator is ambiguous.
-            if (expression.kind == semantic::vhdl::ExpressionKind::binary
-                && expression.operands.size() == 2U && predefined_operator(expression)
-                && (expression.text == "=" || expression.text == "/=" || expression.text == "<"
-                    || expression.text == "<=" || expression.text == ">"
-                    || expression.text == ">=")
-                && std::ranges::all_of(expression.operands, [&](const semantic::ExpressionId id) {
-                       const auto operand = specialization_.find_expression(id);
-                       return operand && operand->vhdl != nullptr
-                           && operand->vhdl->kind == semantic::vhdl::ExpressionKind::logic_literal
-                           && (operand->vhdl->text == "'0'" || operand->vhdl->text == "'1'");
-                   })
-                && std::ranges::none_of(expression.operands,
-                    [&](const semantic::ExpressionId id) {
-                        return expression_subtype(id).has_value();
-                    })) {
-                report("FSIM-ELAB-VHOPER-003",
-                    "the operand type of a VHDL comparison of two character literals is "
-                    "ambiguous",
-                    expression.source);
-            }
+            // 9.2.3, 12.5: `'0' = '1'` compares two literals that are both
+            // BIT and CHARACTER values: typing finds the operator ambiguous
+            // (FSIM-VHDL-TYPE-002).
             validate_out_access_dereference(expression);
             validate_conversion_and_qualification(expression);
             validate_allocator(expression);
             validate_call_arity(expression);
-            if (expression.kind == semantic::vhdl::ExpressionKind::index
-                && expression.operands.size() >= 2U) {
-                if (const auto prefix = specialization_.find_expression(expression.operands.front());
-                    prefix && prefix->vhdl != nullptr
-                    && prefix->vhdl->kind == semantic::vhdl::ExpressionKind::name) {
-                    (void)called_before_declaration(*prefix->vhdl, expression.source);
-                }
-            }
-            if (name_check_
-                && (expression.kind == semantic::vhdl::ExpressionKind::binary
-                    || expression.kind == semantic::vhdl::ExpressionKind::unary
-                    || (expression.kind == semantic::vhdl::ExpressionKind::call
-                        && expression.operands.size() == 1U
-                        && expression.marker
-                            == support::ExpressionMarker::vhdl_qualified))) {
-                for (const auto operand : expression.operands) {
-                    validate_value_name(operand);
-                }
-            }
-            // An index may be a subtype name (a slice by subtype), but not
-            // a label or design unit; a type conversion's operand is a value.
-            if (name_check_
-                && expression.kind == semantic::vhdl::ExpressionKind::index) {
-                for (std::size_t operand = 1U; operand < expression.operands.size();
-                     ++operand) {
-                    validate_value_name(expression.operands[operand], true);
-                }
-            }
-            if (name_check_
-                && expression.kind == semantic::vhdl::ExpressionKind::call
-                && expression.operands.size() == 1U
-                && expression.marker == support::ExpressionMarker::none
-                && expression.referenced_name
-                && expression.referenced_name->selected) {
-                const auto callee = specialization_.find_declaration(
-                    *expression.referenced_name->selected);
-                if (callee && callee->vhdl != nullptr
-                    && (callee->vhdl->form == semantic::vhdl::DeclarationForm::type
-                        || callee->vhdl->form
-                            == semantic::vhdl::DeclarationForm::subtype)) {
-                    validate_value_name(expression.operands.front());
-                }
-            }
-            if (name_check_
-                && expression.kind == semantic::vhdl::ExpressionKind::aggregate) {
-                for (const auto& association : expression.associations) {
-                    validate_value_name(association.value);
-                }
-            }
             if (expression.kind
                     != semantic::vhdl::ExpressionKind::binary
                 || expression.operands.size() != 2U) {
@@ -15183,47 +14345,10 @@ private:
                 expression.operands[0]);
             const auto right = expression_array_root(
                 expression.operands[1]);
-            const auto relational = expression.text == "<"
-                || expression.text == "<=" || expression.text == ">"
-                || expression.text == ">=";
-            // Ordering is defined for one-dimensional arrays of discrete
-            // elements (IEEE 1076-2008 9.2.3), and of any scalar element
-            // from VHDL-2019 (IEEE 1076-2019 9.2.3), which the lowerer
-            // supports for REAL.
-            const auto scalar_elements = [&] {
-                const auto& scopes
-                    = specialization_.design().semantics.scopes();
-                if (!expression.scope.valid()
-                    || expression.scope.value() >= scopes.size()) {
-                    return false;
-                }
-                const auto unit = specialization_.design().find_unit(
-                    scopes[expression.scope.value()].unit);
-                return unit && unit->vhdl != nullptr
-                    && unit->vhdl->standard == "2019";
-            }();
-            const auto discrete_array = [&](const std::optional<semantic::TypeId> root) {
-                const auto* definition = root ? type_definition(*root) : nullptr;
-                if (definition == nullptr || definition->form != TypeForm::array
-                    || definition->array_dimensions.size() != 1U
-                    || !definition->element_subtype) {
-                    return false;
-                }
-                const auto element = subtype_operand_type(
-                    *definition->element_subtype, 0U);
-                return element.kind == OperandClass::integer
-                    || element.kind == OperandClass::enumeration
-                    || (scalar_elements
-                        && element.kind == OperandClass::floating);
-            };
-            if (relational && (left || right)
-                && !(discrete_array(left) || discrete_array(right))) {
-                report(
-                    "FSIM-ELAB-VHARRAY-007",
-                    "only equality and inequality are supported for VHDL "
-                    "array values in the bounded runtime",
-                    expression.source);
-            }
+            // An ordering operator on arrays (9.2.3) is typing's: the
+            // predefined one exists only for one-dimensional arrays of
+            // discrete (VHDL-2019: scalar) elements (FSIM-VHDL-TYPE-001
+            // otherwise), and a user-declared one is a function call (12.5).
             const auto equality = expression.text == "="
                 || expression.text == "/=";
             // An operator that selected a declared "=" or
@@ -15252,47 +14377,38 @@ private:
             if (!selected_scope(instance.scope)) {
                 continue;
             }
-            if (semantic::detail::verify_lookup_shadow() && instance.component
-                && !instance.configuration
-                && instance.target.spelling.find('.') == std::string::npos) {
-                // BD2 E2 shadow (verify only): the 2ca63ec8 none_of over
-                // every declaration, against the name index.
-                const auto old_none = std::ranges::none_of(
-                    specialization_.design().vhdl_hir.declarations(),
-                    [&](const semantic::vhdl::Declaration& candidate) {
-                        return candidate.form == semantic::vhdl::DeclarationForm::component
-                            && equal_ignoring_ascii_case(candidate.name, simple_name_of(instance.target.spelling));
-                    });
-                const auto new_none = std::ranges::none_of(
-                    specialization_.design().vhdl_declarations_named_ignoring_case(
-                        simple_name_of(instance.target.spelling)),
-                    [&](const semantic::DeclarationId candidate_id) {
-                        const auto* candidate
-                            = specialization_.design().vhdl_hir.find_declaration(
-                                candidate_id);
-                        return candidate != nullptr
-                            && candidate->form == semantic::vhdl::DeclarationForm::component
-                            && equal_ignoring_ascii_case(candidate->name, simple_name_of(instance.target.spelling));
-                    });
-                if (old_none != new_none) {
-                    semantic::detail::lookup_shadow_mismatch(
-                        "vhdl_hir_type_validation.cpp:validate_operations: component declared");
-                }
-            }
             if (instance.component && !instance.configuration
                 && instance.target.spelling.find('.') == std::string::npos
                 // BD2 E1 R1: the components of this name, by the design's
                 // name index.
-                && std::ranges::none_of(
-                    specialization_.design().vhdl_declarations_named_ignoring_case(
-                        simple_name_of(instance.target.spelling)),
-                    [&](const semantic::DeclarationId candidate_id) {
-                        const auto* candidate
-                            = specialization_.design().vhdl_hir.find_declaration(
-                                candidate_id);
-                        return candidate != nullptr
-                            && candidate->form == semantic::vhdl::DeclarationForm::component
-                            && equal_ignoring_ascii_case(candidate->name, simple_name_of(instance.target.spelling));
+                && semantic::checked_find(
+                    "vhdl_hir_type_validation.cpp:validate_operations: "
+                    "component declared",
+                    [&] {
+                        return std::ranges::none_of(
+                            specialization_.design()
+                                .vhdl_declarations_named_ignoring_case(
+                                    simple_name_of(instance.target.spelling)),
+                            [&](const semantic::DeclarationId candidate_id) {
+                                const auto* candidate
+                                    = specialization_.design()
+                                          .vhdl_hir.find_declaration(candidate_id);
+                                return candidate != nullptr
+                                    && candidate->form
+                                        == semantic::vhdl::DeclarationForm::component
+                                    && equal_ignoring_ascii_case(candidate->name,
+                                        simple_name_of(instance.target.spelling));
+                            });
+                    },
+                    [&] {
+                        return std::ranges::none_of(
+                            specialization_.design().vhdl_hir.declarations(),
+                            [&](const semantic::vhdl::Declaration& candidate) {
+                                return candidate.form
+                                        == semantic::vhdl::DeclarationForm::component
+                                    && equal_ignoring_ascii_case(candidate.name,
+                                        simple_name_of(instance.target.spelling));
+                            });
                     })) {
                 report("FSIM-ELAB-VHCOMP-016",
                     "VHDL component '" + instance.target.spelling + "' is not declared",
@@ -15304,68 +14420,80 @@ private:
                 // BD2 E1 R1: the first component of this name by the name
                 // index, its ports by the declarations of its scope.
                 const auto& hir = specialization_.design().vhdl_hir;
-                const semantic::vhdl::Declaration* component = nullptr;
-                for (const auto candidate_id :
-                    specialization_.design().vhdl_declarations_named_ignoring_case(
-                        simple_name_of(instance.target.spelling))) {
-                    const auto* candidate = hir.find_declaration(candidate_id);
-                    if (candidate != nullptr
-                        && candidate->form == semantic::vhdl::DeclarationForm::component
-                        && candidate->nested_scope
-                        && equal_ignoring_ascii_case(candidate->name,
-                            simple_name_of(instance.target.spelling))) {
-                        component = candidate;
-                        break;
-                    }
-                }
-                if (semantic::detail::verify_lookup_shadow()) {
-                    // BD2 E2 shadow (verify only): the 2ca63ec8 find_if over
-                    // every declaration.
-                    const semantic::vhdl::Declaration* old_component = nullptr;
-                    for (const auto& candidate : hir.declarations()) {
-                        if (candidate.form == semantic::vhdl::DeclarationForm::component
-                            && candidate.nested_scope
-                            && equal_ignoring_ascii_case(candidate.name,
-                                simple_name_of(instance.target.spelling))) {
-                            old_component = &candidate;
-                            break;
-                        }
-                    }
-                    if (old_component != component) {
-                        semantic::detail::lookup_shadow_mismatch(
-                            "vhdl_hir_type_validation.cpp:validate_operations: component by name");
-                    }
-                }
-                if (component != nullptr) {
-                    std::vector<const semantic::vhdl::Declaration*> formals;
-                    const auto members = specialization_.design()
-                        .vhdl_declarations_in_scope(*component->nested_scope);
-                    for (const auto candidate_id : members
-                            ? *members
-                            : std::span<const semantic::DeclarationId> { }) {
-                        const auto* candidate = hir.find_declaration(candidate_id);
-                        if (candidate != nullptr
-                            && candidate->form == semantic::vhdl::DeclarationForm::port
-                            && candidate->subtype) {
-                            formals.push_back(candidate);
-                        }
-                    }
-                    if (semantic::detail::verify_lookup_shadow()) {
-                        // BD2 E2 shadow (verify only): the 2ca63ec8 ports of
-                        // the component, from the whole declaration table.
-                        std::vector<const semantic::vhdl::Declaration*> old_formals;
-                        for (const auto& candidate : hir.declarations()) {
-                            if (candidate.form == semantic::vhdl::DeclarationForm::port
-                                && candidate.scope == *component->nested_scope
-                                && candidate.subtype) {
-                                old_formals.push_back(&candidate);
+                const semantic::vhdl::Declaration* const component
+                    = semantic::checked_find(
+                        "vhdl_hir_type_validation.cpp:validate_operations: "
+                        "component by name",
+                        [&] {
+                            const semantic::vhdl::Declaration* found = nullptr;
+                            for (const auto candidate_id :
+                                specialization_.design()
+                                    .vhdl_declarations_named_ignoring_case(
+                                        simple_name_of(instance.target.spelling))) {
+                                const auto* candidate
+                                    = hir.find_declaration(candidate_id);
+                                if (candidate != nullptr
+                                    && candidate->form
+                                        == semantic::vhdl::DeclarationForm::component
+                                    && candidate->nested_scope
+                                    && equal_ignoring_ascii_case(candidate->name,
+                                        simple_name_of(instance.target.spelling))) {
+                                    found = candidate;
+                                    break;
+                                }
                             }
-                        }
-                        if (old_formals != formals) {
-                            semantic::detail::lookup_shadow_mismatch(
-                                "vhdl_hir_type_validation.cpp:validate_operations: component ports by scope");
-                        }
-                    }
+                            return found;
+                        },
+                        [&] {
+                            const semantic::vhdl::Declaration* old_component
+                                = nullptr;
+                            for (const auto& candidate : hir.declarations()) {
+                                if (candidate.form
+                                        == semantic::vhdl::DeclarationForm::component
+                                    && candidate.nested_scope
+                                    && equal_ignoring_ascii_case(candidate.name,
+                                        simple_name_of(instance.target.spelling))) {
+                                    old_component = &candidate;
+                                    break;
+                                }
+                            }
+                            return old_component;
+                        });
+                if (component != nullptr) {
+                    const auto formals = semantic::checked_find(
+                        "vhdl_hir_type_validation.cpp:validate_operations: "
+                        "component ports by scope",
+                        [&] {
+                            std::vector<const semantic::vhdl::Declaration*> indexed;
+                            const auto members = specialization_.design()
+                                .vhdl_declarations_in_scope(
+                                    *component->nested_scope);
+                            for (const auto candidate_id : members
+                                    ? *members
+                                    : std::span<const semantic::DeclarationId> { }) {
+                                const auto* candidate
+                                    = hir.find_declaration(candidate_id);
+                                if (candidate != nullptr
+                                    && candidate->form
+                                        == semantic::vhdl::DeclarationForm::port
+                                    && candidate->subtype) {
+                                    indexed.push_back(candidate);
+                                }
+                            }
+                            return indexed;
+                        },
+                        [&] {
+                            std::vector<const semantic::vhdl::Declaration*> old_formals;
+                            for (const auto& candidate : hir.declarations()) {
+                                if (candidate.form
+                                        == semantic::vhdl::DeclarationForm::port
+                                    && candidate.scope == *component->nested_scope
+                                    && candidate.subtype) {
+                                    old_formals.push_back(&candidate);
+                                }
+                            }
+                            return old_formals;
+                        });
                     for (std::size_t index { };
                          index < instance.port_map.size() && index < formals.size(); ++index) {
                         const auto& association = instance.port_map[index];
@@ -15428,21 +14556,6 @@ private:
                     current = specialization_.find_expression(operands.front());
                 }
             }
-            if (name_check_) {
-                // The actual of a type or package generic is a subtype
-                // indication or a package (IEEE 1076-2008 6.5.7.2).
-                const bool type_generics = instance_has_type_generic(instance);
-                for (const auto* map : { &instance.generic_map, &instance.port_map }) {
-                    for (const auto& association : *map) {
-                        if (association.kind == semantic::vhdl::AssociationKind::expression
-                            && association.expression) {
-                            validate_value_name(*association.expression,
-                                map == &instance.generic_map && type_generics);
-                            validate_label_actual(*association.expression);
-                        }
-                    }
-                }
-            }
         }
         for (const auto& stored : unit_statements()) {
             const auto effective = specialization_.find_statement(
@@ -15492,17 +14605,22 @@ private:
     }
 
     const semantic::SpecializedHirUnit& specialization_;
+    // Set while globally_static decides: locally_static_expression then
+    // answers 9.4.3 rather than 9.4.2.
+    mutable bool globally_ { };
     // Set while a callee's formal subtype is read (mark_scope).
     mutable std::optional<semantic::ScopeId> mark_scope_;
     const semantic::vhdl::Unit& entity_;
     const semantic::vhdl::Unit& architecture_;
     std::unordered_set<std::uint32_t> relevant_types_;
     mutable std::optional<SelectedItems> selected_items_;
+    // The expressions evaluated before the run (evaluated_before_run).
+    mutable std::optional<std::unordered_set<std::uint32_t>> evaluated_expressions_;
     mutable std::unordered_map<std::uint32_t, std::optional<SubtypeIndication>>
         operator_result_subtypes_;
-    bool name_check_ { true };
-    bool operator_check_ { true };
     bool analysis_ { };
+    // run_package_copies: only the copy regions of package instantiations.
+    bool copies_ { };
     // Members of interface packages' formal copies (6.5.5).
     // Whether `scope` lies in an interface package's formal copy (6.5.5).
     [[nodiscard]] bool formal_copy(const semantic::ScopeId scope) const
@@ -15513,13 +14631,6 @@ private:
     VhdlLoweringIndex* lowering_index_ { };
     mutable std::optional<VhdlLoweringIndex::ValidationFacts>
         local_validation_facts_;
-    std::optional<std::unordered_set<std::string>> exempt_names_;
-    std::optional<std::unordered_set<std::uint32_t>> shadow_callable_scopes_;
-    std::optional<std::unordered_set<std::uint32_t>> shadow_signal_formals_;
-    mutable std::unordered_map<std::uint32_t,
-        std::optional<std::unordered_map<std::string,
-            std::vector<std::uint32_t>>>>
-        loops_by_variable_;
     std::unordered_set<std::string> reported_;
     struct SpecializedSubtype {
         SubtypeIndication subtype;
@@ -15533,221 +14644,21 @@ private:
 
 } // namespace
 
-std::optional<semantic::vhdl::SubtypeIndication>
-resolve_vhdl_user_attribute_subtype(
-    const semantic::SpecializedHirUnit& specialization,
-    const std::string_view specification,
-    const semantic::ScopeId use_scope)
-{
-    const auto spelling = specification;
-    const auto separator = spelling.rfind(':');
-    if (separator == std::string_view::npos
-        || separator == 0U || separator + 1U == spelling.size()) {
-        return std::nullopt;
-    }
-    const auto prefix = spelling.substr(0U, separator);
-    const auto attribute_name = spelling.substr(separator + 1U);
-    const auto last_dot = prefix.rfind('.');
-    const auto target_name = last_dot == std::string_view::npos
-        ? prefix
-        : prefix.substr(last_dot + 1U);
-    if (target_name.empty()) {
-        return std::nullopt;
-    }
-
-    const auto& scopes = specialization.design().semantics.scopes();
-    const auto& units = specialization.design().semantics.units();
-    // Declarations of an entity are visible in its architectures (IEEE
-    // 1076-2008 12.1).
-    const auto entity_of_architecture = [&](const semantic::ScopeId inner,
-                                            const semantic::ScopeId outer) {
-        if (!inner.valid() || inner.value() >= scopes.size()
-            || !outer.valid() || outer.value() >= scopes.size()) {
-            return false;
-        }
-        const auto inner_unit = scopes[inner.value()].unit;
-        const auto outer_unit = scopes[outer.value()].unit;
-        if (!inner_unit.valid() || inner_unit.value() >= units.size()
-            || !outer_unit.valid() || outer_unit.value() >= units.size()) {
-            return false;
-        }
-        const auto& architecture = units[inner_unit.value()];
-        const auto& entity = units[outer_unit.value()];
-        return architecture.kind == semantic::UnitKind::vhdl_architecture
-            && entity.kind == semantic::UnitKind::vhdl_entity
-            && equal_ignoring_ascii_case(architecture.library, entity.library)
-            && (equal_ignoring_ascii_case(architecture.name, entity.name)
-                || equal_ignoring_ascii_case(
-                    architecture.secondary_name, entity.name));
-    };
-    const auto visible_in = [&](const semantic::ScopeId inner,
-                                const semantic::ScopeId outer) {
-        return semantic::scope_distance(
-            specialization.design().semantics, inner, outer)
-            .has_value()
-            || entity_of_architecture(inner, outer);
-    };
-    const auto unit_matches_prefix = [&](const semantic::ScopeId scope) {
-        if (!scope.valid() || scope.value() >= scopes.size()) {
-            return false;
-        }
-        const auto unit = scopes[scope.value()].unit;
-        if (!unit.valid() || unit.value() >= units.size()) {
-            return false;
-        }
-        const auto& unit_name = units[unit.value()].name;
-        auto remaining = prefix;
-        while (!remaining.empty()) {
-            const auto dot = remaining.find('.');
-            const auto component = remaining.substr(0U, dot);
-            if (equal_ignoring_ascii_case(component, unit_name)) {
-                return true;
-            }
-            if (dot == std::string_view::npos) {
-                break;
-            }
-            remaining.remove_prefix(dot + 1U);
-        }
-        return false;
-    };
-    const auto scope_distance = [&](const semantic::ScopeId inner,
-                                    const semantic::ScopeId outer) {
-        return semantic::scope_distance(
-            specialization.design().semantics, inner, outer)
-            .value_or(scopes.size() + 1U);
-    };
-
-    const semantic::vhdl::Declaration* selected_specification { };
-    auto selected_score = std::tuple {
-        std::numeric_limits<int>::max(),
-        std::numeric_limits<int>::max(),
-        std::numeric_limits<std::size_t>::max()
-    };
-    bool ambiguous_specification { };
-    if (semantic::detail::verify_lookup_shadow()) {
-        // BD2 E2 shadow (verify only): the 2ca63ec8 loop over every
-        // declaration; the attribute specifications of this name, in order.
-        using Form = semantic::vhdl::DeclarationForm;
-        const auto passes = [&](const semantic::vhdl::Declaration& candidate) {
-            return !(candidate.form != Form::attribute_specification
-                || !candidate.attribute
-                || !equal_ignoring_ascii_case(candidate.name, attribute_name));
-        };
-        std::vector<const semantic::vhdl::Declaration*> expected;
-        for (const auto& candidate :
-            specialization.design().vhdl_hir.declarations()) {
-            if (passes(candidate)) {
-                expected.push_back(&candidate);
-            }
-        }
-        std::vector<const semantic::vhdl::Declaration*> actual;
-        for (const auto candidate_id :
-            specialization.design().vhdl_declarations_named_ignoring_case(attribute_name)) {
-            const auto* record
-                = specialization.design().vhdl_hir.find_declaration(candidate_id);
-            if (record != nullptr && passes(*record)) {
-                actual.push_back(record);
-            }
-        }
-        if (expected != actual) {
-            semantic::detail::lookup_shadow_mismatch(
-                "vhdl_hir_type_validation.cpp:resolve_vhdl_user_attribute_subtype: specifications by name");
-        }
-    }
-    // BD2 E1 R1: the specifications of this attribute, by the design's
-    // name index (table order).
-    for (const auto candidate_id :
-        specialization.design().vhdl_declarations_named_ignoring_case(attribute_name)) {
-        const auto* candidate_record
-            = specialization.design().vhdl_hir.find_declaration(candidate_id);
-        if (candidate_record == nullptr) {
-            continue;
-        }
-        const auto& candidate = *candidate_record;
-        using Form = semantic::vhdl::DeclarationForm;
-        if (candidate.form != Form::attribute_specification
-            || !candidate.attribute
-            || !equal_ignoring_ascii_case(candidate.name, attribute_name)) {
-            continue;
-        }
-        int entity_rank = candidate.attribute->name_list
-                == support::VhdlEntityNameList::others
-            ? 1
-            : candidate.attribute->name_list == support::VhdlEntityNameList::all
-            ? 2
-            : std::numeric_limits<int>::max();
-        for (const auto& entity : candidate.attribute->entity_names) {
-            if (equal_ignoring_ascii_case(entity.spelling, target_name)) {
-                entity_rank = std::min(entity_rank, 0);
-            }
-        }
-        if (entity_rank == std::numeric_limits<int>::max()) {
-            continue;
-        }
-        const bool visible = visible_in(use_scope, candidate.scope);
-        if (!visible && !unit_matches_prefix(candidate.scope)) {
-            continue;
-        }
-        const auto score = std::tuple {
-            entity_rank,
-            visible ? 0 : 1,
-            visible ? scope_distance(use_scope, candidate.scope)
-                    : std::size_t { }
-        };
-        if (score < selected_score) {
-            selected_score = score;
-            selected_specification = &candidate;
-            ambiguous_specification = false;
-        } else if (score == selected_score
-            && selected_specification != &candidate) {
-            ambiguous_specification = true;
-        }
-    }
-    if (selected_specification == nullptr || ambiguous_specification) {
-        return std::nullopt;
-    }
-
-    semantic::vhdl::Name reference;
-    reference.spelling = std::string { attribute_name };
-    reference.canonical = reference.spelling;
-    // The specification's designator as name analysis resolved it (7.2).
-    if (selected_specification->attribute
-        && selected_specification->attribute->designator
-        && selected_specification->attribute->designator->analyzed) {
-        reference = *selected_specification->attribute->designator;
-    } else {
-        semantic::note_vhdl_unstored_reference(
-            "resolve_vhdl_user_attribute_subtype", attribute_name,
-            selected_specification->scope);
-    }
-    const semantic::CompiledDeclarationPredicate attribute_declaration
-        = [](const semantic::CompiledDeclarationView& candidate) {
-              return candidate.vhdl != nullptr
-                  && candidate.vhdl->form
-                      == semantic::vhdl::DeclarationForm::attribute_declaration;
-          };
-    const auto resolved
-        = semantic::CompiledDesignResolver { specialization }
-              .resolve_vhdl(reference, selected_specification->scope,
-                  attribute_declaration)
-              .unique();
-    if (resolved) {
-        const auto declaration = specialization.find_declaration(*resolved);
-        if (declaration && declaration->vhdl != nullptr
-            && declaration->vhdl->attribute
-            && declaration->vhdl->attribute->subtype) {
-            return *declaration->vhdl->attribute->subtype;
-        }
-    }
-
-    return std::nullopt;
-}
 
 bool vhdl_locally_static_expression(
     const semantic::SpecializedHirUnit& specialization,
     const semantic::ExpressionId expression)
 {
     return Validator { specialization }.locally_static(expression);
+}
+
+std::unordered_set<std::uint32_t> vhdl_expressions_evaluated_before_run(
+    const semantic::SpecializedHirUnit& specialization,
+    const semantic::vhdl::Unit& entity,
+    const semantic::vhdl::Unit& architecture)
+{
+    return Validator { specialization, entity, architecture }
+        .take_evaluated_before_run();
 }
 
 std::vector<VhdlHirTypeValidationIssue> validate_vhdl_hir_types(
@@ -15779,9 +14690,53 @@ std::vector<Diagnostic> validate_vhdl_architecture_analysis(
 {
     std::vector<Diagnostic> result;
     const auto architecture_view = compiled.find_unit(architecture_id);
-    if (!architecture_view || architecture_view->vhdl == nullptr
-        || architecture_view->vhdl->kind
-            != semantic::vhdl::UnitKind::architecture) {
+    if (!architecture_view || architecture_view->vhdl == nullptr) {
+        return result;
+    }
+    const auto report = [&](std::vector<VhdlHirTypeValidationIssue> issues) {
+        for (auto& issue : issues) {
+            Diagnostic diagnostic;
+            diagnostic.code = std::move(issue.code);
+            diagnostic.message = std::move(issue.message);
+            diagnostic.span = elaboration_detail::compiled_source_span(
+                compiled, issue.source);
+            result.push_back(std::move(diagnostic));
+        }
+    };
+    // A package declaration or body (4.7, 4.8), the template of a generic
+    // package included, on the unit as analyzed: the Validator's rules and
+    // the analysis rule groups, as for an architecture (the unit is both
+    // the "entity" and the "architecture" of the run). A package
+    // instantiation (4.9) is a copy of its uninstantiated package, checked
+    // there.
+    if (architecture_view->vhdl->kind == semantic::vhdl::UnitKind::package) {
+        const auto& package = *architecture_view->vhdl;
+        if (package.package_instance
+            || package.standard_package_form
+                != support::VhdlStandardPackageForm { }) {
+            return result;
+        }
+        const auto specialization = semantic::make_specialized_hir_unit(
+            compiled, architecture_id,
+            std::span<const semantic::SpecializedHirActualIdentity> { });
+        if (!specialization) {
+            return result;
+        }
+        Validator validator { *specialization, package, package };
+        validator.set_lowering_index(facts != nullptr ? facts->index() : nullptr);
+        validator.set_analysis_mode(true);
+        auto issues = validator.run_package();
+        for (auto* const group : { &check_vhdl_choice_rules,
+                 &check_vhdl_physical_name_rules, &check_vhdl_subprogram_rules }) {
+            auto more = (*group)(*specialization, package, package);
+            issues.insert(issues.end(), std::make_move_iterator(more.begin()),
+                std::make_move_iterator(more.end()));
+        }
+        report(std::move(issues));
+        return result;
+    }
+    if (architecture_view->vhdl->kind
+        != semantic::vhdl::UnitKind::architecture) {
         return result;
     }
     const auto* const architecture = architecture_view->vhdl;
@@ -15800,42 +14755,37 @@ std::vector<Diagnostic> validate_vhdl_architecture_analysis(
     };
     const auto wanted = unit_symbol(
         architecture->primary_name, architecture->extended_primary_name);
-    const semantic::vhdl::Unit* entity = nullptr;
-    if (semantic::detail::verify_lookup_shadow()) {
-        // BD2 E2 shadow (verify only): the 2ca63ec8 find_if over every unit.
-        const auto& units = compiled.vhdl_units();
-        const auto old_entity = std::ranges::find_if(units,
-            [&](const semantic::vhdl::Unit& candidate) {
-                return candidate.kind == semantic::vhdl::UnitKind::entity
+    const auto entity = semantic::checked_find(
+        "vhdl_hir_type_validation.cpp:validate_vhdl_architecture_analysis: "
+        "entity by name",
+        [&] {
+            const semantic::vhdl::Unit* found = nullptr;
+            for (const auto position : compiled.vhdl_units_named_ignoring_case(
+                     architecture->primary_name)) {
+                const auto& candidate = compiled.vhdl_hir.units()[position];
+                if (candidate.kind == semantic::vhdl::UnitKind::entity
                     && library_symbol(candidate) == library_symbol(*architecture)
-                    && unit_symbol(candidate.name, candidate.extended_name) == wanted;
-            });
-        const semantic::vhdl::Unit* new_entity = nullptr;
-        for (const auto position :
-            compiled.vhdl_units_named_ignoring_case(architecture->primary_name)) {
-            const auto& candidate = compiled.vhdl_hir.units()[position];
-            if (candidate.kind == semantic::vhdl::UnitKind::entity
-                && library_symbol(candidate) == library_symbol(*architecture)
-                && unit_symbol(candidate.name, candidate.extended_name) == wanted) {
-                new_entity = &candidate;
-                break;
+                    && unit_symbol(candidate.name, candidate.extended_name)
+                        == wanted) {
+                    found = &candidate;
+                    break;
+                }
             }
-        }
-        if ((old_entity == units.end() ? nullptr : &*old_entity) != new_entity) {
-            semantic::detail::lookup_shadow_mismatch(
-                "vhdl_hir_type_validation.cpp:validate_vhdl_architecture_analysis: entity by name");
-        }
-    }
-    for (const auto position :
-        compiled.vhdl_units_named_ignoring_case(architecture->primary_name)) {
-        const auto& candidate = compiled.vhdl_hir.units()[position];
-        if (candidate.kind == semantic::vhdl::UnitKind::entity
-            && library_symbol(candidate) == library_symbol(*architecture)
-            && unit_symbol(candidate.name, candidate.extended_name) == wanted) {
-            entity = &candidate;
-            break;
-        }
-    }
+            return found;
+        },
+        [&] {
+            const auto& units = compiled.vhdl_units();
+            const auto old_entity = std::ranges::find_if(units,
+                [&](const semantic::vhdl::Unit& candidate) {
+                    return candidate.kind == semantic::vhdl::UnitKind::entity
+                        && library_symbol(candidate) == library_symbol(*architecture)
+                        && unit_symbol(candidate.name, candidate.extended_name)
+                            == wanted;
+                });
+            return old_entity == units.end()
+                ? static_cast<const semantic::vhdl::Unit*>(nullptr)
+                : &*old_entity;
+        });
     if (entity == nullptr) {
         return result;
     }
@@ -15855,17 +14805,73 @@ std::vector<Diagnostic> validate_vhdl_architecture_analysis(
         issues.insert(issues.end(), std::make_move_iterator(more.begin()),
             std::make_move_iterator(more.end()));
     }
-    for (auto& issue : issues) {
-        Diagnostic diagnostic;
-        diagnostic.code = std::move(issue.code);
-        diagnostic.message = std::move(issue.message);
-        diagnostic.span = elaboration_detail::compiled_source_span(
-            compiled, issue.source);
-        result.push_back(std::move(diagnostic));
+    report(std::move(issues));
+    return result;
+}
+
+std::vector<Diagnostic> validate_vhdl_package_instances(
+    const semantic::CompiledDesign& compiled)
+{
+    std::vector<Diagnostic> result;
+    const auto generic_clause = [&](const semantic::vhdl::Unit& declaration) {
+        return std::ranges::any_of(declaration.declarations,
+            [&](const semantic::DeclarationId id) {
+                const auto* const record = compiled.vhdl_hir.find_declaration(id);
+                return record != nullptr
+                    && semantic::vhdl::is_generic_formal(record->form);
+            });
+    };
+    // An uninstantiated package (4.7: a package declaration with a generic
+    // clause) or its body: its copies are elaborated in each instance's copy
+    // of it, under that instance's actuals.
+    const auto uninstantiated = [&](const semantic::vhdl::Unit& unit) {
+        if (unit.primary_name.empty()) {
+            return generic_clause(unit);
+        }
+        // A package body: its package declaration (13.1, the design's
+        // primary unit index).
+        const auto declaration = compiled.vhdl_primary_unit(unit);
+        return declaration && *declaration != nullptr
+            && generic_clause(**declaration);
+    };
+    VhdlAnalysisFacts facts;
+    for (const auto& unit : compiled.vhdl_hir.units()) {
+        if (!unit.id.valid() || unit.kind != semantic::vhdl::UnitKind::package
+            || unit.standard_package_form != support::VhdlStandardPackageForm { }) {
+            continue;
+        }
+        // A design-unit instance is a copy (4.9); another package unit has
+        // copies where it declares package instantiations.
+        if (!unit.package_instance) {
+            const auto* const items = compiled.vhdl_unit_items(unit.id);
+            if (items == nullptr
+                || std::ranges::none_of(items->declarations,
+                    [&](const std::uint32_t position) {
+                        return compiled.vhdl_hir.declarations()[position].form
+                            == semantic::vhdl::DeclarationForm::package_instance;
+                    })
+                || uninstantiated(unit)) {
+                continue;
+            }
+        }
+        const auto specialization = semantic::make_specialized_hir_unit(
+            compiled, unit.id,
+            std::span<const semantic::SpecializedHirActualIdentity> { });
+        if (!specialization) {
+            continue;
+        }
+        Validator validator { *specialization, unit, unit };
+        validator.set_lowering_index(facts.index());
+        for (auto& issue : validator.run_package_copies()) {
+            Diagnostic diagnostic;
+            diagnostic.code = std::move(issue.code);
+            diagnostic.message = std::move(issue.message);
+            diagnostic.span = elaboration_detail::compiled_source_span(
+                compiled, issue.source);
+            result.push_back(std::move(diagnostic));
+        }
     }
     return result;
 }
 
 } // namespace fsim::elaboration
-
-

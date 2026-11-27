@@ -466,10 +466,10 @@ module static_callable_lifetime;
 
   function logic [7:0] retained_function;
     begin : outer
-      string text = "A";
-      logic [7:0] memory[1:0] = '{8'd3, 8'd2};
+      static string text = "A";
+      static logic [7:0] memory[1:0] = '{8'd3, 8'd2};
       begin : inner
-        logic [7:0] count = 0;
+        static logic [7:0] count = 0;
         count = count + 1;
         memory[0] = memory[0] + 1;
         text = {text, "B"};
@@ -480,9 +480,9 @@ module static_callable_lifetime;
 
   task retained_task(output logic [7:0] result);
     begin : scope
-      string text = "T";
-      logic [7:0] memory[1:0] = '{8'd5, 8'd4};
-      logic [7:0] count = 0;
+      static string text = "T";
+      static logic [7:0] memory[1:0] = '{8'd5, 8'd4};
+      static logic [7:0] count = 0;
       count = count + 1;
       memory[0] = memory[0] + 1;
       text = {text, "X"};

@@ -35,6 +35,7 @@
 #include "fsim/semantic/design_ir.hpp"
 #include "fsim/semantic/model.hpp"
 #include "fsim/semantic/vhdl_hir.hpp"
+#include "fsim/semantic/vhdl_subtype_marks.hpp"
 #include "fsim/version.hpp"
 #include "fsim/runtime/simir.hpp"
 
@@ -1249,9 +1250,12 @@ struct FstTraceType {
             runtime::canonical_fst_type_metadata(metadata)
         };
     }
+    // An object whose type mark denotes STD.STANDARD TIME or its subtype
+    // DELAY_LENGTH (IEEE 1076-2019 16.3), by the identity analysis stored on
+    // the mark (SignalInfo::vhdl_standard_mark), never by its spelling.
     if (language == semantic::Language::vhdl
-        && ((signal.builtin_nominal && signal.nominal_type == "time")
-            || (signal.nominal_type.empty() && signal.type_name == "time"))) {
+        && semantic::vhdl::standard_base_type(signal.vhdl_standard_mark)
+            == support::StandardDeclaration::time) {
         metadata.kind = runtime::FstExtendedTypeKind::VhdlTime;
         metadata.language = runtime::FstTypeLanguage::Vhdl;
         return {

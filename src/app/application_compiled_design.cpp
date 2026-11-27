@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "application_internal.hpp"
 #include "application_design_artifact_codec_internal.hpp"
+#include "application_standard_library_artifact.hpp"
 
 #include "fsim/semantic/compiled_design_linker.hpp"
 #include "fsim/support/native_filesystem.hpp"
@@ -830,6 +831,46 @@ ProjectedSemanticSourceRecords project_semantic_source_names(
 
 } // namespace
 
+std::string display_source_name(std::string name)
+{
+    const auto logical = support::path_from_utf8(name);
+    if (const auto file = standard_library_source_file(logical)) {
+        std::error_code error;
+        if (support::native_fs::is_regular_file(*file, error)) {
+            return support::path_to_utf8(*file);
+        }
+    }
+    return name;
+}
+
+std::string display_expansion_description(std::string description)
+{
+    for (const auto& embedded : expansion_source_paths(description)) {
+        if (!is_standard_library_source_name(embedded)) {
+            continue;
+        }
+        const auto logical = support::path_to_utf8(embedded);
+        const auto file = display_source_name(logical);
+        if (file == logical) {
+            continue;
+        }
+        // Only whole embedded names: one starts the text or follows a
+        // space or quote.
+        std::size_t offset = 0;
+        while ((offset = description.find(logical, offset))
+            != std::string::npos) {
+            if (offset != 0U && description[offset - 1U] != ' '
+                && description[offset - 1U] != '\'') {
+                offset += logical.size();
+                continue;
+            }
+            description.replace(offset, logical.size(), file);
+            offset += file.size();
+        }
+    }
+    return description;
+}
+
 std::string stable_cache_source_name(
     const std::filesystem::path& path,
     const std::filesystem::path& base_directory)
@@ -839,6 +880,12 @@ std::string stable_cache_source_name(
             normalized, base_directory)) {
         return support::path_to_utf8(
             std::filesystem::path { "project" } / *relative);
+    }
+    // A file in fsim's standard library directory (a UVM include file) is
+    // named logically, so fsim's install location does not change the
+    // identity ($unit names, cache keys).
+    if (const auto standard = standard_library_source_name(normalized)) {
+        return support::path_to_utf8(*standard);
     }
     return support::path_to_utf8(normalized);
 }

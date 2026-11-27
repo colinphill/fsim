@@ -1,4 +1,4 @@
--- fsim-expect: FSIM-ELAB-VHCALL-003 std=2008
+-- fsim-expect: FSIM-VHDL-ASSOC-002 std=2008
 -- SPDX-License-Identifier: Apache-2.0
 entity vhdl_function_signal_formal_variable_actual_rejected_batch59 is
 end entity;

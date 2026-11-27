@@ -466,10 +466,13 @@ Lowerer::HirVhdlFileImageResult Lowerer::lower_hir_vhdl_file_image(
                         }
                         return nullptr;
                     }();
-                    array != nullptr && !array->array_dimensions.empty()
-                    && simple_type_name(array->array_dimensions.front().index_subtype.spelling)
-                        == "positive") {
-                    left = 1;
+                    array != nullptr && !array->array_dimensions.empty()) {
+                    // The index subtype's left bound, by its stored
+                    // declaration or STANDARD row (POSITIVE: 1).
+                    if (const auto index = hir_vhdl_index_subtype_range(
+                            array->array_dimensions.front().index_subtype)) {
+                        left = index->left;
+                    }
                 }
                 range.left = left;
                 range.right = left + static_cast<std::int64_t>(*value_width / part_width) - 1;

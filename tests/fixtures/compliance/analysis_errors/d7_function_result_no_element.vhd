@@ -1,4 +1,4 @@
--- fsim-expect: FSIM-ELAB-VHNAME-014 std=1993
+-- fsim-expect: FSIM-VHDL-NAME-010 std=1993
 -- SPDX-License-Identifier: Apache-2.0
 -- IEEE 1076-2019 8.3: a selected name whose prefix is a function call
 -- selects an element of the record the function returns.

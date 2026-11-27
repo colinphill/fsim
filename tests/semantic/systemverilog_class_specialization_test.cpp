@@ -538,6 +538,72 @@ void test_rejections()
     }
 }
 
+// Gate BD2 K4: a class unit binds the parameters of a specialization and
+// of its bases, derived first, as actual identities; the unit evaluates a
+// localparam's initializer itself.
+void test_class_unit_actual_identities()
+{
+    const auto fixture = make_fixture();
+    auto result = sv::specialize_classes(fixture.design);
+    assert(result.ok());
+    const sv::ClassSpecializationIndex index { std::move(result) };
+    const auto& derived = find_declaration(
+        index.result(), "work::pkg::Derived", "4");
+    const auto derived_id = index.find(derived.specialization_identity);
+    assert(derived_id);
+    assert(index.parameterized(*derived_id));
+    assert(index.bound(*derived_id));
+
+    // Without an encoder a value keeps its canonical identity beside its
+    // actual expression; a type binds its type.
+    const auto plain = index.unit_actual_identities(*derived_id);
+    assert(plain.size() >= 3U);
+    assert(plain[0].declaration == fixture.derived_value_parameter);
+    assert(plain[0].identity == "value{integer:4}");
+    assert(plain[0].actual_expression && !plain[0].systemverilog_type);
+    assert(plain[1].declaration == fixture.derived_type_parameter);
+    assert(plain[1].systemverilog_type && !plain[1].actual_expression);
+    // Every formal is bound once, and every formal of the frame is bound.
+    for (std::size_t first { }; first < plain.size(); ++first) {
+        for (std::size_t second { first + 1U }; second < plain.size();
+             ++second) {
+            assert(plain[first].declaration != plain[second].declaration);
+        }
+    }
+    // Every parameter of the chain, and every formal its actuals read, is
+    // bound.
+    const auto is_bound = [&](const DeclarationId formal) {
+        return std::ranges::any_of(plain, [&](const auto& actual) {
+            return actual.declaration == formal;
+        });
+    };
+    for (std::optional chain { *derived_id }; chain;
+         chain = index.base(*chain)) {
+        for (const auto& parameter : index.at(*chain).parameters) {
+            assert(is_bound(parameter.declaration));
+            for (const auto& binding : parameter.context_bindings) {
+                assert(is_bound(binding.first));
+            }
+        }
+    }
+    // The base's WIDTH is bound after the derived class's parameters.
+    const auto base_id = index.base(*derived_id);
+    assert(base_id);
+    const auto& base_width = index.at(*base_id).parameters.front();
+    const auto base_actual = std::ranges::find(plain, base_width.declaration,
+        &SpecializedHirActualIdentity::declaration);
+    assert(base_actual != plain.end() && base_actual - plain.begin() >= 2);
+
+    // An encoder gives a value parameter its identity.
+    const auto encoded = index.unit_actual_identities(*derived_id,
+        [](const sv::SpecializedClassParameter& parameter)
+            -> std::optional<std::string> {
+            return "encoded:" + parameter.name;
+        });
+    assert(encoded[0].identity == "encoded:WIDTH");
+    assert(encoded[1].identity == plain[1].identity);
+}
+
 } // namespace
 
 int main()
@@ -545,4 +611,5 @@ int main()
     test_defaults_relations_layout_and_members();
     test_explicit_actuals_are_canonical_and_deterministic();
     test_rejections();
+    test_class_unit_actual_identities();
 }

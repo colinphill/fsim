@@ -7,6 +7,8 @@
 #include "fsim/support/symbol.hpp"
 
 #include <cstdint>
+#include <functional>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -283,6 +285,11 @@ decode_systemverilog_string_literal(std::string_view spelling);
 struct LexResult {
   std::vector<Token> tokens;
   std::vector<Diagnostic> diagnostics;
+  // Location-independent names of the files the tokens come from (a source
+  // inside the project is named relative to it), keyed by their physical
+  // source name. The parser names a file's $unit package from it, so the
+  // compiled bytes do not depend on where the project lies.
+  std::map<std::string, std::string, std::less<>> source_identities;
 
   [[nodiscard]] bool ok() const { return !has_errors(diagnostics); }
 };

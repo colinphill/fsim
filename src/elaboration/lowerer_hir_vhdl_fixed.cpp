@@ -94,12 +94,22 @@ PackedLogic4 fixed_integer_value(
     return result.promoted_to_logic9();
 }
 
-// FROM_STRING and FROM_BSTRING read a binary string whose leftmost
-// character is the LEFT_INDEX bit (IEEE 1076-2019 fixed_generic_pkg).
-bool fixed_binary_string_function(const std::string_view name)
+// The native designator of a fixed_generic_pkg callee (stamped into every
+// instance of the package); none for any other callee.
+using FixedName = std::optional<semantic::VhdlNativeName>;
+
+FixedName fixed_native_name(const semantic::VhdlNativeIntrinsic* const native)
 {
-    return name == "from_string" || name == "from_bstring"
-        || name == "from_binary_string";
+    return native != nullptr ? FixedName { native->name } : std::nullopt;
+}
+
+// FROM_STRING and FROM_BSTRING read a binary string whose leftmost
+// character is the LEFT_INDEX bit (IEEE 1076-2019 fixed_generic_pkg). The
+// aliases FROM_BSTRING and FROM_BINARY_STRING denote FROM_STRING (6.6.3):
+// the callee identity is FROM_STRING's.
+bool fixed_binary_string_function(const FixedName name)
+{
+    return name == semantic::VhdlNativeName::from_string;
 }
 
 PackedLogic4 one_hot_value(
@@ -121,40 +131,45 @@ PackedLogic4 low_ones_value(const std::size_t count, const std::size_t width)
     return result.promoted_to_logic9();
 }
 
-bool fixed_shift_function(const std::string_view name)
+bool fixed_shift_function(const FixedName name)
 {
-    return name == "shift_left" || name == "shift_right";
+    return name == semantic::VhdlNativeName::shift_left
+        || name == semantic::VhdlNativeName::shift_right;
 }
 
 // UFIXED_HIGH, SFIXED_LOW and their relatives give the index bounds of an
 // operation's result (IEEE 1076-2019 fixed_generic_pkg).
-bool fixed_bound_function(const std::string_view name)
+bool fixed_bound_function(const FixedName name)
 {
-    return name == "ufixed_high" || name == "ufixed_low"
-        || name == "sfixed_high" || name == "sfixed_low";
+    using Name = semantic::VhdlNativeName;
+    return name == Name::ufixed_high || name == Name::ufixed_low
+        || name == Name::sfixed_high || name == Name::sfixed_low;
 }
 
-// "rem" and "mod" of the fixed types (fixed_generic_pkg-body :713-912).
-bool fixed_remainder_operator(const std::string_view text)
+// The operators of the fixed types, by the operator symbol of the node
+// (IEEE 1076-2019 9.2; gate BD2 E7.1): the callee is already known to be
+// the fixed_generic_pkg operator, so the symbol only selects within it.
+// "rem" and "mod" (fixed_generic_pkg-body :713-912).
+bool fixed_remainder_operator(const support::VhdlOperator op)
 {
-    return support::equal_ignoring_ascii_case(text, "rem");
+    return op == support::VhdlOperator::rem;
 }
 
-bool fixed_modulo_operator(const std::string_view text)
+bool fixed_modulo_operator(const support::VhdlOperator op)
 {
-    return support::equal_ignoring_ascii_case(text, "mod");
+    return op == support::VhdlOperator::mod;
 }
 
-bool fixed_arithmetic_operator(const std::string_view text)
+bool fixed_arithmetic_operator(const support::VhdlOperator op)
 {
-    return text == "+" || text == "-" || text == "*" || text == "/"
-        || fixed_remainder_operator(text) || fixed_modulo_operator(text);
+    return op == support::VhdlOperator::plus
+        || op == support::VhdlOperator::minus
+        || support::is_multiplying(op);
 }
 
-bool fixed_relational_operator(const std::string_view text)
+bool fixed_relational_operator(const support::VhdlOperator op)
 {
-    return text == "=" || text == "/=" || text == "<" || text == "<="
-        || text == ">" || text == ">=";
+    return support::is_relational(op);
 }
 
 // The widest intermediate value the division and remainder lowerings build;
@@ -292,7 +307,7 @@ std::optional<Lowerer::HirVhdlFixedRange> Lowerer::hir_vhdl_fixed_range(
         return misc;
     }
     if (source.kind == semantic::vhdl::ExpressionKind::binary) {
-        if (!fixed_arithmetic_operator(source.text)
+        if (!fixed_arithmetic_operator(source.operator_symbol)
             || !is_hir_vhdl_fixed_operator(expression_id)) {
             return std::nullopt;
         }
@@ -305,23 +320,23 @@ std::optional<Lowerer::HirVhdlFixedRange> Lowerer::hir_vhdl_fixed_range(
         }
         // The result ranges of the fixed_generic_pkg operators.
         const auto signed_value = lhs->signed_value;
-        if (fixed_remainder_operator(source.text)
-            || fixed_modulo_operator(source.text)) {
+        if (fixed_remainder_operator(source.operator_symbol)
+            || fixed_modulo_operator(source.operator_symbol)) {
             // "rem": (min(a,c) downto min(b,d)); "mod" of ufixed the same,
             // of sfixed (c downto min(b,d)) (fixed_generic_pkg-body
             // :713-912).
             const auto right = std::min(lhs->right, rhs->right);
             return HirVhdlFixedRange {
-                fixed_modulo_operator(source.text) && signed_value
+                fixed_modulo_operator(source.operator_symbol) && signed_value
                     ? rhs->left
                     : std::min(lhs->left, rhs->left),
                 right, signed_value };
         }
-        if (source.text == "*") {
+        if (source.operator_symbol == support::VhdlOperator::times) {
             return HirVhdlFixedRange { lhs->left + rhs->left + 1,
                 lhs->right + rhs->right, signed_value };
         }
-        if (source.text == "/") {
+        if (source.operator_symbol == support::VhdlOperator::divide) {
             return signed_value
                 ? HirVhdlFixedRange { lhs->left - rhs->right + 1,
                       lhs->right - rhs->left, true }
@@ -442,7 +457,8 @@ Lowerer::hir_vhdl_fixed_call_range(
     if (const auto misc = hir_vhdl_fixed_misc_range(expression_id, depth)) {
         return misc;
     }
-    const auto name = hir_vhdl_template_name(expression_id, semantic::VhdlNativePackage::ieee_fixed_generic_pkg);
+    const auto name = fixed_native_name(hir_vhdl_template_native(expression_id,
+        semantic::VhdlNativePackage::ieee_fixed_generic_pkg));
     if (fixed_shift_function(name)) {
         return support::with_stack([&] { return hir_vhdl_fixed_range(source.operands.front(), depth + 1U); });
     }
@@ -867,8 +883,8 @@ bool Lowerer::is_hir_vhdl_fixed_operator(
     if (!expression || expression->vhdl == nullptr
         || expression->vhdl->kind != semantic::vhdl::ExpressionKind::binary
         || expression->vhdl->operands.size() != 2U
-        || (!fixed_arithmetic_operator(expression->vhdl->text)
-            && !fixed_relational_operator(expression->vhdl->text))) {
+        || (!fixed_arithmetic_operator(expression->vhdl->operator_symbol)
+            && !fixed_relational_operator(expression->vhdl->operator_symbol))) {
         return false;
     }
     const auto& source = *expression->vhdl;
@@ -898,24 +914,10 @@ bool Lowerer::is_hir_vhdl_fixed_operator(
             return false;
         }
         std::optional<semantic::DeclarationId> actual;
-        bool bound { };
-        for (auto frame = hir_generic_binding_frames_.rbegin();
-             frame != hir_generic_binding_frames_.rend() && !bound; ++frame) {
-            const auto binding = std::ranges::find(
-                *frame, *formal, &HirGenericBinding::formal);
-            if (binding != frame->end()) {
-                bound = true;
-                actual = binding->actual_declaration;
-            }
-        }
-        if (!bound) {
-            const auto& actuals
-                = specialized_hir_unit_->specialization().actual_identities;
-            const auto identity = std::ranges::find(actuals, *formal,
-                &semantic::SpecializedHirActualIdentity::declaration);
-            if (identity != actuals.end()) {
-                actual = identity->actual_declaration;
-            }
+        if (const auto* const identity
+            = specialized_hir_unit_->specialization().actual_identities.find(
+                *formal)) {
+            actual = identity->actual_declaration;
         }
         // A formal left to its visible default (`is <>`) has no actual
         // identity; its operands being fixed values decides, as before.
@@ -923,7 +925,7 @@ bool Lowerer::is_hir_vhdl_fixed_operator(
             return false;
         }
     }
-    const auto comparison = fixed_relational_operator(source.text);
+    const auto comparison = fixed_relational_operator(source.operator_symbol);
     const auto lhs = hir_vhdl_fixed_operand_range_for(
         source.operands[0], source.operands[1], comparison);
     const auto rhs = lhs
@@ -942,7 +944,7 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_fixed_operator(
     const auto expression = specialized_hir_unit_->find_expression(
         expression_id);
     const auto& source = *expression->vhdl;
-    const auto comparison = fixed_relational_operator(source.text);
+    const auto comparison = fixed_relational_operator(source.operator_symbol);
     const auto lhs_range = hir_vhdl_fixed_operand_range_for(
         source.operands[0], source.operands[1], comparison);
     const auto rhs_range = hir_vhdl_fixed_operand_range_for(
@@ -1004,7 +1006,7 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_fixed_operator(
             Binary { operation, destination, left_value, right_value });
         return destination;
     };
-    if (fixed_relational_operator(source.text)) {
+    if (fixed_relational_operator(source.operator_symbol)) {
         // Both values exactly, at a common binary point (the body resizes
         // both to (max(l'high, r'high) downto min(l'low, r'low)) and compares
         // the numeric_std values, :2068-2414).
@@ -1015,15 +1017,17 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_fixed_operator(
             aligned(*lhs, *lhs_range, right, width));
         const auto b = lower_hir_vhdl_fixed_logic(
             aligned(*rhs, *rhs_range, right, width));
-        const auto operation = source.text == "=" ? BinaryOperator::equal
-            : source.text == "/=" ? BinaryOperator::not_equal
-            : source.text == "<"
+        using Op = support::VhdlOperator;
+        const auto op = source.operator_symbol;
+        const auto operation = op == Op::eq ? BinaryOperator::equal
+            : op == Op::ne ? BinaryOperator::not_equal
+            : op == Op::lt
             ? (signed_value ? BinaryOperator::less_signed
                             : BinaryOperator::less_unsigned)
-            : source.text == "<="
+            : op == Op::le
             ? (signed_value ? BinaryOperator::less_equal_signed
                             : BinaryOperator::less_equal_unsigned)
-            : source.text == ">"
+            : op == Op::gt
             ? (signed_value ? BinaryOperator::greater_signed
                             : BinaryOperator::greater_unsigned)
             : (signed_value ? BinaryOperator::greater_equal_signed
@@ -1058,7 +1062,8 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_fixed_operator(
         process_.operations.emplace_back(
             CopyRegister { compared_flag, compared });
         const auto fallback = load_integer(
-            source.text == "/=" ? 1 : 0, 1U, frontend::ValueDomain::Boolean);
+            source.operator_symbol == support::VhdlOperator::ne ? 1 : 0, 1U,
+            frontend::ValueDomain::Boolean);
         const auto result = allocate_register(1U,
             frontend::ValueDomain::Boolean);
         process_.operations.emplace_back(ConditionalSelect {
@@ -1077,7 +1082,8 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_fixed_operator(
             emit_hir_vhdl_fixed_report(both_known,
                 "\"" + std::string { source.text } + "\": metavalue "
                     "detected, returning "
-                    + (source.text == "/=" ? "TRUE" : "FALSE"),
+                    + (source.operator_symbol == support::VhdlOperator::ne
+                            ? "TRUE" : "FALSE"),
                 AssertionSeverity::warning, span);
         }
         return result;
@@ -1087,14 +1093,16 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_fixed_operator(
         return std::nullopt;
     }
     const auto width = width_of(*result_range);
-    if (source.text == "+" || source.text == "-") {
+    if (source.operator_symbol == support::VhdlOperator::plus
+        || source.operator_symbol == support::VhdlOperator::minus) {
         const auto a = aligned(*lhs, *lhs_range, result_range->right, width);
         const auto b = aligned(*rhs, *rhs_range, result_range->right, width);
-        return binary(source.text == "+" ? BinaryOperator::add_unsigned
-                                         : BinaryOperator::subtract_unsigned,
+        return binary(source.operator_symbol == support::VhdlOperator::plus
+                ? BinaryOperator::add_unsigned
+                : BinaryOperator::subtract_unsigned,
             a, b, width, frontend::ValueDomain::Logic9);
     }
-    if (source.text == "*") {
+    if (source.operator_symbol == support::VhdlOperator::times) {
         return binary(BinaryOperator::multiply_unsigned,
             resize_register(*lhs, width, signed_value),
             resize_register(*rhs, width, signed_value), width,
@@ -1111,10 +1119,10 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_fixed_operator(
     const HirVhdlFixedValue left_value { *lhs, *lhs_range };
     const HirVhdlFixedValue right_value { *rhs, *rhs_range };
     std::optional<HirVhdlFixedValue> value;
-    if (source.text == "/") {
+    if (source.operator_symbol == support::VhdlOperator::divide) {
         value = lower_hir_vhdl_fixed_divide(left_value, right_value,
             instance->style.round, instance->guard_bits, span);
-    } else if (fixed_remainder_operator(source.text)) {
+    } else if (fixed_remainder_operator(source.operator_symbol)) {
         value = lower_hir_vhdl_fixed_remainder(left_value, right_value,
             instance->style.round, instance->guard_bits, span);
     } else {
@@ -1167,9 +1175,9 @@ bool Lowerer::is_hir_vhdl_fixed_unary(
     if (native == nullptr) {
         // Without an identity, only these two spellings can be the
         // operator.
-        return expression->vhdl->text == "-"
-            || support::equal_ignoring_ascii_case(
-                expression->vhdl->text, "abs");
+        return expression->vhdl->operator_symbol == support::VhdlOperator::minus
+            || expression->vhdl->operator_symbol
+                == support::VhdlOperator::abs;
     }
     return true;
 }
@@ -1196,7 +1204,8 @@ bool Lowerer::is_hir_vhdl_fixed_function(
     const auto& source = *expression->vhdl;
     // The callee is a native declaration of fixed_generic_pkg (any
     // instance of it); other packages overload these names.
-    const auto name = hir_vhdl_template_name(expression_id, semantic::VhdlNativePackage::ieee_fixed_generic_pkg);
+    const auto name = fixed_native_name(hir_vhdl_template_native(expression_id,
+        semantic::VhdlNativePackage::ieee_fixed_generic_pkg));
     {
         // The operations the package body defines on fixed values: the
         // first operand is one (a SATURATE of two bounds has none).
@@ -1226,10 +1235,12 @@ bool Lowerer::is_hir_vhdl_fixed_function(
         && hir_vhdl_template_native(expression_id,
                semantic::VhdlNativePackage::ieee_fixed_generic_pkg)->name
             == semantic::VhdlNativeName::to_integer);
-    const bool fixed_operand = name == "to_real" || to_integer_call
+    using Name = semantic::VhdlNativeName;
+    const bool fixed_operand = name == Name::to_real || to_integer_call
         || fixed_shift_function(name)
-        || (name == "resize" && source.operands.size() != 3U);
-    if (name != "to_ufixed" && name != "to_sfixed" && name != "resize"
+        || (name == Name::resize && source.operands.size() != 3U);
+    if (name != Name::to_ufixed && name != Name::to_sfixed
+        && name != Name::resize
         && !fixed_binary_string_function(name) && !fixed_operand
         && !fixed_bound_function(name)) {
         return false;
@@ -1258,7 +1269,7 @@ Lowerer::hir_vhdl_fixed_function_profile(
         expression_id);
     const auto& source = *expression->vhdl;
     if (source.kind == semantic::vhdl::ExpressionKind::binary) {
-        if (fixed_relational_operator(source.text)) {
+        if (fixed_relational_operator(source.operator_symbol)) {
             return HirVhdlIntrinsicProfile {
                 1U, frontend::ValueDomain::Boolean, false };
         }
@@ -1304,13 +1315,9 @@ Lowerer::hir_vhdl_fixed_function_profile(
                 native->name == Name::to_signed };
         }
     }
-    const auto name = hir_vhdl_template_name(expression_id, semantic::VhdlNativePackage::ieee_fixed_generic_pkg);
-    const bool to_integer_call = (hir_vhdl_template_native(expression_id,
-                semantic::VhdlNativePackage::ieee_fixed_generic_pkg)
-            != nullptr
-        && hir_vhdl_template_native(expression_id,
-               semantic::VhdlNativePackage::ieee_fixed_generic_pkg)->name
-            == semantic::VhdlNativeName::to_integer);
+    const auto name = fixed_native_name(hir_vhdl_template_native(expression_id,
+        semantic::VhdlNativePackage::ieee_fixed_generic_pkg));
+    const bool to_integer_call = name == semantic::VhdlNativeName::to_integer;
     if (fixed_bound_function(name) || to_integer_call) {
         return HirVhdlIntrinsicProfile {
             static_cast<std::size_t>(
@@ -1320,7 +1327,7 @@ Lowerer::hir_vhdl_fixed_function_profile(
             true,
         };
     }
-    if (name == "to_real") {
+    if (name == semantic::VhdlNativeName::to_real) {
         return HirVhdlIntrinsicProfile {
             64U, frontend::ValueDomain::Bit2, false };
     }
@@ -1431,7 +1438,7 @@ Lowerer::HirVhdlIntrinsicAttempt Lowerer::lower_hir_vhdl_fixed_function(
             semantic::VhdlNativePackage::ieee_fixed_generic_pkg);
         const auto absolute = native != nullptr
             ? native->name == semantic::VhdlNativeName::op_abs
-            : support::equal_ignoring_ascii_case(source.text, "abs");
+            : source.operator_symbol == support::VhdlOperator::abs;
         const auto value = lower_hir_vhdl_fixed_negate(
             HirVhdlFixedValue { *operand, *operand_range }, absolute);
         if (expected_width != 0U && expected_width != register_width(value.value)) {
@@ -1466,11 +1473,17 @@ Lowerer::HirVhdlIntrinsicAttempt Lowerer::lower_hir_vhdl_fixed_function(
             ? hir_source_span(record->vhdl->source)
             : span;
     };
-    const auto name = hir_vhdl_template_name(expression_id, semantic::VhdlNativePackage::ieee_fixed_generic_pkg);
-    const auto conversion = name == "to_ufixed" || name == "to_sfixed";
+    using Name = semantic::VhdlNativeName;
+    const auto native_name = fixed_native_name(hir_vhdl_template_native(
+        expression_id, semantic::VhdlNativePackage::ieee_fixed_generic_pkg));
+    // The callee's designator, for diagnostics only.
+    const auto name = hir_vhdl_template_name(expression_id,
+        semantic::VhdlNativePackage::ieee_fixed_generic_pkg);
+    const auto conversion = native_name == Name::to_ufixed
+        || native_name == Name::to_sfixed;
     const auto integer_width = static_cast<std::size_t>(
         frontend::vhdl_predefined_integer_storage_width(vhdl_integer_standard()));
-    if (fixed_bound_function(name)) {
+    if (fixed_bound_function(native_name)) {
         // (LEFT, RIGHT [, OPERATION [, LEFT2, RIGHT2]]) or
         // (SIZE_RES [, OPERATION [, SIZE_RES2]]).
         const auto& operands = source.operands;
@@ -1521,8 +1534,12 @@ Lowerer::HirVhdlIntrinsicAttempt Lowerer::lower_hir_vhdl_fixed_function(
                 name + " requires locally static index bounds", span);
             return { true, std::nullopt };
         }
-        const auto value = support::vhdl_fixed_bound(name.ends_with("_high"),
-            name.starts_with("sfixed"), primary->first, primary->second,
+        const auto value = support::vhdl_fixed_bound(
+            native_name == Name::ufixed_high
+                || native_name == Name::sfixed_high,
+            native_name == Name::sfixed_high
+                || native_name == Name::sfixed_low,
+            primary->first, primary->second,
             operation, secondary->first, secondary->second);
         return { true, load_integer(value, integer_width,
                            frontend::ValueDomain::Integer) };
@@ -1532,25 +1549,20 @@ Lowerer::HirVhdlIntrinsicAttempt Lowerer::lower_hir_vhdl_fixed_function(
         attempt.handled) {
         return attempt;
     }
-    const bool to_integer_call = (hir_vhdl_template_native(expression_id,
-                semantic::VhdlNativePackage::ieee_fixed_generic_pkg)
-            != nullptr
-        && hir_vhdl_template_native(expression_id,
-               semantic::VhdlNativePackage::ieee_fixed_generic_pkg)->name
-            == semantic::VhdlNativeName::to_integer);
-    if (name == "to_real" || to_integer_call
-        || fixed_shift_function(name)) {
+    const bool to_integer_call = native_name == Name::to_integer;
+    if (native_name == Name::to_real || to_integer_call
+        || fixed_shift_function(native_name)) {
         const auto range = hir_vhdl_fixed_range(source.operands.front());
         const auto width = static_cast<std::size_t>(
             range->left - range->right + 1);
-        if (!fixed_shift_function(name)
+        if (!fixed_shift_function(native_name)
             && source.operands.size() != (to_integer_call ? 3U : 1U)
             && source.operands.size() != 1U) {
             report("FSIM-ELAB-VHFIX-001",
                 name + " requires a value and optionally both styles", span);
             return { true, std::nullopt };
         }
-        if (fixed_shift_function(name)) {
+        if (fixed_shift_function(native_name)) {
             if (source.operands.size() != 2U) {
                 report("FSIM-ELAB-VHFIX-001",
                     name + " requires a value and a shift count", span);
@@ -1567,7 +1579,7 @@ Lowerer::HirVhdlIntrinsicAttempt Lowerer::lower_hir_vhdl_fixed_function(
             const auto shifted = allocate_register(
                 width, frontend::ValueDomain::Logic9);
             process_.operations.emplace_back(Shift {
-                name == "shift_left" ? ShiftOperator::logical_left
+                native_name == Name::shift_left ? ShiftOperator::logical_left
                     : range->signed_value ? ShiftOperator::arithmetic_right
                                           : ShiftOperator::logical_right,
                 shifted, *value, *count, false });
@@ -1613,8 +1625,9 @@ Lowerer::HirVhdlIntrinsicAttempt Lowerer::lower_hir_vhdl_fixed_function(
             process_.operations.emplace_back(
                 UnaryNot { no_metavalue, metavalue });
             emit_hir_vhdl_fixed_report(no_metavalue,
-                std::string { to_integer_call ? "TO_INTEGER" : "TO_REAL" }
-                    + (range->signed_value ? " (sfixed)" : " (ufixed)")
+                // The package body's message (fixed_generic_pkg-body).
+                std::string { to_integer_call ? "TO_INTEGER (" : "TO_REAL (" }
+                    + (range->signed_value ? "sfixed)" : "ufixed)")
                     + ": metavalue detected, returning "
                     + (to_integer_call ? "0" : "0.0"),
                 AssertionSeverity::warning, span);
@@ -1806,7 +1819,7 @@ Lowerer::HirVhdlIntrinsicAttempt Lowerer::lower_hir_vhdl_fixed_function(
         return { true, std::nullopt };
     }
 
-    if (fixed_binary_string_function(name)) {
+    if (fixed_binary_string_function(native_name)) {
         const auto text = specialized_hir_unit_->evaluate_string_expression(
             source.operands.front());
         if (!text || text->size() != result_width

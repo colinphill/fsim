@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "fsim/semantic/systemverilog_hir.hpp"
+#include "fsim/semantic/lookup_verify.hpp"
 #include "fsim/support/stack_growth.hpp"
 
 #include <cstdlib>
@@ -447,7 +448,8 @@ namespace {
 // The record with an id in a span of records (gate BD2 E1 R1): the dense
 // position is checked first, any other layout answers from a map of the
 // first position of each id, built once per validation call on the first
-// lookup that is not dense. Same answers as find_by_id's search.
+// lookup that is not dense (verify mode checks the map once, when built).
+// Same answers as find_by_id's search.
 template <typename Record>
 class SpanIdIndex {
 public:
@@ -464,7 +466,6 @@ public:
         }
         if (id.value() < records_.size()
             && records_[id.value()].id == id) {
-            shadow(id, &records_[id.value()]);
             return &records_[id.value()];
         }
         if (!built_) {
@@ -475,41 +476,20 @@ public:
                     records_[position].id.value(), position);
             }
             built_ = true;
+            verify_first_match_index("systemverilog_hir.cpp:SpanIdIndex",
+                records_, positions_.size(), [](const Record&) { return true; },
+                [](const Record& record) { return record.id.value(); },
+                [&](const std::uint32_t key) -> const Record* {
+                    const auto found = positions_.find(key);
+                    return found == positions_.end() ? nullptr
+                                                     : &records_[found->second];
+                });
         }
         const auto found = positions_.find(id.value());
-        const auto* const result = found == positions_.end()
-            ? nullptr
-            : &records_[found->second];
-        shadow(id, result);
-        return result;
+        return found == positions_.end() ? nullptr : &records_[found->second];
     }
 
 private:
-    // BD2 E2 shadow (verify only): the 2ca63ec8 find_by_id (dense position,
-    // else a search of the span).
-    template <typename Tag>
-    void shadow(const Id<Tag> id, const Record* answer) const
-    {
-        if (!semantic::detail::verify_lookup_shadow()) {
-            return;
-        }
-        const Record* old_answer = nullptr;
-        if (id.value() < records_.size() && records_[id.value()].id == id) {
-            old_answer = &records_[id.value()];
-        } else {
-            for (const auto& record : records_) {
-                if (record.id == id) {
-                    old_answer = &record;
-                    break;
-                }
-            }
-        }
-        if (old_answer != answer) {
-            semantic::detail::lookup_shadow_mismatch(
-                "systemverilog_hir.cpp:SpanIdIndex::find: record by id");
-        }
-    }
-
     std::span<const Record> records_;
     mutable bool built_ { };
     mutable std::unordered_map<std::uint32_t, std::size_t> positions_;
@@ -528,10 +508,10 @@ const Statement* statement_for(
 }
 
 // The first class of a span with each identity / enclosing scope (gate BD2
-// E1 R1), built once per validation call.
+// E1 R1), built once per validation call (verify mode checks both maps
+// then).
 struct ClassIndex {
     explicit ClassIndex(const std::span<const ClassDeclaration> classes)
-        : classes_(classes)
     {
         by_identity.reserve(classes.size());
         by_scope.reserve(classes.size());
@@ -540,59 +520,37 @@ struct ClassIndex {
                 class_declaration_identity(declaration), &declaration);
             by_scope.emplace(declaration.scope.value(), &declaration);
         }
+        const auto all = [](const ClassDeclaration&) { return true; };
+        verify_first_match_index("systemverilog_hir.cpp:ClassIndex identity",
+            classes, by_identity.size(), all,
+            [](const ClassDeclaration& declaration) {
+                return class_declaration_identity(declaration);
+            },
+            [&](const std::string& identity) { return find(identity); });
+        verify_first_match_index("systemverilog_hir.cpp:ClassIndex scope",
+            classes, by_scope.size(), all,
+            [](const ClassDeclaration& declaration) {
+                return declaration.scope;
+            },
+            [&](const ScopeId scope) { return find_by_scope(scope); });
     }
 
     [[nodiscard]] const ClassDeclaration* find(
         const std::string_view identity) const
     {
         const auto found = by_identity.find(std::string { identity });
-        const auto* const result
-            = found == by_identity.end() ? nullptr : found->second;
-        if (semantic::detail::verify_lookup_shadow()) {
-            // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
-            const auto old_found = std::ranges::find_if(
-                classes_, [&](const ClassDeclaration& declaration) {
-                    return class_declaration_identity(declaration) == identity;
-                });
-            const auto* const old_result = old_found == classes_.end()
-                ? nullptr
-                : &*old_found;
-            if (old_result != result) {
-                semantic::detail::lookup_shadow_mismatch(
-                    "systemverilog_hir.cpp:ClassIndex::find: class by "
-                    "identity");
-            }
-        }
-        return result;
+        return found == by_identity.end() ? nullptr : found->second;
     }
 
     [[nodiscard]] const ClassDeclaration* find_by_scope(
         const ScopeId scope) const
     {
         const auto found = by_scope.find(scope.value());
-        const auto* const result
-            = found == by_scope.end() ? nullptr : found->second;
-        if (semantic::detail::verify_lookup_shadow()) {
-            // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
-            const auto old_found = std::ranges::find(
-                classes_, scope, &ClassDeclaration::scope);
-            const auto* const old_result = old_found == classes_.end()
-                ? nullptr
-                : &*old_found;
-            if (old_result != result) {
-                semantic::detail::lookup_shadow_mismatch(
-                    "systemverilog_hir.cpp:ClassIndex::find_by_scope: class "
-                    "by scope");
-            }
-        }
-        return result;
+        return found == by_scope.end() ? nullptr : found->second;
     }
 
     std::unordered_map<std::string, const ClassDeclaration*> by_identity;
     std::unordered_map<std::uint32_t, const ClassDeclaration*> by_scope;
-
-private:
-    std::span<const ClassDeclaration> classes_;
 };
 
 bool valid_source_origin(const Model& semantics, const SourceSpanId source,
@@ -1181,18 +1139,6 @@ std::string class_hir_error(const Model& semantics,
                     enclosing->nested_class_identities.begin(),
                     enclosing->nested_class_identities.end());
             }
-            if (semantic::detail::verify_lookup_shadow()) {
-                // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
-                const bool old_listed = std::ranges::find(
-                                            enclosing->nested_class_identities,
-                                            identity)
-                    != enclosing->nested_class_identities.end();
-                if (old_listed != nested_set->second.contains(identity)) {
-                    semantic::detail::lookup_shadow_mismatch(
-                        "systemverilog_hir.cpp:class_hir_error: nested class "
-                        "identity listed by the enclosing class");
-                }
-            }
             if (declaration.enclosing_identity
                     != class_declaration_identity(*enclosing)
                 || !nested_set->second.contains(identity)) {
@@ -1304,42 +1250,39 @@ std::string class_hir_error(const Model& semantics,
         }
         const auto parent = semantics.origins()[declaration.origin.value()]
                                 .parent;
-        const Declaration* owner = nullptr;
-        if (parent) {
-            // The first claimed typedef of this scope and origin, in
-            // table order (claims grow while the loop runs).
-            const auto candidates = typedefs_by_scope_origin.find(
-                typedef_key(declaration.scope, *parent));
-            if (candidates != typedefs_by_scope_origin.end()) {
+        // The first claimed typedef of this scope and origin, in table
+        // order (claims grow while the loop runs).
+        const auto* const owner = checked_find(
+            "systemverilog_hir.cpp:class_hir_error: claimed typedef owner of "
+            "an enumeration literal",
+            [&]() -> const Declaration* {
+                if (!parent) {
+                    return nullptr;
+                }
+                const auto candidates = typedefs_by_scope_origin.find(
+                    typedef_key(declaration.scope, *parent));
+                if (candidates == typedefs_by_scope_origin.end()) {
+                    return nullptr;
+                }
                 for (const auto* candidate : candidates->second) {
-                    if (closure.claimed_declarations.contains(
-                            candidate->id)) {
-                        owner = candidate;
-                        break;
+                    if (closure.claimed_declarations.contains(candidate->id)) {
+                        return candidate;
                     }
                 }
-            }
-        }
-        if (semantic::detail::verify_lookup_shadow()) {
-            // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
-            const auto old_owner = std::ranges::find_if(
-                declarations, [&](const Declaration& candidate) {
-                    return parent
-                        && candidate.scope == declaration.scope
-                        && candidate.form
-                            == DeclarationForm::typedef_declaration
-                        && candidate.origin == *parent
-                        && closure.claimed_declarations.contains(candidate.id);
-                });
-            const auto* const old_result = old_owner == declarations.end()
-                ? nullptr
-                : &*old_owner;
-            if (old_result != owner) {
-                semantic::detail::lookup_shadow_mismatch(
-                    "systemverilog_hir.cpp:class_hir_error: claimed typedef "
-                    "owner of an enumeration literal");
-            }
-        }
+                return nullptr;
+            },
+            [&]() -> const Declaration* {
+                const auto old_owner = std::ranges::find_if(
+                    declarations, [&](const Declaration& candidate) {
+                        return parent && candidate.scope == declaration.scope
+                            && candidate.form
+                                == DeclarationForm::typedef_declaration
+                            && candidate.origin == *parent
+                            && closure.claimed_declarations.contains(
+                                candidate.id);
+                    });
+                return old_owner == declarations.end() ? nullptr : &*old_owner;
+            });
         if (owner == nullptr
             || !valid_declaration_closure(closure, declaration.id,
                 declaration.scope, owner->origin)) {
@@ -1456,29 +1399,22 @@ const TypeDefinition* TypeNameIndex::unique(
         std::fprintf(stderr, "TypeNameIndex: out of memory building the index\n");
         std::abort();
     }
-    static const bool verify = [] {
-        const char* value = std::getenv("FSIM_VERIFY_LOOKUP_INDEXES");
-        return value != nullptr && value[0] == '1';
-    }();
-    if (verify) {
-        const TypeDefinition* searched = nullptr;
-        bool several = false;
-        for (const auto& candidate : types) {
-            if (candidate.name == name) {
-                several = searched != nullptr;
-                if (several) {
-                    break;
+    // A type renamed in place without a structure-generation change leaves
+    // the names stale; verify mode finds that writer.
+    return checked_find("TypeNameIndex::unique: type by name",
+        [&] { return result; },
+        [&]() -> const TypeDefinition* {
+            const TypeDefinition* searched = nullptr;
+            for (const auto& candidate : types) {
+                if (candidate.name == name) {
+                    if (searched != nullptr) {
+                        return nullptr;
+                    }
+                    searched = &candidate;
                 }
-                searched = &candidate;
             }
-        }
-        if ((several ? nullptr : searched) != result) {
-            std::fprintf(stderr,
-                "FSIM_VERIFY_LOOKUP_INDEXES: type name index disagrees with the search\n");
-            std::abort();
-        }
-    }
-    return result;
+            return searched;
+        });
 }
 
 const Expression* Hir::find_expression(const ExpressionId id) const noexcept
@@ -1668,8 +1604,68 @@ bool packed_element_builtin(
 
 } // namespace
 
+namespace {
+
+// Whether `type` spells its own shape rather than naming another type's.
+bool own_packed_shape(const TypeReference& type)
+{
+    return type.value_form || type.packed_range
+        || !type.packed_dimensions.empty() || type.executable_width
+        || type.container_form || !type.class_identity.empty()
+        || !type.target.target.valid();
+}
+
+NamedPackedDimensions compose_over_named_shape(TypeReference& reference,
+    const TypeReference* shape, TypeForm form);
+
+// The shape `target` selects through typedef aliases, and its form.
+std::pair<const TypeReference*, TypeForm> named_packed_shape(
+    TypeId target, const std::function<const TypeDefinition*(TypeId)>& types)
+{
+    std::vector<TypeId> visited;
+    while (target.valid()
+        && std::ranges::find(visited, target) == visited.end()) {
+        visited.push_back(target);
+        const auto* definition = types(target);
+        if (definition == nullptr
+            || definition->form == TypeForm::type_parameter) {
+            return { nullptr, TypeForm::type_parameter };
+        }
+        const auto& base = definition->base;
+        if (own_packed_shape(base)) {
+            return { &base, base.value_form.value_or(definition->form) };
+        }
+        target = base.target.target;
+    }
+    return { nullptr, TypeForm::unresolved };
+}
+
+} // namespace
+
 NamedPackedDimensions compose_named_packed_dimensions(
     TypeReference& reference, const Hir& hir)
+{
+    const auto [shape, form] = named_packed_shape(reference.target.target,
+        [&](const TypeId id) { return hir.find_type(id); });
+    return compose_over_named_shape(reference, shape, form);
+}
+
+NamedPackedDimensions compose_packed_dimensions_over(
+    TypeReference& reference, const TypeReference& bound,
+    const std::function<const TypeDefinition*(TypeId)>& types)
+{
+    if (own_packed_shape(bound)) {
+        return compose_over_named_shape(reference, &bound,
+            bound.value_form.value_or(TypeForm::packed_integral));
+    }
+    const auto [shape, form] = named_packed_shape(bound.target.target, types);
+    return compose_over_named_shape(reference, shape, form);
+}
+
+namespace {
+
+NamedPackedDimensions compose_over_named_shape(TypeReference& reference,
+    const TypeReference* const shape, const TypeForm form)
 {
     const auto extent = [](const PackedRange& range)
         -> std::optional<std::uint64_t> {
@@ -1681,29 +1677,6 @@ NamedPackedDimensions compose_named_packed_dimensions(
                        : *range.right - *range.left)
             + 1U;
     };
-    // The shape the name selects, through typedef aliases.
-    const TypeReference* shape { };
-    auto form = TypeForm::unresolved;
-    std::vector<TypeId> visited;
-    for (auto target = reference.target.target; target.valid()
-         && std::ranges::find(visited, target) == visited.end();) {
-        visited.push_back(target);
-        const auto* definition = hir.find_type(target);
-        if (definition == nullptr
-            || definition->form == TypeForm::type_parameter) {
-            return NamedPackedDimensions::deferred;
-        }
-        const auto& base = definition->base;
-        if (base.value_form || base.packed_range
-            || !base.packed_dimensions.empty() || base.executable_width
-            || base.container_form || !base.class_identity.empty()
-            || !base.target.target.valid()) {
-            shape = &base;
-            form = base.value_form.value_or(definition->form);
-            break;
-        }
-        target = base.target.target;
-    }
     if (shape == nullptr || form == TypeForm::type_parameter
         || (form == TypeForm::unresolved && !shape->executable_width)) {
         return NamedPackedDimensions::deferred;
@@ -1778,6 +1751,8 @@ NamedPackedDimensions compose_named_packed_dimensions(
     reference.packed_over_named_type = false;
     return NamedPackedDimensions::composed;
 }
+
+} // namespace
 
 void intern_names(Hir& hir)
 {

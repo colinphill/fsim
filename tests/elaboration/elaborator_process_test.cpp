@@ -470,7 +470,6 @@ endmodule
     assert(has_diagnostic(rejected_force, "FSIM-ELAB-SVFORCE-001"));
     assert(has_diagnostic(rejected_force, "FSIM-ELAB-SVFORCE-002"));
     // A four-state value forced onto a two-state target converts.
-    assert(!has_diagnostic(rejected_force, "FSIM-ELAB-SVFORCE-003"));
 
     // A static variable of an unnamed block is a signal (IEEE 1800-2023
     // 6.21; owner 11-14), so it can be forced (10.6.2): the later
@@ -1359,7 +1358,7 @@ end architecture;
 module local_variables;
   logic q;
   initial begin
-    logic state = 1'b0;
+    static logic state = 1'b0;
     state = 1'b1;
     q = state;
   end

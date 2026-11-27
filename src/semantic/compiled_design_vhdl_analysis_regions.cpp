@@ -170,17 +170,6 @@ namespace {
     return result;
 }
 
-[[nodiscard]] support::SymbolId declaration_symbol(const vhdl::Declaration& d)
-{
-    if (d.name.empty()) {
-        return { };
-    }
-    if (!d.spelling.empty()
-        && support::is_extended_vhdl_identifier(d.spelling)) {
-        return support::vhdl_symbol(d.spelling);
-    }
-    return support::vhdl_symbol(d.name);
-}
 
 // 12.3: a declaration is a named declaration of its region unless it is an
 // attribute specification (7.2: it declares nothing, it associates a value).
@@ -225,6 +214,18 @@ namespace {
 }
 
 } // namespace
+
+[[nodiscard]] support::SymbolId declaration_symbol(const vhdl::Declaration& d)
+{
+    if (d.name.empty()) {
+        return { };
+    }
+    if (!d.spelling.empty()
+        && support::is_extended_vhdl_identifier(d.spelling)) {
+        return support::vhdl_symbol(d.spelling);
+    }
+    return support::vhdl_symbol(d.name);
+}
 
 struct Regions::State {
     struct ScopePosition {
@@ -1929,43 +1930,16 @@ ScopeId Regions::innermost_scope(
     if (found == state_->scope_positions.end() || !begin.ordered) {
         return result;
     }
-    // BD2 E2 shadow (verify only): the 2ca63ec8 loop over every candidate.
-    const auto checked = [&](const ScopeId answer) {
-        if (semantic::detail::verify_lookup_shadow()) {
-            const State::ScopePosition* old_best = nullptr;
-            for (const auto& candidate : found->second) {
-                if (candidate.begin.file != begin.file
-                    || candidate.begin.offset > begin.offset
-                    || end.offset > candidate.end.offset) {
-                    continue;
-                }
-                if (old_best == nullptr
-                    || candidate.begin.offset > old_best->begin.offset
-                    || (candidate.begin.offset == old_best->begin.offset
-                        && candidate.end.offset <= old_best->end.offset)) {
-                    old_best = &candidate;
-                }
-            }
-            const auto old_answer
-                = old_best != nullptr ? old_best->scope : result;
-            if (old_answer != answer) {
-                semantic::detail::lookup_shadow_mismatch(
-                    "compiled_design_vhdl_analysis_regions.cpp:"
-                    "Regions::innermost_scope: innermost scope of a span");
-            }
-        }
-        return answer;
-    };
     // BD2 E1 R1: the candidate holding the span with the latest beginning;
     // of those beginning together, the earliest ending, the last in table
     // order on a tie (what the table walk this replaces selected).
     const auto by_file = state_->scope_span_index.find(unit.id.value());
     if (by_file == state_->scope_span_index.end()) {
-        return checked(result);
+        return result;
     }
     const auto index = by_file->second.find(begin.file.value());
     if (index == by_file->second.end()) {
-        return checked(result);
+        return result;
     }
     const auto& spans = index->second;
     const auto limit = static_cast<std::size_t>(std::ranges::upper_bound(
@@ -1973,7 +1947,7 @@ ScopeId Regions::innermost_scope(
         &State::SpanIndex::Entry::begin) - spans.entries.begin());
     const auto last = spans.rightmost(1U, 0U, spans.width, limit, end.offset);
     if (!last) {
-        return checked(result);
+        return result;
     }
     const auto group_begin = spans.entries[*last].begin;
     const State::SpanIndex::Entry* best = nullptr;
@@ -1989,7 +1963,7 @@ ScopeId Regions::innermost_scope(
             best = &entry;
         }
     }
-    return checked(best != nullptr ? best->scope : result);
+    return best != nullptr ? best->scope : result;
 }
 
 std::optional<ScopeId> Regions::child_scope_holding(

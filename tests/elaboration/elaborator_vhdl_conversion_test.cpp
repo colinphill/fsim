@@ -322,6 +322,8 @@ begin
 end architecture;
 )",
       "FSIM-VHDL-TYPE-001");
+  // Record types are not closely related in IEEE 1076-2008 9.3.6 (only from
+  // 1076-2019): typing finds no conversion.
   reject(
       "vhdl_conversion_record_nominal.vhd",
       R"(
@@ -335,7 +337,7 @@ begin
   Value <= First_T(Source);
 end architecture;
 )",
-      "FSIM-ELAB-VHCONV-003");
+      "FSIM-VHDL-TYPE-001");
   reject(
       "vhdl_conversion_rank.vhd",
       R"(

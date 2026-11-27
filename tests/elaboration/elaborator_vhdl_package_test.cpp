@@ -273,15 +273,6 @@ package incomplete_template is
   generic (value : integer := 1);
   function missing(value : integer) return integer;
 end package;
-use work.cycle_helper.all;
-package cycle_template is
-  generic (value : integer := 1);
-  constant item : integer := value;
-end package;
-use work.cycle_template.all;
-package cycle_helper is
-  constant helper : integer := 1;
-end package;
 entity package_target is
   generic (
     package required is new work.first_template
@@ -307,8 +298,6 @@ architecture rtl of invalid_top is
     generic map (value => 2);
   package incomplete is new work.incomplete_template
     generic map (<>);
-  package cyclic is new work.cycle_template
-    generic map (value => 1);
   function wrong_kind(value : integer) return integer is
   begin
     return value;
@@ -343,8 +332,38 @@ end architecture;
         invalid_result, "FSIM-ELAB-VHPKG-008"));
     assert(has_diagnostic(
         invalid_result, "FSIM-ELAB-VHPKG-010"));
+
+    // IEEE 1076-2019 12.4: the prefix of a selected name in a use clause
+    // shall not denote an uninstantiated package; `use work.cycle_template
+    // .all` (a package with a generic clause, 4.7) is rejected when the
+    // unit is analyzed, before any package visibility cycle is formed.
+    const auto cyclic_uninstantiated = fsim::frontend::parse_text(
+        "invalid-package-cyclic-uninstantiated.vhd",
+        R"(
+use work.cycle_helper.all;
+package cycle_template is
+  generic (value : integer := 1);
+  constant item : integer := value;
+end package;
+use work.cycle_template.all;
+package cycle_helper is
+  constant helper : integer := 1;
+end package;
+entity cyclic_top is
+end entity;
+architecture rtl of cyclic_top is
+  package cyclic is new work.cycle_template
+    generic map (value => 1);
+begin
+end architecture;
+)",
+        fsim::frontend::Language::Vhdl2008);
+    assert(cyclic_uninstantiated.ok());
+    const auto cyclic_uninstantiated_result = compile_and_elaborate(
+        cyclic_uninstantiated.design, "vhdl:work.cyclic_top(rtl)");
+    assert(!cyclic_uninstantiated_result.ok());
     assert(has_diagnostic(
-        invalid_result, "FSIM-ELAB-PKG-007"));
+        cyclic_uninstantiated_result, "FSIM-VHDL-NAME-005"));
 
     const auto nongeneric_template = fsim::frontend::parse_text(
         "invalid-package-nongeneric-template.vhd",

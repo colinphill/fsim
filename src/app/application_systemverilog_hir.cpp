@@ -314,6 +314,10 @@ namespace systemverilog_hir_detail {
                 add_classes(unit.systemverilog_classes);
             }
         }
+        // The imports each $unit DPI declaration added to its compilation
+        // unit, by (unit position, package, member).
+        std::unordered_set<std::uint64_t> dpi_unit_imports;
+        std::unordered_set<std::size_t> dpi_import_units;
         for (const auto& declaration :
             parsed.systemverilog_dpi_declarations) {
             const auto library = declaration.library.empty()
@@ -332,12 +336,105 @@ namespace systemverilog_hir_detail {
                 declaration.verilog_compatibility_profile,
                 parent_identity);
             const auto parent = model_.scopes().at(scope.value()).unit;
+            // A $unit DPI declaration sees the packages imported where it
+            // is declared (IEEE 1800-2023 26.3), as a $unit class does
+            // (class_parent_scope), so its formal and result types select
+            // those packages' declarations.
+            if (const auto position = model_symbols_.hir_unit_position(parent);
+                position != SystemVerilogModelSymbols::npos
+                && !declaration.compilation_unit_imports.empty()) {
+                auto& unit = hir_.mutable_units()[position];
+                if (dpi_import_units.insert(position).second) {
+                    for (const auto& existing : unit.imports) {
+                        dpi_unit_imports.insert(
+                            (std::uint64_t { existing.package.symbol.index() } << 32U)
+                            | (existing.member ? existing.member->symbol.index() : 0U));
+                    }
+                }
+                for (const auto& input_import :
+                    declaration.compilation_unit_imports) {
+                    const auto package
+                        = support::systemverilog_symbol(input_import.package);
+                    const auto member = input_import.name.empty()
+                        ? support::SymbolId { }
+                        : support::systemverilog_symbol(input_import.name);
+                    if (!dpi_unit_imports.insert(
+                            (std::uint64_t { package.index() } << 32U)
+                            | member.index()).second) {
+                        continue;
+                    }
+                    sv::Import imported {
+                        name(input_import.package, input_import.span,
+                            unit.scope),
+                        input_import.name.empty()
+                            ? std::nullopt
+                            : std::optional<sv::Name> { name(input_import.name,
+                                  input_import.span, unit.scope) },
+                        input_import.name.empty(),
+                        source(input_import.span) };
+                    imported.source_order
+                        = input_import.systemverilog_source_order;
+                    imported.compilation_unit_package
+                        = input_import.compilation_unit_package;
+                    unit.imports.push_back(std::move(imported));
+                }
+            }
             hir_.mutable_dpi_declarations().push_back(dpi_declaration(
                 declaration,
                 scope,
                 model_.units().at(parent.value()).origin));
         }
         add_classes(parsed.systemverilog_classes);
+        // A DPI import's formal or result type a class declares (`C::t`,
+        // IEEE 1800-2023 8.23, 35.5.6) is the typedef of the class the
+        // frontend recorded by identity; the class bodies exist only now.
+        const auto class_typedef = [&](sv::TypeReference& type) {
+            if (type.target.target.valid() || type.class_scope.empty()) {
+                return;
+            }
+            const auto body = class_scopes_.find(type.class_scope);
+            if (body == class_scopes_.end()) {
+                return;
+            }
+            const auto simple
+                = systemverilog_type_name(type.target.spelling).simple;
+            if (const auto declared = model_symbols_.named(body->second, simple);
+                !declared.empty()) {
+                type.target.target = declared.front();
+            } else {
+                type.target.target
+                    = find_inherited_class_type(body->second, simple);
+            }
+            // The qualifier keeps the class's written name (TypeReference::
+            // class_scope), as for every other scoped type name.
+            const std::string_view written { type.target.spelling };
+            const auto qualifier = written.substr(0U, written.rfind("::"));
+            const auto owner = qualifier.rfind("::");
+            type.class_scope = std::string { owner == std::string_view::npos
+                    ? qualifier
+                    : qualifier.substr(owner + 2U) };
+        };
+        const auto anchor_dpi_import = [&](sv::DpiDeclaration& declaration) {
+            if (declaration.direction != sv::DpiDirection::import
+                || !declaration.resolved_profile) {
+                return;
+            }
+            auto& profile = *declaration.resolved_profile;
+            if (profile.return_type) {
+                class_typedef(*profile.return_type);
+            }
+            for (auto& formal : profile.formals) {
+                class_typedef(formal.type);
+            }
+        };
+        for (auto& declaration : hir_.mutable_dpi_declarations()) {
+            anchor_dpi_import(declaration);
+        }
+        for (auto& unit : hir_.mutable_units()) {
+            for (auto& declaration : unit.dpi_declarations) {
+                anchor_dpi_import(declaration);
+            }
+        }
         for (const auto& input : parsed.udp_declarations) {
             const auto udp_source = source(input.span);
             const auto udp_origin = model_.add_origin(
@@ -526,6 +623,13 @@ namespace systemverilog_hir_detail {
             }
             if (const auto genvar = genvar_scopes_.find(*visible_scope);
                 genvar != genvar_scopes_.end() && genvar->second == lookup_symbol) {
+                break;
+            }
+            // A class scope holds the parameters it inherits before the
+            // enclosing scope is searched (IEEE 1800-2023 8.13, 8.15).
+            if (const auto inherited = find_inherited_class_constant(
+                    *visible_scope, lookup_symbol)) {
+                result.overloads.assign(1U, *inherited);
                 break;
             }
             visible_scope = model_.scopes()[visible_scope->value()].parent;
@@ -867,6 +971,15 @@ namespace systemverilog_hir_detail {
             if (exact_source) {
                 break;
             }
+            // A class scope holds the members it inherits before the
+            // enclosing scope is searched (IEEE 1800-2023 8.13, 8.15).
+            if (!written.qualifier.valid()) {
+                if (const auto inherited = find_inherited_class_type(
+                        *visible_scope, written.whole);
+                    inherited.valid()) {
+                    return inherited;
+                }
+            }
             if (!written.qualifier.valid()) {
                 std::vector<semantic::TypeId> candidates;
                 bool explicit_import { };
@@ -943,6 +1056,71 @@ namespace systemverilog_hir_detail {
             }
         }
         return { };
+    }
+
+    [[nodiscard]] semantic::TypeId
+    SystemVerilogHirBuilder::find_inherited_class_type(
+        const semantic::ScopeId scope, const support::SymbolId name) const
+    {
+        auto base = class_base_identity_by_scope_.find(scope.value());
+        if (base == class_base_identity_by_scope_.end()) {
+            return { };
+        }
+        std::unordered_set<std::uint32_t> visited { scope.value() };
+        while (base != class_base_identity_by_scope_.end()) {
+            // The base class's body; a class identity some generate scopes
+            // repeat names no one body.
+            const auto found = class_body_scope_by_identity_.find(base->second);
+            if (found == class_body_scope_by_identity_.end() || !found->second
+                || !visited.insert(found->second->value()).second) {
+                return { };
+            }
+            const auto body = *found->second;
+            if (const auto declared = model_symbols_.named(body, name);
+                !declared.empty()) {
+                return declared.front();
+            }
+            base = class_base_identity_by_scope_.find(body.value());
+        }
+        return { };
+    }
+
+    [[nodiscard]] std::optional<semantic::DeclarationId>
+    SystemVerilogHirBuilder::find_inherited_class_constant(
+        const semantic::ScopeId scope, const support::SymbolId name) const
+    {
+        auto base = class_base_identity_by_scope_.find(scope.value());
+        if (base == class_base_identity_by_scope_.end()) {
+            return std::nullopt;
+        }
+        std::unordered_set<std::uint32_t> visited { scope.value() };
+        while (base != class_base_identity_by_scope_.end()) {
+            const auto found = class_body_scope_by_identity_.find(base->second);
+            if (found == class_body_scope_by_identity_.end() || !found->second
+                || !visited.insert(found->second->value()).second) {
+                return std::nullopt;
+            }
+            const auto body = *found->second;
+            const auto declared = scope_symbols_.named(body, name);
+            if (!declared.empty()) {
+                // A property, method or other member of the name is found
+                // as a class member when the body is elaborated.
+                const auto* record = declared.size() == 1U
+                    ? hir_.find_declaration(declared.front())
+                    : nullptr;
+                const bool constant = record != nullptr
+                    && (record->form == sv::DeclarationForm::parameter
+                        || record->form == sv::DeclarationForm::local_parameter
+                        || record->form == sv::DeclarationForm::type_parameter
+                        || (record->form == sv::DeclarationForm::variable
+                            && (record->array_parameter
+                                || record->array_local_parameter)));
+                return constant ? std::optional { declared.front() }
+                                : std::nullopt;
+            }
+            base = class_base_identity_by_scope_.find(body.value());
+        }
+        return std::nullopt;
     }
 
     [[nodiscard]] semantic::ValueId SystemVerilogHirBuilder::find_value(

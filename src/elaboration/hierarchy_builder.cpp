@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "hierarchy_builder_internal.hpp"
 #include "fsim/support/stack_growth.hpp"
+#include "fsim/support/trace.hpp"
 #include "../runtime/simir_operation_list_sharing.hpp"
 #include "specialization_cache.hpp"
 #include "lowerer_internal.hpp"
@@ -85,6 +86,9 @@ bool same_packed_type_metadata(
         || left.vhdl_access || right.vhdl_access
         || left.vhdl_physical || right.vhdl_physical
         || left.packed_aggregate != right.packed_aggregate
+        // The STD.STANDARD row decides an object's default value (REAL'LEFT,
+        // IEEE 1076-2019 6.4.2.3).
+        || left.vhdl_standard_row != right.vhdl_standard_row
         || left.packed_members.size() != right.packed_members.size()) {
         return false;
     }
@@ -150,6 +154,7 @@ bool same_concurrent_signal_layout(
         && plain_verilog_value(right);
     if (left.width != right.width
         || (!interchangeable && left.type_name != right.type_name)
+        || left.vhdl_standard_mark != right.vhdl_standard_mark
         || left.nominal_type != right.nominal_type
         || left.builtin_nominal != right.builtin_nominal
         || left.hir_type != right.hir_type
@@ -253,10 +258,12 @@ std::string iteration_erased_discriminator(const std::string_view path)
 
 // FSIM_VHDL_ITERATION_TEMPLATES=0 lowers every iteration of a generate body
 // separately (to compare snapshots).
-// FSIM_VHDL_ITERATION_TRACE prints why a statement is not iteration-
-// invariant.
-const bool vhdl_iteration_trace_enabled
-    = std::getenv("FSIM_VHDL_ITERATION_TRACE") != nullptr;
+// The elab-templates trace channel records why a statement is not
+// iteration-invariant.
+bool vhdl_iteration_trace_enabled() noexcept
+{
+    return support::trace_enabled(support::TraceChannel::elab_templates);
+}
 
 const bool vhdl_iteration_templates_enabled = [] {
     const char* setting = std::getenv("FSIM_VHDL_ITERATION_TEMPLATES");
@@ -968,9 +975,10 @@ bool HierarchyBuilder::vhdl_statement_iteration_invariant(
                         return support::equal_ignoring_ascii_case(
                             name, token);
                     })) {
-                if (vhdl_iteration_trace_enabled) {
-                    std::cerr << "fsim-iteration-variant: token " << token
-                              << " in " << text << '\n';
+                if (vhdl_iteration_trace_enabled()) {
+                    support::trace(support::TraceChannel::elab_templates,
+                        "iteration-variant: token " + std::string(token)
+                            + " in " + std::string(text));
                 }
                 return true;
             }
@@ -1002,9 +1010,10 @@ bool HierarchyBuilder::vhdl_statement_iteration_invariant(
         const bool invariant = declaration->vhdl->form
                 == semantic::vhdl::DeclarationForm::signal
             && !names_variant(declaration->vhdl->name);
-        if (!invariant && vhdl_iteration_trace_enabled) {
-            std::cerr << "fsim-iteration-variant: declaration "
-                      << declaration->vhdl->name << '\n';
+        if (!invariant && vhdl_iteration_trace_enabled()) {
+            support::trace(support::TraceChannel::elab_templates,
+                "iteration-variant: declaration "
+                    + std::string(declaration->vhdl->name));
         }
         return invariant;
     };
@@ -1198,10 +1207,11 @@ bool HierarchyBuilder::vhdl_statement_iteration_invariant(
     };
     const bool invariant = !regions.empty()
         && statement_invariant(statement_invariant, statement_id, 0U);
-    if (vhdl_iteration_trace_enabled) {
-        std::cerr << "fsim-iteration-statement: " << statement_id.value()
-                  << " regions=" << regions.size()
-                  << " invariant=" << invariant << '\n';
+    if (vhdl_iteration_trace_enabled()) {
+        support::trace(support::TraceChannel::elab_templates,
+            "iteration-statement: " + std::to_string(statement_id.value())
+                + " regions=" + std::to_string(regions.size())
+                + " invariant=" + (invariant ? "1" : "0"));
     }
     vhdl_iteration_invariant_statements_.emplace(
         statement_id.value(), invariant);
@@ -1755,10 +1765,11 @@ HierarchyBuilder::lower_cached_systemverilog_concurrent_statement(
             std::move(*process)
         };
     };
-    static const bool debug_reject = std::getenv("FSIM_DEBUG_LOWERING_REJECT") != nullptr;
     const auto why = [&](const char* reason) {
-        if (debug_reject) {
-            std::cerr << "fsim-lowering-reject: " << reason << ' ' << path << '\n';
+        if (support::trace_enabled(support::TraceChannel::elab_templates)) {
+            support::trace(support::TraceChannel::elab_templates,
+                std::string("lowering-reject: ") + reason + ' '
+                    + std::string(path));
         }
     };
     const auto lower_ordinary = [&] {
@@ -2655,13 +2666,28 @@ HierarchyBuilder::HierarchyBuilder(
     const char* merge_setting = std::getenv("FSIM_MERGE_CONSTANT_DRIVERS");
     merge_constant_drivers_ = merge_setting == nullptr
         || std::string_view { merge_setting } != "0";
+    // The bindings by folded path key (support::binding_path_key), each
+    // key's case variants together; which of them names an elaborated
+    // instance is decided per instance by the language of each part
+    // (binding_for). Two bindings of one exact path name the same
+    // instances: the second is a duplicate however the path is elaborated.
+    std::unordered_set<std::string_view> exact_paths;
     for (const auto& binding : bindings) {
-        if (!bindings_.emplace(binding.instance, &binding).second) {
+        if (!exact_paths.insert(binding.instance).second) {
             report(
                 "FSIM-ELAB-BIND-010",
                 "duplicate binding for instance '" + binding.instance + "'",
                 {});
+            continue;
         }
+        auto key = support::binding_path_key(binding.instance);
+        for (const auto part : support::split_binding_path(key)) {
+            const auto end = static_cast<std::size_t>(
+                part.data() + part.size() - key.data());
+            binding_key_prefixes_.insert(key.substr(0U, end));
+        }
+        bindings_[std::move(key)].push_back(&binding);
+        binding_order_.push_back(&binding);
     }
     for (const auto& instance : systemc_instances) {
         if (!systemc_instances_.emplace(instance.path, &instance).second) {

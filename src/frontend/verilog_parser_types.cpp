@@ -591,6 +591,12 @@ Type VerilogParser::packed_array_of_type(
     if (outer.packed_range_expression) {
         dimensions.push_back(*outer.packed_range_expression);
     }
+    return packed_array_over_type(element, std::move(dimensions), span);
+}
+
+Type packed_array_over_type(const Type& element,
+    std::vector<PackedRangeExpression> dimensions, const SourceSpan& span)
+{
     // The innermost new dimension selects elements of the named type, which
     // keeps its own signedness although the array is unsigned (IEEE
     // 1800-2023 7.4.1); the flattened dimension list retains it.

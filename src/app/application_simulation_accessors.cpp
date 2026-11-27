@@ -375,18 +375,6 @@ Simulation::systemverilog_instance_time_scale(const std::string_view path) const
         if (listed != by_path.end())
             instance = listed->second.front();
     }
-    if (semantic::detail::verify_lookup_shadow()) {
-        // BD2 E2 shadow (verify only): the 2ca63ec8 find_if.
-        const auto old_instance = std::ranges::find_if(
-            built.design_ir.instances(), [&](const auto& candidate) {
-                return built.design_ir.path(candidate.path) == path;
-            });
-        if ((old_instance == built.design_ir.instances().end()
-                ? nullptr : &*old_instance) != instance) {
-            semantic::detail::lookup_shadow_mismatch(
-                "application_simulation_accessors.cpp:systemverilog_instance_time_scale: instance by path");
-        }
-    }
     if (instance == nullptr
         || !instance->specialization.valid()
         || instance->specialization.value()
@@ -409,20 +397,6 @@ Simulation::systemverilog_instance_time_scale(const std::string_view path) const
         return std::nullopt;
     }
     const auto* const unit = unit_found->second;
-    if (semantic::detail::verify_lookup_shadow()) {
-        // BD2 E2 shadow (verify only): the 2ca63ec8 find_if.
-        const auto old_unit = std::ranges::find_if(
-            built.systemverilog_hir.units(),
-            [&](const semantic::sv::Unit& candidate) {
-                return candidate.library == semantic_unit.library
-                    && candidate.name == semantic_unit.name;
-            });
-        if (old_unit == built.systemverilog_hir.units().end()
-            || &*old_unit != unit) {
-            semantic::detail::lookup_shadow_mismatch(
-                "application_simulation_accessors.cpp:systemverilog_instance_time_scale: unit by library and name");
-        }
-    }
     // `1us`, `10 ns` or `100ps`: the power of ten of a time literal.
     const auto exponent = [](std::string_view spelling) -> std::optional<int> {
         int digits { };
@@ -622,40 +596,33 @@ std::string_view Simulation::time_resolution() const noexcept
 std::optional<SignalId> Simulation::find_signal(
     const std::string_view path) const noexcept
 {
-    const auto found = std::ranges::find_if(
-        impl_->built.design_ir.objects(), [&](const auto& object) {
-            // A variable of an unnamed block has no hierarchical name
-            // (IEEE 1800-2023 6.21), so no path finds it.
-            return design_object_is_signal_bearing(object)
-                && !object.no_hierarchical_name
-                && object.path.valid()
-                && object.path.value()
-                    < impl_->built.design_ir.hierarchy_paths().size()
-                && impl_->built.design_ir.path(object.path) == path
-                && object.runtime_index
-                <= std::numeric_limits<SignalId>::max();
-        });
-    return found == impl_->built.design_ir.objects().end()
-        ? std::nullopt
-        : std::optional<SignalId> {
-              static_cast<SignalId>(found->runtime_index)
-          };
+    // The first signal-bearing object at `path` (RunLookupMaps).
+    try {
+        const auto id = impl_->built.design_ir.hierarchy_paths().find(path);
+        if (!id) {
+            return std::nullopt;
+        }
+        const auto& by_path = impl_->run_lookup().signal_objects_by_path;
+        const auto found = by_path.find(id->value());
+        if (found == by_path.end()) {
+            return std::nullopt;
+        }
+        return static_cast<SignalId>(found->second->runtime_index);
+    } catch (...) {
+        return std::nullopt;
+    }
 }
 
 std::optional<std::string> Simulation::signal_path(
     const SignalId signal) const
 {
-    const auto& design = impl_->built.design_ir;
-    const auto found = std::ranges::find_if(
-        design.objects(), [&](const auto& object) {
-            return design_object_is_signal_bearing(object)
-                && object.runtime_index == signal && object.path.valid()
-                && object.path.value() < design.hierarchy_paths().size();
-        });
-    if (found == design.objects().end()) {
+    // The first signal-bearing object with that runtime index (RunLookupMaps).
+    const auto& by_index = impl_->run_lookup().signal_objects_by_runtime_index;
+    const auto found = by_index.find(signal);
+    if (found == by_index.end()) {
         return std::nullopt;
     }
-    return std::string { design.path(found->path) };
+    return std::string { impl_->built.design_ir.path(found->second->path) };
 }
 
 PackedLogic4 Simulation::read_driver(

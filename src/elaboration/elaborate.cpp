@@ -515,35 +515,31 @@ ElaborationResult elaborate_impl(
         const auto& expressions = compiled.systemverilog_hir.expressions();
         const auto& items = compiled.systemverilog_unit_items(
             consumer.compiled_unit->identity->id);
-        const bool result = std::ranges::any_of(items.expressions,
-            [&](const std::uint32_t position) {
-                const auto& expression = expressions[position];
-                return expression.kind
-                        == semantic::sv::ExpressionKind::name
-                    && expression.text.starts_with(prefix);
+        const auto is_reference = [&](
+            const semantic::sv::Expression& expression) {
+            return expression.kind == semantic::sv::ExpressionKind::name
+                && expression.text.starts_with(prefix);
+        };
+        const auto& scopes = compiled.semantics.scopes();
+        return semantic::checked_find(
+            "elaborate.cpp:elaborate_impl: references_root",
+            [&] {
+                return std::ranges::any_of(items.expressions,
+                    [&](const std::uint32_t position) {
+                        return is_reference(expressions[position]);
+                    });
+            },
+            [&] {
+                return std::ranges::any_of(
+                    compiled.systemverilog_hir.expressions(),
+                    [&](const semantic::sv::Expression& expression) {
+                        return is_reference(expression)
+                            && expression.scope.valid()
+                            && expression.scope.value() < scopes.size()
+                            && scopes[expression.scope.value()].unit
+                                == consumer.compiled_unit->identity->id;
+                    });
             });
-        if (semantic::detail::verify_lookup_shadow()) {
-            // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
-            const auto& scopes = compiled.semantics.scopes();
-            const bool old_result = std::ranges::any_of(
-                compiled.systemverilog_hir.expressions(),
-                [&](const semantic::sv::Expression& expression) {
-                    if (expression.kind
-                            != semantic::sv::ExpressionKind::name
-                        || !expression.text.starts_with(prefix)
-                        || !expression.scope.valid()
-                        || expression.scope.value() >= scopes.size()) {
-                        return false;
-                    }
-                    return scopes[expression.scope.value()].unit
-                        == consumer.compiled_unit->identity->id;
-                });
-            if (result != old_result) {
-                semantic::detail::lookup_shadow_mismatch(
-                    "elaborate.cpp:elaborate_impl: references_root");
-            }
-        }
-        return result;
     };
     std::vector<const ResolvedRoot*> dependency_order;
     dependency_order.reserve(elaboration_roots.size());

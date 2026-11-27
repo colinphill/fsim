@@ -444,6 +444,29 @@ std::optional<std::string> normalize_boolean(std::string& value)
 
 } // namespace
 
+std::optional<BindingResolver> parse_binding_resolver(
+    const std::string_view keyword) noexcept
+{
+    if (keyword == "std_logic") {
+        return BindingResolver::std_logic;
+    }
+    if (keyword == "sv_wire") {
+        return BindingResolver::sv_wire;
+    }
+    return std::nullopt;
+}
+
+std::string_view to_string(const BindingResolver resolver) noexcept
+{
+    switch (resolver) {
+    case BindingResolver::std_logic:
+        return "std_logic";
+    case BindingResolver::sv_wire:
+        return "sv_wire";
+    }
+    return "std_logic";
+}
+
 std::string_view to_string(const ConfigLayer layer) noexcept
 {
     switch (layer) {
@@ -464,10 +487,30 @@ std::string_view to_string(const ConfigChange change) noexcept
 
 std::string describe(const ConfigOrigin& origin)
 {
+    return describe(origin, { });
+}
+
+std::string describe(
+    const ConfigOrigin& origin, const std::filesystem::path& root)
+{
     if (origin.file.empty()) {
         return "interactive";
     }
-    auto result = origin.file.generic_string();
+    auto file = origin.file;
+    if (!root.empty()) {
+        std::error_code error;
+        const auto absolute_file
+            = std::filesystem::absolute(origin.file, error).lexically_normal();
+        std::error_code root_error;
+        const auto absolute_root
+            = std::filesystem::absolute(root, root_error).lexically_normal();
+        const auto relative = absolute_file.lexically_relative(absolute_root);
+        if (!error && !root_error && !relative.empty()
+            && *relative.begin() != "..") {
+            file = relative;
+        }
+    }
+    auto result = file.generic_string();
     if (origin.line != 0U) {
         result += ":" + std::to_string(origin.line);
     }
@@ -633,8 +676,7 @@ std::optional<std::string> validate_binding(const Binding& binding)
                 + "' must start with vhdl:, sv:, or systemc:";
         }
     }
-    if (binding.resolver && *binding.resolver != "std_logic"
-        && *binding.resolver != "sv_wire") {
+    if (binding.resolver && !parse_binding_resolver(*binding.resolver)) {
         return "binding resolver must be 'std_logic' or 'sv_wire'";
     }
     if (!binding.target && !binding.resolver) {
@@ -807,12 +849,14 @@ std::optional<std::string> Configuration::put_binding(Binding binding,
     if (auto error = validate_binding(binding)) {
         return error;
     }
-    const auto existing = std::ranges::find_if(bindings_,
-        [&](const ConfigBinding& item) {
-            return item.entry.instance == binding.instance;
-        });
-    if (existing != bindings_.end()) {
-        *existing = { std::move(binding), std::move(origin) };
+    // One binding per instance path exactly as written: a path differing
+    // in any character, the case of a letter included, is another binding
+    // (elaboration decides which instance each names, by the language of
+    // each part, and reports two naming one instance, FSIM-ELAB-BIND-010).
+    const auto [position, inserted] = binding_positions_.try_emplace(
+        binding.instance, bindings_.size());
+    if (!inserted) {
+        bindings_[position->second] = { std::move(binding), std::move(origin) };
         change = ConfigChange::replaced;
         return std::nullopt;
     }
@@ -823,9 +867,24 @@ std::optional<std::string> Configuration::put_binding(Binding binding,
 
 bool Configuration::remove_binding(const std::string_view instance)
 {
-    return std::erase_if(bindings_, [&](const ConfigBinding& item) {
-        return item.entry.instance == instance;
-    }) != 0U;
+    const auto found = binding_positions_.find(std::string { instance });
+    if (found == binding_positions_.end()) {
+        return false;
+    }
+    const auto position = found->second;
+    binding_positions_.erase(found);
+    bindings_.erase(bindings_.begin() + static_cast<std::ptrdiff_t>(position));
+    // The bindings after it move down one place.
+    for (auto index = position; index < bindings_.size(); ++index) {
+        binding_positions_[bindings_[index].entry.instance] = index;
+    }
+    return true;
+}
+
+const ConfigBinding* Configuration::find_binding(const std::string_view instance) const
+{
+    const auto found = binding_positions_.find(std::string { instance });
+    return found == binding_positions_.end() ? nullptr : &bindings_[found->second];
 }
 
 void Configuration::apply_bindings(Config& config) const
@@ -850,7 +909,7 @@ void Configuration::apply_elaboration_settings(Config& config) const
     if (const auto* resolution = find("elaborate.time_resolution")) {
         config.project.time_resolution = resolution->values.front();
     }
-    config.recorded_settings = elaboration_record();
+    config.recorded_settings = elaboration_record(config.base_directory);
 }
 
 namespace {
@@ -874,12 +933,13 @@ void field(std::string& text, const std::string_view name,
 
 } // namespace
 
-std::vector<RecordedSetting> Configuration::elaboration_record() const
+std::vector<RecordedSetting> Configuration::elaboration_record(
+    const std::filesystem::path& root) const
 {
     std::vector<RecordedSetting> result;
     for (const auto& [key, setting] : effective()) {
         if (key.starts_with("elaborate.")) {
-            result.push_back({ key, join(setting.values), describe(setting.origin) });
+            result.push_back({ key, join(setting.values), describe(setting.origin, root) });
         }
     }
     for (const auto& hint : fsm_hints_) {
@@ -890,7 +950,7 @@ std::vector<RecordedSetting> Configuration::elaboration_record() const
         }
         result.push_back({ "coverage.fsm[" + hint.entry.instance + ","
                 + hint.entry.current_state + "]",
-            std::move(value), describe(hint.origin) });
+            std::move(value), describe(hint.origin, root) });
     }
     for (const auto& exclusion : exclusions_) {
         std::string value;
@@ -900,14 +960,14 @@ std::vector<RecordedSetting> Configuration::elaboration_record() const
         field(value, "metric", exclusion.entry.metric);
         field(value, "reason", exclusion.entry.reason);
         result.push_back({ "coverage.exclude[" + exclusion.id + "]",
-            std::move(value), describe(exclusion.origin) });
+            std::move(value), describe(exclusion.origin, root) });
     }
     for (const auto& binding : bindings_) {
         std::string value;
         field(value, "target", binding.entry.target);
         field(value, "resolver", binding.entry.resolver);
         result.push_back({ "bind[" + binding.entry.instance + "]",
-            std::move(value), describe(binding.origin) });
+            std::move(value), describe(binding.origin, root) });
     }
     std::ranges::sort(result, {}, &RecordedSetting::key);
     return result;

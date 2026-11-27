@@ -34,6 +34,10 @@ struct VhdlOperatorSelectionMemo;
 /// compiled design and its overlay (src/semantic/resolution_memo.hpp).
 struct ResolutionMemo;
 
+/// The units one specialization derives for the class parameter actuals
+/// of class scopes (SpecializedHirUnit::with_class_scope_actuals).
+struct ClassScopeUnits;
+
 } // namespace detail
 
 /// A fully known VHDL packed vector produced by bounded constant evaluation.
@@ -125,14 +129,46 @@ struct SpecializedHirActualIdentity {
     // unit as it does in the parent (IEEE 1800-2017 6.20.3). Not a formal
     // of this unit.
     bool type_context { };
+    // The static value of a subprogram formal that a derived parameter
+    // specialization fixes (SpecializedHirUnit::with_parameter_bindings):
+    // `identity` is the decimal value the unit's evaluator holds, for an
+    // enumeration formal its position as is (not the bit an elaboration
+    // identity gives a STD_ULOGIC '0' or '1'). No actual expression, never
+    // an elaboration actual, never a specialization-cache key component.
+    bool parameter_value { };
 
     friend bool operator==(const SpecializedHirActualIdentity&,
         const SpecializedHirActualIdentity&) = default;
 };
 
+/// One subprogram formal a derived parameter specialization fixes
+/// (SpecializedHirUnit::with_parameter_bindings). A formal is dynamically
+/// elaborated (IEEE 1076-2008 14.6, 9.4.3), so fixing it is exact only for
+/// the activations whose actuals give it this value or shape.
+struct SpecializedHirParameterBinding {
+    /// A formal of a callable: of its body or of its profile (a package
+    /// declaration's subprogram declaration).
+    DeclarationId formal;
+    /// The formal's static value as the unit's evaluator holds it: an
+    /// integer, or an enumeration value's position, for STD_ULOGIC too
+    /// (evaluate_integral_expression then gives '0' and '1' as 0 and 1 and
+    /// no value for the other seven, 16.7). Only for a formal of the
+    /// constant class (6.5.2: mode in).
+    std::optional<std::int64_t> value;
+    /// The subtype the formal takes from its actual (5.3.2.2 e) 3)): the
+    /// formal's own type mark with the actual's index ranges and element
+    /// constraints. It replaces the formal's declared subtype.
+    std::optional<vhdl::SubtypeIndication> subtype;
+};
+
 struct SpecializedHirNamedIdentity {
     std::string name;
     std::string identity;
+    /// The VHDL generate parameter (IEEE 1076-2008 11.8) this value binds:
+    /// a nested generate's parameter may have the name of an enclosing
+    /// one, which it hides (12.3), so VHDL reads bind by declaration. None
+    /// for a SystemVerilog genvar, bound by its name (IEEE 1800-2023 27.4).
+    std::optional<DeclarationId> declaration { };
 
     friend bool operator==(const SpecializedHirNamedIdentity&,
         const SpecializedHirNamedIdentity&) = default;
@@ -521,8 +557,9 @@ class SpecializedHirUnit {
 public:
     /// Derived data a client caches for this exact specialization (for
     /// example elaboration's constant memo). Copies share it, even when it is
-    /// built after the copy; replace() detaches it. It is not part of the
-    /// specialization's value.
+    /// built after the copy; replace() detaches it, and a unit
+    /// with_parameter_bindings derives starts without one. It is not part of
+    /// the specialization's value.
     [[nodiscard]] std::shared_ptr<void>& client_cache() const
     {
         return client_cache_.get();
@@ -530,12 +567,14 @@ public:
 
     /// The constant evaluator's operator overload selections for this exact
     /// specialization. Copies share them; replace() and select_generate()
-    /// detach them.
+    /// detach them. A unit with_parameter_bindings derives shares them: its
+    /// formals keep their type marks, and a selection depends only on types.
     [[nodiscard]] detail::VhdlOperatorSelectionMemo&
     vhdl_operator_selections() const;
 
     /// Resolutions and constant values of this exact specialization. Copies
-    /// share them; replace() and select_generate() detach them.
+    /// share them; replace() and select_generate() detach them, and a unit
+    /// with_parameter_bindings derives starts with its own.
     [[nodiscard]] detail::ResolutionMemo& resolution_memo() const;
 
     /// The memo this generate iteration shares with the other iterations of
@@ -721,6 +760,13 @@ public:
     [[nodiscard]] std::optional<std::string>
     evaluate_string_expression(ExpressionId expression) const;
 
+    /// Evaluate a static VHDL REAL-class expression (IEEE 1076-2008 5.2.5,
+    /// 9.4): literals, conversions, arithmetic, named constants and
+    /// generics, and the IEEE.MATH_REAL functions. No value for anything
+    /// else.
+    [[nodiscard]] std::optional<double>
+    evaluate_vhdl_real_expression(ExpressionId expression) const;
+
     /// Evaluate one string parameter, generic, or local constant using
     /// canonical actual identities before its compiled-HIR initializer.
     [[nodiscard]] std::optional<std::string>
@@ -765,6 +811,32 @@ public:
     /// members of the design-unit generic surface.
     [[nodiscard]] SpecializedHirUnit with_local_actual_identities(
         std::span<const SpecializedHirActualIdentity> actuals) const;
+
+    /// with_local_actual_identities for the class parameter actuals of a
+    /// class scope (`X::name` through type parameter X bound to a class,
+    /// IEEE 1800-2017 8.25.1), kept with this unit: each list of actuals
+    /// derives one unit, whose own memo then holds the resolutions made in
+    /// it (gate BD2 K4: no binding frame). Copies share the derived units;
+    /// replace() and select_generate() drop them, like resolution_memo().
+    [[nodiscard]] std::shared_ptr<const SpecializedHirUnit>
+    with_class_scope_actuals(
+        std::span<const SpecializedHirActualIdentity> actuals) const;
+
+    /// Derive a VHDL specialization in which subprogram formals have fixed
+    /// subtypes or static values (a derived parameter specialization). The
+    /// result copies this unit: its generate selection and instance tables
+    /// are taken as they are (no generate condition can name a formal), and
+    /// it shares this unit's replacement records. Subtypes go to a parameter
+    /// layer that find_declaration consults first; values become actual
+    /// identities with no actual expression (parameter_value). A formal may
+    /// belong to any unit, such as a package or package body, not only to
+    /// this unit's own units. Nothing when the unit is not VHDL, the list is
+    /// empty, or a binding is not a formal of a callable, fixes nothing,
+    /// fixes a formal this unit (or the list) already fixes, gives a value
+    /// to a formal not of the constant class, or gives a subtype with
+    /// another type mark than the formal's.
+    [[nodiscard]] std::optional<SpecializedHirUnit> with_parameter_bindings(
+        std::span<const SpecializedHirParameterBinding> bindings) const;
 
     [[nodiscard]] std::span<const DeclarationId>
     selected_generates() const noexcept;
@@ -857,6 +929,11 @@ public:
     }
     [[nodiscard]] std::span<const vhdl::Declaration>
     vhdl_declarations() const noexcept;
+    /// The formals a derived parameter specialization replaces
+    /// (with_parameter_bindings), sorted by id; find_declaration consults
+    /// them before vhdl_declarations().
+    [[nodiscard]] std::span<const vhdl::Declaration>
+    vhdl_parameter_declarations() const noexcept;
     [[nodiscard]] std::span<const sv::TypeDefinition>
     systemverilog_types() const noexcept;
     [[nodiscard]] std::span<const vhdl::TypeDefinition>
@@ -904,6 +981,7 @@ private:
     detail::SharedCacheSlot<detail::VhdlOperatorSelectionMemo>
         vhdl_operator_selections_;
     detail::SharedCacheSlot<detail::ResolutionMemo> resolution_memo_;
+    detail::SharedCacheSlot<detail::ClassScopeUnits> class_scope_units_;
     std::shared_ptr<detail::ResolutionMemo> iteration_family_memo_;
     // True only when construction received ValidatedCompiledDesign's proof
     // that the immutable design's non-owning indexes are current (carried
@@ -920,6 +998,11 @@ private:
     detail::SharedRecords<sv::Declaration> systemverilog_declarations_;
     bool renames_systemverilog_declarations_ { };
     detail::SharedRecords<vhdl::Declaration> vhdl_declarations_;
+    // Subprogram formals a derived parameter specialization replaces
+    // (with_parameter_bindings), sorted by id. A layer of its own, so the
+    // base's vhdl_declarations_ stay shared and a formal of another unit
+    // (a package's) needs no replacement unit.
+    detail::SharedRecords<vhdl::Declaration> vhdl_parameter_declarations_;
     detail::SharedRecords<sv::TypeDefinition> systemverilog_types_;
     detail::SharedRecords<vhdl::TypeDefinition> vhdl_types_;
     detail::SharedRecords<sv::Expression> systemverilog_expressions_;

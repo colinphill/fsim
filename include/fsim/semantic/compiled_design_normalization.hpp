@@ -46,10 +46,4 @@ public:
 /// True while a VhdlTypingAuthority is alive on the calling thread.
 [[nodiscard]] bool vhdl_typing_authority_active() noexcept;
 
-/// True when the design declares a VHDL function with this operator
-/// designator outside the STD and IEEE libraries, so the operator cannot be
-/// evaluated as the predefined one.
-[[nodiscard]] bool vhdl_operator_overloaded_by_design(
-    const CompiledDesign& design, std::string_view operation);
-
 } // namespace fsim::semantic

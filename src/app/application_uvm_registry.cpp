@@ -5,13 +5,16 @@
 #include "fsim/runtime/uvm_factory.hpp"
 #include "fsim/runtime/uvm_object.hpp"
 #include "fsim/runtime/uvm_registry.hpp"
+#include "fsim/semantic/lookup_verify.hpp"
 #include "fsim/support/uvm_role.hpp"
 
 #include <algorithm>
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <utility>
+#include <vector>
 
 namespace fsim::app::application_detail {
 namespace {
@@ -34,27 +37,6 @@ find_specialization(
   if (found == specializations.by_identity.end()) {
     found = specializations.by_identity.find(
         semantic::sv::generated_specialization_source(identity));
-  }
-  if (semantic::detail::verify_lookup_shadow()) {
-    // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
-    auto old_found = std::ranges::find(
-        specializations.specializations, identity,
-        &semantic::sv::ClassSpecialization::specialization_identity);
-    if (old_found == specializations.specializations.end()) {
-      old_found = std::ranges::find(
-          specializations.specializations,
-          semantic::sv::generated_specialization_source(identity),
-          &semantic::sv::ClassSpecialization::specialization_identity);
-    }
-    const semantic::sv::ClassSpecialization* const old_pointer
-        = old_found == specializations.specializations.end()
-        ? nullptr : &*old_found;
-    const semantic::sv::ClassSpecialization* const new_pointer
-        = found == specializations.by_identity.end() ? nullptr : found->second;
-    if (old_pointer != new_pointer) {
-      semantic::detail::lookup_shadow_mismatch(
-          "application_uvm_registry.cpp:find_specialization: specialization by identity");
-    }
   }
   if (found == specializations.by_identity.end()) {
     throw std::out_of_range {
@@ -243,23 +225,6 @@ invoke_systemverilog_uvm_factory_method(
       first != specializations.first_method.end()) {
     method = first->second->uvm_role;
   }
-  if (semantic::detail::verify_lookup_shadow()) {
-    // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
-    auto old_method = support::UvmRole::none;
-    for (const auto& candidate : specializations.specializations) {
-      const auto found = std::ranges::find(candidate.methods,
-          canonical_identity,
-          &semantic::sv::SpecializedClassMethod::canonical_identity);
-      if (found != candidate.methods.end()) {
-        old_method = found->uvm_role;
-        break;
-      }
-    }
-    if (old_method != method) {
-      semantic::detail::lookup_shadow_mismatch(
-          "application_uvm_registry.cpp:invoke_systemverilog_uvm_factory_method: first method role");
-    }
-  }
   using support::UvmRole;
   if (method == UvmRole::factory_set_type_override_by_type
       && actuals.size() >= 2U) {
@@ -293,6 +258,47 @@ UvmSpecializationIndex make_uvm_specialization_index(
         specialization.specialization_identity, &specialization);
     for (const auto& method : specialization.methods)
       index.first_method.try_emplace(method.canonical_identity, &method);
+  }
+  // Both are first-match indexes built once over the finished
+  // specializations; verify mode checks them here, not at each lookup.
+  semantic::verify_first_match_index("UvmSpecializationIndex::by_identity",
+      specializations, index.by_identity.size(),
+      [](const semantic::sv::ClassSpecialization&) { return true; },
+      [](const semantic::sv::ClassSpecialization& specialization) {
+        return std::string_view { specialization.specialization_identity };
+      },
+      [&](const std::string_view identity)
+          -> const semantic::sv::ClassSpecialization* {
+        const auto found = index.by_identity.find(identity);
+        return found == index.by_identity.end() ? nullptr : found->second;
+      });
+  if (semantic::lookup_verify_enabled()) {
+    // The methods in table order (specialization, then method), so a
+    // record's position orders it against the index's first match.
+    std::vector<const semantic::sv::SpecializedClassMethod*> methods;
+    std::unordered_map<const semantic::sv::SpecializedClassMethod*,
+        std::size_t> position;
+    for (const auto& specialization : specializations) {
+      for (const auto& method : specialization.methods) {
+        position.emplace(&method, methods.size());
+        methods.push_back(&method);
+      }
+    }
+    using MethodRecord = const semantic::sv::SpecializedClassMethod*;
+    semantic::verify_first_match_index("UvmSpecializationIndex::first_method",
+        methods, index.first_method.size(),
+        [](const MethodRecord&) { return true; },
+        [](const MethodRecord& method) {
+          return std::string_view { method->canonical_identity };
+        },
+        [&](const std::string_view identity) -> const MethodRecord* {
+          const auto found = index.first_method.find(identity);
+          if (found == index.first_method.end()) {
+            return nullptr;
+          }
+          const auto at = position.find(found->second);
+          return at == position.end() ? nullptr : &methods[at->second];
+        });
   }
   return index;
 }

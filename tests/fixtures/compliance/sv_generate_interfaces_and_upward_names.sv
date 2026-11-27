@@ -39,7 +39,7 @@ module sv_generate_interfaces_and_upward_names;
   end
 
   initial begin
-    int failures = 0;
+    static int failures = 0;
     void'(h.slots[0].put(5));
     void'(h.slots[1].put(9));
     #1;

@@ -202,31 +202,8 @@ bool specparam_local_parameter(
     const CompiledDesign& design, const sv::Declaration& declaration)
 {
     if (normalization_indexes != nullptr) {
-        const bool indexed = normalization_indexes->specparam_locals.contains(
+        return normalization_indexes->specparam_locals.contains(
             specparam_local_key(declaration.scope, declaration.name));
-        if (detail::verify_lookup_shadow()) {
-            // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
-            bool old_answer = false;
-            for (const auto& unit : design.systemverilog_hir.units()) {
-                if (unit.scope != declaration.scope) {
-                    continue;
-                }
-                for (const auto& timing : unit.timing) {
-                    for (const auto& specparam : timing.specparams) {
-                        if (!specparam.path_pulse
-                            && specparam.name == declaration.name) {
-                            old_answer = true;
-                        }
-                    }
-                }
-            }
-            if (indexed != old_answer) {
-                detail::lookup_shadow_mismatch(
-                    "compiled_design_normalization.cpp:"
-                    "specparam_local_parameter: specparam local set");
-            }
-        }
-        return indexed;
     }
     // BD2 E1 R1c: normalize_compiled_design builds the pass indexes before
     // any pass (and fails when it cannot), and this is called only from its
@@ -257,20 +234,7 @@ const sv::Declaration* find_declaration(
     const sv::Hir& hir, const DeclarationId id)
 {
     if (normalization_indexes == nullptr) {
-        const auto* result = hir.find_declaration(id);
-        if (detail::verify_lookup_shadow()) {
-            // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
-            const auto old_found = std::ranges::find(
-                hir.declarations(), id, &sv::Declaration::id);
-            const sv::Declaration* old_result
-                = old_found == hir.declarations().end() ? nullptr : &*old_found;
-            if (result != old_result) {
-                detail::lookup_shadow_mismatch(
-                    "compiled_design_normalization.cpp:find_declaration(sv): "
-                    "declaration by id");
-            }
-        }
-        return result;
+        return hir.find_declaration(id);
     }
     return find_record(hir.declarations(), id,
         normalization_indexes == nullptr
@@ -281,20 +245,7 @@ const vhdl::Declaration* find_declaration(
     const vhdl::Hir& hir, const DeclarationId id)
 {
     if (normalization_indexes == nullptr) {
-        const auto* result = hir.find_declaration(id);
-        if (detail::verify_lookup_shadow()) {
-            // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
-            const auto old_found = std::ranges::find(
-                hir.declarations(), id, &vhdl::Declaration::id);
-            const vhdl::Declaration* old_result
-                = old_found == hir.declarations().end() ? nullptr : &*old_found;
-            if (result != old_result) {
-                detail::lookup_shadow_mismatch(
-                    "compiled_design_normalization.cpp:find_declaration(vhdl): "
-                    "declaration by id");
-            }
-        }
-        return result;
+        return hir.find_declaration(id);
     }
     return find_record(hir.declarations(), id,
         normalization_indexes == nullptr
@@ -562,8 +513,10 @@ std::optional<std::int64_t> checked_modulus(
 }
 
 // Operator designators that a VHDL design overloads outside the STD and
-// IEEE libraries. Such an operator is not folded as predefined: `abs 10`
-// may call a user `"abs"` returning an enumeration.
+// IEEE libraries, by spelling. No fold of this file reads it (gate BD2
+// E7.1: operators fold by typing's stored operation); kept only for the
+// lowerer readers of vhdl_operator_overloaded_by_design, which patch
+// e71d-3 moves to applied_operator and then deletes it.
 const std::set<std::string>& vhdl_user_operator_overloads(
     const CompiledDesign& design)
 {
@@ -603,27 +556,105 @@ const std::set<std::string>& vhdl_user_operator_overloads(
     return cached;
 }
 
-// Whether a VHDL operator expression may be folded as a predefined
-// operation. An analyzed expression says which operation 12.5 selected: a
-// predefined one (an implicit operation of a declared type,
-// predefined_operation, or a STD.STANDARD operator row, resolved_standard),
-// or an explicit function
-// (resolved_declaration, which object projection drops when the function
-// lies in another unit: the operator then stays a call). An expression the
-// analysis left undecided falls back to the design's overloaded
-// designators.
-bool vhdl_operator_folds(const CompiledDesign& design, const vhdl::Expression& expression)
+// The predefined operation a VHDL operator expression is folded as: the
+// one typing stored (IEEE 1076-2019 12.5; vhdl::applied_operator): a
+// predefined operation (an implicit operation of a declared type,
+// predefined_operation, or a STANDARD operator row, resolved_standard).
+// none when typing chose an explicit function (resolved_declaration; a
+// call, never folded here) and when it left the expression undecided: an
+// operator is never folded by its symbol (gate BD2 E7.1).
+vhdl::PredefinedOperation vhdl_folded_operation(const vhdl::Expression& expression)
 {
-    if (expression.resolved_declaration) {
-        return false;
-    }
-    if (expression.interpretation != vhdl::Interpretation::none) {
-        return expression.predefined_operation != vhdl::PredefinedOperation::none
-            || expression.resolved_standard != support::StandardDeclaration::none;
-    }
-    return !vhdl_user_operator_overloads(design).contains(lowercase(expression.text));
+    const auto applied = vhdl::applied_operator(expression);
+    return applied.application == vhdl::OperatorApplication::predefined
+        ? applied.operation
+        : vhdl::PredefinedOperation::none;
 }
 
+// A predefined VHDL unary operation (9.2.6, 9.2.8, 9.2.2) of a folded
+// integer or BOOLEAN value.
+std::optional<ConstantValue> fold_vhdl_unary(
+    const vhdl::PredefinedOperation operation, const ConstantValue operand)
+{
+    using P = vhdl::PredefinedOperation;
+    if (operand.kind == ConstantKind::integer) {
+        switch (operation) {
+        case P::identity:
+            return operand;
+        case P::absolute:
+            if (operand.integer >= 0) {
+                return operand;
+            }
+            [[fallthrough]];
+        case P::negation: {
+            const auto value = checked_subtract(0, operand.integer);
+            return value ? std::optional { ConstantValue {
+                               ConstantKind::integer, *value, false } }
+                         : std::nullopt;
+        }
+        default:
+            return std::nullopt;
+        }
+    }
+    if (operation == P::logical_not) {
+        return ConstantValue { ConstantKind::boolean, 0, !operand.boolean };
+    }
+    return std::nullopt;
+}
+
+// A predefined VHDL binary operation of two folded integer values (9.2.3,
+// 9.2.5, 9.2.7) or two BOOLEAN values (9.2.2, 9.2.3).
+std::optional<ConstantValue> fold_vhdl_binary(
+    const vhdl::PredefinedOperation operation,
+    const ConstantValue left, const ConstantValue right)
+{
+    using P = vhdl::PredefinedOperation;
+    if (left.kind != right.kind) {
+        return std::nullopt;
+    }
+    const auto truth = [](const bool value) {
+        return ConstantValue { ConstantKind::boolean, 0, value };
+    };
+    if (left.kind == ConstantKind::boolean) {
+        const bool a = left.boolean;
+        const bool b = right.boolean;
+        switch (operation) {
+        case P::logical_and: return truth(a && b);
+        case P::logical_or: return truth(a || b);
+        case P::logical_xor: return truth(a != b);
+        case P::logical_xnor: return truth(a == b);
+        case P::logical_nand: return truth(!(a && b));
+        case P::logical_nor: return truth(!(a || b));
+        case P::eq: return truth(a == b);
+        case P::ne: return truth(a != b);
+        default: return std::nullopt;
+        }
+    }
+    const auto a = left.integer;
+    const auto b = right.integer;
+    std::optional<std::int64_t> value;
+    switch (operation) {
+    case P::add: value = checked_add(a, b); break;
+    case P::subtract: value = checked_subtract(a, b); break;
+    case P::multiply: value = checked_multiply(a, b); break;
+    case P::divide: value = checked_divide(a, b); break;
+    case P::remainder: value = checked_remainder(a, b); break;
+    case P::modulus: value = checked_modulus(a, b); break;
+    case P::lt: return truth(a < b);
+    case P::le: return truth(a <= b);
+    case P::gt: return truth(a > b);
+    case P::ge: return truth(a >= b);
+    case P::eq: return truth(a == b);
+    case P::ne: return truth(a != b);
+    default: return std::nullopt;
+    }
+    return value ? std::optional { ConstantValue {
+                       ConstantKind::integer, *value, false } }
+                 : std::nullopt;
+}
+
+// A SystemVerilog unary operator (IEEE 1800-2017 11.4) of a folded value;
+// VHDL operators fold by their stored operation (fold_vhdl_unary).
 std::optional<ConstantValue> fold_unary(
     const std::string_view operation, const ConstantValue operand)
 {
@@ -637,24 +668,17 @@ std::optional<ConstantValue> fold_unary(
                                ConstantKind::integer, *value, false } }
                          : std::nullopt;
         }
-        if (operation == "abs") {
-            if (operand.integer >= 0) {
-                return operand;
-            }
-            const auto value = checked_subtract(0, operand.integer);
-            return value ? std::optional { ConstantValue {
-                               ConstantKind::integer, *value, false } }
-                         : std::nullopt;
-        }
         return std::nullopt;
     }
-    if (operation == "!" || operation == "not") {
+    if (operation == "!") {
         return ConstantValue {
             ConstantKind::boolean, 0, !operand.boolean };
     }
     return std::nullopt;
 }
 
+// SystemVerilog binary operators (IEEE 1800-2017 11.4) of folded values;
+// VHDL operators fold by their stored operation (fold_vhdl_binary).
 std::optional<ConstantValue> fold_integers(
     const std::string_view operation,
     const std::int64_t left, const std::int64_t right)
@@ -668,10 +692,8 @@ std::optional<ConstantValue> fold_integers(
         value = checked_multiply(left, right);
     } else if (operation == "/") {
         value = checked_divide(left, right);
-    } else if (operation == "%" || operation == "rem") {
+    } else if (operation == "%") {
         value = checked_remainder(left, right);
-    } else if (operation == "mod") {
-        value = checked_modulus(left, right);
     } else if (operation == "<") {
         return ConstantValue { ConstantKind::boolean, 0, left < right };
     } else if (operation == "<=") {
@@ -680,9 +702,9 @@ std::optional<ConstantValue> fold_integers(
         return ConstantValue { ConstantKind::boolean, 0, left > right };
     } else if (operation == ">=") {
         return ConstantValue { ConstantKind::boolean, 0, left >= right };
-    } else if (operation == "==" || operation == "=") {
+    } else if (operation == "==") {
         return ConstantValue { ConstantKind::boolean, 0, left == right };
-    } else if (operation == "!=" || operation == "/=") {
+    } else if (operation == "!=") {
         return ConstantValue { ConstantKind::boolean, 0, left != right };
     } else {
         return std::nullopt;
@@ -695,28 +717,16 @@ std::optional<ConstantValue> fold_integers(
 std::optional<ConstantValue> fold_booleans(
     const std::string_view operation, const bool left, const bool right)
 {
-    if (operation == "&&" || operation == "and") {
+    if (operation == "&&") {
         return ConstantValue { ConstantKind::boolean, 0, left && right };
     }
-    if (operation == "||" || operation == "or") {
+    if (operation == "||") {
         return ConstantValue { ConstantKind::boolean, 0, left || right };
     }
-    if (operation == "xor") {
-        return ConstantValue { ConstantKind::boolean, 0, left != right };
-    }
-    if (operation == "xnor") {
+    if (operation == "==") {
         return ConstantValue { ConstantKind::boolean, 0, left == right };
     }
-    if (operation == "nand") {
-        return ConstantValue { ConstantKind::boolean, 0, !(left && right) };
-    }
-    if (operation == "nor") {
-        return ConstantValue { ConstantKind::boolean, 0, !(left || right) };
-    }
-    if (operation == "==" || operation == "=") {
-        return ConstantValue { ConstantKind::boolean, 0, left == right };
-    }
-    if (operation == "!=" || operation == "/=") {
+    if (operation == "!=") {
         return ConstantValue { ConstantKind::boolean, 0, left != right };
     }
     return std::nullopt;
@@ -749,21 +759,7 @@ const ConstantValue* bound_value(
 const vhdl::Statement* find_statement(
     const vhdl::Hir& hir, const StatementId id)
 {
-    const auto* result = hir.find_statement(id);
-    if (detail::verify_lookup_shadow()) {
-        // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
-        const auto old_found = std::ranges::find(
-            hir.statements(), id, &vhdl::Statement::id);
-        const vhdl::Statement* old_result
-            = !id.valid() || old_found == hir.statements().end()
-            ? nullptr : &*old_found;
-        if (result != old_result) {
-            detail::lookup_shadow_mismatch(
-                "compiled_design_normalization.cpp:find_statement: "
-                "statement by id");
-        }
-    }
-    return result;
+    return hir.find_statement(id);
 }
 
 bool vhdl_callable_formal(
@@ -771,23 +767,7 @@ bool vhdl_callable_formal(
     const std::vector<DeclarationId>* cached_formals = nullptr)
 {
     if (cached_formals != nullptr) {
-        const bool cached = std::ranges::binary_search(*cached_formals, id);
-        if (detail::verify_lookup_shadow()) {
-            // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
-            const bool old_answer = std::ranges::any_of(
-                design.vhdl_hir.declarations(), [&](const auto& declaration) {
-                    return declaration.callable
-                        && std::ranges::find(
-                            declaration.callable->formals, id)
-                            != declaration.callable->formals.end();
-                });
-            if (cached != old_answer) {
-                detail::lookup_shadow_mismatch(
-                    "compiled_design_normalization.cpp:"
-                    "vhdl_callable_formal: formal declaration cache");
-            }
-        }
-        return cached;
+        return std::ranges::binary_search(*cached_formals, id);
     }
     // BD2 E1 R1c: every VHDL fold passes the guard cache (its only callers,
     // fold_expression via annotate_expressions and add_initializer_dependencies,
@@ -975,9 +955,10 @@ std::optional<ConstantValue> evaluate_vhdl_constant(
         active_declarations.erase(declaration_id);
         return value;
     }
+    const auto operation = vhdl_folded_operation(expression);
     if ((expression.kind == vhdl::ExpressionKind::unary
             || expression.kind == vhdl::ExpressionKind::binary)
-        && !vhdl_operator_folds(design, expression)) {
+        && operation == vhdl::PredefinedOperation::none) {
         return std::nullopt;
     }
     if (expression.kind == vhdl::ExpressionKind::unary
@@ -985,7 +966,7 @@ std::optional<ConstantValue> evaluate_vhdl_constant(
         const auto operand = evaluate_vhdl_expression(design,
             expression.operands.front(), bindings,
             active_declarations, active_expressions, cached_formals);
-        return operand ? fold_unary(lowercase(expression.text), *operand)
+        return operand ? fold_vhdl_unary(operation, *operand)
                        : std::nullopt;
     }
     if (expression.kind == vhdl::ExpressionKind::binary
@@ -997,7 +978,7 @@ std::optional<ConstantValue> evaluate_vhdl_constant(
             expression.operands.back(), bindings,
             active_declarations, active_expressions, cached_formals);
         return left && right
-            ? fold_binary(lowercase(expression.text), *left, *right)
+            ? fold_vhdl_binary(operation, *left, *right)
             : std::nullopt;
     }
     if (expression.kind == vhdl::ExpressionKind::call) {
@@ -1831,13 +1812,32 @@ bool fold_expression(const CompiledDesign& design,
     if (!expression.nominal_type.empty()) {
         return false;
     }
-    const auto operation = lowercase(expression.text);
-    if constexpr (std::is_same_v<Expression, vhdl::Expression>) {
+    // A VHDL operator folds as the operation typing stored (12.5); a
+    // SystemVerilog one by its symbol (IEEE 1800-2017 11.4).
+    constexpr bool vhdl_expression = std::is_same_v<Expression, vhdl::Expression>;
+    [[maybe_unused]] auto vhdl_operation = vhdl::PredefinedOperation::none;
+    if constexpr (vhdl_expression) {
+        vhdl_operation = vhdl_folded_operation(expression);
         if ((expression.kind == Kind::unary || expression.kind == Kind::binary)
-            && !vhdl_operator_folds(design, expression)) {
+            && vhdl_operation == vhdl::PredefinedOperation::none) {
             return false;
         }
     }
+    const auto fold_operand = [&](const ConstantValue input) {
+        if constexpr (vhdl_expression) {
+            return fold_vhdl_unary(vhdl_operation, input);
+        } else {
+            return fold_unary(lowercase(expression.text), input);
+        }
+    };
+    const auto fold_operands = [&](const ConstantValue left,
+                                   const ConstantValue right) {
+        if constexpr (vhdl_expression) {
+            return fold_vhdl_binary(vhdl_operation, left, right);
+        } else {
+            return fold_binary(lowercase(expression.text), left, right);
+        }
+    };
     auto value = constant_name_value(
         design, expressions, expression, guard_cache);
     if (!value && expression.kind == Kind::unary
@@ -1847,7 +1847,7 @@ bool fold_expression(const CompiledDesign& design,
         if (operand != nullptr) {
             const auto input = constant_value(*operand);
             if (input) {
-                value = fold_unary(operation, *input);
+                value = fold_operand(*input);
             }
         }
     } else if (!value && expression.kind == Kind::binary
@@ -1868,8 +1868,7 @@ bool fold_expression(const CompiledDesign& design,
             const auto left_value = constant_value(*left);
             const auto right_value = constant_value(*right);
             if (left_value && right_value) {
-                value = fold_binary(
-                    operation, *left_value, *right_value);
+                value = fold_operands(*left_value, *right_value);
             }
         }
     }
@@ -1894,7 +1893,8 @@ bool fold_expression(const CompiledDesign& design,
         // The sign of a numeric literal stays the literal the range and
         // value readers expect.
         const bool sign = expression.kind == Kind::unary
-            && (expression.text == "-" || expression.text == "+");
+            && (vhdl_operation == vhdl::PredefinedOperation::negation
+                || vhdl_operation == vhdl::PredefinedOperation::identity);
         if ((expression.kind == Kind::call || expression.kind == Kind::binary
                 || (expression.kind == Kind::unary && !sign))
             && !expression.unfolded_call) {
@@ -2101,6 +2101,37 @@ bool annotate_expressions(const CompiledDesign& design,
             }
         }
     }
+    // The targets of assignments (IEEE 1076-2008 10.5, 10.6) name the
+    // object written, and the elements of an aggregate target each name one
+    // (10.5.2.1, 10.6.2.1): a constant named there keeps its name, so the
+    // analysis check of the target's class (6.4.2.1) sees the constant.
+    std::set<decltype(std::declval<Expression>().id)> assignment_targets;
+    if constexpr (std::is_same_v<Expression, vhdl::Expression>) {
+        std::vector<decltype(std::declval<Expression>().id)> pending;
+        for (const auto& statement : design.vhdl_hir.statements()) {
+            if (statement.target
+                && (statement.kind == vhdl::StatementKind::variable_assignment
+                    || statement.kind == vhdl::StatementKind::signal_assignment
+                    || statement.kind == vhdl::StatementKind::force
+                    || statement.kind == vhdl::StatementKind::release)) {
+                pending.push_back(*statement.target);
+            }
+        }
+        while (!pending.empty()) {
+            const auto target = pending.back();
+            pending.pop_back();
+            if (!assignment_targets.insert(target).second) {
+                continue;
+            }
+            const auto* written = design.vhdl_hir.find_expression(target);
+            if (written != nullptr
+                && written->kind == vhdl::ExpressionKind::aggregate) {
+                for (const auto& association : written->associations) {
+                    pending.push_back(association.value);
+                }
+            }
+        }
+    }
     for (std::size_t pass = 0; pass <= expressions.size(); ++pass) {
         bool changed = false;
         for (auto& expression : expressions) {
@@ -2137,6 +2168,7 @@ bool annotate_expressions(const CompiledDesign& design,
                 return false;
             }();
             const bool rewritten = !named_path_attribute_prefix
+                && !assignment_targets.contains(expression.id)
                 && !deferred(expression)
                 && nested_folded
                 && (dependency_free(dependencies)
@@ -2784,18 +2816,6 @@ bool annotate_classes(CompiledDesign& design)
             }
             const auto* type
                 = &design.systemverilog_hir.types()[*type_position];
-            if (detail::verify_lookup_shadow()) {
-                // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
-                const auto old_type = std::ranges::find(
-                    design.systemverilog_hir.types(), alias,
-                    &sv::TypeDefinition::declaration);
-                if (old_type == design.systemverilog_hir.types().end()
-                    || &*old_type != type) {
-                    detail::lookup_shadow_mismatch(
-                        "compiled_design_normalization.cpp:annotate_classes: "
-                        "type declared by alias");
-                }
-            }
             if (!add_type_dependencies(
                     expressions, type->base, declaration.dependencies)) {
                 return false;
@@ -2872,7 +2892,7 @@ bool annotate_classes(CompiledDesign& design)
 void verify_normalization_indexes(
     const CompiledDesign& design, const NormalizationIndexes& indexes)
 {
-    if (!detail::verify_lookup_shadow()) {
+    if (!lookup_verify_enabled()) {
         return;
     }
     const auto check = [](const RecordIndex& used, const auto& records,
@@ -2880,7 +2900,7 @@ void verify_normalization_indexes(
         RecordIndex fresh;
         fresh.build(records);
         if (!used.same_positions(fresh)) {
-            detail::lookup_shadow_mismatch(table);
+            lookup_mismatch(table);
         }
     };
     check(indexes.systemverilog_declarations,
@@ -2997,12 +3017,6 @@ bool normalize_compiled_design(CompiledDesign& design) noexcept
     // link resolves names again (gate BD2 K3).
     verify_normalization_indexes(design, *indexes);
     return true;
-}
-
-bool vhdl_operator_overloaded_by_design(
-    const CompiledDesign& design, const std::string_view operation)
-{
-    return vhdl_user_operator_overloads(design).contains(lowercase(operation));
 }
 
 VhdlFoldingDeferral::VhdlFoldingDeferral() noexcept

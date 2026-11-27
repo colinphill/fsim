@@ -27,12 +27,25 @@ namespace {
 constexpr std::array<std::string_view, 5> standards {
     "1987", "1993", "2002", "2008", "2019"
 };
-constexpr std::array<std::string_view, 13> packages {
-    "std_logic_1164", "std_logic_textio", "numeric_bit", "numeric_std",
-    "math_real", "math_complex", "numeric_bit_unsigned",
-    "numeric_std_unsigned", "fixed_float_types", "fixed_generic_pkg",
-    "fixed_pkg", "float_generic_pkg", "float_pkg"
+struct ProbedPackage {
+    std::string_view name;
+    // An uninstantiated package (IEEE 1076-2008 4.7): a use clause shall not
+    // name it (12.4), so the probe references it by an instantiation, which
+    // whose generic map gives an actual only to each generic without a
+    // default (4.9, 6.5.7.2): float_generic_pkg's formal generic package
+    // fixed_pkg (IEEE 1076-2008 G.5) takes an instance of fixed_generic_pkg.
+    bool uninstantiated { };
+    std::string_view generic_map { };
 };
+
+constexpr std::array<ProbedPackage, 13> packages { {
+    { "std_logic_1164" }, { "std_logic_textio" }, { "numeric_bit" },
+    { "numeric_std" }, { "math_real" }, { "math_complex" },
+    { "numeric_bit_unsigned" }, { "numeric_std_unsigned" },
+    { "fixed_float_types" }, { "fixed_generic_pkg", true }, { "fixed_pkg" },
+    { "float_generic_pkg", true, "fixed_pkg => work.probe_fixed" },
+    { "float_pkg" }
+} };
 
 } // namespace
 
@@ -46,12 +59,30 @@ int main(const int argc, const char* const argv[])
     std::filesystem::create_directories(directory);
     std::ofstream output { argv[2] };
     for (const auto standard : standards) {
-        for (const auto package : packages) {
+        for (const auto& probed : packages) {
+            const auto package = probed.name;
             const auto source = directory / "probe.vhd";
             {
                 std::ofstream stream { source };
-                stream << "library ieee;\nuse ieee." << package
-                       << ".all;\nentity probe is\nend probe;\n";
+                if (probed.uninstantiated) {
+                    // A context clause applies to its own design unit only
+                    // (IEEE 1076-2008 13.1); the earlier instance is a
+                    // library unit of WORK (13.2).
+                    if (!probed.generic_map.empty()) {
+                        stream << "library ieee;\npackage probe_fixed is new "
+                                  "ieee.fixed_generic_pkg;\n";
+                    }
+                    stream << "library ieee;\npackage probe_instance is new ieee."
+                           << package;
+                    if (!probed.generic_map.empty()) {
+                        stream << "\n  generic map (" << probed.generic_map
+                               << ")";
+                    }
+                    stream << ";\nentity probe is\nend probe;\n";
+                } else {
+                    stream << "library ieee;\nuse ieee." << package
+                           << ".all;\nentity probe is\nend probe;\n";
+                }
             }
             fsim::project::Config config;
             config.base_directory = directory;

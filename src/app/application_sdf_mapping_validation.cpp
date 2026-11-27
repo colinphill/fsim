@@ -143,15 +143,6 @@ namespace {
         return node ? node->span : SourceSpan { };
     }
 
-    [[nodiscard]] const elaboration::SignalInfo* find_signal(
-        const elaboration::ElaboratedDesign& elaborated,
-        const runtime::simir::SignalId signal)
-    {
-        const auto found = std::ranges::find(
-            elaborated.signals(), signal, &elaboration::SignalInfo::id);
-        return found == elaborated.signals().end() ? nullptr : &*found;
-    }
-
     [[nodiscard]] bool is_systemc_object(
         const SdfResolvedEndpoint& endpoint,
         const elaboration::ElaboratedDesign& elaborated, const bool port)
@@ -317,7 +308,7 @@ namespace {
         const elaboration::ElaboratedDesign& elaborated,
         std::vector<Diagnostic>& diagnostics, const SourceSpan& span)
     {
-        const auto* signal = find_signal(elaborated, endpoint.signal);
+        const auto* signal = elaborated.find_signal_info(endpoint.signal);
         const bool systemc_kind
             = endpoint.object_kind == SdfEndpointObjectKind::SystemCPort
             || endpoint.object_kind == SdfEndpointObjectKind::SystemCSignal;

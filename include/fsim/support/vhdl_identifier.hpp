@@ -280,4 +280,98 @@ struct VhdlTargetSpelling {
     return value;
 }
 
+// The folded key of the instance path of a project binding
+// (project::Binding, `fsim::bind add INSTANCE ...`), a hierarchical path
+// whose parts are separated by '.', and of an elaborated instance path: a
+// part written as a VHDL extended identifier (\...\) is kept exactly (IEEE
+// 1076-2019 15.4.3), any other part is folded to lower case. Two paths that
+// differ only in the case of such parts have one key.
+//
+// The key is no binding's identity (owner decision 11-24, "exact SV keys"):
+// the configuration keys each binding by its path exactly as written, so
+// `fsim::bind add` replaces only an exact match, and the bindings digest of
+// a compiled object hashes the exact paths. Elaboration, which knows each
+// part's language, collects the bindings of one key (the case variants of
+// one path) as the candidates of an elaborated path of that key, and a
+// binding names the elaborated path when each of its parts names the
+// elaborated part (binding_path_part_names): a VHDL basic identifier
+// ignoring case, a VHDL extended identifier and a SystemVerilog or SystemC
+// name exactly. So `TOP.U` names the VHDL instance `top.u` but not a
+// SystemVerilog instance `top.u`; the SystemVerilog siblings `U1` and `u1`
+// are named by the bindings `top.U1` and `top.u1`; and two bindings that
+// both name one elaborated instance (`top.u` and `TOP.U` of a VHDL
+// instance) are a duplicate (FSIM-ELAB-BIND-010).
+[[nodiscard]] inline std::string binding_path_key(const std::string_view path)
+{
+    std::string value { path };
+    bool extended { };
+    for (std::size_t index { }; index < value.size(); ++index) {
+        if (value[index] == '\\') {
+            if (extended && index + 1U < value.size()
+                && value[index + 1U] == '\\') {
+                ++index;
+                continue;
+            }
+            extended = !extended;
+        } else if (!extended) {
+            value[index] = ascii_lower(value[index]);
+        }
+    }
+    return value;
+}
+
+/// The parts of a binding or elaborated instance path, split at each '.'
+/// outside a VHDL extended identifier; a '\' with no closing '\' (an escaped
+/// SystemVerilog identifier, IEEE 1800-2023 5.6.1, `\a.b `) keeps the rest of
+/// the path in one part. Two paths with one binding_path_key have the same
+/// parts at the same offsets.
+[[nodiscard]] inline std::vector<std::string_view> split_binding_path(
+    const std::string_view path)
+{
+    std::vector<std::string_view> result;
+    std::size_t begin { };
+    bool extended { };
+    for (std::size_t index { }; index < path.size(); ++index) {
+        if (path[index] == '\\') {
+            if (extended && index + 1U < path.size()
+                && path[index + 1U] == '\\') {
+                ++index;
+            } else {
+                extended = !extended;
+            }
+        } else if (!extended && path[index] == '.') {
+            result.push_back(path.substr(begin, index - begin));
+            begin = index + 1U;
+        }
+    }
+    result.push_back(path.substr(begin));
+    return result;
+}
+
+/// Whether the part `written` of a binding path names the part `elaborated`
+/// of an elaborated instance path with the same binding_path_key, the part
+/// being a name declared in a VHDL design unit (`vhdl`) or in a
+/// SystemVerilog or SystemC one. Elaboration spells a VHDL basic identifier
+/// in lower case (15.4.2) and an extended identifier by its characters
+/// (15.4.3), so a VHDL part spelled with an upper-case letter is an extended
+/// identifier and compares exactly, as a SystemVerilog or SystemC name does;
+/// a VHDL basic identifier compares ignoring case.
+[[nodiscard]] constexpr bool binding_path_part_names(
+    const std::string_view written, const std::string_view elaborated,
+    const bool vhdl) noexcept
+{
+    if (written == elaborated) {
+        return true;
+    }
+    if (!vhdl || is_extended_vhdl_identifier(written)) {
+        return false;
+    }
+    for (const auto character : elaborated) {
+        if (character != ascii_lower(character)) {
+            return false;
+        }
+    }
+    return equal_ignoring_ascii_case(written, elaborated);
+}
+
 } // namespace fsim::support

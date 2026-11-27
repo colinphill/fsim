@@ -826,11 +826,20 @@ Simulation::Impl::invoke_source_static_function(
         const auto identity = canonical_identity.substr(prefix.size());
         runtime::SystemVerilogUvmResourceType type;
         type.identity = identity;
-        if (identity == "string") {
-            type.kind = runtime::SystemVerilogUvmResourceValueKind::String;
-        } else if (identity.starts_with("class:")) {
+        // The value kind is the kind prefix of the resource type identity
+        // composed from the type actual's stored kind
+        // (Resolver::selected_uvm_type_identity and
+        // SourceEnvironment::uvm_database_intrinsic): `class:<declaration>`
+        // for a class handle; `packed:...` for an integral value and
+        // `vif:<interface>:64` for a virtual interface handle, both packed
+        // (as is an actual with no identity); and the one identity without
+        // a kind prefix for a string (IEEE 1800-2023 6.16).
+        if (identity.starts_with("class:")) {
             type.kind = runtime::SystemVerilogUvmResourceValueKind::Object;
             type.packed_width = 64U;
+        } else if (!identity.empty()
+            && identity.find(':') == std::string_view::npos) {
+            type.kind = runtime::SystemVerilogUvmResourceValueKind::String;
         } else {
             type.kind = runtime::SystemVerilogUvmResourceValueKind::Packed;
             const auto separator = identity.rfind(':');

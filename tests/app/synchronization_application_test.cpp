@@ -276,9 +276,9 @@ module synchronization;
   logic [14:0] result;
   logic [79:0] wide_value;
   initial begin : root
-    mailbox #(byte) mb = new(1);
-    mailbox #(logic [79:0]) wide_mb = new(1);
-    semaphore sem = new(0);
+    static mailbox #(byte) mb = new(1);
+    static mailbox #(logic [79:0]) wide_mb = new(1);
+    static semaphore sem = new(0);
     byte value;
     int ok;
     result = 0;
@@ -320,8 +320,8 @@ module synchronization;
     ok = sem.try_get();
     result[9] = (ok == 0);
     begin
-      semaphore signed_sem = new(-1);
-      semaphore empty_sem = new(0);
+      static semaphore signed_sem = new(-1);
+      static semaphore empty_sem = new(0);
       signed_sem.put(0);
       signed_sem.put(2);
       ok = signed_sem.try_get(1);

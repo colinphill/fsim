@@ -67,13 +67,6 @@ public:
         const auto statements = positions(&UnitItems::statements);
         const auto expressions = positions(&UnitItems::expressions);
         for (const auto position : declarations) {
-            const auto& declaration = hir.declarations()[position];
-            if (declaration.callable && declaration.nested_scope
-                && selected_scope(declaration.scope)) {
-                callable_scopes_.insert(declaration.nested_scope->value());
-            }
-        }
-        for (const auto position : declarations) {
             check_duplicate_object(hir.declarations()[position]);
         }
         for (const auto position : statements) {
@@ -102,8 +95,19 @@ private:
     const vh::Unit& entity_;
     const vh::Unit& architecture_;
     std::vector<Issue> issues_;
-    std::unordered_set<std::uint32_t> callable_scopes_;
     std::unordered_map<std::uint32_t, std::unordered_set<std::string>> declared_;
+    // The expressions evaluated before the run, the type validator's set
+    // (vhdl_expressions_evaluated_before_run), taken on first use.
+    std::optional<std::unordered_set<std::uint32_t>> evaluated_;
+
+    [[nodiscard]] bool evaluated_before_run(const semantic::ExpressionId id)
+    {
+        if (!evaluated_) {
+            evaluated_ = vhdl_expressions_evaluated_before_run(
+                spec_, entity_, architecture_);
+        }
+        return evaluated_->contains(id.value());
+    }
 
     // The positions of the entity's and architecture's items, in HIR order
     // (callers still check selected_scope).
@@ -129,25 +133,6 @@ private:
         return scope.valid() && scope.value() < scopes.size()
             && (scopes[scope.value()].unit == entity_.id
                 || scopes[scope.value()].unit == architecture_.id);
-    }
-
-    [[nodiscard]] bool inside_callable(semantic::ScopeId scope) const
-    {
-        const auto& scopes = spec_.design().semantics.scopes();
-        for (std::size_t depth { }; depth < 4096U; ++depth) {
-            if (!scope.valid() || scope.value() >= scopes.size()) {
-                return false;
-            }
-            if (callable_scopes_.contains(scope.value())) {
-                return true;
-            }
-            const auto& parent = scopes[scope.value()].parent;
-            if (!parent) {
-                return false;
-            }
-            scope = *parent;
-        }
-        return false;
     }
 
     void report(std::string code, std::string message,
@@ -546,14 +531,18 @@ private:
 
     // IEEE 1076-2019 8.5: the direction of a slice's discrete range is that
     // of the prefix's index range, and its bounds belong to it unless the
-    // slice is null. Decided only for a prefix whose subtype is constrained
-    // by declaration with locally static bounds; a slice in a subprogram
-    // body is evaluated per call, so execution decides it.
+    // slice is null. These are errors of the slice's evaluation, reported
+    // here only for a slice evaluated before the run (the type validator's
+    // rule, owner decision 11-26 option B: what elaboration evaluates and a
+    // process statement part before it can first suspend; never a
+    // subprogram body, evaluated per call); any other slice is checked when
+    // it is evaluated. Decided only for a prefix whose subtype is
+    // constrained by declaration with locally static bounds.
     void check_slice(const vh::Expression& slice)
     {
         if (slice.operands.size() != 3U
             || vh::written_range_direction(slice) == vh::WrittenRangeDirection::none
-            || inside_callable(slice.scope)) {
+            || !evaluated_before_run(slice.id)) {
             return;
         }
         const auto prefix = spec_.find_expression(slice.operands.front());

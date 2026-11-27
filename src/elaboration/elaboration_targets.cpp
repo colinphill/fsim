@@ -47,28 +47,34 @@ bool vhdl_library_equal(
         normalized_library(left), normalized_library(right));
 }
 
-// BD2 E2 shadow (verify only): the positions that pass `passes` when the whole
-// table is walked (the 2ca63ec8 loops) must equal, in order, the positions
-// that pass when only the indexed candidates are walked (E1).
+// The positions of the indexed candidates that pass `passes`, in order; in
+// verify mode they must equal the positions that pass when the whole table is
+// walked.
 template <typename Indexed, typename Pass>
-void shadow_passing_positions(const std::size_t table_size,
+std::vector<std::size_t> passing_positions(const std::size_t table_size,
     const Indexed& indexed, const Pass& passes, const char* const site)
 {
-    std::vector<std::size_t> old_positions;
-    for (std::size_t position { }; position < table_size; ++position) {
-        if (passes(position)) {
-            old_positions.push_back(position);
-        }
-    }
-    std::vector<std::size_t> new_positions;
-    for (const std::size_t position : indexed) {
-        if (passes(position)) {
-            new_positions.push_back(position);
-        }
-    }
-    if (old_positions != new_positions) {
-        semantic::detail::lookup_shadow_mismatch(site);
-    }
+    return semantic::checked_find(
+        site,
+        [&] {
+            std::vector<std::size_t> positions;
+            for (const std::size_t position : indexed) {
+                if (passes(position)) {
+                    positions.push_back(position);
+                }
+            }
+            return positions;
+        },
+        [&] {
+            std::vector<std::size_t> positions;
+            for (std::size_t position { }; position < table_size;
+                ++position) {
+                if (passes(position)) {
+                    positions.push_back(position);
+                }
+            }
+            return positions;
+        });
 }
 
 semantic::CompiledUnitView unit_view(
@@ -128,67 +134,30 @@ systemverilog_unit_candidates(
     // BD2 E1 R1: the units of this exact name (the design's name index, in
     // table order), not every unit.
     const auto units = compiled.systemverilog_units();
-    for (const auto position : compiled.systemverilog_units_named(name)) {
-        const auto& unit = units[position];
-        if (unit.name != name
-            || (!include_external && unit.external)
-            || std::ranges::find(kinds, unit.kind) == kinds.end()) {
-            continue;
-        }
-        const auto library_matches = [&] {
-            switch (library_match) {
-            case SystemVerilogLibraryMatch::any:
-                return true;
-            case SystemVerilogLibraryMatch::exact_logical:
-                return normalized_library(unit)
-                    == normalized_library(library);
-            case SystemVerilogLibraryMatch::empty_is_wildcard:
-                return library.empty() || unit.library.empty()
-                    || unit.library == library;
-            }
-            return false;
-        }();
-        if (library_matches) {
-            result.push_back(unit_view(compiled, unit));
-        }
-    }
-    if (semantic::detail::verify_lookup_shadow()) {
-        // BD2 E2 shadow (verify only): the 2ca63ec8 loop over every unit.
-        std::vector<semantic::CompiledUnitView> old_result;
-        for (const auto& unit : compiled.systemverilog_units()) {
-            if (unit.name != name
-                || (!include_external && unit.external)
-                || std::ranges::find(kinds, unit.kind) == kinds.end()) {
-                continue;
-            }
-            const auto library_matches = [&] {
-                switch (library_match) {
-                case SystemVerilogLibraryMatch::any:
-                    return true;
-                case SystemVerilogLibraryMatch::exact_logical:
-                    return normalized_library(unit)
-                        == normalized_library(library);
-                case SystemVerilogLibraryMatch::empty_is_wildcard:
-                    return library.empty() || unit.library.empty()
-                        || unit.library == library;
-                }
-                return false;
-            }();
-            if (library_matches) {
-                old_result.push_back(unit_view(compiled, unit));
-            }
-        }
-        bool same = old_result.size() == result.size();
-        for (std::size_t index { }; same && index < result.size(); ++index) {
-            same = old_result[index].systemverilog
-                    == result[index].systemverilog
-                && old_result[index].identity == result[index].identity;
-        }
-        if (!same) {
-            semantic::detail::lookup_shadow_mismatch(
-                "elaboration_targets.cpp:systemverilog_unit_candidates: "
-                "units of a name");
-        }
+    for (const auto position : passing_positions(units.size(),
+             compiled.systemverilog_units_named(name),
+             [&](const std::size_t position) {
+                 const auto& unit = units[position];
+                 if (unit.name != name
+                     || (!include_external && unit.external)
+                     || std::ranges::find(kinds, unit.kind) == kinds.end()) {
+                     return false;
+                 }
+                 switch (library_match) {
+                 case SystemVerilogLibraryMatch::any:
+                     return true;
+                 case SystemVerilogLibraryMatch::exact_logical:
+                     return normalized_library(unit)
+                         == normalized_library(library);
+                 case SystemVerilogLibraryMatch::empty_is_wildcard:
+                     return library.empty() || unit.library.empty()
+                         || unit.library == library;
+                 }
+                 return false;
+             },
+             "elaboration_targets.cpp:systemverilog_unit_candidates: "
+             "units of a name")) {
+        result.push_back(unit_view(compiled, units[position]));
     }
     return result;
 }
@@ -442,34 +411,22 @@ std::optional<semantic::CompiledUnitView> choose_unit(
     const auto target = parse_target("vhdl:" + requested);
     if (!target)
         return std::nullopt;
-    if (semantic::detail::verify_lookup_shadow()) {
-        // BD2 E2 shadow (verify only): the 2ca63ec8 loop's matches.
-        shadow_passing_positions(compiled.vhdl_units().size(),
-            compiled.vhdl_units_named_ignoring_case(target->unit),
-            [&](const std::size_t position) {
-                const auto& unit = compiled.vhdl_units()[position];
-                return unit.kind == semantic::vhdl::UnitKind::configuration
-                    && support::same_vhdl_identifier(unit.name,
-                        unit.extended_name, target->unit,
-                        target->unit_extended)
-                    && (target->library.empty()
-                        || vhdl_library_equal(unit.library, target->library));
-            },
-            "elaboration_targets.cpp:choose_unit: configuration units");
-    }
-// BD2 E1 R1b: the units whose name equals this ignoring ASCII case (the
-// design's table-order superset of every VHDL name compare), then the old
-// predicate unchanged.
-    for (const auto position : compiled.vhdl_units_named_ignoring_case(
-             target->unit)) {
-        const auto& unit = compiled.vhdl_units()[position];
-        if (unit.kind == semantic::vhdl::UnitKind::configuration
-            && support::same_vhdl_identifier(unit.name, unit.extended_name,
-                target->unit, target->unit_extended)
-            && (target->library.empty()
-                || vhdl_library_equal(unit.library, target->library))) {
-            return unit_view(compiled, unit);
-        }
+    // BD2 E1 R1b: the units whose name equals this ignoring ASCII case (the
+    // design's table-order superset of every VHDL name compare), then the
+    // predicate.
+    for (const auto position : passing_positions(compiled.vhdl_units().size(),
+             compiled.vhdl_units_named_ignoring_case(target->unit),
+             [&](const std::size_t position) {
+                 const auto& unit = compiled.vhdl_units()[position];
+                 return unit.kind == semantic::vhdl::UnitKind::configuration
+                     && support::same_vhdl_identifier(unit.name,
+                         unit.extended_name, target->unit,
+                         target->unit_extended)
+                     && (target->library.empty()
+                         || vhdl_library_equal(unit.library, target->library));
+             },
+             "elaboration_targets.cpp:choose_unit: configuration units")) {
+        return unit_view(compiled, compiled.vhdl_units()[position]);
     }
     return choose_bound_unit(compiled, *target);
 }
@@ -605,29 +562,20 @@ std::optional<std::vector<CompiledPortView>> unit_ports(
         return result;
     }
 
-    if (semantic::detail::verify_lookup_shadow()) {
-        // BD2 E2 shadow (verify only): the 2ca63ec8 loop's matches.
-        shadow_passing_positions(compiled.vhdl_units().size(),
-            compiled.vhdl_units_named_ignoring_case(unit.vhdl->primary_name),
-            [&](const std::size_t position) {
-                const auto& entity = compiled.vhdl_units()[position];
-                return entity.kind == semantic::vhdl::UnitKind::entity
-                    && equal_ignoring_ascii_case(
-                        entity.name, unit.vhdl->primary_name)
-                    && vhdl_library_equal(entity.library, unit.vhdl->library);
-            },
-            "elaboration_targets.cpp:unit_ports: entities of the primary name");
-    }
     // BD2 E1 R1b: the entities of this name ignoring ASCII case (table
-    // order), then the old predicate and first match unchanged.
-    for (const auto position : compiled.vhdl_units_named_ignoring_case(
-             unit.vhdl->primary_name)) {
+    // order), then the predicate and first match.
+    for (const auto position : passing_positions(compiled.vhdl_units().size(),
+             compiled.vhdl_units_named_ignoring_case(unit.vhdl->primary_name),
+             [&](const std::size_t position) {
+                 const auto& entity = compiled.vhdl_units()[position];
+                 return entity.kind == semantic::vhdl::UnitKind::entity
+                     && equal_ignoring_ascii_case(
+                         entity.name, unit.vhdl->primary_name)
+                     && vhdl_library_equal(entity.library, unit.vhdl->library);
+             },
+             "elaboration_targets.cpp:unit_ports: entities of the primary "
+             "name")) {
         const auto& entity = compiled.vhdl_units()[position];
-        if (entity.kind != semantic::vhdl::UnitKind::entity
-            || !equal_ignoring_ascii_case(entity.name, unit.vhdl->primary_name)
-            || !vhdl_library_equal(entity.library, unit.vhdl->library)) {
-            continue;
-        }
         result.clear();
         return append_vhdl(entity)
             ? std::optional<std::vector<CompiledPortView>> {
@@ -678,48 +626,33 @@ std::optional<semantic::CompiledUnitView> choose_bound_unit(
 // BD2 E1 R1b: the units whose primary_name equals this ignoring ASCII case (the
 // design's table-order superset of every VHDL name compare), then the old
 // predicate unchanged.
-        if (semantic::detail::verify_lookup_shadow()) {
-            // BD2 E2 shadow (verify only): the 2ca63ec8 loop's matches.
-            shadow_passing_positions(compiled.vhdl_units().size(),
-                compiled.vhdl_units_with_primary_name_ignoring_case(
-                    target.unit),
-                [&](const std::size_t position) {
-                    const auto& unit = compiled.vhdl_units()[position];
-                    return unit.kind == semantic::vhdl::UnitKind::architecture
-                        && support::same_vhdl_identifier(unit.primary_name,
-                            unit.extended_primary_name, target.unit,
-                            target.unit_extended)
-                        && (target.library.empty() || unit.library.empty()
-                            || equal_ignoring_ascii_case(
-                                unit.library, target.library))
-                        && (!target.architecture
-                            || support::same_vhdl_identifier(unit.name,
-                                unit.extended_name, *target.architecture,
-                                target.architecture_extended));
-                },
-                "elaboration_targets.cpp:choose_bound_unit: architectures");
-        }
         const semantic::vhdl::Unit* latest { };
-        for (const auto position :
-            compiled.vhdl_units_with_primary_name_ignoring_case(target.unit)) {
+        for (const auto position : passing_positions(
+                 compiled.vhdl_units().size(),
+                 compiled.vhdl_units_with_primary_name_ignoring_case(
+                     target.unit),
+                 [&](const std::size_t position) {
+                     const auto& unit = compiled.vhdl_units()[position];
+                     return unit.kind == semantic::vhdl::UnitKind::architecture
+                         && support::same_vhdl_identifier(unit.primary_name,
+                             unit.extended_primary_name, target.unit,
+                             target.unit_extended)
+                         && (target.library.empty() || unit.library.empty()
+                             || equal_ignoring_ascii_case(
+                                 unit.library, target.library))
+                         && (!target.architecture
+                             || support::same_vhdl_identifier(unit.name,
+                                 unit.extended_name, *target.architecture,
+                                 target.architecture_extended));
+                 },
+                 "elaboration_targets.cpp:choose_bound_unit: architectures")) {
             const auto& unit = compiled.vhdl_units()[position];
-            if (unit.kind == semantic::vhdl::UnitKind::architecture
-                && support::same_vhdl_identifier(unit.primary_name,
-                    unit.extended_primary_name, target.unit,
-                    target.unit_extended)
-                && (target.library.empty() || unit.library.empty()
-                    || equal_ignoring_ascii_case(unit.library, target.library))
-                && (!target.architecture
-                    || support::same_vhdl_identifier(unit.name,
-                        unit.extended_name, *target.architecture,
-                        target.architecture_extended))) {
-                if (target.architecture) {
-                    return unit_view(compiled, unit);
-                }
-                if (latest == nullptr
-                    || vhdl_unit_analyzed_after(compiled, unit, *latest)) {
-                    latest = &unit;
-                }
+            if (target.architecture) {
+                return unit_view(compiled, unit);
+            }
+            if (latest == nullptr
+                || vhdl_unit_analyzed_after(compiled, unit, *latest)) {
+                latest = &unit;
             }
         }
         if (latest != nullptr) {
@@ -736,33 +669,25 @@ bool has_vhdl_entity(
 // BD2 E1 R1b: the units whose name equals this ignoring ASCII case (the
 // design's table-order superset of every VHDL name compare), then the old
 // predicate unchanged.
-    const bool result = std::ranges::any_of(
-        compiled.vhdl_units_named_ignoring_case(target.unit),
-        [&](const std::uint32_t position) {
-            const auto& unit = compiled.vhdl_units()[position];
-            return unit.kind == semantic::vhdl::UnitKind::entity
-                && support::same_vhdl_identifier(unit.name,
-                    unit.extended_name, target.unit, target.unit_extended)
-                && (target.library.empty() || unit.library.empty()
-                    || equal_ignoring_ascii_case(unit.library, target.library));
+    const auto is_entity = [&](const semantic::vhdl::Unit& unit) {
+        return unit.kind == semantic::vhdl::UnitKind::entity
+            && support::same_vhdl_identifier(unit.name, unit.extended_name,
+                target.unit, target.unit_extended)
+            && (target.library.empty() || unit.library.empty()
+                || equal_ignoring_ascii_case(unit.library, target.library));
+    };
+    return semantic::checked_find(
+        "elaboration_targets.cpp:has_vhdl_entity: entity of a name",
+        [&] {
+            return std::ranges::any_of(
+                compiled.vhdl_units_named_ignoring_case(target.unit),
+                [&](const std::uint32_t position) {
+                    return is_entity(compiled.vhdl_units()[position]);
+                });
+        },
+        [&] {
+            return std::ranges::any_of(compiled.vhdl_units(), is_entity);
         });
-    if (semantic::detail::verify_lookup_shadow()) {
-        // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
-        const bool old_result = std::ranges::any_of(compiled.vhdl_units(),
-            [&](const semantic::vhdl::Unit& unit) {
-                return unit.kind == semantic::vhdl::UnitKind::entity
-                    && support::same_vhdl_identifier(unit.name,
-                        unit.extended_name, target.unit, target.unit_extended)
-                    && (target.library.empty() || unit.library.empty()
-                        || equal_ignoring_ascii_case(
-                            unit.library, target.library));
-            });
-        if (old_result != result) {
-            semantic::detail::lookup_shadow_mismatch(
-                "elaboration_targets.cpp:has_vhdl_entity: entity of a name");
-        }
-    }
-    return result;
 }
 
 bool vhdl_unit_analyzed_after(
@@ -831,35 +756,25 @@ std::optional<semantic::CompiledUnitView> choose_top_unit(
             return std::nullopt;
         }
         if (target->language == "vhdl" && !target->architecture) {
-            if (semantic::detail::verify_lookup_shadow()) {
-                // BD2 E2 shadow (verify only): the 2ca63ec8 loop's matches.
-                shadow_passing_positions(compiled.vhdl_units().size(),
-                    compiled.vhdl_units_named_ignoring_case(target->unit),
-                    [&](const std::size_t position) {
-                        const auto& unit = compiled.vhdl_units()[position];
-                        return unit.kind
-                                == semantic::vhdl::UnitKind::configuration
-                            && support::same_vhdl_identifier(unit.name,
-                                unit.extended_name, target->unit,
-                                target->unit_extended)
-                            && (target->library.empty()
-                                || vhdl_library_equal(
-                                    unit.library, target->library));
-                    },
-                    "elaboration_targets.cpp:choose_top_unit: configurations");
-            }
             // BD2 E1 R1b: the units named so ignoring ASCII case (table
-            // order), then the old predicate unchanged.
-            for (const auto position : compiled.vhdl_units_named_ignoring_case(
-                     target->unit)) {
-                const auto& unit = compiled.vhdl_units()[position];
-                if (unit.kind == semantic::vhdl::UnitKind::configuration
-                    && support::same_vhdl_identifier(unit.name,
-                        unit.extended_name, target->unit, target->unit_extended)
-                    && (target->library.empty()
-                        || vhdl_library_equal(unit.library, target->library))) {
-                    return unit_view(compiled, unit);
-                }
+            // order), then the predicate.
+            for (const auto position : passing_positions(
+                     compiled.vhdl_units().size(),
+                     compiled.vhdl_units_named_ignoring_case(target->unit),
+                     [&](const std::size_t position) {
+                         const auto& unit = compiled.vhdl_units()[position];
+                         return unit.kind
+                                 == semantic::vhdl::UnitKind::configuration
+                             && support::same_vhdl_identifier(unit.name,
+                                 unit.extended_name, target->unit,
+                                 target->unit_extended)
+                             && (target->library.empty()
+                                 || vhdl_library_equal(
+                                     unit.library, target->library));
+                     },
+                     "elaboration_targets.cpp:choose_top_unit: "
+                     "configurations")) {
+                return unit_view(compiled, compiled.vhdl_units()[position]);
             }
         }
         return choose_bound_unit(compiled, *target);
@@ -947,41 +862,25 @@ std::vector<UnitResolutionCandidate> resolve_unit_candidates(
     vhdl_positions.erase(
         std::unique(vhdl_positions.begin(), vhdl_positions.end()),
         vhdl_positions.end());
-    if (semantic::detail::verify_lookup_shadow()) {
-        // BD2 E2 shadow (verify only): the 2ca63ec8 loop's matches.
-        shadow_passing_positions(compiled.vhdl_units().size(), vhdl_positions,
-            [&](const std::size_t position) {
-                const auto& unit = compiled.vhdl_units()[position];
-                if (!vhdl_library_equal(unit.library, requested_library)) {
-                    return false;
-                }
-                const bool vhdl_architecture =
-                    unit.kind == semantic::vhdl::UnitKind::architecture
-                    && equal_ignoring_ascii_case(unit.primary_name, name);
-                const bool vhdl_configuration =
-                    include_vhdl_configurations
-                    && unit.kind == semantic::vhdl::UnitKind::configuration
-                    && equal_ignoring_ascii_case(unit.name, name);
-                return vhdl_architecture || vhdl_configuration;
-            },
-            "elaboration_targets.cpp:resolve_unit_candidates: vhdl units");
-    }
-    for (const auto position : vhdl_positions) {
-        const auto& unit = compiled.vhdl_units()[position];
-        if (!vhdl_library_equal(unit.library, requested_library)) {
-            continue;
-        }
-        const bool vhdl_architecture =
-            unit.kind == semantic::vhdl::UnitKind::architecture
-            && equal_ignoring_ascii_case(unit.primary_name, name);
-        const bool vhdl_configuration =
-            include_vhdl_configurations
-            && unit.kind == semantic::vhdl::UnitKind::configuration
-            && equal_ignoring_ascii_case(unit.name, name);
-        if (!vhdl_architecture && !vhdl_configuration) {
-            continue;
-        }
-        const auto view = unit_view(compiled, unit);
+    const auto passing = passing_positions(
+        compiled.vhdl_units().size(), vhdl_positions,
+        [&](const std::size_t position) {
+            const auto& unit = compiled.vhdl_units()[position];
+            if (!vhdl_library_equal(unit.library, requested_library)) {
+                return false;
+            }
+            const bool vhdl_architecture =
+                unit.kind == semantic::vhdl::UnitKind::architecture
+                && equal_ignoring_ascii_case(unit.primary_name, name);
+            const bool vhdl_configuration =
+                include_vhdl_configurations
+                && unit.kind == semantic::vhdl::UnitKind::configuration
+                && equal_ignoring_ascii_case(unit.name, name);
+            return vhdl_architecture || vhdl_configuration;
+        },
+        "elaboration_targets.cpp:resolve_unit_candidates: vhdl units");
+    for (const auto position : passing) {
+        const auto view = unit_view(compiled, compiled.vhdl_units()[position]);
         UnitResolutionCandidate candidate;
         candidate.identity = unit_identity(view);
         candidate.compiled_unit = view;
@@ -991,24 +890,15 @@ std::vector<UnitResolutionCandidate> resolve_unit_candidates(
         // BD2 E1 R1: the UDPs of this library and name (the design's
         // index, in table order).
         const auto& udps = compiled.systemverilog_hir.udps();
-        if (semantic::detail::verify_lookup_shadow()) {
-            // BD2 E2 shadow (verify only): the 2ca63ec8 loop's matches.
-            shadow_passing_positions(udps.size(),
-                compiled.systemverilog_udps_named(requested_library, name),
-                [&](const std::size_t position) {
-                    const auto& udp = udps[position];
-                    return normalized_library(udp) == requested_library
-                        && udp.name == name;
-                },
-                "elaboration_targets.cpp:resolve_unit_candidates: udps");
-        }
-        for (const auto position :
-            compiled.systemverilog_udps_named(requested_library, name)) {
+        for (const auto position : passing_positions(udps.size(),
+                 compiled.systemverilog_udps_named(requested_library, name),
+                 [&](const std::size_t position) {
+                     const auto& udp = udps[position];
+                     return normalized_library(udp) == requested_library
+                         && udp.name == name;
+                 },
+                 "elaboration_targets.cpp:resolve_unit_candidates: udps")) {
             const auto& udp = udps[position];
-            if (normalized_library(udp) != requested_library
-                || udp.name != name) {
-                continue;
-            }
             UnitResolutionCandidate candidate;
             candidate.identity = "udp:"
                 + std::string{normalized_library(udp)} + "." + udp.name;
@@ -1051,28 +941,6 @@ bool has_logical_library(
     // BD2 E1 R1: whether any unit of either language or any UDP is in the
     // library, from the design's library sets (same comparisons as the
     // former table walks: SV normalized == query, VHDL ignoring case).
-    if (semantic::detail::verify_lookup_shadow()) {
-        // BD2 E2 shadow (verify only): the 2ca63ec8 table walks.
-        const bool old_result = std::ranges::any_of(
-                   compiled.systemverilog_units(),
-                   [&](const semantic::sv::Unit& unit) {
-                       return normalized_library(unit) == library;
-                   })
-            || std::ranges::any_of(
-                   compiled.vhdl_units(),
-                   [&](const semantic::vhdl::Unit& unit) {
-                       return vhdl_library_equal(unit.library, library);
-                   })
-            || std::ranges::any_of(
-                   compiled.systemverilog_hir.udps(),
-                   [&](const semantic::sv::UdpDeclaration& udp) {
-                       return normalized_library(udp) == library;
-                   });
-        if (old_result != compiled.has_logical_library(library)) {
-            semantic::detail::lookup_shadow_mismatch(
-                "elaboration_targets.cpp:has_logical_library: library sets");
-        }
-    }
     return compiled.has_logical_library(library)
         || std::ranges::any_of(
                systemc_candidates,
@@ -1118,38 +986,26 @@ std::optional<semantic::CompiledUnitView> choose_same_language_instance(
         }
         const auto desired_library = selected_library.value_or(
             std::string_view{parent.vhdl->library});
-        if (semantic::detail::verify_lookup_shadow()) {
-            // BD2 E2 shadow (verify only): the 2ca63ec8 loop's matches.
-            shadow_passing_positions(compiled.vhdl_units().size(),
-                compiled.vhdl_units_with_primary_name_ignoring_case(primary),
-                [&](const std::size_t position) {
-                    const auto& unit = compiled.vhdl_units()[position];
-                    return unit.kind == semantic::vhdl::UnitKind::architecture
-                        && equal_ignoring_ascii_case(
-                            unit.primary_name, primary)
-                        && (desired_library.empty() || unit.library.empty()
-                            || equal_ignoring_ascii_case(
-                                unit.library, desired_library))
-                        && (!architecture
-                            || equal_ignoring_ascii_case(
-                                unit.name, *architecture));
-                },
-                "elaboration_targets.cpp:choose_same_language_instance: "
-                "architectures");
-        }
         // BD2 E1 R1b: the units of this primary name ignoring ASCII case
-        // (table order), then the old predicate unchanged.
-        for (const auto position :
-            compiled.vhdl_units_with_primary_name_ignoring_case(primary)) {
-            const auto& unit = compiled.vhdl_units()[position];
-            if (unit.kind == semantic::vhdl::UnitKind::architecture
-                && equal_ignoring_ascii_case(unit.primary_name, primary)
-                && (desired_library.empty() || unit.library.empty()
-                    || equal_ignoring_ascii_case(unit.library, desired_library))
-                && (!architecture
-                    || equal_ignoring_ascii_case(unit.name, *architecture))) {
-                return unit_view(compiled, unit);
-            }
+        // (table order), then the predicate.
+        for (const auto position : passing_positions(
+                 compiled.vhdl_units().size(),
+                 compiled.vhdl_units_with_primary_name_ignoring_case(primary),
+                 [&](const std::size_t position) {
+                     const auto& unit = compiled.vhdl_units()[position];
+                     return unit.kind == semantic::vhdl::UnitKind::architecture
+                         && equal_ignoring_ascii_case(
+                             unit.primary_name, primary)
+                         && (desired_library.empty() || unit.library.empty()
+                             || equal_ignoring_ascii_case(
+                                 unit.library, desired_library))
+                         && (!architecture
+                             || equal_ignoring_ascii_case(
+                                 unit.name, *architecture));
+                 },
+                 "elaboration_targets.cpp:choose_same_language_instance: "
+                 "architectures")) {
+            return unit_view(compiled, compiled.vhdl_units()[position]);
         }
         return std::nullopt;
     }

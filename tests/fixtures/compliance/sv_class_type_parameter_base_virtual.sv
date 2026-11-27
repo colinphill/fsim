@@ -37,12 +37,12 @@ module top;
   int failures;
 
   initial begin
-    put_port #(int) a = new;
-    put_port #(int) b = new;
-    port #(put_if #(int)) as_port = a;
-    put_if #(int) as_if = a;
-    port #(root) plain = new;
-    root as_root = plain;
+    static put_port #(int) a = new;
+    static put_port #(int) b = new;
+    static port #(put_if #(int)) as_port = a;
+    static put_if #(int) as_if = a;
+    static port #(root) plain = new;
+    static root as_root = plain;
     as_port.connect(b);
     a.connect(b);
     as_if.put(5);

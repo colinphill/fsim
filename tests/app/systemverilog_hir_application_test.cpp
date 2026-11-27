@@ -897,7 +897,7 @@ module semantic_hir_top;
     end
   endgenerate
   initial begin : executable
-    int local_value = 1;
+    static int local_value = 1;
     local_value = 987654321;
     local_value = -987654321;
     local_value = 16'shbeef;
@@ -1597,7 +1597,17 @@ endmodule
     assert(package_dpi.formals.size() == 1);
     assert(!package_dpi.return_type_tokens.empty());
     assert(!package_dpi.formals.front().type_tokens.empty());
-    assert(!package_dpi.resolved_profile);
+    // An import's profile holds its declared types, typed at analysis
+    // (IEEE 1800-2023 35.5.6): `int c_abs(input int value)`.
+    assert(package_dpi.resolved_profile);
+    assert(package_dpi.resolved_profile->return_type);
+    assert(package_dpi.resolved_profile->return_type->builtin
+        == fsim::support::SystemVerilogBuiltinType::int_type);
+    assert(package_dpi.resolved_profile->formals.size() == 1U);
+    assert(package_dpi.resolved_profile->formals.front().type.builtin
+        == fsim::support::SystemVerilogBuiltinType::int_type);
+    assert(package_dpi.resolved_profile->formals.front().direction
+        == fsim::semantic::sv::Direction::input);
     assert(package_dpi.source.valid() && package_dpi.origin.valid());
     assert(values_package->coverage.size() == 1);
     const auto& packet_group = values_package->coverage.front();

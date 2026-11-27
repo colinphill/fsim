@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -42,12 +43,17 @@ struct VhdlInstanceBinding {
         /// A target spelled as no unit (elaboration reports it).
         malformed,
     };
+    /// The label and the path part before it (invalid for a one-part path)
+    /// by their symbols, and as written: a part names an instance label or
+    /// unit name of its symbol when support::binding_path_part_names holds
+    /// (a VHDL basic identifier ignoring case, any other spelling exactly).
+    /// parent_is_top: the parent is the path's first part, the top design
+    /// unit, whose units then hold the instance (a longer path's parent is
+    /// an instance label, whose unit name analysis does not know).
     support::SymbolId label;
-    /// The path part before the label (invalid for a one-part path), and
-    /// whether it is the path's first part: the top design unit, whose
-    /// units then hold the instance (a longer path's parent is an instance
-    /// label, whose unit name analysis does not know).
     support::SymbolId parent;
+    std::string label_spelling;
+    std::string parent_spelling;
     bool parent_is_top { };
     Target target { Target::none };
     /// Target::vhdl: the library logical name written (invalid when none is
@@ -84,13 +90,15 @@ struct VhdlInstanceBinding {
 /// Returns false when it reported an error.
 /// `bindings`: the project bindings (project::Binding) that retarget
 /// instances at elaboration. The entity aspect of a direct entity
-/// instantiation whose label a binding names is left unresolved (the binding
-/// names the unit elaboration instantiates). When every binding of that label
-/// names one VHDL entity, the instance's formals are that entity's and its
-/// box defaults (IEEE 1076-2019 6.5.6.2) are decided at the instantiation,
-/// as for an instance of that entity; otherwise none is decided, and an
-/// instance that leaves a box-default formal generic subprogram of an entity
-/// one of the bindings names unassociated is FSIM-VHDL-NAME-005.
+/// instantiation that a binding with a target names is left unresolved (the
+/// binding names the unit elaboration instantiates). A binding `TOP.L` names the
+/// instance when each of its parts names the instance path's
+/// (support::binding_path_part_names). When exactly one binding names it and
+/// that binding names a VHDL entity, the instance's formals are that
+/// entity's and its box defaults (IEEE 1076-2019 6.5.6.2) are decided at the
+/// instantiation, as for an instance of that entity. When two or more name
+/// it (paths differing only in case), nothing is decided from any of them:
+/// elaboration reports the duplicate (FSIM-ELAB-BIND-010).
 /// `library_named_type_marks` (when given) receives every declaration of
 /// `units` whose own subtype indication's type mark is a simple name that
 /// analysis resolved to a declaration while a library logical name of that
@@ -101,6 +109,44 @@ struct VhdlInstanceBinding {
     std::span<const VhdlAvailablePrimary> available = { },
     std::span<const VhdlInstanceBinding> bindings = { },
     std::vector<DeclarationId>* library_named_type_marks = nullptr);
+
+/// One position of a parameter and result type profile (IEEE 1076-2019
+/// 4.5.1): the base type of the subtype indication written there, by type
+/// identity, or an unspecified type indication (5.8), which has the same
+/// base type as any for the profile. The one profile equality: name
+/// analysis' homographs (12.3) and the resolver's profile matches compare
+/// with it.
+struct VhdlProfileType {
+    vhdl::TypeIdentity type;
+    bool unspecified { };
+};
+
+/// The profile type of `subtype`; nullopt when its type is not known yet
+/// (a mark analysis left unresolved). No spelling is read.
+[[nodiscard]] std::optional<VhdlProfileType> vhdl_profile_type(
+    const CompiledDesign& design, const vhdl::SubtypeIndication& subtype);
+
+/// 4.5.1: the same base type at one profile position.
+[[nodiscard]] bool same_vhdl_profile_type(
+    const VhdlProfileType& left, const VhdlProfileType& right) noexcept;
+
+/// IEEE 1076-2019 4.10 lexical conformance of two declarations: a
+/// subprogram declaration and its body (a generic subprogram's generic clause
+/// included), or a deferred constant and its full declaration (4.8, their
+/// subtype indications). They conform when their stored lexical elements
+/// (CallableProfile::specification_lexemes, Declaration::subtype_lexemes)
+/// are the same sequence, identifiers compared as 15.4 identifiers, apart
+/// from the two allowed variations: a numeric literal replaced by one of the
+/// same value, and a simple name replaced by an expanded name whose suffix
+/// it is (also within a prefix); and when corresponding names are given the
+/// same meaning by the visibility rules: each stored analysis result (a type
+/// mark's or resolution function's selected declaration or STANDARD row, an
+/// expression's resolved declaration) denotes the same declaration, or the
+/// corresponding formal or generic of the other specification. An alias or
+/// subtype respelling of a type mark does not conform. Profile conformance
+/// (a generic subprogram actual, 6.5.6.2) is same_vhdl_profile_type's.
+[[nodiscard]] bool vhdl_specifications_conform(const CompiledDesign& design,
+    const vhdl::Declaration& left, const vhdl::Declaration& right);
 
 /// The bodies of the generic-mapped packages (IEEE 1076-2019 4.9: the
 /// generic-mapped package has a body when the uninstantiated package has

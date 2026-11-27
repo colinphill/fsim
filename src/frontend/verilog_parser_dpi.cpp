@@ -126,6 +126,8 @@ void VerilogParser::parse_dpi_declaration(
     const SystemVerilogDpiOwnerKind owner_kind,
     std::string owner_identity) {
   const auto diagnostics_before = diagnostics_.size();
+  // The token after `start`: declaration.tokens[k] is tokens_[first + k - 1].
+  const auto first = position();
   (void)require_standard(
       "a DPI declaration", StandardRevision::SystemVerilog2005, start,
       "FSIM-SV-PARSE-351");
@@ -135,6 +137,9 @@ void VerilogParser::parse_dpi_declaration(
   declaration.direction = direction;
   declaration.owner_kind = owner_kind;
   declaration.owner_identity = std::move(owner_identity);
+  if (owner_kind == SystemVerilogDpiOwnerKind::CompilationUnit) {
+    declaration.compilation_unit_imports = compilation_unit_imports_;
+  }
   declaration.tokens.push_back(start);
 
   std::size_t parenthesis_depth{};
@@ -195,8 +200,125 @@ void VerilogParser::parse_dpi_declaration(
       start, declaration.tokens.back());
   structure_dpi_declaration(declaration);
   declaration.validated = diagnostics_.size() == diagnostics_before;
+  if (direction == SystemVerilogDpiDirection::Import
+      && declaration.validated) {
+    // Analysis types an import's result and formals from their data types
+    // as a callable header declares them (IEEE 1800-2023 35.5.4, 35.5.6):
+    // a typedef or a package-scoped name (`p::t`, 26.3) is resolved where
+    // the import is declared, like a native callable's formal types. The
+    // tokens are read again by the data type parser; the end position is
+    // restored afterwards.
+    const auto typed_dpi_import_profile = [this](
+        const SystemVerilogDpiDeclaration& declaration,
+        const std::size_t first)
+        -> std::optional<SystemVerilogDpiResolvedProfile> {
+      const auto& tokens = declaration.tokens;
+      // The parser position of declaration.tokens[k].
+      const auto at_token = [&](const std::size_t index) {
+        return first + index - 1U;
+      };
+      // An open packed dimension `[]` (35.5.6.1) is no range the data type
+      // parser reads: the element keyword and its signing are read here, and
+      // the empty brackets stay in the formal's type tokens.
+      const auto data_type = [&](const std::size_t end) -> std::optional<Type> {
+        Type type;
+        if (position() + 2U < end && at(TokenKind::Identifier)
+            && (keyword("bit") || keyword("logic") || keyword("reg"))) {
+          std::size_t open = 1U;
+          if (keyword("signed", 1) || keyword("unsigned", 1)) {
+            ++open;
+          }
+          if (at(TokenKind::LeftBracket, open)
+              && at(TokenKind::RightBracket, open + 1U)
+              && position() + open + 2U == end) {
+            type = Type{ValueDomain::Logic4, {}, std::nullopt, false};
+            (void)apply_systemverilog_integral_type(type, advance().text);
+            parse_optional_signedness(type);
+            (void)advance();
+            (void)advance();
+            return type;
+          }
+        }
+        type = parse_parameter_type();
+        if (position() != end || type.implicit_type) {
+          return std::nullopt;
+        }
+        return type;
+      };
+      rewind(first);
+      SystemVerilogDpiResolvedProfile profile;
+      profile.callable_span = declaration.span;
+      // The callable keyword and the name follow the link string, an optional
+      // pure or context qualifier and an optional `c_identifier =`.
+      std::size_t callable = 2U;
+      if (declaration.qualifier_token) {
+        ++callable;
+      }
+      if (declaration.c_identifier_token) {
+        callable += 2U;
+      }
+      std::size_t name = callable + 1U;
+      if (declaration.callable_kind == SystemVerilogDpiCallableKind::Function) {
+        name += declaration.return_type_tokens.size();
+        rewind(at_token(callable + 1U));
+        if (declaration.return_type_tokens.size() == 1U && keyword("void")) {
+          Type result;
+          set_systemverilog_type_keyword(result, advance().text);
+          profile.return_type = std::move(result);
+        } else if (auto result = data_type(at_token(name))) {
+          profile.return_type = std::move(*result);
+        } else {
+          return std::nullopt;
+        }
+      }
+      if (name + 1U >= tokens.size()
+          || tokens[name + 1U].kind != TokenKind::LeftParen) {
+        return std::nullopt;
+      }
+      // Each formal's tokens follow the previous formal and its comma.
+      auto formal_begin = name + 2U;
+      std::optional<Type> previous_type;
+      for (const auto& formal : declaration.formals) {
+        SystemVerilogDpiResolvedFormal typed;
+        typed.direction = formal.direction;
+        typed.name = formal.name;
+        typed.span = formal.span;
+        const auto type_begin = formal_begin + (formal.direction_token ? 1U : 0U);
+        if (formal.type_tokens.empty()) {
+          // A formal without a data type is logic when it is the first or
+          // names its direction, else it takes the previous formal's type
+          // (IEEE 1800-2023 13.3, 35.5.4).
+          if (previous_type && !formal.direction_token) {
+            typed.type = *previous_type;
+          } else {
+            Type logic{ValueDomain::Logic4, {}, std::nullopt, false};
+            (void)apply_systemverilog_integral_type(
+                logic, support::SystemVerilogBuiltinType::logic);
+            typed.type = std::move(logic);
+          }
+        } else {
+          rewind(at_token(type_begin));
+          auto type = data_type(at_token(type_begin + formal.type_tokens.size()));
+          if (!type) {
+            return std::nullopt;
+          }
+          typed.type = std::move(*type);
+        }
+        previous_type = typed.type;
+        profile.formals.push_back(std::move(typed));
+        formal_begin += formal.tokens.size() + 1U;
+      }
+      return profile;
+    };
+    const auto end = position();
+    if (auto profile = typed_dpi_import_profile(declaration, first)) {
+      declaration.resolved_profile = std::move(*profile);
+    }
+    rewind(end);
+  }
   declarations.push_back(std::move(declaration));
 }
+
 
 void VerilogParser::structure_dpi_declaration(
     SystemVerilogDpiDeclaration& declaration) {

@@ -1391,6 +1391,9 @@ Expression VerilogParser::parse_primary_impl()
             std::vector<Expression> arguments;
             std::vector<std::string> argument_names;
             std::optional<std::uint64_t> data_type_bits;
+            // The width of a `$bits` data type whose packed bounds are not
+            // literals, folded where the call's constants are evaluated.
+            std::optional<Expression> data_type_width;
             std::shared_ptr<const Type> type_operand;
             const auto sampled_value_call = canonical == "$sampled"
                 || canonical == "$rose" || canonical == "$fell"
@@ -1459,13 +1462,45 @@ Expression VerilogParser::parse_primary_impl()
                         // type's width (IEEE 1800-2017 20.6.2).
                         const auto type_start = current();
                         const auto data_type = parse_parameter_type();
-                        data_type_bits = data_type.width().value_or(1U);
-                        argument_names.emplace_back();
-                        arguments.push_back(Expression {
-                            ExpressionKind::IntegerLiteral,
-                            std::to_string(*data_type_bits),
-                            { },
-                            cover(type_start.span, previous().span) });
+                        const auto type_span
+                            = cover(type_start.span, previous().span);
+                        // Bounds that are not literals (`logic [W-1:0]`
+                        // with W a parameter of the enclosing module or
+                        // class) give the product of the dimensions'
+                        // extents and the element's width (7.4.1).
+                        auto dimensions
+                            = data_type.systemverilog_packed_dimensions;
+                        if (dimensions.empty()
+                            && data_type.packed_range_expression) {
+                            dimensions.push_back(
+                                *data_type.packed_range_expression);
+                        }
+                        auto element = data_type;
+                        element.packed_range.reset();
+                        element.packed_range_expression.reset();
+                        element.systemverilog_packed_dimensions.clear();
+                        const auto element_width = element.width();
+                        if (!data_type.width() && !dimensions.empty()
+                            && element_width) {
+                            data_type_width = packed_width_expression(
+                                dimensions, type_span,
+                                *element_width == 1U
+                                    ? std::optional<Expression> { }
+                                    : Expression {
+                                          ExpressionKind::IntegerLiteral,
+                                          std::to_string(*element_width),
+                                          { }, type_span });
+                            argument_names.emplace_back();
+                            arguments.push_back(*data_type_width);
+                        } else {
+                            data_type_bits = data_type.width().value_or(1U);
+                            argument_names.emplace_back();
+                            arguments.push_back(Expression {
+                                ExpressionKind::IntegerLiteral,
+                                std::to_string(*data_type_bits),
+                                { },
+                                type_span });
+                        }
                     } else if (canonical == "$bits" && arguments.empty()
                         && (keyword("struct") || keyword("union"))) {
                         // The keyword makes this a data_type argument rather
@@ -1718,6 +1753,8 @@ Expression VerilogParser::parse_primary_impl()
                     expression = Expression { ExpressionKind::IntegerLiteral,
                         std::to_string(*data_type_bits), { },
                         expression.span };
+                } else if (canonical == "$bits" && data_type_width) {
+                    expression = std::move(*data_type_width);
                 }
             } else if (contains_word(
                            { "$high", "$increment", "$left", "$low", "$right",

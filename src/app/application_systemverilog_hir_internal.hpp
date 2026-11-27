@@ -8,6 +8,7 @@
 #include "fsim/frontend/source.hpp"
 #include "fsim/frontend/systemverilog_scalars.hpp"
 #include "fsim/frontend/token.hpp"
+#include "fsim/semantic/lookup_verify.hpp"
 #include "fsim/semantic/model.hpp"
 #include "fsim/semantic/systemverilog_hir.hpp"
 #include "fsim/support/symbol.hpp"
@@ -606,8 +607,8 @@ public:
     [[nodiscard]] std::size_t hir_unit_position(const semantic::UnitId id)
     {
         extend_hir_units();
-        const auto found = hir_unit_by_id_.find(id.value());
-        return found == hir_unit_by_id_.end() ? npos : found->second;
+        const auto found = hir_units_.by_id.find(id.value());
+        return found == hir_units_.by_id.end() ? npos : found->second;
     }
 
     // Every HIR unit named exactly `name`, in table order.
@@ -615,8 +616,8 @@ public:
         const std::string_view name)
     {
         extend_hir_units();
-        const auto found = hir_units_by_name_.find(std::string { name });
-        return found == hir_units_by_name_.end()
+        const auto found = hir_units_.by_name.find(std::string { name });
+        return found == hir_units_.by_name.end()
             ? std::span<const std::size_t> { }
             : std::span<const std::size_t> { found->second };
     }
@@ -626,8 +627,8 @@ public:
         const support::SymbolId name)
     {
         extend_hir_units();
-        const auto found = hir_packages_by_symbol_.find(name.index());
-        return found == hir_packages_by_symbol_.end()
+        const auto found = hir_units_.packages_by_symbol.find(name.index());
+        return found == hir_units_.packages_by_symbol.end()
             ? std::span<const std::size_t> { }
             : std::span<const std::size_t> { found->second };
     }
@@ -637,8 +638,8 @@ public:
         const semantic::ScopeId scope)
     {
         extend_hir_units();
-        const auto found = hir_units_by_scope_.find(scope.value());
-        return found == hir_units_by_scope_.end()
+        const auto found = hir_units_.by_scope.find(scope.value());
+        return found == hir_units_.by_scope.end()
             ? std::span<const std::size_t> { }
             : std::span<const std::size_t> { found->second };
     }
@@ -649,7 +650,7 @@ public:
         const std::string_view qualified, const bool dotted = false)
     {
         extend_hir_units();
-        const auto& map = dotted ? hir_unit_by_dotted_ : hir_unit_by_qualified_;
+        const auto& map = dotted ? hir_units_.by_dotted : hir_units_.by_qualified;
         const auto found = map.find(std::string { qualified });
         return found == map.end() ? npos : found->second;
     }
@@ -660,17 +661,17 @@ public:
         const std::string_view library, const std::string_view name)
     {
         extend_hir_units();
-        const auto found = hir_compilation_units_.find(
+        const auto found = hir_units_.compilation_units.find(
             std::string { library } + '\0' + std::string { name });
-        return found == hir_compilation_units_.end() ? npos : found->second;
+        return found == hir_units_.compilation_units.end() ? npos : found->second;
     }
 
     // The first HIR class declared in `scope`.
     [[nodiscard]] std::size_t hir_class_by_scope(const semantic::ScopeId scope)
     {
         extend_hir_classes();
-        const auto found = hir_class_by_scope_.find(scope.value());
-        return found == hir_class_by_scope_.end() ? npos : found->second;
+        const auto found = hir_classes_.by_scope.find(scope.value());
+        return found == hir_classes_.by_scope.end() ? npos : found->second;
     }
 
     // Every HIR class declared in `scope`, in table order.
@@ -678,8 +679,8 @@ public:
         const semantic::ScopeId scope)
     {
         extend_hir_classes();
-        const auto found = hir_classes_by_scope_all_.find(scope.value());
-        return found == hir_classes_by_scope_all_.end()
+        const auto found = hir_classes_.by_scope_all.find(scope.value());
+        return found == hir_classes_.by_scope_all.end()
             ? std::span<const std::size_t> { }
             : std::span<const std::size_t> { found->second };
     }
@@ -689,8 +690,8 @@ public:
         const support::SymbolId symbol)
     {
         extend_hir_classes();
-        const auto found = hir_classes_by_symbol_.find(symbol.index());
-        return found == hir_classes_by_symbol_.end()
+        const auto found = hir_classes_.by_symbol.find(symbol.index());
+        return found == hir_classes_.by_symbol.end()
             ? std::span<const std::size_t> { }
             : std::span<const std::size_t> { found->second };
     }
@@ -700,8 +701,8 @@ public:
         const std::string_view identity)
     {
         extend_hir_classes();
-        const auto found = hir_class_by_identity_.find(std::string { identity });
-        return found == hir_class_by_identity_.end() ? npos : found->second;
+        const auto found = hir_classes_.by_identity.find(std::string { identity });
+        return found == hir_classes_.by_identity.end() ? npos : found->second;
     }
 
     // The interned library name of a Model unit, once per unit.
@@ -760,39 +761,82 @@ private:
         }
     }
 
+    // The maps over the HIR units / classes; `add` is the one builder, so a
+    // fresh build of the records indexed so far (verify mode) is the same code.
+    struct HirUnitIndex {
+        std::unordered_map<std::uint32_t, std::size_t> by_id;
+        std::unordered_map<std::string, std::vector<std::size_t>> by_name;
+        std::unordered_map<std::uint32_t, std::vector<std::size_t>>
+            packages_by_symbol;
+        std::unordered_map<std::uint32_t, std::vector<std::size_t>> by_scope;
+        std::unordered_map<std::string, std::size_t> by_qualified;
+        std::unordered_map<std::string, std::size_t> by_dotted;
+        std::unordered_map<std::string, std::size_t> compilation_units;
+
+        void add(const sv::Unit& unit, const std::size_t position)
+        {
+            const std::string library = unit.library.empty()
+                ? std::string { "work" }
+                : unit.library;
+            by_id.try_emplace(unit.id.value(), position);
+            by_name[unit.name].push_back(position);
+            if (unit.kind == sv::UnitKind::package) {
+                packages_by_symbol[support::systemverilog_symbol(unit.name)
+                                       .index()]
+                    .push_back(position);
+            }
+            by_scope[unit.scope.value()].push_back(position);
+            by_qualified.try_emplace(library + "::" + unit.name, position);
+            by_dotted.try_emplace(library + "." + unit.name, position);
+            if (unit.kind == sv::UnitKind::compilation_unit) {
+                compilation_units.try_emplace(
+                    library + '\0' + unit.name, position);
+            }
+        }
+        bool operator==(const HirUnitIndex&) const = default;
+    };
+    struct HirClassIndex {
+        std::unordered_map<std::uint32_t, std::size_t> by_scope;
+        std::unordered_map<std::string, std::size_t> by_identity;
+        std::unordered_map<std::uint32_t, std::vector<std::size_t>> by_scope_all;
+        std::unordered_map<std::uint32_t, std::vector<std::size_t>> by_symbol;
+
+        void add(const sv::ClassDeclaration& declaration,
+            const std::size_t position)
+        {
+            by_scope.try_emplace(declaration.scope.value(), position);
+            by_identity.try_emplace(declaration.canonical_identity, position);
+            by_scope_all[declaration.scope.value()].push_back(position);
+            by_symbol[declaration.symbol.index()].push_back(position);
+        }
+        bool operator==(const HirClassIndex&) const = default;
+    };
+
     void extend_hir_units()
     {
         const auto& units = hir_.units();
         if (units.size() < hir_units_indexed_) {
-            hir_unit_by_id_.clear();
-            hir_units_by_name_.clear();
-            hir_packages_by_symbol_.clear();
-            hir_units_by_scope_.clear();
-            hir_unit_by_qualified_.clear();
-            hir_unit_by_dotted_.clear();
-            hir_compilation_units_.clear();
+            hir_units_ = { };
             hir_units_indexed_ = 0U;
         }
+        const auto first = hir_units_indexed_;
         for (; hir_units_indexed_ < units.size(); ++hir_units_indexed_) {
-            const auto& unit = units[hir_units_indexed_];
-            const auto position = hir_units_indexed_;
-            const std::string library = unit.library.empty()
-                ? std::string { "work" }
-                : unit.library;
-            hir_unit_by_id_.try_emplace(unit.id.value(), position);
-            hir_units_by_name_[unit.name].push_back(position);
-            if (unit.kind == sv::UnitKind::package) {
-                hir_packages_by_symbol_[support::systemverilog_symbol(unit.name)
-                                            .index()]
-                    .push_back(position);
-            }
-            hir_units_by_scope_[unit.scope.value()].push_back(position);
-            hir_unit_by_qualified_.try_emplace(library + "::" + unit.name, position);
-            hir_unit_by_dotted_.try_emplace(library + "." + unit.name, position);
-            if (unit.kind == sv::UnitKind::compilation_unit) {
-                hir_compilation_units_.try_emplace(
-                    library + '\0' + unit.name, position);
-            }
+            hir_units_.add(units[hir_units_indexed_], hir_units_indexed_);
+        }
+        if (hir_units_indexed_ != first) {
+            // Verify mode: the extended maps equal a fresh build of the units.
+            semantic::verify_index(
+                "SystemVerilogModelSymbols: HIR unit maps", "sv-model-symbols",
+                hir_units_,
+                [&] {
+                    HirUnitIndex fresh;
+                    for (std::size_t position = 0; position < units.size();
+                        ++position) {
+                        fresh.add(units[position], position);
+                    }
+                    return fresh;
+                },
+                [](HirUnitIndex& index) { index.by_id.clear(); });
         }
     }
 
@@ -800,22 +844,26 @@ private:
     {
         const auto& classes = hir_.classes();
         if (classes.size() < hir_classes_indexed_) {
-            hir_class_by_scope_.clear();
-            hir_class_by_identity_.clear();
-            hir_classes_by_scope_all_.clear();
-            hir_classes_by_symbol_.clear();
+            hir_classes_ = { };
             hir_classes_indexed_ = 0U;
         }
+        const auto first = hir_classes_indexed_;
         for (; hir_classes_indexed_ < classes.size(); ++hir_classes_indexed_) {
-            const auto& declaration = classes[hir_classes_indexed_];
-            hir_class_by_scope_.try_emplace(
-                declaration.scope.value(), hir_classes_indexed_);
-            hir_class_by_identity_.try_emplace(
-                declaration.canonical_identity, hir_classes_indexed_);
-            hir_classes_by_scope_all_[declaration.scope.value()].push_back(
-                hir_classes_indexed_);
-            hir_classes_by_symbol_[declaration.symbol.index()].push_back(
-                hir_classes_indexed_);
+            hir_classes_.add(classes[hir_classes_indexed_], hir_classes_indexed_);
+        }
+        if (hir_classes_indexed_ != first) {
+            semantic::verify_index(
+                "SystemVerilogModelSymbols: HIR class maps", "sv-model-symbols",
+                hir_classes_,
+                [&] {
+                    HirClassIndex fresh;
+                    for (std::size_t position = 0; position < classes.size();
+                        ++position) {
+                        fresh.add(classes[position], position);
+                    }
+                    return fresh;
+                },
+                [](HirClassIndex& index) { index.by_scope.clear(); });
         }
     }
 
@@ -856,22 +904,9 @@ private:
     std::unordered_map<RecordKey, semantic::InstanceId, RecordKeyHash> instances_;
     std::size_t instances_indexed_ { };
     std::size_t hir_units_indexed_ { };
-    std::unordered_map<std::uint32_t, std::size_t> hir_unit_by_id_;
-    std::unordered_map<std::string, std::vector<std::size_t>> hir_units_by_name_;
-    std::unordered_map<std::uint32_t, std::vector<std::size_t>>
-        hir_packages_by_symbol_;
-    std::unordered_map<std::uint32_t, std::vector<std::size_t>>
-        hir_units_by_scope_;
-    std::unordered_map<std::string, std::size_t> hir_unit_by_qualified_;
-    std::unordered_map<std::string, std::size_t> hir_unit_by_dotted_;
-    std::unordered_map<std::string, std::size_t> hir_compilation_units_;
+    HirUnitIndex hir_units_;
     std::size_t hir_classes_indexed_ { };
-    std::unordered_map<std::uint32_t, std::size_t> hir_class_by_scope_;
-    std::unordered_map<std::string, std::size_t> hir_class_by_identity_;
-    std::unordered_map<std::uint32_t, std::vector<std::size_t>>
-        hir_classes_by_scope_all_;
-    std::unordered_map<std::uint32_t, std::vector<std::size_t>>
-        hir_classes_by_symbol_;
+    HirClassIndex hir_classes_;
 };
 
 // A named type visible from `scope` (IEEE 1800-2023 6.18, 26.3): declared
@@ -945,6 +980,16 @@ public:
         std::span<const std::pair<semantic::ScopeId, sv::Import>> imports,
         semantic::ScopeId scope,
         semantic::OriginId parent);
+    // A type a base class of the class whose body is `scope` declares (a
+    // type parameter or typedef), which the class inherits (8.13, 8.25).
+    [[nodiscard]] semantic::TypeId find_inherited_class_type(
+        semantic::ScopeId scope, support::SymbolId name) const;
+    // The parameter or local parameter of a base class of the class whose
+    // body is `scope` that `name` denotes there (8.13, 8.15), unless a
+    // member of another kind of that name hides it.
+    [[nodiscard]] std::optional<semantic::DeclarationId>
+    find_inherited_class_constant(
+        semantic::ScopeId scope, support::SymbolId name) const;
 
 private:
     // Keep anonymous enumerations from resolving to their hidden typedef
@@ -1347,13 +1392,22 @@ private:
         std::unordered_map<std::string,
             std::vector<std::pair<std::size_t, std::size_t>>>
             layouts;
+        bool operator==(const SpecializationIndex&) const = default;
     };
     mutable SpecializationIndex specializations_;
     void build_specialization_index() const;
+    void fill_specialization_index(SpecializationIndex& index) const;
     // The scope of a class body -> the smallest canonical identity of the
     // class_scopes_ entries with that scope (the first of them in
     // class_scopes_ order).
     std::unordered_map<std::uint32_t, std::string> class_identity_by_scope_;
+    // The scope of a class body -> the canonical identity of the class it
+    // extends, when the parser resolved it (IEEE 1800-2023 8.13).
+    std::unordered_map<std::uint32_t, std::string> class_base_identity_by_scope_;
+    // The canonical identity of a class -> the scope of its one body (not a
+    // forward declaration); nullopt when generate scopes repeat it.
+    std::unordered_map<std::string, std::optional<semantic::ScopeId>>
+        class_body_scope_by_identity_;
 };
 
 // The structural identity of an anonymous aggregate type in `scope`, or

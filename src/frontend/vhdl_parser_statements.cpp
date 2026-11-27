@@ -1413,19 +1413,20 @@ std::optional<Statement> VhdlParser::split_vhdl_aggregate_assignment(
         return Expression { ExpressionKind::Call, std::string { name },
             { value }, span };
       };
-      auto distance = Expression { ExpressionKind::Binary, "-",
-          { attribute("'right"), attribute("'left") }, span };
-      auto magnitude = Expression { ExpressionKind::Unary, "abs",
-          { distance }, span };
-      auto step = Expression { ExpressionKind::Binary, "/",
-          { std::move(distance), std::move(magnitude) }, span };
-      auto offset = Expression { ExpressionKind::Binary, "*",
+      using Op = support::VhdlOperator;
+      auto distance = vhdl_operator_node(ExpressionKind::Binary, Op::minus,
+          { attribute("'right"), attribute("'left") }, span);
+      auto magnitude = vhdl_operator_node(ExpressionKind::Unary, Op::abs,
+          { distance }, span);
+      auto step = vhdl_operator_node(ExpressionKind::Binary, Op::divide,
+          { std::move(distance), std::move(magnitude) }, span);
+      auto offset = vhdl_operator_node(ExpressionKind::Binary, Op::times,
           { Expression { ExpressionKind::IntegerLiteral,
                 std::to_string(k), { }, span },
             std::move(step) },
-          span };
-      auto index = Expression { ExpressionKind::Binary, "+",
-          { attribute("'left"), std::move(offset) }, span };
+          span);
+      auto index = vhdl_operator_node(ExpressionKind::Binary, Op::plus,
+          { attribute("'left"), std::move(offset) }, span);
       return Expression { ExpressionKind::Call, value.text,
           { std::move(index) }, span };
     }

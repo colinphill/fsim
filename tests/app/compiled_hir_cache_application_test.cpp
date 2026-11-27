@@ -3196,7 +3196,7 @@ int main()
 
     static_assert(
         fsim::app::application_detail::compiled_hir_cache_producer_revision
-        == 30U);
+        == 67U);
     fsim::compiler::CacheKeyBuilder current_producer;
     fsim::app::application_detail::add_compiled_hir_cache_key_identity(
         current_producer);

@@ -11,14 +11,16 @@ using runtime::SimulationTick;
 
 namespace {
 
-bool vital_timing_procedure_name(const std::string_view name)
+// The VITAL_Timing timing-check procedures (IEEE 1076.4-2000 8.2), by the
+// native identity of the callee.
+bool vital_timing_procedure_name(const semantic::VhdlNativeName name)
 {
-    return equal_ignoring_ascii_case(name, "vitalsetupholdcheck")
-        || equal_ignoring_ascii_case(
-            name, "vitalrecoveryremovalcheck")
-        || equal_ignoring_ascii_case(name, "vitalperiodpulsecheck")
-        || equal_ignoring_ascii_case(name, "vitalinphaseskewcheck")
-        || equal_ignoring_ascii_case(name, "vitaloutphaseskewcheck");
+    using Name = semantic::VhdlNativeName;
+    return name == Name::vitalsetupholdcheck
+        || name == Name::vitalrecoveryremovalcheck
+        || name == Name::vitalperiodpulsecheck
+        || name == Name::vitalinphaseskewcheck
+        || name == Name::vitaloutphaseskewcheck;
 }
 
 std::optional<std::uint16_t> vital_timing_edge(
@@ -61,8 +63,7 @@ bool Lowerer::is_hir_vhdl_vital_timing_call(
     const auto* const native = hir_vhdl_vital_native(statement_id);
     return native != nullptr
         && native->package_id == semantic::VhdlNativePackage::ieee_vital_timing
-        && vital_timing_procedure_name(
-            semantic::vhdl_native_designator(*native));
+        && vital_timing_procedure_name(native->name);
 }
 
 bool Lowerer::lower_hir_vhdl_vital_timing_call(
@@ -78,18 +79,16 @@ bool Lowerer::lower_hir_vhdl_vital_timing_call(
     }
     const auto& source = *statement->vhdl;
     const auto statement_span = hir_source_span(source.source);
-    const auto name = semantic::vhdl_native_designator(
-        *hir_vhdl_vital_native(statement_id));
-    const bool setup_hold = equal_ignoring_ascii_case(
-        name, "vitalsetupholdcheck");
-    const bool recovery_removal = equal_ignoring_ascii_case(
-        name, "vitalrecoveryremovalcheck");
-    const bool period_pulse = equal_ignoring_ascii_case(
-        name, "vitalperiodpulsecheck");
-    const bool in_phase = equal_ignoring_ascii_case(
-        name, "vitalinphaseskewcheck");
-    const bool out_phase = equal_ignoring_ascii_case(
-        name, "vitaloutphaseskewcheck");
+    using Name = semantic::VhdlNativeName;
+    const auto* const callee = hir_vhdl_vital_native(statement_id);
+    const auto name = callee->name;
+    // The callee's designator, for diagnostics only.
+    const auto designator = semantic::vhdl_native_designator(*callee);
+    const bool setup_hold = name == Name::vitalsetupholdcheck;
+    const bool recovery_removal = name == Name::vitalrecoveryremovalcheck;
+    const bool period_pulse = name == Name::vitalperiodpulsecheck;
+    const bool in_phase = name == Name::vitalinphaseskewcheck;
+    const bool out_phase = name == Name::vitaloutphaseskewcheck;
     const bool skew = in_phase || out_phase;
 
     bool valid = true;
@@ -139,7 +138,7 @@ bool Lowerer::lower_hir_vhdl_vital_timing_call(
     }();
     if (actuals.positional.size() > formals.size()) {
         report("FSIM-ELAB-VITAL-010",
-            std::string { name } + " has too many positional actuals",
+            std::string { designator } + " has too many positional actuals",
             statement_span);
         valid = false;
     }
@@ -147,7 +146,7 @@ bool Lowerer::lower_hir_vhdl_vital_timing_call(
         if (std::ranges::find(formals, std::string_view { formal })
             == formals.end()) {
             report("FSIM-ELAB-VITAL-010",
-                std::string { name } + " has no formal parameter '"
+                std::string { designator } + " has no formal parameter '"
                     + formal + "'",
                 hir_expression_span(expression_id, statement_span));
             valid = false;
@@ -198,14 +197,14 @@ bool Lowerer::lower_hir_vhdl_vital_timing_call(
     };
     const auto required_local = [&](const std::string_view formal,
                                     const std::size_t position,
-                                    const std::string_view type_name)
+                                    const std::optional<Name> type)
         -> std::optional<RegisterId> {
         const auto expression = actuals.find(formal, position);
         const auto binding = expression
             ? runtime_binding(*expression, true)
             : std::nullopt;
         bool compatible = binding && binding->local;
-        if (compatible && type_name.empty()) {
+        if (compatible && !type) {
             compatible = binding->domain == frontend::ValueDomain::Logic9
                 && binding->width == 1U;
         } else if (compatible) {
@@ -216,8 +215,7 @@ bool Lowerer::lower_hir_vhdl_vital_timing_call(
             compatible = native != nullptr
                 && native->package_id
                     == semantic::VhdlNativePackage::ieee_vital_timing
-                && equal_ignoring_ascii_case(
-                    semantic::vhdl_native_designator(*native), type_name);
+                && native->name == *type;
         }
         if (!compatible) {
             report("FSIM-ELAB-VITAL-012",
@@ -297,13 +295,13 @@ bool Lowerer::lower_hir_vhdl_vital_timing_call(
         }
         return *decoded;
     };
+    // `missing` is the diagnostic text for an absent RefTransition actual.
     const auto reference_edges = [&](const std::size_t position,
-                                     const std::string_view procedure)
+                                     const std::string_view missing)
         -> std::optional<std::uint16_t> {
         const auto expression_id = actuals.find("reftransition", position);
         if (!expression_id) {
-            report("FSIM-ELAB-VITAL-010",
-                std::string { procedure } + " requires RefTransition",
+            report("FSIM-ELAB-VITAL-010", std::string { missing },
                 statement_span);
             valid = false;
             return std::nullopt;
@@ -322,12 +320,12 @@ bool Lowerer::lower_hir_vhdl_vital_timing_call(
         return decoded;
     };
 
-    const auto violation = required_local("violation", 0U, "");
+    const auto violation = required_local("violation", 0U, std::nullopt);
     const auto state_type = period_pulse
-        ? std::string_view { "vitalperioddatatype" }
+        ? Name::vitalperioddatatype
         : skew
-        ? std::string_view { "vitalskewdatatype" }
-        : std::string_view { "vitaltimingdatatype" };
+        ? Name::vitalskewdatatype
+        : Name::vitaltimingdatatype;
     (void)required_local(period_pulse
             ? "perioddata"
             : skew
@@ -398,7 +396,7 @@ bool Lowerer::lower_hir_vhdl_vital_timing_call(
             operation.check_enabled = static_bool(
                 "checkenabled", 12U, true);
             if (const auto edges = reference_edges(
-                    13U, "VitalSetupHoldCheck")) {
+                    13U, "VitalSetupHoldCheck requires RefTransition")) {
                 operation.reference_edges = *edges;
             }
             operation.message = static_string("headermsg", 14U, " ")
@@ -421,7 +419,7 @@ bool Lowerer::lower_hir_vhdl_vital_timing_call(
             operation.check_enabled = static_bool(
                 "checkenabled", 11U, true);
             if (const auto edges = reference_edges(
-                    12U, "VitalRecoveryRemovalCheck")) {
+                    12U, "VitalRecoveryRemovalCheck requires RefTransition")) {
                 operation.reference_edges = *edges;
             }
             operation.message = static_string("headermsg", 13U, " ")

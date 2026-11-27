@@ -81,7 +81,7 @@ module package_user #(
     end
   endgenerate
   initial begin
-    derived_word_t local_value = NEXT;
+    static derived_word_t local_value = NEXT;
     staged = local_value;
     packet.payload = local_value;
     packet.valid = 1'b1;

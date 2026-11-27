@@ -73,7 +73,7 @@ module top;
   endtask
 
   initial begin
-    C c = new;
+    static C c = new;
     string text;
     #1;
     check("default only", $sformatf("%0d,%0d", a1.num(), a1[9]), "0,7");

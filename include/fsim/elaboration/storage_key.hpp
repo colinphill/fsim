@@ -25,6 +25,13 @@ struct StorageKey {
         /// An element of a named-event array: `declarations` holds the
         /// array's declaration; `name` is the element index text.
         event_array_element,
+        /// A VHDL object a region binds to a signal (a signal, port,
+        /// alias, or a constant or generic kept as a signal): `declarations`
+        /// holds its declaration; `name` is empty. A name denotes the
+        /// object analysis resolved it to (IEEE 1076-2019 12.3), so it is
+        /// found by that declaration, never by its simple name, which an
+        /// inner declaration may hide.
+        vhdl_object,
     };
 
     Kind kind { };

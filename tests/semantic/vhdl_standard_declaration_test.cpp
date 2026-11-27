@@ -124,6 +124,55 @@ int main()
     assert(provided_type_of(StandardDeclaration::time_range_record) == std::nullopt);
     assert(provided_type_of(StandardDeclaration::none) == std::nullopt);
 
+    // Gate BD2 E7.0: a STANDARD row whose designator is an operator symbol
+    // (16.3) is a predefined operator; applied_operator reads typing's row
+    // as that predefined operation, a declared function as declared, and
+    // neither as undecided.
+    {
+        namespace vhdl = fsim::semantic::vhdl;
+        using fsim::support::VhdlOperator;
+        assert(vhdl::standard_operator_symbol(StandardDeclaration::op_add_time_time)
+            == VhdlOperator::plus);
+        assert(vhdl::standard_operator_symbol(StandardDeclaration::op_and_boolean_boolean)
+            == VhdlOperator::and_);
+        assert(vhdl::standard_operator_symbol(StandardDeclaration::time) == VhdlOperator::none);
+        assert(vhdl::standard_operator_symbol(StandardDeclaration::none) == VhdlOperator::none);
+        static_assert(vhdl::predefined_operation_of(VhdlOperator::minus, 1U)
+            == vhdl::PredefinedOperation::negation);
+        static_assert(vhdl::predefined_operation_of(VhdlOperator::minus, 2U)
+            == vhdl::PredefinedOperation::subtract);
+        static_assert(vhdl::predefined_operation_of(VhdlOperator::condition, 2U)
+            == vhdl::PredefinedOperation::none);
+        static_assert(vhdl::operator_of_predefined(vhdl::PredefinedOperation::identity, 1U)
+            == VhdlOperator::plus);
+        static_assert(vhdl::operator_of_predefined(vhdl::PredefinedOperation::minimum, 2U)
+            == VhdlOperator::none);
+        for (std::size_t index = 1U;
+             index <= static_cast<std::size_t>(VhdlOperator::last); ++index) {
+            const auto op = static_cast<VhdlOperator>(index);
+            for (const std::size_t arity : { std::size_t { 1U }, std::size_t { 2U } }) {
+                const auto operation = vhdl::predefined_operation_of(op, arity);
+                assert((operation != vhdl::PredefinedOperation::none)
+                    == (arity == 1U ? fsim::support::has_unary_form(op)
+                                    : fsim::support::has_binary_form(op)));
+                assert(operation == vhdl::PredefinedOperation::none
+                    || vhdl::operator_of_predefined(operation, arity) == op);
+            }
+        }
+        vhdl::Expression e;
+        e.kind = vhdl::ExpressionKind::binary;
+        e.operands.resize(2U);
+        assert(vhdl::applied_operator(e).application == vhdl::OperatorApplication::undecided);
+        e.resolved_standard = StandardDeclaration::op_add_time_time;
+        assert(vhdl::applied_operator(e).application == vhdl::OperatorApplication::predefined
+            && vhdl::applied_operator(e).operation == vhdl::PredefinedOperation::add);
+        e.resolved_standard = StandardDeclaration::none;
+        e.predefined_operation = vhdl::PredefinedOperation::match_eq;
+        assert(vhdl::applied_operator(e).operation == vhdl::PredefinedOperation::match_eq);
+        e.resolved_declaration = fsim::semantic::DeclarationId::from_index(0U);
+        assert(vhdl::applied_operator(e).application == vhdl::OperatorApplication::declared);
+    }
+
     std::cout << "vhdl standard declaration tests passed\n";
     return 0;
 }

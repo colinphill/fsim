@@ -195,7 +195,7 @@ module sv_typeless_mailbox;
 
     // Specializations of one parameterized class.
     begin
-      sized #(4) four = new;
+      static sized #(4) four = new;
       sized #(4) four_again;
       sized #(8) eight;
       int got;
@@ -209,7 +209,7 @@ module sv_typeless_mailbox;
 
     // Call and method results.
     begin
-      maker mk = new;
+      static maker mk = new;
       color_t color;
       packet handle;
       shortint narrow;
@@ -314,8 +314,8 @@ module sv_typeless_mailbox;
         bit one;
         logic [7:0] bits8;
         logic signed [7:0] sbits8;
-        logic [7:0] probe = 8'h35;
-        logic signed [7:0] negative = -8'sd3;
+        static logic [7:0] probe = 8'h35;
+        static logic signed [7:0] negative = -8'sd3;
         integer fd;
         integer unsigned stamp;
         int unsigned two_state;

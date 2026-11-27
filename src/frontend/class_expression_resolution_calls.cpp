@@ -2441,9 +2441,15 @@ void Resolver::resolve_task_call(Statement& statement, const Scope& scope) {
         const auto canonical = match->method
             ? match->method->canonical_identity
             : *class_identity(*receiver_type) + "::new";
+        // `super.t(...);` calls the base class's method itself, never an
+        // override (IEEE 1800-2023 8.15): analysis decides it here from the
+        // keyword, and no later reader looks at the receiver again.
+        const bool base_method = receiver.kind == ExpressionKind::Identifier
+            && receiver.text == "super";
         mark_task(statement,
             kind == SystemVerilogClassMethodKind::Constructor
                 ? support::ExpressionMarker::sv_base_constructor
+                : base_method ? support::ExpressionMarker::sv_base_method
                 : support::ExpressionMarker::sv_task,
             canonical);
         statement.task_arguments.insert(

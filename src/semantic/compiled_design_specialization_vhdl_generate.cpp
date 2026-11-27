@@ -147,71 +147,6 @@ private:
         return std::nullopt;
     }
 
-    // Whether the expression names `name` anywhere within it.
-    [[nodiscard]] bool mentions(
-        const ExpressionId expression_id, const std::string_view name) const
-    {
-        const auto expression = unit_.find_expression(expression_id);
-        if (!expression || expression->vhdl == nullptr) {
-            return true;
-        }
-        const auto& source = *expression->vhdl;
-        return (source.kind == vhdl::ExpressionKind::name
-                   && support::equal_ignoring_ascii_case(source.text, name))
-            || std::ranges::any_of(source.operands,
-                [&](const ExpressionId operand) {
-                    return mentions(operand, name);
-                });
-    }
-
-    // The limit and direction of a loop-generate whose condition compares
-    // the parameter with a bound independent of it and whose iteration
-    // steps the parameter by one, as a `for` generate parameter is built.
-    [[nodiscard]] std::optional<std::pair<std::int64_t, bool>>
-    stepped_range_limit(const vhdl::GenerateRegion& region,
-        const std::span<const SpecializedHirNamedIdentity> identities) const
-    {
-        const auto condition = unit_.find_expression(*region.condition);
-        const auto iteration = unit_.find_expression(*region.iteration);
-        if (!condition || condition->vhdl == nullptr || !iteration
-            || iteration->vhdl == nullptr) {
-            return std::nullopt;
-        }
-        const auto& compare = *condition->vhdl;
-        const auto& step = *iteration->vhdl;
-        const bool descending = compare.text == ">=";
-        const auto is_parameter = [&](const ExpressionId operand) {
-            const auto expression = unit_.find_expression(operand);
-            return expression && expression->vhdl != nullptr
-                && expression->vhdl->kind == vhdl::ExpressionKind::name
-                && support::equal_ignoring_ascii_case(
-                    expression->vhdl->text, region.iterator);
-        };
-        const auto is_one = [&](const ExpressionId operand) {
-            const auto expression = unit_.find_expression(operand);
-            return expression && expression->vhdl != nullptr
-                && expression->vhdl->kind
-                    == vhdl::ExpressionKind::integer_literal
-                && expression->vhdl->text == "1";
-        };
-        if (compare.kind != vhdl::ExpressionKind::binary
-            || (compare.text != "<=" && compare.text != ">=")
-            || compare.operands.size() != 2U
-            || !is_parameter(compare.operands[0])
-            || mentions(compare.operands[1], region.iterator)
-            || step.kind != vhdl::ExpressionKind::binary
-            || step.text != (descending ? "-" : "+")
-            || step.operands.size() != 2U || !is_parameter(step.operands[0])
-            || !is_one(step.operands[1])) {
-            return std::nullopt;
-        }
-        const auto limit = evaluate(compare.operands[1], identities);
-        if (!limit) {
-            return std::nullopt;
-        }
-        return std::pair { *limit, descending };
-    }
-
     [[nodiscard]] bool reject(
         std::string code, std::string message, const SourceSpanId source)
     {
@@ -281,36 +216,22 @@ private:
         return found == region.nested.end() ? nullptr : &*found;
     }
 
-    [[nodiscard]] const vhdl::GenerateRegion* alternative_region(
+    // The body of an alternative of a case-generate (IEEE 1076-2008
+    // 11.8): the HIR keeps one nested region per alternative, in the
+    // alternatives' order, after any other nested region; the alternative's
+    // position selects it (never its label's spelling).
+    [[nodiscard]] static const vhdl::GenerateRegion* alternative_region(
         const vhdl::GenerateRegion& region,
-        const vhdl::GenerateRegion::Alternative& alternative) const
+        const vhdl::GenerateRegion::Alternative& alternative)
     {
-        const auto label_of = [&](const vhdl::GenerateRegion::Alternative&
-                                      candidate) {
-            return candidate.label.empty()
-                ? region.label + ".alternative"
-                : candidate.label;
-        };
-        const auto label = label_of(alternative);
-        // Unlabeled alternatives share a label; the n-th of them is the
-        // n-th nested region with it.
-        std::size_t occurrence { };
-        for (const auto& candidate : region.alternatives) {
-            if (&candidate == &alternative) {
-                break;
-            }
-            if (support::equal_ignoring_ascii_case(
-                    label_of(candidate), label)) {
-                ++occurrence;
-            }
+        const auto position = static_cast<std::size_t>(
+            &alternative - region.alternatives.data());
+        if (position >= region.alternatives.size()
+            || region.nested.size() < region.alternatives.size()) {
+            return nullptr;
         }
-        for (const auto& candidate : region.nested) {
-            if (support::equal_ignoring_ascii_case(candidate.label, label)
-                && occurrence-- == 0U) {
-                return &candidate;
-            }
-        }
-        return nullptr;
+        return &region.nested[region.nested.size()
+            - region.alternatives.size() + position];
     }
 
     [[nodiscard]] std::optional<bool> choice_matches(
@@ -329,63 +250,27 @@ private:
                 choice_declaration
                     = candidate->vhdl->referenced_name->selected;
             }
+            bool overload_chosen { };
+            // An enumeration literal is overloadable (IEEE 1076-2008
+            // 5.2.2.1): of the declarations analysis stored for the
+            // choice's name, the one of the selector's type (10.9, 11.8).
             if (!choice_declaration && selector_type && candidate
                 && candidate->vhdl != nullptr
-                && candidate->vhdl->kind
-                    == vhdl::ExpressionKind::name) {
-                bool ambiguous { };
-                const auto consider = [&](const vhdl::Declaration& value) {
-                    if (!support::equal_ignoring_ascii_case(
-                            value.name, candidate->vhdl->text)) {
-                        return;
+                && candidate->vhdl->referenced_name) {
+                for (const auto overload :
+                    candidate->vhdl->referenced_name->overloads) {
+                    const auto declaration = unit_.find_declaration(overload);
+                    if (!declaration || declaration->vhdl == nullptr
+                        || !declaration->vhdl->subtype
+                        || declaration->vhdl->subtype->type_mark.target
+                            != *selector_type) {
+                        continue;
                     }
-                    if (choice_declaration
-                        && *choice_declaration != value.id) {
-                        ambiguous = true;
-                        return;
+                    if (choice_declaration) {
+                        return std::optional<std::int64_t> { };
                     }
-                    choice_declaration = value.id;
-                };
-                const auto shadow_initial_choice = choice_declaration;
-                const bool shadow_initial_ambiguous = ambiguous;
-                // BD2 E1 R1c: the design's declarations spelled like the
-                // choice ignoring case (hub index, table order).
-                for (const auto value_id :
-                    unit_.design().vhdl_declarations_named_ignoring_case(
-                        candidate->vhdl->text)) {
-                    if (const auto* value
-                        = unit_.design().vhdl_hir.find_declaration(value_id)) {
-                        consider(*value);
-                    }
-                }
-                if (semantic::detail::verify_lookup_shadow()) {
-                    // BD2 E2 shadow (verify only): the 2ca63ec8 loop over
-                    // the design's declarations, from the same start state.
-                    const auto new_choice = choice_declaration;
-                    const bool new_ambiguous = ambiguous;
-                    choice_declaration = shadow_initial_choice;
-                    ambiguous = shadow_initial_ambiguous;
-                    for (const auto& value :
-                        unit_.design().vhdl_hir.declarations()) {
-                        consider(value);
-                    }
-                    if (choice_declaration != new_choice
-                        || ambiguous != new_ambiguous) {
-                        semantic::detail::lookup_shadow_mismatch(
-                            "compiled_design_specialization_vhdl_generate.cpp:"
-                            "choice_matches: declarations named like the "
-                            "choice");
-                    }
-                    choice_declaration = new_choice;
-                    ambiguous = new_ambiguous;
-                }
-                // The specialization's own declarations (its overlay, one
-                // unit's worth, not design-sized).
-                for (const auto& value : unit_.vhdl_declarations()) {
-                    consider(value);
-                }
-                if (ambiguous) {
-                    return std::optional<std::int64_t> { };
+                    choice_declaration = overload;
+                    overload_chosen = true;
                 }
             }
             if (selector_type && choice_declaration) {
@@ -399,52 +284,20 @@ private:
                     return std::optional<std::int64_t> { };
                 }
             }
-            if (const auto value = evaluate(expression, identities)) {
-                return value;
-            }
-            if (!selector_type) {
-                return std::optional<std::int64_t> { };
-            }
-            if (!candidate || candidate->vhdl == nullptr
-                || (candidate->vhdl->kind
-                        != vhdl::ExpressionKind::name
-                    && candidate->vhdl->kind
-                        != vhdl::ExpressionKind::logic_literal)) {
-                return std::optional<std::int64_t> { };
-            }
-            const auto spelling
-                = std::string_view { candidate->vhdl->text };
-            const auto matches = [&](const std::string_view literal) {
-                return spelling.starts_with('\'')
-                    ? spelling == literal
-                    : support::equal_ignoring_ascii_case(spelling, literal);
-            };
-            std::set<TypeId> visiting;
-            const auto resolve = [&](const auto& self,
-                                     const TypeId type_id)
-                -> std::optional<std::int64_t> {
-                if (!type_id.valid()
-                    || !visiting.insert(type_id).second) {
-                    return std::nullopt;
+            if (overload_chosen) {
+                // The overload of the selector's type: its position.
+                const auto literals = unit_.vhdl_enumeration_literals_declared_by(
+                    *choice_declaration);
+                if (!literals.empty()) {
+                    return std::optional<std::int64_t> {
+                        static_cast<std::int64_t>(
+                            literals.front().type->enumeration_literals
+                                [literals.front().position]
+                                    .ordinal)
+                    };
                 }
-                const auto type = unit_.find_type(type_id);
-                if (!type || type->vhdl == nullptr) {
-                    return std::nullopt;
-                }
-                const auto literal = std::ranges::find_if(
-                    type->vhdl->enumeration_literals,
-                    [&](const vhdl::EnumerationLiteral& value) {
-                        return matches(value.spelling);
-                    });
-                if (literal
-                    != type->vhdl->enumeration_literals.end()) {
-                    return static_cast<std::int64_t>(literal->ordinal);
-                }
-                return type->vhdl->base.type_mark.target.valid()
-                    ? self(self, type->vhdl->base.type_mark.target)
-                    : std::nullopt;
-            };
-            return resolve(resolve, *selector_type);
+            }
+            return evaluate(expression, identities);
         };
         const auto left = choice_value(choice.left);
         if (!left) {
@@ -477,86 +330,74 @@ private:
         const std::span<const SpecializedHirNamedIdentity> identities)
     {
         if (region.iterator.empty() || !region.initial
-            || !region.condition || !region.iteration) {
+            || !region.condition) {
             return reject("FSIM-ELAB-GEN-002",
                 "compiled VHDL loop-generate has an incomplete iteration "
                 "record",
                 region.source);
         }
-        if (std::ranges::any_of(identities, [&](const auto& identity) {
-                return support::equal_ignoring_ascii_case(
-                    identity.name, region.iterator);
-            })) {
-            return reject("FSIM-ELAB-GEN-007",
-                "nested loop-generate variable '" + region.iterator
-                    + "' shadows an enclosing hierarchy identity",
+        // A nested generate's parameter may have the name of an enclosing
+        // one, which it hides (IEEE 1076-2008 12.3, 11.8): each value binds
+        // the parameter's declaration.
+        if (!region.parameter) {
+            return reject("FSIM-ELAB-GEN-002",
+                "compiled VHDL loop-generate has an incomplete iteration "
+                "record",
                 region.source);
         }
-        auto initial = evaluate(*region.initial, identities);
-        // A range bounded by character or enumeration literals iterates
-        // their positions (IEEE 1076-2019 5.2.2.1, 11.8).
-        std::optional<std::int64_t> literal_limit;
-        bool literal_descending { };
-        if (!initial) {
-            const auto condition_expression
-                = unit_.find_expression(*region.condition);
-            if (condition_expression && condition_expression->vhdl != nullptr
-                && condition_expression->vhdl->operands.size() == 2U) {
-                initial = literal_position(*region.initial);
-                literal_limit = literal_position(
-                    condition_expression->vhdl->operands[1]);
-                literal_descending = condition_expression->vhdl->text == ">=";
-            }
-            if (!initial || !literal_limit) {
-                initial.reset();
-                literal_limit.reset();
-            }
+        // The generate parameter takes each value of the discrete range in
+        // the range's direction (IEEE 1076-2019 11.8): the parser records
+        // the range as its left bound (`initial`) and the relation `i <=
+        // right` or `i >= right` (`condition`, whose stored operator symbol
+        // is the direction). The range is evaluated once, before the
+        // generate is elaborated, and the values step by one position
+        // (5.2.2.1); a bound of character or enumeration literals is the
+        // literal's position.
+        const auto condition_expression
+            = unit_.find_expression(*region.condition);
+        using Op = support::VhdlOperator;
+        if (!condition_expression || condition_expression->vhdl == nullptr
+            || condition_expression->vhdl->kind
+                != vhdl::ExpressionKind::binary
+            || condition_expression->vhdl->operands.size() != 2U
+            || (condition_expression->vhdl->operator_symbol != Op::le
+                && condition_expression->vhdl->operator_symbol != Op::ge)) {
+            return reject("FSIM-ELAB-GEN-003",
+                "cannot evaluate compiled VHDL loop-generate "
+                "condition",
+                region.source);
         }
+        const bool descending
+            = condition_expression->vhdl->operator_symbol == Op::ge;
+        const auto bound = [&](const ExpressionId expression) {
+            auto value = evaluate(expression, identities);
+            if (!value) {
+                value = literal_position(expression);
+            }
+            return value;
+        };
+        const auto initial = bound(*region.initial);
         if (!initial) {
             return reject("FSIM-ELAB-GEN-002",
                 "cannot evaluate compiled VHDL loop-generate initial "
                 "value",
                 region.source);
         }
-        // The range is evaluated once, before the generate is elaborated
-        // (IEEE 1076-2019 11.8), and its values step by one.
-        if (!literal_limit) {
-            if (const auto limit = stepped_range_limit(region, identities)) {
-                literal_limit = limit->first;
-                literal_descending = limit->second;
-            }
+        const auto limit = bound(condition_expression->vhdl->operands[1]);
+        if (!limit) {
+            return reject("FSIM-ELAB-GEN-003",
+                "cannot evaluate compiled VHDL loop-generate "
+                "condition",
+                region.source);
         }
-
-        auto value = *initial;
-        std::set<std::int64_t> visited_values;
-        while (true) {
+        for (auto value = *initial;
+             descending ? value >= *limit : value <= *limit;) {
             auto iteration_identities = std::vector<
                 SpecializedHirNamedIdentity> {
                 identities.begin(), identities.end()
             };
             iteration_identities.push_back(
-                { region.iterator, std::to_string(value) });
-            const auto condition = literal_limit
-                ? std::optional<std::int64_t> { literal_descending
-                          ? value >= *literal_limit
-                          : value <= *literal_limit }
-                : evaluate(*region.condition, iteration_identities);
-            if (!condition) {
-                return reject("FSIM-ELAB-GEN-003",
-                    "cannot evaluate compiled VHDL loop-generate "
-                    "condition",
-                    region.source);
-            }
-            if (*condition == 0) {
-                return true;
-            }
-            if (!literal_limit && !visited_values.insert(value).second) {
-                return reject("FSIM-ELAB-GEN-014",
-                    "compiled VHDL loop-generate revisits genvar value '"
-                        + std::to_string(value) + "'",
-                    region.source);
-            }
-
+                { region.iterator, std::to_string(value), region.parameter });
             const auto relative_path = append_path(
                 parent_path, indexed_component(region, value));
             append_occurrence(region, relative_path, value,
@@ -565,27 +406,12 @@ private:
                     iteration_identities)) {
                 return false;
             }
-            if (literal_limit && value == *literal_limit) {
-                return true;
+            if (value == *limit) {
+                break;
             }
-            const auto next = literal_limit
-                ? std::optional<std::int64_t> {
-                      literal_descending ? value - 1 : value + 1 }
-                : evaluate(*region.iteration, iteration_identities);
-            if (!next) {
-                return reject("FSIM-ELAB-GEN-005",
-                    "cannot evaluate compiled VHDL loop-generate "
-                    "iteration",
-                    region.source);
-            }
-            if (*next == value) {
-                return reject("FSIM-ELAB-GEN-006",
-                    "compiled VHDL loop-generate iteration does not "
-                    "advance",
-                    region.source);
-            }
-            value = *next;
+            value = descending ? value - 1 : value + 1;
         }
+        return true;
     }
 
     [[nodiscard]] bool specialize_selection(

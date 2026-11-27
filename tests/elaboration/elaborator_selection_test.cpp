@@ -700,8 +700,11 @@ end architecture;
             reversed_vhdl_select.design,
             "vhdl:work.reversed_vhdl_select(rtl)");
     assert(!rejected_reversed_vhdl_select.ok());
+    // The equivalent process of the concurrent assignment evaluates the
+    // slice when it first runs (IEEE 1076-2008 14.7.5.2, 8.5): reported
+    // before the run by the validator.
     assert(has_diagnostic(
-        rejected_reversed_vhdl_select, "FSIM-ELAB-068"));
+        rejected_reversed_vhdl_select, "FSIM-ELAB-VHARRAYSEL-004"));
 
     const auto empty_wildcard = fsim::frontend::parse_text(
         "empty_wildcard.sv",
@@ -1510,8 +1513,8 @@ module repeat_statements;
     repeat (3) observed = observed + 1;
     repeat (0) observed = 3'b111;
     begin
-      logic [2:0] runtime_count = 3'd2;
-      logic [2:0] unknown_count = 3'bxxx;
+      static logic [2:0] runtime_count = 3'd2;
+      static logic [2:0] unknown_count = 3'bxxx;
       repeat (runtime_count) observed = observed + 1;
       repeat (unknown_count) observed = 3'b111;
     end

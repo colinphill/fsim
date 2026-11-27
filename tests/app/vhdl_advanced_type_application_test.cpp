@@ -93,7 +93,12 @@ end entity;
 
 use work.Counter_Types.all;
 architecture rtl of advanced_types is
-  type Byte_Pointer is access bit_vector(7 downto 0);
+  -- IEEE 1076-2008 9.3.5, 9.3.7, 5.4.1: the qualified expression's type
+  -- mark gives the allocated object the designated bounds 7 downto 0 (a
+  -- BIT_VECTOR'(...) literal would have 0 to 7, which no Byte_Pointer
+  -- value designates: FSIM-ELAB-VHACCESS-023, gate BD2 V54).
+  subtype Byte is bit_vector(7 downto 0);
+  type Byte_Pointer is access Byte;
   type Distance is range -2000000 to 2000000 units
     um;
     mm = 1000 um;
@@ -112,12 +117,12 @@ begin
     variable Local_Distance : Distance;
   begin
     Was_Null <= Pointer = null;
-    Pointer := new bit_vector'("10100101");
+    Pointer := new Byte'("10100101");
     Alias_Value := Pointer;
     Access_Result <= Pointer.all;
     Deallocate(Pointer);
     Was_Deallocated <= Pointer = null;
-    Pointer := new bit_vector'("01011010");
+    Pointer := new Byte'("01011010");
     Fresh_Identity <= Alias_Value /= Pointer;
     Local_Distance := 2 mm;
     Physical_Result <= Local_Distance + )"

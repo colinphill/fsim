@@ -609,6 +609,32 @@ using NameKey = std::tuple<std::uint8_t, std::uint32_t, std::uint32_t>;
         if (declaration.attribute && declaration.attribute->subtype) {
             both(*declaration.attribute->subtype, vhdl::attribute_part);
         }
+        // The signatures of an attribute specification's entity
+        // designators (7.2, 4.5.3).
+        if (declaration.attribute) {
+            const auto& signatures = declaration.attribute->entity_signatures;
+            for (std::uint32_t designator { };
+                designator < signatures.size()
+                && designator < vhdl::entity_signature_designator_limit;
+                ++designator) {
+                if (!signatures[designator]) {
+                    continue;
+                }
+                const auto& signature = *signatures[designator];
+                for (std::uint32_t parameter { };
+                    parameter < signature.parameters.size()
+                    && parameter < vhdl::entity_signature_result;
+                    ++parameter) {
+                    both(signature.parameters[parameter],
+                        vhdl::entity_signature_indication_part(designator, parameter));
+                }
+                if (signature.result) {
+                    both(*signature.result,
+                        vhdl::entity_signature_indication_part(
+                            designator, vhdl::entity_signature_result));
+                }
+            }
+        }
         if (declaration.alias_signature) {
             const auto& signature = *declaration.alias_signature;
             if (signature.result) {
@@ -987,6 +1013,25 @@ private:
                                      "attribute declaration is missing" };
         }
         return present(declaration.attribute->subtype);
+    }
+    if (part >= vhdl::entity_signature_part) {
+        const auto designator = (part - vhdl::entity_signature_part) >> 12U;
+        const auto entry = part & vhdl::entity_signature_result;
+        if (!declaration.attribute
+            || designator >= declaration.attribute->entity_signatures.size()
+            || !declaration.attribute->entity_signatures[designator]) {
+            throw std::logic_error { "VHDL analysis anchors: an anchored "
+                                     "entity designator signature is missing" };
+        }
+        auto& signature = *declaration.attribute->entity_signatures[designator];
+        if (entry == vhdl::entity_signature_result) {
+            return present(signature.result);
+        }
+        if (entry >= signature.parameters.size()) {
+            throw std::logic_error { "VHDL analysis anchors: an anchored "
+                                     "entity designator signature parameter is missing" };
+        }
+        return signature.parameters[entry];
     }
     if (part >= vhdl::subtype_component_part) {
         auto* const component = vhdl::interface_part(

@@ -67,45 +67,6 @@ namespace {
             const workspace::UnitDependency& dependency) const
         {
             const auto* const result = indexed_provider(dependency);
-            if (semantic::detail::verify_lookup_shadow()) {
-                // BD2 E2 shadow (verify only): the 2ca63ec8 provider, a walk
-                // over every catalog, artifact and owned unit.
-                const auto identity = workspace::unit_identity(dependency.unit);
-                const workspace::ArtifactRecord* first { };
-                const workspace::ArtifactRecord* old_result { };
-                for (const auto& catalog : *catalogs_) {
-                    if (catalog.location.name != dependency.library) {
-                        continue;
-                    }
-                    for (const auto& artifact : catalog.artifacts) {
-                        if (std::ranges::none_of(
-                                artifact.units, [&](const auto& owned) {
-                                    return workspace::unit_identity(owned.unit)
-                                        == identity;
-                                })) {
-                            continue;
-                        }
-                        if (artifact.fingerprint == dependency.fingerprint) {
-                            old_result = &artifact;
-                            break;
-                        }
-                        if (first == nullptr) {
-                            first = &artifact;
-                        }
-                    }
-                    if (old_result != nullptr) {
-                        break;
-                    }
-                }
-                if (old_result == nullptr) {
-                    old_result = first;
-                }
-                if (old_result != result) {
-                    semantic::detail::lookup_shadow_mismatch(
-                        "application_workspace_catalogs.cpp:"
-                        "ProviderIndex::provider: provider of a dependency");
-                }
-            }
             return result;
         }
 
@@ -491,15 +452,6 @@ std::vector<WorkspaceObjectSelection> workspace_object_selections(
             }
             WorkspaceObjectSelection selection;
             for (const auto& owned : artifact.units) {
-                if (semantic::detail::verify_lookup_shadow()
-                    && (std::ranges::find(replaced_sources, owned.source_key)
-                           != replaced_sources.end())
-                        != replaced_keys.contains(owned.source_key)) {
-                    // BD2 E2 shadow (verify only): the 2ca63ec8 find.
-                    semantic::detail::lookup_shadow_mismatch(
-                        "application_workspace_catalogs.cpp:"
-                        "workspace_object_selections: replaced source key");
-                }
                 if (catalog.location.name == replacement_library
                     && replaced_keys.contains(owned.source_key)) {
                     continue;
@@ -602,6 +554,10 @@ bool validate_workspace_dependencies(const WorkspaceCatalogs& catalogs,
 
 std::string workspace_bindings_digest(const std::span<const project::Binding> bindings)
 {
+    // Each binding by its instance path exactly as written: analysis and
+    // elaboration decide which instance a path names by the language of
+    // each part (support::binding_path_part_names), so any edit of a
+    // path's spelling, case included, is another set of bindings.
     std::vector<const project::Binding*> ordered;
     ordered.reserve(bindings.size());
     for (const auto& binding : bindings) {
@@ -766,41 +722,6 @@ std::vector<workspace::UnitDependency> workspace_dependencies(
                 }
             } else {
                 names.push_back(target->identity->name);
-            }
-            if (semantic::detail::verify_lookup_shadow()) {
-                // BD2 E2 shadow (verify only): the 2ca63ec8 walk over every
-                // catalog, artifact and unit, against the named candidates.
-                if (!classes) {
-                    classes = class_identity_index(design);
-                }
-                std::vector<const workspace::OwnedUnit*> old_matches;
-                for (const auto& catalog : catalogs) {
-                    if (catalog.location.name != library) {
-                        continue;
-                    }
-                    for (const auto& artifact : catalog.artifacts) {
-                        for (const auto& owned : artifact.units) {
-                            if (reference_matches(
-                                    design, reference, owned.unit, *classes)) {
-                                old_matches.push_back(&owned);
-                            }
-                        }
-                    }
-                }
-                std::vector<const workspace::OwnedUnit*> matches;
-                for (const auto& candidate :
-                    providers.units_named(library, names)) {
-                    if (reference_matches(
-                            design, reference, candidate.owned->unit, *classes)) {
-                        matches.push_back(candidate.owned);
-                    }
-                }
-                if (old_matches != matches) {
-                    semantic::detail::lookup_shadow_mismatch(
-                        "application_workspace_catalogs.cpp:"
-                        "workspace_dependencies: units providing a reference "
-                        "target");
-                }
             }
             for (const auto& candidate : providers.units_named(library, names)) {
                 const auto& catalog = *candidate.catalog;

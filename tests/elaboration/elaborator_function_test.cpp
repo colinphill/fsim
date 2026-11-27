@@ -104,7 +104,7 @@ module callable_closure(
     output logic [7:0] generated_task_result);
   function logic [7:0] retained(
       input logic [7:0] amount = 8'd1);
-    logic [7:0] state = 8'd0;
+    static logic [7:0] state = 8'd0;
     state = state + amount;
     return state;
   endfunction
@@ -125,7 +125,7 @@ module callable_closure(
 
   task retained_task;
     output logic [7:0] value;
-    logic [7:0] state = 8'd0;
+    static logic [7:0] state = 8'd0;
     state = state + 1;
     value = state;
   endtask

@@ -552,6 +552,79 @@ endmodule
       Language::SystemVerilog2017);
   require(automatic_void.ok(),
       "automatic void functions and class methods take ref formals");
+
+  // A variable of a static task, function or block declared with an
+  // initializer needs an explicit `static` or `automatic` (IEEE 1800-2023
+  // 6.21, the LRM's top_illegal example); class methods, automatic
+  // callables, out-of-block method definitions, automatic units and module
+  // items need none (top_legal).
+  const auto implicit_static = parse_text(
+      "implicit_static_initializer.sv",
+      R"(
+module top_illegal;
+  initial begin
+    int svar2 = 2;
+    for (int i = 0; i < 3; i++) begin
+      int loop3 = 0;
+      for (int i = 0; i < 3; i++) begin
+        loop3++;
+        $display(loop3);
+      end
+    end
+  end
+  function int f(); int x = 1; return x; endfunction
+  task t(); int y = 2; endtask
+  initial fork int z = 3; join
+endmodule
+)",
+      Language::SystemVerilog2017);
+  require(std::ranges::count_if(implicit_static.diagnostics,
+              [](const Diagnostic& diagnostic) {
+                  return diagnostic.code == "FSIM-SV-SEM-480";
+              }) == 5,
+      "initialized locals of static blocks and callables need a lifetime");
+  const auto explicit_lifetimes = parse_text(
+      "explicit_lifetime_initializers.sv",
+      R"(
+module top_legal;
+  int svar1 = 1;
+  initial begin
+    for (int i = 0; i < 3; i++) begin
+      automatic int loop3 = 0;
+      for (int j = 0; j < 3; j++) begin
+        loop3++;
+        $display(loop3);
+      end
+    end
+    for (int i = 0; i < 3; i++) begin
+      static int loop2 = 0;
+      for (int j = 0; j < 3; j++) begin
+        loop2++;
+        $display(loop2);
+      end
+    end
+  end
+  function automatic int g(); int a = 1; return a; endfunction
+  task automatic u(); int b = 2; begin int c = 3; end endtask
+endmodule
+class holder;
+  extern function int f();
+  extern task t();
+  function int g(); int y = 2; return y; endfunction
+endclass
+function int holder::f(); int x = 1; return x; endfunction
+task holder::t(); int z = 3; endtask
+module automatic automatic_unit;
+  initial begin int a = 1; $display(a); end
+  function int h(); int b = 2; return b; endfunction
+endmodule
+)",
+      Language::SystemVerilog2017);
+  require(!std::ranges::any_of(explicit_lifetimes.diagnostics,
+              [](const Diagnostic& diagnostic) {
+                  return diagnostic.code == "FSIM-SV-SEM-480";
+              }),
+      "explicit lifetimes and automatic contexts need no static keyword");
 }
 
 void test_systemverilog_real_time_declarations() {
@@ -1687,7 +1760,7 @@ end architecture;
       R"(
 module locals;
   initial begin
-    logic [3:0] state = 4'b0011;
+    static logic [3:0] state = 4'b0011;
     bit ready;
     state = 4'b1010;
   end
@@ -1717,9 +1790,9 @@ void test_systemverilog_procedural_block_scopes() {
 module block_scopes;
   logic result;
   initial begin : root_scope
-    logic value = 1'b0;
+    static logic value = 1'b0;
     begin : inner_scope
-      logic value = 1'b1;
+      static logic value = 1'b1;
       result = value;
     end : inner_scope
     begin

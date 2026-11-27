@@ -139,6 +139,7 @@ FunctionDeclaration VerilogParser::parse_function(
   // '('. The general declaration lookahead deliberately treats that shape
   // as a possible instance, but inside a function header it is unambiguous.
   const bool constructor = keyword("new");
+  bool class_scoped_name = false;
   bool qualified_constructor = false;
   std::size_t qualified_constructor_offset = 0;
   while (at(TokenKind::Identifier, qualified_constructor_offset)
@@ -167,6 +168,7 @@ FunctionDeclaration VerilogParser::parse_function(
     function.name = name.text;
     set_systemverilog_type_name(function.return_type, "constructor");
   } else if (qualified_constructor) {
+    class_scoped_name = true;
     set_systemverilog_type_name(function.return_type, "constructor");
     function.name = expect_identifier("constructor owner").text;
     while (match(TokenKind::Scope)) {
@@ -223,6 +225,7 @@ FunctionDeclaration VerilogParser::parse_function(
                              + static_cast<std::ptrdiff_t>(name_position) },
         { } };
     while (match(TokenKind::Scope)) {
+      class_scoped_name = true;
       function.name += "::";
       function.name += expect_identifier("selected function name").text;
     }
@@ -230,6 +233,11 @@ FunctionDeclaration VerilogParser::parse_function(
   const ImplicitNetDiscard method_scope { implicit_net_references_,
       implicit_net_references_.size(),
       function.name.find("::") != std::string::npos };
+  // An out-of-block method definition (`function C::f`, IEEE 1800-2023
+  // 8.24) is a class method, automatic by default (6.21).
+  if (class_scoped_name && !function.lifetime_explicit) {
+    automatic_callable_ = true;
+  }
   (void)parse_optional_container_dimension(
       function.return_type);
 
@@ -973,9 +981,16 @@ TaskDeclaration VerilogParser::parse_task(
     advance();
     task.name = expect_identifier("exported task name").text;
   }
+  bool class_scoped_name = false;
   while (match(TokenKind::Scope)) {
+    class_scoped_name = true;
     task.name += "::";
     task.name += expect_identifier("selected task name").text;
+  }
+  // An out-of-block method definition (`task C::t`, IEEE 1800-2023 8.24)
+  // is a class method, automatic by default (6.21).
+  if (class_scoped_name && !task.lifetime_explicit) {
+    automatic_callable_ = true;
   }
   begin_callable_tokens(task.name) = { };
   const ImplicitNetDiscard method_scope { implicit_net_references_,

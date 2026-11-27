@@ -54,6 +54,7 @@ void test_vhdl_2019_conditional_analysis();
 void test_vhdl_2019_profile_isolation();
 void test_vhdl_2019_frontend_recovery_corpus();
 void test_vhdl_revision_expression_profiles();
+void test_vhdl_operator_identity();
 void test_vhdl_synopsys_declaration_profiles();
 void test_vhdl_revision_statement_profiles();
 void test_vhdl_revision_exact_diagnostics();

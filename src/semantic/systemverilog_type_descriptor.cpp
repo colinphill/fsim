@@ -548,9 +548,10 @@ describe_systemverilog_expression_type(const SpecializedHirUnit& unit,
                 == sv::DeclarationForm::typedef_declaration
             || declaration->systemverilog->form
                 == sv::DeclarationForm::type_parameter) {
-            sv::TypeReference named;
-            named.target.spelling = declaration->systemverilog->name;
-            return describe_systemverilog_type(unit, named, record.scope);
+            // The declaration the name selects, as analysis stored it.
+            return describe_systemverilog_type(unit,
+                sv::named_type_reference(*declaration->systemverilog),
+                record.scope);
         }
         return describe_declaration(unit, *record.referenced_name->selected);
     }

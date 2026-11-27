@@ -2798,6 +2798,11 @@ end architecture;
         equality.scope, equality.source, equality.origin);
     equality.kind = semantic::vhdl::ExpressionKind::binary;
     equality.text = "=";
+    // The operator symbol the parser stores (gate BD2 E7.0) and the
+    // predefined operation typing stores for it (9.2.3, 12.5); the lowering
+    // reads these, never the text.
+    equality.operator_symbol = support::VhdlOperator::eq;
+    equality.predefined_operation = semantic::vhdl::PredefinedOperation::eq;
     equality.referenced_name.reset();
     equality.operands = { value, value };
     equality_compiled.vhdl_hir.mutable_expressions().push_back(equality);
@@ -2856,6 +2861,8 @@ end architecture;
         condition.scope, condition.source, condition.origin);
     condition.kind = semantic::vhdl::ExpressionKind::binary;
     condition.text = "=";
+    condition.operator_symbol = support::VhdlOperator::eq;
+    condition.predefined_operation = semantic::vhdl::PredefinedOperation::eq;
     condition.referenced_name.reset();
     condition.operands = { value, target };
     conditional_compiled.vhdl_hir.mutable_expressions().push_back(condition);

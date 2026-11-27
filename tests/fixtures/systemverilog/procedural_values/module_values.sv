@@ -33,8 +33,8 @@ module top;
     k = $cast(color, -2);
     $display("cast %0d %s", k, color.name());
     begin
-      real ir = 2;
-      int ii = 2.5;
+      static real ir = 2;
+      static int ii = 2.5;
       $display("block %f %0d", ir, ii);
     end
     locals();

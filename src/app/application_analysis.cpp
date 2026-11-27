@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "application_standard_library_artifact.hpp"
 #include "application_internal.hpp"
+#include "fsim/project/configuration.hpp"
 #include "fsim/support/native_filesystem.hpp"
 #include "fsim/support/payload_checksum.hpp"
 #include "fsim/support/path.hpp"
@@ -224,7 +225,8 @@ diagnostic::SourcePosition position(const frontend::SourceLocation& source)  {
 }
 
 diagnostic::SourceSpan span(const frontend::SourceSpan& source)  {
-  return {source.source_name, position(source.begin), position(source.end)};
+  return {display_source_name(source.source_name), position(source.begin),
+          position(source.end)};
 }
 
 diagnostic::SourceSpan compiled_source_span(
@@ -235,9 +237,10 @@ diagnostic::SourceSpan compiled_source_span(
     return result;
   }
   const auto* const file = semantic::find_source_file(model, *span);
-  result.path = !span->logical_name.empty() || file == nullptr
-      ? span->logical_name
-      : file->physical_name;
+  result.path = display_source_name(
+      !span->logical_name.empty() || file == nullptr
+          ? span->logical_name
+          : file->physical_name);
   result.begin = { span->begin.line, span->begin.column, span->begin.offset };
   result.end = { span->end.line, span->end.column, span->end.offset };
   return result;
@@ -263,7 +266,7 @@ void import_diagnostic(
   converted.span = span(input.span);
   converted.notes.reserve(input.expansion_stack.size());
   for (const auto& expansion : input.expansion_stack) {
-    converted.notes.push_back({expansion, {}});
+    converted.notes.push_back({display_expansion_description(expansion), {}});
   }
   output.report(std::move(converted));
 }
@@ -466,27 +469,6 @@ std::optional<std::string> source_canonical_key(
     return source_path_key(resolved);
 }
 
-// BD2 E2 shadow (verify only): the 2ca63ec8 loops compared the query with
-// every entry in list order (same_source_path(entry, query)) and took the
-// first match.
-void source_path_index_shadow(
-    const std::vector<std::filesystem::path>& paths,
-    const std::filesystem::path& query, const std::size_t answer)
-{
-    std::size_t old_position = SourcePathIndex::npos;
-    for (std::size_t position = 0; position < paths.size(); ++position) {
-        if (same_source_path(paths[position], query)) {
-            old_position = position;
-            break;
-        }
-    }
-    if (old_position != answer) {
-        semantic::detail::lookup_shadow_mismatch(
-            "application_analysis.cpp:SourcePathIndex::find: first "
-            "equivalent source path");
-    }
-}
-
 } // namespace
 
 void SourcePathIndex::add(const std::filesystem::path& path)
@@ -504,35 +486,43 @@ void SourcePathIndex::add(const std::filesystem::path& path)
 
 std::size_t SourcePathIndex::find(const std::filesystem::path& query) const
 {
-    std::vector<std::size_t> candidates;
-    const auto gather = [&](const auto& table, const std::string& key) {
-        if (const auto found = table.find(key); found != table.end()) {
-            candidates.insert(
-                candidates.end(), found->second.begin(), found->second.end());
-        }
-    };
-    gather(by_key_, source_path_key(query));
-    if (const auto file = source_file_identity(query)) {
-        gather(by_file_, *file);
-    }
-    if (const auto canonical = source_canonical_key(query)) {
-        gather(by_canonical_, *canonical);
-    }
-    std::ranges::sort(candidates);
-    candidates.erase(
-        std::unique(candidates.begin(), candidates.end()), candidates.end());
-    for (const auto position : candidates) {
-        if (same_source_path(paths_[position], query)) {
-            if (semantic::detail::verify_lookup_shadow()) {
-                source_path_index_shadow(paths_, query, position);
+    return semantic::checked_find(
+        "application_analysis.cpp:SourcePathIndex::find: first equivalent "
+        "source path",
+        [&]() -> std::size_t {
+            std::vector<std::size_t> candidates;
+            const auto gather = [&](const auto& table, const std::string& key) {
+                if (const auto found = table.find(key); found != table.end()) {
+                    candidates.insert(candidates.end(), found->second.begin(),
+                        found->second.end());
+                }
+            };
+            gather(by_key_, source_path_key(query));
+            if (const auto file = source_file_identity(query)) {
+                gather(by_file_, *file);
             }
-            return position;
-        }
-    }
-    if (semantic::detail::verify_lookup_shadow()) {
-        source_path_index_shadow(paths_, query, npos);
-    }
-    return npos;
+            if (const auto canonical = source_canonical_key(query)) {
+                gather(by_canonical_, *canonical);
+            }
+            std::ranges::sort(candidates);
+            candidates.erase(std::unique(candidates.begin(), candidates.end()),
+                candidates.end());
+            for (const auto position : candidates) {
+                if (same_source_path(paths_[position], query)) {
+                    return position;
+                }
+            }
+            return npos;
+        },
+        [&]() -> std::size_t {
+            // The old loops: the first listed path equivalent to the query.
+            for (std::size_t position = 0; position < paths_.size(); ++position) {
+                if (same_source_path(paths_[position], query)) {
+                    return position;
+                }
+            }
+            return npos;
+        });
 }
 
 bool same_source_path(
@@ -802,6 +792,39 @@ ParsedSnapshot parse_group_snapshot(const ParseGroup& group)  {
       }
       source.compilation_unit_digest = unit_digest;
       snapshot.sources.push_back(std::move(source));
+    }
+    // The parser names a file's $unit package from the file; it is named the
+    // way cache keys name sources (relative to the project when it lies
+    // there), so the compiled bytes do not depend on where the project is,
+    // and by the library it is compiled into (that of the first root that
+    // reads it, as the units are assigned below), so units at one path
+    // compiled into two libraries never share a name.
+    std::map<std::string, std::string_view, std::less<>> file_libraries;
+    for (std::size_t root_index = 0;
+         root_index < preprocessed.roots.size()
+         && root_index < group.inputs.size();
+         ++root_index) {
+      const auto& root = preprocessed.roots[root_index];
+      const std::string_view library = group.inputs[root_index].library;
+      file_libraries.try_emplace(support::path_to_utf8(root.path), library);
+      for (const auto& dependency : root.dependencies) {
+        file_libraries.try_emplace(
+            support::path_to_utf8(dependency.path), library);
+      }
+    }
+    const std::string_view default_library = group.inputs.empty()
+        ? std::string_view { }
+        : std::string_view { group.inputs.front().library };
+    for (const auto& input : preprocessed.inputs) {
+      auto name = support::path_to_utf8(input.path);
+      const auto library = file_libraries.find(name);
+      auto identity = std::string { library == file_libraries.end()
+              ? default_library
+              : library->second };
+      identity += '\0';
+      identity += stable_cache_source_name(input.path, group.base_directory);
+      preprocessed.lexed.source_identities.insert_or_assign(
+          std::move(name), std::move(identity));
     }
     snapshot.result = frontend::parse_verilog(
         std::move(preprocessed.lexed),
@@ -1404,28 +1427,6 @@ const semantic::sv::UdpDeclaration* find_compiled_udp(
     const auto* const result = positions.size() == 1U
         ? &design.systemverilog_hir.udps()[positions.front()]
         : nullptr;
-    if (semantic::detail::verify_lookup_shadow()) {
-        // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
-        const semantic::sv::UdpDeclaration* old_result = nullptr;
-        for (const auto& declaration : design.systemverilog_hir.udps()) {
-            const auto declaration_library = declaration.library.empty()
-                ? std::string_view { "work" }
-                : std::string_view { declaration.library };
-            if (declaration_library != library || declaration.name != name) {
-                continue;
-            }
-            if (old_result != nullptr) {
-                old_result = nullptr;
-                break;
-            }
-            old_result = &declaration;
-        }
-        if (old_result != result) {
-            semantic::detail::lookup_shadow_mismatch(
-                "application_analysis.cpp:find_compiled_udp: UDP by library "
-                "and name");
-        }
-    }
     return result;
 }
 
@@ -1477,37 +1478,37 @@ const semantic::sv::ClassDeclaration* find_compiled_class(
     const std::string_view library,
     const std::string_view canonical_identity)
 {
-    const auto* const answer
-        = find_compiled_class_indexed(design, library, canonical_identity);
-    if (semantic::detail::verify_lookup_shadow()) {
-        // BD2 E2 shadow (verify only): the 2ca63ec8 loop over every class.
-        const semantic::sv::ClassDeclaration* result { };
-        for (const auto& declaration : design.systemverilog_hir.classes()) {
-            if (semantic::sv::class_declaration_identity(declaration)
-                != canonical_identity) {
-                continue;
+    return semantic::checked_find(
+        "application_analysis.cpp:find_compiled_class: class by library and "
+        "identity",
+        [&] {
+            return find_compiled_class_indexed(
+                design, library, canonical_identity);
+        },
+        [&]() -> const semantic::sv::ClassDeclaration* {
+            // The old loop over every class.
+            const semantic::sv::ClassDeclaration* result { };
+            for (const auto& declaration :
+                design.systemverilog_hir.classes()) {
+                if (semantic::sv::class_declaration_identity(declaration)
+                    != canonical_identity) {
+                    continue;
+                }
+                const auto* owner = compiled_class_owner(design, declaration);
+                const auto owner_library = owner == nullptr
+                        || owner->library.empty()
+                    ? std::string_view { "work" }
+                    : std::string_view { owner->library };
+                if (owner == nullptr || owner_library != library) {
+                    continue;
+                }
+                if (result != nullptr) {
+                    return nullptr;
+                }
+                result = &declaration;
             }
-            const auto* owner = compiled_class_owner(design, declaration);
-            const auto owner_library = owner == nullptr
-                    || owner->library.empty()
-                ? std::string_view { "work" }
-                : std::string_view { owner->library };
-            if (owner == nullptr || owner_library != library) {
-                continue;
-            }
-            if (result != nullptr) {
-                result = nullptr;
-                break;
-            }
-            result = &declaration;
-        }
-        if (result != answer) {
-            semantic::detail::lookup_shadow_mismatch(
-                "application_analysis.cpp:find_compiled_class: class by "
-                "library and identity");
-        }
-    }
-    return answer;
+            return result;
+        });
 }
 
 std::optional<library::UnitIndexEntry> compiled_class_metadata_entry(
@@ -1578,23 +1579,6 @@ void install_compiled_class_specializations(
                 || !declaration.alternative_discriminator.empty()) {
                 continue;
             }
-            if (semantic::detail::verify_lookup_shadow()) {
-                // BD2 E2 shadow (verify only): the 2ca63ec8 find_if.
-                const auto old_found = std::ranges::find_if(
-                    checked.compiled_systemverilog_class_specializations,
-                    [&](const auto& specialization) {
-                        return specialization.declaration_identity == identity;
-                    });
-                if ((old_found
-                        != checked.compiled_systemverilog_class_specializations
-                               .end())
-                    != specialized_identities.contains(identity)) {
-                    semantic::detail::lookup_shadow_mismatch(
-                        "application_analysis.cpp:"
-                        "install_compiled_class_specializations: class "
-                        "specialized by declaration identity");
-                }
-            }
             if (specialized_identities.contains(identity)) {
                 continue;
             }
@@ -1642,25 +1626,6 @@ void install_compiled_class_specializations(
             const auto* const answer = positions.empty()
                 ? nullptr
                 : &hir.classes()[positions.front()];
-            if (semantic::detail::verify_lookup_shadow()) {
-                // BD2 E2 shadow (verify only): the 2ca63ec8
-                // class_has_default_specialization find_if over the classes.
-                const auto old_found = std::ranges::find_if(hir.classes(),
-                    [&](const semantic::sv::ClassDeclaration& candidate) {
-                        return semantic::sv::class_declaration_identity(
-                                   candidate)
-                            == identity;
-                    });
-                const auto* const old_answer = old_found == hir.classes().end()
-                    ? nullptr
-                    : &*old_found;
-                if (old_answer != answer) {
-                    semantic::detail::lookup_shadow_mismatch(
-                        "application_analysis.cpp:"
-                        "install_compiled_class_specializations: class_for "
-                        "enclosing identity");
-                }
-            }
             return answer;
         };
         for (const auto& variable : hir.declarations()) {
@@ -1675,33 +1640,35 @@ void install_compiled_class_specializations(
                 continue;
             }
             const auto& identity = variable.type->class_identity;
-            const semantic::sv::ClassDeclaration* named = nullptr;
-            for (const auto position :
-                compiled_classes_with_declaration_identity(checked, identity)) {
-                if (!hir.classes()[position].forward_declaration) {
-                    named = &hir.classes()[position];
-                    break;
-                }
-            }
-            if (semantic::detail::verify_lookup_shadow()) {
-                // BD2 E2 shadow (verify only): the 2ca63ec8 find_if.
-                const auto old_named = std::ranges::find_if(hir.classes(),
-                    [&](const semantic::sv::ClassDeclaration& candidate) {
-                        return !candidate.forward_declaration
-                            && semantic::sv::class_declaration_identity(
-                                   candidate)
-                            == identity;
+            const semantic::sv::ClassDeclaration* const named
+                = semantic::checked_find(
+                    "application_analysis.cpp:"
+                    "install_compiled_class_specializations: variable class "
+                    "by identity",
+                    [&]() -> const semantic::sv::ClassDeclaration* {
+                        for (const auto position :
+                            compiled_classes_with_declaration_identity(
+                                checked, identity)) {
+                            if (!hir.classes()[position].forward_declaration) {
+                                return &hir.classes()[position];
+                            }
+                        }
+                        return nullptr;
+                    },
+                    [&]() -> const semantic::sv::ClassDeclaration* {
+                        const auto old_named = std::ranges::find_if(
+                            hir.classes(),
+                            [&](const semantic::sv::ClassDeclaration&
+                                    candidate) {
+                                return !candidate.forward_declaration
+                                    && semantic::sv::
+                                        class_declaration_identity(candidate)
+                                    == identity;
+                            });
+                        return old_named == hir.classes().end()
+                            ? nullptr
+                            : &*old_named;
                     });
-                const auto* const old_answer = old_named == hir.classes().end()
-                    ? nullptr
-                    : &*old_named;
-                if (old_answer != named) {
-                    semantic::detail::lookup_shadow_mismatch(
-                        "application_analysis.cpp:"
-                        "install_compiled_class_specializations: variable "
-                        "class by identity");
-                }
-            }
             if (named == nullptr
                 || semantic::sv::class_has_default_specialization(
                     class_for_identity, *named)) {
@@ -2181,50 +2148,49 @@ void validate_bindings(
     bool found = false;
     if (target->language == "sv" || target->language == "verilog") {
       // BD2 E1 R2: units of this exact name, then the old predicate.
-      found = std::ranges::any_of(
-          compiled.systemverilog_units_named(target->unit),
-          [&](const std::uint32_t position) {
-            const auto& unit = compiled.systemverilog_hir.units()[position];
-            return unit.kind == semantic::sv::UnitKind::module
-                && !unit.external && unit.name == target->unit;
+      found = semantic::checked_find(
+          "application_analysis.cpp:validate_bindings: SystemVerilog binding "
+          "target unit",
+          [&] {
+            return std::ranges::any_of(
+                compiled.systemverilog_units_named(target->unit),
+                [&](const std::uint32_t position) {
+                  const auto& unit
+                      = compiled.systemverilog_hir.units()[position];
+                  return unit.kind == semantic::sv::UnitKind::module
+                      && !unit.external && unit.name == target->unit;
+                });
+          },
+          [&] {
+            return std::ranges::any_of(compiled.systemverilog_hir.units(),
+                [&](const semantic::sv::Unit& unit) {
+                  return unit.kind == semantic::sv::UnitKind::module
+                      && !unit.external && unit.name == target->unit;
+                });
           });
-      if (semantic::detail::verify_lookup_shadow()) {
-        // BD2 E2 shadow (verify only): the 2ca63ec8 any_of over every unit.
-        const bool old_found = std::ranges::any_of(
-            compiled.systemverilog_hir.units(),
-            [&](const semantic::sv::Unit& unit) {
-              return unit.kind == semantic::sv::UnitKind::module
-                  && !unit.external && unit.name == target->unit;
-            });
-        if (old_found != found) {
-          semantic::detail::lookup_shadow_mismatch(
-              "application_analysis.cpp:validate_bindings: SystemVerilog "
-              "binding target unit");
-        }
-      }
     } else if (target->language == "vhdl") {
-      found = std::ranges::any_of(
-          compiled.vhdl_units_with_primary_name_ignoring_case(target->unit),
-          [&](const std::uint32_t position) {
-            const auto& unit = compiled.vhdl_hir.units()[position];
-            return unit.kind == semantic::vhdl::UnitKind::architecture
-                && unit.primary_name == target->unit
-                && unit.extended_primary_name == target->unit_extended;
+      found = semantic::checked_find(
+          "application_analysis.cpp:validate_bindings: VHDL binding target "
+          "unit",
+          [&] {
+            return std::ranges::any_of(
+                compiled.vhdl_units_with_primary_name_ignoring_case(
+                    target->unit),
+                [&](const std::uint32_t position) {
+                  const auto& unit = compiled.vhdl_hir.units()[position];
+                  return unit.kind == semantic::vhdl::UnitKind::architecture
+                      && unit.primary_name == target->unit
+                      && unit.extended_primary_name == target->unit_extended;
+                });
+          },
+          [&] {
+            return std::ranges::any_of(compiled.vhdl_hir.units(),
+                [&](const semantic::vhdl::Unit& unit) {
+                  return unit.kind == semantic::vhdl::UnitKind::architecture
+                      && unit.primary_name == target->unit
+                      && unit.extended_primary_name == target->unit_extended;
+                });
           });
-      if (semantic::detail::verify_lookup_shadow()) {
-        // BD2 E2 shadow (verify only): the 2ca63ec8 any_of over every unit.
-        const bool old_found = std::ranges::any_of(
-            compiled.vhdl_hir.units(), [&](const semantic::vhdl::Unit& unit) {
-              return unit.kind == semantic::vhdl::UnitKind::architecture
-                  && unit.primary_name == target->unit
-                  && unit.extended_primary_name == target->unit_extended;
-            });
-        if (old_found != found) {
-          semantic::detail::lookup_shadow_mismatch(
-              "application_analysis.cpp:validate_bindings: VHDL binding "
-              "target unit");
-        }
-      }
     } else if (target->language == "systemc") {
       if (target->qualifier.empty()) {
         diagnostics.error(
@@ -2251,8 +2217,7 @@ void validate_bindings(
           "binding target unit '" + *binding.target + "' was not found");
     }
     if (binding.resolver
-        && *binding.resolver != "std_logic"
-        && *binding.resolver != "sv_wire") {
+        && !project::parse_binding_resolver(*binding.resolver)) {
       diagnostics.error(
           "FSIM-ELAB-BIND-0004",
           "binding resolver must be 'std_logic' or 'sv_wire'");

@@ -1,0 +1,8 @@
+#c top.s type=vhpisubtypedeclk str base=str
+#c   vhpiintrangek 6 to 8
+#c top.r type=vhpisubtypedeclk rs base=real
+#c   vhpifloatrangek 1.5 to 2.5
+#c top.d type=vhpisubtypedeclk delay_length base=time
+#c   vhpiphysrangek
+#c top.n type=vhpisubtypedeclk natural base=integer
+#c   vhpiintrangek 0 to 2147483647

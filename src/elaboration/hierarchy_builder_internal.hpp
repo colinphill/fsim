@@ -11,6 +11,7 @@
 #include "fsim/semantic/compiled_design_resolver.hpp"
 #include "elaboration_targets.hpp"
 #include "fsim/elaboration/elaborator.hpp"
+#include "fsim/project/configuration.hpp"
 #include "fsim/frontend/design_core.hpp"
 #include "fsim/frontend/source.hpp"
 #include "fsim/frontend/systemverilog_scalars.hpp"
@@ -91,6 +92,10 @@ enum class CompiledVhdlResolutionIssue : std::uint8_t {
 struct CompiledVhdlResolutionBinding {
     std::string designator;
     std::optional<ResolutionKind> kind;
+    // Set when the function is the native IEEE.STD_LOGIC_1164 RESOLVED
+    // (IEEE 1076-2019 16.7), whose table is the project bindings' std_logic
+    // resolver: the signal resolves natively, by no function body.
+    std::optional<project::BindingResolver> native;
     CompiledVhdlResolutionIssue issue {
         CompiledVhdlResolutionIssue::none
     };
@@ -767,10 +772,12 @@ private:
     struct SystemCPortAssociation {
         std::optional<std::string> formal;
         std::optional<std::string> actual_name;
+        // VHDL: the whole object the actual denotes, as analysis stored it.
+        std::optional<semantic::DeclarationId> actual_declaration;
         frontend::SourceSpan source;
     };
     // Connects a SystemC instance's ports and instantiates it; VHDL
-    // formals and actuals use VHDL name matching.
+    // formals use VHDL name matching, VHDL actuals their stored object.
     bool instantiate_systemc_ports(
         const SystemCInstanceDescription& description,
         std::span<const SystemCPortAssociation> associations,
@@ -810,9 +817,16 @@ private:
     process_compiled_vhdl_generated_occurrence(
         CompiledVhdlGeneratedOccurrenceContext context);
 
-    std::optional<SignalId> find_compiled_vhdl_signal(
+    // The signal bound to the whole VHDL object a name actual denotes: the
+    // declaration analysis stored for the name (IEEE 1076-2019 12.3), found
+    // by its identity in `signals`. A name of a part of an object (`r.f`)
+    // or of no signal has none. A name without a stored declaration is an
+    // analysis gap: recorded on the elab-binding trace channel, with no
+    // signal (never a lookup by spelling).
+    std::optional<SignalId> compiled_vhdl_name_signal(
         const SignalMap& signals,
-        std::string_view name) const;
+        const semantic::vhdl::Expression& name,
+        std::string_view site) const;
 
     // All maps, paths, and specialization data are borrowed and consumed
     // synchronously; declaration materialization retains no caller state.
@@ -863,9 +877,13 @@ private:
         const std::string& path,
         SignalMap& signals,
         ReadOnlySignalSet& read_only_signals,
-        ContainerMap& container_objects);
+        ContainerMap& container_objects,
+        std::optional<runtime::simir::VhdlShapedAttribute> bound
+        = std::nullopt);
     // An INTEGER-valued expression (an index bound) folded, or else run at
-    // elaboration in a scratch signal of `width` bits.
+    // elaboration in a scratch signal of `width` bits. With `bound`, that
+    // bound of the call `expression` whose result has the bounds of the
+    // value it returns (IEEE 1076-2008 4.2.1), run at elaboration.
     std::optional<std::int64_t> evaluate_compiled_vhdl_integer(
         const semantic::SpecializedHirUnit& specialization,
         semantic::ExpressionId expression,
@@ -874,7 +892,32 @@ private:
         SignalMap& signals,
         ReadOnlySignalSet& read_only_signals,
         ContainerMap& container_objects,
-        frontend::ValueDomain domain = frontend::ValueDomain::Integer);
+        frontend::ValueDomain domain = frontend::ValueDomain::Integer,
+        std::optional<runtime::simir::VhdlShapedAttribute> bound
+        = std::nullopt);
+    // The index range of the value a call of a function whose result
+    // subtype is an unconstrained one-dimensional array returns, the call
+    // run at elaboration (IEEE 1076-2008 4.2.1, 14.4.2.5); nullopt when it
+    // cannot be run then.
+    std::optional<semantic::vhdl::RangeConstraint>
+    evaluate_compiled_vhdl_result_range(
+        const semantic::SpecializedHirUnit& specialization,
+        semantic::ExpressionId call,
+        const std::string& path,
+        SignalMap& signals,
+        ReadOnlySignalSet& read_only_signals,
+        ContainerMap& container_objects);
+    // A subtype whose index bounds do not fold (a bound written from a call
+    // result, `1 to f(x)'length`) with those bounds run at elaboration
+    // (IEEE 1076-2008 14.4.2.1); nullopt when one cannot be run then.
+    std::optional<semantic::vhdl::SubtypeIndication>
+    evaluate_compiled_vhdl_residual_bounds(
+        const semantic::SpecializedHirUnit& specialization,
+        semantic::vhdl::SubtypeIndication subtype,
+        const std::string& path,
+        SignalMap& signals,
+        ReadOnlySignalSet& read_only_signals,
+        ContainerMap& container_objects);
     // A composite VHDL constant whose elements are not single logic values,
     // materialized as a read-only signal named `name` holding its static
     // value; nullopt when the constant keeps the folding paths.
@@ -1182,14 +1225,6 @@ private:
         CompiledVhdlDeferredOccurrences* deferred = nullptr,
         const CompiledVhdlDeferredOccurrences* only = nullptr);
 
-    bool validate_compiled_vhdl_generated_callables(
-        std::span<const semantic::DeclarationId> declarations,
-        const semantic::SpecializedHirUnit& specialization);
-
-    bool validate_compiled_vhdl_generated_declaration_visibility(
-        std::span<const semantic::DeclarationId> declarations,
-        const semantic::SpecializedHirUnit& specialization);
-
     // A scalar constant whose value folds only at elaboration (`i(n)'length`
     // of a port) is evaluated in `path` and bound into `specialization`.
     bool validate_compiled_vhdl_generated_constants(
@@ -1368,21 +1403,6 @@ private:
         const semantic::vhdl::Unit& architecture,
         const std::optional<semantic::SpecializedHirUnit>& specialized);
 
-    bool validate_compiled_vhdl_physical_type_units(
-        const semantic::vhdl::Unit* entity,
-        const semantic::vhdl::Unit& architecture,
-        const std::optional<semantic::SpecializedHirUnit>& specialized);
-
-    bool validate_compiled_vhdl_selected_package_names(
-        const semantic::vhdl::Unit* entity,
-        const semantic::vhdl::Unit& architecture,
-        const std::optional<semantic::SpecializedHirUnit>& specialized);
-
-    bool validate_compiled_vhdl_subtype_declarations(
-        const semantic::vhdl::Unit* entity,
-        const semantic::vhdl::Unit& architecture,
-        const std::optional<semantic::SpecializedHirUnit>& specialized);
-
     std::vector<const semantic::vhdl::Unit*>
     compiled_vhdl_package_template_candidates(
         const semantic::vhdl::Name& name,
@@ -1403,10 +1423,6 @@ private:
         const semantic::vhdl::Unit& entity,
         const semantic::vhdl::Unit& architecture,
         const semantic::SpecializedHirUnit& specialized);
-
-    bool validate_compiled_vhdl_package_callable_bodies(
-        const std::string& path,
-        const std::optional<semantic::SpecializedHirUnit>& specialized);
 
     std::optional<CompiledVhdlResolutionDiagnostic>
     register_compiled_vhdl_resolution(
@@ -2355,6 +2371,14 @@ private:
     struct CompiledBoundaryPort {
         std::string name;
         std::string type_name;
+        // A VHDL port of STD_LOGIC or STD_LOGIC_VECTOR, by native identity
+        // (PackedTypeMetadata::vhdl_std_logic_resolved).
+        bool vhdl_std_logic_resolved { };
+        // The STD.STANDARD type or subtype the port's type mark denotes
+        // (SignalInfo::vhdl_standard_mark).
+        support::StandardDeclaration vhdl_standard_mark {
+            support::StandardDeclaration::none
+        };
         std::size_t width { };
         frontend::ValueDomain domain { frontend::ValueDomain::Unknown };
         frontend::SystemVerilogScalarKind systemverilog_scalar {
@@ -2408,7 +2432,37 @@ private:
         const std::string& path,
         const frontend::SourceSpan& source);
 
-    const Binding* binding_for(const std::string& path);
+    // The language of the design unit an instance statement stands in: the
+    // language of the names of an instance path that unit declares.
+    enum class BindingPartLanguage : std::uint8_t {
+        vhdl,
+        systemverilog,
+        systemc,
+    };
+    // The project binding that names an elaborated instance path.
+    struct BindingLookup {
+        // The one binding that names the path, or nullptr.
+        const Binding* binding { };
+        // Two or more bindings name the path: FSIM-ELAB-BIND-010 is
+        // reported (once per path), and the instance is not elaborated.
+        bool duplicate { };
+    };
+    // The project binding of the elaborated instance path `path`, whose
+    // parts after the nearest instance path above are names declared in a
+    // design unit of `language` (the top unit's name included when there is
+    // no instance path above). A binding names the path when each of its
+    // parts names the path's part (support::binding_path_part_names): a
+    // VHDL basic identifier ignoring case, a VHDL extended identifier and a
+    // SystemVerilog or SystemC name exactly. The candidates are the bindings
+    // of the path's folded key (support::binding_path_key), the case
+    // variants of one path only.
+    BindingLookup binding_for(
+        const std::string& path, BindingPartLanguage language);
+    // Whether `binding`, of the folded key of the elaborated path `path`,
+    // names it: each part of the binding names the path's part as a name of
+    // the language recorded for it (binding_path_parts_).
+    [[nodiscard]] bool binding_names_path(
+        const Binding& binding, const std::string& path) const;
     std::optional<UnitResolutionCandidate> compiled_instance_target(
         std::string_view parent_library,
         std::string_view name,
@@ -2487,8 +2541,28 @@ private:
     // process evaluates.
     std::map<ProcessId, semantic::StatementId> coverage_concurrent_statements_;
     std::vector<Diagnostic>& diagnostics_;
-    std::unordered_map<std::string, const Binding*> bindings_;
-    std::unordered_set<std::string> used_bindings_;
+    // By folded instance path key (support::binding_path_key): the project
+    // bindings of the paths that differ at most in the case of a part, in
+    // the order given. A second binding of one exact path is reported when
+    // the builder is made (FSIM-ELAB-BIND-010) and left out.
+    std::unordered_map<std::string, std::vector<const Binding*>> bindings_;
+    // The bindings kept in bindings_, in the order given.
+    std::vector<const Binding*> binding_order_;
+    // The bindings that named an elaborated path.
+    std::unordered_set<const Binding*> used_bindings_;
+    // The elaborated paths two or more bindings name (FSIM-ELAB-BIND-010).
+    std::unordered_set<std::string> duplicate_bound_paths_;
+    // Each binding's folded key and its prefixes that end at a part.
+    std::unordered_set<std::string> binding_key_prefixes_;
+    // Per elaborated instance path whose folded key is in
+    // binding_key_prefixes_: the offset of its first part declared in the
+    // unit holding its instance statement (0, the top unit's name, when no
+    // recorded instance path is above it), and that unit's language.
+    struct BindingPathParts {
+        std::size_t start { };
+        BindingPartLanguage language { };
+    };
+    std::unordered_map<std::string, BindingPathParts> binding_path_parts_;
 
     const semantic::sv::Unit*
         active_compiled_systemverilog_configuration_ { };
@@ -2573,6 +2647,7 @@ private:
             } else {
                 keys_.push_back(std::nullopt);
             }
+            verify();
         }
         // Truncates only: the guard restores the size it saw.
         void resize(const std::size_t size)
@@ -2588,6 +2663,7 @@ private:
                 keys_.pop_back();
                 items_.pop_back();
             }
+            verify();
         }
         [[nodiscard]] std::size_t size() const noexcept
         {
@@ -2608,6 +2684,33 @@ private:
         }
 
     private:
+        // Verify mode, after each change: the spelling index equals one built
+        // again from the stack (gate BD2 K6, the one check of this index).
+        void verify() const
+        {
+            if (!semantic::lookup_verify_enabled()) {
+                return;
+            }
+            auto held = by_spelling_;
+            if (semantic::lookup_corrupt_requested("active-binds")) {
+                held[std::string_view { }].push_back(0U);
+            }
+            semantic::verify_index(
+                "ActiveBindStack::by_spelling_", held, [&] {
+                    std::unordered_map<std::string_view,
+                        std::vector<std::size_t>>
+                        fresh;
+                    for (std::size_t position { }; position < items_.size();
+                        ++position) {
+                        if (items_[position].directive != nullptr) {
+                            fresh[std::string_view {
+                                items_[position].directive->target.spelling }]
+                                .push_back(position);
+                        }
+                    }
+                    return fresh;
+                });
+        }
         std::vector<ActiveCompiledSystemVerilogBind> items_;
         std::vector<std::optional<std::string_view>> keys_;
         std::unordered_map<std::string_view, std::vector<std::size_t>>
@@ -2803,10 +2906,12 @@ private:
         vhdl_package_objects_;
     std::unordered_map<std::uint32_t, PackageObjectBindings>
         vhdl_package_object_bindings_;
-    // A signal's resolver: a resolution function designator (a bind
-    // resolver name or a VHDL function), or a VHDL record subtype's element
-    // resolutions (IEEE 1076-2008 6.3), which have no designator.
+    // A signal's resolver: a native resolution (a project binding's
+    // resolver, or IEEE.STD_LOGIC_1164 RESOLVED, IEEE 1076-2019 16.7), a
+    // VHDL resolution function designator, or a VHDL record subtype's
+    // element resolutions (IEEE 1076-2008 6.3), which have no designator.
     struct SignalResolver {
+        std::optional<project::BindingResolver> native;
         std::string designator;
         bool record_resolution { };
     };
@@ -2900,10 +3005,6 @@ private:
     // The units whose nettype functions are registered (BD2 E1 R2: a set).
     std::unordered_set<std::uint32_t>
         systemverilog_resolution_unit_registrations_;
-    // BD2 E2 (verify only): the old vector form, filled under
-    // FSIM_VERIFY_LOOKUP_INDEXES=1 to shadow the set.
-    std::vector<semantic::UnitId>
-        systemverilog_resolution_unit_registrations_verify_;
 
     struct ContainerBoundaryDriver {
         std::string path;
@@ -3055,28 +3156,6 @@ private:
                 && design_.container_object_info_[position].id == id
             ? &design_.container_object_info_[position]
             : nullptr;
-    }
-    // BD2 E2 (verify only): the 2ca63ec8 reverse find_if over the info
-    // table, compared with `found` (what container_object_info_for gave).
-    void verify_container_object_info(const ContainerObjectId id,
-        const ContainerObjectInfo* const found, const char* const site) const
-    {
-        if (!semantic::detail::verify_lookup_shadow()) {
-            return;
-        }
-        const auto old_found = std::ranges::find_if(
-            design_.container_object_info_.rbegin(),
-            design_.container_object_info_.rend(),
-            [&](const ContainerObjectInfo& candidate) {
-                return candidate.id == id;
-            });
-        const ContainerObjectInfo* const old_pointer
-            = old_found == design_.container_object_info_.rend()
-            ? nullptr
-            : &*old_found;
-        if (old_pointer != found) {
-            semantic::detail::lookup_shadow_mismatch(site);
-        }
     }
 };
 

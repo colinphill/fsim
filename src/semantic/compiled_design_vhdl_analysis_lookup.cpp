@@ -6,8 +6,14 @@
 #include "fsim/support/vhdl_identifier.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cstddef>
+#include <cstdint>
+#include <string>
+#include <string_view>
+#include <unordered_map>
 #include <utility>
+#include <vector>
 
 // Visibility over the declarative regions (IEEE 1076-2019 12.3, 12.4, 8.3).
 // Names are compared as interned symbols; a declaration's profile is compared
@@ -50,29 +56,56 @@ bool overloadable(const vhdl::Declaration& declaration) noexcept
     }
 }
 
-/// The parameter and result type profile of an overloadable declaration
-/// (12.3, 4.5.1), by root type identity. An enumeration literal behaves as a
-/// parameterless function returning its type (3.5.1).
-struct Profile {
-    bool function { };
-    std::vector<std::uint32_t> parameters;
-    std::uint32_t result { };
-
-    bool operator==(const Profile&) const = default;
-};
-
-std::optional<std::uint32_t> root_type_of(
+/// The base type of a subtype indication of a profile (4.5.1): the root of
+/// the model type its type mark targets; for a mark without a model type
+/// (a type or subtype of the compiler-served STD.STANDARD, e.g. INTEGER or
+/// NATURAL, which name analysis stores as Name::standard; 16.3) the base
+/// type the typing gives it (vhdl_base_type_of: NATURAL denotes INTEGER).
+/// None when it is not known yet.
+std::optional<vhdl::TypeIdentity> root_type_of(
     const CompiledDesign& design, const vhdl::SubtypeIndication& subtype)
 {
     const auto target = subtype.type_mark.target;
-    if (!target.valid()) {
-        return std::nullopt;
+    const auto root = target.valid() ? vhdl_root_type(design, target) : TypeId { };
+    std::optional<CompiledTypeView> record;
+    if (root.valid()) {
+        record = design.find_type(root);
     }
-    const auto root = vhdl_root_type(design, target);
-    if (!root.valid()) {
-        return std::nullopt;
+    // A subtype chain that ends at a STANDARD type (`subtype word is
+    // integer range ...`) has no model base type either.
+    if (!root.valid()
+        || (record && record->vhdl != nullptr
+            && (record->vhdl->form == vhdl::TypeForm::subtype
+                || record->vhdl->form == vhdl::TypeForm::alias))) {
+        const auto type = vhdl_base_type_of(design, subtype);
+        if (!type) {
+            return std::nullopt;
+        }
+        return type;
     }
-    return root.value();
+    vhdl::TypeIdentity type;
+    type.kind = vhdl::TypeIdentity::Kind::declared;
+    type.declared = root;
+    return type;
+}
+
+/// The parameter and result type profile of an overloadable declaration
+/// (12.3, 4.5.1), by root type identity (vhdl_profile_type). An
+/// enumeration literal behaves as a parameterless function returning its
+/// type (3.5.1).
+struct Profile {
+    bool function { };
+    std::vector<VhdlProfileType> parameters;
+    VhdlProfileType result;
+};
+
+/// 4.5.1: the same parameter and result type profile.
+bool same_profile(const Profile& left, const Profile& right) noexcept
+{
+    return left.function == right.function
+        && left.parameters.size() == right.parameters.size()
+        && std::ranges::equal(left.parameters, right.parameters, same_vhdl_profile_type)
+        && (!left.function || same_vhdl_profile_type(left.result, right.result));
 }
 
 /// nullopt when a type of the profile cannot be determined: the declaration
@@ -85,7 +118,7 @@ std::optional<Profile> profile_of(
         if (!declaration.subtype) {
             return std::nullopt;
         }
-        const auto type = root_type_of(design, *declaration.subtype);
+        const auto type = vhdl_profile_type(design, *declaration.subtype);
         if (!type) {
             return std::nullopt;
         }
@@ -96,14 +129,14 @@ std::optional<Profile> profile_of(
     if (declaration.alias_signature.has_value()) {
         const auto& signature = *declaration.alias_signature;
         for (const auto& parameter : signature.parameters) {
-            const auto type = root_type_of(design, parameter);
+            const auto type = vhdl_profile_type(design, parameter);
             if (!type) {
                 return std::nullopt;
             }
             profile.parameters.push_back(*type);
         }
         if (signature.result) {
-            const auto type = root_type_of(design, *signature.result);
+            const auto type = vhdl_profile_type(design, *signature.result);
             if (!type) {
                 return std::nullopt;
             }
@@ -122,7 +155,7 @@ std::optional<Profile> profile_of(
         if (!formal || formal->vhdl == nullptr || !formal->vhdl->subtype) {
             return std::nullopt;
         }
-        const auto type = root_type_of(design, *formal->vhdl->subtype);
+        const auto type = vhdl_profile_type(design, *formal->vhdl->subtype);
         if (!type) {
             return std::nullopt;
         }
@@ -132,7 +165,7 @@ std::optional<Profile> profile_of(
         if (!callable.return_type) {
             return std::nullopt;
         }
-        const auto type = root_type_of(design, *callable.return_type);
+        const auto type = vhdl_profile_type(design, *callable.return_type);
         if (!type) {
             return std::nullopt;
         }
@@ -152,12 +185,13 @@ bool homographs(const CompiledDesign& design, const vhdl::Declaration& a,
     }
     const auto left = profile_of(design, a);
     const auto right = profile_of(design, b);
-    return left && right && *left == *right;
+    return left && right && same_profile(*left, *right);
 }
 
 /// The same entity: a declaration and its completion (a subprogram
 /// specification and its body, a deferred constant and its full
-/// declaration, an incomplete type and its full declaration).
+/// declaration, an incomplete type and its full declaration, a package
+/// declared as a declarative item and its body).
 bool same_entity(const vhdl::Declaration& a, const vhdl::Declaration& b) noexcept
 {
     return a.id == b.id || (a.completion && *a.completion == b.id)
@@ -889,7 +923,11 @@ Denotation classify(const Regions& regions,
         }
         const auto& declaration = *view->vhdl;
         const vhdl::Declaration* completion = nullptr;
-        if (declaration.completion) {
+        // A package declaration's completion is its package body (4.8): a
+        // package prefix denotes the declaration's region (12.1 d), as does
+        // the template a generic-mapped copy is made of (4.9).
+        if (declaration.completion
+            && declaration.form != vhdl::DeclarationForm::package_declaration) {
             const auto later = design.find_declaration(*declaration.completion);
             completion = later ? later->vhdl : nullptr;
         }
@@ -935,6 +973,14 @@ Denotation of_unit(const UnitId unit)
 }
 
 } // namespace
+
+bool same_overload_profile(const CompiledDesign& design, const vhdl::Declaration& a,
+    const vhdl::Declaration& b)
+{
+    const auto left = profile_of(design, a);
+    const auto right = profile_of(design, b);
+    return left && right && same_profile(*left, *right);
+}
 
 Lookup::Lookup(const Regions& regions)
     : regions_ { regions }
@@ -1004,17 +1050,32 @@ Resolution Lookup::member(const Denotation& prefix,
         if (region == nullptr) {
             return resolution;
         }
-        const auto gathered = gather(regions_.design(), *region, designator,
-            [](const vhdl::Declaration&) { return true; });
-        for (const auto* declaration : gathered.declarations) {
-            resolution.candidates.push_back(declaration->id);
-        }
-        if (!gathered.non_overloadable) {
-            for (const auto* type : implicit_in(regions_.design(), *region,
-                     designator, [](const vhdl::Declaration&) { return true; })) {
-                resolution.implicit.push_back(type->id);
+        // 1076-2008/2019 8.3, 12.3: within an architecture body, the
+        // declarations of the corresponding entity declaration and of the
+        // architecture body itself are visible by selection after a prefix
+        // that denotes the entity declaration (both regions are one
+        // extended region, 12.1, so they declare no homographs of each
+        // other).
+        const auto* const architecture = prefix.kind == Denotation::Kind::region && scope
+            ? corresponding_architecture(*scope, from)
+            : nullptr;
+        for (const auto* const searched : { region, architecture }) {
+            if (searched == nullptr) {
+                continue;
             }
-            resolution.undeclared = region->undeclared.contains(designator.index());
+            const auto gathered = gather(regions_.design(), *searched, designator,
+                [](const vhdl::Declaration&) { return true; });
+            for (const auto* declaration : gathered.declarations) {
+                resolution.candidates.push_back(declaration->id);
+            }
+            if (!gathered.non_overloadable) {
+                for (const auto* type : implicit_in(regions_.design(), *searched,
+                         designator, [](const vhdl::Declaration&) { return true; })) {
+                    resolution.implicit.push_back(type->id);
+                }
+                resolution.undeclared = resolution.undeclared
+                    || searched->undeclared.contains(designator.index());
+            }
         }
         resolution.status = resolution.candidates.empty()
                 && resolution.implicit.empty() && !resolution.undeclared
@@ -1075,6 +1136,11 @@ Denotation Lookup::denote(const support::SymbolId designator,
             if (view && view->vhdl != nullptr && view->vhdl->package
                 && !view->vhdl->nested_scope) {
                 return template_of(*view->vhdl);
+            }
+            if (view && view->vhdl != nullptr) {
+                if (auto through = aliased(*view->vhdl, scope)) {
+                    return *through;
+                }
             }
         }
         return classify(regions_, resolution.candidates, scope);
@@ -1155,6 +1221,11 @@ Denotation Lookup::denote(const Resolution& resolution) const
         if (view && view->vhdl != nullptr && view->vhdl->package
             && !view->vhdl->nested_scope) {
             return template_of(*view->vhdl);
+        }
+        if (view && view->vhdl != nullptr) {
+            if (auto through = aliased(*view->vhdl, std::nullopt)) {
+                return *through;
+            }
         }
     }
     if (!resolution.candidates.empty()) {
@@ -1265,6 +1336,123 @@ std::optional<Lookup::TemplateRegion> Lookup::template_region(
     return TemplateRegion { owner, *denotation.scope, denotation.declaration };
 }
 
+const Region* Lookup::corresponding_architecture(const ScopeId entity, const ScopeId from) const
+{
+    // The prefix denotes the entity declaration: its unit's scope.
+    const auto* const entity_region = regions_.find(entity);
+    const auto* const entity_unit = regions_.unit_of(entity);
+    if (entity_region == nullptr || entity_unit == nullptr
+        || entity_unit->kind != vhdl::UnitKind::entity
+        || regions_.unit_scope(entity_region->unit) != entity) {
+        return nullptr;
+    }
+    // The architecture body the name is written in: the region of `from`'s
+    // chain the entity's region immediately encloses (an architecture
+    // body's region extends its entity's, 12.1).
+    ScopeId current = from;
+    for (std::size_t steps = 0; steps < max_region_depth; ++steps) {
+        const auto* const region = regions_.find(current);
+        if (region == nullptr || !region->enclosing) {
+            return nullptr;
+        }
+        if (*region->enclosing == entity) {
+            const auto* const unit = regions_.unit_of(current);
+            if (unit == nullptr || unit->kind != vhdl::UnitKind::architecture
+                || unit->scope != current) {
+                return nullptr;
+            }
+            const auto standard = project::parse_vhdl_standard(unit->standard);
+            return standard && *standard >= project::VhdlStandard::vhdl_2008 ? region : nullptr;
+        }
+        current = *region->enclosing;
+    }
+    return nullptr;
+}
+
+std::optional<Denotation> Lookup::aliased(
+    const vhdl::Declaration& alias, const std::optional<ScopeId> from) const
+{
+    // IEEE 1076-2019 6.6.1: an alias declares an alternate name for its
+    // named entity; 6.6.2 (nonobject aliases): of a library unit, a
+    // package, a package instance, ... 8.3: the alias's simple name as a
+    // prefix denotes what the aliased name denotes (`alias k is work.p;`:
+    // `k.c` is an expanded name of P's declaration C).
+    const auto* current = &alias;
+    for (std::size_t hop { }; hop < max_region_depth; ++hop) {
+        if (current->form != vhdl::DeclarationForm::alias) {
+            if (hop == 0U) {
+                return std::nullopt;
+            }
+            if (current->package && !current->nested_scope) {
+                return template_of(*current);
+            }
+            // An object (or type, subprogram, ...) is selected from by type
+            // through the alias itself (classify of the alias).
+            auto denoted = classify(regions_, { current->id }, from);
+            if (denoted.kind == Denotation::Kind::object) {
+                return std::nullopt;
+            }
+            return denoted;
+        }
+        if (current->alias_signature || !current->alias_target) {
+            return std::nullopt;
+        }
+        const auto& target = *current->alias_target;
+        switch (target.entity) {
+        case vhdl::NameEntity::library: {
+            // `alias l is work;`: the library analysis stored (WORK as the
+            // working library where the alias is declared); its primary
+            // units are the members (8.3).
+            Denotation result;
+            result.kind = Denotation::Kind::library;
+            result.library = target.entity_library;
+            return result;
+        }
+        case vhdl::NameEntity::library_unit: {
+            const auto* const unit = regions_.unit_of(current->scope);
+            const auto units
+                = regions_.primary_units(target.entity_library, target.entity_unit, unit);
+            if (units.size() == 1U) {
+                return of_unit(units.front());
+            }
+            if (units.empty()
+                && regions_.available_primary(target.entity_library, target.entity_unit)) {
+                // A unit without HIR: it declares nothing visible here.
+                return of_unit(UnitId { });
+            }
+            return std::nullopt;
+        }
+        case vhdl::NameEntity::standard_package: {
+            Denotation result;
+            result.kind = Denotation::Kind::standard_package;
+            result.library = support::vhdl_symbol("std");
+            return result;
+        }
+        case vhdl::NameEntity::served:
+            if (target.served_member == support::VhdlReflectionMember::none
+                && target.entity_unit.valid()) {
+                Denotation result;
+                result.kind = Denotation::Kind::served_package;
+                result.library = support::vhdl_symbol("std");
+                result.served = target.entity_unit;
+                return result;
+            }
+            return std::nullopt;
+        default:
+            break;
+        }
+        if (!target.analyzed || !target.selected || target.selected_parts != 0U) {
+            return std::nullopt;
+        }
+        const auto view = regions_.design().find_declaration(*target.selected);
+        if (!view || view->vhdl == nullptr || view->vhdl == current) {
+            return std::nullopt;
+        }
+        current = view->vhdl;
+    }
+    return std::nullopt;
+}
+
 Denotation Lookup::template_of(const vhdl::Declaration& declaration) const
 {
     // An interface package's members are those of the instance of its
@@ -1328,3 +1516,461 @@ Denotation selected_prefix(const Regions& regions, const UseClause& clause)
 } // namespace
 
 } // namespace fsim::semantic::vhdl_names
+
+namespace fsim::semantic {
+
+std::optional<VhdlProfileType> vhdl_profile_type(
+    const CompiledDesign& design, const vhdl::SubtypeIndication& subtype)
+{
+    // An unspecified type indication (2019 5.8, 6.5.2) has the same base
+    // type as any type for the profile (4.5.1).
+    if (subtype.unspecified_class != vhdl::UnspecifiedTypeClass::none) {
+        return VhdlProfileType { { }, true };
+    }
+    const auto type = vhdl_names::root_type_of(design, subtype);
+    if (!type) {
+        return std::nullopt;
+    }
+    return VhdlProfileType { *type, false };
+}
+
+bool same_vhdl_profile_type(const VhdlProfileType& left, const VhdlProfileType& right) noexcept
+{
+    return left.unspecified || right.unspecified || left.type == right.type;
+}
+
+namespace {
+
+    /// The '\x1f'-separated lexical elements a declaration stores.
+    [[nodiscard]] std::vector<std::string_view> lexical_elements(const std::string_view text)
+    {
+        std::vector<std::string_view> result;
+        std::size_t begin { };
+        while (!text.empty()) {
+            const auto end = text.find('\x1f', begin);
+            result.push_back(text.substr(begin, end == std::string_view::npos ? end : end - begin));
+            if (end == std::string_view::npos) {
+                break;
+            }
+            begin = end + 1U;
+        }
+        return result;
+    }
+
+    [[nodiscard]] bool identifier_element(const std::string_view element) noexcept
+    {
+        return !element.empty()
+            && (std::isalpha(static_cast<unsigned char>(element.front())) != 0
+                || element.front() == '\\');
+    }
+
+    [[nodiscard]] bool numeric_element(const std::string_view element) noexcept
+    {
+        return !element.empty() && std::isdigit(static_cast<unsigned char>(element.front())) != 0;
+    }
+
+    /// An abstract literal (15.5) as digits of its base and the power of the
+    /// base they are scaled by: value = digits * base^scale.
+    struct AbstractLiteral {
+        std::vector<std::uint8_t> digits;
+        std::uint32_t base { 10U };
+        std::int64_t scale { };
+        bool real { };
+    };
+
+    [[nodiscard]] std::optional<AbstractLiteral> abstract_literal(const std::string_view written)
+    {
+        std::string text;
+        for (const auto character : written) {
+            if (character != '_') {
+                text.push_back(character);
+            }
+        }
+        AbstractLiteral result;
+        std::string_view mantissa { text };
+        std::string_view exponent;
+        if (const auto sharp = text.find('#'); sharp != std::string::npos) {
+            const auto close = text.find('#', sharp + 1U);
+            if (sharp == 0U || sharp > 2U || close == std::string::npos) {
+                return std::nullopt;
+            }
+            result.base = static_cast<std::uint32_t>(std::stoul(text.substr(0U, sharp)));
+            mantissa = std::string_view { text }.substr(sharp + 1U, close - sharp - 1U);
+            const auto rest = std::string_view { text }.substr(close + 1U);
+            if (!rest.empty()) {
+                if (rest.front() != 'e' && rest.front() != 'E') {
+                    return std::nullopt;
+                }
+                exponent = rest.substr(1U);
+            }
+        } else if (const auto mark = text.find_first_of("eE"); mark != std::string::npos) {
+            mantissa = std::string_view { text }.substr(0U, mark);
+            exponent = std::string_view { text }.substr(mark + 1U);
+        }
+        if (result.base < 2U || result.base > 16U) {
+            return std::nullopt;
+        }
+        std::int64_t power { };
+        bool negative { };
+        if (!exponent.empty() && (exponent.front() == '+' || exponent.front() == '-')) {
+            negative = exponent.front() == '-';
+            exponent.remove_prefix(1U);
+        }
+        if (exponent.size() > 6U) {
+            return std::nullopt;
+        }
+        for (const auto character : exponent) {
+            if (std::isdigit(static_cast<unsigned char>(character)) == 0) {
+                return std::nullopt;
+            }
+            power = power * 10 + (character - '0');
+        }
+        std::int64_t fraction { };
+        for (const auto character : mantissa) {
+            if (character == '.') {
+                if (result.real) {
+                    return std::nullopt;
+                }
+                result.real = true;
+                continue;
+            }
+            const auto lower = static_cast<char>(std::tolower(static_cast<unsigned char>(character)));
+            const auto digit = std::isdigit(static_cast<unsigned char>(lower)) != 0
+                ? lower - '0'
+                : (lower >= 'a' && lower <= 'f' ? lower - 'a' + 10 : 99);
+            if (static_cast<std::uint32_t>(digit) >= result.base) {
+                return std::nullopt;
+            }
+            result.digits.push_back(static_cast<std::uint8_t>(digit));
+            fraction += result.real ? 1 : 0;
+        }
+        result.scale = (negative ? -power : power) - fraction;
+        return result;
+    }
+
+    /// digits * base^up * other^other_up, as base-2^32 limbs without
+    /// leading zeros.
+    [[nodiscard]] std::vector<std::uint32_t> scaled_value(const AbstractLiteral& literal,
+        const std::int64_t up, const std::uint32_t other, const std::int64_t other_up)
+    {
+        std::vector<std::uint32_t> limbs;
+        const auto multiply_add = [&](const std::uint32_t factor, const std::uint32_t addend) {
+            std::uint64_t carry { addend };
+            for (auto& limb : limbs) {
+                const auto product = std::uint64_t { limb } * factor + carry;
+                limb = static_cast<std::uint32_t>(product);
+                carry = product >> 32U;
+            }
+            if (carry != 0U) {
+                limbs.push_back(static_cast<std::uint32_t>(carry));
+            }
+        };
+        for (const auto digit : literal.digits) {
+            multiply_add(literal.base, digit);
+        }
+        for (std::int64_t step { }; step < up; ++step) {
+            multiply_add(literal.base, 0U);
+        }
+        for (std::int64_t step { }; step < other_up; ++step) {
+            multiply_add(other, 0U);
+        }
+        while (!limbs.empty() && limbs.back() == 0U) {
+            limbs.pop_back();
+        }
+        return limbs;
+    }
+
+    /// 4.10: a numeric literal may be replaced by one of the same value
+    /// (an integer literal by an integer literal, a real by a real).
+    [[nodiscard]] bool same_numeric_value(const std::string_view left, const std::string_view right)
+    {
+        const auto a = abstract_literal(left);
+        const auto b = abstract_literal(right);
+        if (!a || !b || a->real != b->real) {
+            return false;
+        }
+        constexpr std::int64_t limit { 4096 };
+        if (a->scale > limit || a->scale < -limit || b->scale > limit || b->scale < -limit) {
+            return false;
+        }
+        // a * A^sa == b * B^sb, with every power moved to be non-negative.
+        return scaled_value(*a, std::max<std::int64_t>(a->scale, 0), b->base,
+                   std::max<std::int64_t>(-b->scale, 0))
+            == scaled_value(*b, std::max<std::int64_t>(b->scale, 0), a->base,
+                std::max<std::int64_t>(-a->scale, 0));
+    }
+
+    /// The number of elements `p1 . ... pn .` at `at` that precede `name`
+    /// when the elements there are an expanded name `p1 . ... pn . name`
+    /// (4.10: a simple name replaced by an expanded name whose suffix it is);
+    /// 0 when they are not.
+    [[nodiscard]] std::size_t expanded_prefix(const std::vector<std::string_view>& elements,
+        const std::size_t at, const std::string_view name) noexcept
+    {
+        for (auto index = at; index + 2U < elements.size()
+             && identifier_element(elements[index]) && elements[index + 1U] == ".";) {
+            index += 2U;
+            if (elements[index] == name) {
+                return index - at;
+            }
+        }
+        return 0U;
+    }
+
+    /// 4.10: the same sequence of lexical elements apart from the two
+    /// allowed variations (the meaning of the names is checked apart).
+    [[nodiscard]] bool same_lexical_elements(const std::string_view left, const std::string_view right)
+    {
+        const auto a = lexical_elements(left);
+        const auto b = lexical_elements(right);
+        std::size_t i { };
+        std::size_t j { };
+        while (i < a.size() && j < b.size()) {
+            if (a[i] == b[j]
+                || (numeric_element(a[i]) && numeric_element(b[j]) && same_numeric_value(a[i], b[j]))) {
+                ++i;
+                ++j;
+                continue;
+            }
+            if (!identifier_element(a[i]) || !identifier_element(b[j])) {
+                return false;
+            }
+            if (const auto skip = expanded_prefix(b, j, a[i]); skip != 0U) {
+                j += skip;
+            } else if (const auto skip_left = expanded_prefix(a, i, b[j]); skip_left != 0U) {
+                i += skip_left;
+            } else {
+                return false;
+            }
+        }
+        return i == a.size() && j == b.size();
+    }
+
+    /// 4.10: corresponding names of two specifications given the same
+    /// meaning by the visibility rules, read from the stored analysis
+    /// results; a formal or generic of one specification corresponds to the
+    /// one at the same position of the other.
+    class SameMeaning {
+    public:
+        explicit SameMeaning(const CompiledDesign& design) noexcept
+            : design_ { design }
+        {
+        }
+
+        void correspond(const DeclarationId left, const DeclarationId right)
+        {
+            corresponding_[left.value()] = right.value();
+        }
+
+        [[nodiscard]] bool declaration(const std::optional<DeclarationId> left,
+            const std::optional<DeclarationId> right) const
+        {
+            if (!left || !right) {
+                return left.has_value() == right.has_value();
+            }
+            const auto found = corresponding_.find(left->value());
+            return found != corresponding_.end() ? found->second == right->value() : *left == *right;
+        }
+
+        [[nodiscard]] bool name(const vhdl::Name& left, const vhdl::Name& right) const
+        {
+            return declaration(left.selected, right.selected) && left.standard == right.standard
+                && left.predefined_operation == right.predefined_operation
+                && left.served_member == right.served_member;
+        }
+
+        [[nodiscard]] bool expression(const std::optional<ExpressionId> left,
+            const std::optional<ExpressionId> right) const
+        {
+            if (!left || !right) {
+                return left.has_value() == right.has_value();
+            }
+            std::vector<std::pair<ExpressionId, ExpressionId>> pending { { *left, *right } };
+            while (!pending.empty()) {
+                const auto [l, r] = pending.back();
+                pending.pop_back();
+                const auto* const a = design_.vhdl_hir.find_expression(l);
+                const auto* const b = design_.vhdl_hir.find_expression(r);
+                if (a == nullptr || b == nullptr) {
+                    if (a != b) {
+                        return false;
+                    }
+                    continue;
+                }
+                if (a->kind != b->kind || a->operands.size() != b->operands.size()
+                    || a->associations.size() != b->associations.size()
+                    || !declaration(a->resolved_declaration, b->resolved_declaration)
+                    || a->resolved_standard != b->resolved_standard
+                    || a->predefined_operation != b->predefined_operation
+                    || a->referenced_name.has_value() != b->referenced_name.has_value()
+                    || (a->referenced_name && !name(*a->referenced_name, *b->referenced_name))) {
+                    return false;
+                }
+                for (std::size_t index { }; index < a->operands.size(); ++index) {
+                    pending.emplace_back(a->operands[index], b->operands[index]);
+                }
+                for (std::size_t index { }; index < a->associations.size(); ++index) {
+                    const auto& x = a->associations[index];
+                    const auto& y = b->associations[index];
+                    if (x.choices.size() != y.choices.size()) {
+                        return false;
+                    }
+                    pending.emplace_back(x.value, y.value);
+                    for (std::size_t choice { }; choice < x.choices.size(); ++choice) {
+                        pending.emplace_back(x.choices[choice], y.choices[choice]);
+                    }
+                }
+            }
+            return true;
+        }
+
+        [[nodiscard]] bool ranges(const std::vector<vhdl::RangeConstraint>& left,
+            const std::vector<vhdl::RangeConstraint>& right) const
+        {
+            if (left.size() != right.size()) {
+                return false;
+            }
+            for (std::size_t index { }; index < left.size(); ++index) {
+                if (!expression(left[index].left_expression, right[index].left_expression)
+                    || !expression(left[index].right_expression, right[index].right_expression)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        [[nodiscard]] bool subtype(const vhdl::SubtypeIndication& left,
+            const vhdl::SubtypeIndication& right) const
+        {
+            if (left.written_type_mark.has_value() != right.written_type_mark.has_value()
+                || (left.written_type_mark && !name(*left.written_type_mark, *right.written_type_mark))
+                || !name(left.resolution_function, right.resolution_function)
+                || !expression(left.predefined_attribute_dimension, right.predefined_attribute_dimension)
+                || !ranges(left.constraints, right.constraints)
+                || left.element_constraints.size() != right.element_constraints.size()) {
+                return false;
+            }
+            for (std::size_t index { }; index < left.element_constraints.size(); ++index) {
+                if (!ranges(left.element_constraints[index].constraints,
+                        right.element_constraints[index].constraints)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        /// A formal, generic or object declaration of the two specifications.
+        [[nodiscard]] bool object(const vhdl::Declaration& left, const vhdl::Declaration& right)
+        {
+            if (left.form != right.form || left.subtype.has_value() != right.subtype.has_value()
+                || (left.subtype && !subtype(*left.subtype, *right.subtype))
+                || !expression(left.initializer, right.initializer)
+                || left.callable.has_value() != right.callable.has_value()) {
+                return false;
+            }
+            return !left.callable || callable(left, right);
+        }
+
+        [[nodiscard]] bool callable(const vhdl::Declaration& left, const vhdl::Declaration& right)
+        {
+            const auto& a = *left.callable;
+            const auto& b = *right.callable;
+            if (a.function != b.function || a.pure != b.pure || a.formals.size() != b.formals.size()
+                || a.return_type.has_value() != b.return_type.has_value()
+                || a.default_box != b.default_box
+                || a.default_callable.has_value() != b.default_callable.has_value()
+                || (a.default_callable && !name(*a.default_callable, *b.default_callable))) {
+                return false;
+            }
+            for (std::size_t index { }; index < a.formals.size(); ++index) {
+                correspond(a.formals[index], b.formals[index]);
+            }
+            for (std::size_t index { }; index < a.formals.size(); ++index) {
+                const auto* const x = design_.vhdl_hir.find_declaration(a.formals[index]);
+                const auto* const y = design_.vhdl_hir.find_declaration(b.formals[index]);
+                if (x == nullptr || y == nullptr || !object(*x, *y)) {
+                    return false;
+                }
+            }
+            return !a.return_type || subtype(*a.return_type, *b.return_type);
+        }
+
+    private:
+        const CompiledDesign& design_;
+        std::unordered_map<std::uint32_t, std::uint32_t> corresponding_;
+    };
+
+    /// Both stored element sequences conform (4.10); a declaration whose
+    /// elements are unknown conforms lexically only to another such.
+    [[nodiscard]] bool same_stored_elements(const std::string_view left, const std::string_view right)
+    {
+        if (left.empty() || right.empty()) {
+            return left.empty() == right.empty();
+        }
+        return same_lexical_elements(left, right);
+    }
+
+} // namespace
+
+bool vhdl_specifications_conform(const CompiledDesign& design,
+    const vhdl::Declaration& left, const vhdl::Declaration& right)
+{
+    using Form = vhdl::DeclarationForm;
+    SameMeaning meaning { design };
+    if (left.form == Form::generic_function_template || left.form == Form::generic_procedure_template) {
+        if (right.form != left.form) {
+            return false;
+        }
+        // A generic subprogram: its generic clause, then its subprogram
+        // (4.2.1); the generic clause's elements lead the subprogram's.
+        const auto parts = [&](const vhdl::Declaration& declaration) {
+            std::vector<const vhdl::Declaration*> generics;
+            const vhdl::Declaration* subprogram = nullptr;
+            for (const auto child : declaration.children) {
+                const auto* const record = design.vhdl_hir.find_declaration(child);
+                if (record == nullptr) {
+                    continue;
+                }
+                if (vhdl::is_generic_formal(record->form)) {
+                    generics.push_back(record);
+                } else if (record->form == Form::function || record->form == Form::procedure) {
+                    subprogram = record;
+                }
+            }
+            return std::pair { std::move(generics), subprogram };
+        };
+        const auto [left_generics, left_subprogram] = parts(left);
+        const auto [right_generics, right_subprogram] = parts(right);
+        if (left_subprogram == nullptr || right_subprogram == nullptr
+            || left_generics.size() != right_generics.size()
+            || !left_subprogram->callable || !right_subprogram->callable
+            || !same_stored_elements(left_subprogram->callable->specification_lexemes,
+                right_subprogram->callable->specification_lexemes)) {
+            return false;
+        }
+        for (std::size_t index { }; index < left_generics.size(); ++index) {
+            meaning.correspond(left_generics[index]->id, right_generics[index]->id);
+        }
+        for (std::size_t index { }; index < left_generics.size(); ++index) {
+            if (!meaning.object(*left_generics[index], *right_generics[index])) {
+                return false;
+            }
+        }
+        return meaning.callable(*left_subprogram, *right_subprogram);
+    }
+    if (left.callable && right.callable) {
+        return same_stored_elements(left.callable->specification_lexemes,
+                   right.callable->specification_lexemes)
+            && meaning.callable(left, right);
+    }
+    if (left.form == Form::constant && right.form == Form::constant && left.subtype && right.subtype) {
+        return same_stored_elements(left.subtype_lexemes ? std::string_view { *left.subtype_lexemes }
+                                                         : std::string_view { },
+                   right.subtype_lexemes ? std::string_view { *right.subtype_lexemes }
+                                         : std::string_view { })
+            && meaning.subtype(*left.subtype, *right.subtype);
+    }
+    return false;
+}
+
+} // namespace fsim::semantic

@@ -33,7 +33,7 @@ module sv_typedef_alias;
     hue_t hue;
     color_t color;
     level2_t level;
-    mailbox box = new;
+    static mailbox box = new;
     int got;
 
     base.a = 5;

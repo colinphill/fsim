@@ -21,8 +21,15 @@ a form that can be pasted over CEILINGS; `--sites` lists every hit.
 
 Counted: whole-literal type/package/function names, qualified literals
 ("ieee.std_logic_1164.std_logic", "std.env.directory", ...), generic words in a
-comparison, the stub-visibility queries and the STD.ENV spelling APIs, and
-package predicates naming a native package.  NOT counted (see NOT_COUNTED,
+comparison, the stub-visibility queries and the STD.ENV spelling APIs,
+package predicates naming a native package, and (F-K-V71) a STD.STANDARD
+type name compared with an object's spelled type (`type_name == "integer"`,
+`nominal_type == "time"`, `is_builtin_nominal(x, "time")`) or with a string
+lowercased just before (`lowercase_ascii(name); ... name == "bit"`).  A
+site the lead reviewed is listed in EXEMPT_SITES with its reason class
+(a) LRM-lexical token, (b) a foreign name API (VHPI/VPI name queries), or
+(c) output text only (an explicit exemption: --sites prints it, a stale
+entry fails the check).  NOT counted (see NOT_COUNTED,
 printed by --uncounted): a native spelling held in a named constant is counted
 once at its definition, not at each use; spellings assembled at run time or
 read from tables keyed elsewhere; and code outside SCAN_DIRS (the frontend's
@@ -30,6 +37,7 @@ pre-resolution domain hints).  A zero count therefore means no counted
 pattern is left, not that no name matching is left.
 
 Usage: check_vhdl_native_spellings.py [--root DIR] [--update] [--sites] [--uncounted]
+                                      [--standard-census] [--self-test]
 """
 
 from __future__ import annotations
@@ -98,6 +106,17 @@ GENERIC_NAMES = (
     "output", "stop", "finish", "log", "round", "trunc", "sign",
 )
 
+# STD.STANDARD type and subtype names (IEEE 1076-2019 16.3). Too common to
+# count as bare literals (messages, SystemVerilog keywords); counted in the
+# F-K-V71 forms below, where a decision compares a spelled type with them.
+STANDARD_TYPE_NAMES = (
+    "bit", "boolean", "character", "severity_level", "integer", "natural",
+    "positive", "real", "time", "delay_length", "string", "bit_vector",
+    "boolean_vector", "integer_vector", "real_vector", "time_vector",
+    "file_open_kind", "file_open_status", "file_open_state",
+    "file_origin_kind", "range_direction",
+)
+
 CALL_NAMES = (
     "vhdl_builtin_package_member_imported",
     "vhdl_denotes_provided_package_member",
@@ -124,29 +143,31 @@ RE_QUALIFIED = re.compile(
 # is read with it (update when a site is found or retired).
 NOT_COUNTED = (
     "Named constants: a native spelling bound to a constant counts once at"
-    " its definition (hierarchy_packages.cpp native_logic_resolver_designator,"
-    " the bind-config resolver keyword).",
+    " its definition. The fsim::bind resolver keywords std_logic/sv_wire are"
+    " parsed once into project::BindingResolver (src/project, not scanned).",
+    "STD.STANDARD is the library unit STANDARD of library STD"
+    " (CompiledDesign::vhdl_scope_in_standard_package, 13.1, 16.3).",
     "Frontend (src/frontend, not scanned): pre-resolution Logic9 domain hints"
     " for std_logic*/signed/unsigned/fixed/float marks; the simulator-API"
     " table behind vhdl_simulator_api.",
     "STD.STANDARD implicit operations without declarations (2008 RISING_EDGE/"
-    "FALLING_EDGE of BIT/BOOLEAN, file READ/WRITE/FLUSH) are identified by"
-    " spelling until implicit-operation identities (gate BD build D4); they"
-    " count when written as literals.",
+    "FALLING_EDGE of BIT/BOOLEAN) are decided by the STANDARD row analysis"
+    " and typing store (Expression::resolved_standard; a generic-map actual"
+    " by store_subprogram_actual, gate BD2 E8 round 3); they count when"
+    " written as literals. The file READ/WRITE/FLUSH of 5.5.2 are decided by"
+    " the stored predefined operation (gate BD2 E8).",
 )
 # Counted sites that identify nothing (gate BD D7 round 2): they stay in the
 # ceilings, so a count is read with them.
-#   lowerer_hir_vhdl_special.cpp "std.textio.line" / "std.env.call_path_element":
-#     kernel container nominal names (generated output);
-#   lowerer_hir_vhdl_special.cpp "to_integer": STD.REFLECTION mirror methods
-#     (VALUE_MIRROR.to_integer, 2019 16.7), not NUMERIC_STD;
 #   lowerer_hir_callable.cpp `method.name == "write"`: SystemVerilog UVM
-#     analysis-port method;
-#   compiled_design_specialization.cpp "ieee.std_logic_1164.std_*logic_vector"
-#     and "signed"/"unsigned": profile/hash identity text of a type already
-#     identified;
-#   vhdl_scope_in_package(...) with variable arguments: generic package
-#     membership.
+#     analysis-port method (an SV identifier, IEEE 1800-2023 8.20);
+# Gate BD2 E5 W3 moved the last two callers of vhdl_scope_in_package (the
+# lowerer_hir_callable.cpp and vhdl_hir_type_validation.cpp STD.STANDARD
+# checks) to vhdl_scope_in_standard_package; wave m29 (wQ) deleted the
+# predicate.
+# Gate BD2 E8 retired the kernel container nominal names of
+# lowerer_hir_vhdl_special.cpp (composed from the native identity) and the
+# specialization hash text (no type spelling).
 # Package predicates; a hit whose argument window names STD.STANDARD is a
 # keeper and is not counted.
 PREDICATE_NAMES = ("vhdl_scope_in_package", "is_package")
@@ -162,34 +183,61 @@ RE_GENERIC = re.compile(
     r'\s*\([^;]*?"(?:{g})")'.format(g=_g),
     re.IGNORECASE)
 RE_CALL = re.compile(r"\b(?:{})\b".format("|".join(CALL_NAMES)))
+# F-K-V71 forms: an object's spelled type compared with a STD.STANDARD name
+# (`signal.type_name == "integer"`, `nominal_type == "time"`, the
+# is_builtin_nominal(x, "time") helper, which is that comparison), a string
+# lowercased inline and compared, and a variable lowercased in place or
+# initialized lowercased and compared within LOWERED_WINDOW lines after.
+_s = "|".join(STANDARD_TYPE_NAMES)
+RE_TYPE_FIELD = re.compile(
+    r'\b(?:type_name|nominal_type)\s*(?:==|!=)\s*"(?:{s})"'
+    r'|"(?:{s})"\s*(?:==|!=)\s*(?:[\w.]|->)*\b(?:type_name|nominal_type)\b'
+    r'|\bis_builtin_nominal\s*\([^;]*?"(?:{s})"'
+    r'|\blowercase_ascii(?:_copy)?\s*\((?:[^()]|\([^()]*\))*\)\s*(?:==|!=)\s*"(?:{s})"'
+    .format(s=_s))
+RE_LOWERED_VARIABLE = re.compile(
+    r"\blowercase_ascii\s*\(\s*([A-Za-z_]\w*)\s*\)"
+    r"|\b([A-Za-z_]\w*)\s*=\s*(?:support::)?lowercase_ascii(?:_copy)?\s*\(")
+LOWERED_WINDOW = 60
+
+
+def lowered_compare(variable: str) -> re.Pattern[str]:
+    return re.compile(
+        r'\b{v}\s*(?:==|!=)\s*"(?:{s})"|"(?:{s})"\s*(?:==|!=)\s*{v}\b'.format(
+            v=re.escape(variable), s=_s))
+
+
+# Enforced since BD2 wave m39 (owner 11-26, native-spelling gate scope): a
+# STD.STANDARD name in any other comparison or name-helper call fails the
+# check unless the line is in EXEMPT_SITES. --standard-census lists them.
+RE_STANDARD_CENSUS = re.compile(
+    r'(?:==|!=)\s*"(?:{s})"|"(?:{s})"\s*(?:==|!=)'
+    r'|(?:equal_ignoring_ascii_case|same_hir_identifier|compiled_vhdl_name_equal)'
+    r'\s*\([^;]*?"(?:{s})"'.format(s=_s),
+    re.IGNORECASE)
+
+# Lead-reviewed exemptions (owner 11-26, native-spelling gate scope), each
+# with its reason class: (a) LRM-lexical (the token itself is the rule),
+# (b) a foreign name API (VHPI/VPI name queries), (c) output text only (no
+# decision reads it). Each entry is the file and the exact comment-stripped,
+# whitespace-trimmed line; --sites lists it with its reason, and an entry that
+# matches no counted line fails the check, so an edited or moved line is
+# reviewed again before it is exempt.
+EXEMPT_SITES: dict[tuple[str, str], str] = {
+    ("src/elaboration/hierarchy_packages.cpp",
+     'return is_signed ? "signed" : "unsigned";'):
+        "(c) sign_word: the words of the FSIM-ELAB-BIND-021 message only",
+}
 RE_PRED = re.compile(r"\b(?:{})\s*\(".format("|".join(PREDICATE_NAMES)))
 
 # Today's counts (generated with --update). Gate BD2 E2 widened the patterns
 # to the fixed/float, Synopsys and VITAL packages and re-keyed their lowering
-# to the native identity; the remaining sites fall as they are converted
-# (re-run --update after each conversion).
+# to the native identity; wave m29 (F-K-V71) added the spelled-type
+# comparison forms (lowerer_hir_callable/capability/expression/file rose by
+# them). The remaining sites fall as they are converted (re-run --update
+# after each conversion).
 CEILINGS: dict[str, int] = {
-    "src/app/application_analysis.cpp": 1,
-    "src/app/application_vhdl_analysis.cpp": 3,
-    "src/app/application_vhdl_executable_hir.cpp": 4,
-    "src/app/application_vhdl_hir_projection.cpp": 2,
-    "src/elaboration/hierarchy_packages.cpp": 13,
-    "src/elaboration/hierarchy_resolution.cpp": 5,
-    "src/elaboration/lowerer_hir_callable.cpp": 4,
-    "src/elaboration/lowerer_hir_capability.cpp": 9,
-    "src/elaboration/lowerer_hir_file.cpp": 3,
-    "src/elaboration/lowerer_hir_statement.cpp": 2,
-    "src/elaboration/lowerer_hir_vhdl_fixed.cpp": 11,
-    "src/elaboration/lowerer_hir_vhdl_shaped.cpp": 1,
-    "src/elaboration/lowerer_hir_vhdl_special.cpp": 3,
-    "src/elaboration/lowerer_hir_vhdl_vital.cpp": 2,
-    "src/elaboration/lowerer_hir_vhdl_vital_delay.cpp": 2,
-    "src/elaboration/lowerer_hir_vhdl_vital_state.cpp": 2,
-    "src/elaboration/lowerer_hir_vhdl_vital_timing.cpp": 8,
-    "src/elaboration/vhdl_hir_type_validation.cpp": 2,
-    "src/semantic/compiled_design.cpp": 2,
-    "src/semantic/compiled_design_resolver.cpp": 2,
-    "src/semantic/compiled_design_specialization.cpp": 10,
+    "src/elaboration/lowerer_hir_callable.cpp": 1,
 }
 
 
@@ -237,15 +285,19 @@ def strip_comments(text: str) -> list[str]:
     return out
 
 
-def scan_file(path: Path) -> list[tuple[int, str]]:
-    try:
-        text = path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return []
-    lines = strip_comments(text)
-    hits: list[tuple[int, str]] = []
-    for n, line in enumerate(lines, 1):
-        window = " ".join(lines[n - 1:n + 3])
+def count_lines(lines: list[str]) -> list[int]:
+    """The counted sites of each (comment-stripped) line."""
+    counts = [0] * len(lines)
+    lowered: dict[int, set[int]] = {}
+    for n, line in enumerate(lines):
+        for m in RE_LOWERED_VARIABLE.finditer(line):
+            variable = m.group(1) or m.group(2)
+            compare = lowered_compare(variable)
+            for k in range(n, min(n + LOWERED_WINDOW, len(lines))):
+                for hit in compare.finditer(lines[k]):
+                    lowered.setdefault(k, set()).add(hit.start())
+    for n, line in enumerate(lines):
+        window = " ".join(lines[n:n + 4])
         count = len(RE_LITERAL.findall(line))
         # a generic word counts only when the comparison is on this line
         count += len(RE_GENERIC.findall(line))
@@ -257,10 +309,73 @@ def scan_file(path: Path) -> list[tuple[int, str]]:
             tail = tail if end < 0 else tail[:end]
             if not any(w in tail.lower() for w in KEEPER_WORDS):
                 count += 1
-        if count:
-            hits.append((n, line.strip()))
-            hits.extend([(n, "")] * (count - 1))
+        # one site per compared literal: a lowered variable named type_name
+        # matches both V71 forms
+        v71 = {line.rfind('"', 0, m.end() - 1) for m in RE_TYPE_FIELD.finditer(line)}
+        v71 |= {line.find('"', start) for start in lowered.get(n, ())}
+        count += len(v71)
+        counts[n] = count
+    return counts
+
+
+def scan_file(path: Path, rel: str = "",
+              exempt: list[tuple[int, str]] | None = None) -> list[tuple[int, str]]:
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    lines = strip_comments(text)
+    hits: list[tuple[int, str]] = []
+    for n, count in enumerate(count_lines(lines), 1):
+        if not count:
+            continue
+        line = lines[n - 1].strip()
+        if (rel, line) in EXEMPT_SITES:
+            if exempt is not None:
+                exempt.append((n, line))
+            continue
+        hits.append((n, line))
+        hits.extend([(n, "")] * (count - 1))
     return hits
+
+
+def standard_census(path: Path) -> list[tuple[int, str]]:
+    """STD.STANDARD-name comparisons outside the counted patterns (enforced)."""
+    lines = strip_comments(path.read_text(encoding="utf-8", errors="replace"))
+    counted = count_lines(lines)
+    return [(n, line.strip()) for n, line in enumerate(lines, 1)
+            if not counted[n - 1] and RE_STANDARD_CENSUS.search(line)]
+
+
+SELF_TEST_SOURCE = r'''
+    const bool a = signal.type_name == "integer";        // V71 field: 1
+    const bool b = "time" != info.nominal_type;          // V71 field: 1
+    const bool c = semantic::vhdl::is_builtin_nominal(source, "time"); // 1
+    auto type_name = std::string { text };
+    lowercase_ascii(type_name);
+    const bool d = type_name == "bit" || type_name == "natural"; // 2 (once each)
+    const auto mark = lowercase_ascii_copy(spelling);
+    const bool e = mark == "severity_level";             // lowered: 1
+    const bool f = lowercase_ascii_copy(x) == "real";    // inline: 1
+    const bool g = other == "integer";                   // census only: 0
+    const bool h = type_name == "logic";                 // not STANDARD: 0
+    message += "integer";                                // output text: 0
+'''
+SELF_TEST_EXPECTED = 7
+
+
+def self_test() -> int:
+    lines = strip_comments(SELF_TEST_SOURCE)
+    total = sum(count_lines(lines))
+    census = sum(1 for n, line in enumerate(lines)
+                 if not count_lines(lines)[n] and RE_STANDARD_CENSUS.search(line))
+    if total != SELF_TEST_EXPECTED or census != 1:
+        print(f"check_vhdl_native_spellings: self-test counted {total} sites "
+              f"(expected {SELF_TEST_EXPECTED}) and {census} census lines "
+              "(expected 1)", file=sys.stderr)
+        return 1
+    print(f"check_vhdl_native_spellings: self-test OK ({total} sites)")
+    return 0
 
 
 def candidate_files(root: Path) -> list[Path]:
@@ -285,19 +400,44 @@ def main() -> int:
     ap.add_argument("--sites", action="store_true", help="list every hit")
     ap.add_argument("--uncounted", action="store_true",
                     help="print the name matching this check cannot count")
+    ap.add_argument("--standard-census", action="store_true",
+                    help="list the STD.STANDARD-name comparisons not counted")
+    ap.add_argument("--self-test", action="store_true",
+                    help="check the patterns against a built-in sample")
     args = ap.parse_args()
+    if args.self_test:
+        return self_test()
     if args.uncounted:
         for line in NOT_COUNTED:
             print(f"- {line}")
         return 0
     root = Path(args.root)
 
+    if args.standard_census:
+        total = 0
+        for path in candidate_files(root):
+            rel = path.relative_to(root).as_posix()
+            census = standard_census(path)
+            total += len(census)
+            for n, text in census:
+                print(f"{rel}:{n}: {text[:160]}")
+        print(f"check_vhdl_native_spellings: {total} STD.STANDARD-name "
+              "comparison lines (enforced: must be 0)")
+        return 0
+
     counts: dict[str, int] = {}
+    matched_exemptions: set[tuple[str, str]] = set()
     for path in candidate_files(root):
-        hits = scan_file(path)
         rel = path.relative_to(root).as_posix()
+        exempt: list[tuple[int, str]] = []
+        hits = scan_file(path, rel, exempt)
         if hits:
             counts[rel] = len(hits)
+        for n, text in exempt:
+            matched_exemptions.add((rel, text))
+            if args.sites:
+                print(f"{rel}:{n}: [exempt: {EXEMPT_SITES[(rel, text)]}] "
+                      f"{text[:120]}")
         if args.sites:
             for n, text in hits:
                 if text:
@@ -313,6 +453,17 @@ def main() -> int:
         return 0
 
     failures = []
+    for path in candidate_files(root):
+        rel = path.relative_to(root).as_posix()
+        for n, text in standard_census(path):
+            if (rel, text.strip()) in EXEMPT_SITES:
+                matched_exemptions.add((rel, text.strip()))
+                continue
+            failures.append(f"{rel}:{n}: STD.STANDARD name compared by spelling "
+                            f"(use the stored identity): {text[:120]}")
+    for rel, text in sorted(set(EXEMPT_SITES) - matched_exemptions):
+        failures.append(f"{rel}: exemption matches no counted line "
+                        f"(review it again): {text}")
     for rel in sorted(counts):
         ceiling = CEILINGS.get(rel, 0)
         if counts[rel] > ceiling:

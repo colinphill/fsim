@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "application_vpi_foreign.hpp"
+#include "fsim/semantic/lookup_verify.hpp"
 #include "fsim/runtime/vpi_control.hpp"
 
 #include "fsim/frontend/systemverilog_scalars.hpp"
@@ -13,7 +14,6 @@
 #include "application_vpi_class_model.hpp"
 #include "application_vpi_operation_value.hpp"
 #include "application_vpi_frames.hpp"
-#include "application_vpi_lookup_shadow.hpp"
 #include "application_vpi_statements.hpp"
 #include "fsim/elaboration/sdf_net_delay_split.hpp"
 #include "fsim/platform/dynamic_library.hpp"
@@ -54,6 +54,7 @@
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
+#include <type_traits>
 #include <utility>
 
 #if defined(__unix__) || defined(__APPLE__)
@@ -68,6 +69,38 @@ using runtime::Logic4;
 using runtime::PackedLogic4;
 using Routine = runtime::SystemVerilogVpiRoutineKind;
 using runtime::SystemVerilogVpiObjectKind;
+
+// The widest expression among `candidates` (expression records or pointers,
+// table order) that begins at (line, column), inside `directive` when one is
+// given; the first of the widest.
+template <typename Candidates, typename AtOf>
+[[nodiscard]] const semantic::sv::Expression* widest_expression_at(
+    const Candidates& candidates, const AtOf& at_of, const std::uint32_t line,
+    const std::uint32_t column, const semantic::SourceSpan* const directive)
+{
+    const semantic::sv::Expression* chosen { };
+    std::uint64_t chosen_width { };
+    for (const auto& candidate : candidates) {
+        const auto* const at = at_of(candidate);
+        if (at == nullptr || at->begin.line != line || at->begin.column != column
+            || (directive != nullptr
+                && (at->begin.offset < directive->begin.offset
+                    || at->end.offset > directive->end.offset))) {
+            continue;
+        }
+        const std::uint64_t width = at->end.offset - at->begin.offset;
+        if (chosen == nullptr || width > chosen_width) {
+            if constexpr (std::is_pointer_v<
+                              std::remove_cvref_t<decltype(candidate)>>) {
+                chosen = candidate;
+            } else {
+                chosen = &candidate;
+            }
+            chosen_width = width;
+        }
+    }
+    return chosen;
+}
 
 constexpr std::size_t maximum_startup_routines = 4096U;
 constexpr std::size_t maximum_printed_bytes = 1U << 20U;
@@ -2792,68 +2825,46 @@ private:
                     }
                 }
             }
-            const semantic::sv::Process* process { };
-            if (const auto named = assertion_processes_by_name_.find(declared->name);
-                named != assertion_processes_by_name_.end()) {
-                for (const auto* const candidate : named->second) {
-                    const auto* const at = span(candidate->source);
-                    if (at != nullptr && origin != nullptr
-                        && at->begin.offset == origin->begin.offset) {
-                        process = candidate;
-                        break;
+            const auto* const process = semantic::checked_find(
+                "application_vpi_foreign.cpp:assertion_fail_expression: "
+                "checking process of the directive",
+                [&]() -> const semantic::sv::Process* {
+                    const auto named
+                        = assertion_processes_by_name_.find(declared->name);
+                    if (named == assertion_processes_by_name_.end()) {
+                        return nullptr;
                     }
-                }
-                if (process == nullptr)
-                    process = named->second.front();
-            }
-            if (semantic::detail::verify_lookup_shadow()) {
-                // BD2 E2 shadow (verify only): the 2ca63ec8 find_ifs.
-                auto old_process = std::ranges::find_if(hir.processes(),
-                    [&](const semantic::sv::Process& candidate) {
-                        const auto* const at = span(candidate.source);
-                        return candidate.concurrent_assertion
-                            && candidate.name == declared->name
-                            && at != nullptr && origin != nullptr
-                            && at->begin.offset == origin->begin.offset;
-                    });
-                if (old_process == hir.processes().end()) {
-                    old_process = std::ranges::find_if(hir.processes(),
-                        [&](const semantic::sv::Process& candidate) {
-                            return candidate.concurrent_assertion
-                                && candidate.name == declared->name;
-                        });
-                }
-                if ((old_process == hir.processes().end() ? nullptr
-                                                          : &*old_process)
-                    != process) {
-                    semantic::detail::lookup_shadow_mismatch(
-                        "application_vpi_foreign.cpp:"
-                        "assertion_fail_expression: checking process of the "
-                        "directive");
-                }
-            }
-            std::unordered_map<std::uint32_t, const semantic::sv::Statement*>
-                old_statements;
-            if (process != nullptr && semantic::detail::verify_lookup_shadow()) {
-                // BD2 E2 shadow (verify only): the 2ca63ec8 statement map.
-                for (const auto& statement : hir.statements()) {
-                    old_statements.emplace(statement.id.value(), &statement);
-                }
-            }
-            if (process != nullptr) {
-                const auto statement_at = [&](const semantic::StatementId id) {
-                    const auto* const at = hir.find_statement(id);
-                    if (semantic::detail::verify_lookup_shadow()) {
-                        const auto old_at = old_statements.find(id.value());
-                        if ((old_at == old_statements.end() ? nullptr
-                                                            : old_at->second)
-                            != at) {
-                            semantic::detail::lookup_shadow_mismatch(
-                                "application_vpi_foreign.cpp:"
-                                "assertion_fail_expression: statement by id");
+                    for (const auto* const candidate : named->second) {
+                        const auto* const at = span(candidate->source);
+                        if (at != nullptr && origin != nullptr
+                            && at->begin.offset == origin->begin.offset) {
+                            return candidate;
                         }
                     }
-                    return at;
+                    return named->second.front();
+                },
+                [&]() -> const semantic::sv::Process* {
+                    auto old_process = std::ranges::find_if(hir.processes(),
+                        [&](const semantic::sv::Process& candidate) {
+                            const auto* const at = span(candidate.source);
+                            return candidate.concurrent_assertion
+                                && candidate.name == declared->name
+                                && at != nullptr && origin != nullptr
+                                && at->begin.offset == origin->begin.offset;
+                        });
+                    if (old_process == hir.processes().end()) {
+                        old_process = std::ranges::find_if(hir.processes(),
+                            [&](const semantic::sv::Process& candidate) {
+                                return candidate.concurrent_assertion
+                                    && candidate.name == declared->name;
+                            });
+                    }
+                    return old_process == hir.processes().end()
+                        ? nullptr : &*old_process;
+                });
+            if (process != nullptr) {
+                const auto statement_at = [&](const semantic::StatementId id) {
+                    return hir.find_statement(id);
                 };
                 std::unordered_set<std::uint32_t> seen;
                 const semantic::sv::Expression* best { };
@@ -2935,77 +2946,44 @@ private:
                 // from; when the position is not among them (a boolean
                 // elaboration folded or moved), the expressions written in the
                 // directive are searched, then those of the unit (a named
-                // property is declared outside the directive).
-                const auto* const best_before = best;
-                const auto best_width_before = best_width;
-                const auto begun_here = expressions_by_begin_.find(
-                    (static_cast<std::uint64_t>(line) << 32U) | column);
-                if (best == nullptr && origin != nullptr
-                    && begun_here != expressions_by_begin_.end()) {
-                    for (const auto* const expression : begun_here->second) {
-                        const auto* const at = span(expression->source);
-                        if (at->begin.offset < origin->begin.offset
-                            || at->end.offset > origin->end.offset) {
-                            continue;
-                        }
-                        const auto width = at->end.offset - at->begin.offset;
-                        if (best == nullptr || width > best_width) {
-                            best = expression;
-                            best_width = width;
-                        }
-                    }
-                }
-                if (best == nullptr && begun_here != expressions_by_begin_.end()) {
-                    for (const auto* const expression : begun_here->second) {
-                        const auto* const at = span(expression->source);
-                        const auto width = at->end.offset - at->begin.offset;
-                        if (best == nullptr || width > best_width) {
-                            best = expression;
-                            best_width = width;
-                        }
-                    }
-                }
-                if (semantic::detail::verify_lookup_shadow()) {
-                    // BD2 E2 shadow (verify only): the 2ca63ec8 loops over
-                    // every HIR expression.
-                    const auto* old_best = best_before;
-                    auto old_width = best_width_before;
-                    if (old_best == nullptr && origin != nullptr) {
-                        for (const auto& expression : hir.expressions()) {
-                            const auto* const at = span(expression.source);
-                            if (at == nullptr || at->begin.line != line
-                                || at->begin.column != column
-                                || at->begin.offset < origin->begin.offset
-                                || at->end.offset > origin->end.offset) {
-                                continue;
+                // property is declared outside the directive): the widest
+                // expression starting at (line, column), the first of the
+                // widest in table order.
+                if (best == nullptr) {
+                    best = semantic::checked_find(
+                        "application_vpi_foreign.cpp:assertion_fail_expression: "
+                        "widest expression starting at a position",
+                        [&]() -> const semantic::sv::Expression* {
+                            const auto begun_here = expressions_by_begin_.find(
+                                (static_cast<std::uint64_t>(line) << 32U) | column);
+                            if (begun_here == expressions_by_begin_.end()) {
+                                return nullptr;
                             }
-                            const auto width = at->end.offset - at->begin.offset;
-                            if (old_best == nullptr || width > old_width) {
-                                old_best = &expression;
-                                old_width = width;
+                            const auto at_of = [&](const semantic::sv::Expression* expression) {
+                                return span(expression->source);
+                            };
+                            const semantic::sv::Expression* found_here { };
+                            if (origin != nullptr) {
+                                found_here = widest_expression_at(begun_here->second, at_of,
+                                    line, column, origin);
                             }
-                        }
-                    }
-                    if (old_best == nullptr) {
-                        for (const auto& expression : hir.expressions()) {
-                            const auto* const at = span(expression.source);
-                            if (at == nullptr || at->begin.line != line
-                                || at->begin.column != column) {
-                                continue;
+                            return found_here != nullptr ? found_here
+                                : widest_expression_at(begun_here->second, at_of, line,
+                                    column, nullptr);
+                        },
+                        [&]() -> const semantic::sv::Expression* {
+                            const auto at_of = [&](const semantic::sv::Expression& expression) {
+                                return span(expression.source);
+                            };
+                            const semantic::sv::Expression* old_best { };
+                            if (origin != nullptr) {
+                                old_best = widest_expression_at(hir.expressions(), at_of,
+                                    line, column, origin);
                             }
-                            const auto width = at->end.offset - at->begin.offset;
-                            if (old_best == nullptr || width > old_width) {
-                                old_best = &expression;
-                                old_width = width;
-                            }
-                        }
-                    }
-                    if (old_best != best) {
-                        semantic::detail::lookup_shadow_mismatch(
-                            "application_vpi_foreign.cpp:"
-                            "assertion_fail_expression: widest expression "
-                            "starting at a position");
-                    }
+                            return old_best != nullptr ? old_best
+                                : widest_expression_at(hir.expressions(), at_of, line,
+                                    column, nullptr);
+                        });
                 }
                 if (best != nullptr) {
                     found = statement_model().expression_in_scope(best->id,
@@ -5353,11 +5331,11 @@ private:
         const auto scope = info(declared.scope);
         const auto owner = info(enclosing_module(declared.scope));
         if (owner) {
-            for (const auto& specialization :
-                simulation_.design().specializations()) {
-                if (specialization.instance != owner->full_name) {
-                    continue;
-                }
+            const auto& design = simulation_.design();
+            for (const auto position :
+                design.specialization_positions(owner->full_name)) {
+                const auto& specialization
+                    = design.specializations()[position];
                 for (const auto& entry : specialization.vpi_formal_typespecs) {
                     if (entry.name == key && entry.typespec) {
                         return make_typespec(
@@ -10103,41 +10081,39 @@ private:
         const auto& hir = simulation_.systemverilog_hir();
         const auto unit
             = semantic::UnitId::from_index(*instance->type->semantic_unit_id);
-        if (semantic::detail::verify_lookup_shadow()) {
-            // BD2 E2 shadow (verify only): the 2ca63ec8 loop, which went on
-            // to the next matching declaration when a type did not resolve.
-            const auto& scopes = simulation_.semantics().scopes();
-            const semantic::sv::TypeDefinition* old_type = nullptr;
-            for (const auto& declaration : hir.declarations()) {
-                if (declaration.form
-                        != semantic::sv::DeclarationForm::nettype_declaration
-                    || declaration.name != object->name
-                    || !declaration.declared_type || !declaration.scope.valid()
-                    || declaration.scope.value() >= scopes.size()
-                    || scopes[declaration.scope.value()].unit != unit) {
-                    continue;
+        // The first nettype declaration of (unit, name), when its type
+        // resolves. The former loop went on to a later declaration of the
+        // pair when a type did not resolve; verify mode keeps comparing.
+        const auto* const type = semantic::checked_find(
+            "application_vpi_foreign.cpp:nettype_view: nettype declaration of "
+            "(unit, name)",
+            [&]() -> const semantic::sv::TypeDefinition* {
+                const auto* const first
+                    = nettype_declaration(unit.value(), object->name);
+                return first != nullptr ? hir.find_type(*first->declared_type)
+                                        : nullptr;
+            },
+            [&]() -> const semantic::sv::TypeDefinition* {
+                const auto& scopes = simulation_.semantics().scopes();
+                for (const auto& declaration : hir.declarations()) {
+                    if (declaration.form
+                            != semantic::sv::DeclarationForm::nettype_declaration
+                        || declaration.name != object->name
+                        || !declaration.declared_type
+                        || !declaration.scope.valid()
+                        || declaration.scope.value() >= scopes.size()
+                        || scopes[declaration.scope.value()].unit != unit) {
+                        continue;
+                    }
+                    if (const auto* const resolved
+                        = hir.find_type(*declaration.declared_type)) {
+                        return resolved;
+                    }
                 }
-                if (const auto* type
-                    = hir.find_type(*declaration.declared_type)) {
-                    old_type = type;
-                    break;
-                }
-            }
-            const auto* const first
-                = nettype_declaration(unit.value(), object->name);
-            const semantic::sv::TypeDefinition* new_type = first != nullptr
-                ? hir.find_type(*first->declared_type) : nullptr;
-            if (old_type != new_type) {
-                semantic::detail::lookup_shadow_mismatch(
-                    "application_vpi_foreign.cpp:nettype_view: nettype "
-                    "declaration of (unit, name)");
-            }
-        }
-        if (const auto* const declaration
-            = nettype_declaration(unit.value(), object->name)) {
-            if (const auto* type = hir.find_type(*declaration->declared_type)) {
-                return NettypeView { type, object->parent };
-            }
+                return nullptr;
+            });
+        if (type != nullptr) {
+            return NettypeView { type, object->parent };
         }
         return std::nullopt;
     }
@@ -10620,11 +10596,10 @@ private:
                 if (!owner) {
                     return 0U;
                 }
-                const auto& specializations
-                    = simulation_.design().specializations();
-                const auto specialization = std::ranges::find(specializations,
-                    owner->full_name, &elaboration::SpecializationInfo::instance);
-                if (specialization == specializations.end()) {
+                // The first specialization at the owner's path (indexed).
+                const auto positions = simulation_.design()
+                    .specialization_positions(owner->full_name);
+                if (positions.empty()) {
                     return 0U;
                 }
                 // The callable the lowerer bound the call to, with the
@@ -10634,32 +10609,8 @@ private:
                 const auto& hir = simulation_.systemverilog_hir();
                 std::optional<semantic::DeclarationId> bound;
                 std::string bound_instance;
-                const auto* const callee = vpi_callee_at(
-                    specialization->vpi_callees, statement, id);
-                if (semantic::detail::verify_lookup_shadow()
-                    && callee == nullptr) {
-                    // BD2 E2 shadow (verify only): the 2ca63ec8 finds by id.
-                    if (statement) {
-                        if (shadow_old_find_by_id(hir.statements(),
-                                semantic::StatementId::from_index(id))
-                            != hir.find_statement(
-                                semantic::StatementId::from_index(id))) {
-                            semantic::detail::lookup_shadow_mismatch(
-                                "application_vpi_foreign.cpp:"
-                                "package_declaration_object: statement by "
-                                "id");
-                        }
-                    } else if (shadow_old_find_by_id(hir.expressions(),
-                                   semantic::ExpressionId::from_index(id))
-                        != (id >= semantic::sv::interned_constant_base
-                                ? nullptr
-                                : hir.find_expression(
-                                    semantic::ExpressionId::from_index(id)))) {
-                        semantic::detail::lookup_shadow_mismatch(
-                            "application_vpi_foreign.cpp:"
-                            "package_declaration_object: expression by id");
-                    }
-                }
+                const auto* const callee
+                    = vpi_callee_at(positions.front(), statement, id);
                 if (callee != nullptr && callee->dpi.valid()) {
                     return dpi_import_object(*owner, callee->dpi);
                 }
@@ -15224,22 +15175,25 @@ private:
                 }
             }
         }
+        const auto by_origin = [&](const std::uint32_t key)
+            -> const semantic::sv::DpiDeclaration* {
+            const auto found = dpi_by_origin_.find(key);
+            return found == dpi_by_origin_.end() ? nullptr : found->second;
+        };
         if (!dpi_by_origin_built_) {
             dpi_by_origin_built_ = true;
             for (const auto& listed : hir.dpi_declarations())
                 dpi_by_origin_.try_emplace(listed.origin.value(), &listed);
+            semantic::verify_first_match_index(
+                "application_vpi_foreign.cpp:dpi_by_origin_",
+                hir.dpi_declarations(), dpi_by_origin_.size(),
+                [](const semantic::sv::DpiDeclaration&) { return true; },
+                [](const semantic::sv::DpiDeclaration& listed) {
+                    return listed.origin.value();
+                },
+                by_origin);
         }
-        const auto* const declaration = [&]() -> const semantic::sv::DpiDeclaration* {
-            const auto found = dpi_by_origin_.find(origin.value());
-            return found == dpi_by_origin_.end() ? nullptr : found->second;
-        }();
-        if (semantic::detail::verify_lookup_shadow()
-            && find_declaration(hir.dpi_declarations()) != declaration) {
-            // BD2 E2 shadow (verify only): the 2ca63ec8 find by origin.
-            semantic::detail::lookup_shadow_mismatch(
-                "application_vpi_foreign.cpp:dpi_import_object: DPI "
-                "declaration by origin");
-        }
+        const auto* const declaration = by_origin(origin.value());
         if (declaration == nullptr
             || declaration->owner_kind
                 != semantic::sv::DpiOwnerKind::compilation_unit) {
@@ -24202,50 +24156,35 @@ private:
     [[nodiscard]] const semantic::design::ProcessOccurrence*
     process_occurrence(const runtime::simir::ProcessId running) const
     {
+        const auto by_index = [&](const auto key)
+            -> const semantic::design::ProcessOccurrence* {
+            const auto found = process_by_runtime_index_.find(key);
+            return found == process_by_runtime_index_.end() ? nullptr
+                                                            : found->second;
+        };
         if (!process_by_runtime_index_built_) {
             process_by_runtime_index_built_ = true;
-            for (const auto& candidate : simulation_.design_ir().processes()) {
+            const auto& processes = simulation_.design_ir().processes();
+            for (const auto& candidate : processes) {
                 process_by_runtime_index_.try_emplace(
                     candidate.runtime_index, &candidate);
             }
+            semantic::verify_first_match_index(
+                "application_vpi_foreign.cpp:process_by_runtime_index_",
+                processes, process_by_runtime_index_.size(),
+                [](const semantic::design::ProcessOccurrence&) { return true; },
+                [](const semantic::design::ProcessOccurrence& candidate) {
+                    return candidate.runtime_index;
+                },
+                by_index);
         }
-        const auto found = process_by_runtime_index_.find(running);
-        const auto* const occurrence
-            = found == process_by_runtime_index_.end() ? nullptr
-                                                       : found->second;
-        if (semantic::detail::verify_lookup_shadow()) {
-            // BD2 E2 shadow (verify only): the 2ca63ec8 find over the
-            // processes.
-            const auto& processes = simulation_.design_ir().processes();
-            const auto old_found = std::ranges::find(processes, running,
-                &semantic::design::ProcessOccurrence::runtime_index);
-            if ((old_found == processes.end() ? nullptr : &*old_found)
-                != occurrence) {
-                semantic::detail::lookup_shadow_mismatch(
-                    "application_vpi_foreign.cpp:process_occurrence: "
-                    "design process by runtime index");
-            }
-        }
-        return occurrence;
+        return by_index(running);
     }
-    // The HIR unit of `id` (Hir::find_unit), shadowed by the former find.
+    // The HIR unit of `id` (Hir::find_unit).
     [[nodiscard]] const semantic::sv::Unit* hir_unit(
         const semantic::UnitId id) const
     {
-        const auto& hir = simulation_.systemverilog_hir();
-        const auto* const unit = hir.find_unit(id);
-        if (semantic::detail::verify_lookup_shadow()) {
-            // BD2 E2 shadow (verify only): the 2ca63ec8 find by id.
-            const auto old_found = std::ranges::find(
-                hir.units(), id, &semantic::sv::Unit::id);
-            if ((old_found == hir.units().end() ? nullptr : &*old_found)
-                != unit) {
-                semantic::detail::lookup_shadow_mismatch(
-                    "application_vpi_foreign.cpp:hir_unit: SystemVerilog "
-                    "HIR unit by id");
-            }
-        }
-        return unit;
+        return simulation_.systemverilog_hir().find_unit(id);
     }
     mutable std::unordered_map<std::string_view,
         const semantic::sv::Unit*> sv_unit_by_name_;
@@ -24254,32 +24193,26 @@ private:
     [[nodiscard]] const semantic::sv::Unit* sv_unit_named(
         const std::string_view name) const
     {
+        const auto by_name = [&](const std::string_view key)
+            -> const semantic::sv::Unit* {
+            const auto found = sv_unit_by_name_.find(key);
+            return found == sv_unit_by_name_.end() ? nullptr : found->second;
+        };
         if (!sv_unit_by_name_built_) {
             sv_unit_by_name_built_ = true;
-            for (const auto& unit : simulation_.systemverilog_hir().units())
+            const auto& units = simulation_.systemverilog_hir().units();
+            for (const auto& unit : units)
                 sv_unit_by_name_.try_emplace(unit.name, &unit);
+            semantic::verify_first_match_index(
+                "application_vpi_foreign.cpp:sv_unit_by_name_", units,
+                sv_unit_by_name_.size(),
+                [](const semantic::sv::Unit&) { return true; },
+                [](const semantic::sv::Unit& unit) {
+                    return std::string_view { unit.name };
+                },
+                by_name);
         }
-        const auto found = sv_unit_by_name_.find(name);
-        const auto* const unit
-            = found == sv_unit_by_name_.end() ? nullptr : found->second;
-        if (semantic::detail::verify_lookup_shadow()) {
-            // BD2 E2 shadow (verify only): the 2ca63ec8 loop (the first unit
-            // of this name).
-            const semantic::sv::Unit* old_unit = nullptr;
-            for (const auto& candidate :
-                simulation_.systemverilog_hir().units()) {
-                if (candidate.name == name) {
-                    old_unit = &candidate;
-                    break;
-                }
-            }
-            if (old_unit != unit) {
-                semantic::detail::lookup_shadow_mismatch(
-                    "application_vpi_foreign.cpp:sv_unit_named: first HIR "
-                    "unit by name");
-            }
-        }
-        return unit;
+        return by_name(name);
     }
     // The first nettype declaration of each (semantic unit, name).
     mutable std::map<std::pair<std::uint32_t, std::string_view>,
@@ -24310,42 +24243,48 @@ private:
             std::pair<std::uint32_t, std::string_view> { unit, name });
         return found == nettype_by_unit_name_.end() ? nullptr : found->second;
     }
-    // The call a callee record of a specialization names, by (statement, id).
-    mutable std::map<std::tuple<const void*, bool, std::uint32_t>,
+    // The callee record of each call site: by (position of the
+    // specialization in the finished design's table, statement, id), the
+    // first record of that specialization's vpi_callees with the site. Built
+    // once, on first use.
+    mutable std::map<std::tuple<std::size_t, bool, std::uint32_t>,
         const elaboration::VpiCalleeInfo*> vpi_callee_by_site_;
-    mutable std::set<const void*> vpi_callee_sites_built_;
+    mutable bool vpi_callee_by_site_built_ { };
     [[nodiscard]] const elaboration::VpiCalleeInfo* vpi_callee_at(
-        const std::vector<elaboration::VpiCalleeInfo>& callees,
-        const bool statement, const std::uint32_t id) const
+        const std::size_t specialization, const bool statement,
+        const std::uint32_t id) const
     {
-        if (vpi_callee_sites_built_.insert(&callees).second) {
-            for (const auto& recorded : callees) {
-                vpi_callee_by_site_.try_emplace(
-                    std::tuple<const void*, bool, std::uint32_t> {
-                        &callees, recorded.statement,
-                        recorded.id },
-                    &recorded);
+        const auto at = [&](const std::size_t owner, const bool on_statement,
+                            const std::uint32_t site)
+            -> const elaboration::VpiCalleeInfo* {
+            const auto found = vpi_callee_by_site_.find(
+                std::tuple { owner, on_statement, site });
+            return found == vpi_callee_by_site_.end() ? nullptr : found->second;
+        };
+        if (!vpi_callee_by_site_built_) {
+            vpi_callee_by_site_built_ = true;
+            const auto& specializations = simulation_.design().specializations();
+            for (std::size_t owner { }; owner < specializations.size(); ++owner) {
+                const auto& callees = specializations[owner].vpi_callees;
+                std::size_t sites { };
+                for (const auto& recorded : callees) {
+                    sites += vpi_callee_by_site_.try_emplace(
+                        std::tuple { owner, recorded.statement, recorded.id },
+                        &recorded).second ? 1U : 0U;
+                }
+                semantic::verify_first_match_index(
+                    "application_vpi_foreign.cpp:vpi_callee_by_site_", callees,
+                    sites,
+                    [](const elaboration::VpiCalleeInfo&) { return true; },
+                    [](const elaboration::VpiCalleeInfo& recorded) {
+                        return std::pair { recorded.statement, recorded.id };
+                    },
+                    [&](const std::pair<bool, std::uint32_t>& site) {
+                        return at(owner, site.first, site.second);
+                    });
             }
         }
-        const auto found = vpi_callee_by_site_.find(
-            std::tuple<const void*, bool, std::uint32_t> { &callees, statement, id });
-        const auto* const callee
-            = found == vpi_callee_by_site_.end() ? nullptr : found->second;
-        if (semantic::detail::verify_lookup_shadow()) {
-            // BD2 E2 shadow (verify only): the 2ca63ec8 find_if.
-            const auto old_found = std::ranges::find_if(callees,
-                [&](const elaboration::VpiCalleeInfo& recorded) {
-                    return recorded.statement == statement
-                        && recorded.id == id;
-                });
-            if ((old_found == callees.end() ? nullptr : &*old_found)
-                != callee) {
-                semantic::detail::lookup_shadow_mismatch(
-                    "application_vpi_foreign.cpp:vpi_callee_at: callee "
-                    "record by (statement, id)");
-            }
-        }
-        return callee;
+        return at(specialization, statement, id);
     }
     // Concurrent-assertion HIR processes by name, and HIR expressions by where
     // they begin (line, column), in table order.

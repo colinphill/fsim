@@ -70,7 +70,7 @@ module sv_mailbox_unpacked_messages;
     by_index_t by_index, by_index_got;
     nested_t nested, nested_got;
     plain_t plain_got;
-    channel #(named_t) link = new;
+    static channel #(named_t) link = new;
     int got;
 
     named.s = "hi";

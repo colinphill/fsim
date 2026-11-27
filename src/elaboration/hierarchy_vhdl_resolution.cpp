@@ -28,8 +28,15 @@ HierarchyBuilder::register_compiled_vhdl_resolution(
     const CompiledVhdlResolutionBinding& binding,
     const semantic::SpecializedHirUnit& specialization)
 {
+    if (binding.native) {
+        // IEEE.STD_LOGIC_1164 RESOLVED (IEEE 1076-2019 16.7): the native
+        // table, by no designator.
+        resolver_by_signal_.insert_or_assign(
+            signal, SignalResolver { binding.native, { }, false });
+        return std::nullopt;
+    }
     resolver_by_signal_.insert_or_assign(
-        signal, SignalResolver { binding.designator, false });
+        signal, SignalResolver { std::nullopt, binding.designator, false });
     const auto source = binding.source.valid()
         ? binding.source
         : declaration_source;
@@ -104,7 +111,7 @@ void HierarchyBuilder::register_compiled_vhdl_record_resolution(
 {
     // A record's element resolutions run as one user resolution function.
     resolver_by_signal_.insert_or_assign(
-        signal, SignalResolver { { }, true });
+        signal, SignalResolver { std::nullopt, { }, true });
     const auto body = segments.front().function;
     vhdl_function_resolvers_.insert_or_assign(signal,
         PendingVhdlResolver { body, source,
@@ -1320,6 +1327,8 @@ bool HierarchyBuilder::install_compiled_vhdl_port_check(Lowerer& lowerer,
     info.origin = support::GeneratedObjectOrigin::actual_adapter;
     info.width = actual_info.width;
     info.type_name = actual_info.type_name;
+    info.vhdl_std_logic_resolved = actual_info.vhdl_std_logic_resolved;
+    info.vhdl_standard_mark = actual_info.vhdl_standard_mark;
     info.source_domain = actual_info.source_domain;
     info.is_signed = actual_info.is_signed;
     info.nominal_type = actual_info.nominal_type;

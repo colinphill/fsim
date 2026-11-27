@@ -1,4 +1,4 @@
--- fsim-expect: FSIM-ELAB-VHNAME-003 std=2008
+-- fsim-expect: FSIM-VHDL-NAME-009 std=2008
 -- SPDX-License-Identifier: Apache-2.0
 -- IEEE 1076-2008 8.3: in WORK.P.S.E the prefix WORK.P.S denotes the signal S
 -- of package P, an object of a record type, so the suffix E is the simple

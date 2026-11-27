@@ -8,7 +8,9 @@
 #include "fsim/runtime/simir_driver_inventory.hpp"
 #include "fsim/runtime/vpi_types.hpp"
 #include "fsim/semantic/hierarchy_path.hpp"
+#include "fsim/semantic/lookup_verify.hpp"
 #include "fsim/support/generated_object_origin.hpp"
+#include "fsim/support/vhdl_standard_declaration.hpp"
 #include "fsim/systemc_abi.h"
 
 #include <algorithm>
@@ -189,6 +191,9 @@ struct PackedMemberMetadata {
     std::uint64_t lsb_offset { };
     frontend::SourceSpan span;
     std::vector<PackedTypeMetadata> nested_types;
+    // The element is a VHDL STD_LOGIC or STD_LOGIC_VECTOR (by native
+    // identity, PackedTypeMetadata::vhdl_std_logic_resolved).
+    bool vhdl_std_logic_resolved { };
 
     [[nodiscard]] std::optional<std::uint64_t> width() const noexcept;
 };
@@ -272,6 +277,11 @@ struct PackedTypeMetadata {
     std::string vhdl_type_declaration;
     bool builtin_declaration { };
     std::string vhdl_resolution_function;
+    // A VHDL subtype whose type mark's nearest native declaration is
+    // IEEE.STD_LOGIC_1164 STD_LOGIC or STD_LOGIC_VECTOR (IEEE 1076-2019
+    // 16.7), resolved by RESOLVED; decided by the native identity, never by
+    // the mark's spelling.
+    bool vhdl_std_logic_resolved { };
     std::vector<std::string> enumeration_literals;
     std::optional<frontend::EnumerationRange> enumeration_range;
     std::optional<frontend::EnumerationRange> enumeration_base_range;
@@ -281,6 +291,18 @@ struct PackedTypeMetadata {
     std::vector<PackedMemberMetadata> packed_members;
     frontend::PackedAggregateKind packed_aggregate {
         frontend::PackedAggregateKind::None
+    };
+    // A SystemVerilog packed structure or union (IEEE 1800-2023 7.2.1,
+    // 7.3.1), materialized from its stored aggregate type; a VHDL record is
+    // never one.
+    bool systemverilog_packed_aggregate { };
+    // The STD.STANDARD declaration (IEEE 1076-2019 16.3) a VHDL type's
+    // mark denotes where the design keeps no declaration of it (REAL,
+    // INTEGER, ...): the row analysis stored on the written mark, never the
+    // mark's spelling; none for any other type. It decides only the default
+    // value elaboration gives an object (6.4.2.3: REAL'LEFT).
+    support::StandardDeclaration vhdl_standard_row {
+        support::StandardDeclaration::none
     };
 
     PackedTypeMetadata() = default;
@@ -550,6 +572,17 @@ private:
     const semantic::CompiledDesign& compiled,
     semantic::UnitId architecture, VhdlAnalysisFacts* facts = nullptr);
 
+/// The generic-mapped packages (IEEE 1076-2019 4.9) of the design's package
+/// units as elaborated (14.2, 14.4.1): each design-unit package instance and
+/// the local instances of a package declaration or body that is not an
+/// uninstantiated package, their declaration and body copies under the
+/// instances' actuals (instantiate_vhdl_package_bodies made the bodies), by
+/// the rules elaboration applies to an architecture. Instances in an
+/// architecture are its regions (validated with it); those of an
+/// uninstantiated package, in each instance's copy of it.
+[[nodiscard]] std::vector<Diagnostic> validate_vhdl_package_instances(
+    const semantic::CompiledDesign& compiled);
+
 struct VhdlModeViewElementBinding {
     std::string formal_path;
     std::string actual_path;
@@ -653,6 +686,19 @@ struct SignalInfo {
     // the specialization's unit), so later stages reach the declaration by
     // identity and never by the storage's name.
     std::optional<semantic::DeclarationId> hir_declaration { };
+    // The VHDL signal's type is STD_LOGIC or STD_LOGIC_VECTOR, resolved by
+    // IEEE.STD_LOGIC_1164 RESOLVED (PackedTypeMetadata::
+    // vhdl_std_logic_resolved), recorded when the signal is created.
+    bool vhdl_std_logic_resolved { };
+    // The STD.STANDARD type or subtype (IEEE 1076-2019 16.3) the VHDL
+    // object's type mark denotes, as analysis stored it on the written mark
+    // (compiled_vhdl_standard_mark), recorded when the signal is created;
+    // none for any other mark and for every SystemVerilog or SystemC
+    // object. VPI and trace metadata decide by it, never by type_name
+    // (F-K-V71).
+    support::StandardDeclaration vhdl_standard_mark {
+        support::StandardDeclaration::none
+    };
 };
 
 /// The signal descriptions of a design. While elaboration builds the design
@@ -1190,31 +1236,27 @@ public:
     {
         std::lock_guard lock { mutex_ };
         catch_up();
-        std::size_t visited { };
-        for (auto at = ordered_.lower_bound(prefix);
-            at != ordered_.end()
-            && std::string_view { (*at)->first }.starts_with(prefix);
-            ++at) {
-            visit((*at)->first, (*at)->second);
-            ++visited;
-        }
-        static const bool verify = [] {
-            const char* value = std::getenv("FSIM_VERIFY_LOOKUP_INDEXES");
-            return value != nullptr && value[0] == '1';
-        }();
-        if (verify) {
-            std::size_t scanned { };
-            for (const auto& entry : static_cast<const Base&>(*this)) {
-                scanned += std::string_view { entry.first }.starts_with(prefix)
-                    ? 1U : 0U;
-            }
-            if (scanned != visited) {
-                std::fprintf(stderr,
-                    "FSIM_VERIFY_LOOKUP_INDEXES: name prefix index disagrees "
-                    "with the scan\n");
-                std::abort();
-            }
-        }
+        static_cast<void>(semantic::checked_find(
+            "PrefixIndexedNameMap::for_each_with_prefix",
+            [&] {
+                std::size_t visited { };
+                for (auto at = ordered_.lower_bound(prefix);
+                    at != ordered_.end()
+                    && std::string_view { (*at)->first }.starts_with(prefix);
+                    ++at) {
+                    visit((*at)->first, (*at)->second);
+                    ++visited;
+                }
+                return visited;
+            },
+            [&] {
+                std::size_t scanned { };
+                for (const auto& entry : static_cast<const Base&>(*this)) {
+                    scanned += std::string_view { entry.first }.starts_with(prefix)
+                        ? 1U : 0U;
+                }
+                return scanned;
+            }));
     }
 
 private:
@@ -2133,6 +2175,28 @@ public:
     [[nodiscard]] bool remap_path_table(
         semantic::HierarchyPathTable paths);
     [[nodiscard]] const std::vector<SignalInfo>& signals() const;
+    /// The signal whose id is `signal` (signals are dense by id: the entry
+    /// at position `signal`), or null when there is none.
+    [[nodiscard]] const SignalInfo* find_signal_info(
+        runtime::simir::SignalId signal) const;
+    /// Positions in `specializations_`, in insertion order, of the
+    /// specializations whose instance path is `instance` (exact) or whose
+    /// ASCII-lowercased instance path is `lowered`. The indexes extend over
+    /// entries appended since the last query; instance paths are fixed
+    /// before an entry is appended.
+    /// Single-threaded: a query may extend the lazy index (a mutable member,
+    /// no lock), so callers must not query one design concurrently. Every
+    /// caller does so on one thread: the lowerer (sequential), SDF setup,
+    /// and VPI hooks (delivered on the simulation thread). None of the
+    /// elaboration parallel_for bodies (process scans) query it.
+    [[nodiscard]] std::span<const std::uint32_t> specialization_positions(
+        std::string_view instance) const;
+    [[nodiscard]] std::span<const std::uint32_t>
+    specialization_positions_lowercase(std::string_view lowered) const;
+    /// The first specialization whose instance path is `instance`, or null.
+    [[nodiscard]] const SpecializationInfo* find_specialization(
+        std::string_view instance) const;
+
     [[nodiscard]] const std::vector<BoundaryConversionInfo>&
     boundary_conversions() const noexcept;
     [[nodiscard]] const std::vector<StringObjectInfo>&
@@ -2207,6 +2271,11 @@ public:
     systemc_processes() const noexcept;
     [[nodiscard]] const std::vector<SystemCNamedObjectInfo>&
     systemc_objects() const noexcept;
+    /// Positions in systemc_objects(), increasing, of the objects named
+    /// `name`; empty when there is none. Indexed once systemc_objects() is
+    /// final (after freeze or restore).
+    [[nodiscard]] std::span<const std::uint32_t> systemc_object_positions(
+        std::string_view name) const;
     [[nodiscard]] const std::optional<CodeCoverageInventory>&
     code_coverage_inventory() const noexcept;
     [[nodiscard]] const std::optional<runtime::simir::SignalDriverInventory>&
@@ -2310,19 +2379,6 @@ private:
         runtime::simir::ContainerObjectId object) const;
     void invalidate_container_alias_indexes() noexcept;
 
-    /// Positions in `specializations_`, in insertion order, of the
-    /// specializations whose instance path is `instance` (exact) or whose
-    /// ASCII-lowercased instance path is `lowered`. The indexes extend over
-    /// entries appended since the last query; instance paths are fixed
-    /// before an entry is appended.
-    [[nodiscard]] std::span<const std::uint32_t> specialization_positions(
-        std::string_view instance) const;
-    [[nodiscard]] std::span<const std::uint32_t>
-    specialization_positions_lowercase(std::string_view lowered) const;
-    /// The first specialization whose instance path is `instance`, or null.
-    [[nodiscard]] const SpecializationInfo* find_specialization(
-        std::string_view instance) const;
-
     /// BD2 E1 R2c: positions in `vhdl_protected_object_info_` (table order)
     /// of the objects with members whose name starts with `prefix` (the
     /// first), has exactly `name` (the first), or whose first member is the
@@ -2384,6 +2440,9 @@ private:
     };
 
     void freeze_hierarchy_paths();
+    // Builds systemc_objects_by_name_ from the final systemc_objects_ (every
+    // restore and freeze_hierarchy_paths call it).
+    void index_systemc_objects();
 
     std::string top_;
     std::vector<std::string> roots_;
@@ -2551,10 +2610,13 @@ private:
     std::vector<SystemCInstanceInfo> systemc_instances_;
     std::vector<SystemCProcessInfo> systemc_processes_;
     std::vector<SystemCNamedObjectInfo> systemc_objects_;
-    // BD2 E1 R1b: name -> index of the first SystemC object of that name
-    // with a signal (find_signal's fallback); rebuilt by
-    // freeze_hierarchy_paths from systemc_objects_, which is final by then.
-    std::map<std::string, std::size_t, std::less<>> systemc_signal_by_name_;
+    // name -> positions (increasing) of the SystemC objects of that name;
+    // built by index_systemc_objects once systemc_objects_ is final.
+    std::map<std::string, std::vector<std::uint32_t>, std::less<>>
+        systemc_objects_by_name_;
+    // The count of systemc_objects_ systemc_objects_by_name_ was built over
+    // (verify mode checks the index is current against it).
+    std::size_t systemc_objects_indexed_ { };
     std::optional<CodeCoverageInventory> code_coverage_inventory_;
     std::optional<runtime::simir::SignalDriverInventory>
         signal_driver_inventory_;

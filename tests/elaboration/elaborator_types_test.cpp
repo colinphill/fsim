@@ -1556,7 +1556,7 @@ library ieee;
 use ieee.std_logic_1164.all;
 use work.invalid_array_types.all;
 architecture rtl of Invalid_Arrays is
-  subtype Bad_Reconstraint_T is Fixed_T(1 downto 0);
+  -- A reconstrained Fixed_T is FSIM-VHDL-TYPE-006 (analysis_errors).
   subtype Bad_Rank_T is Open_2D_T(0 to 1);
   type Nested_T is array (0 to 1) of A_T;
   type Record_T is record
@@ -1642,7 +1642,7 @@ library ieee;
 use ieee.std_logic_1164.all;
 use work.invalid_array_types.all;
 architecture rtl of Invalid_Arrays is
-  subtype Bad_Reconstraint_T is Fixed_T(1 downto 0);
+  -- A reconstrained Fixed_T is FSIM-VHDL-TYPE-006 (analysis_errors).
   subtype Bad_Rank_T is Open_2D_T(0 to 1);
   type Nested_T is array (0 to 1) of A_T;
   type Record_T is record
@@ -1742,9 +1742,6 @@ end architecture;
     assert(
         has_diagnostic(
             invalid_array_design, "FSIM-ELAB-VHARRAYSEL-003"));
-    assert(
-        has_diagnostic(
-            invalid_array_design, "FSIM-ELAB-VHSUBTYPE-004"));
 
     // An attribute prefix naming no visible type is rejected by name
     // analysis (IEEE 1076-2019 12.3). Its former elaboration code is

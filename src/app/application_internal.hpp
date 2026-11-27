@@ -799,9 +799,23 @@ serialize_cache_compiled_hir_bundle_with_source_projection(
     const std::filesystem::path& base_directory,
     diagnostic::Engine& diagnostics);
 
+// "project/<path relative to base_directory>" for a file in it; the
+// logical name ("fsim-standard/...") for a file in fsim's standard library
+// directory; else the normalized path.
 [[nodiscard]] std::string stable_cache_source_name(
     const std::filesystem::path& path,
     const std::filesystem::path& base_directory);
+
+// Diagnostics show a source in fsim's standard library directory, which
+// objects and designs name logically ("fsim-standard/..."), by the file
+// that name denotes for this fsim when that file exists; every other name
+// is shown as recorded.
+[[nodiscard]] std::string display_source_name(std::string name);
+
+// The same for each source location embedded in a macro expansion
+// description ("macro `X' defined at <path>:<line>:<column>, ...").
+[[nodiscard]] std::string display_expansion_description(
+    std::string description);
 
 void add_compiled_hir_cache_key_identity(
     compiler::CacheKeyBuilder& key);
@@ -1012,10 +1026,6 @@ void validate_vhdl_access_prefix_reads(
     const semantic::CompiledDesign& design,
     diagnostic::Engine& diagnostics);
 
-void validate_vhdl_simulator_api(
-    std::span<const frontend::DesignUnit> units,
-    diagnostic::Engine& diagnostics);
-
 void validate_vhdl_package_declarations(
     std::span<const frontend::DesignUnit> units,
     diagnostic::Engine& diagnostics,
@@ -1024,12 +1034,6 @@ void validate_vhdl_package_declarations(
 // IEEE 1076-1993 1.1.1.2: a port of the enclosing entity associated as the
 // actual of a component or entity port must have a compatible mode.
 void validate_vhdl_port_association_modes(
-    std::span<const frontend::DesignUnit> units,
-    diagnostic::Engine& diagnostics);
-
-// IEEE 1076-2008 4.2.1: a subprogram declared in a package body has its
-// body in that package body.
-void validate_vhdl_package_body_subprograms(
     std::span<const frontend::DesignUnit> units,
     diagnostic::Engine& diagnostics);
 

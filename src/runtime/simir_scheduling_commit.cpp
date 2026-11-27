@@ -2338,10 +2338,18 @@ bool Interpreter::Impl::run_vhdl_conversion_drivers(
                 auto& slot = driver_slot(driver.stub, signal_id);
                 auto whole = signals[signal_id].initial_value;
                 slot = whole;
+                // A STD_ULOGIC part keeps its nine values (IEEE 1076-2008
+                // 16.7): 'H' is no '1' in the signal's initial value.
+                const bool nine = signal.value_kind == ValueKind::logic9;
                 for (std::size_t bit { }; bit < part.width()
                     && *driver.offset + bit < whole.width(); ++bit) {
-                    slot.set(*driver.offset + bit, part.get(bit));
-                    whole.set(*driver.offset + bit, part.get(bit));
+                    if (nine) {
+                        slot.set_logic9(*driver.offset + bit, part.get_logic9(bit));
+                        whole.set_logic9(*driver.offset + bit, part.get_logic9(bit));
+                    } else {
+                        slot.set(*driver.offset + bit, part.get(bit));
+                        whole.set(*driver.offset + bit, part.get(bit));
+                    }
                 }
                 if (signal_id < driven_values.size()) {
                     driven_values[signal_id] = whole;

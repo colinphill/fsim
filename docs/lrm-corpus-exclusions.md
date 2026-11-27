@@ -10,19 +10,56 @@ Exclusions never count as closures.
 
 | suite | not run | out of scope |
 |---|---:|---:|
-| sv-tests | 0 | 2 |
+| sv-tests | 0 | 39 |
 | verilator | 63 | 300 |
 | ivtest | 7 | 317 |
-| vests | 4 | 0 |
-| nvc | 228 | 0 |
-| vhdl-compliance | 8 | 0 |
+| vests | 6 | 0 |
+| nvc | 230 | 0 |
+| vhdl-compliance | 9 | 0 |
 
 ## sv-tests
 
 | case | kind | reason |
 |---|---|---|
+| `chapter-11/11.4.14.3--unpack_stream-sim.sv` | out of scope | declares a variable with an initializer in a static task, function or block without an explicit 'static' or 'automatic' keyword, which 6.21 requires (IEEE 1800-2023 6.21) |
+| `chapter-11/11.4.14.3--unpack_stream.sv` | out of scope | declares a variable with an initializer in a static task, function or block without an explicit 'static' or 'automatic' keyword, which 6.21 requires (IEEE 1800-2023 6.21) |
+| `chapter-11/11.4.14.3--unpack_stream_inv.sv` | out of scope | declares a variable with an initializer in a static task, function or block without an explicit 'static' or 'automatic' keyword, which 6.21 requires (IEEE 1800-2023 6.21) |
+| `chapter-11/11.4.14.3--unpack_stream_pad-sim.sv` | out of scope | declares a variable with an initializer in a static task, function or block without an explicit 'static' or 'automatic' keyword, which 6.21 requires (IEEE 1800-2023 6.21) |
+| `chapter-11/11.4.14.3--unpack_stream_pad.sv` | out of scope | declares a variable with an initializer in a static task, function or block without an explicit 'static' or 'automatic' keyword, which 6.21 requires (IEEE 1800-2023 6.21) |
+| `chapter-12/12.7.4--while.sv` | out of scope | declares a variable with an initializer in a static task, function or block without an explicit 'static' or 'automatic' keyword, which 6.21 requires (IEEE 1800-2023 6.21) |
+| `chapter-12/12.7.5--dowhile.sv` | out of scope | declares a variable with an initializer in a static task, function or block without an explicit 'static' or 'automatic' keyword, which 6.21 requires (IEEE 1800-2023 6.21) |
+| `chapter-13/13.3.1--task-static.sv` | out of scope | declares a variable with an initializer in a static task, function or block without an explicit 'static' or 'automatic' keyword, which 6.21 requires (IEEE 1800-2023 6.21) |
+| `chapter-13/13.4.2--function-static.sv` | out of scope | declares a variable with an initializer in a static task, function or block without an explicit 'static' or 'automatic' keyword, which 6.21 requires (IEEE 1800-2023 6.21) |
+| `chapter-15/15.4--mailbox-blocking.sv` | out of scope | declares a variable with an initializer in a static task, function or block without an explicit 'static' or 'automatic' keyword, which 6.21 requires (IEEE 1800-2023 6.21) |
+| `chapter-15/15.4--mailbox-non-blocking.sv` | out of scope | declares a variable with an initializer in a static task, function or block without an explicit 'static' or 'automatic' keyword, which 6.21 requires (IEEE 1800-2023 6.21) |
 | `chapter-16/16.2--assert0-uvm.sv` | out of scope | expects a deferred assertion to see a nonblocking update made in the same time step; its expression is evaluated when the statement executes (IEEE 1800-2023 16.4) |
 | `chapter-16/16.7--sequence-and-uvm.sv` | out of scope | expects the attempt started at the first clock to pass although '##0 gnt2' samples gnt2 low there; the test notes every simulator fails it (IEEE 1800-2023 16.9) |
+| `chapter-18/18.17.2--if-else-production-statements_0.sv` | out of scope | declares a variable with an initializer in a static task, function or block without an explicit 'static' or 'automatic' keyword, which 6.21 requires (IEEE 1800-2023 6.21) |
+| `chapter-18/18.17.2--if-else-production-statements_2.sv` | out of scope | declares a variable with an initializer in a static task, function or block without an explicit 'static' or 'automatic' keyword, which 6.21 requires (IEEE 1800-2023 6.21) |
+| `chapter-18/18.17.3--case-production-statements_0.sv` | out of scope | declares a variable with an initializer in a static task, function or block without an explicit 'static' or 'automatic' keyword, which 6.21 requires (IEEE 1800-2023 6.21) |
+| `chapter-18/18.17.6--aborting-productions-break-and-return_0.sv` | out of scope | declares a variable with an initializer in a static task, function or block without an explicit 'static' or 'automatic' keyword, which 6.21 requires (IEEE 1800-2023 6.21) |
+| `chapter-20/20.15--dist_chi_square.sv` | out of scope | declares a variable with an initializer in a static task, function or block without an explicit 'static' or 'automatic' keyword, which 6.21 requires (IEEE 1800-2023 6.21) |
+| `chapter-20/20.15--dist_erlang.sv` | out of scope | declares a variable with an initializer in a static task, function or block without an explicit 'static' or 'automatic' keyword, which 6.21 requires (IEEE 1800-2023 6.21) |
+| `chapter-20/20.15--dist_exponential.sv` | out of scope | declares a variable with an initializer in a static task, function or block without an explicit 'static' or 'automatic' keyword, which 6.21 requires (IEEE 1800-2023 6.21) |
+| `chapter-20/20.15--dist_normal.sv` | out of scope | declares a variable with an initializer in a static task, function or block without an explicit 'static' or 'automatic' keyword, which 6.21 requires (IEEE 1800-2023 6.21) |
+| `chapter-20/20.15--dist_poisson.sv` | out of scope | declares a variable with an initializer in a static task, function or block without an explicit 'static' or 'automatic' keyword, which 6.21 requires (IEEE 1800-2023 6.21) |
+| `chapter-20/20.15--dist_t.sv` | out of scope | declares a variable with an initializer in a static task, function or block without an explicit 'static' or 'automatic' keyword, which 6.21 requires (IEEE 1800-2023 6.21) |
+| `chapter-20/20.15--dist_uniform.sv` | out of scope | declares a variable with an initializer in a static task, function or block without an explicit 'static' or 'automatic' keyword, which 6.21 requires (IEEE 1800-2023 6.21) |
+| `chapter-20/20.9--countbits.sv` | out of scope | declares a variable with an initializer in a static task, function or block without an explicit 'static' or 'automatic' keyword, which 6.21 requires (IEEE 1800-2023 6.21) |
+| `chapter-20/20.9--onehot.sv` | out of scope | declares a variable with an initializer in a static task, function or block without an explicit 'static' or 'automatic' keyword, which 6.21 requires (IEEE 1800-2023 6.21) |
+| `chapter-20/20.9--onehot0.sv` | out of scope | declares a variable with an initializer in a static task, function or block without an explicit 'static' or 'automatic' keyword, which 6.21 requires (IEEE 1800-2023 6.21) |
+| `chapter-21/21.2--display-boh.sv` | out of scope | declares a variable with an initializer in a static task, function or block without an explicit 'static' or 'automatic' keyword, which 6.21 requires (IEEE 1800-2023 6.21) |
+| `chapter-21/21.2--display.sv` | out of scope | declares a variable with an initializer in a static task, function or block without an explicit 'static' or 'automatic' keyword, which 6.21 requires (IEEE 1800-2023 6.21) |
+| `chapter-21/21.2--write-boh.sv` | out of scope | declares a variable with an initializer in a static task, function or block without an explicit 'static' or 'automatic' keyword, which 6.21 requires (IEEE 1800-2023 6.21) |
+| `chapter-21/21.2--write.sv` | out of scope | declares a variable with an initializer in a static task, function or block without an explicit 'static' or 'automatic' keyword, which 6.21 requires (IEEE 1800-2023 6.21) |
+| `chapter-6/6.19.5.1--enum_first.sv` | out of scope | declares a variable with an initializer in a static task, function or block without an explicit 'static' or 'automatic' keyword, which 6.21 requires (IEEE 1800-2023 6.21) |
+| `chapter-6/6.19.5.2--enum_last.sv` | out of scope | declares a variable with an initializer in a static task, function or block without an explicit 'static' or 'automatic' keyword, which 6.21 requires (IEEE 1800-2023 6.21) |
+| `chapter-6/6.19.5.3--enum_next.sv` | out of scope | declares a variable with an initializer in a static task, function or block without an explicit 'static' or 'automatic' keyword, which 6.21 requires (IEEE 1800-2023 6.21) |
+| `chapter-6/6.19.5.4--enum_prev.sv` | out of scope | declares a variable with an initializer in a static task, function or block without an explicit 'static' or 'automatic' keyword, which 6.21 requires (IEEE 1800-2023 6.21) |
+| `chapter-6/6.19.5.5--enum_num.sv` | out of scope | declares a variable with an initializer in a static task, function or block without an explicit 'static' or 'automatic' keyword, which 6.21 requires (IEEE 1800-2023 6.21) |
+| `chapter-6/6.19.5.6--enum_name.sv` | out of scope | declares a variable with an initializer in a static task, function or block without an explicit 'static' or 'automatic' keyword, which 6.21 requires (IEEE 1800-2023 6.21) |
+| `chapter-8/8.7--constructor.sv` | out of scope | declares a variable with an initializer in a static task, function or block without an explicit 'static' or 'automatic' keyword, which 6.21 requires (IEEE 1800-2023 6.21) |
+| `chapter-8/8.7--constructor_param.sv` | out of scope | declares a variable with an initializer in a static task, function or block without an explicit 'static' or 'automatic' keyword, which 6.21 requires (IEEE 1800-2023 6.21) |
 
 ## verilator
 
@@ -725,6 +762,8 @@ Exclusions never count as closures.
 
 | case | kind | reason |
 |---|---|---|
+| `ashenden/compliant/ch_10_alu-b.vhd` | not run | a process declarative item reads a port's value during elaboration; the value of an object read in such an expression shall be defined when it is read, and a port has no value until initialization (IEEE 1076-1993 12.3, 1076-2019 14.4.1 and NOTE 1, 14.7.5.2) |
+| `ashenden/compliant/ch_19_join-b.vhd` | not run | a process declarative item reads a port's value during elaboration; the value of an object read in such an expression shall be defined when it is read, and a port has no value until initialization (IEEE 1076-1993 12.3, 1076-2019 14.4.1 and NOTE 1, 14.7.5.2) |
 | `billowitch/non_compliant/analyzer_failure/tc300.vhd` | not run | expects compile-time detection of REAL range overflow; REAL bounds are host-dependent and implementations need not detect predefined floating-point overflow (IEEE 1076-1993 3.1.4/3.1.4.1) |
 | `clifton-labs/compliant/functional/attributes/type/range/simple-range-attribute.vhdl` | not run | applies scalar bound attributes to A'RANGE; RANGE denotes a range, not a scalar type or subtype (IEEE 1076-1993 14.1) |
 | `clifton-labs/compliant/functional/statements/for-loops/dynamic_package_procedure_for_loop.vhdl` | not run | applies 'LEFT/'RIGHT to INPUT'RANGE; RANGE denotes a range, not a prefix of a scalar bound attribute (IEEE 1076-1993 14.1, 1076-2019 16.2) |
@@ -817,6 +856,7 @@ Exclusions never count as closures.
 | `issue1386` | not run | nvc-specific test kind cover |
 | `issue1389` | not run | nvc-specific test kind cover |
 | `issue1400` | not run | declares a PSL default clock among concurrent statements |
+| `issue1405` | not run | the initial value of a constant declared in an architecture calls a method of the protected type of a shared variable (`constant k : integer := v.get;`); it is an error if a primary that denotes a shared variable, or a method of the protected type of a shared variable, is evaluated during the elaboration of a declarative item (IEEE 1076-2008 and 1076-2019 14.4.1) |
 | `issue1406` | not run | nvc-specific test kind wave |
 | `issue1410` | not run | nvc-specific test kind shell |
 | `issue1420` | not run | nvc-specific test kind wave |
@@ -830,6 +870,7 @@ Exclusions never count as closures.
 | `issue1579` | not run | expects a foreign function's execution function to get a vhpiFuncDeclK handle; IEEE 1076-2019 20.4.2 passes a handle to the subpCall object of the call |
 | `issue1581` | not run | nvc-specific test kind exit |
 | `issue1595` | not run | nvc-specific test kind tcl |
+| `issue1621` | not run | binds a VHPI foreign procedure through a locally declared `attribute foreign : string;`, which hides STD.STANDARD.FOREIGN; the specification decorates the procedure with that user attribute, which has no foreign semantics; only the predefined FOREIGN attribute does (IEEE 1076-2008 7.2, 12.3, 16.2, 20.2.4) |
 | `issue1624` | not run | nvc-specific test kind tcl |
 | `issue1626` | not run | nvc-specific test kind tcl |
 | `issue1629` | not run | nvc-specific test kind tcl |
@@ -971,6 +1012,7 @@ Exclusions never count as closures.
 | `vhdl_2019/tb_014.vhd` | not run | placeholder testbench that reports an unconditional error |
 | `vhdl_2019/tb_014a.vhd` | not run | placeholder testbench that reports an unconditional error |
 | `vhdl_2019/tb_016.vhd` | not run | instantiates entities that have no architecture (IEEE 1076-2019 7.3.3) |
+| `vhdl_2019/tb_018.vhd` | not run | uses T'BASE as a type mark; 'BASE is allowed only as the prefix of the name of another attribute (IEEE 1076-2019 16.2.2) |
 | `vhdl_2019/tb_023.vhd` | not run | placeholder testbench that reports an unconditional error |
 | `vhdl_2019/tb_034.vhd` | not run | declares a protected type without a protected type body (IEEE 1076-2019 5.6.1) |
 | `vhdl_2019/tb_043.vhd` | not run | declares PSL property and sequence among the concurrent statements (IEEE 1076-2019 3.3.2) |

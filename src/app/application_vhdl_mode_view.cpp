@@ -36,22 +36,6 @@ private:
         const semantic::TypeId id) const
     {
         const auto* const result = hir_.find_type(id);
-        if (semantic::detail::verify_lookup_shadow()) {
-            // BD2 E2 shadow (verify only): the 2ca63ec8 find_if over the
-            // type table by id.
-            const auto found = std::ranges::find_if(
-                hir_.types(),
-                [&](const vh::TypeDefinition& type) {
-                    return type.id == id;
-                });
-            const auto* const old_result
-                = found == hir_.types().end() ? nullptr : &*found;
-            if (result != old_result) {
-                semantic::detail::lookup_shadow_mismatch(
-                    "application_vhdl_mode_view.cpp:type_definition: type by "
-                    "id");
-            }
-        }
         return result;
     }
 
@@ -117,23 +101,6 @@ private:
         const semantic::DeclarationId id) const
     {
         const auto* found = hir_.find_declaration(id);
-        if (semantic::detail::verify_lookup_shadow()) {
-            // BD2 E2 shadow (verify only): the 2ca63ec8 find_if over the
-            // declaration table by id.
-            const auto old_found = std::ranges::find_if(
-                hir_.declarations(),
-                [&](const vh::Declaration& declaration) {
-                    return declaration.id == id;
-                });
-            const auto* const old_result
-                = old_found == hir_.declarations().end() ? nullptr
-                                                         : &*old_found;
-            if (old_result != found) {
-                semantic::detail::lookup_shadow_mismatch(
-                    "application_vhdl_mode_view.cpp:declaration_index: "
-                    "declaration by id");
-            }
-        }
         if (found == nullptr) {
             return std::nullopt;
         }

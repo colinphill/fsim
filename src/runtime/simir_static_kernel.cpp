@@ -2312,6 +2312,15 @@ void Interpreter::Impl::StaticKernel::plan_conversions_and_wires(
     const StaticKernelRuntimeSpec& spec)
 {
     const auto signal_count = impl_.signals.size();
+    // A conversion driver program that is the kernel's first member is its
+    // host: the scheduler runs the host stub in its place
+    // (ElaboratedDesign::create_interpreter), and its own program is the
+    // host's original.
+    const auto program_view = [&](const ProcessId process) {
+        return is_host(process) && host_program_
+            ? ProcessProgramView { *host_program_ }
+            : impl_.processes.program_view(process);
+    };
     // Conversions: each source slot runs its conversion members in the
     // order the host queues the formals it converts (its dependents list);
     // the host resolves none of them again.
@@ -2484,7 +2493,7 @@ void Interpreter::Impl::StaticKernel::plan_conversions_and_wires(
             std::optional<StaticKernelWiring> wire = driver.sources.size() == 1U
                     && driver.program < impl_.processes.size()
                 ? static_kernel_wiring(
-                      impl_.processes.program_view(driver.program).operations(),
+                      program_view(driver.program).operations(),
                       driver.output, [&](const SignalId id) {
                           return static_cast<std::uint64_t>(
                               impl_.get_signal(id).initial_value.width());

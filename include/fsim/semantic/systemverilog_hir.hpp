@@ -24,9 +24,14 @@
 #include <string>
 #include <shared_mutex>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <unordered_map>
 #include <vector>
+
+namespace fsim::semantic {
+class SpecializedHirUnit;
+} // namespace fsim::semantic
 
 namespace fsim::semantic::sv {
 
@@ -55,6 +60,35 @@ enum class DeclarationForm : std::uint8_t {
     generated,
     nettype_declaration,
 };
+
+/// The declarations of a package (or compilation-unit scope) a use in
+/// another unit can lead to and the library objects keep by identity
+/// (IEEE 1800-2023 26.3, 3.12.1): callables, the variables, nets and
+/// parameters a name expression names, and a typedef or nettype a type name
+/// selects (`E #(pkg::t)`, a net `pkg::wt n;`, 6.6.7). The one table the
+/// linker and CompiledDesign::valid use.
+[[nodiscard]] constexpr bool package_member_kept_by_identity(
+    const DeclarationForm form) noexcept
+{
+    switch (form) {
+    case DeclarationForm::function:
+    case DeclarationForm::task:
+    case DeclarationForm::typedef_declaration:
+    case DeclarationForm::nettype_declaration:
+    case DeclarationForm::variable:
+    case DeclarationForm::net:
+    case DeclarationForm::parameter:
+    case DeclarationForm::local_parameter:
+        return true;
+    case DeclarationForm::type_parameter:
+    case DeclarationForm::port:
+    case DeclarationForm::modport:
+    case DeclarationForm::enumeration_literal:
+    case DeclarationForm::generated:
+        return false;
+    }
+    return false;
+}
 
 enum class Direction : std::uint8_t {
     unknown,
@@ -339,6 +373,30 @@ enum class EdgeKind : std::uint8_t { any,
     positive,
     negative };
 
+/// What analysis found the qualifier of a scoped name (`X::t`, IEEE
+/// 1800-2023 8.23, 8.25.1) to denote, so that no later reader looks the
+/// qualifier up by its spelling (gate BD2 K3).
+struct ScopeQualifier {
+    /// Analysis looked at the qualifier; a reader that finds a scoped name
+    /// not analyzed has no stored result (sv-lookup) and selects nothing.
+    bool analyzed { };
+    /// The type parameter the first identifier X denotes: `X::t` is then a
+    /// dependent name, whose declaration only the specialization binding X
+    /// decides (8.25.1, 6.20.3). Unset when X is no type parameter. For a
+    /// type name with no `::` that denotes a type parameter (`T`), that
+    /// parameter, with `analyzed` set: the reference is the actual the
+    /// specialization binds to it (6.20.3).
+    std::optional<DeclarationId> type_parameter;
+    /// The class the name is selected from (the identifier before the last
+    /// `::`, 8.23), as its class_declaration_identity (8.25: a class has no
+    /// declaration record). Empty when that names no class: a package, a
+    /// type parameter, a class only a specialization decides.
+    std::string class_identity;
+
+    friend bool operator==(
+        const ScopeQualifier&, const ScopeQualifier&) = default;
+};
+
 struct Name {
     std::string spelling;
     SourceSpanId source;
@@ -351,8 +409,18 @@ struct Name {
     /// symbol == systemverilog_symbol(spelling). Lookup compares symbols.
     support::SymbolId symbol { };
     /// `C::T` resolved through the scope of class C by the HIR builder
-    /// (IEEE 1800-2023 8.23, 8.25.1): `selected` is final.
+    /// (IEEE 1800-2023 8.23, 8.25.1): `selected` is final. Also set by
+    /// analysis, with no `selected`, on `V::T` with V a type parameter: a
+    /// dependent name, whose declaration only the specialization binding V
+    /// decides (8.25.1, 6.20.3).
     bool class_scoped { };
+    /// The class a name denotes (`P #(C)`; IEEE 1800-2023 8.25: a class has
+    /// no declaration record), as its class_declaration_identity; set by
+    /// analysis, with no `selected` (gate BD2 K3).
+    std::string selected_class;
+    /// The qualifier of a dependent name (`V::T`, class_scoped with no
+    /// `selected`): the type parameter V, set by analysis (gate BD2 K3).
+    ScopeQualifier qualifier;
 };
 
 struct Import {
@@ -451,8 +519,11 @@ struct Expression {
     // IEEE 1800-2023 5.7.1); none on every other node.
     support::UnbasedUnsizedLiteral unbased_unsized {
         support::UnbasedUnsizedLiteral::none };
-    // Exact semantic type selected for an explicitly typed assignment pattern.
-    // Invalid or unresolved names leave this disengaged.
+    // Exact semantic type selected for an explicitly typed assignment pattern,
+    // and for a cast to a named type (`T'(x)`, cast_target named, the name in
+    // marker_argument; IEEE 1800-2023 6.24.1), stored by analysis. Invalid or
+    // unresolved names, and names through a type parameter, leave this
+    // disengaged.
     std::optional<TypeId> nominal_type_target;
     // The data type of a `type(data_type)` operator (IEEE 1800-2017 6.23); at
     // most one element. `type(expression)` keeps the expression as operand.
@@ -878,6 +949,62 @@ struct AssociativeIndexTypeReference {
         const AssociativeIndexTypeReference&) = default;
 };
 
+/// The unit a type was resolved in when a class scope selected it (`V::t`
+/// with type parameter V bound to a class specialization, IEEE 1800-2023
+/// 8.25.1): the unit that class's actuals derive
+/// (SpecializedHirUnit::with_class_scope_actuals, gate BD2 K4). The resolver
+/// sets it on the type it resolves there and on every type resolved from it
+/// (CompiledDesignResolver, SystemVerilogMemberType), so any reader resolves
+/// and sizes the type, its members among it, in that unit. A type the
+/// resolver gave is `resolved`: resolving it again selects through no class
+/// scope again (its own is applied), so it resolves to itself; a member's
+/// type as written (SystemVerilogMemberType) is not. Transient: never
+/// in compiled HIR, and the artifact codecs write and read nothing for it
+/// (archive_fields below; other HIR walkers skip a non-aggregate leaf).
+class ClassScopeUnit {
+public:
+    ClassScopeUnit() noexcept = default;
+    ClassScopeUnit(std::shared_ptr<const SpecializedHirUnit> unit,
+        const bool resolved) noexcept
+        : unit_ { std::move(unit) }
+        , resolved_ { resolved }
+    {
+    }
+
+    [[nodiscard]] const SpecializedHirUnit* unit() const noexcept
+    {
+        return unit_.get();
+    }
+    [[nodiscard]] const std::shared_ptr<const SpecializedHirUnit>&
+    shared() const noexcept
+    {
+        return unit_;
+    }
+    [[nodiscard]] bool resolved() const noexcept { return resolved_; }
+    /// The same unit, for a type the resolver gave (`resolved`) or one as
+    /// written.
+    [[nodiscard]] ClassScopeUnit with_resolved(
+        const bool resolved) const noexcept
+    {
+        return { unit_, resolved };
+    }
+    explicit operator bool() const noexcept { return unit_ != nullptr; }
+
+    friend bool operator==(
+        const ClassScopeUnit&, const ClassScopeUnit&) = default;
+
+private:
+    std::shared_ptr<const SpecializedHirUnit> unit_;
+    bool resolved_ { };
+};
+
+/// The archived fields of a ClassScopeUnit: none (it is never stored).
+[[nodiscard]] inline std::tuple<> archive_fields(
+    const ClassScopeUnit&) noexcept
+{
+    return { };
+}
+
 struct TypeReference {
     semantic::TypeReference target;
     // No data type was written (the frontend's Type::implicit_type); the
@@ -959,6 +1086,13 @@ struct TypeReference {
     // package the type is selected from; empty for a type that is not
     // scoped.
     std::string class_scope;
+    // What the qualifier of a scoped type name denotes, set by analysis on
+    // every scoped type name it binds (gate BD2 K3): the type parameter of
+    // `V::t`, the class of `C::t`.
+    ScopeQualifier qualifier;
+    // The class unit this type was resolved in (ClassScopeUnit above); empty
+    // in compiled HIR and never stored.
+    ClassScopeUnit class_scope_unit;
 
     friend bool operator==(
         const TypeReference&, const TypeReference&) = default;
@@ -1473,6 +1607,25 @@ struct Declaration {
     /// declaration index and intern_names.
     support::SymbolId symbol { };
 };
+
+/// A type name for a type declaration a reader already holds (a typedef or
+/// a type parameter, IEEE 1800-2023 6.18, 6.20.3), carrying what analysis
+/// stores for such a name (gate BD2 K3): a typedef's type as the target, a
+/// type parameter as the qualifier. The resolver then selects that
+/// declaration and never looks the spelling up.
+[[nodiscard]] inline TypeReference named_type_reference(
+    const Declaration& declaration)
+{
+    TypeReference named;
+    named.target.spelling = declaration.name;
+    if (declaration.form == DeclarationForm::type_parameter) {
+        named.qualifier.analyzed = true;
+        named.qualifier.type_parameter = declaration.id;
+    } else if (declaration.declared_type) {
+        named.target.target = *declaration.declared_type;
+    }
+    return named;
+}
 
 // A named constant usable as a casting size: a parameter, a local
 // parameter, or a class parameter kept as a constant property (IEEE
@@ -2547,6 +2700,11 @@ struct AssertionFormal {
     Direction direction { Direction::unknown };
     bool local { };
     std::vector<SourceToken> type_tokens;
+    // The named type (`t`, `p::t`) a typed formal is declared with, as
+    // analysis bound it where the declaration is (IEEE 1800-2023 16.8,
+    // 26.3; gate BD2 K3): its stored target, qualifier or class. Empty for
+    // an untyped formal or a type written with keywords or dimensions.
+    std::optional<TypeReference> type;
     std::string name;
     SourceSpanId name_source;
     std::vector<SourceToken> default_tokens;
@@ -2555,6 +2713,9 @@ struct AssertionFormal {
 
 struct AssertionLocalVariable {
     std::vector<SourceToken> type_tokens;
+    // The named type of the variable as analysis bound it, as for a formal
+    // (16.10).
+    std::optional<TypeReference> type;
     std::string name;
     SourceSpanId name_source;
     std::vector<SourceToken> declarator_tokens;
@@ -3136,6 +3297,13 @@ enum class NamedPackedDimensions : std::uint8_t {
 /// types, enumerations, and packed structures and unions.
 [[nodiscard]] NamedPackedDimensions compose_named_packed_dimensions(
     TypeReference& reference, const Hir& hir);
+
+/// The same for a reference whose named type is a type parameter bound to
+/// `bound` (`U [1:0]` with U bound to `logic` or to a typedef): `types`
+/// finds the type records a named bound selects through.
+[[nodiscard]] NamedPackedDimensions compose_packed_dimensions_over(
+    TypeReference& reference, const TypeReference& bound,
+    const std::function<const TypeDefinition*(TypeId)>& types);
 
 /// The independently serialized top-level collections whose logical
 /// identities cannot be validated by checking ID ranges alone.

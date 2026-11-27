@@ -2355,7 +2355,7 @@ Lowerer::hir_systemverilog_value_type(
         if (member == structure->members.end()) {
             return std::nullopt;
         }
-        return member->type;
+        return *semantic::SystemVerilogMemberType { *base, member->type };
     }
     // A class property, typed as the accessed specialization declares it
     // (IEEE 1800-2017 8.25).
@@ -2439,7 +2439,8 @@ Lowerer::hir_systemverilog_value_type(
         if (member == definition->systemverilog->members.end()) {
             return std::nullopt;
         }
-        current = member->type;
+        current = *semantic::SystemVerilogMemberType {
+            current, member->type };
         if (separator == std::string_view::npos) {
             break;
         }

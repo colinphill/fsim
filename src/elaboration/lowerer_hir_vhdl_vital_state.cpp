@@ -64,7 +64,7 @@ bool Lowerer::lower_hir_vhdl_vital_state_table_call(
 
     bool valid = true;
     const auto actuals = collect_hir_vital_actuals(source.procedure_arguments,
-        "FSIM-ELAB-VITAL-013", "VitalStateTable", valid);
+        "FSIM-ELAB-VITAL-013", "VITAL state table", valid);
     for (const auto& [formal, expression_id] : actuals.named) {
         if (formal != "result" && formal != "previousdatain"
             && formal != "statetable" && formal != "datain"
@@ -186,7 +186,10 @@ bool Lowerer::lower_hir_vhdl_vital_state_table_call(
             // DataIn is a STD_LOGIC_VECTOR formal; an aggregate actual takes
             // that type (IEEE 1076-2008 9.3.3.1, IEEE 1076.4 7.3.3).
             semantic::vhdl::SubtypeIndication data_type;
-            data_type.type_mark.spelling = "std_logic_vector";
+            data_type.provided_type
+                = semantic::vhdl::ProvidedType::std_logic_vector;
+            data_type.type_mark.spelling = std::string {
+                semantic::vhdl_provided_type_name(data_type.provided_type) };
             data_type.builtin_type = semantic::vhdl::BuiltinTypeIdentity::
                 ieee_std_logic_1164_std_logic_vector;
             data_type.domain = semantic::vhdl::ValueDomain::logic9;

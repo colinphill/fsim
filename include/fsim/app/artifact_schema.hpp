@@ -11,12 +11,12 @@ namespace fsim::app {
 
 inline constexpr std::uint32_t kRuntimeStateSchema = 138;
 inline constexpr std::uint32_t kSemanticStateSchema = 9;
-inline constexpr std::uint32_t kDesignIrStateSchema = 22;
-inline constexpr std::uint32_t kCompiledHirBundleSchema = 14;
-inline constexpr std::uint32_t kSystemVerilogConstraintHirStateSchema = 47;
+inline constexpr std::uint32_t kDesignIrStateSchema = 23;
+inline constexpr std::uint32_t kCompiledHirBundleSchema = 15;
+inline constexpr std::uint32_t kSystemVerilogConstraintHirStateSchema = 50;
 inline constexpr std::uint32_t kSystemVerilogCoverageStateSchema = 10;
 inline constexpr std::uint32_t kSystemVerilogUvmStateSchema = 3;
 inline constexpr std::uint32_t kSystemVerilogClassSpecializationStateSchema = 8;
-inline constexpr std::uint32_t kVhdlHirStateSchema = 30;
+inline constexpr std::uint32_t kVhdlHirStateSchema = 32;
 
 } // namespace fsim::app

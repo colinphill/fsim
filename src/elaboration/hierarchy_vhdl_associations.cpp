@@ -907,7 +907,13 @@ HierarchyBuilder::compiled_vhdl_component_port_signals(
         if (!actual || actual->vhdl == nullptr) {
             continue;
         }
-        if (actual->vhdl->kind != semantic::vhdl::ExpressionKind::name) {
+        // A name of a part of an object (`r.f`, 8.3) is an actual of its
+        // own, as an indexed or sliced name is.
+        const bool part_name = actual->vhdl->referenced_name
+            && actual->vhdl->referenced_name->selected
+            && actual->vhdl->referenced_name->selected_parts != 0U;
+        if (actual->vhdl->kind != semantic::vhdl::ExpressionKind::name
+            || part_name) {
             semantic::SpecializedHirAssociationBinding binding;
             binding.formal = ports[index];
             binding.kind = semantic::SpecializedHirAssociationKind::expression;
@@ -931,21 +937,11 @@ HierarchyBuilder::compiled_vhdl_component_port_signals(
             signals.emplace(ports[index].value(), local->signal);
             continue;
         }
-        auto name = std::string { actual->vhdl->referenced_name
-                ? actual->vhdl->referenced_name->text()
-                : std::string_view { actual->vhdl->text } };
-        if (actual->vhdl->referenced_name
-            && actual->vhdl->referenced_name->selected) {
-            const auto declaration = working_specialization.find_declaration(
-                *actual->vhdl->referenced_name->selected);
-            if (declaration && declaration->vhdl != nullptr) {
-                name = declaration->vhdl->name;
-            }
-        }
-        const auto signal = working_signals.find(name);
-        if (signal != working_signals.end()
-            && signal->second < design_.signals_.size()) {
-            signals.emplace(ports[index].value(), signal->second);
+        // The signal of the object analysis resolved the actual to (12.3).
+        if (const auto signal = compiled_vhdl_name_signal(working_signals,
+                *actual->vhdl, "component port actual");
+            signal && *signal < design_.signals_.size()) {
+            signals.emplace(ports[index].value(), *signal);
         }
     }
     return signals;

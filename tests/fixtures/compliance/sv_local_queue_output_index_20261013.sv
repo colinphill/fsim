@@ -20,7 +20,7 @@ module sv_local_queue_output_index;
     logic [127:0] wide_values[$];
     int long_index_values[$];
     longint index_value;
-    logic [31:0] unknown_index = 'x;
+    static logic [31:0] unknown_index = 'x;
 
     create_item(items[0]);
     if (items.size() != 1 || items[0].value != 42)

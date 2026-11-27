@@ -252,6 +252,13 @@ public:
         return nullptr;
     }
 
+    /// An identity binding of this layer only, ignoring enclosing scopes.
+    [[nodiscard]] const Value* find_storage_local(const StorageKey& key) const
+    {
+        const auto found = storage_.find(key);
+        return found == storage_.end() ? nullptr : &found->second;
+    }
+
     /// Insertion only: does nothing when an enclosing scope has the key.
     template <typename ValueArgument>
     bool emplace_storage(StorageKey key, ValueArgument&& value)

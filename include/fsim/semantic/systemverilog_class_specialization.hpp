@@ -245,18 +245,36 @@ using ClassSpecializationId = std::uint32_t;
 /// specialization binds the class parameter to a literal the design's pool
 /// holds for the value (Hir::intern_constant), so the binding reads the same
 /// in every unit.
+///
+/// A type actual written as a dependent name (`E #(V::t)`, V a type
+/// parameter of the instance bound to a class, IEEE 1800-2023 8.25.1) has
+/// `type` instead of a value: the type the name denotes in the instance
+/// (CompiledDesignResolver::systemverilog_dependent_type, resolved in the
+/// unit the class's actuals derive), `scope_class` the class type V denotes
+/// there and `scoped_typedef` the typedef selected from it. The
+/// specialization binds the parameter to the typedef of the specialization
+/// of `scope_class`: a typedef that renames a type under the canonical
+/// identity that type gets when the typedef is selected through a class type
+/// parameter (`C #(type X) ... E #(X::t)`); a structure or union the class
+/// declares, a type of that specialization (8.25), under an identity naming
+/// the specialization.
 struct ClassInstanceActual {
     ExpressionId expression;
     bool logic { };
     bool string { };
     bool real { };
     std::string text;
+    std::optional<TypeReference> type { };
+    std::optional<TypeReference> scope_class { };
+    TypeId scoped_typedef { };
 };
 
 /// The actuals of the class-handle type `type` (nested class-type actuals
 /// included) that read parameters of the design element instance `unit`,
-/// folded in that instance. Empty when no actual reads one. `real_value`
-/// folds an expression of real type (the caller owns the real evaluator).
+/// folded in that instance, and its type actuals named through a type
+/// parameter of the instance (ClassInstanceActual::type). Empty when no
+/// actual reads one. `real_value` folds an expression of real type (the
+/// caller owns the real evaluator).
 [[nodiscard]] std::vector<ClassInstanceActual> class_instance_actuals(
     const SpecializedHirUnit& unit, const TypeReference& type,
     const std::function<std::optional<double>(ExpressionId)>& real_value
@@ -349,6 +367,27 @@ public:
     /// Whether `id` runs under bindings of its own (class parameters or a
     /// generate iteration) rather than the bare declaration's.
     [[nodiscard]] bool bound(ClassSpecializationId id) const;
+    /// Whether `id` or a class of its base chain has parameters (IEEE
+    /// 1800-2023 8.25, 8.13): its members run in a class unit whose actual
+    /// identities bind them (unit_actual_identities).
+    [[nodiscard]] bool parameterized(ClassSpecializationId id) const;
+    /// The actual identity a class unit gives value parameter `parameter`,
+    /// the one a module parameter of that value gets (svconst-v3, which
+    /// elaboration encodes); none keeps the parameter's canonical identity,
+    /// which no evaluator decodes, beside its actual expression.
+    using ParameterIdentity = std::function<std::optional<std::string>(
+        const SpecializedClassParameter& parameter)>;
+    /// The actuals of the class unit of `id` (gate BD2 K4): for `id` and
+    /// then each base, its parameters, then the formals of the
+    /// instantiating context its parameters' actuals read
+    /// (context_bindings); a formal bound twice keeps its first actual. A
+    /// type parameter binds its type; a value parameter its actual
+    /// expression, with the identity `value` gives it. A class localparam
+    /// has none: the unit evaluates its initializer, which reads the
+    /// parameters (8.25). Empty unless parameterized(id).
+    [[nodiscard]] std::vector<SpecializedHirActualIdentity>
+    unit_actual_identities(ClassSpecializationId id,
+        const ParameterIdentity& value = { }) const;
     [[nodiscard]] std::optional<ClassSpecializationId> base(
         ClassSpecializationId id) const;
     /// The specialization in `id`'s base chain (itself included) whose
@@ -363,9 +402,6 @@ public:
     /// entries included.
     [[nodiscard]] const SpecializedClassMethod* method(
         ClassSpecializationId id, DeclarationId declaration) const;
-    /// The parameter bindings of `id` and of its bases.
-    [[nodiscard]] CompiledBindingFrame binding_frame(
-        ClassSpecializationId id) const;
 
 private:
     struct Live;

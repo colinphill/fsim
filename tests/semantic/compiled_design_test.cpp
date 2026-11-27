@@ -129,6 +129,47 @@ void test_integral_identity_memo()
     assert(!memo.parse("9223372036854775808"));
 }
 
+// The stored results analysis gives a VHDL operator node (gate BD2 E7.0,
+// E7.1), for the nodes these tests build by hand: the operator symbol the
+// parser assigns, and, for a node a test gives no declared function or
+// other typing result, the predefined operation (IEEE 1076-2019 9.2, 12.5)
+// typing stores for it. The folds read those results, never the text.
+void type_hand_built_operator(vhdl::Expression& expression)
+{
+    if (expression.kind != vhdl::ExpressionKind::unary
+        && expression.kind != vhdl::ExpressionKind::binary) {
+        return;
+    }
+    std::string symbol { expression.text };
+    for (auto& character : symbol) {
+        if (character >= 'A' && character <= 'Z') {
+            character = static_cast<char>(character - 'A' + 'a');
+        }
+    }
+    const auto op = fsim::support::vhdl_operator_of_symbol(symbol);
+    if (op == fsim::support::VhdlOperator::none) {
+        return;
+    }
+    expression.operator_symbol = op;
+    if (!expression.resolved_declaration
+        && expression.predefined_operation == vhdl::PredefinedOperation::none
+        && expression.resolved_standard == fsim::support::StandardDeclaration::none
+        && expression.interpretation == vhdl::Interpretation::none) {
+        expression.predefined_operation
+            = vhdl::predefined_operation_of(op, expression.operands.size());
+        if (expression.predefined_operation != vhdl::PredefinedOperation::none) {
+            expression.interpretation = vhdl::Interpretation::operation;
+        }
+    }
+}
+
+void type_hand_built_operators(vhdl::Hir& hir)
+{
+    for (auto& expression : hir.mutable_expressions()) {
+        type_hand_built_operator(expression);
+    }
+}
+
 struct LinkBundleBuilder {
     Model model;
     sv::Hir systemverilog;
@@ -388,6 +429,7 @@ struct LinkBundleBuilder {
 
     CompiledDesign finish()
     {
+        type_hand_built_operators(vhdl_hir);
         return CompiledDesign { std::move(model),
             std::move(systemverilog), std::move(vhdl_hir) };
     }
@@ -571,6 +613,7 @@ CompiledDesign make_compiled_design()
         vhdl::UnitKind::psl_verification_unit,
         {}, "vhdl_psl");
 
+    type_hand_built_operators(vhdl_hir);
     return CompiledDesign {
         std::move(model), std::move(systemverilog), std::move(vhdl_hir) };
 }
@@ -1354,6 +1397,16 @@ ExpressionId add_sv_dependent_expression(LinkBundleBuilder& builder,
     expression.text = text;
     expression.source = builder.source;
     expression.origin = builder.origin;
+    // The declaration analysis stores for a name of one parameter (gate
+    // BD2 K3: readers take the stored selection, never the text).
+    if (dependencies.parameters.size() == 1U) {
+        sv::Name name;
+        name.spelling = text;
+        name.source = builder.source;
+        name.selected = dependencies.parameters.front();
+        name.overloads.push_back(dependencies.parameters.front());
+        expression.referenced_name = std::move(name);
+    }
     expression.dependencies = std::move(dependencies);
     builder.systemverilog.mutable_expressions().push_back(
         std::move(expression));
@@ -1815,6 +1868,7 @@ vhdl::Expression vhdl_expression(
     result.source = unit.source;
     result.origin = unit.origin;
     result.operands = std::move(operands);
+    type_hand_built_operator(result);
     return result;
 }
 
@@ -3626,10 +3680,14 @@ void test_compiled_systemverilog_resolver_enum_literal_duplicates()
     assert(retained_result.status == CompiledResolutionStatus::unique);
     assert(retained_result.unique() == enum_literal);
 
+    // Analysis resolves a name with no stored selection by visibility; a
+    // reader never does (gate BD2 K3).
     sv::Name lexical;
     lexical.spelling = "READY";
     lexical.source = builder.source;
-    const auto lexical_result = resolver.resolve_systemverilog_name(
+    assert(resolver.resolve_systemverilog_name(lexical, scope).status
+        == CompiledResolutionStatus::not_found);
+    const auto lexical_result = resolver.analyze_systemverilog_name(
         lexical, scope);
     assert(lexical_result.status == CompiledResolutionStatus::unique);
     assert(lexical_result.unique() == enum_literal);
@@ -3637,7 +3695,7 @@ void test_compiled_systemverilog_resolver_enum_literal_duplicates()
     sv::Name imported;
     imported.spelling = "CONFLICT";
     imported.source = builder.source;
-    const auto imported_result = resolver.resolve_systemverilog_name(
+    const auto imported_result = resolver.analyze_systemverilog_name(
         imported, scope);
     assert(imported_result.status == CompiledResolutionStatus::ambiguous);
     assert(std::ranges::find(
@@ -3821,7 +3879,10 @@ void test_compiled_systemverilog_resolver_expression_targets()
     retained.overloads.push_back(payload);
     assert(resolver.resolve_systemverilog_name(retained, scope).unique()
         == payload);
-    retained.spelling = "missing";
+    // A reader takes the stored selection and never the spelling (gate BD2
+    // K3): a name with none denotes nothing.
+    retained.selected.reset();
+    retained.overloads.clear();
     assert(resolver.resolve_systemverilog_name(retained, scope).status
         == CompiledResolutionStatus::not_found);
     assert(resolver.resolve_systemverilog_expression(member).unique()
@@ -3896,16 +3957,18 @@ void test_compiled_systemverilog_resolver_synthetic_type_designator()
     assert(effective->value_form
         == sv::TypeForm::unpacked_structure);
 
+    // A reference that carries only a spelling selects nothing: the
+    // resolver never looks a type name's spelling up again (gate BD2 K3,
+    // k3sv5); analysis stores the target, as above.
     sv::TypeReference spelling_only;
     spelling_only.target.source = builder.source;
     spelling_only.target.spelling = "control_t";
     const auto resolved_spelling = resolver.effective_systemverilog_type(
         spelling_only, scope);
     assert(resolved_spelling);
-    assert(resolved_spelling->target.target == type);
+    assert(!resolved_spelling->target.target.valid());
     assert(resolved_spelling->target.spelling == "control_t");
-    assert(resolved_spelling->value_form
-        == sv::TypeForm::unpacked_structure);
+    assert(!resolved_spelling->value_form);
 }
 
 void test_compiled_design_specialization()
@@ -4300,42 +4363,36 @@ void test_compiled_design_resolver_generic_callable_profile()
     const auto concrete_body = add_callable(
         vhdl::DeclarationForm::function,
         "accept", boolean_subtype, true);
-    const auto type_expression = builder.model.add_expression_identity(
-        scope, builder.source, builder.origin);
-    vhdl::Expression type_expression_record;
-    type_expression_record.id = type_expression;
-    type_expression_record.scope = scope;
-    type_expression_record.kind = vhdl::ExpressionKind::name;
-    type_expression_record.text = "integer";
-    type_expression_record.referenced_name.emplace();
-    type_expression_record.referenced_name->spelling = "integer";
-    type_expression_record.referenced_name->canonical = "integer";
-    type_expression_record.referenced_name->analyzed = true;
-    type_expression_record.source = builder.source;
-    type_expression_record.origin = builder.origin;
-    builder.vhdl_hir.mutable_expressions().push_back(
-        std::move(type_expression_record));
     auto design = builder.finish();
     const CompiledDesignResolver unresolved { design, unit };
     assert(unresolved.vhdl_callable_profile_matches(
         unspecified_declaration, concrete_body));
-    assert(unresolved.vhdl_callable_profiles_homographic(
-        unspecified_declaration, concrete_body));
     assert(!unresolved.vhdl_callable_profile_matches(
         expected, candidate));
-    const std::array formals { type_formal };
-    vhdl::Association association;
-    association.expression = type_expression;
-    const std::array associations { association };
-    const auto frame = unresolved.bind_vhdl_generics(
-        formals, associations, scope);
-    assert(frame && frame->front().vhdl_type);
-    assert(frame->front().vhdl_type->type_mark.spelling == "integer");
-    const std::array frames { *frame };
-    const CompiledDesignResolver resolved {
-        design, unit, nullptr, frames };
+    // The formal type bound to INTEGER by the specialization's actual (gate
+    // BD2 K4 C1: the elaborated generic map, never a binding frame).
+    SpecializedHirActualIdentity type_actual;
+    type_actual.declaration = type_formal;
+    type_actual.identity = "integer";
+    type_actual.vhdl_type = integer_subtype;
+    const std::array type_actuals { type_actual };
+    const auto bound = make_specialized_hir_unit(design, unit, type_actuals);
+    assert(bound);
+    const CompiledDesignResolver resolved { *bound };
     assert(resolved.vhdl_callable_profile_matches(
         expected, candidate));
+
+    // A formal generic subprogram denotes the actual analysis stored for
+    // the specialization's generic map (gate BD2 K4 B2): with no
+    // specialization it denotes no subprogram. The actual resolves as the
+    // subprogram it is.
+    const auto formal_callee = unresolved.resolve_vhdl_callable(expected);
+    assert(formal_callee.status == CompiledResolutionStatus::not_found);
+    assert(formal_callee.candidates.empty());
+    const auto actual_callee = unresolved.resolve_vhdl_callable(candidate);
+    assert(actual_callee.status == CompiledResolutionStatus::unique);
+    assert(actual_callee.candidates.size() == 1U);
+    assert(actual_callee.candidates.front().body == candidate);
 }
 
 void test_compiled_vhdl_resolver_retained_time_layout()
@@ -4739,7 +4796,11 @@ void test_compiled_vhdl_resolver_active_formal_range_direction()
             std::move(expression));
         return id;
     };
+    // Typing classifies each attribute name (16.2): the stored
+    // predefined_attribute is what later phases read.
     const auto add_attribute_expression = [&](const std::string& attribute,
+                                              const vhdl::PredefinedAttribute
+                                                  predefined,
                                               const ExpressionId prefix) {
         const auto id = builder.model.add_expression_identity(
             scope, builder.source, builder.origin);
@@ -4748,6 +4809,7 @@ void test_compiled_vhdl_resolver_active_formal_range_direction()
         expression.scope = scope;
         expression.kind = vhdl::ExpressionKind::call;
         expression.text = attribute;
+        expression.predefined_attribute = predefined;
         expression.operands.push_back(prefix);
         expression.source = builder.source;
         expression.origin = builder.origin;
@@ -4762,9 +4824,9 @@ void test_compiled_vhdl_resolver_active_formal_range_direction()
         const auto prefix = add_name_expression(name, formal);
         auto constraint = make_range(left, right, false, false);
         constraint.left_expression
-            = add_attribute_expression("'left", prefix);
+            = add_attribute_expression("'left", vhdl::PredefinedAttribute::left, prefix);
         constraint.right_expression
-            = add_attribute_expression("'right", prefix);
+            = add_attribute_expression("'right", vhdl::PredefinedAttribute::right, prefix);
         constraint.direction_from_bounds = true;
         return make_subtype({ std::move(constraint) }, false);
     };
@@ -4781,20 +4843,24 @@ void test_compiled_vhdl_resolver_active_formal_range_direction()
         fixed_source_formal, "fixed_source", 9, 6);
 
     auto design = builder.finish();
+    const std::array<SpecializedHirActualIdentity, 0> no_actuals { };
+    const auto base = make_specialized_hir_unit(design, unit, no_actuals);
+    assert(base);
     const auto assert_forwarded_range = [&](
         const DeclarationId formal, const DeclarationId actual,
         const vhdl::SubtypeIndication& local,
         const std::int64_t left, const std::int64_t right,
         const bool descending, const bool null_range) {
-        CompiledActualBinding binding;
-        binding.formal = formal;
-        binding.actual_declaration = actual;
-        const std::vector<CompiledBindingFrame> frames {
-            CompiledBindingFrame { binding }
-        };
-        const CompiledDesignResolver resolver {
-            design, unit, nullptr, frames
-        };
+        // The formal associated with the actual object by the
+        // specialization (gate BD2 K4 C1: no binding frame).
+        SpecializedHirActualIdentity association;
+        association.declaration = formal;
+        association.identity = "actual";
+        association.actual_declaration = actual;
+        const std::array associations { association };
+        const auto associated
+            = base->with_local_actual_identities(associations);
+        const CompiledDesignResolver resolver { associated };
         const auto effective = resolver.effective_vhdl_subtype(local, scope);
         assert(effective && effective->constraints.size() == 1U);
         const auto& result = effective->constraints.front();
@@ -4812,8 +4878,8 @@ void test_compiled_vhdl_resolver_active_formal_range_direction()
     assert_forwarded_range(source_formal, descending_null,
         descending_null_range, 4, 5, true, true);
 
-    // A constrained formal keeps its declared range even if an active frame
-    // carries a conflicting actual subtype.
+    // A constrained formal keeps its declared range even if its actual has
+    // a conflicting subtype.
     assert_forwarded_range(fixed_source_formal, ascending_actual,
         fixed_formal_range, 9, 6, true, false);
 }
@@ -4943,8 +5009,12 @@ void test_compiled_vhdl_resolver_scalar_range_direction()
             std::move(expression));
         return id;
     };
+    // Typing classifies each attribute name (16.2): the stored
+    // predefined_attribute is what later phases read.
     const auto add_attribute_expression = [&](
-        const std::string& attribute, const ExpressionId prefix) {
+        const std::string& attribute,
+        const vhdl::PredefinedAttribute predefined,
+        const ExpressionId prefix) {
         const auto id = builder.model.add_expression_identity(
             scope, builder.source, builder.origin);
         vhdl::Expression expression;
@@ -4952,6 +5022,7 @@ void test_compiled_vhdl_resolver_scalar_range_direction()
         expression.scope = scope;
         expression.kind = vhdl::ExpressionKind::call;
         expression.text = attribute;
+        expression.predefined_attribute = predefined;
         expression.operands.push_back(prefix);
         expression.source = builder.source;
         expression.origin = builder.origin;
@@ -4968,9 +5039,9 @@ void test_compiled_vhdl_resolver_scalar_range_direction()
         range.left = left;
         range.right = right;
         range.left_expression
-            = add_attribute_expression("'left", prefix);
+            = add_attribute_expression("'left", vhdl::PredefinedAttribute::left, prefix);
         range.right_expression
-            = add_attribute_expression("'right", prefix);
+            = add_attribute_expression("'right", vhdl::PredefinedAttribute::right, prefix);
         range.direction_from_bounds = true;
         range.source = builder.source;
         vhdl::SubtypeIndication subtype;
@@ -4984,9 +5055,9 @@ void test_compiled_vhdl_resolver_scalar_range_direction()
     const auto integer_prefix = add_name_expression(
         "integer_index_t", integer_declaration);
     inherited_discrete_range.left_expression
-        = add_attribute_expression("'left", integer_prefix);
+        = add_attribute_expression("'left", vhdl::PredefinedAttribute::left, integer_prefix);
     inherited_discrete_range.right_expression
-        = add_attribute_expression("'right", integer_prefix);
+        = add_attribute_expression("'right", vhdl::PredefinedAttribute::right, integer_prefix);
     builder.vhdl_hir.mutable_types()[discrete_type_index]
         .base.constraints.push_back(inherited_discrete_range);
 
@@ -5006,9 +5077,9 @@ void test_compiled_vhdl_resolver_scalar_range_direction()
     vhdl::RangeConstraint raw_array_range;
     raw_array_range.kind = vhdl::RangeKind::array_index;
     raw_array_range.left_expression
-        = add_attribute_expression("'left", raw_index_prefix);
+        = add_attribute_expression("'left", vhdl::PredefinedAttribute::left, raw_index_prefix);
     raw_array_range.right_expression
-        = add_attribute_expression("'right", raw_index_prefix);
+        = add_attribute_expression("'right", vhdl::PredefinedAttribute::right, raw_index_prefix);
     raw_array_range.direction_from_bounds = true;
     raw_array_range.source = builder.source;
     auto raw_vector_definition = std::ranges::find(
@@ -5093,8 +5164,10 @@ void test_compiled_vhdl_resolver_scalar_range_direction()
 void test_compiled_vhdl_resolver_enumeration_array_bounds()
 {
     LinkBundleBuilder builder { "resolver-enum-array-bounds.vhd" };
-    const auto unit = builder.add_vhdl_unit(UnitKind::vhdl_package,
-        vhdl::UnitKind::package, "enum_array_bounds");
+    // An entity: its generic takes an actual of a specialization (a
+    // package's generics are bound in its instances' 4.9 copies).
+    const auto unit = builder.add_vhdl_unit(UnitKind::vhdl_entity,
+        vhdl::UnitKind::entity, "enum_array_bounds");
     auto& package = builder.vhdl_unit(unit);
     const auto scope = builder.model.units()[unit.value()].scope;
     const auto add_declaration = [&](const DeclarationKind kind,
@@ -5463,22 +5536,27 @@ void test_compiled_vhdl_resolver_enumeration_array_bounds()
         && generic_default->constraints.front().left == 0
         && generic_default->constraints.front().right == 1);
 
-    CompiledActualBinding generic_binding;
-    generic_binding.formal = generic_constant;
-    generic_binding.expression = one;
-    const std::vector<CompiledBindingFrame> generic_frames {
-        CompiledBindingFrame { generic_binding }
-    };
-    const CompiledDesignResolver specialized_resolver {
-        design, unit, nullptr, generic_frames
-    };
+    // The generic's actual is the specialization's (gate BD2 K4 C1: no
+    // binding frame).
+    SpecializedHirActualIdentity generic_actual;
+    generic_actual.declaration = generic_constant;
+    generic_actual.identity = "'1'";
+    generic_actual.actual_expression = one;
+    const std::array<SpecializedHirActualIdentity, 0> no_actuals { };
+    const auto base = make_specialized_hir_unit(design, unit, no_actuals);
+    assert(base);
+    const std::array generic_actuals { generic_actual };
+    const auto specialized
+        = base->with_local_actual_identities(generic_actuals);
+    const CompiledDesignResolver specialized_resolver { specialized };
     assert_shape(specialized_resolver, generic_name);
-    generic_binding.expression = dynamic_name;
-    const std::vector<CompiledBindingFrame> dynamic_generic_frames {
-        CompiledBindingFrame { generic_binding }
-    };
+    generic_actual.identity = "Dynamic_Index";
+    generic_actual.actual_expression = dynamic_name;
+    const std::array dynamic_generic_actuals { generic_actual };
+    const auto dynamic_specialized
+        = base->with_local_actual_identities(dynamic_generic_actuals);
     const CompiledDesignResolver dynamic_specialized_resolver {
-        design, unit, nullptr, dynamic_generic_frames
+        dynamic_specialized
     };
     const auto dynamic_generic =
         dynamic_specialized_resolver.effective_vhdl_subtype(
@@ -5985,24 +6063,26 @@ void test_specialized_hir_unit()
     bound_range.right = 0;
     bound_range.descending = true;
     bound_vector.constraints.push_back(bound_range);
-    CompiledActualBinding bound_actual;
-    bound_actual.formal = fixture.entity_generic;
-    bound_actual.expression = vhdl_entity_expression.id;
-    const std::vector<CompiledBindingFrame> bound_frames {
-        { bound_actual }
+    // The bound's generic takes the specialization's actual, 17 (gate BD2
+    // K4 C1: no binding frame).
+    const std::vector<SpecializedHirActualIdentity> bound_vhdl_actuals {
+        { fixture.architecture_generic, "13" },
+        { fixture.entity_generic, "17", std::nullopt,
+            vhdl_entity_expression.id },
     };
-    const CompiledDesignResolver bound_resolver {
-        *specialized_vhdl, bound_frames
-    };
+    const auto bound_vhdl = make_specialized_hir_unit(
+        design, fixture.vhdl_architecture, bound_vhdl_actuals);
+    assert(bound_vhdl);
+    const CompiledDesignResolver bound_resolver { *bound_vhdl };
     const auto bound_type_identity = bound_resolver.stored_vhdl_type_identity(
-        bound_vector, specialized_vhdl->scope());
+        bound_vector, bound_vhdl->scope());
     assert(bound_type_identity
         && bound_type_identity->status == CompiledResolutionStatus::unique
         && !bound_type_identity->type
         && bound_type_identity->builtin_type
             == vhdl::BuiltinTypeIdentity::std_standard_bit_vector);
     const auto bound_effective = bound_resolver.effective_vhdl_subtype(
-        bound_vector, specialized_vhdl->scope());
+        bound_vector, bound_vhdl->scope());
     assert(bound_effective
         && bound_effective->executable_width == 18U
         && bound_effective->constraints.size() == 1U
@@ -7040,6 +7120,380 @@ void test_specialized_hir_vhdl_while_function()
     assert(!specialized->evaluate_integral_expression(duplicate_call));
     assert(specialized->evaluate_integral_expression(sized_sum_call)
         == std::optional<std::int64_t> { 26 });
+}
+
+// K4 B3 (design 3c, blockers B-1 and B-2): a derived parameter
+// specialization of an architecture fixes the formals of a package
+// function, which belong to no unit of the architecture.
+void test_specialized_hir_parameter_bindings()
+{
+    LinkBundleBuilder builder { "parameter-bindings.vhd" };
+    const auto entity = builder.add_vhdl_unit(UnitKind::vhdl_entity,
+        vhdl::UnitKind::entity, "E");
+    const auto architecture = builder.add_vhdl_unit(
+        UnitKind::vhdl_architecture, vhdl::UnitKind::architecture,
+        "RTL", "E");
+    builder.add_vhdl_unit(UnitKind::vhdl_entity, vhdl::UnitKind::entity,
+        "ForeignEntity");
+    // The package declaration holds the function's profile; a second
+    // package unit stands for the package body, which holds the function
+    // body. Neither is a unit of the architecture's specialization.
+    const auto package = builder.add_vhdl_unit(UnitKind::vhdl_package,
+        vhdl::UnitKind::package, "P");
+    const auto bodies = builder.add_vhdl_unit(UnitKind::vhdl_package,
+        vhdl::UnitKind::package, "P_BODIES");
+    const auto architecture_scope
+        = builder.model.units()[architecture.value()].scope;
+    const auto package_scope = builder.model.units()[package.value()].scope;
+    const auto bodies_scope = builder.model.units()[bodies.value()].scope;
+
+    vhdl::SubtypeIndication integer_subtype;
+    integer_subtype.type_mark.spelling = "integer";
+    vhdl::set_standard_mark(
+        integer_subtype, fsim::support::StandardDeclaration::integer);
+    vhdl::SubtypeIndication vector_subtype;
+    vector_subtype.type_mark.spelling = "bit_vector";
+    vhdl::set_standard_mark(
+        vector_subtype, fsim::support::StandardDeclaration::bit_vector);
+    vector_subtype.unconstrained = true;
+    vhdl::SubtypeIndication logic_subtype;
+    logic_subtype.type_mark.spelling = "std_ulogic";
+    logic_subtype.provided_type = vhdl::ProvidedType::std_ulogic;
+
+    const auto add_expression
+        = [&](const ScopeId scope, const vhdl::ExpressionKind kind,
+              std::string text, std::vector<ExpressionId> operands = { },
+              const std::optional<DeclarationId> selected = std::nullopt) {
+              const auto id = builder.model.add_expression_identity(
+                  scope, builder.source, builder.origin);
+              vhdl::Expression expression;
+              expression.id = id;
+              expression.scope = scope;
+              expression.kind = kind;
+              expression.text = std::move(text);
+              expression.operands = std::move(operands);
+              expression.source = builder.source;
+              expression.origin = builder.origin;
+              if (selected) {
+                  expression.referenced_name.emplace();
+                  expression.referenced_name->spelling = expression.text;
+                  expression.referenced_name->canonical = expression.text;
+                  expression.referenced_name->selected = selected;
+                  expression.referenced_name->analyzed = true;
+              }
+              builder.vhdl_hir.mutable_expressions().push_back(
+                  std::move(expression));
+              return id;
+          };
+    const auto add_declaration
+        = [&](const ScopeId scope, const DeclarationKind kind,
+              const vhdl::DeclarationForm form, std::string name,
+              const vhdl::ObjectClass object_class,
+              std::optional<vhdl::SubtypeIndication> subtype
+              = std::nullopt) {
+              const auto id = builder.model.add_declaration(
+                  scope, kind, name, builder.source, builder.origin);
+              vhdl::Declaration declaration;
+              declaration.id = id;
+              declaration.scope = scope;
+              declaration.form = form;
+              declaration.name = std::move(name);
+              declaration.object_class = object_class;
+              declaration.subtype = std::move(subtype);
+              declaration.source = builder.source;
+              declaration.origin = builder.origin;
+              builder.vhdl_hir.mutable_declarations().push_back(
+                  std::move(declaration));
+              return id;
+          };
+    const auto declaration_record = [&](const DeclarationId id)
+        -> vhdl::Declaration& {
+        const auto found = std::ranges::find(
+            builder.vhdl_hir.mutable_declarations(), id,
+            &vhdl::Declaration::id);
+        assert(found != builder.vhdl_hir.mutable_declarations().end());
+        return *found;
+    };
+    // A callable whose declarative region is a scope of its own, holding
+    // its formals (IEEE 1076-2008 4.2.2.1).
+    const auto add_callable
+        = [&](const UnitId unit, const ScopeId scope,
+              const DeclarationKind kind, const vhdl::DeclarationForm form,
+              const std::string& name, const bool defined) {
+              const auto callable = add_declaration(scope, kind, form, name,
+                  vhdl::ObjectClass::constant);
+              const auto nested = builder.model.add_scope(
+                  unit, scope, name, builder.source, builder.origin);
+              auto& record = declaration_record(callable);
+              record.nested_scope = nested;
+              record.callable.emplace();
+              record.callable->function
+                  = form == vhdl::DeclarationForm::function;
+              record.callable->pure = true;
+              record.callable->defined = defined;
+              return std::pair { callable, nested };
+          };
+
+    std::optional<TypeId> unused_type;
+    const auto generic = add_vhdl_actual(builder, entity,
+        vhdl::DeclarationForm::generic_constant, "G", unused_type);
+    const auto payload_value = add_expression(architecture_scope,
+        vhdl::ExpressionKind::integer_literal, "3");
+    const auto payload = add_declaration(architecture_scope,
+        DeclarationKind::constant, vhdl::DeclarationForm::constant,
+        "payload", vhdl::ObjectClass::constant, integer_subtype);
+    builder.vhdl_unit(architecture).declarations.push_back(payload);
+    ResidualDependencies generate_dependencies;
+    generate_dependencies.generics.push_back(generic);
+    const auto generate = add_vhdl_dependent_generate(
+        builder, architecture, generate_dependencies);
+    const auto generate_instance = add_vhdl_generate_instance(
+        builder, architecture, generate, "generated_child");
+
+    // package P: function f(a : integer; w : bit_vector) return integer;
+    //            procedure p(variable v : inout integer);
+    const auto [profile, profile_scope] = add_callable(package,
+        package_scope, DeclarationKind::function,
+        vhdl::DeclarationForm::function, "f", false);
+    const auto profile_a = add_declaration(profile_scope,
+        DeclarationKind::constant, vhdl::DeclarationForm::constant, "a",
+        vhdl::ObjectClass::constant, integer_subtype);
+    const auto profile_w = add_declaration(profile_scope,
+        DeclarationKind::constant, vhdl::DeclarationForm::constant, "w",
+        vhdl::ObjectClass::constant, vector_subtype);
+    declaration_record(profile).callable->formals = { profile_a, profile_w };
+    declaration_record(profile).callable->return_type = integer_subtype;
+    const auto [procedure, procedure_scope] = add_callable(package,
+        package_scope, DeclarationKind::procedure,
+        vhdl::DeclarationForm::procedure, "p", true);
+    const auto procedure_v = add_declaration(procedure_scope,
+        DeclarationKind::variable, vhdl::DeclarationForm::variable, "v",
+        vhdl::ObjectClass::variable, integer_subtype);
+    declaration_record(procedure).callable->formals = { procedure_v };
+    builder.vhdl_unit(package).declarations = { profile, procedure };
+
+    // The body of f, with a local constant and a nested function g(k)
+    // that reads f's formal up-level.
+    const auto [body, body_scope] = add_callable(bodies, bodies_scope,
+        DeclarationKind::function, vhdl::DeclarationForm::function, "f",
+        true);
+    const auto body_a = add_declaration(body_scope,
+        DeclarationKind::constant, vhdl::DeclarationForm::constant, "a",
+        vhdl::ObjectClass::constant, integer_subtype);
+    const auto body_w = add_declaration(body_scope,
+        DeclarationKind::constant, vhdl::DeclarationForm::constant, "w",
+        vhdl::ObjectClass::constant, vector_subtype);
+    const auto body_s = add_declaration(body_scope,
+        DeclarationKind::constant, vhdl::DeclarationForm::constant, "s",
+        vhdl::ObjectClass::constant, logic_subtype);
+    const auto body_s_name = add_expression(body_scope,
+        vhdl::ExpressionKind::name, "s", { }, body_s);
+    const auto local = add_declaration(body_scope,
+        DeclarationKind::constant, vhdl::DeclarationForm::constant, "c",
+        vhdl::ObjectClass::constant, integer_subtype);
+    const auto body_a_name = add_expression(body_scope,
+        vhdl::ExpressionKind::name, "a", { }, body_a);
+    const auto body_a_plus_one = add_expression(body_scope,
+        vhdl::ExpressionKind::binary, "+",
+        { add_expression(body_scope, vhdl::ExpressionKind::name, "a", { },
+              body_a),
+            add_expression(body_scope,
+                vhdl::ExpressionKind::integer_literal, "1") });
+    declaration_record(local).initializer = body_a_plus_one;
+    const auto [nested, nested_scope] = add_callable(bodies, body_scope,
+        DeclarationKind::function, vhdl::DeclarationForm::function, "g",
+        true);
+    const auto nested_k = add_declaration(nested_scope,
+        DeclarationKind::constant, vhdl::DeclarationForm::constant, "k",
+        vhdl::ObjectClass::constant, integer_subtype);
+    declaration_record(nested).callable->formals = { nested_k };
+    declaration_record(nested).callable->return_type = integer_subtype;
+    const auto up_level_product = add_expression(nested_scope,
+        vhdl::ExpressionKind::binary, "*",
+        { add_expression(nested_scope, vhdl::ExpressionKind::name, "a",
+              { }, body_a),
+            add_expression(nested_scope, vhdl::ExpressionKind::name, "k",
+                { }, nested_k) });
+    declaration_record(body).callable->formals = { body_a, body_w, body_s };
+    declaration_record(body).callable->return_type = integer_subtype;
+    declaration_record(body).children = {
+        body_a, body_w, body_s, local, nested };
+    declaration_record(nested).children = { nested_k };
+    builder.vhdl_unit(bodies).declarations = { body };
+
+    auto design = builder.finish();
+    assert(design.valid());
+    const std::vector<SpecializedHirActualIdentity> actuals {
+        { generic, "11" },
+    };
+    auto base = make_specialized_hir_unit(design, architecture, actuals);
+    assert(base);
+    // The base replaces a record of its own unit, so its replacement
+    // vector is not empty, and selects a generate its construction left
+    // undecided.
+    auto replaced_payload = *design.find_declaration(payload)->vhdl;
+    replaced_payload.initializer = payload_value;
+    assert(base->replace(replaced_payload));
+    assert(base->vhdl_declarations().size() == 1U);
+    assert(base->select_generate(generate));
+
+    vhdl::SubtypeIndication narrowed = vector_subtype;
+    vhdl::RangeConstraint index;
+    index.kind = vhdl::RangeKind::array_index;
+    index.left = 7;
+    index.right = 0;
+    index.descending = true;
+    narrowed.constraints = { index };
+    narrowed.unconstrained = false;
+    const std::vector<SpecializedHirParameterBinding> bindings {
+        { body_a, 10, std::nullopt },
+        { profile_a, 10, std::nullopt },
+        { body_w, std::nullopt, narrowed },
+        { profile_w, std::nullopt, narrowed },
+    };
+
+    // (1) A package function's body and profile formals are fixed in an
+    // architecture-based unit; replace() refuses them (their scopes belong
+    // to no unit of the architecture's specialization, B-1).
+    auto refused = *base;
+    auto replaced_w = *design.find_declaration(body_w)->vhdl;
+    replaced_w.subtype = narrowed;
+    assert(!refused.replace(replaced_w));
+    const auto derived = base->with_parameter_bindings(bindings);
+    assert(derived);
+    assert(derived->unit() == architecture);
+    for (const auto formal : { body_w, profile_w }) {
+        const auto view = derived->find_declaration(formal);
+        assert(view && view->vhdl != nullptr && view->vhdl->subtype);
+        assert(*view->vhdl->subtype == narrowed);
+        assert(view->vhdl->id == formal);
+        assert(view->vhdl->scope
+            == design.find_declaration(formal)->vhdl->scope);
+        assert(base->find_declaration(formal)->vhdl
+            == design.find_declaration(formal)->vhdl);
+        assert(
+            base->find_declaration(formal)->vhdl->subtype->unconstrained);
+    }
+    assert(derived->vhdl_parameter_declarations().size() == 2U);
+    assert(std::ranges::is_sorted(derived->vhdl_parameter_declarations(),
+        { }, &vhdl::Declaration::id));
+    assert(base->vhdl_parameter_declarations().empty());
+    for (const auto formal : { body_a, profile_a }) {
+        const auto* value
+            = derived->specialization().actual_identities.find(formal);
+        assert(value != nullptr && value->identity == "10"
+            && value->parameter_value && !value->actual_expression);
+        assert(!base->specialization().actual_identities.find(formal));
+        // A value fixes no subtype: the formal keeps its record.
+        assert(derived->find_declaration(formal)->vhdl
+            == design.find_declaration(formal)->vhdl);
+    }
+
+    // (2) The base's replacement records are shared, not copied (B-2).
+    assert(derived->vhdl_declarations().data()
+        == base->vhdl_declarations().data());
+    assert(derived->find_declaration(payload)->vhdl
+        == &base->vhdl_declarations().front());
+
+    // (3) Generate selection is not re-run: the derived unit keeps the
+    // base's tables, including the selection a reconstruction (as
+    // with_overlay does) drops.
+    assert(std::ranges::equal(
+        derived->selected_generates(), base->selected_generates()));
+    assert(std::ranges::find(derived->selected_generates(), generate)
+        != derived->selected_generates().end());
+    assert(std::ranges::equal(derived->selected_generate_instance_ids(),
+        base->selected_generate_instance_ids()));
+    assert(std::ranges::find(derived->selected_generate_instance_ids(),
+               generate_instance)
+        != derived->selected_generate_instance_ids().end());
+    assert(std::ranges::equal(
+        derived->unselected_generates(), base->unselected_generates()));
+    assert(std::ranges::equal(derived->instance_ids(), base->instance_ids()));
+    assert(std::ranges::equal(
+        derived->active_instance_ids(), base->active_instance_ids()));
+    const auto reconstructed = base->with_local_actual_identities({ });
+    assert(std::ranges::find(reconstructed.selected_generates(), generate)
+        == reconstructed.selected_generates().end());
+
+    // (4) The unit's evaluator reads a fixed value through its actual
+    // identity; the base has no value for the formal.
+    assert(derived->evaluate_integral_expression(body_a_name)
+        == std::optional<std::int64_t> { 10 });
+    assert(derived->evaluate_integral_expression(body_a_plus_one)
+        == std::optional<std::int64_t> { 11 });
+    assert(!base->evaluate_integral_expression(body_a_name));
+    // A STD_ULOGIC formal's value is its position (16.7): '1' reads as its
+    // bit, 'U' has no integral value (an elaboration identity "0" would
+    // read as '0').
+    const auto logic_one = base->with_parameter_bindings(
+        std::vector<SpecializedHirParameterBinding> {
+            { body_s, 3, std::nullopt } });
+    assert(logic_one);
+    assert(logic_one->evaluate_integral_expression(body_s_name)
+        == std::optional<std::int64_t> { 1 });
+    const auto logic_uninitialized = base->with_parameter_bindings(
+        std::vector<SpecializedHirParameterBinding> {
+            { body_s, 0, std::nullopt } });
+    assert(logic_uninitialized);
+    assert(!logic_uninitialized->evaluate_integral_expression(body_s_name));
+
+    // (5) A second derivation from the base fixes other formals, and a
+    // nested callable derives from its lexical parent's derived unit.
+    const std::vector<SpecializedHirParameterBinding> other_bindings {
+        { body_a, 12, std::nullopt },
+    };
+    const auto other = base->with_parameter_bindings(other_bindings);
+    assert(other);
+    assert(other->evaluate_integral_expression(body_a_name)
+        == std::optional<std::int64_t> { 12 });
+    assert(other->vhdl_parameter_declarations().empty());
+    assert(other->find_declaration(body_w)->vhdl
+        == design.find_declaration(body_w)->vhdl);
+    assert(other->vhdl_declarations().data()
+        == base->vhdl_declarations().data());
+    assert(derived->evaluate_integral_expression(body_a_name)
+        == std::optional<std::int64_t> { 10 });
+    const std::vector<SpecializedHirParameterBinding> nested_bindings {
+        { nested_k, 3, std::nullopt },
+    };
+    const auto nested_derived
+        = derived->with_parameter_bindings(nested_bindings);
+    assert(nested_derived);
+    assert(nested_derived->evaluate_integral_expression(up_level_product)
+        == std::optional<std::int64_t> { 30 });
+    assert(nested_derived->vhdl_parameter_declarations().size() == 2U);
+    assert(*nested_derived->find_declaration(body_w)->vhdl->subtype
+        == narrowed);
+    const auto other_nested = other->with_parameter_bindings(nested_bindings);
+    assert(other_nested);
+    assert(other_nested->evaluate_integral_expression(up_level_product)
+        == std::optional<std::int64_t> { 36 });
+
+    // (6) A formal is fixed once, and only a formal is fixed.
+    const auto refuses
+        = [](const SpecializedHirUnit& unit,
+              std::vector<SpecializedHirParameterBinding> list) {
+              return !unit.with_parameter_bindings(list);
+          };
+    assert(refuses(*base, { { body_a, 1, std::nullopt },
+        { body_a, 2, std::nullopt } }));
+    assert(refuses(*derived, { { body_w, std::nullopt, narrowed } }));
+    assert(refuses(*derived, { { body_a, 6, std::nullopt } }));
+    assert(refuses(*nested_derived, { { nested_k, 4, std::nullopt } }));
+    assert(refuses(*base, { }));
+    assert(refuses(*base, { { body_a, std::nullopt, std::nullopt } }));
+    assert(refuses(*base, { { local, 1, std::nullopt } }));
+    assert(refuses(*base, { { payload, 1, std::nullopt } }));
+    assert(refuses(*base, { { generic, 1, std::nullopt } }));
+    assert(refuses(*base, { { body, 1, std::nullopt } }));
+    // A variable formal (mode inout) has no one value in the activation.
+    assert(refuses(*base, { { procedure_v, 1, std::nullopt } }));
+    // A subtype keeps the formal's type mark.
+    assert(refuses(*base, { { body_w, std::nullopt, integer_subtype } }));
+    assert(base->with_parameter_bindings(
+        std::vector<SpecializedHirParameterBinding> {
+            { procedure_v, std::nullopt, integer_subtype } }));
 }
 
 void test_specialized_hir_vhdl_integer_exponentiation()
@@ -8224,8 +8678,26 @@ void test_specialized_hir_vhdl_generated_packed_constant_iterator()
         std::move(region_record));
     builder.vhdl_unit(unit).declarations.push_back(region_declaration);
 
+    // Analysis declares the generate parameter (11.8) and selects it from
+    // each name that denotes it: the specialization reads that stored
+    // result, never the iterator spelling.
+    const auto iterator_declaration = builder.model.add_declaration(
+        branch_scope, DeclarationKind::constant, "gi",
+        builder.source, builder.origin);
+    {
+        vhdl::Declaration iterator_record;
+        iterator_record.id = iterator_declaration;
+        iterator_record.scope = branch_scope;
+        iterator_record.form = vhdl::DeclarationForm::generate_parameter;
+        iterator_record.name = "gi";
+        iterator_record.source = builder.source;
+        iterator_record.origin = builder.origin;
+        builder.vhdl_hir.mutable_declarations().push_back(
+            std::move(iterator_record));
+    }
     const auto iterator_name = add_expression(
-        branch_scope, vhdl::ExpressionKind::name, "gi");
+        branch_scope, vhdl::ExpressionKind::name, "gi", { },
+        iterator_declaration);
     const auto packed_initializer = add_expression(
         branch_scope, vhdl::ExpressionKind::call, "to_unsigned",
         { iterator_name, literal(branch_scope, 4) });
@@ -8300,6 +8772,7 @@ void test_specialized_hir_vhdl_generated_packed_constant_iterator()
     generate.kind = vhdl::GenerateKind::iterative;
     generate.label = "gen_syn";
     generate.iterator = "gi";
+    generate.parameter = iterator_declaration;
     generate.initial = literal(unit_scope, 0);
     generate.condition = binary(branch_scope, "<=", iterator_name,
         literal(branch_scope, 0));
@@ -8318,8 +8791,9 @@ void test_specialized_hir_vhdl_generated_packed_constant_iterator()
     assert(specialized);
     assert(!specialized->evaluate_vhdl_packed_value_declaration(alpha_i));
 
+    // The occurrence binds the parameter's declaration (11.8, 12.3).
     const std::array<SpecializedHirNamedIdentity, 1> iterator_identity {
-        SpecializedHirNamedIdentity { "GI", "5" }
+        SpecializedHirNamedIdentity { "gi", "5", iterator_declaration }
     };
     const auto occurrence
         = specialized->with_hierarchy_identities(iterator_identity);
@@ -8334,18 +8808,18 @@ void test_specialized_hir_vhdl_generated_packed_constant_iterator()
     assert(!occurrence.evaluate_vhdl_packed_value_declaration(shadowed));
 
     const std::array<SpecializedHirNamedIdentity, 1> invalid_identity {
-        SpecializedHirNamedIdentity { "gi", "not-static" }
+        SpecializedHirNamedIdentity { "gi", "not-static", iterator_declaration }
     };
     assert(!specialized->with_hierarchy_identities(invalid_identity)
                 .evaluate_vhdl_packed_value_declaration(alpha_i));
     const std::array<SpecializedHirNamedIdentity, 1> oversized_identity {
-        SpecializedHirNamedIdentity { "gi", "16" }
+        SpecializedHirNamedIdentity { "gi", "16", iterator_declaration }
     };
     assert(!specialized->with_hierarchy_identities(oversized_identity)
                 .evaluate_vhdl_packed_value_declaration(alpha_i));
     const std::array<SpecializedHirNamedIdentity, 2> ambiguous_identity {
-        SpecializedHirNamedIdentity { "gi", "5" },
-        SpecializedHirNamedIdentity { "GI", "5" },
+        SpecializedHirNamedIdentity { "gi", "5", iterator_declaration },
+        SpecializedHirNamedIdentity { "gi", "5", iterator_declaration },
     };
     assert(!specialized->with_hierarchy_identities(ambiguous_identity)
                 .evaluate_vhdl_packed_value_declaration(alpha_i));
@@ -8957,6 +9431,7 @@ void test_specialized_hir_vhdl_local_array_constant_function()
     denote_call(builder, helper_result, { to_unsigned });
     denote_call(builder, zero_cell, { to_unsigned });
     denote_call(builder, cell_sixty, { to_unsigned });
+    type_hand_built_operators(builder.vhdl_hir);
     CompiledDesign design { std::move(builder.model),
         std::move(builder.systemverilog), std::move(builder.vhdl_hir), { },
         std::move(references) };
@@ -9440,6 +9915,7 @@ void test_specialized_hir_vhdl_integer_array_constant_function()
         VhdlNativePackage::ieee_numeric_std, VhdlNativeName::to_unsigned,
         "to_unsigned");
     denote_call(builder, unsigned_result, { to_unsigned });
+    type_hand_built_operators(builder.vhdl_hir);
     CompiledDesign design { std::move(builder.model),
         std::move(builder.systemverilog), std::move(builder.vhdl_hir), { },
         std::move(references) };
@@ -13407,6 +13883,7 @@ void test_vhdl_package_member_index_contract()
         references.push_back(CompiledReference {
             CompiledReferenceKind::package, owner, "work",
             "Package_Second", {}, builder.source, second_package });
+        type_hand_built_operators(builder.vhdl_hir);
         CompiledDesign design { std::move(builder.model),
             std::move(builder.systemverilog), std::move(builder.vhdl_hir),
             {}, std::move(references) };
@@ -13862,6 +14339,7 @@ void run_compiled_design_tests()
     test_specialized_hir_unit();
     test_specialized_hir_parameter_bit_selection();
     test_specialized_hir_vhdl_while_function();
+    test_specialized_hir_parameter_bindings();
     test_specialized_hir_vhdl_integer_exponentiation();
     test_specialized_hir_vhdl_packed_constant_function();
     test_specialized_hir_vhdl_generated_packed_constant_iterator();
@@ -13896,4 +14374,56 @@ int run_verify_lookup_guard()
     std::cerr << "verify-lookup-guard: the unreported rename was not caught ("
               << renamed.size() << " units named renamed)\n";
     return 1;
+}
+
+// The build self-check of the linker's VHDL unit index (gate BD2 K6): the
+// index the metadata refresh builds is checked against a fresh build of it.
+// Run by fsim.verify-index-guard-linker-vhdl-units (CheckVerifyIndexGuard.cmake:
+// FSIM_VERIFY_LOOKUP_CORRUPT=linker-vhdl-units must abort it in verify mode
+// and nowhere else).
+int run_verify_lookup_linker_index_guard()
+{
+    LinkBundleBuilder builder { "verify-lookup-linker-index-guard.vhd" };
+    builder.add_vhdl_unit(
+        UnitKind::vhdl_entity, vhdl::UnitKind::entity, "Guarded");
+    auto design = builder.finish();
+    refresh_compiled_design_metadata(design);
+    return 0;
+}
+
+// The per-section guard of verify mode (gate BD2 K6): the lookup section is
+// looked up in a design with SystemVerilog content (make_link_provider) and
+// in one with VHDL content. With FSIM_VERIFY_LOOKUP_CORRUPT naming the
+// section its verify-mode check drops every bucket first, as a faulty section
+// builder would, and must abort. Run three ways by
+// tests/cmake/CheckVerifyIndexGuardSection.cmake; returns 0 when a design
+// holds the section, 3 when the section is empty in both guard designs (the
+// guard would prove nothing).
+int run_verify_lookup_section_guard(const std::string_view section)
+{
+    auto provider = make_link_provider();
+    bool content = provider.lookup_section_has_content(section);
+    LinkBundleBuilder builder { "verify-lookup-section-guard.vhd" };
+    const auto entity = builder.add_vhdl_unit(
+        UnitKind::vhdl_entity, vhdl::UnitKind::entity, "Guarded");
+    builder.add_vhdl_graph(entity, "Child", "1");
+    // Content for the sections the graph alone leaves empty: a declaration
+    // with a child, a loop with a bound, an external-name expression.
+    const auto declaration = builder.vhdl_hir.declarations().front().id;
+    const auto expression = builder.vhdl_hir.expressions().front().id;
+    builder.vhdl_hir.mutable_declarations().front().children.push_back(
+        declaration);
+    builder.vhdl_hir.mutable_statements().front().loop_initial = expression;
+    auto& external = builder.vhdl_hir.mutable_expressions().front();
+    external.kind = vhdl::ExpressionKind::call;
+    external.marker = fsim::support::ExpressionMarker::vhdl_external;
+    external.operands.push_back(expression);
+    auto design = builder.finish();
+    content = design.lookup_section_has_content(section) || content;
+    if (!content) {
+        std::cerr << "verify-lookup-section-guard: section " << section
+                  << " is empty in both guard designs\n";
+        return 3;
+    }
+    return 0;
 }

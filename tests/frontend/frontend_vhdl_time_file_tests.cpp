@@ -4,7 +4,6 @@
 #include "fsim/frontend/parser.hpp"
 #include "fsim/frontend/token.hpp"
 #include <algorithm>
-#include <limits>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -159,16 +158,14 @@ end architecture;
               == ValueDomain::Integer
           && architecture->parameters.front().type.builtin_nominal
           && architecture->parameters.front().type.nominal_type == "time"
-          && architecture->parameters.front().type.packed_range
-          && architecture->parameters.front().type.packed_range->left == 63
-          && architecture->parameters.front().type.packed_range->right == 0
-          && architecture->parameters.front().type.integer_range
-          // TIME includes negative values; only DELAY_LENGTH is
-          // non-negative (IEEE 1076-2008 16.3).
-          && architecture->parameters.front().type.integer_range->left
-              == std::numeric_limits<std::int64_t>::min()
-          && architecture->parameters.front().type.integer_range->right
-              == std::numeric_limits<std::int64_t>::max()
+          // The parser gives TIME a 64-bit representation only: the range
+          // of the TIME the mark denotes comes from analysis (IEEE
+          // 1076-2008 16.3), and a packed range would read as an index
+          // constraint.
+          && architecture->parameters.front().type.vhdl_integer_storage_width
+              == 64U
+          && !architecture->parameters.front().type.packed_range
+          && !architecture->parameters.front().type.integer_range
           && architecture->parameters.front().default_value.kind
               == ExpressionKind::Call
           && architecture->parameters.front().default_value.marker

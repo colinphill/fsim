@@ -600,14 +600,12 @@ int bind_settings_command(TclConfigurationState& state,
         Tcl_SetObjResult(interpreter, text_object(project::to_string(change)));
         return TCL_OK;
     }
-    const auto find = [&](const std::string_view instance) {
-        return std::ranges::find_if(configuration.bindings(),
-            [&](const auto& item) { return item.entry.instance == instance; });
-    };
+    // An instance path names the binding of exactly that path, as `add`
+    // keys it.
     if (action == "remove" && count > 2) {
         for (Tcl_Size index = 2; index < count; ++index) {
             const auto instance = text(arguments[index]);
-            if (find(instance) == configuration.bindings().end()) {
+            if (configuration.find_binding(instance) == nullptr) {
                 return fail(interpreter, "no binding for instance '"
                         + std::string { instance } + "'");
             }
@@ -620,8 +618,8 @@ int bind_settings_command(TclConfigurationState& state,
     }
     if (action == "show" && count == 3) {
         const auto instance = text(arguments[2]);
-        const auto found = find(instance);
-        if (found == configuration.bindings().end()) {
+        const auto* const found = configuration.find_binding(instance);
+        if (found == nullptr) {
             return fail(interpreter, "no binding for instance '"
                     + std::string { instance } + "'");
         }

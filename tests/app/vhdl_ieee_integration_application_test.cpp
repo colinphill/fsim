@@ -1537,7 +1537,10 @@ end architecture;
     };
     expect_vital_failure(
         "signal invalid : std_logic;", "invalid <= VitalBUF;",
-        "FSIM-ELAB-VITAL-003");
+        // VitalBUF has formals without defaults: its name without actuals
+        // is no function call and has no interpretation (9.3.4, 6.5.7.1):
+        // compile-time typing (12.5).
+        "FSIM-VHDL-TYPE-001");
     expect_vital_failure(
         "signal invalid : std_logic;",
         "invalid <= VitalExtendToFillDelay(\"01\")(0);",

@@ -10,6 +10,8 @@
 #include "fsim/semantic/compiled_design_vhdl_analysis.hpp"
 #include "fsim/semantic/compiled_design_vhdl_analysis_stamp.hpp"
 #include "../../src/app/application_compiled_environment.hpp"
+#include "../../src/app/application_compiled_environment_sv.hpp"
+#include "../../src/app/application_compiled_environment_vhdl.hpp"
 #include "fsim/project/project.hpp"
 #include "fsim/support/symbol.hpp"
 #include "fsim/support/vhdl_identifier.hpp"
@@ -24,6 +26,7 @@
 #include <stdexcept>
 #include <algorithm>
 #include <cstdint>
+#include <iterator>
 #include <optional>
 #include <span>
 #include <stdlib.h>
@@ -84,8 +87,10 @@ static std::vector<fsim::elaboration::Diagnostic> test_design_errors(
     return errors;
 }
 
-semantic::CompiledDesign compile_test_design(frontend::ParsedDesign parsed,
-    const std::span<const fsim::elaboration::Binding> bindings)
+// compile_test_design, also handing back the design's own units.
+static semantic::CompiledDesign compile_test_units(frontend::ParsedDesign parsed,
+    const std::span<const fsim::elaboration::Binding> bindings,
+    std::vector<semantic::UnitId>* const source_units)
 {
     // STD and IEEE come from the precompiled standard libraries, loaded and
     // linked as the check step does (gate BD D2). The design's own units are
@@ -104,6 +109,19 @@ semantic::CompiledDesign compile_test_design(frontend::ParsedDesign parsed,
         };
     }
     parsed = std::move(workspace.parsed);
+    // SystemVerilog sources bind their class uses against an empty compiled
+    // environment, as `fsim compile` binds sources compiled without a
+    // library (check step, before class resolution).
+    {
+        const semantic::CompiledDesign no_compiled_environment;
+        diagnostic::Engine environment_diagnostics;
+        if (!app::application_detail::prepare_compiled_systemverilog_environment(
+                parsed, no_compiled_environment, environment_diagnostics)) {
+            throw TestDesignAnalysisError {
+                test_design_errors(environment_diagnostics)
+            };
+        }
+    }
     std::vector<frontend::Diagnostic> class_diagnostics;
     (void)frontend::resolve_systemverilog_classes(
         parsed, class_diagnostics);
@@ -148,6 +166,13 @@ semantic::CompiledDesign compile_test_design(frontend::ParsedDesign parsed,
             workspace, identities, diagnostics)) {
         throw std::runtime_error { "test design: source units lost in the link" };
     }
+    // The SystemVerilog units are analyzed as `fsim compile` analyzes them
+    // (gate BD2 K3): every name, type name and scoped qualifier resolved
+    // once and stored, so no reader after analysis looks a spelling up.
+    if (!app::application_detail::resolve_compiled_systemverilog_environment(
+            workspace, diagnostics)) {
+        throw TestDesignAnalysisError { test_design_errors(diagnostics) };
+    }
     semantic::refresh_compiled_design_metadata(workspace);
     std::vector<semantic::VhdlInstanceBinding> instance_bindings;
     for (const auto& binding : bindings) {
@@ -175,7 +200,49 @@ semantic::CompiledDesign compile_test_design(frontend::ParsedDesign parsed,
     if (!semantic::instantiate_vhdl_package_bodies(workspace, diagnostics)) {
         throw TestDesignAnalysisError { test_design_errors(diagnostics) };
     }
+    if (source_units != nullptr) {
+        *source_units = workspace.source_units;
+    }
     return std::move(static_cast<semantic::CompiledDesign&>(workspace));
+}
+
+semantic::CompiledDesign compile_test_design(frontend::ParsedDesign parsed,
+    const std::span<const fsim::elaboration::Binding> bindings)
+{
+    return compile_test_units(std::move(parsed), bindings, nullptr);
+}
+
+std::vector<fsim::elaboration::Diagnostic> compile_diagnostics(
+    frontend::ParsedDesign parsed)
+{
+    std::optional<semantic::CompiledDesign> analyzed;
+    std::vector<semantic::UnitId> source_units;
+    try {
+        analyzed.emplace(compile_test_units(std::move(parsed), { }, &source_units));
+    } catch (const TestDesignAnalysisError& error) {
+        return error.diagnostics;
+    }
+    std::vector<fsim::elaboration::Diagnostic> result;
+    fsim::elaboration::VhdlAnalysisFacts facts;
+    // Each architecture and package of the design (packages and bodies are
+    // the package branch's; any other unit reports nothing).
+    for (const auto unit : source_units) {
+        auto found = fsim::elaboration::validate_vhdl_architecture_analysis(
+            *analyzed, unit, &facts);
+        result.insert(result.end(), std::make_move_iterator(found.begin()),
+            std::make_move_iterator(found.end()));
+    }
+    // Each package's completion in its body (4.8, 4.10:
+    // FSIM-FE-VHDECL-001..004), as the build of the design checks it with
+    // every package body present.
+    diagnostic::Engine package_diagnostics;
+    static_cast<void>(
+        app::application_detail::validate_and_link_vhdl_compiled_environment(
+            *analyzed, package_diagnostics, false));
+    for (auto& error : test_design_errors(package_diagnostics)) {
+        result.push_back(std::move(error));
+    }
+    return result;
 }
 
 void set_merge_constant_drivers(const bool enabled)

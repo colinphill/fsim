@@ -1260,32 +1260,6 @@ private:
                     }
                     return false;
                 }();
-                if (semantic::detail::verify_lookup_shadow()) {
-                    // BD2 E2 shadow (verify only): the 2ca63ec8 walk over
-                    // every unit.
-                    bool old_found { };
-                    for (const auto& candidate : units) {
-                        if (candidate.id == unit_record.id
-                            || lowercase(candidate.library)
-                                != lowercase(unit_record.library)
-                            || (lowercase(candidate.name)
-                                    != lowercase(unit_record.name)
-                                && lowercase(candidate.name)
-                                    != lowercase(unit_record.secondary_name))) {
-                            continue;
-                        }
-                        for (auto entry = first; entry != last; ++entry) {
-                            if (entry->second == candidate.scope.value()) {
-                                old_found = true;
-                            }
-                        }
-                    }
-                    if (old_found != indexed_found) {
-                        semantic::detail::lookup_shadow_mismatch(
-                            "application_time.cpp:user_physical_unit: "
-                            "units of the same library and name");
-                    }
-                }
                 if (indexed_found) {
                     return true;
                 }
@@ -1313,35 +1287,6 @@ private:
             sv_units_by_id_built_ = true;
             for (const auto& candidate : compiled_.systemverilog_hir.units()) {
                 sv_units_by_id_.try_emplace(candidate.id.value(), &candidate);
-            }
-            if (semantic::detail::verify_lookup_shadow()) {
-                // BD2 E2 shadow (verify only): the 2ca63ec8 find by id,
-                // checked once for every id of the table (the map holds
-                // exactly the first unit of each id, and the pass does not
-                // change the table, so each later lookup is that find).
-                const auto& hir_units = compiled_.systemverilog_hir.units();
-                // The 2ca63ec8 find returns the first unit of an id: walk
-                // the table in order, the first unit seen for an id is that
-                // answer, and the map must hold it.
-                std::unordered_set<std::uint32_t> seen_ids;
-                for (const auto& candidate : hir_units) {
-                    if (!seen_ids.insert(candidate.id.value()).second) {
-                        continue;
-                    }
-                    const auto mapped = sv_units_by_id_.find(
-                        candidate.id.value());
-                    if (mapped == sv_units_by_id_.end()
-                        || mapped->second != &candidate) {
-                        semantic::detail::lookup_shadow_mismatch(
-                            "application_time.cpp:declared_precision: first "
-                            "SystemVerilog HIR unit of an id");
-                    }
-                }
-                if (sv_units_by_id_.size() != seen_ids.size()) {
-                    semantic::detail::lookup_shadow_mismatch(
-                        "application_time.cpp:declared_precision: ids of "
-                        "the SystemVerilog HIR units");
-                }
             }
         }
         const auto found = sv_units_by_id_.find(unit.value());

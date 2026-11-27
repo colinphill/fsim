@@ -992,7 +992,7 @@ class fsim_uvm_explicit_component_registry;
                           "fsim_uvm_explicit_component_registry")
 endclass
 `uvm_analysis_imp_decl(_fsim)
-function void fsim_uvm_legacy_macro_calls;
+function automatic void fsim_uvm_legacy_macro_calls;
   fsim_uvm_macro_item request;
   `uvm_create(request)
   `uvm_do(request)

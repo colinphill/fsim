@@ -97,6 +97,37 @@ void VerilogParser::parse_parameter_overrides(
       "FSIM-SV-PARSE-055");
   bool saw_named = false;
   bool saw_positional = false;
+  // A class type named through a package or class scope with actuals of
+  // its own (`p::W#(shortint)`, IEEE 1800-2023 A.2.2.1 class_type), the
+  // whole actual: a data type, never an expression (A.2.4
+  // param_expression ::= mintypmax_expression | data_type).
+  const auto scoped_specialization_actual = [&]() {
+    if (!at(TokenKind::Identifier) || !at(TokenKind::Scope, 1)) {
+      return false;
+    }
+    std::size_t cursor = 0;
+    while (at(TokenKind::Identifier, cursor)
+           && at(TokenKind::Scope, cursor + 1U)) {
+      cursor += 2U;
+    }
+    if (!at(TokenKind::Identifier, cursor)
+        || !at(TokenKind::Hash, cursor + 1U)
+        || !at(TokenKind::LeftParen, cursor + 2U)) {
+      return false;
+    }
+    cursor += 2U;
+    std::size_t depth = 0;
+    do {
+      if (at(TokenKind::LeftParen, cursor)) {
+        ++depth;
+      } else if (at(TokenKind::RightParen, cursor)) {
+        --depth;
+      }
+      ++cursor;
+    } while (depth != 0U && !at(TokenKind::EndOfFile, cursor));
+    return depth == 0U
+        && (at(TokenKind::Comma, cursor) || at(TokenKind::RightParen, cursor));
+  };
   const auto begins_unambiguous_type_actual = [&]() {
     return keyword("byte") || keyword("shortint")
         || keyword("longint") || keyword("time")
@@ -110,6 +141,7 @@ void VerilogParser::parse_parameter_overrides(
         || at(TokenKind::LeftBracket)
         // A class specialization (`C#(8)::t`) is never an expression.
         || (at(TokenKind::Identifier) && at(TokenKind::Hash, 1))
+        || scoped_specialization_actual()
         // A packed array of a typedef name (`t[7:0]`, `p::t[3:0]`, 7.4.1).
         || (at(TokenKind::Identifier) && at(TokenKind::LeftBracket, 1)
             && (packed_typedef_types_.contains(current().text)
@@ -1302,6 +1334,28 @@ PortDirection VerilogParser::parse_direction() {
   return PortDirection::Unknown;
 }
 
+void VerilogParser::reject_packed_dimensions_over(const Type& type) {
+  // data_type takes packed dimensions only after an integer vector type, a
+  // packed aggregate, an enumeration or a type name (A.2.2.1); an integer
+  // type of predefined width shall not have them (7.4.1).
+  using Builtin = support::SystemVerilogBuiltinType;
+  const auto builtin = type.systemverilog_builtin;
+  if (!at(TokenKind::LeftBracket)
+      || !(type.systemverilog_type_of
+          || support::systemverilog_integer_atom(builtin)
+          || support::systemverilog_real_family(builtin)
+          || builtin == Builtin::string || builtin == Builtin::chandle
+          || builtin == Builtin::event)) {
+    return;
+  }
+  error(current(), "FSIM-SV-SEM-424",
+      "packed dimensions over '"
+          + std::string{type.systemverilog_type_of
+                  ? std::string_view{"type(...)"}
+                  : std::string_view{type.spelling}}
+          + "', which is not a packed type (IEEE 1800-2023 7.4.1)");
+}
+
 Type VerilogParser::default_verilog_type() {
   return systemverilog_net_type(support::SystemVerilogNetKind::wire);
 }
@@ -1992,6 +2046,7 @@ void VerilogParser::parse_declaration(DesignUnit& unit) {
     spec.type = packed_array_of_type(element, current().span);
   } else if (spec.type.named_type.empty()) {
     parse_optional_signedness(spec.type);
+    reject_packed_dimensions_over(spec.type);
     parse_optional_range(spec.type);
   }
   declare_member_enumerations(unit);
@@ -2586,6 +2641,7 @@ void VerilogParser::parse_procedural_declaration(Statement& block) {
   }
   if (type.named_type.empty()) {
     parse_optional_signedness(type);
+    reject_packed_dimensions_over(type);
     parse_optional_range(type);
   }
   // The literals of an enumeration declared here are declared in this
@@ -2604,6 +2660,31 @@ void VerilogParser::parse_procedural_declaration(Statement& block) {
     std::optional<Expression> initializer;
     if (match(TokenKind::Assign)) {
       initializer = parse_expression();
+      // A variable of a static task, function or block declared with an
+      // initializer needs an explicit `static` (or `automatic`) to show
+      // that the initialization runs once (IEEE 1800-2023 6.21, since
+      // 1800-2009; 1800-2005 has no such rule). Blocks of an automatic
+      // callable, of a class method, or of a unit declared automatic have
+      // automatic locals by default and need no keyword.
+      const bool in_callable = in_task_ || !current_function_name_.empty();
+      const bool default_automatic = in_callable
+          ? automatic_callable_
+          : unit_default_automatic_;
+      if (!local_parameter && !static_lifetime && !automatic
+          && !default_automatic
+          && language_ == Language::SystemVerilog2017
+          && keyword_set_rank(
+                 keyword_set_for_standard_revision(standard_revision_))
+              >= keyword_set_rank(keyword_set_for_standard_revision(
+                  StandardRevision::SystemVerilog2009))) {
+        error(
+            name,
+            "FSIM-SV-SEM-480",
+            "variable '" + name.text + "' is declared with an initializer "
+            "in a static task, function or block without an explicit "
+            "lifetime; declare it 'static' (initialized once) or "
+            "'automatic' (initialized on each entry) (IEEE 1800-2023 6.21)");
+      }
     }
     block.declarations.push_back(VariableDeclaration{
         name.text,

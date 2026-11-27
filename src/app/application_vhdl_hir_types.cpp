@@ -123,6 +123,11 @@ namespace fsim::app::application_detail {
             output.subtype->provided_type = *provided;
         }
         output.subtype->written_type_mark = std::move(representation);
+        // A STANDARD row has no model type (6.3): the target the builder
+        // found for the representation's spelling is dropped, so a design
+        // type named INTEGER or REAL (12.3: it hides the STANDARD one) is
+        // never its own base.
+        output.subtype->type_mark.target = { };
     }
     const auto type_id = ensure_type(
         input.name,
@@ -507,6 +512,20 @@ void VhdlHirBuilder::add_protected_payload(
         parent_origin,
         output.protected_members,
         &VhdlHirBuilder::add_alias);
+    // The attribute and group declarations and attribute specifications of
+    // a protected body (IEEE 1076-2008 5.6.3, 6.7, 7.2, 6.9, 6.10).
+    add_children(
+        input.vhdl_protected->vhdl_attributes,
+        member_scope,
+        parent_origin,
+        output.protected_members,
+        &VhdlHirBuilder::add_attribute);
+    add_children(
+        input.vhdl_protected->vhdl_groups,
+        member_scope,
+        parent_origin,
+        output.protected_members,
+        &VhdlHirBuilder::add_group);
     declaration(owner).children = output.protected_members;
 }
 } // namespace fsim::app::application_detail

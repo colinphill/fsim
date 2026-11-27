@@ -257,12 +257,14 @@ void verify(
 
 // A project binding (`fsim::bind add INSTANCE -target vhdl:...`, the
 // configuration's project::Binding) retargets a direct entity instantiation.
-// When every binding of the instance's label names one entity, analysis
-// decides the box default of that entity's formal generic subprogram at the
+// When exactly one binding TOP.L names the instance and it names an entity,
+// analysis decides the box default of that entity's formal generic subprogram at the
 // instantiation (IEEE 1076-2019 6.5.6.2): the F visible there (x + 10) is
-// B's actual, so B's output F(1) + 100 is 111. When bindings of the label
-// name different entities and the instance relies on a box default, the
-// default cannot be decided for every target: FSIM-VHDL-NAME-005.
+// B's actual, so B's output F(1) + 100 is 111. A binding names an instance
+// when each part of its path names the instance path's part, a VHDL basic
+// identifier ignoring case: a path spelled in upper case names the same
+// instance, and two bindings whose paths differ only in case both name it
+// (FSIM-ELAB-BIND-010).
 void verify_bound_box_defaults(const std::filesystem::path& directory) {
   const auto source = directory / "bound_box_default.vhd";
   {
@@ -445,26 +447,63 @@ end architecture;
     // w1 is elaborated first; whether elaboration goes on to w2 after the
     // error is not what this checks.
     assert(retargeted("bound_box_pair.w1.u", "bound_box_b"));
-    assert(std::ranges::none_of(
-        diagnostics.diagnostics(), [](const auto& diagnostic) {
-          return diagnostic.code == "FSIM-VHDL-NAME-005";
-        }));
   }
 
   {
-    // Two TOP.L bindings of the one instance u naming different entities
-    // (the paths differ only in case, so the configuration keeps both):
-    // analysis cannot decide the box default for every target.
+    // A binding path spelled in upper case names the VHDL instance u of the
+    // top: both parts are basic identifiers (IEEE 1076-2019 15.4.2), for
+    // analysis, which decides B's box default, and for elaboration, which
+    // retargets u to B.
+    const auto config = make("bound_box_top",
+        {{"BOUND_BOX_TOP.U", "vhdl:work.bound_box_b(rtl)", std::nullopt}});
+    fsim::diagnostic::Engine diagnostics;
+    auto project = fsim::app::build_project(config, diagnostics);
+    if (!project) {
+      for (const auto& diagnostic : diagnostics.diagnostics()) {
+        std::cerr << diagnostic.code << ": " << diagnostic.message << '\n';
+      }
+    }
+    assert(project);
+    fsim::app::Simulation simulation{
+        std::move(*project), config.run.max_deltas,
+        fsim::app::SimulationEngine::interpreter};
+    const auto result = simulation.run();
+    assert(result.status == fsim::runtime::RunStatus::completed);
+    const auto signal = simulation.find_signal("bound_box_top.s");
+    assert(signal);
+    assert(simulation.read_signal(*signal).to_msb_string() == bits(111));
+  }
+
+  {
+    // Two bindings whose paths differ only in case are two bindings, and
+    // both name the VHDL instance u (its parts are basic identifiers): a
+    // duplicate (FSIM-ELAB-BIND-010) whose message names the instance and
+    // both bindings as written. Analysis decides nothing from either, and
+    // elaboration elaborates no target for u.
     const auto config = make("bound_box_top",
         {{"bound_box_top.u", "vhdl:work.bound_box_b(rtl)", std::nullopt},
          {"BOUND_BOX_TOP.U", "vhdl:work.bound_box_c(rtl)", std::nullopt}});
     fsim::diagnostic::Engine diagnostics;
     const auto project = fsim::app::build_project(config, diagnostics);
     assert(!project);
+    const auto duplicates = std::ranges::count_if(
+        diagnostics.diagnostics(), [](const auto& diagnostic) {
+          return diagnostic.code == "FSIM-ELAB-BIND-010";
+        });
+    assert(duplicates == 1);
     assert(std::ranges::any_of(
         diagnostics.diagnostics(), [](const auto& diagnostic) {
-          return diagnostic.code == "FSIM-VHDL-NAME-005"
-              && diagnostic.message.find("'f'") != std::string::npos;
+          return diagnostic.code == "FSIM-ELAB-BIND-010"
+              && diagnostic.message.find("instance 'bound_box_top.u'")
+                  != std::string::npos
+              && diagnostic.message.find(
+                     "'bound_box_top.u' and 'BOUND_BOX_TOP.U' both name it")
+                  != std::string::npos;
+        }));
+    assert(std::ranges::none_of(
+        diagnostics.diagnostics(), [](const auto& diagnostic) {
+          return diagnostic.code == "FSIM-ELAB-BIND-011"
+              || diagnostic.code == "FSIM-ELAB-BIND-069";
         }));
   }
 }

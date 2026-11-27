@@ -496,13 +496,33 @@ Expression VhdlParser::parse_vhdl_name_suffixes(
             advance();
             const auto attribute = advance();
             const auto designator = detail::ascii_lower(attribute.text);
+            // A prefix that is an attribute denoting a type or subtype
+            // (16.2.2, 16.2.3: O'SUBTYPE, T'BASE, A'ELEMENT,
+            // A'DESIGNATED_SUBTYPE).
+            const bool type_prefix = prefix.kind == ExpressionKind::Call
+                && (prefix.text == "'subtype" || prefix.text == "'base"
+                    || prefix.text == "'element"
+                    || prefix.text == "'designated_subtype");
             std::vector<Expression> operands { std::move(prefix) };
-            const bool dimension_argument = designator == "left"
+            // The predefined attributes with a parameter (16.2): an array
+            // attribute's dimension, a value or position function of a type
+            // or subtype prefix (`O'SUBTYPE'IMAGE(x)`, 16.2.2; of an object
+            // prefix, 2019, they have none), a signal attribute's time
+            // (16.2.4). A parenthesis after any other attribute indexes or
+            // slices its value (8.1).
+            const bool value_function = designator == "image"
+                || designator == "value" || designator == "pos"
+                || designator == "val" || designator == "succ"
+                || designator == "pred" || designator == "leftof"
+                || designator == "rightof";
+            const bool parameter = designator == "left"
                 || designator == "right" || designator == "high"
                 || designator == "low" || designator == "length"
                 || designator == "range" || designator == "reverse_range"
-                || designator == "ascending";
-            if (dimension_argument && match(TokenKind::LeftParen)) {
+                || designator == "ascending" || designator == "delayed"
+                || designator == "stable" || designator == "quiet"
+                || (value_function && type_prefix);
+            if (parameter && match(TokenKind::LeftParen)) {
                 operands.push_back(parse_expression());
                 expect(TokenKind::RightParen, "')' after attribute argument",
                     "FSIM-VHDL-PARSE-120");
@@ -550,7 +570,8 @@ Expression VhdlParser::parse_expression(
     // IEEE 1076-2008 9.1: a relation has at most one relational operator and
     // a shift expression one shift operator; a sequence of logical operators
     // repeats one AND, OR, XOR or XNOR, and NAND or NOR takes two relations.
-    std::string previous_logical;
+    using Op = support::VhdlOperator;
+    Op previous_logical { Op::none };
     bool previous_relational { };
     bool previous_shift { };
     for (;;) {
@@ -559,14 +580,14 @@ Expression VhdlParser::parse_expression(
             break;
         }
         if (operation->precedence == 1) {
-            if (!previous_logical.empty()
-                && (operation->name != previous_logical
-                    || operation->name == "nand" || operation->name == "nor")) {
+            if (previous_logical != Op::none
+                && (operation->op != previous_logical
+                    || operation->op == Op::nand || operation->op == Op::nor)) {
                 error(current(), "FSIM-VHDL-PARSE-301",
                     "VHDL logical operators of different kinds, or a repeated NAND "
                     "or NOR, require parentheses");
             }
-            previous_logical = operation->name;
+            previous_logical = operation->op;
         } else if (operation->precedence == 3) {
             if (previous_relational) {
                 error(current(), "FSIM-VHDL-PARSE-301",
@@ -584,20 +605,23 @@ Expression VhdlParser::parse_expression(
         for (std::size_t index = 1; index < operation->token_count; ++index) {
             advance();
         }
-        if (operation->name == "xnor" || operation->name == "sll" || operation->name == "srl" || operation->name == "sla" || operation->name == "sra" || operation->name == "rol" || operation->name == "ror") {
+        const std::string symbol {
+            support::vhdl_operator_text(operation->op) };
+        const auto first_year
+            = support::vhdl_operator_first_year(operation->op, false);
+        if (first_year == 1993U) {
             require_vhdl_standard(
                 operator_token, VhdlStandard::Vhdl1993,
-                "the '" + operation->name + "' operator",
+                "the '" + symbol + "' operator",
                 "select VHDL-1993 or replace it with an explicitly declared "
                 "VHDL-1987 subprogram");
-        }
-        if (operation->name.starts_with('?')) {
+        } else if (first_year == 2008U) {
             require_vhdl_standard(
                 operator_token, VhdlStandard::Vhdl2008,
-                "the '" + operation->name + "' matching operator",
+                "the '" + symbol + "' matching operator",
                 "select VHDL-2008 or use an ordinary equality operator");
         }
-        if (operation->name == "**" && (at(TokenKind::Plus) || at(TokenKind::Minus))) {
+        if (operation->op == Op::power && (at(TokenKind::Plus) || at(TokenKind::Minus))) {
             error(current(), "FSIM-VHDL-PARSE-114",
                 "a signed VHDL exponent must be parenthesized");
         }
@@ -612,12 +636,10 @@ Expression VhdlParser::parse_expression(
         Expression right = parse_expression(
             operation->precedence + 1, allow_conditional);
         const auto combined_span = cover(left.span, right.span);
-        left = Expression { ExpressionKind::Binary,
-            operation->name,
-            { std::move(left), std::move(right) },
-            combined_span };
+        left = vhdl_operator_node(ExpressionKind::Binary, operation->op,
+            { std::move(left), std::move(right) }, combined_span);
         (void)operator_token;
-        if (operation->name == "**" && at(TokenKind::Power)) {
+        if (operation->op == Op::power && at(TokenKind::Power)) {
             error(current(), "FSIM-VHDL-PARSE-114",
                 "chained VHDL exponentiation requires parentheses");
         }
@@ -647,78 +669,151 @@ Expression VhdlParser::parse_expression(
 std::optional<VhdlParser::BinaryOperation>
 VhdlParser::binary_operation() const
 {
-    if (keyword("or", 0, true) || keyword("nor", 0, true) || keyword("xor", 0, true) || keyword("xnor", 0, true)) {
-        return BinaryOperation { 1, detail::ascii_lower(current().text) };
-    }
+    // The operator token(s) at the current position (15.3 delimiters, 15.10
+    // reserved words) and the operator they spell (9.2); the precedence of
+    // its class (9.1).
+    using Op = support::VhdlOperator;
+    const auto binary = [](const Op op, const std::size_t token_count = 1U) {
+        return BinaryOperation { support::vhdl_operator_precedence(op), op,
+            token_count };
+    };
     // VHDL gives every logical operator one precedence; an expression does
     // not mix them without parentheses (IEEE 1076-2008 9.1).
-    if (keyword("and", 0, true) || keyword("nand", 0, true)) {
-        return BinaryOperation { 1, detail::ascii_lower(current().text) };
+    static constexpr std::array<std::pair<std::string_view, Op>, 12> words {
+        std::pair { std::string_view { "and" }, Op::and_ },
+        std::pair { std::string_view { "or" }, Op::or_ },
+        std::pair { std::string_view { "nand" }, Op::nand },
+        std::pair { std::string_view { "nor" }, Op::nor },
+        std::pair { std::string_view { "xor" }, Op::xor_ },
+        std::pair { std::string_view { "xnor" }, Op::xnor },
+        std::pair { std::string_view { "sll" }, Op::sll },
+        std::pair { std::string_view { "srl" }, Op::srl },
+        std::pair { std::string_view { "sla" }, Op::sla },
+        std::pair { std::string_view { "sra" }, Op::sra },
+        std::pair { std::string_view { "rol" }, Op::rol },
+        std::pair { std::string_view { "ror" }, Op::ror },
+    };
+    for (const auto& [word, op] : words) {
+        if (keyword(word, 0, true)) {
+            return binary(op);
+        }
     }
-    if (at(TokenKind::Assign) || (at(TokenKind::NotEqual) && current().text == "/=") || at(TokenKind::Less) || at(TokenKind::LessEqual) || at(TokenKind::Greater) || at(TokenKind::GreaterEqual)) {
-        return BinaryOperation { 3, current().text };
+    if (keyword("mod", 0, true)) {
+        return binary(Op::mod);
     }
-    if (at(TokenKind::Question) && (at(TokenKind::Assign, 1) || (at(TokenKind::NotEqual, 1) && current(1).text == "/="))) {
-        return BinaryOperation { 3, at(TokenKind::Assign, 1) ? "?=" : "?/=", 2 };
+    if (keyword("rem", 0, true)) {
+        return binary(Op::rem);
     }
-    // Matching ordering operators (IEEE 1076-2008 9.2.3).
-    if (at(TokenKind::Question) && (at(TokenKind::Less, 1) || at(TokenKind::LessEqual, 1) || at(TokenKind::Greater, 1) || at(TokenKind::GreaterEqual, 1))) {
-        return BinaryOperation { 3, "?" + current(1).text, 2 };
+    const auto relational = [&](const std::size_t offset) -> Op {
+        if (at(TokenKind::Assign, offset)) {
+            return Op::eq;
+        }
+        if (at(TokenKind::NotEqual, offset) && current(offset).text == "/=") {
+            return Op::ne;
+        }
+        if (at(TokenKind::Less, offset)) {
+            return Op::lt;
+        }
+        if (at(TokenKind::LessEqual, offset)) {
+            return Op::le;
+        }
+        if (at(TokenKind::Greater, offset)) {
+            return Op::gt;
+        }
+        if (at(TokenKind::GreaterEqual, offset)) {
+            return Op::ge;
+        }
+        return Op::none;
+    };
+    if (const auto op = relational(0); op != Op::none) {
+        return binary(op);
     }
-    if (keyword("sll", 0, true) || keyword("srl", 0, true) || keyword("sla", 0, true) || keyword("sra", 0, true) || keyword("rol", 0, true) || keyword("ror", 0, true)) {
-        return BinaryOperation { 4, detail::ascii_lower(current().text) };
+    // The matching relational operators (IEEE 1076-2008 9.2.3): `?`
+    // followed by the delimiter of the ordinary one.
+    if (at(TokenKind::Question)) {
+        static constexpr std::array<Op, 6> matching {
+            Op::match_eq, Op::match_ne, Op::match_lt, Op::match_le,
+            Op::match_gt, Op::match_ge,
+        };
+        if (const auto op = relational(1); op != Op::none) {
+            return binary(matching[static_cast<std::size_t>(op)
+                              - static_cast<std::size_t>(Op::eq)],
+                2U);
+        }
     }
-    if (at(TokenKind::Ampersand) || at(TokenKind::Plus) || at(TokenKind::Minus)) {
-        return BinaryOperation { 5, current().text };
+    if (at(TokenKind::Ampersand)) {
+        return binary(Op::concat);
     }
-    if (at(TokenKind::Star) || at(TokenKind::Slash) || keyword("mod", 0, true) || keyword("rem", 0, true)) {
-        return BinaryOperation { 6, detail::ascii_lower(current().text) };
+    if (at(TokenKind::Plus)) {
+        return binary(Op::plus);
+    }
+    if (at(TokenKind::Minus)) {
+        return binary(Op::minus);
+    }
+    if (at(TokenKind::Star)) {
+        return binary(Op::times);
+    }
+    if (at(TokenKind::Slash)) {
+        return binary(Op::divide);
     }
     if (at(TokenKind::Power)) {
-        return BinaryOperation { 7, "**" };
+        return binary(Op::power);
     }
     return std::nullopt;
 }
 
 Expression VhdlParser::parse_unary()
 {
+    using Op = support::VhdlOperator;
     if (at(TokenKind::Plus) || at(TokenKind::Minus)) {
+        const auto op = at(TokenKind::Plus) ? Op::plus : Op::minus;
         const auto operation = advance();
         if (at(TokenKind::Plus) || at(TokenKind::Minus)) {
             error(current(), "FSIM-VHDL-PARSE-297",
                 "a signed operand of a VHDL sign must be parenthesized");
         }
         Expression operand = parse_expression(6);
-        return Expression { ExpressionKind::Unary,
-            detail::ascii_lower(operation.text),
-            { std::move(operand) },
-            cover(operation.span, operand.span) };
+        const auto span = cover(operation.span, operand.span);
+        return vhdl_operator_node(ExpressionKind::Unary, op,
+            { std::move(operand) }, span);
     }
     if (keyword("not", 0, true) || keyword("abs", 0, true)) {
+        const auto op = keyword("not", 0, true) ? Op::not_ : Op::abs;
         const auto operation = advance();
         if (at(TokenKind::Plus) || at(TokenKind::Minus)) {
             error(current(), "FSIM-VHDL-PARSE-297",
                 "a signed operand of a VHDL '"
-                    + detail::ascii_lower(operation.text)
+                    + std::string { support::vhdl_operator_text(op) }
                     + "' operator must be parenthesized");
         }
         Expression operand = parse_unary();
-        return Expression { ExpressionKind::Unary,
-            detail::ascii_lower(operation.text),
-            { std::move(operand) },
-            cover(operation.span, operand.span) };
+        const auto span = cover(operation.span, operand.span);
+        return vhdl_operator_node(ExpressionKind::Unary, op,
+            { std::move(operand) }, span);
     }
-    if (keyword("and", 0, true) || keyword("or", 0, true) || keyword("nand", 0, true) || keyword("nor", 0, true) || keyword("xor", 0, true) || keyword("xnor", 0, true)) {
+    // The unary logical (reduction) operators (IEEE 1076-2008 9.2.2).
+    static constexpr std::array<std::pair<std::string_view, Op>, 6> logical {
+        std::pair { std::string_view { "and" }, Op::and_ },
+        std::pair { std::string_view { "or" }, Op::or_ },
+        std::pair { std::string_view { "nand" }, Op::nand },
+        std::pair { std::string_view { "nor" }, Op::nor },
+        std::pair { std::string_view { "xor" }, Op::xor_ },
+        std::pair { std::string_view { "xnor" }, Op::xnor },
+    };
+    for (const auto& [word, op] : logical) {
+        if (!keyword(word, 0, true)) {
+            continue;
+        }
         const auto operation = advance();
         require_vhdl_standard(
             operation, VhdlStandard::Vhdl2008,
-            "the unary '" + detail::ascii_lower(operation.text) + "' reduction operator",
+            "the unary '" + std::string { support::vhdl_operator_text(op) }
+                + "' reduction operator",
             "select VHDL-2008 or call an explicit reduction function");
         Expression operand = parse_unary();
-        return Expression { ExpressionKind::Unary,
-            detail::ascii_lower(operation.text),
-            { std::move(operand) },
-            cover(operation.span, operand.span) };
+        const auto span = cover(operation.span, operand.span);
+        return vhdl_operator_node(ExpressionKind::Unary, op,
+            { std::move(operand) }, span);
     }
     if (at(TokenKind::Question) && at(TokenKind::Question, 1)) {
         const auto operation = advance();
@@ -730,8 +825,9 @@ Expression VhdlParser::parse_unary()
             "' condition operator",
             "select VHDL-2008 or compare the operand explicitly");
         Expression operand = parse_unary();
-        return Expression { ExpressionKind::Unary, "??", { std::move(operand) },
-            cover(operation.span, operand.span) };
+        const auto span = cover(operation.span, operand.span);
+        return vhdl_operator_node(ExpressionKind::Unary, Op::condition,
+            { std::move(operand) }, span);
     }
     auto primary = parse_primary();
     // An attribute name's prefix may be any name: an indexed or selected
@@ -777,16 +873,11 @@ Expression VhdlParser::parse_primary()
             ? detail::ascii_lower(
                   string_literal_text(current(lookahead)))
             : std::string { };
-        static constexpr std::array<std::string_view, 27> binary_symbols {
-            "and", "or", "nand", "nor", "xor", "xnor", "=", "/=", "<",
-            "<=", ">", ">=", "sll", "srl", "sla", "sra", "rol", "ror", "+",
-            "-", "&", "*", "/", "mod", "rem", "**", "?="
-        };
-        const bool binary_symbol
-            = std::ranges::find(binary_symbols, symbol)
-            != binary_symbols.end();
-        const bool unary_symbol = symbol == "not" || symbol == "abs";
-        if (binary_symbol || unary_symbol) {
+        // The operator symbol (4.2: a string literal that is one of the
+        // operators of 9.2) is the designator; its operator, assigned here
+        // once, decides the call's form.
+        const auto op = support::vhdl_operator_of_symbol(symbol);
+        if (op != support::VhdlOperator::none) {
             const auto start = current();
             std::optional<std::string> selected_operator_prefix;
             if (lookahead != 0U) {
@@ -815,22 +906,18 @@ Expression VhdlParser::parse_primary()
             expect(TokenKind::RightParen,
                 "')' after operator symbol actuals", "FSIM-VHDL-PARSE-034");
             const auto span = cover(start.span, previous().span);
-            if (actuals.size() == 2U && binary_symbol) {
-                auto expression = Expression { ExpressionKind::Binary, symbol,
-                    std::move(actuals), span };
+            if (actuals.size() == 2U && support::has_binary_form(op)) {
+                auto expression = vhdl_operator_node(ExpressionKind::Binary,
+                    op, std::move(actuals), span);
                 expression.selected_operator_prefix
                     = std::move(selected_operator_prefix);
                 expression.vhdl_operator_symbol_call = true;
                 return parse_vhdl_name_suffixes(
                     std::move(expression), start.span);
             }
-            if (actuals.size() == 1U
-                && (unary_symbol || symbol == "+" || symbol == "-"
-                    || symbol == "and" || symbol == "or"
-                    || symbol == "nand" || symbol == "nor"
-                    || symbol == "xor" || symbol == "xnor")) {
-                auto expression = Expression { ExpressionKind::Unary, symbol,
-                    std::move(actuals), span };
+            if (actuals.size() == 1U && support::has_unary_form(op)) {
+                auto expression = vhdl_operator_node(ExpressionKind::Unary,
+                    op, std::move(actuals), span);
                 expression.selected_operator_prefix
                     = std::move(selected_operator_prefix);
                 expression.vhdl_operator_symbol_call = true;
@@ -840,14 +927,30 @@ Expression VhdlParser::parse_primary()
             error(start, "FSIM-VHDL-PARSE-300",
                 "an operator symbol function call requires the operator's "
                 "number of actuals");
-            return Expression { ExpressionKind::Unary, symbol,
-                std::move(actuals), span };
+            return vhdl_operator_node(ExpressionKind::Unary, op,
+                std::move(actuals), span);
         }
     }
     if (match_keyword("new", true)) {
         const auto allocator = previous();
         const auto subtype_start = current();
+        const auto subtype_first = index_;
         auto allocated_type = parse_vhdl_type(true, true);
+        // IEEE 1076-2019 9.3.5, 9.3.7: the allocator `new
+        // qualified_expression` names a type mark (a simple, expanded or
+        // attribute name: identifiers joined by '.' or an apostrophe), never
+        // a subtype indication with a constraint or a resolution
+        // indication; after one of those the allocator is `new
+        // subtype_indication` and ends before the apostrophe.
+        bool type_mark_only = index_ > subtype_first
+            && tokens_[subtype_first].kind == TokenKind::Identifier;
+        for (auto at = subtype_first + 1U; type_mark_only && at < index_;
+             at += 2U) {
+            type_mark_only = at + 1U < index_
+                && (tokens_[at].kind == TokenKind::Dot
+                    || tokens_[at].kind == TokenKind::Apostrophe)
+                && tokens_[at + 1U].kind == TokenKind::Identifier;
+        }
         Expression subtype { ExpressionKind::Identifier, { }, { },
             cover(subtype_start.span, previous().span) };
         subtype.marker = support::ExpressionMarker::vhdl_subtype;
@@ -868,7 +971,7 @@ Expression VhdlParser::parse_primary()
         }
         std::vector<Expression> operands { std::move(subtype) };
         auto operation = support::ExpressionMarker::vhdl_new;
-        if (match(TokenKind::Apostrophe)) {
+        if (type_mark_only && match(TokenKind::Apostrophe)) {
             operation = support::ExpressionMarker::vhdl_new_qualified;
             operands.push_back(parse_primary());
         }
@@ -1168,32 +1271,23 @@ Expression VhdlParser::parse_primary()
                     && (choice.text == "to"
                         || choice.text == "downto")) {
                     const bool ascending = choice.text == "to";
-                    Expression lower {
-                        ExpressionKind::Binary,
-                        ascending ? ">=" : "<=",
+                    using Op = support::VhdlOperator;
+                    auto lower = vhdl_operator_node(ExpressionKind::Binary,
+                        ascending ? Op::ge : Op::le,
                         { selector, choice.operands[0] },
-                        cover(selector.span, choice.operands[0].span)
-                    };
-                    Expression upper {
-                        ExpressionKind::Binary,
-                        ascending ? "<=" : ">=",
+                        cover(selector.span, choice.operands[0].span));
+                    auto upper = vhdl_operator_node(ExpressionKind::Binary,
+                        ascending ? Op::le : Op::ge,
                         { selector, choice.operands[1] },
-                        cover(selector.span, choice.operands[1].span)
-                    };
+                        cover(selector.span, choice.operands[1].span));
                     const auto span = cover(lower.span, upper.span);
-                    return Expression {
-                        ExpressionKind::Binary,
-                        "and",
-                        { std::move(lower), std::move(upper) },
-                        span
-                    };
+                    return vhdl_operator_node(ExpressionKind::Binary,
+                        Op::and_, { std::move(lower), std::move(upper) },
+                        span);
                 }
-                return Expression {
-                    ExpressionKind::Binary,
-                    "=",
-                    { selector, choice },
-                    cover(selector.span, choice.span)
-                };
+                return vhdl_operator_node(ExpressionKind::Binary,
+                    support::VhdlOperator::eq, { selector, choice },
+                    cover(selector.span, choice.span));
             };
 
         auto result = std::move(*default_value);
@@ -1204,12 +1298,9 @@ Expression VhdlParser::parse_primary()
                 choice < alternative->choices.size(); ++choice) {
                 auto next = choice_condition(alternative->choices[choice]);
                 const auto span = cover(condition.span, next.span);
-                condition = Expression {
-                    ExpressionKind::Binary,
-                    "or",
-                    { std::move(condition), std::move(next) },
-                    span
-                };
+                condition = vhdl_operator_node(ExpressionKind::Binary,
+                    support::VhdlOperator::or_,
+                    { std::move(condition), std::move(next) }, span);
             }
             const auto span = cover(start.span, result.span);
             result = Expression {
@@ -1433,7 +1524,8 @@ Expression VhdlParser::parse_primary()
         }
         // A signature after the prefix of an attribute name selects one of
         // several overloaded subprograms or enumeration literals (IEEE
-        // 1076-2008 8.6); the attribute specification is found by the name.
+        // 1076-2019 8.6); analysis matches it for a user-defined attribute.
+        std::shared_ptr<const VhdlAliasSignature> prefix_signature;
         if (at(TokenKind::LeftBracket)) {
             std::size_t depth { };
             std::size_t offset { };
@@ -1449,8 +1541,10 @@ Expression VhdlParser::parse_primary()
             }
             if (depth == 0U && at(TokenKind::Apostrophe, offset + 1U)
                 && at(TokenKind::Identifier, offset + 2U)) {
-                for (std::size_t skipped { }; skipped <= offset; ++skipped) {
-                    advance();
+                advance();
+                if (auto parsed = parse_vhdl_alias_signature()) {
+                    prefix_signature = std::make_shared<const VhdlAliasSignature>(
+                        std::move(*parsed));
                 }
             }
         }
@@ -1464,23 +1558,10 @@ Expression VhdlParser::parse_primary()
                 return qualified;
             }
             auto attribute = expect_identifier("attribute designator");
-            auto designator = vhdl_name(attribute.text);
-            // T'BASE denotes the base type of T and is allowed only as the
-            // prefix of another attribute (IEEE 1076-2008 16.2.2).
-            if (designator == "base") {
-                const auto separator = canonical.find_last_of('.');
-                const auto base = vhdl_base_type_mark(
-                    separator == std::string::npos
-                        ? canonical
-                        : canonical.substr(separator + 1U));
-                if (base && match(TokenKind::Apostrophe)
-                    && at(TokenKind::Identifier)) {
-                    canonical = *base;
-                    selected_spelling = *base;
-                    attribute = expect_identifier("attribute designator");
-                    designator = vhdl_name(attribute.text);
-                }
-            }
+            const auto designator = vhdl_name(attribute.text);
+            // T'BASE (IEEE 1076-2019 16.2.2) stays an attribute name: the
+            // base type it denotes is typing's decision (the analyzed type
+            // of the prefix), never the prefix's spelling.
             // `R'VALUE` of a range attribute R is R's range record: an
             // aggregate of R's bounds and direction (IEEE 1076-2019 16.2.6).
             if ((designator == "range" || designator == "reverse_range")
@@ -1581,107 +1662,37 @@ Expression VhdlParser::parse_primary()
                 "index", "designated_subtype", "reflect", "converse"
             };
             if (std::ranges::find(supported_attributes, designator) == supported_attributes.end()) {
-                // A user-defined attribute names the value of its
-                // specification, a static expression (IEEE 1076-2008 6.7,
-                // 7.2).
-                if (const auto values = vhdl_attribute_values_.find(designator);
-                    values != vhdl_attribute_values_.end()) {
-                    const auto separator = canonical.find_last_of('.');
-                    const auto entity = separator == std::string::npos
-                        ? canonical
-                        : canonical.substr(separator + 1U);
-                    const auto& named = values->second.named;
-                    const Expression* found_value { };
-                    if (const auto found = named.find(entity);
-                        found != named.end()) {
-                        found_value = &found->second;
+                // A user-defined attribute name (IEEE 1076-2019 8.6, 7.2):
+                // the attribute of the named entity its prefix denotes, by
+                // visibility. Analysis decides the named entity, the
+                // attribute declaration and the specification decorating
+                // it, and gives the name that specification's value. An
+                // expression in parentheses is not part of it (8.6): it
+                // indexes or slices the value, and `.e` selects an element.
+                auto prefix = Expression {
+                    ExpressionKind::Identifier, canonical, { }, name.span };
+                attach_selected_spelling(prefix);
+                Expression value { ExpressionKind::Call, "'" + designator,
+                    { std::move(prefix) }, cover(name.span, attribute.span) };
+                value.vhdl_attribute_signature = std::move(prefix_signature);
+                for (;;) {
+                    if (match(TokenKind::Dot)) {
+                        const auto member = expect_identifier("selected attribute element");
+                        value = vhdl_selection_node(member.text,
+                            std::move(value),
+                            cover(name.span, member.span));
+                        continue;
                     }
-                    // An attribute of an object applies to its aliases.
-                    auto specified_entity = entity;
-                    for (auto alias = vhdl_object_alias_targets_.find(entity);
-                         found_value == nullptr
-                         && alias != vhdl_object_alias_targets_.end()
-                         && alias->second != alias->first;
-                         alias = vhdl_object_alias_targets_.find(alias->second)) {
-                        if (const auto found = named.find(alias->second);
-                            found != named.end()) {
-                            found_value = &found->second;
-                            specified_entity = alias->second;
-                        }
+                    if (!match(TokenKind::LeftParen)) {
+                        break;
                     }
-                    if (const auto object_class
-                        = vhdl_object_classes_.find(entity);
-                        found_value == nullptr
-                        && object_class != vhdl_object_classes_.end()) {
-                        for (const auto* const by_class :
-                             { &values->second.others_by_class,
-                               &values->second.all_by_class }) {
-                            if (const auto found
-                                = by_class->find(object_class->second);
-                                found_value == nullptr
-                                && found != by_class->end()) {
-                                found_value = &found->second;
-                            }
-                        }
-                    }
-                    if (found_value == nullptr && values->second.latest_others) {
-                        found_value = &*values->second.latest_others;
-                    }
-                    if (found_value == nullptr && values->second.latest_all) {
-                        found_value = &*values->second.latest_all;
-                    }
-                    if (found_value != nullptr) {
-                        auto value = *found_value;
-                        value.span = cover(name.span, attribute.span);
-                        // Keep the specification's prefix and designator so
-                        // the HIR can recover the declared attribute subtype
-                        // after replacing this occurrence with its static
-                        // value (IEEE 1076-2008 6.7).
-                        // An alias's attribute names the aliased object's
-                        // specification.
-                        value.vhdl_user_attribute_value = true;
-                        value.nominal_type
-                            = (separator == std::string::npos
-                                    ? specified_entity
-                                    : canonical.substr(0, separator + 1U)
-                                        + specified_entity)
-                            + ":" + designator;
-                        for (;;) {
-                            if (match(TokenKind::Dot)) {
-                                const auto member = expect_identifier("selected attribute element");
-                                value = vhdl_selection_node(member.text,
-                                    std::move(value),
-                                    cover(name.span, member.span));
-                                continue;
-                            }
-                            // An indexed name or slice of the attribute's
-                            // value (`PT'AT1(1)`, `PT'AT1(2 to 4)`).
-                            if (!match(TokenKind::LeftParen)) {
-                                break;
-                            }
-                            const auto& specified
-                                = value.marker
-                                        == support::ExpressionMarker::vhdl_qualified
-                                    && value.operands.size() == 1U
-                                ? value.operands.front()
-                                : value;
-                            if (specified.kind == ExpressionKind::IntegerLiteral
-                                || specified.kind == ExpressionKind::BooleanLiteral) {
-                                error(previous(), "FSIM-VHDL-SEM-126",
-                                    "the value of attribute '" + attribute.text
-                                        + "' is not an array and cannot be indexed");
-                            }
-                            value = parse_index_or_slice_suffix(
-                                std::move(value), name.span, "')' after slice",
-                                "')' after index", "FSIM-VHDL-PARSE-033");
-                        }
-                        // The value is itself a prefix (`x'a'right`).
-                        return parse_vhdl_name_suffixes(
-                            std::move(value), name.span);
-                    }
+                    value = parse_index_or_slice_suffix(
+                        std::move(value), name.span, "')' after slice",
+                        "')' after index", "FSIM-VHDL-PARSE-033");
                 }
-                error(attribute, "FSIM-VHDL-SEM-030",
-                    "unsupported bounded VHDL attribute '" + attribute.text + "'");
+                // The value is itself a prefix (`x'a'right`).
+                return parse_vhdl_name_suffixes(
+                    std::move(value), name.span);
             }
             if (designator == "ascending" || designator == "reverse_range"
                 || designator == "image" || designator == "value"

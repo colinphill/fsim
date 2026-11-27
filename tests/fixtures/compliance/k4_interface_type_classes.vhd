@@ -35,11 +35,14 @@ end package body;
 
 package k4_pointer_ops is
     generic (type item is private; type ptr is access item);
-    function get (p : ptr) return item;
+    -- An interface constant is never of an access type, a formal access
+    -- type included (IEEE 1076-2019 6.5.2): the formal is a variable of an
+    -- impure function (4.2.2.1).
+    impure function get (variable p : in ptr) return item;
 end package;
 
 package body k4_pointer_ops is
-    function get (p : ptr) return item is
+    impure function get (variable p : in ptr) return item is
     begin
         return p.all;
     end function;
@@ -67,6 +70,12 @@ begin
         assert ints.count_equal(v, 1) = 2 report "count_equal" severity failure;
         assert ints.smaller((1, 2), (1, 3)) report "smaller" severity failure;
         assert not ints.smaller((1, 3), (1, 2)) report "not smaller" severity failure;
+        -- Lexicographic order from the leftmost element, a proper prefix
+        -- being the lesser (IEEE 1076-2019 9.2.3).
+        assert ints.smaller((1, 5), (0 => 2)) report "smaller first element" severity failure;
+        assert not ints.smaller((0 => 2), (1, 5)) report "not smaller first element" severity failure;
+        assert not ints.smaller((1, 2, 0), (1, 2)) report "prefix is lesser" severity failure;
+        assert ints.smaller((1, 2), (1, 2, 0)) report "proper prefix" severity failure;
         assert ints.joined(l, r) = (1, 2, 3, 4) report "joined" severity failure;
         assert ints.joined((1, 2), (3, 4)) = (1, 2, 3, 4) report "joined aggregates" severity failure;
         p := new integer'(42);

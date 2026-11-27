@@ -64,42 +64,12 @@ public:
         const semantic::UnitId id) const
     {
         const auto result = forms_unchecked(id);
-        if (semantic::detail::verify_lookup_shadow()) {
-            // BD2 E2 shadow (verify only): the 2ca63ec8
-            // vhdl_unit_identifier_forms (a find over every VHDL HIR unit).
-            const auto& units = design_->vhdl_hir.units();
-            const auto unit = std::ranges::find(
-                units, id, &semantic::vhdl::Unit::id);
-            const auto old_result = unit == units.end()
-                ? VhdlUnitIdentifierForms { }
-                : VhdlUnitIdentifierForms { true, unit->extended_name,
-                      unit->extended_primary_name };
-            if (old_result.available != result.available
-                || old_result.name_extended != result.name_extended
-                || old_result.primary_name_extended
-                    != result.primary_name_extended) {
-                semantic::detail::lookup_shadow_mismatch(
-                    "application_compiled_environment.cpp:UnitFacts::forms: "
-                    "VHDL unit identifier forms");
-            }
-        }
         return result;
     }
 
     [[nodiscard]] bool external(const semantic::UnitId id) const
     {
         const bool result = external_unchecked(id);
-        if (semantic::detail::verify_lookup_shadow()) {
-            // BD2 E2 shadow (verify only): the 2ca63ec8 external_unit.
-            const auto& units = design_->systemverilog_hir.units();
-            const auto unit = std::ranges::find(
-                units, id, &semantic::sv::Unit::id);
-            if ((unit != units.end() && unit->external) != result) {
-                semantic::detail::lookup_shadow_mismatch(
-                    "application_compiled_environment.cpp:UnitFacts::"
-                    "external: SystemVerilog unit external flag");
-            }
-        }
         return result;
     }
 
@@ -143,70 +113,35 @@ std::map<UnitIdentityKey, const semantic::Unit*> unit_identity_map(
     return result;
 }
 
-// BD2 E2 shadow (verify only): the 2ca63ec8 same_unit_identity.
-bool shadow_same_unit_identity(
-    const semantic::Unit& left, const semantic::Unit& right,
-    const VhdlUnitIdentifierForms& left_vhdl_forms,
-    const VhdlUnitIdentifierForms& right_vhdl_forms)
-{
-    const bool common_identity_matches
-        = left.language == right.language && left.kind == right.kind
-        && library_name(left.library) == library_name(right.library)
-        && left.name == right.name
-        && left.secondary_name == right.secondary_name;
-    if (!common_identity_matches) {
-        return false;
-    }
-    return left.language != semantic::Language::vhdl
-        || (left_vhdl_forms.available && right_vhdl_forms.available
-            && left_vhdl_forms.name_extended
-                == right_vhdl_forms.name_extended
-            && left_vhdl_forms.primary_name_extended
-                == right_vhdl_forms.primary_name_extended);
-}
-
-// BD2 E2 shadow (verify only): the 2ca63ec8 shared_compiler_package.
-bool shadow_shared_compiler_package(const semantic::vhdl::Unit& left,
-    const semantic::vhdl::Unit& right)
-{
-    return !left.standard_package_revision.empty()
-        && !right.standard_package_revision.empty()
-        && left.kind == right.kind && left.library == right.library
-        && left.name == right.name
-        && left.primary_name == right.primary_name
-        && left.extended_name == right.extended_name
-        && left.extended_primary_name == right.extended_primary_name
-        && left.standard == right.standard;
-}
-
-// BD2 E2 shadow (verify only): the 2ca63ec8 loops over every SystemVerilog
-// unit selected the packages named `package` in table order; the indexed
-// loops visit the named units and apply the kind test.
-void shadow_package_providers(
+// The positions of the SystemVerilog packages named `package`, in table
+// order: the units of that name that are packages (the old loops visited
+// every unit).
+std::vector<std::uint32_t> package_provider_positions(
     const semantic::CompiledDesign& design, const std::string_view package)
 {
-    if (!semantic::detail::verify_lookup_shadow()) {
-        return;
-    }
-    std::vector<std::uint32_t> old_positions;
     const auto& units = design.systemverilog_units();
-    for (std::size_t position = 0; position < units.size(); ++position) {
-        if (units[position].kind == semantic::sv::UnitKind::package
-            && units[position].name == package) {
-            old_positions.push_back(static_cast<std::uint32_t>(position));
-        }
-    }
-    std::vector<std::uint32_t> positions;
-    for (const auto position : design.systemverilog_units_named(package)) {
-        if (units[position].kind == semantic::sv::UnitKind::package) {
-            positions.push_back(position);
-        }
-    }
-    if (old_positions != positions) {
-        semantic::detail::lookup_shadow_mismatch(
-            "application_compiled_environment.cpp: SystemVerilog package "
-            "providers by name");
-    }
+    return semantic::checked_find(
+        "application_compiled_environment.cpp: SystemVerilog package "
+        "providers by name",
+        [&] {
+            std::vector<std::uint32_t> positions;
+            for (const auto position : design.systemverilog_units_named(package)) {
+                if (units[position].kind == semantic::sv::UnitKind::package) {
+                    positions.push_back(position);
+                }
+            }
+            return positions;
+        },
+        [&] {
+            std::vector<std::uint32_t> positions;
+            for (std::size_t position = 0; position < units.size(); ++position) {
+                if (units[position].kind == semantic::sv::UnitKind::package
+                    && units[position].name == package) {
+                    positions.push_back(static_cast<std::uint32_t>(position));
+                }
+            }
+            return positions;
+        });
 }
 
 // BD2 E1 R2: the parsed source-unit owners by offset (table order; a
@@ -250,22 +185,6 @@ std::filesystem::path unit_source_owner(const semantic::CompiledDesign& design,
                 owner = candidate;
                 break;
             }
-        }
-    }
-    if (semantic::detail::verify_lookup_shadow()) {
-        // BD2 E2 shadow (verify only): the 2ca63ec8 find_if over every owner.
-        const auto old_owner = std::ranges::find_if(
-            all_owners, [&](const auto& candidate) {
-                return candidate.offset == span.begin.offset
-                    && same_source_path(
-                        support::path_from_utf8(candidate.physical_name), path);
-            });
-        const ParsedSourceUnitOwner* const old_pointer
-            = old_owner == all_owners.end() ? nullptr : &*old_owner;
-        if (old_pointer != owner) {
-            semantic::detail::lookup_shadow_mismatch(
-                "application_compiled_environment.cpp:unit_source_owner: "
-                "source-unit owner by offset and path");
         }
     }
     const auto source = owner == nullptr ? path : owner->source;
@@ -362,13 +281,10 @@ frontend::SystemVerilogPackageMember compiled_package_member(
     }
     // Provider ambiguity is diagnosed during analysis. Avoid manufacturing a
     // local net that would hide the imported name before that check can run.
-    shadow_package_providers(design, package);
-    for (const auto position : design.systemverilog_units_named(package)) {
-        const auto& provider = design.systemverilog_units()[position];
-        if (provider.kind == semantic::sv::UnitKind::package) {
-            if (const auto found = kind(provider); found != Member::none) {
-                return found;
-            }
+    for (const auto position : package_provider_positions(design, package)) {
+        if (const auto found = kind(design.systemverilog_units()[position]);
+            found != Member::none) {
+            return found;
         }
     }
     return Member::none;
@@ -391,22 +307,6 @@ compiled_package_assertions(const semantic::CompiledDesign& design,
             return;
         }
         const auto file = spans[id.value()].file;
-        if (semantic::detail::verify_lookup_shadow() && file.valid()
-            && file.value() < sources.size()) {
-            // BD2 E2 shadow (verify only): the 2ca63ec8 any_of over `files`.
-            const bool old_known = std::ranges::any_of(
-                files, [&](const semantic::SourceFile& known) {
-                    return known.physical_name
-                        == sources[file.value()].physical_name;
-                });
-            if (old_known
-                != known_files.contains(sources[file.value()].physical_name)) {
-                semantic::detail::lookup_shadow_mismatch(
-                    "application_compiled_environment.cpp:"
-                    "compiled_package_assertions: source file already "
-                    "recorded");
-            }
-        }
         if (!file.valid() || file.value() >= sources.size()
             || !known_files.insert(sources[file.value()].physical_name)
                     .second) {
@@ -470,12 +370,9 @@ compiled_package_assertions(const semantic::CompiledDesign& design,
         return std::nullopt;
     }
     // Provider ambiguity is diagnosed during analysis, as for the members.
-    shadow_package_providers(design, package);
-    for (const auto position : design.systemverilog_units_named(package)) {
-        const auto& provider = design.systemverilog_units()[position];
-        if (provider.kind == semantic::sv::UnitKind::package) {
-            return tokens(provider);
-        }
+    if (const auto positions = package_provider_positions(design, package);
+        !positions.empty()) {
+        return tokens(design.systemverilog_units()[positions.front()]);
     }
     return std::nullopt;
 }
@@ -615,34 +512,9 @@ bool install_compiled_environment(CompilationWorkspace& checked,
             std::tuple { unit.kind, unit.library, unit.name,
                 unit.primary_name, unit.extended_name,
                 unit.extended_primary_name, unit.standard });
-        if (semantic::detail::verify_lookup_shadow()
-            && shared == compiler_packages.end()
-            && std::ranges::any_of(checked.vhdl_hir.units(),
-                [&](const auto& candidate) {
-                    return shadow_shared_compiler_package(unit, candidate);
-                })) {
-            semantic::detail::lookup_shadow_mismatch(
-                "application_compiled_environment.cpp:"
-                "install_compiled_environment: shared compiler package "
-                "missed");
-        }
         if (shared == compiler_packages.end())
             continue;
         const auto* const local = shared->second;
-        if (semantic::detail::verify_lookup_shadow()) {
-            // BD2 E2 shadow (verify only): the 2ca63ec8 find_if over the
-            // request's units.
-            const auto old_local = std::ranges::find_if(
-                checked.vhdl_hir.units(), [&](const auto& candidate) {
-                    return shadow_shared_compiler_package(unit, candidate);
-                });
-            if (old_local == checked.vhdl_hir.units().end()
-                || &*old_local != local) {
-                semantic::detail::lookup_shadow_mismatch(
-                    "application_compiled_environment.cpp:"
-                    "install_compiled_environment: shared compiler package");
-            }
-        }
         // The request's copy and the imported one are of one edition: the
         // same revision, profile and predefined environment.
         if (unit.compatibility_profile != local->compatibility_profile
@@ -761,25 +633,6 @@ bool identify_compiled_source_units(CompilationWorkspace& checked,
             = key ? by_identity.find(*key) : by_identity.end();
         const auto* const found
             = match == by_identity.end() ? nullptr : match->second;
-        if (semantic::detail::verify_lookup_shadow()) {
-            // BD2 E2 shadow (verify only): the 2ca63ec8 find_if over every
-            // unit (the unit facts are shadowed on their own).
-            const auto old_found = std::ranges::find_if(
-                checked.semantics.units(), [&](const auto& unit) {
-                    return shadow_same_unit_identity(unit, identity.unit,
-                               facts.forms_unchecked(unit.id),
-                               identity.vhdl_forms)
-                        && facts.external_unchecked(unit.id) == identity.external;
-                });
-            const auto* const old_pointer
-                = old_found == checked.semantics.units().end() ? nullptr
-                                                               : &*old_found;
-            if (old_pointer != found) {
-                semantic::detail::lookup_shadow_mismatch(
-                    "application_compiled_environment.cpp:"
-                    "identify_compiled_source_units: unit by identity");
-            }
-        }
         if (found == nullptr) {
             diagnostics.error("FSIM-SEM-0003",
                 "source definition disappeared while linking compiled libraries: '"
@@ -832,23 +685,6 @@ void restore_compiled_references(semantic::CompiledDesign& design,
         const auto found = key ? by_identity.find(*key) : by_identity.end();
         const auto* const answer
             = found == by_identity.end() ? nullptr : found->second;
-        if (semantic::detail::verify_lookup_shadow()) {
-            // BD2 E2 shadow (verify only): the 2ca63ec8 find_if over every
-            // unit (the unit facts are shadowed on their own).
-            const auto old_found = std::ranges::find_if(
-                design.semantics.units(), [&](const auto& unit) {
-                    return shadow_same_unit_identity(unit, identity,
-                        facts.forms_unchecked(unit.id), identity_forms);
-                });
-            const auto* const old_pointer
-                = old_found == design.semantics.units().end() ? nullptr
-                                                              : &*old_found;
-            if (old_pointer != answer) {
-                semantic::detail::lookup_shadow_mismatch(
-                    "application_compiled_environment.cpp:"
-                    "restore_compiled_references: unit by identity");
-            }
-        }
         return answer;
     };
     for (const auto& identity : identities) {

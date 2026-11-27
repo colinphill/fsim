@@ -93,6 +93,11 @@ struct VerilogTypeSpec {
     std::string_view spelling, unsigned base);
 [[nodiscard]] std::optional<std::int64_t> simple_verilog_integer_constant(
     const Expression& expression);
+// A packed array of `element` with `dimensions` (outermost first) declared
+// over it: the new dimensions come before the element's own and the array
+// is unsigned (IEEE 1800-2023 7.4.1).
+[[nodiscard]] Type packed_array_over_type(const Type& element,
+    std::vector<PackedRangeExpression> dimensions, const SourceSpan& span);
 
 enum class KeywordSet {
   Verilog1995,
@@ -1425,6 +1430,13 @@ class VerilogParser final : private detail::ParserBase {
   // `subject dist { ... }` after its subject (IEEE 1800-2017 18.5.4).
   Expression parse_dist_list(Expression subject);
 
+  // LexResult::source_identities: the names of the files that name their
+  // $unit packages (compilation_unit_package).
+  std::map<std::string, std::string, std::less<>> source_identities_;
+  // A token's text for a digest: a `__FILE__` expansion (or text derived
+  // from one) names the file by its identity, not by where it lies.
+  [[nodiscard]] std::string location_independent_text(
+      const Token& token) const;
   Language language_;
   StandardRevision standard_revision_;
   // Synthetic randsequence token vectors do not share the preprocessed input
@@ -1466,6 +1478,10 @@ class VerilogParser final : private detail::ParserBase {
   void declare_member_enumerations(DesignUnit& unit);
   std::vector<std::pair<Type, std::vector<EnumLiteralDeclaration>>>
       member_enumerations_;
+  // Reports packed dimensions about to be read over a data type that takes
+  // none: an integer type of predefined width, a real, a string, a chandle,
+  // an event or a type reference (IEEE 1800-2023 7.4.1, A.2.2.1).
+  void reject_packed_dimensions_over(const Type& type);
   // Parses the packed dimensions after `element` and flattens them, with
   // the element's own range innermost.
   [[nodiscard]] Type packed_array_of_type(

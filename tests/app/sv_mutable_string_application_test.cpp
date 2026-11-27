@@ -233,7 +233,7 @@ module mutable_child;
                << suffix << R"("};
   endfunction
   function static string accumulate(input string value);
-    string retained = "seed";
+    static string retained = "seed";
     retained = {retained, value};
     return retained;
   endfunction
@@ -245,7 +245,7 @@ module mutable_child;
   endtask
   task static remember_static(
       input string value, output string copied);
-    string retained = "task";
+    static string retained = "task";
     retained = {retained, value};
     copied = retained;
   endtask

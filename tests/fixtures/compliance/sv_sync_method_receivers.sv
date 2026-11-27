@@ -38,8 +38,8 @@ module sv_sync_method_receivers;
   int failures;
 
   initial begin
-    user object = new;
-    holder link = new;
+    static user object = new;
+    static holder link = new;
     int got;
     int ok;
 

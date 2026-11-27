@@ -976,6 +976,14 @@ struct Simulation::Impl {
     // first use. Every list is in table order, the order the replaced scans
     // visited, so first-match / unique-match / visit-all keep their meaning.
     struct RunLookupMaps {
+        // Simulation::find_signal: by path id, the first signal-bearing
+        // design object with a hierarchical name and a runtime signal index.
+        std::unordered_map<std::uint32_t, const semantic::design::Object*>
+            signal_objects_by_path;
+        // Simulation::signal_path: by runtime index, the first
+        // signal-bearing design object with a valid path.
+        std::unordered_map<std::uint64_t, const semantic::design::Object*>
+            signal_objects_by_runtime_index;
         // Design processes by runtime_index.
         std::unordered_map<std::uint32_t,
             std::vector<const semantic::design::ProcessOccurrence*>>
@@ -1030,8 +1038,41 @@ struct Simulation::Impl {
             default_specialization_by_declaration;
         std::map<support::UvmRole, const semantic::sv::ClassSpecialization*>
             specialization_by_role;
+        // The tables the verify layer compares (every map the run reads; the
+        // UVM and VPI helper views are made by their own builders).
+        [[nodiscard]] friend bool operator==(
+            const RunLookupMaps& left, const RunLookupMaps& right)
+        {
+            return left.signal_objects_by_path == right.signal_objects_by_path
+                && left.signal_objects_by_runtime_index
+                    == right.signal_objects_by_runtime_index
+                && left.processes_by_runtime_index
+                    == right.processes_by_runtime_index
+                && left.instances_by_id == right.instances_by_id
+                && left.instances_by_path == right.instances_by_path
+                && left.units_by_id == right.units_by_id
+                && left.package_declarations == right.package_declarations
+                && left.classes_by_identity == right.classes_by_identity
+                && left.uvm_package_variable_paths
+                    == right.uvm_package_variable_paths
+                && left.units_by_library_name == right.units_by_library_name
+                && left.covergroup_declarations == right.covergroup_declarations
+                && left.covergroup_instance_positions
+                    == right.covergroup_instance_positions
+                && left.constraints_by_identity == right.constraints_by_identity
+                && left.types_by_name == right.types_by_name
+                && left.specialization_by_identity
+                    == right.specialization_by_identity
+                && left.specializations_by_declaration
+                    == right.specializations_by_declaration
+                && left.default_specialization_by_declaration
+                    == right.default_specialization_by_declaration
+                && left.specialization_by_role == right.specialization_by_role;
+        }
     };
     [[nodiscard]] const RunLookupMaps& run_lookup() const;
+    // The tables of run_lookup(), built from the finished tables of `built`.
+    [[nodiscard]] std::shared_ptr<RunLookupMaps> build_run_lookup() const;
     // The runtime coverage state's covergroup instances and option records by
     // runtime identity (first of each), as positions. Current while the
     // vectors keep their storage and size; reset by the writers that replace
@@ -1044,6 +1085,12 @@ struct Simulation::Impl {
         std::size_t options_size { };
         std::unordered_map<std::string_view, std::size_t> instances;
         std::unordered_map<std::string_view, std::size_t> options;
+        [[nodiscard]] friend bool operator==(const CoverageRuntimeMaps& left,
+            const CoverageRuntimeMaps& right)
+        {
+            return left.instances == right.instances
+                && left.options == right.options;
+        }
     };
     mutable std::optional<CoverageRuntimeMaps> coverage_maps;
     [[nodiscard]] semantic::sv::CovergroupInstance* coverage_instance(

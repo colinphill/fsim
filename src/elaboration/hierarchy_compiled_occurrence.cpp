@@ -85,79 +85,60 @@ const semantic::CompiledReference* find_instance_reference(
     const HirInstanceIdentity& instance,
     const semantic::UnitId owner) noexcept
 {
-    const semantic::CompiledReference* source_match = nullptr;
-    const semantic::CompiledReference* named_match = nullptr;
-    bool ambiguous_source = false;
-    bool ambiguous_name = false;
     const auto target = unqualified_target(instance.target);
-    // BD2 E1 R1: the references of this owner (the design's index, in
-    // table order), not every reference.
-    const auto references = design.references();
-    for (const auto position : design.references_of(owner)) {
-        const auto& reference = references[position];
-        if (reference.owner != owner
-            || reference.kind != instance.reference_kind
-            || reference.source != instance.source) {
-            continue;
-        }
-        if (source_match != nullptr
-            && source_match->target != reference.target) {
-            ambiguous_source = true;
-        } else if (source_match == nullptr) {
-            source_match = &reference;
-        }
-        if (!equal_ignoring_ascii_case(reference.name, target)) {
-            continue;
-        }
-        if (named_match != nullptr
-            && named_match->target != reference.target) {
-            ambiguous_name = true;
-        } else if (named_match == nullptr) {
-            named_match = &reference;
-        }
-    }
-    const auto* const result = named_match != nullptr && !ambiguous_name
-        ? named_match
-        : ambiguous_source ? nullptr : source_match;
-    if (semantic::detail::verify_lookup_shadow()) {
-        // BD2 E2 shadow (verify only): the 2ca63ec8 loop over every reference.
-        const semantic::CompiledReference* old_source = nullptr;
-        const semantic::CompiledReference* old_named = nullptr;
-        bool old_ambiguous_source = false;
-        bool old_ambiguous_name = false;
-        for (const auto& reference : design.references()) {
+    // The source and the name match among the references handed to `walk`
+    // (in table order); no match when the match is ambiguous.
+    const auto select = [&](const auto& walk) {
+        const semantic::CompiledReference* source_match = nullptr;
+        const semantic::CompiledReference* named_match = nullptr;
+        bool ambiguous_source = false;
+        bool ambiguous_name = false;
+        walk([&](const semantic::CompiledReference& reference) {
             if (reference.owner != owner
                 || reference.kind != instance.reference_kind
                 || reference.source != instance.source) {
-                continue;
+                return;
             }
-            if (old_source != nullptr
-                && old_source->target != reference.target) {
-                old_ambiguous_source = true;
-            } else if (old_source == nullptr) {
-                old_source = &reference;
+            if (source_match != nullptr
+                && source_match->target != reference.target) {
+                ambiguous_source = true;
+            } else if (source_match == nullptr) {
+                source_match = &reference;
             }
             if (!equal_ignoring_ascii_case(reference.name, target)) {
-                continue;
+                return;
             }
-            if (old_named != nullptr
-                && old_named->target != reference.target) {
-                old_ambiguous_name = true;
-            } else if (old_named == nullptr) {
-                old_named = &reference;
+            if (named_match != nullptr
+                && named_match->target != reference.target) {
+                ambiguous_name = true;
+            } else if (named_match == nullptr) {
+                named_match = &reference;
             }
-        }
-        const auto* const old_result
-            = old_named != nullptr && !old_ambiguous_name
-            ? old_named
-            : old_ambiguous_source ? nullptr : old_source;
-        if (old_result != result) {
-            semantic::detail::lookup_shadow_mismatch(
-                "hierarchy_compiled_occurrence.cpp:find_instance_reference: "
-                "references of the owner");
-        }
-    }
-    return result;
+        });
+        return named_match != nullptr && !ambiguous_name
+            ? named_match
+            : ambiguous_source ? nullptr : source_match;
+    };
+    // BD2 E1 R1: the references of this owner (the design's index, in
+    // table order), not every reference.
+    const auto references = design.references();
+    return semantic::checked_find(
+        "hierarchy_compiled_occurrence.cpp:find_instance_reference: "
+        "references of the owner",
+        [&] {
+            return select([&](const auto& visit) {
+                for (const auto position : design.references_of(owner)) {
+                    visit(references[position]);
+                }
+            });
+        },
+        [&] {
+            return select([&](const auto& visit) {
+                for (const auto& reference : references) {
+                    visit(reference);
+                }
+            });
+        });
 }
 
 } // namespace

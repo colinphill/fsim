@@ -32,6 +32,37 @@ struct TestDesignAnalysisError : std::runtime_error {
     frontend::ParsedDesign parsed,
     std::span<const fsim::elaboration::Binding> bindings = { });
 
+// The diagnostics `fsim compile` reports for a test design: its analysis
+// errors, else the analysis rules of each of its architectures
+// (validate_vhdl_architecture_analysis, as check_vhdl_analysis_rules runs
+// them) and the completion of each package in its body (FSIM-FE-VHDECL-*,
+// every body present). Empty when the design compiles clean.
+[[nodiscard]] std::vector<fsim::elaboration::Diagnostic>
+compile_diagnostics(frontend::ParsedDesign parsed);
+
+// Whether compile diagnostics (compile_diagnostics) report `code`.
+[[nodiscard]] inline bool has_compile_code(
+    const std::vector<fsim::elaboration::Diagnostic>& diagnostics,
+    const std::string_view code)
+{
+    return std::ranges::any_of(diagnostics,
+        [&](const fsim::elaboration::Diagnostic& diagnostic) {
+            return diagnostic.code == code;
+        });
+}
+
+// `text` with its one occurrence of `part` removed: the variant of a negative
+// test source that `fsim compile` accepts, for the elaboration-time rules.
+[[nodiscard]] inline std::string without_text(
+    const std::string_view text, const std::string_view part)
+{
+    std::string result { text };
+    const auto at = result.find(part);
+    assert(at != std::string::npos);
+    result.erase(at, part.size());
+    return result;
+}
+
 // Sets FSIM_MERGE_CONSTANT_DRIVERS for later elaborations.
 void set_merge_constant_drivers(bool enabled);
 

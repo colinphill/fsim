@@ -880,12 +880,10 @@ void verify(
   assert(capture.values[6] == "01111110");
   assert(capture.values[7] == "10100101");
   assert(
-      capture.values[8]
-      == "XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX"
-         "0000000000000000000000000000000000000000000000000000000000000000"
-         "00000000000000000000000000000000"
-         "X"
-         "00000000");
+      // A packed structure with any 4-state member is a 4-state vector
+      // whose default is all X, its 2-state members included (IEEE
+      // 1800-2023 7.2.1, 6.8 Table 6-7; xsim 2025.2.1 agrees).
+      capture.values[8] == std::string(137U, 'X'));
   assert(
       capture.values[9]
       == "00010010001101000101011001111000"

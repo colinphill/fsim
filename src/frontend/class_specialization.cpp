@@ -2,6 +2,7 @@
 #include "fsim/frontend/class_specialization.hpp"
 #include "fsim/frontend/systemverilog_scalars.hpp"
 #include "fsim/support/stack_growth.hpp"
+#include "verilog_parser_internal.hpp"
 
 #include <algorithm>
 #include <array>
@@ -473,6 +474,48 @@ void diagnose(
   return identity.str();
 }
 
+// The packed array `T [d]` declares over a type parameter T, with T's bound
+// type `bound` (IEEE 1800-2023 7.4.1): the dimensions come before the bound
+// type's own. A bound that is a name keeps the dimensions over the name, which
+// the HIR builder composes with the shape the name selects. A bound that is
+// not a packed type keeps them uncomposed (`int [1:0]`), which elaboration
+// reports.
+[[nodiscard]] Type packed_array_over_bound_type(Type bound,
+    std::vector<PackedRangeExpression> dimensions, const SourceSpan& span) {
+  if (!bound.named_type.empty()) {
+    dimensions.insert(dimensions.end(),
+        bound.systemverilog_named_type_dimensions.begin(),
+        bound.systemverilog_named_type_dimensions.end());
+    bound.systemverilog_named_type_dimensions = std::move(dimensions);
+    // A diagnostic about the dimensions points at them when the actual
+    // carries no position of its own.
+    if (bound.named_type_span.source_name.empty()) {
+      bound.named_type_span = span;
+    }
+    return bound;
+  }
+  // Only the single bit types, enumerations and packed aggregates (and
+  // packed arrays of them) are packed array elements.
+  const bool aggregate = !bound.packed_members.empty()
+      && (bound.packed_aggregate == PackedAggregateKind::Struct
+          || bound.packed_aggregate == PackedAggregateKind::Union);
+  const bool enumeration = !bound.enumeration_literals.empty();
+  const bool bit_vector = bound.packed_members.empty() && !enumeration
+      && !bound.systemverilog_container
+      && support::systemverilog_integer_vector(bound.systemverilog_builtin);
+  if (bound.systemverilog_container
+      || (!aggregate && !enumeration && !bit_vector)) {
+    bound.systemverilog_named_type_dimensions = std::move(dimensions);
+    return bound;
+  }
+  // A packed array of an enumeration holds base-type elements.
+  if (enumeration && bound.packed_members.empty()) {
+    bound.enumeration_literals.clear();
+    bound.systemverilog_enumeration_values.clear();
+  }
+  return packed_array_over_type(bound, std::move(dimensions), span);
+}
+
 // Substitution is simultaneous: a type parameter's bound (`T` bound to
 // `pool#(T)`) names the outer scope's parameters, so the names replaced
 // on the way to a type are not replaced again inside it.
@@ -497,6 +540,10 @@ void diagnose(
     std::set<std::string>& replacing) {
   const auto outer_container = type.systemverilog_container;
   std::vector<std::string> substituted;
+  // The packed dimensions declared over a substituted name (`T [1:0]`),
+  // outermost first.
+  std::vector<PackedRangeExpression> over_dimensions;
+  SourceSpan over_span;
   while (!type.named_type.empty()
          && !replacing.contains(type.named_type)) {
     const auto replacement = types.find(type.named_type);
@@ -505,7 +552,27 @@ void diagnose(
     }
     replacing.insert(type.named_type);
     substituted.push_back(type.named_type);
+    if (!type.systemverilog_named_type_dimensions.empty()) {
+      over_span = type.named_type_span;
+      over_dimensions.insert(over_dimensions.end(),
+          type.systemverilog_named_type_dimensions.begin(),
+          type.systemverilog_named_type_dimensions.end());
+    }
     type = replacement->second;
+  }
+  if (!over_dimensions.empty()) {
+    type = packed_array_over_bound_type(
+        std::move(type), std::move(over_dimensions), over_span);
+  }
+  // Dimensions over a name take the specialization's values as the type's
+  // own dimensions do (`T [W-1:0]`, IEEE 1800-2023 8.25).
+  for (auto& dimension : type.systemverilog_named_type_dimensions) {
+    for (auto* bound : {&dimension.left, &dimension.right}) {
+      if (const auto value = evaluate(*bound, values)) {
+        *bound = Expression{ExpressionKind::IntegerLiteral,
+            std::to_string(*value), {}, bound->span};
+      }
+    }
   }
   if (outer_container) {
     type.systemverilog_container = outer_container;
@@ -808,6 +875,10 @@ Type class_resolution_detail::specialize_selected_class_type(Type type,
       substitute_expression(substitute_expression, dimension.left);
       substitute_expression(substitute_expression, dimension.right);
     }
+    for (auto& dimension : selected.systemverilog_named_type_dimensions) {
+      substitute_expression(substitute_expression, dimension.left);
+      substitute_expression(substitute_expression, dimension.right);
+    }
     for (auto& member : selected.packed_members) {
       if (member.packed_range_expression) {
         substitute_expression(substitute_expression,
@@ -986,6 +1057,11 @@ specialize_systemverilog_classes(const ParsedDesign& design) {
   std::vector<PendingSpecialization> pending_specializations;
   std::map<std::string, std::size_t> materialized;
   std::set<std::string> active;
+  // The typedefs of each materialized specialization, specialized by its
+  // parameters: `T::name` through a type parameter bound to a class
+  // specialization names that specialization's typedef (IEEE 1800-2023
+  // 8.25.1).
+  std::map<std::string, std::map<std::string, Type>> specialization_aliases;
   std::function<std::optional<std::string>(
       const SystemVerilogClassDeclaration&,
       const std::vector<Actual>&,
@@ -1349,6 +1425,14 @@ specialize_systemverilog_classes(const ParsedDesign& design) {
               std::to_string(*value),
               {},
               actual.value.span};
+        } else if (const auto string_value =
+                       evaluate_string(actual.value, string_values)) {
+          // A string parameter of this class forwarded to its base
+          // (`extends S #(P)`) binds the value this specialization gives
+          // it (IEEE 1800-2023 8.25, 6.20.2).
+          converted.value = Expression{ExpressionKind::StringLiteral,
+              *string_value, {}, actual.value.span, {}, {}, {},
+              *string_value};
         }
         if (actual.type_actual) {
           auto actual_type = *actual.type_actual;
@@ -1483,6 +1567,27 @@ specialize_systemverilog_classes(const ParsedDesign& design) {
         base = found->second->base;
       }
     }
+    // A typedef that renames another typedef of the class (`typedef T t;
+    // typedef t tt;`) denotes what that one denotes in this specialization
+    // (IEEE 1800-2023 6.18, 8.25.1), so `X::tt` selected through a type
+    // parameter is the type X's class binds T to.
+    for (auto& [alias_name, alias_type] : aliases) {
+      std::set<std::string> expanded{alias_name};
+      while (!alias_type.named_type.empty()
+             && !alias_type.systemverilog_container
+             && !alias_type.packed_range
+             && !alias_type.packed_range_expression
+             && alias_type.systemverilog_packed_dimensions.empty()
+             && alias_type.systemverilog_named_type_dimensions.empty()
+             && expanded.insert(alias_type.named_type).second) {
+        const auto renamed = aliases.find(alias_type.named_type);
+        if (renamed == aliases.end()) {
+          break;
+        }
+        alias_type = renamed->second;
+      }
+    }
+    specialization_aliases.insert_or_assign(specialization_identity, aliases);
     // `T::name` through a class-valued type parameter names a typedef of
     // the actual class (IEEE 1800-2017 8.25.1).
     const auto scoped_type_parameter_alias =
@@ -1493,6 +1598,28 @@ specialize_systemverilog_classes(const ParsedDesign& design) {
       if (bound == types.end()
           || bound->second.systemverilog_class_declaration.empty()) {
         return nullptr;
+      }
+      // The bound class's specialization (its defaults when the actual
+      // names the class alone) holds the typedef with that
+      // specialization's parameters substituted.
+      if (const auto bound_declaration = declarations.find(
+              bound->second.systemverilog_class_declaration);
+          bound_declaration != declarations.end()
+          && !bound_declaration->second->parameters.empty()) {
+        if (const auto bound_identity = specialize(
+                *bound_declaration->second,
+                bound->second.systemverilog_class_parameter_actuals,
+                reference_span)) {
+          if (const auto specialized =
+                  specialization_aliases.find(*bound_identity);
+              specialized != specialization_aliases.end()) {
+            const auto alias = specialized->second.find(
+                name.substr(separator + 2U));
+            if (alias != specialized->second.end()) {
+              return &alias->second;
+            }
+          }
+        }
       }
       const auto alias = class_aliases.find(
           bound->second.systemverilog_class_declaration

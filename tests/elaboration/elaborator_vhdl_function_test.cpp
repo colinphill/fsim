@@ -1053,6 +1053,7 @@ end architecture;
     // element of a variable is not a signal name (8.3, 4.2.2.2), so the
     // native edge predicate rejects it, as on bd1. A record element of a
     // signal (`rec.clk`) is accepted (fixtures/vhdl/inline_ops/history_paths).
+    // Typing reports it at compile (gate BD2 K5).
     const auto variable_edge = fsim::frontend::parse_text(
         "vhdl-rising-edge-variable-record-element-negative.vhd",
         R"(
@@ -1078,7 +1079,7 @@ end architecture;
     const auto rejected_variable_edge = compile_and_elaborate(
         variable_edge.design, "vhdl:work.variable_edge(rtl)");
     assert(!rejected_variable_edge.ok());
-    assert(has_diagnostic(rejected_variable_edge, "FSIM-ELAB-045"));
+    assert(has_diagnostic(rejected_variable_edge, "FSIM-VHDL-ASSOC-002"));
 
     const auto constrained_mismatch = fsim::frontend::parse_text(
         "vhdl-packed-array-signal-initializer-bounds-negative.vhd",

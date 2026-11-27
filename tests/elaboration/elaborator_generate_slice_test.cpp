@@ -241,11 +241,13 @@ begin
 end architecture;
 )",
         "vhdl:work.generated_vhdl_duplicate_callable(rtl)");
+    // IEEE 1076-2019 12.3, 4.5.1: the second ADJUST and DRIVE are
+    // homographs of the first in the generate's declarative region.
     assert(!duplicate_generated_callable.ok());
     assert(has_analysis_error(
-        duplicate_generated_callable, "FSIM-VHDL-TYPE-002", "'adjust'"));
+        duplicate_generated_callable, "FSIM-VHDL-NAME-004", "'adjust'"));
     assert(has_analysis_error(
-        duplicate_generated_callable, "FSIM-VHDL-TYPE-002", "'drive'"));
+        duplicate_generated_callable, "FSIM-VHDL-NAME-004", "'drive'"));
 
     const auto forward_generated_callable = analyzed_alone(
         "generated-forward-callable.vhd",

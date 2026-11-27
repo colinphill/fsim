@@ -813,7 +813,7 @@ module scalar_surfaces #(parameter real FACTOR = 2.0);
   logic [7:0] callable_checks;
   logic [26:0] math_checks;
   function static real accumulate_real(input real value);
-    real retained = 1.0;
+    static real retained = 1.0;
     retained = retained + value;
     return retained;
   endfunction

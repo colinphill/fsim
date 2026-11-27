@@ -126,7 +126,7 @@ module fork_processes;
   string random_state;
   initial begin
     fork : workers
-      logic local_value = 1'b0;
+      static logic local_value = 1'b0;
       begin
         #1 local_value = 1'b1;
         result = local_value;

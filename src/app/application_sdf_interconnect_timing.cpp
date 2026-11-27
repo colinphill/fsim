@@ -42,16 +42,6 @@ namespace {
         return std::ranges::find(counts, count) != counts.end();
     }
 
-    [[nodiscard]] const elaboration::SignalInfo* find_signal(
-        const elaboration::ElaboratedDesign& elaborated,
-        const runtime::simir::SignalId signal)
-    {
-        const auto& signals = elaborated.signals();
-        const auto found
-            = std::ranges::find(signals, signal, &elaboration::SignalInfo::id);
-        return found == signals.end() ? nullptr : &*found;
-    }
-
     [[nodiscard]] bool process_drives(
         const runtime::simir::ProcessProgramView& process,
         const runtime::simir::SignalId signal)
@@ -118,7 +108,7 @@ namespace {
         const elaboration::ElaboratedDesign& elaborated,
         std::vector<Diagnostic>& diagnostics, const SourceSpan& span)
     {
-        const auto* signal = find_signal(elaborated, endpoint.signal);
+        const auto* signal = elaborated.find_signal_info(endpoint.signal);
         const bool verilog = endpoint.language == SdfScopeRootLanguage::Verilog
             || endpoint.language == SdfScopeRootLanguage::SystemVerilog;
         const bool mixed_vhdl = endpoint.language == SdfScopeRootLanguage::Vhdl

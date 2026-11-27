@@ -5,6 +5,7 @@
 #include "fsim/frontend/diagnostic.hpp"
 #include "fsim/frontend/parser.hpp"
 #include "fsim/frontend/token.hpp"
+#include "fsim/support/vhdl_operator.hpp"
 #include <algorithm>
 #include <array>
 #include <optional>
@@ -791,6 +792,127 @@ end architecture;)",
                 }),
         "matching case opening and ending markers must agree");
 }
+// The operator identity (gate BD2 E7.0): the parser assigns each operator
+// node the operator of IEEE 1076-2019 9.2 it read, once; the text keeps the
+// symbol (word operators in lower case) for display. Operator symbol calls
+// (4.2, 9.3.4) take the operator of their string literal; a range keeps none.
+void test_vhdl_operator_identity()
+{
+    using Op = fsim::support::VhdlOperator;
+    const auto parse_statements = [](const std::string& statements,
+                                      const VhdlStandard standard) {
+        return parse_text("operator_identity.vhd",
+            "architecture rtl of operator_identity is\n"
+            "  signal a, b, r : bit_vector(3 downto 0);\n"
+            "begin\n"
+                + statements + "end architecture;\n",
+            Language::Vhdl2008, standard);
+    };
+    struct Case {
+        std::string written;
+        Op op;
+    };
+    // Every binary operator, word operators in mixed case.
+    const std::vector<Case> binary {
+        { "AND", Op::and_ }, { "Or", Op::or_ }, { "nand", Op::nand },
+        { "NOR", Op::nor }, { "xor", Op::xor_ }, { "XNOR", Op::xnor },
+        { "=", Op::eq }, { "/=", Op::ne }, { "<", Op::lt }, { "<=", Op::le },
+        { ">", Op::gt }, { ">=", Op::ge }, { "?=", Op::match_eq },
+        { "?/=", Op::match_ne }, { "?<", Op::match_lt }, { "?<=", Op::match_le },
+        { "?>", Op::match_gt }, { "?>=", Op::match_ge }, { "SLL", Op::sll },
+        { "srl", Op::srl }, { "sla", Op::sla }, { "sra", Op::sra },
+        { "rol", Op::rol }, { "ROR", Op::ror }, { "+", Op::plus },
+        { "-", Op::minus }, { "&", Op::concat }, { "*", Op::times },
+        { "/", Op::divide }, { "MOD", Op::mod }, { "rem", Op::rem },
+        { "**", Op::power },
+    };
+    std::string statements;
+    for (const auto& item : binary) {
+        statements += "  r <= a " + item.written + " b;\n";
+    }
+    // Every unary form: signs, abs, not, ?? and the reductions (2008).
+    const std::vector<Case> unary {
+        { "-", Op::minus }, { "+", Op::plus }, { "ABS", Op::abs },
+        { "not", Op::not_ }, { "??", Op::condition }, { "and", Op::and_ },
+        { "OR", Op::or_ }, { "nand", Op::nand }, { "nor", Op::nor },
+        { "xor", Op::xor_ }, { "xnor", Op::xnor },
+    };
+    for (const auto& item : unary) {
+        statements += "  r <= " + item.written + " a;\n";
+    }
+    // Operator symbol calls, selected or not, of every class.
+    const std::vector<Case> calls {
+        { "\"AND\"(a, b)", Op::and_ }, { "STD.STANDARD.\"<\"(a, b)", Op::lt },
+        { "\"?/=\"(a, b)", Op::match_ne }, { "\"??\"(a)", Op::condition },
+        { "\"abs\"(a)", Op::abs }, { "\"-\"(a)", Op::minus },
+        { "\"Mod\"(a, b)", Op::mod },
+    };
+    for (const auto& item : calls) {
+        statements += "  r <= " + item.written + ";\n";
+    }
+    statements += "  r <= a(3 downto 0);\n";
+    const auto parsed = parse_statements(statements, VhdlStandard::Vhdl2008);
+    require(parsed.ok(), "every VHDL-2008 operator parses");
+    const auto& concurrent = parsed.design.units.front().concurrent_statements;
+    require(concurrent.size() == binary.size() + unary.size() + calls.size() + 1U,
+        "one statement per operator");
+    std::size_t index { };
+    for (const auto& item : binary) {
+        const auto& value = concurrent[index++].value;
+        require(value.kind == ExpressionKind::Binary && value.vhdl_operator == item.op
+                && value.text == fsim::support::vhdl_operator_text(item.op)
+                && fsim::support::vhdl_operator_of_symbol(value.text) == item.op,
+            "a binary operator node carries the operator it was written with: "
+                + item.written);
+    }
+    for (const auto& item : unary) {
+        const auto& value = concurrent[index++].value;
+        require(value.kind == ExpressionKind::Unary && value.vhdl_operator == item.op
+                && value.text == fsim::support::vhdl_operator_text(item.op),
+            "a unary operator node carries the operator it was written with: "
+                + item.written);
+    }
+    for (const auto& item : calls) {
+        const auto& value = concurrent[index++].value;
+        require((value.kind == ExpressionKind::Binary || value.kind == ExpressionKind::Unary)
+                && value.vhdl_operator_symbol_call && value.vhdl_operator == item.op
+                && value.text == fsim::support::vhdl_operator_text(item.op),
+            "an operator symbol call carries its string literal's operator: "
+                + item.written);
+    }
+    require(concurrent[index].value.vhdl_operator == Op::none
+            && (concurrent[index].value.operands.size() < 2U
+                || concurrent[index].value.operands[1].vhdl_operator == Op::none),
+        "a slice and its range carry no operator");
+    require(concurrent[1U].value.text == "or",
+        "a word operator's text is its lower-case symbol");
+    require(concurrent[binary.size() + unary.size() + 1U]
+                .value.selected_operator_prefix.value_or("") == "STD.STANDARD",
+        "a selected operator symbol call keeps its prefix");
+
+    // Edition gating by the operator's first edition (9.2).
+    const auto accepts = [&](const std::string& expression, const VhdlStandard standard) {
+        return parse_statements("  r <= " + expression + ";\n", standard).ok();
+    };
+    require(accepts("a xnor b", VhdlStandard::Vhdl1993)
+            && !accepts("a xnor b", VhdlStandard::Vhdl1987),
+        "xnor is a VHDL-1993 operator");
+    require(accepts("a sll 1", VhdlStandard::Vhdl1993)
+            && !accepts("a sll 1", VhdlStandard::Vhdl1987),
+        "the shift operators are VHDL-1993 operators");
+    require(accepts("a ?< b", VhdlStandard::Vhdl2008)
+            && !accepts("a ?< b", VhdlStandard::Vhdl2002),
+        "the matching operators are VHDL-2008 operators");
+    require(!accepts("xor a", VhdlStandard::Vhdl2002) && !accepts("?? a", VhdlStandard::Vhdl2002),
+        "the reductions and ?? are VHDL-2008 operators");
+    static_assert(fsim::support::vhdl_operator_first_year(Op::and_, false) == 1987U
+        && fsim::support::vhdl_operator_first_year(Op::and_, true) == 2008U
+        && fsim::support::vhdl_operator_first_year(Op::ror, false) == 1993U
+        && fsim::support::vhdl_operator_precedence(Op::rem) == 6
+        && fsim::support::vhdl_operator_of_symbol("to") == Op::none
+        && fsim::support::vhdl_operator_of_symbol("?/=") == Op::match_ne);
+}
+
 void test_vhdl_revision_expression_profiles()
 {
     const auto diagnostic_count = [](const auto& diagnostics,

@@ -74,6 +74,104 @@ add_test(
 )
 set_tests_properties(fsim.semantic.verify-lookup-guard
   PROPERTIES LABELS "fast;semantic;designir")
+# The build self-check of the linker's VHDL unit index (gate BD2 K6): a
+# corrupted index must abort in verify mode and only there (the three runs of
+# tests/cmake/CheckVerifyIndexGuard.cmake).
+add_test(
+  NAME fsim.verify-index-guard-linker-vhdl-units
+  COMMAND "${CMAKE_COMMAND}"
+    "-DFSIM_TEST_BINARY=$<TARGET_FILE:fsim_semantic_tests>"
+    -DFSIM_TEST_ARGUMENTS=--verify-lookup-linker-index-guard
+    -DFSIM_OWNER=linker-vhdl-units
+    "-DFSIM_SITE=compiled_design_linker.cpp:VhdlUnitIndex"
+    -P "${PROJECT_SOURCE_DIR}/tests/cmake/CheckVerifyIndexGuard.cmake"
+)
+set_tests_properties(fsim.verify-index-guard-linker-vhdl-units
+  PROPERTIES LABELS "fast;semantic;designir")
+# One guard per lookup section the verify-mode self-check covers (gate BD2
+# K6): FSIM_VERIFY_LOOKUP_CORRUPT=<section> drops every bucket of the section
+# and its verify-mode check must abort (three modes). Not
+# listed, empty in both guard designs: systemverilog_generates,
+# vhdl_type_members, vhdl_package_members, systemverilog_statement_maps,
+# vhdl_copy_regions, vhdl_edition_types (no deleted shadow relied on them).
+foreach(fsim_guard_section IN ITEMS
+    vhdl_units unit_checks vhdl_scope_units systemverilog_scopes
+    systemverilog_compilation_unit_packages systemverilog_import_statements
+    vhdl_scopes vhdl_unit_items vhdl_imports scope_children
+    systemverilog_unit_items systemverilog_scope_items vhdl_scope_items
+    systemverilog_classes systemverilog_units references_by_owner
+    declaration_owners vhdl_declaration_maps systemverilog_declaration_maps
+    systemverilog_type_maps vhdl_type_maps vhdl_loops
+    systemverilog_instance_sources vhdl_generic_actuals vhdl_external_paths
+    model_declaration_names model_scope_names vhdl_types_by_unit)
+  add_test(
+    NAME fsim.semantic.verify-lookup-section-guard-${fsim_guard_section}
+    COMMAND "${CMAKE_COMMAND}"
+      "-DFSIM_SEMANTIC_TESTS=$<TARGET_FILE:fsim_semantic_tests>"
+      -DFSIM_GUARD_SECTION=${fsim_guard_section}
+      -P "${PROJECT_SOURCE_DIR}/tests/cmake/CheckVerifyIndexGuardSection.cmake"
+  )
+  set_tests_properties(
+    fsim.semantic.verify-lookup-section-guard-${fsim_guard_section}
+    PROPERTIES LABELS "fast;semantic;designir")
+endforeach()
+
+# One guard per owner that holds an index of its own (gate BD2 K6): the owner
+# verifies the index against a fresh build when it builds or extends it;
+# FSIM_VERIFY_LOOKUP_CORRUPT=<owner> empties the built index and the run must
+# abort in verify mode, and only there (tests/cmake/CheckVerifyIndexGuard.cmake).
+function(fsim_add_verify_index_guard FSIM_NAME FSIM_OWNER FSIM_SITE FSIM_SOURCE
+    FSIM_TOP)
+  add_test(
+    NAME fsim.verify-index-guard-${FSIM_NAME}
+    COMMAND "${CMAKE_COMMAND}"
+      "-DFSIM_EXECUTABLE=$<TARGET_FILE:fsim>"
+      "-DFSIM_OWNER=${FSIM_OWNER}"
+      "-DFSIM_SITE=${FSIM_SITE}"
+      "-DFSIM_SOURCE=${FSIM_SOURCE}"
+      "-DFSIM_TOP=${FSIM_TOP}"
+      ${ARGN}
+      "-DFSIM_WORK_DIR=${PROJECT_BINARY_DIR}/tests/verify-index-guard/${FSIM_NAME}"
+      -P "${PROJECT_SOURCE_DIR}/tests/cmake/CheckVerifyIndexGuard.cmake")
+  set_tests_properties(fsim.verify-index-guard-${FSIM_NAME}
+    PROPERTIES LABELS "fast;semantic;designir")
+endfunction()
+set(FSIM_VERIFY_GUARD_SV
+  "${PROJECT_SOURCE_DIR}/tests/fixtures/systemverilog/verify_index_guard/guard.sv")
+fsim_add_verify_index_guard(sv-model-symbols sv-model-symbols
+  "SystemVerilogModelSymbols: HIR" "${FSIM_VERIFY_GUARD_SV}" top)
+fsim_add_verify_index_guard(sv-specializations sv-specializations
+  "class specialization index" "${FSIM_VERIFY_GUARD_SV}" top)
+fsim_add_verify_index_guard(sv-class-identity-by-scope
+  sv-class-identity-by-scope "class identity by scope"
+  "${FSIM_VERIFY_GUARD_SV}" top)
+fsim_add_verify_index_guard(vhpi-hir-indexes vhpi-hir-indexes
+  "application_vhpi_foreign.cpp:"
+  "${PROJECT_SOURCE_DIR}/tests/fixtures/foreign/foreign_vhpi_model.vhd" top
+  "-DFSIM_INTERFACE=vhpi"
+  "-DFSIM_PLUGIN=$<TARGET_FILE:fsim_foreign_vhpi_model_plugin>")
+fsim_add_verify_index_guard(vhpi-design-indexes vhpi-design-indexes
+  "application_vhpi_foreign.cpp:"
+  "${PROJECT_SOURCE_DIR}/tests/fixtures/foreign/foreign_vhpi_statements.vhd" top
+  "-DFSIM_INTERFACE=vhpi"
+  "-DFSIM_PLUGIN=$<TARGET_FILE:fsim_foreign_vhpi_statements_plugin>")
+set(FSIM_VERIFY_GUARD_SV_COVERAGE
+  "${PROJECT_SOURCE_DIR}/tests/fixtures/systemverilog/verify_index_guard/coverage.sv")
+set(FSIM_VERIFY_GUARD_VHDL
+  "${PROJECT_SOURCE_DIR}/tests/fixtures/vhdl/verify_index_guard/guard.vhd")
+fsim_add_verify_index_guard(sim-run-lookup sim-run-lookup
+  "application_simulation_impl_core.cpp: run_lookup tables"
+  "${FSIM_VERIFY_GUARD_SV}" top)
+fsim_add_verify_index_guard(sim-coverage-maps sim-coverage-maps
+  "application_simulation_impl_core.cpp: coverage maps"
+  "${FSIM_VERIFY_GUARD_SV_COVERAGE}" top)
+fsim_add_verify_index_guard(class-hir-spec-maps class-hir-spec-maps
+  "application_class_hir_execution.cpp: specialization maps"
+  "${FSIM_VERIFY_GUARD_SV}" top)
+fsim_add_verify_index_guard(vhdl-exec-builder vhdl-exec-builder
+  "application_vhdl_executable_hir.cpp:" "${FSIM_VERIFY_GUARD_VHDL}" top)
+fsim_add_verify_index_guard(vhdl-hir-lookups vhdl-hir-lookups
+  "application_vhdl_hir_projection.cpp:" "${FSIM_VERIFY_GUARD_VHDL}" top)
 
 add_executable(
   fsim_intrinsic_signature_tests
@@ -170,6 +268,34 @@ fsim_register_simple_test(
   fsim_hir_lowering_application_tests
   "fast;application;hir;elaboration;artifact"
 )
+
+add_executable(
+  fsim_design_ir_index_guard_tests
+  app/design_ir_index_guard_test.cpp
+)
+fsim_configure_test(fsim_design_ir_index_guard_tests)
+target_link_libraries(
+  fsim_design_ir_index_guard_tests
+  PRIVATE fsim_application
+)
+# The build self-check of each design-IR builder index (gate BD2 K6): the
+# corrupted index must abort in verify mode and only there (the three runs of
+# tests/cmake/CheckVerifyIndexGuard.cmake).
+foreach(fsim_design_ir_index IN ITEMS
+    declaration_names value_indexes unit_names hir_units
+    specialization_processes process_owners)
+  add_test(
+    NAME fsim.application.verify-index-guard-design-ir-${fsim_design_ir_index}
+    COMMAND "${CMAKE_COMMAND}"
+      "-DFSIM_TEST_BINARY=$<TARGET_FILE:fsim_design_ir_index_guard_tests>"
+      "-DFSIM_OWNER=design-ir:${fsim_design_ir_index}"
+      "-DFSIM_SITE=application_design_ir.cpp: design-IR"
+      -P "${PROJECT_SOURCE_DIR}/tests/cmake/CheckVerifyIndexGuard.cmake"
+  )
+  set_tests_properties(
+    fsim.application.verify-index-guard-design-ir-${fsim_design_ir_index}
+    PROPERTIES LABELS "fast;application;designir")
+endforeach()
 
 add_executable(
   fsim_compiled_hir_cache_application_tests
@@ -1143,6 +1269,19 @@ fsim_register_simple_test(
 )
 
 fsim_add_single_source_test_target(
+  fsim_systemc_trusted_restore_tests
+  app/systemc_trusted_restore_test.cpp
+  fsim_application
+)
+# The test includes the artifact codec, which uses Boost.PFR.
+target_link_libraries(fsim_systemc_trusted_restore_tests PRIVATE fsim_boost_pfr_headers)
+fsim_register_simple_test(
+  fsim.application.systemc-trusted-restore
+  fsim_systemc_trusted_restore_tests
+  "fast;application;artifact;systemc;restore;paths"
+)
+
+fsim_add_single_source_test_target(
   fsim_runtime_lazy_process_materialization_failure_tests
   app/runtime_lazy_process_materialization_failure_test.cpp
   fsim_application
@@ -1226,6 +1365,16 @@ fsim_register_simple_test(
   fsim.symbol-interning
   fsim_symbol_tests
   "fast;support;vhdl;systemverilog;identity;positive;negative"
+)
+
+# The compiler-phase trace channels (docs/trace-channels.md).
+add_executable(fsim_trace_tests support/trace_test.cpp)
+fsim_configure_test(fsim_trace_tests)
+target_link_libraries(fsim_trace_tests PRIVATE fsim_support)
+fsim_register_simple_test(
+  fsim.support.trace
+  fsim_trace_tests
+  "fast;support;positive;negative"
 )
 
 add_executable(fsim_payload_checksum_tests support/payload_checksum_test.cpp)
@@ -1717,6 +1866,30 @@ if(FSIM_PERFORMANCE_PYTHON_EXECUTABLE)
   )
   set_tests_properties(
     fsim.vhdl-native-spelling-ratchet
+    PROPERTIES LABELS "fast;structure;vhdl;python;positive"
+  )
+  add_test(
+    NAME fsim.vhdl-native-spelling-ratchet-self-test
+    COMMAND "${FSIM_PERFORMANCE_PYTHON_EXECUTABLE}" -I
+      "${PROJECT_SOURCE_DIR}/scripts/check_vhdl_native_spellings.py"
+      --self-test
+  )
+  set_tests_properties(
+    fsim.vhdl-native-spelling-ratchet-self-test
+    PROPERTIES LABELS "fast;structure;vhdl;python;positive"
+  )
+  # Gate BD2 E7: what a VHDL operator does is decided from its stored
+  # identity (Expression::operator_symbol) and typing's result
+  # (applied_operator); the per-file counts of operator spelling compares
+  # only go down.
+  add_test(
+    NAME fsim.vhdl-operator-spelling-ratchet
+    COMMAND "${FSIM_PERFORMANCE_PYTHON_EXECUTABLE}" -I
+      "${PROJECT_SOURCE_DIR}/scripts/check_vhdl_operator_spellings.py"
+      --root "${PROJECT_SOURCE_DIR}"
+  )
+  set_tests_properties(
+    fsim.vhdl-operator-spelling-ratchet
     PROPERTIES LABELS "fast;structure;vhdl;python;positive"
   )
 endif()
@@ -6839,6 +7012,43 @@ if(TARGET fsim)
         TIMEOUT 300)
     endforeach()
   endforeach()
+endif()
+
+# The compiler-phase trace channels (docs/trace-channels.md) on one VHDL
+# design: FSIM_TRACE and FSIM_TRACE_FILE select and collect the records.
+if(TARGET fsim)
+  add_test(
+    NAME fsim.trace-channels.vhdl
+    COMMAND "${CMAKE_COMMAND}"
+      "-DFSIM_EXECUTABLE=$<TARGET_FILE:fsim>"
+      "-DFSIM_FIXTURE=${PROJECT_SOURCE_DIR}/tests/fixtures/trace_channels/trace_channels.vhd"
+      -P "${PROJECT_SOURCE_DIR}/tests/cmake/RunTraceChannelsCase.cmake")
+  set_tests_properties(fsim.trace-channels.vhdl PROPERTIES
+    LABELS "application;vhdl;trace-channels;positive"
+    TIMEOUT 300)
+endif()
+
+# One guard per verify_index owner whose index has writers after its build
+# (gate BD2 K6, batch D2): FSIM_VERIFY_LOOKUP_CORRUPT=<owner> makes the owner
+# check a wrong copy of its index; the run must abort in verify mode and pass
+# without it (CheckVerifyIndexGuard.cmake runs the three ways).
+if(TARGET fsim)
+  add_test(
+    NAME fsim.elaboration.verify-index-guard-active-binds
+    COMMAND "${CMAKE_COMMAND}"
+      "-DFSIM_EXECUTABLE=$<TARGET_FILE:fsim>"
+      "-DFSIM_SOURCE=${PROJECT_SOURCE_DIR}/tests/fixtures/verify_lookup/bind_guard.sv"
+      -DFSIM_OWNER=active-binds
+      -DFSIM_SITE=ActiveBindStack::by_spelling_
+      -DFSIM_TOP=VerifyBindTop
+      "-DFSIM_STEPS=compile$<SEMICOLON>elaborate"
+      "-DFSIM_COMPILE_OPTIONS=-q"
+      "-DFSIM_ELABORATE_OPTIONS=-q$<SEMICOLON>--no-aot$<SEMICOLON>--top"
+      "-DFSIM_WORK_DIR=${PROJECT_BINARY_DIR}/tests/verify-index-guard/active-binds"
+      -P "${PROJECT_SOURCE_DIR}/tests/cmake/CheckVerifyIndexGuard.cmake")
+  set_tests_properties(fsim.elaboration.verify-index-guard-active-binds
+    PROPERTIES LABELS "application;elaboration;systemverilog;verify-lookup;negative"
+    TIMEOUT 300)
 endif()
 
 # Designs whose run must stop with a run-time error, each with the text the

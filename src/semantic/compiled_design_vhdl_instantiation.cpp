@@ -319,6 +319,9 @@ void remap(Value& value, const CopyMap& map)
                                                          : vhdl::ExpressionKind::unary;
             }
             value.text = predefined->designator;
+            // The operator node the call becomes (9.2) carries the operator
+            // its designator, an operator symbol (4.2), spells (gate BD2 E7.0).
+            value.operator_symbol = support::vhdl_operator_of_symbol(predefined->designator);
             value.referenced_name.reset();
             value.operator_symbol_call = false;
             value.argument_names.clear();

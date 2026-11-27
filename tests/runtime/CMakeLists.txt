@@ -1562,6 +1562,20 @@ target_include_directories(
 fsim_add_foreign_conformance_test(
   dpi-aggregates dpi foreign_dpi_aggregates.sv foreign_dpi_aggregates.expected
   "" fsim_foreign_dpi_aggregates_plugin)
+# DPI import formal and result types named through packages and a class
+# (IEEE 1800-2023 35.5.4, 35.5.6, 26.3, 8.23): two packages' structure
+# typedefs of one name, a class's structure typedef, typedef'd int unsigned
+# output and shortint result.
+add_library(fsim_foreign_dpi_package_typedefs_plugin SHARED
+  foreign_dpi_package_typedefs_plugin.c)
+fsim_configure_library(fsim_foreign_dpi_package_typedefs_plugin)
+target_link_libraries(fsim_foreign_dpi_package_typedefs_plugin PRIVATE fsim_tf)
+target_include_directories(fsim_foreign_dpi_package_typedefs_plugin PRIVATE
+  "${PROJECT_SOURCE_DIR}/include")
+fsim_add_foreign_conformance_test(
+  dpi-package-typedefs dpi foreign_dpi_package_typedefs.sv
+  foreign_dpi_package_typedefs.expected ""
+  fsim_foreign_dpi_package_typedefs_plugin)
 # DPI arrays of strings (IEEE 1800-2023 35.5.6, 35.5.6.1, H.7.4): sized and
 # open arrays in input, output and inout directions.
 add_library(fsim_foreign_dpi_strings_plugin SHARED
@@ -1597,6 +1611,14 @@ fsim_add_foreign_conformance_test(
   foreign_dpi_generate_header.expected ""
   fsim_foreign_dpi_types_plugin "" OFF v4
   DPI_HEADER foreign_dpi_generate_header.expected)
+# The header of DPI formals typed through packages, classes and a $unit
+# import (35.5.6, 26.3, 8.23, H.7.8): each class's typedef is its own C
+# structure named after the class and its package.
+fsim_add_foreign_conformance_test(
+  dpi-package-typedefs-header dpi foreign_dpi_package_typedefs.sv
+  foreign_dpi_package_typedefs_header.expected ""
+  fsim_foreign_dpi_package_typedefs_plugin "" OFF v4
+  DPI_HEADER foreign_dpi_package_typedefs_header.expected)
 fsim_add_foreign_conformance_test(
   mixed-model mixed "foreign_mixed_model.vhd|foreign_mixed_model.sv"
   foreign_mixed_model.expected "" fsim_foreign_mixed_model_plugin)
@@ -3001,6 +3023,14 @@ fsim_add_foreign_conformance_test(
   foreign_vhpi_direct_missing.expected ""
   fsim_foreign_vhpi_direct_plugin 1 OFF v4
   MESSAGE "no execution function 'no_such_function'")
+fsim_add_foreign_conformance_test(
+  vhpi-direct-decorated vhpi foreign_vhpi_direct_decorated.vhd
+  foreign_vhpi_direct_decorated.expected ""
+  fsim_foreign_vhpi_direct_plugin 0 OFF v4)
+fsim_add_foreign_conformance_test(
+  vhpi-direct-alias vhpi foreign_vhpi_direct_alias.vhd
+  foreign_vhpi_direct_alias.expected ""
+  fsim_foreign_vhpi_direct_plugin 0 OFF v4)
 # Processes and statements (IEEE 1076-2019 19.4.2, 19.11).
 add_library(fsim_foreign_vhpi_statements_plugin SHARED
   foreign_vhpi_statements_plugin.c)
@@ -3433,6 +3463,35 @@ fsim_add_foreign_conformance_test(
   vhpi-binding-conversions vhpi foreign_vhpi_binding_conversions.vhd
   foreign_vhpi_binding_conversions.expected ""
   fsim_foreign_vhpi_binding_conversions_plugin)
+# An instance whose port map converts in the formal part with a conversion
+# function and a type conversion (IEEE 1076-2019 6.5.7.1, 14.5.4,
+# 19.12.2.2): no implicit signal or statement is part of the model.
+add_library(fsim_foreign_vhpi_instance_conversions_plugin SHARED
+  foreign_vhpi_instance_conversions_plugin.c)
+fsim_configure_library(fsim_foreign_vhpi_instance_conversions_plugin)
+target_link_libraries(
+  fsim_foreign_vhpi_instance_conversions_plugin PRIVATE fsim_tf)
+target_include_directories(
+  fsim_foreign_vhpi_instance_conversions_plugin
+  PRIVATE "${PROJECT_SOURCE_DIR}/include")
+fsim_add_foreign_conformance_test(
+  vhpi-instance-conversions vhpi foreign_vhpi_instance_conversions.vhd
+  foreign_vhpi_instance_conversions.expected ""
+  fsim_foreign_vhpi_instance_conversions_plugin)
+# The subtypes STD.STANDARD and declared type marks denote in the VHPI
+# model: DELAY_LENGTH, NATURAL, a declared index subtype, REAL bounds that are
+# package constants (IEEE 1076-2019 6.3, 16.3, 4.8, 19.4.3).
+add_library(fsim_foreign_vhpi_standard_marks_plugin SHARED
+  foreign_vhpi_standard_marks_plugin.c)
+fsim_configure_library(fsim_foreign_vhpi_standard_marks_plugin)
+target_link_libraries(fsim_foreign_vhpi_standard_marks_plugin PRIVATE fsim_tf)
+target_include_directories(
+  fsim_foreign_vhpi_standard_marks_plugin
+  PRIVATE "${PROJECT_SOURCE_DIR}/include")
+fsim_add_foreign_conformance_test(
+  vhpi-standard-marks vhpi foreign_vhpi_standard_marks.vhd
+  foreign_vhpi_standard_marks.expected ""
+  fsim_foreign_vhpi_standard_marks_plugin)
 # One component default-bound and bound with a binding port map: the same
 # model of both instances (IEEE 1076-2019 7.3.2.1, 7.3.3, 14.5.4).
 add_library(fsim_foreign_vhpi_binding_uniform_plugin SHARED

@@ -65,6 +65,36 @@ standard_library_artifact_editions() noexcept;
 /// reason to look further.
 [[nodiscard]] std::filesystem::path standard_library_artifact_directory();
 
+/// The reserved first component of the logical name of a source that lies
+/// under standard_library_artifact_directory() (the precompiled UVM
+/// libraries' sources and include files; the precompiled VHDL libraries'
+/// served sources use the same component, "fsim-standard/<edition>/...").
+/// Objects and designs name such a source "fsim-standard/<path relative to
+/// that directory>", so neither where a workspace lies nor where fsim is
+/// installed changes their bytes. A project file whose path relative to its
+/// workspace starts with this component is named by its absolute path
+/// instead, so the logical form never names a project file.
+inline constexpr std::string_view standard_library_source_root
+    = "fsim-standard";
+
+/// Whether `name` is in the logical form: relative, first component
+/// standard_library_source_root.
+[[nodiscard]] bool is_standard_library_source_name(
+    const std::filesystem::path& name);
+
+/// The logical name of `path` (absolute, or relative to the current
+/// directory) when it lies under standard_library_artifact_directory();
+/// nullopt otherwise.
+[[nodiscard]] std::optional<std::filesystem::path>
+standard_library_source_name(const std::filesystem::path& path);
+
+/// The file a logical name denotes in this fsim's standard library
+/// directory (for display and for reading the source); nullopt when `name`
+/// is not in the logical form. The file need not exist (the VHDL libraries'
+/// served sources have no file there).
+[[nodiscard]] std::optional<std::filesystem::path>
+standard_library_source_file(const std::filesystem::path& name);
+
 /// One precompiled standard library of one edition, as workspace library
 /// commands list it (read-only, mapped into every workspace).
 struct StandardLibraryLocation {

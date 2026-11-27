@@ -210,7 +210,7 @@ const semantic::VhdlNativeIntrinsic* vital_native_declaration(
 const semantic::VhdlNativeIntrinsic* vital_expression_native(
     const semantic::SpecializedHirUnit& specialization,
     const semantic::ExpressionId expression_id,
-    const std::span<const semantic::CompiledBindingFrame> binding_frames)
+    const semantic::CompiledDesignResolver& resolver)
 {
     const auto expression = specialization.find_expression(expression_id);
     if (!expression || expression->vhdl == nullptr
@@ -231,8 +231,6 @@ const semantic::VhdlNativeIntrinsic* vital_expression_native(
         || semantic::vhdl::attribute_name_node(*expression->vhdl)) {
         return nullptr;
     }
-    const semantic::CompiledDesignResolver resolver {
-        specialization, binding_frames };
     const auto resolved = expression->vhdl->kind
             == semantic::vhdl::ExpressionKind::name
         ? resolver.resolve_expression_name(expression_id).candidates
@@ -251,18 +249,17 @@ const semantic::VhdlNativeIntrinsic* vital_expression_native(
     return first;
 }
 
-// The key of the native-VITAL cache: the expression/statement kind, its id
-// and the frame state, each in its own field (never a shifted xor). Disengaged
-// where a field does not fit, so the result is then not cached.
-std::optional<std::uint64_t> vital_native_cache_key(const bool statement,
-    const std::uint64_t id, const std::optional<std::size_t> state) noexcept
+// The key of the native-VITAL cache: the expression/statement kind and its
+// id, each in its own field (never a shifted xor). Disengaged where the id
+// does not fit, so the result is then not cached.
+std::optional<std::uint64_t> vital_native_cache_key(
+    const bool statement, const std::uint64_t id) noexcept
 {
     constexpr std::uint64_t id_limit = UINT64_C(1) << 31U;
-    if (!state || id >= id_limit || *state > UINT32_MAX) {
+    if (id >= id_limit) {
         return std::nullopt;
     }
-    return (statement ? (UINT64_C(1) << 63U) : UINT64_C(0))
-        | (id << 32U) | static_cast<std::uint64_t>(*state);
+    return (statement ? (UINT64_C(1) << 63U) : UINT64_C(0)) | (id << 32U);
 }
 
 } // namespace
@@ -272,7 +269,7 @@ resolve_vhdl_vital_named_constant(
     const semantic::SpecializedHirUnit& specialization,
     const semantic::ExpressionId expression_id,
     const std::size_t contextual_width,
-    const std::span<const semantic::CompiledBindingFrame> binding_frames)
+    const semantic::CompiledDesignResolver& resolver)
 {
     const auto expression = specialization.find_expression(expression_id);
     if (!expression || expression->vhdl == nullptr
@@ -282,7 +279,7 @@ resolve_vhdl_vital_named_constant(
         return std::nullopt;
     }
     const auto* const native = vital_expression_native(
-        specialization, expression_id, binding_frames);
+        specialization, expression_id, resolver);
     if (native == nullptr) {
         return std::nullopt;
     }
@@ -292,9 +289,9 @@ resolve_vhdl_vital_named_constant(
     if (native_name == VitalName::vitaldefaultoutputmap) {
         mapped = "UX01ZWLH-";
     } else if (native_name == VitalName::vitaldefaultresultmap) {
-        mapped = "UX01";
+        mapped = vital_detail::vital_default_result_map(false);
     } else if (native_name == VitalName::vitaldefaultresultzmap) {
-        mapped = "UX01Z";
+        mapped = vital_detail::vital_default_result_map(true);
     }
     const auto delay = vital_is_delay_constant(native_name);
     if (!mapped && !delay) {
@@ -320,6 +317,17 @@ resolve_vhdl_vital_named_constant(
         result.value = PackedLogic4 { width, Logic4::zero };
     }
     return result;
+}
+
+std::optional<VhdlVitalNamedConstant>
+resolve_vhdl_vital_named_constant(
+    const semantic::SpecializedHirUnit& specialization,
+    const semantic::ExpressionId expression_id,
+    const std::size_t contextual_width)
+{
+    const semantic::CompiledDesignResolver resolver { specialization };
+    return resolve_vhdl_vital_named_constant(
+        specialization, expression_id, contextual_width, resolver);
 }
 
 std::optional<Lowerer::HirVhdlIntrinsicProfile>
@@ -563,7 +571,8 @@ Lowerer::lower_hir_vhdl_vital_expression(
             if (element && element->vhdl != nullptr
                 && element->vhdl->kind
                     == semantic::vhdl::ExpressionKind::unary
-                && element->vhdl->text == "-") {
+                && element->vhdl->operator_symbol
+                    == support::VhdlOperator::minus) {
                 report("FSIM-ELAB-VITAL-006",
                     "VITAL delay elements must be nonnegative TIME values",
                     operand_span(element_id));
@@ -654,7 +663,7 @@ Lowerer::lower_hir_vhdl_vital_expression(
     if (source.kind == semantic::vhdl::ExpressionKind::name) {
         const auto named_constant = resolve_vhdl_vital_named_constant(
             *specialized_hir_unit_, expression_id, width,
-            hir_generic_binding_frames_);
+            hir_resolver());
         if (named_constant) {
             if (!named_constant->value) {
                 report("FSIM-ELAB-VITAL-001",
@@ -1751,10 +1760,8 @@ const semantic::VhdlNativeIntrinsic* Lowerer::hir_vhdl_vital_native(
         hir_vital_native_cache_.clear();
         hir_vital_native_cache_unit_ = specialized_hir_unit_;
     }
-    // The resolution depends on the unit, the expression and the generic
-    // binding frames; the interned frame state names the frames.
-    const auto key = vital_native_cache_key(false, expression.value(),
-        hir_binding_frames_state());
+    // The resolution depends on the unit and the expression.
+    const auto key = vital_native_cache_key(false, expression.value());
     if (key) {
         if (const auto found = hir_vital_native_cache_.find(*key);
             found != hir_vital_native_cache_.end()) {
@@ -1762,7 +1769,7 @@ const semantic::VhdlNativeIntrinsic* Lowerer::hir_vhdl_vital_native(
         }
     }
     const auto* const native = vital_expression_native(
-        *specialized_hir_unit_, expression, hir_generic_binding_frames_);
+        *specialized_hir_unit_, expression, hir_resolver());
     if (key) {
         hir_vital_native_cache_.emplace(*key, native);
     }
@@ -1782,9 +1789,8 @@ const semantic::VhdlNativeIntrinsic* Lowerer::hir_vhdl_vital_native(
         hir_vital_native_cache_unit_ = specialized_hir_unit_;
     }
     // The same discipline as the expression overload: the resolution
-    // depends on the unit, the statement and the binding frames.
-    const auto key = vital_native_cache_key(true, statement_id.value(),
-        hir_binding_frames_state());
+    // depends on the unit and the statement.
+    const auto key = vital_native_cache_key(true, statement_id.value());
     if (key) {
         if (const auto found = hir_vital_native_cache_.find(*key);
             found != hir_vital_native_cache_.end()) {

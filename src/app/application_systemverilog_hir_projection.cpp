@@ -153,6 +153,16 @@ void SystemVerilogHirBuilder::apply_named_type_dimensions(
         output.packed_dimensions.push_back(
             packed_range(dimension, scope, parent));
     }
+    output.executable_width.reset();
+    output.signed_value = false;
+    output.packed_over_named_type = true;
+    // Dimensions a class specialization left over a bound type that is not
+    // a packed type (`T [1:0]` with T bound to `int`) span no range;
+    // elaboration reports them (FSIM-ELAB-SVTYPEPARAM-005).
+    if (input.named_type.empty()) {
+        output.packed_range.reset();
+        return;
+    }
     output.packed_range = packed_range(
         frontend::flattened_packed_range_expression(declared, fallback,
             frontend::Expression { frontend::ExpressionKind::Call, "$bits",
@@ -160,9 +170,6 @@ void SystemVerilogHirBuilder::apply_named_type_dimensions(
                     input.named_type, { }, input.named_type_span } },
                 fallback }),
         scope, parent);
-    output.executable_width.reset();
-    output.signed_value = false;
-    output.packed_over_named_type = true;
 }
 
 [[nodiscard]] sv::TypeReference SystemVerilogHirBuilder::type_reference(
@@ -408,20 +415,6 @@ void SystemVerilogHirBuilder::apply_named_type_dimensions(
     }
     auto& result = hir_.mutable_declarations()[static_cast<std::size_t>(
         found - hir_.declarations().data())];
-    if (semantic::detail::verify_lookup_shadow()) {
-        // BD2 E2 shadow (verify only): the 2ca63ec8 find_if.
-        const auto old_found = std::ranges::find_if(
-            hir_.mutable_declarations(),
-            [&](const sv::Declaration& declaration) {
-                return declaration.id == id;
-            });
-        if (old_found == hir_.mutable_declarations().end()
-            || &*old_found != &result) {
-            semantic::detail::lookup_shadow_mismatch(
-                "application_systemverilog_hir_projection.cpp:"
-                "SystemVerilogHirBuilder::declaration: declaration by id");
-        }
-    }
     return result;
 }
 
@@ -1566,22 +1559,51 @@ template <typename Input>
 [[nodiscard]] semantic::ScopeId SystemVerilogHirBuilder::coverage_scope(
     const std::string_view owner_identity) const
 {
-    // BD2 E2 shadow (verify only): the 2ca63ec8 scans, compared at each
-    // return below.
-    std::optional<semantic::ScopeId> old_scope;
-    const bool shadow = semantic::detail::verify_lookup_shadow();
-    if (shadow) {
-        const auto old_unit = std::ranges::find_if(
-            hir_.units(), [&](const sv::Unit& candidate_unit) {
-                const auto library = candidate_unit.library.empty()
-                    ? std::string_view { "work" }
-                    : std::string_view { candidate_unit.library };
-                return owner_identity
-                    == std::string { library } + "." + candidate_unit.name;
-            });
-        if (old_unit != hir_.units().end()) {
-            old_scope = old_unit->scope;
-        } else {
+    const auto scope = semantic::checked_find(
+        "application_systemverilog_hir_projection.cpp:"
+        "SystemVerilogHirBuilder::coverage_scope: owner scope",
+        [&]() -> std::optional<semantic::ScopeId> {
+            // The first unit whose `library.name` is the identity, from the
+            // HIR unit index.
+            if (const auto unit
+                = model_symbols_.hir_unit_by_qualified_name(owner_identity, true);
+                unit != SystemVerilogModelSymbols::npos) {
+                return hir_.units()[unit].scope;
+            }
+            // The first class whose canonical identity is the owner identity
+            // or a dotted suffix of it: the earliest position among the first
+            // class of each such candidate identity.
+            std::size_t first_class = SystemVerilogModelSymbols::npos;
+            const auto consider = [&](const std::string_view identity) {
+                const auto position
+                    = model_symbols_.hir_class_by_identity(identity);
+                if (position < first_class) {
+                    first_class = position;
+                }
+            };
+            consider(owner_identity);
+            for (auto dot = owner_identity.find('.');
+                dot != std::string_view::npos;
+                dot = owner_identity.find('.', dot + 1U)) {
+                consider(owner_identity.substr(dot + 1U));
+            }
+            if (first_class != SystemVerilogModelSymbols::npos) {
+                return hir_.classes()[first_class].scope;
+            }
+            return std::nullopt;
+        },
+        [&]() -> std::optional<semantic::ScopeId> {
+            const auto old_unit = std::ranges::find_if(
+                hir_.units(), [&](const sv::Unit& candidate_unit) {
+                    const auto library = candidate_unit.library.empty()
+                        ? std::string_view { "work" }
+                        : std::string_view { candidate_unit.library };
+                    return owner_identity
+                        == std::string { library } + "." + candidate_unit.name;
+                });
+            if (old_unit != hir_.units().end()) {
+                return old_unit->scope;
+            }
             const auto old_class = std::ranges::find_if(
                 hir_.classes(), [&](const sv::ClassDeclaration& candidate) {
                     return owner_identity == candidate.canonical_identity
@@ -1589,48 +1611,13 @@ template <typename Input>
                             "." + candidate.canonical_identity);
                 });
             if (old_class != hir_.classes().end()) {
-                old_scope = old_class->scope;
+                return old_class->scope;
             }
-        }
+            return std::nullopt;
+        });
+    if (scope) {
+        return *scope;
     }
-    const auto check_shadow = [&](const semantic::ScopeId* result) {
-        if (shadow
-            && (result == nullptr
-                    ? old_scope.has_value()
-                    : (!old_scope.has_value() || *old_scope != *result))) {
-            semantic::detail::lookup_shadow_mismatch(
-                "application_systemverilog_hir_projection.cpp:"
-                "SystemVerilogHirBuilder::coverage_scope: owner scope");
-        }
-    };
-    // BD2 E1 R2: the first unit whose `library.name` is the identity, from
-    // the HIR unit index.
-    if (const auto unit
-        = model_symbols_.hir_unit_by_qualified_name(owner_identity, true);
-        unit != SystemVerilogModelSymbols::npos) {
-        check_shadow(&hir_.units()[unit].scope);
-        return hir_.units()[unit].scope;
-    }
-    // The first class whose canonical identity is the owner identity or a
-    // dotted suffix of it: the earliest position among the first class of
-    // each such candidate identity.
-    std::size_t first_class = SystemVerilogModelSymbols::npos;
-    const auto consider = [&](const std::string_view identity) {
-        const auto position = model_symbols_.hir_class_by_identity(identity);
-        if (position < first_class) {
-            first_class = position;
-        }
-    };
-    consider(owner_identity);
-    for (auto dot = owner_identity.find('.'); dot != std::string_view::npos;
-        dot = owner_identity.find('.', dot + 1U)) {
-        consider(owner_identity.substr(dot + 1U));
-    }
-    if (first_class != SystemVerilogModelSymbols::npos) {
-        check_shadow(&hir_.classes()[first_class].scope);
-        return hir_.classes()[first_class].scope;
-    }
-    check_shadow(nullptr);
     throw std::logic_error {
         "SystemVerilog coverage record has no semantic owner scope"
     };
@@ -2064,6 +2051,7 @@ template <typename Input>
             direction(input_formal.direction),
             input_formal.local,
             source_tokens(input_formal.type_tokens),
+            std::nullopt, // bound at analysis (gate BD2 K3)
             input_formal.name,
             source(input_formal.name_span),
             source_tokens(input_formal.default_tokens),
@@ -2071,6 +2059,7 @@ template <typename Input>
     }
     for (const auto& input_variable : input.local_variables) {
         output.local_variables.push_back({ source_tokens(input_variable.type_tokens),
+            std::nullopt, // bound at analysis (gate BD2 K3)
             input_variable.name,
             source(input_variable.name_span),
             source_tokens(input_variable.declarator_tokens),

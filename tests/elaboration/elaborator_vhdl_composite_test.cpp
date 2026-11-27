@@ -417,10 +417,11 @@ architecture rtl of access_storage is
   begin
     return new bit_vector'(Value);
   end function;
-  function Identity(Value : Byte_Pointer)
-      return Byte_Pointer is
+  -- A function formal is an interface constant, never of an access type
+  -- (IEEE 1076-2008 4.2.2.1, 6.5.2); the callable returns null instead.
+  function Null_Byte return Byte_Pointer is
   begin
-    return Value;
+    return null;
   end function;
   procedure Replace(
       variable Target : inout Byte_Pointer;
@@ -452,10 +453,10 @@ begin
     Observed_Initial <= First.all;
     First.all := "01011010";
     Observed_Updated <= First.all;
-    Alias_Value := Identity(First);
+    Alias_Value := First;
     Alias_Equal <= First = Alias_Value;
     Not_Null <= Alias_Value /= null;
-    Null_Alias := Identity(null);
+    Null_Alias := Null_Byte;
     Callable_Null <= Null_Alias = null;
     Replace(Alias_Value, "00110011");
     Callable_Result <= Alias_Value.all;
@@ -1201,14 +1202,13 @@ end architecture;
 )",
         fsim::frontend::Language::Vhdl2008);
     assert(mismatched.ok());
-    const auto mismatched_result = compile_and_elaborate(
-        mismatched.design,
-        "vhdl:work.invalid_protected_profile(rtl)");
-    assert(
-        !mismatched_result.ok()
-        && has_diagnostic(
-            mismatched_result,
-            "FSIM-ELAB-VHPROTECTED-004"));
+    // The public method without a conforming body is an error of the
+    // protected type body's analysis (IEEE 1076-2019 5.6.2, 4.10).
+    const auto mismatched_result = compile_diagnostics(mismatched.design);
+    assert(std::ranges::any_of(mismatched_result,
+        [](const fsim::elaboration::Diagnostic& diagnostic) {
+            return diagnostic.code == "FSIM-FE-VHDECL-005";
+        }));
 
     const auto invalid_shared = fsim::frontend::parse_text(
         "vhdl_invalid_shared.vhd",
@@ -1788,14 +1788,13 @@ end architecture;
                outside_range.design,
                "vhdl:work.physical_outside_range(rtl)")
                .ok());
-    const auto invalid_scale_result = compile_and_elaborate(
-        invalid_scale.design,
-        "vhdl:work.physical_invalid_scale(rtl)");
-    assert(
-        !invalid_scale_result.ok()
-        && has_diagnostic(
-            invalid_scale_result,
-            "FSIM-ELAB-VHPHYSICAL-004"));
+    // An overflowing secondary unit is an analysis error (5.2.4.1),
+    // reported by `fsim compile`.
+    const auto invalid_scale_result = compile_diagnostics(invalid_scale.design);
+    assert(std::ranges::any_of(invalid_scale_result,
+        [](const fsim::elaboration::Diagnostic& diagnostic) {
+            return diagnostic.code == "FSIM-ELAB-VHPHYSICAL-004";
+        }));
 
     const auto overflowing = fsim::frontend::parse_text(
         "vhdl_physical_runtime_overflow.vhd",

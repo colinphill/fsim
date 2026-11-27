@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "lowerer_internal.hpp"
 #include "lowerer_vhdl_vital_names.hpp"
+#include "fsim/support/trace.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -270,32 +271,20 @@ bool Lowerer::lower_hir_vhdl_vital_delay_call(
                       *declaration, hir_process_scope_, false)
                 : std::nullopt;
         }
-        if (!binding && expression) {
+        if (!binding && expression
+            && support::trace_enabled(support::TraceChannel::elab_binding)) {
+            // An intrinsic actual is the object analysis resolved its name
+            // to (12.3); one without a stored declaration names no signal
+            // (an analysis gap), never a signal of the same spelling.
             const auto source_expression
                 = specialized_hir_unit_->find_expression(*expression);
             if (source_expression && source_expression->vhdl != nullptr
                 && source_expression->vhdl->kind
                     == semantic::vhdl::ExpressionKind::name) {
-                // VITAL procedures are compiler intrinsics rather than HIR
-                // callables, so their formals do not create a callable
-                // binding frame. Retain the lexical signal-name fallback
-                // used by precompiled VITAL models when the reference ID is
-                // absent from an intrinsic actual.
-                const auto found = signals_.find(
-                    source_expression->vhdl->text);
-                if (found != signals_.end()
-                    && found->second < design_.signal_info_.size()) {
-                    const auto& info = design_.signal_info_[found->second];
-                    HirRuntimeBinding direct;
-                    direct.kind = HirRuntimeBindingKind::signal;
-                    direct.name = info.name;
-                    direct.width = info.width;
-                    direct.domain = info.source_domain;
-                    direct.signed_value = info.is_signed;
-                    direct.integer_range = info.integer_range;
-                    direct.signal = found->second;
-                    binding = std::move(direct);
-                }
+                support::trace(support::TraceChannel::elab_binding,
+                    "VITAL delay actual: VHDL name '"
+                        + source_expression->vhdl->text
+                        + "' has no signal by its stored declaration");
             }
         }
         if (!binding || !binding->signal) {
@@ -362,7 +351,7 @@ bool Lowerer::lower_hir_vhdl_vital_delay_call(
         }
         const auto& value = *expression->vhdl;
         if (value.kind == semantic::vhdl::ExpressionKind::unary
-            && value.text == "-") {
+            && value.operator_symbol == support::VhdlOperator::minus) {
             return true;
         }
         if (value.kind == semantic::vhdl::ExpressionKind::aggregate
@@ -1434,7 +1423,7 @@ bool Lowerer::lower_hir_vhdl_vital_primitive_call(
     } else {
         call.result_map = load_constant(
             runtime::PackedLogic4::from_logic9_msb_string(
-                z_map ? "UX01Z" : "UX01"),
+                vital_detail::vital_default_result_map(z_map)),
             frontend::ValueDomain::Logic9);
     }
 

@@ -555,7 +555,6 @@ add_library(
   src/cli/driver.cpp
   src/compiler/object_cache.cpp
   src/diagnostic/artifact_identity.cpp
-  src/diagnostic/compiled_hir_compatibility_codes.cpp
   src/diagnostic/diagnostic.cpp
   src/platform/dynamic_library.cpp
   src/project/configuration.cpp
@@ -568,6 +567,7 @@ add_library(
   src/support/stack_growth.cpp
   src/support/symbol.cpp
   src/support/teardown.cpp
+  src/support/trace.cpp
 )
 add_library(fsim::base ALIAS fsim_base)
 fsim_configure_subsystem_library(fsim_base)
@@ -1932,6 +1932,7 @@ install(
 install(
   FILES
     include/fsim/semantic/hierarchy_path.hpp
+    include/fsim/semantic/lookup_verify.hpp
     include/fsim/semantic/model.hpp
   DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/fsim/semantic"
 )

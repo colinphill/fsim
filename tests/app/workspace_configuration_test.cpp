@@ -275,6 +275,37 @@ void test_keyed_entries()
     assert(!configuration.put_binding(binding, session, change));
     assert(change == project::ConfigChange::replaced);
     assert(configuration.bindings().size() == 1U);
+    // A binding is keyed by its instance path exactly as written (owner
+    // decision 11-24): a path that differs only in case is another binding,
+    // which add keeps beside the first (which instance each names is decided
+    // at elaboration), and remove and show find only the exact path.
+    project::Binding upper = binding;
+    upper.instance = "TOP.U0";
+    upper.resolver = "sv_wire";
+    assert(!configuration.put_binding(upper, session, change));
+    assert(change == project::ConfigChange::added);
+    assert(configuration.bindings().size() == 2U);
+    assert(configuration.bindings().front().entry.instance == "top.u0");
+    assert(configuration.bindings().front().entry.resolver == "std_logic");
+    assert(configuration.find_binding("top.u0") == &configuration.bindings()[0]);
+    assert(configuration.find_binding("TOP.U0") == &configuration.bindings()[1]);
+    assert(configuration.find_binding("Top.u0") == nullptr);
+    upper.resolver = "std_logic";
+    assert(!configuration.put_binding(upper, session, change));
+    assert(change == project::ConfigChange::replaced);
+    assert(configuration.bindings().size() == 2U);
+    assert(configuration.bindings()[1].entry.resolver == "std_logic");
+    // Removing the first binding moves the second down; its exact path
+    // still finds it.
+    assert(!configuration.remove_binding("Top.U0"));
+    assert(configuration.remove_binding("top.u0"));
+    assert(!configuration.remove_binding("top.u0"));
+    assert(configuration.bindings().size() == 1U);
+    assert(configuration.find_binding("TOP.U0") == &configuration.bindings().front());
+    assert(configuration.remove_binding("TOP.U0"));
+    assert(configuration.bindings().empty());
+    assert(!configuration.put_binding(binding, session, change));
+    assert(change == project::ConfigChange::added);
 
     project::Config config;
     assert(!configuration.set("elaborate.time_resolution", { "1ps" }, session));
@@ -506,6 +537,30 @@ void test_scripts_bindings_recorded_at_compile(const bool tcl)
     expect({ "compile", "-q", "--standard", "2019", "bound.vhd" });
     expect({ "elaborate", "-q", "top(t)" });
     assert(contains(expect({ "simulate" }).output, "BOUND 1100"));
+
+    // A binding is keyed by its path exactly as written, and the digest is
+    // of the exact paths: a case-only edit of a path is other bindings
+    // (FSIM-WS-004) until the sources are compiled again. Compiled again,
+    // TOP.U names the VHDL instance u (a basic identifier, IEEE 1076-2019
+    // 15.4.2), for analysis and elaboration alike.
+    write_file("fsim.tcl", "fsim::bind add TOP.U -target vhdl:work.times(rtl)\n");
+    const auto recased = expect({ "elaborate", "-q", "top(t)" }, false);
+    assert(contains(recased.error, "FSIM-WS-004"));
+    expect({ "compile", "-q", "--standard", "2019", "bound.vhd" });
+    expect({ "elaborate", "-q", "top(t)" });
+    assert(contains(expect({ "simulate" }).output, "BOUND 1100"));
+    // Two adds whose paths differ only in case are two bindings, and both
+    // name the VHDL instance u: elaboration reports the duplicate
+    // (FSIM-ELAB-BIND-010), naming both spellings; analysis decided nothing
+    // from either.
+    write_file("fsim.tcl",
+        "fsim::bind add top.u -target vhdl:work.plus(rtl)\n"
+        "fsim::bind add Top.U -target vhdl:work.times(rtl)\n");
+    expect({ "compile", "-q", "--standard", "2019", "bound.vhd" });
+    const auto duplicate = expect({ "elaborate", "-q", "top(t)" }, false);
+    assert(contains(duplicate.error, "FSIM-ELAB-BIND-010"));
+    assert(contains(duplicate.error, "'top.u' and 'Top.U' both name it"));
+    assert(!contains(duplicate.error, "FSIM-ELAB-BIND-011"));
 
     // Compiled and elaborated with no bindings, the instance is its entity's.
     write_file("fsim.tcl", "\n");

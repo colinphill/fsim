@@ -51,45 +51,17 @@ struct ClassHirSpecializationMaps {
     std::unordered_map<std::string_view,
         std::vector<const semantic::sv::SpecializedClassMethod*>>
         methods_by_identity;
-};
-
-// The first position of each id in the expression and statement tables, for
-// the verify-mode shadow of the two id lookups: the answer the 2ca63ec8
-// first-match scans gave, found without a scan per call.
-struct ClassHirShadowTables {
-    const void* expressions_data { };
-    std::size_t expressions_size { };
-    const void* statements_data { };
-    std::size_t statements_size { };
-    std::unordered_map<std::uint32_t, std::size_t> expressions;
-    std::unordered_map<std::uint32_t, std::size_t> statements;
-};
-
-namespace {
-
-// BD2 E2 shadow (verify only): the members of one canonical identity in the
-// 2ca63ec8 order (specialization, then member), compared with the list the
-// index holds.
-template <class Member>
-void shadow_check_members(
-    const std::span<const semantic::sv::ClassSpecialization> specializations,
-    const std::vector<Member> semantic::sv::ClassSpecialization::*table,
-    const std::string_view identity,
-    const std::vector<const Member*>* const listed, const char* const site)
-{
-    std::vector<const Member*> old_list;
-    for (const auto& specialization : specializations) {
-        for (const auto& member : specialization.*table) {
-            if (member.canonical_identity == identity)
-                old_list.push_back(&member);
-        }
+    [[nodiscard]] friend bool operator==(const ClassHirSpecializationMaps& left,
+        const ClassHirSpecializationMaps& right)
+    {
+        return left.by_identity == right.by_identity
+            && left.by_declaration_identity == right.by_declaration_identity
+            && left.default_by_declaration == right.default_by_declaration
+            && left.properties_by_identity == right.properties_by_identity
+            && left.properties_by_declaration == right.properties_by_declaration
+            && left.methods_by_identity == right.methods_by_identity;
     }
-    static const std::vector<const Member*> none;
-    if ((listed == nullptr ? none : *listed) != old_list)
-        semantic::detail::lookup_shadow_mismatch(site);
-}
-
-} // namespace
+};
 
 namespace {
 
@@ -229,34 +201,6 @@ constexpr std::size_t maximum_literal_width = 16U * 1024U * 1024U;
     }
 }
 
-// The method a container query marker stands for (IEEE 1800-2023 7.5.2,
-// 7.10.2, 7.12.3).
-[[nodiscard]] std::string_view container_marker_method_name(
-    const support::ExpressionMarker marker)
-{
-    using Marker = support::ExpressionMarker;
-    switch (marker) {
-    case Marker::sv_container_pop_front:
-        return "pop_front";
-    case Marker::sv_container_pop_back:
-        return "pop_back";
-    case Marker::sv_container_size:
-        return "size";
-    case Marker::sv_container_sum:
-        return "sum";
-    case Marker::sv_container_product:
-        return "product";
-    case Marker::sv_container_and:
-        return "and";
-    case Marker::sv_container_or:
-        return "or";
-    case Marker::sv_container_xor:
-        return "xor";
-    default:
-        return { };
-    }
-}
-
 // Whether a property type is an array of class handles kept as a handle
 // container (IEEE 1800-2023 7.4, 7.8, 7.10).
 [[nodiscard]] bool handle_container_type(const semantic::sv::TypeReference& type)
@@ -330,10 +274,10 @@ static_class_property(
     const std::string_view identity,
     const std::optional<semantic::DeclarationId> declaration_id)
 {
-    const auto* const result
-        = static_class_property_indexed(index, identity, declaration_id);
-    if (semantic::detail::verify_lookup_shadow()) {
-        // BD2 E2 shadow (verify only): the 2ca63ec8 scan.
+    return semantic::checked_find(
+        "application_class_hir_execution.cpp:static_class_property: static property by identity",
+        [&] { return static_class_property_indexed(index, identity, declaration_id); },
+        [&]() -> const semantic::sv::SpecializedClassProperty* {
         const semantic::sv::SpecializedClassProperty* selected { };
         bool ambiguous = false;
         if (!(identity.empty() && !declaration_id)) {
@@ -360,12 +304,8 @@ static_class_property(
                     break;
             }
         }
-        if ((ambiguous ? nullptr : selected) != result) {
-            semantic::detail::lookup_shadow_mismatch(
-                "application_class_hir_execution.cpp:static_class_property: static property by identity");
-        }
-    }
-    return result;
+        return ambiguous ? nullptr : selected;
+        });
 }
 
 // The static string property an expression names (IEEE 1800-2023 8.9),
@@ -761,28 +701,40 @@ SystemVerilogClassHirExecution::specialization_index() const
 {
     if (specialization_index_)
         return *specialization_index_;
-    auto index = std::make_shared<ClassHirSpecializationMaps>();
-    index->specializations = specializations_;
-    for (const auto& specialization : specializations_) {
-        index->by_identity.try_emplace(
-            specialization.specialization_identity, &specialization);
-        index->by_declaration_identity[specialization.declaration_identity]
-            .push_back(&specialization);
-        if (specialization.default_specialization) {
-            index->default_by_declaration.try_emplace(
-                specialization.declaration_identity, &specialization);
+    const auto build = [this] {
+        ClassHirSpecializationMaps index;
+        index.specializations = specializations_;
+        for (const auto& specialization : specializations_) {
+            index.by_identity.try_emplace(
+                specialization.specialization_identity, &specialization);
+            index.by_declaration_identity[specialization.declaration_identity]
+                .push_back(&specialization);
+            if (specialization.default_specialization) {
+                index.default_by_declaration.try_emplace(
+                    specialization.declaration_identity, &specialization);
+            }
+            for (const auto& property : specialization.properties) {
+                index.properties_by_identity[property.canonical_identity]
+                    .push_back(&property);
+                index.properties_by_declaration[property.declaration.value()]
+                    .push_back(&property);
+            }
+            for (const auto& method : specialization.methods) {
+                index.methods_by_identity[method.canonical_identity]
+                    .push_back(&method);
+            }
         }
-        for (const auto& property : specialization.properties) {
-            index->properties_by_identity[property.canonical_identity]
-                .push_back(&property);
-            index->properties_by_declaration[property.declaration.value()]
-                .push_back(&property);
-        }
-        for (const auto& method : specialization.methods) {
-            index->methods_by_identity[method.canonical_identity]
-                .push_back(&method);
-        }
-    }
+        return index;
+    };
+    auto index = std::make_shared<ClassHirSpecializationMaps>(build());
+    // The one verify layer of the executor's lookups (gate BD2 K6): the maps
+    // are built again from the specializations and compared.
+    semantic::verify_index(
+        "application_class_hir_execution.cpp: specialization maps",
+        "class-hir-spec-maps", *index, build,
+        [](ClassHirSpecializationMaps& maps) {
+            maps.by_identity.try_emplace("\x01corrupt", nullptr);
+        });
     specialization_index_ = std::move(index);
     return *specialization_index_;
 }
@@ -793,41 +745,6 @@ SystemVerilogClassHirExecution::specialization(
 {
     const auto& index = specialization_index();
     const auto found = index.by_identity.find(identity);
-    if (semantic::detail::verify_lookup_shadow()) {
-        // BD2 E2 shadow (verify only): the 2ca63ec8 scans.
-        const auto old_same = std::ranges::find(
-            specializations_, identity,
-            &semantic::sv::ClassSpecialization::specialization_identity);
-        const semantic::sv::ClassSpecialization* old_result { };
-        std::size_t old_matches { };
-        if (old_same != specializations_.end()) {
-            old_result = &*old_same;
-        } else {
-            for (const auto& candidate : specializations_) {
-                if (candidate.declaration_identity != identity)
-                    continue;
-                if (++old_matches == 1U)
-                    old_result = &candidate;
-            }
-            if (old_matches > 1U)
-                old_result = nullptr;
-        }
-        const semantic::sv::ClassSpecialization* new_result { };
-        std::size_t new_matches { };
-        if (found != index.by_identity.end()) {
-            new_result = found->second;
-        } else if (const auto same
-            = index.by_declaration_identity.find(identity);
-            same != index.by_declaration_identity.end()) {
-            new_matches = same->second.size();
-            if (new_matches == 1U)
-                new_result = same->second.front();
-        }
-        if (old_result != new_result || old_matches != new_matches) {
-            semantic::detail::lookup_shadow_mismatch(
-                "application_class_hir_execution.cpp:specialization: specialization by identity");
-        }
-    }
     if (found != index.by_identity.end())
         return found->second;
     const semantic::sv::ClassSpecialization* selected { };
@@ -1482,31 +1399,25 @@ SystemVerilogClassHirExecution::handle_container_target(
     const auto& declared_properties
         = specialization_index().properties_by_identity;
     const auto declared_found = declared_properties.find(identity);
-    if (semantic::detail::verify_lookup_shadow()) {
-        // BD2 E2 shadow (verify only): the 2ca63ec8 any_of.
-        const bool old_declared = std::ranges::any_of(specializations_,
-            [&](const semantic::sv::ClassSpecialization& candidate) {
-                return std::ranges::any_of(candidate.properties,
-                    [&](const semantic::sv::SpecializedClassProperty& property) {
-                        return property.canonical_identity == identity
-                            && handle_container_type(property.type);
+    const bool declared = semantic::checked_find(
+        "application_class_hir_execution.cpp:handle_container_target: handle container property",
+        [&] {
+            return declared_found != declared_properties.end()
+                && std::ranges::any_of(declared_found->second,
+                    [&](const semantic::sv::SpecializedClassProperty* property) {
+                        return handle_container_type(property->type);
                     });
-            });
-        const bool new_declared = declared_found != declared_properties.end()
-            && std::ranges::any_of(declared_found->second,
-                [&](const semantic::sv::SpecializedClassProperty* property) {
-                    return handle_container_type(property->type);
+        },
+        [&] {
+            return std::ranges::any_of(specializations_,
+                [&](const semantic::sv::ClassSpecialization& candidate) {
+                    return std::ranges::any_of(candidate.properties,
+                        [&](const semantic::sv::SpecializedClassProperty& property) {
+                            return property.canonical_identity == identity
+                                && handle_container_type(property.type);
+                        });
                 });
-        if (old_declared != new_declared) {
-            semantic::detail::lookup_shadow_mismatch(
-                "application_class_hir_execution.cpp:handle_container_target: handle container property");
-        }
-    }
-    const bool declared = declared_found != declared_properties.end()
-        && std::ranges::any_of(declared_found->second,
-            [&](const semantic::sv::SpecializedClassProperty* property) {
-                return handle_container_type(property->type);
-            });
+        });
     if (identity.empty() || !declared)
         return std::nullopt;
     HandleContainerTarget result;
@@ -1970,7 +1881,7 @@ SystemVerilogClassHirExecution::static_container_element(
 std::optional<runtime::PackedLogic4>
 SystemVerilogClassHirExecution::static_container_method(
     const semantic::sv::Expression& call,
-    const std::string_view method_name,
+    const support::BuiltinMethod method,
     const runtime::SystemVerilogClassHandle handle,
     PackedEnvironment& environment)
 {
@@ -1993,8 +1904,9 @@ SystemVerilogClassHirExecution::static_container_method(
     const auto arguments = call.operands.size() - 1U;
     StringEnvironment empty_strings;
     auto& strings = strings_ != nullptr ? *strings_ : empty_strings;
+    using Method = support::BuiltinMethod;
     // size() and num() (7.5.2, 7.9.1, 7.10.2.1).
-    if ((method_name == "size" || method_name == "num") && arguments == 0U)
+    if ((method == Method::size || method == Method::num) && arguments == 0U)
         return integer(size);
     // An element to add, evaluated before the container is read again: it
     // can call code that changes this container.
@@ -2030,7 +1942,7 @@ SystemVerilogClassHirExecution::static_container_method(
     };
     // push_back and push_front of a queue (7.10.2.6, 7.10.2.7).
     if (type.queue && arguments == 1U
-        && (method_name == "push_back" || method_name == "push_front")) {
+        && (method == Method::push_back || method == Method::push_front)) {
         auto [packed, text] = element_value(call.operands[1U]);
         reread();
         const auto current = runtime::simir::container_value_size(value);
@@ -2042,7 +1954,7 @@ SystemVerilogClassHirExecution::static_container_method(
                 "queue exceeds the per-container owning-storage budget"
             };
         }
-        const bool back = method_name == "push_back";
+        const bool back = method == Method::push_back;
         if (text) {
             value.string_elements.insert(back ? value.string_elements.end()
                                               : value.string_elements.begin(),
@@ -2056,7 +1968,7 @@ SystemVerilogClassHirExecution::static_container_method(
         return runtime::PackedLogic4::from_aval_bval(1U, 0U, 0U);
     }
     // delete() empties the container (7.5.3, 7.9.2, 7.10.2.3).
-    if (method_name == "delete" && arguments == 0U) {
+    if (method == Method::delete_entries && arguments == 0U) {
         value.elements.clear();
         value.string_elements.clear();
         value.nested_elements.clear();
@@ -2068,7 +1980,7 @@ SystemVerilogClassHirExecution::static_container_method(
     // exists(index) and delete(index) of an associative array (7.9.2,
     // 7.9.3).
     if (type.associative && arguments == 1U
-        && (method_name == "exists" || method_name == "delete")) {
+        && (method == Method::exists || method == Method::delete_entries)) {
         std::optional<std::size_t> at;
         if (type.string_indices) {
             const auto key = evaluate_string(call.operands[1U], strings, handle);
@@ -2106,7 +2018,7 @@ SystemVerilogClassHirExecution::static_container_method(
                     at = static_cast<std::size_t>(found - value.keys.begin());
             }
         }
-        if (method_name == "exists")
+        if (method == Method::exists)
             return integer(at ? 1U : 0U);
         if (at) {
             const auto offset = static_cast<std::ptrdiff_t>(*at);
@@ -2128,12 +2040,12 @@ SystemVerilogClassHirExecution::static_container_method(
     // pop_front and pop_back of a queue of integral values (7.10.2.4,
     // 7.10.2.5); an empty queue returns the element type's default.
     if (type.queue && packed_elements && arguments == 0U
-        && (method_name == "pop_front" || method_name == "pop_back")) {
+        && (method == Method::pop_front || method == Method::pop_back)) {
         if (value.elements.empty()) {
             return runtime::PackedLogic4(type.element_width,
                 type.two_state ? runtime::Logic4::zero : runtime::Logic4::x);
         }
-        const bool front = method_name == "pop_front";
+        const bool front = method == Method::pop_front;
         auto result = front ? value.elements.front() : value.elements.back();
         value.elements.erase(front ? value.elements.begin()
                                    : value.elements.end() - 1);
@@ -2202,7 +2114,7 @@ SystemVerilogClassHirExecution::handle_container_key(
 std::optional<runtime::PackedLogic4>
 SystemVerilogClassHirExecution::evaluate_handle_container_method(
     const semantic::sv::Expression& call,
-    const std::string_view method_name,
+    const support::BuiltinMethod method,
     const runtime::SystemVerilogClassHandle handle,
     PackedEnvironment& environment)
 {
@@ -2283,19 +2195,20 @@ SystemVerilogClassHirExecution::evaluate_handle_container_method(
             environment);
         return value ? value->known_signed_value() : std::nullopt;
     };
+    using Method = support::BuiltinMethod;
     // `size()` and `num()` (7.5.1, 7.9.1, 7.10.2.1).
-    if ((method_name == "size" || method_name == "num")
+    if ((method == Method::size || method == Method::num)
         && arguments.empty()) {
         return integer(current().size());
     }
     if (form == TypeForm::associative_array) {
-        if (method_name == "exists" && arguments.size() == 1U) {
+        if (method == Method::exists && arguments.size() == 1U) {
             const auto key = handle_container_key(
                 type, arguments.front(), handle, environment);
             return integer(
                 key && current().keyed_values().contains(*key) ? 1U : 0U);
         }
-        if (method_name == "delete" && arguments.size() <= 1U) {
+        if (method == Method::delete_entries && arguments.size() <= 1U) {
             std::optional<std::string> key;
             if (!arguments.empty()) {
                 key = handle_container_key(
@@ -2337,7 +2250,7 @@ SystemVerilogClassHirExecution::evaluate_handle_container_method(
             values.begin(), values.end()
         };
     };
-    if (method_name == "delete" && arguments.size() <= 1U) {
+    if (method == Method::delete_entries && arguments.size() <= 1U) {
         if (arguments.empty()) {
             replace({ });
             return done();
@@ -2358,7 +2271,7 @@ SystemVerilogClassHirExecution::evaluate_handle_container_method(
     }
     if (form != TypeForm::queue)
         return std::nullopt;
-    if (method_name == "push_back" && arguments.size() == 1U) {
+    if (method == Method::push_back && arguments.size() == 1U) {
         const auto value = handle_argument(0U);
         if (!value)
             return std::nullopt;
@@ -2367,7 +2280,7 @@ SystemVerilogClassHirExecution::evaluate_handle_container_method(
         });
         return done();
     }
-    if (method_name == "push_front" && arguments.size() == 1U) {
+    if (method == Method::push_front && arguments.size() == 1U) {
         const auto value = handle_argument(0U);
         if (!value)
             return std::nullopt;
@@ -2376,7 +2289,7 @@ SystemVerilogClassHirExecution::evaluate_handle_container_method(
         replace(std::move(held));
         return done();
     }
-    if (method_name == "insert" && arguments.size() == 2U) {
+    if (method == Method::insert && arguments.size() == 2U) {
         const auto position = position_argument(0U);
         const auto value = handle_argument(1U);
         if (!position || !value)
@@ -2391,12 +2304,12 @@ SystemVerilogClassHirExecution::evaluate_handle_container_method(
         }
         return done();
     }
-    if ((method_name == "pop_front" || method_name == "pop_back")
+    if ((method == Method::pop_front || method == Method::pop_back)
         && arguments.empty()) {
         runtime::SystemVerilogClassHandle popped { };
         change([&](auto& container, auto&) {
-            popped = method_name == "pop_front" ? container.pop_front()
-                                                : container.pop_back();
+            popped = method == Method::pop_front ? container.pop_front()
+                                                 : container.pop_back();
         });
         return runtime::PackedLogic4::from_aval_bval(64U, popped, 0U);
     }
@@ -2465,19 +2378,6 @@ SystemVerilogClassHirExecution::expression(
     const auto* const result = id.value() >= semantic::sv::interned_constant_base
         ? nullptr
         : hir_.find_expression(id);
-    if (semantic::detail::verify_lookup_shadow()) {
-        // BD2 E2 shadow (verify only): the 2ca63ec8 first-match scan (its
-        // answer from the table's first position of the id).
-        const auto& tables = shadow_tables();
-        const auto old_found = tables.expressions.find(id.value());
-        const semantic::sv::Expression* const old_result
-            = old_found == tables.expressions.end()
-            ? nullptr : &hir_.expressions()[old_found->second];
-        if (old_result != result) {
-            semantic::detail::lookup_shadow_mismatch(
-                "application_class_hir_execution.cpp:expression: expression by id");
-        }
-    }
     return result;
 }
 
@@ -2486,43 +2386,7 @@ SystemVerilogClassHirExecution::statement(
     const semantic::StatementId id) const noexcept
 {
     const auto* const result = hir_.find_statement(id);
-    if (semantic::detail::verify_lookup_shadow()) {
-        // BD2 E2 shadow (verify only): the 2ca63ec8 first-match scan (its
-        // answer from the table's first position of the id).
-        const auto& tables = shadow_tables();
-        const auto old_found = tables.statements.find(id.value());
-        const semantic::sv::Statement* const old_result
-            = old_found == tables.statements.end()
-            ? nullptr : &hir_.statements()[old_found->second];
-        if (old_result != result) {
-            semantic::detail::lookup_shadow_mismatch(
-                "application_class_hir_execution.cpp:statement: statement by id");
-        }
-    }
     return result;
-}
-
-const ClassHirShadowTables& SystemVerilogClassHirExecution::shadow_tables() const
-{
-    const auto& expressions = hir_.expressions();
-    const auto& statements = hir_.statements();
-    if (shadow_tables_ && shadow_tables_->expressions_data == expressions.data()
-        && shadow_tables_->expressions_size == expressions.size()
-        && shadow_tables_->statements_data == statements.data()
-        && shadow_tables_->statements_size == statements.size()) {
-        return *shadow_tables_;
-    }
-    auto tables = std::make_shared<ClassHirShadowTables>();
-    tables->expressions_data = expressions.data();
-    tables->expressions_size = expressions.size();
-    tables->statements_data = statements.data();
-    tables->statements_size = statements.size();
-    for (std::size_t position { }; position < expressions.size(); ++position)
-        tables->expressions.try_emplace(expressions[position].id.value(), position);
-    for (std::size_t position { }; position < statements.size(); ++position)
-        tables->statements.try_emplace(statements[position].id.value(), position);
-    shadow_tables_ = std::move(tables);
-    return *shadow_tables_;
 }
 
 const semantic::sv::SpecializedClassProperty*
@@ -3226,23 +3090,6 @@ SystemVerilogClassHirExecution::static_call(
         const auto found = methods.find(canonical_identity);
         if (found != methods.end())
             owner = found->second.front()->owner_identity;
-        if (semantic::detail::verify_lookup_shadow()) {
-            // BD2 E2 shadow (verify only): the 2ca63ec8 scan.
-            std::string_view old_owner;
-            for (const auto& specialization : specializations_) {
-                const auto old_found = std::ranges::find(specialization.methods,
-                    canonical_identity,
-                    &semantic::sv::SpecializedClassMethod::canonical_identity);
-                if (old_found != specialization.methods.end()) {
-                    old_owner = old_found->owner_identity;
-                    break;
-                }
-            }
-            if (old_owner != owner) {
-                semantic::detail::lookup_shadow_mismatch(
-                    "application_class_hir_execution.cpp:static_call: owner of method");
-            }
-        }
     }
     StaticCall result;
     if (owner.empty())
@@ -3260,19 +3107,6 @@ SystemVerilogClassHirExecution::static_call(
         if (result.specialization.empty()) {
             const auto& defaults = specialization_index().default_by_declaration;
             const auto found = defaults.find(owner);
-            if (semantic::detail::verify_lookup_shadow()) {
-                // BD2 E2 shadow (verify only): the 2ca63ec8 find_if.
-                const auto old_found = std::ranges::find_if(specializations_,
-                    [&](const semantic::sv::ClassSpecialization& candidate) {
-                        return candidate.default_specialization
-                            && candidate.declaration_identity == owner;
-                    });
-                if ((old_found == specializations_.end() ? nullptr : &*old_found)
-                    != (found == defaults.end() ? nullptr : found->second)) {
-                    semantic::detail::lookup_shadow_mismatch(
-                        "application_class_hir_execution.cpp:static_call: default specialization of owner");
-                }
-            }
             if (found != defaults.end())
                 result.specialization = found->second->specialization_identity;
         }
@@ -3762,12 +3596,12 @@ SystemVerilogClassHirExecution::evaluate_root_container_call(
     const semantic::sv::Expression& call,
     const runtime::SystemVerilogClassHandle caller,
     const runtime::SystemVerilogClassHandle receiver,
-    const std::string_view method_name,
+    const support::UvmRole method,
     PackedEnvironment& environment)
 {
     using semantic::sv::ExpressionKind;
     constexpr auto property_marker = support::ExpressionMarker::sv_property;
-    const bool find_all = method_name == "find_all";
+    const bool find_all = method == support::UvmRole::root_find_all;
     // Operand 0 is the receiver; find_all(comp_match, comps[, comp]) and
     // get_children(children) (IEEE 1800.2-2020 13.2.4).
     const std::size_t queue_position = find_all ? 2U : 1U;
@@ -3807,7 +3641,7 @@ SystemVerilogClassHirExecution::evaluate_root_container_call(
         // A queue declared in the method body (13.1.5: the `ref` queue
         // takes the matches).
         const auto components
-            = root_container_method_(receiver, method_name, pattern, start);
+            = root_container_method_(receiver, method, pattern, start);
         if (!components) {
             return std::nullopt;
         }
@@ -3820,7 +3654,8 @@ SystemVerilogClassHirExecution::evaluate_root_container_call(
             && target->marker != property_marker)
         || !write_class_handle_queue_) {
         throw std::invalid_argument {
-            "uvm_root::" + std::string { method_name }
+            std::string { find_all ? "uvm_root::find_all"
+                                   : "uvm_root::get_children" }
             + " on the native root writes a class property queue or a "
               "queue of class handles declared in the method; an array or "
               "a queue of another form is not supported"
@@ -3838,7 +3673,7 @@ SystemVerilogClassHirExecution::evaluate_root_container_call(
         owner = holder->low_word().aval;
     }
     const auto components
-        = root_container_method_(receiver, method_name, pattern, start);
+        = root_container_method_(receiver, method, pattern, start);
     if (!components) {
         return std::nullopt;
     }
@@ -6983,24 +6818,26 @@ SystemVerilogClassHirExecution::evaluate_packed(
             return std::nullopt;
         }
         const auto receiver_handle = receiver->low_word().aval;
-        if (builtin == runtime::simir::ClassMethodHook::none
-            && is_native_root_ && root_container_method_
-            && is_native_root_(receiver_handle)) {
-            const auto separator = identity.rfind("::");
-            const auto method_name = separator == std::string_view::npos
-                ? identity
-                : identity.substr(separator + 2U);
-            if (method_name == "find_all" || method_name == "get_children") {
-                if (auto written = evaluate_root_container_call(*value, handle,
-                        receiver_handle, method_name, environment)) {
-                    return written;
-                }
-            }
-        }
         const auto* selected_method = builtin
                 == runtime::simir::ClassMethodHook::none
             ? method(receiver_handle, identity, virtual_dispatch)
             : nullptr;
+        // The library's uvm_root::find_all and uvm_component::get_children,
+        // known by the role analysis recorded on the library declaration
+        // (IEEE 1800.2-2020 13.2.4, 13.1.4), answer from the native
+        // hierarchy when the receiver is the native root.
+        if (selected_method != nullptr
+            && (selected_method->uvm_role == support::UvmRole::root_find_all
+                || selected_method->uvm_role
+                    == support::UvmRole::component_get_children)
+            && is_native_root_ && root_container_method_
+            && is_native_root_(receiver_handle)) {
+            if (auto written = evaluate_root_container_call(*value, handle,
+                    receiver_handle, selected_method->uvm_role,
+                    environment)) {
+                return written;
+            }
+        }
         const auto actual_count = value->operands.size() - 1U;
         std::vector<std::string> names(actual_count);
         if (value->argument_names.size() == value->operands.size()) {
@@ -7230,17 +7067,20 @@ SystemVerilogClassHirExecution::evaluate_packed(
         && (support::sv_container_method_family(value->marker)
             || value->text.starts_with('.'))
         && !value->operands.empty()) {
-        // A marked method names its container property in the argument;
-        // the unmarked ones keep the method's name as the node's text.
+        // A marked method names its container property in the argument
+        // and keeps its built-in method on the call; an unmarked one is a
+        // plain member call whose built-in method analysis stored
+        // (IEEE 1800-2023 7.5, 7.9, 7.10.2, 7.12.3). The method's name is
+        // never read again.
         const bool container_query
             = support::sv_container_method_family(value->marker);
         const auto operation = std::string_view { value->text }.substr(
             container_query ? 0U : 1U);
         const auto separator = operation.find(':');
-        const auto method_name = support::sv_container_query(value->marker)
-            ? container_marker_method_name(value->marker)
-            : container_query ? std::string_view { value->text }
-            : operation.substr(0U, separator);
+        using Method = support::BuiltinMethod;
+        const auto method = container_query
+            ? value->builtin_method
+            : semantic::sv::member_builtin_method(*value);
         // The property an object's container method names.
         const auto container_identity = container_query
             ? std::string_view { value->marker_argument }
@@ -7251,20 +7091,20 @@ SystemVerilogClassHirExecution::evaluate_packed(
             || separator != std::string_view::npos;
         // A method of an object's or a class's array of handles.
         if (auto result = evaluate_handle_container_method(
-                *value, method_name, handle, environment)) {
+                *value, method, handle, environment)) {
             return apply_context(*result,
                 result->width() == 32U, true);
         }
         // A method of a class's static array, queue or associative array
         // of values (7.5, 7.9, 7.10).
         if (auto result = static_container_method(
-                *value, method_name, handle, environment)) {
+                *value, method, handle, environment)) {
             return apply_context(*result,
                 result->width() == 32U, true);
         }
         const auto declaration_id
             = package_container_id(value->operands.front());
-        if (declaration_id && method_name == "push_back"
+        if (declaration_id && method == Method::push_back
             && value->operands.size() == 2U) {
             StringEnvironment empty_strings;
             auto& current_strings = strings_ != nullptr
@@ -7278,7 +7118,7 @@ SystemVerilogClassHirExecution::evaluate_packed(
             return std::nullopt;
         }
         // size() of a local queue of class handles (IEEE 1800-2017 7.10.2.1).
-        if (!declaration_id && method_name == "size"
+        if (!declaration_id && method == Method::size
             && value->operands.size() == 1U) {
             if (const auto* local = local_handle_queue(
                     value->operands.front(), environment)) {
@@ -7290,9 +7130,10 @@ SystemVerilogClassHirExecution::evaluate_packed(
         // of values (IEEE 1800-2017 7.5.1, 7.12.3).
         if (!declaration_id && has_container_identity
             && value->operands.size() == 1U && read_class_property_container_
-            && (method_name == "size" || method_name == "sum"
-                || method_name == "product" || method_name == "and"
-                || method_name == "or" || method_name == "xor")) {
+            && (method == Method::size || method == Method::sum
+                || method == Method::product || method == Method::reduce_and
+                || method == Method::reduce_or
+                || method == Method::reduce_xor)) {
             const auto receiver = evaluate_packed(
                 value->operands.front(), handle, environment, 64U);
             if (!receiver || receiver->width() != 64U) {
@@ -7307,7 +7148,7 @@ SystemVerilogClassHirExecution::evaluate_packed(
             if (!stored) {
                 return std::nullopt;
             }
-            if (method_name == "size") {
+            if (method == Method::size) {
                 return apply_context(runtime::PackedLogic4::from_aval_bval(
                     32U, runtime::simir::container_size_method(*stored), 0U),
                     true, true);
@@ -7319,11 +7160,11 @@ SystemVerilogClassHirExecution::evaluate_packed(
                 return std::nullopt;
             }
             using Reduction = runtime::simir::ContainerReductionOperator;
-            const auto reduction = method_name == "sum" ? Reduction::sum
-                : method_name == "product" ? Reduction::product
-                : method_name == "and"     ? Reduction::bit_and
-                : method_name == "or"      ? Reduction::bit_or
-                                           : Reduction::bit_xor;
+            const auto reduction = method == Method::sum ? Reduction::sum
+                : method == Method::product    ? Reduction::product
+                : method == Method::reduce_and ? Reduction::bit_and
+                : method == Method::reduce_or  ? Reduction::bit_or
+                                               : Reduction::bit_xor;
             return apply_context(runtime::simir::reduce_container_value(
                 *stored, reduction), stored->type.signed_elements, true);
         }
@@ -7332,13 +7173,14 @@ SystemVerilogClassHirExecution::evaluate_packed(
             : std::nullopt;
         if (container && container->type.queue) {
             auto& contents = *container;
-            if (method_name == "size" && value->operands.size() == 1U) {
+            if (method == Method::size && value->operands.size() == 1U) {
                 return apply_context(runtime::PackedLogic4::from_aval_bval(
                     32U,
                     runtime::simir::container_value_size(contents), 0U),
                     true, true);
             }
-            if (method_name == "delete" && value->operands.size() == 1U) {
+            if (method == Method::delete_entries
+                && value->operands.size() == 1U) {
                 if (!write_package_container_) {
                     return std::nullopt;
                 }
@@ -7560,14 +7402,6 @@ SystemVerilogClassHirExecution::evaluate_packed(
                 std::optional<semantic::sv::TypeReference> result_type;
                 std::size_t result_width { };
                 const auto& methods = specialization_index().methods_by_identity;
-                if (semantic::detail::verify_lookup_shadow()) {
-                    // BD2 E2 shadow (verify only): the 2ca63ec8 scan.
-                    const auto held = methods.find(identity);
-                    shadow_check_members(specializations_,
-                        &semantic::sv::ClassSpecialization::methods, identity,
-                        held == methods.end() ? nullptr : &held->second,
-                        "application_class_hir_execution.cpp:evaluate_packed: methods by identity (call type)");
-                }
                 if (const auto listed = methods.find(identity);
                     listed != methods.end()) {
                     for (const auto* method_pointer : listed->second) {
@@ -8005,14 +7839,6 @@ SystemVerilogClassHirExecution::evaluate_packed(
                 ? base_method_marker : method_marker);
         bool found { };
         const auto& methods = specialization_index().methods_by_identity;
-        if (semantic::detail::verify_lookup_shadow()) {
-            // BD2 E2 shadow (verify only): the 2ca63ec8 scan.
-            const auto held = methods.find(identity);
-            shadow_check_members(specializations_,
-                &semantic::sv::ClassSpecialization::methods, identity,
-                held == methods.end() ? nullptr : &held->second,
-                "application_class_hir_execution.cpp:evaluate_packed: methods by identity (string call)");
-        }
         if (const auto listed = methods.find(identity);
             listed != methods.end()) {
             for (const auto* method_pointer : listed->second) {
@@ -10123,13 +9949,16 @@ SystemVerilogClassHirExecution::execute(
             const bool static_task = item->task_marker
                     == support::ExpressionMarker::sv_static_task
                 && !item->task_marker_argument.starts_with('@');
+            // `super.t(...);` runs the base class's method itself (IEEE
+            // 1800-2023 8.15); analysis marked the statement.
+            const bool base_task = item->task_marker
+                == support::ExpressionMarker::sv_base_method;
             if (static_task
-                || (item->task_marker == support::ExpressionMarker::sv_task
+                || ((base_task
+                        || item->task_marker
+                            == support::ExpressionMarker::sv_task)
                     && !item->task_arguments.empty()
                     && item->task_arguments.front().actual)) {
-                const auto* receiver_expression = static_task
-                    ? nullptr
-                    : expression(*item->task_arguments.front().actual);
                 const auto receiver = static_task
                     ? std::optional { runtime::PackedLogic4::from_aval_bval(
                           64U, 0U, 0U) }
@@ -10140,9 +9969,7 @@ SystemVerilogClassHirExecution::execute(
                         "class HIR method receiver is not a handle"
                     };
                 }
-                const bool virtual_dispatch = !static_task
-                    && (receiver_expression == nullptr
-                        || receiver_expression->text != "super");
+                const bool virtual_dispatch = !static_task && !base_task;
                 const std::string_view method_identity {
                     item->task_marker_argument };
                 // `C#(4)::t();` keeps its selection as the statement's
@@ -10891,14 +10718,6 @@ bool SystemVerilogClassHirExecution::is_string_expression(
         const auto identity = marker_payload(*value, static_property_marker);
         const auto& properties
             = specialization_index().properties_by_identity;
-        if (semantic::detail::verify_lookup_shadow()) {
-            // BD2 E2 shadow (verify only): the 2ca63ec8 scan.
-            const auto held = properties.find(identity);
-            shadow_check_members(specializations_,
-                &semantic::sv::ClassSpecialization::properties, identity,
-                held == properties.end() ? nullptr : &held->second,
-                "application_class_hir_execution.cpp:is_string_expression: properties by identity");
-        }
         if (const auto listed = properties.find(identity);
             listed != properties.end()) {
             const auto& first = *listed->second.front();
@@ -10927,14 +10746,6 @@ bool SystemVerilogClassHirExecution::is_string_expression(
                 : method_marker);
         bool found { };
         const auto& methods = specialization_index().methods_by_identity;
-        if (semantic::detail::verify_lookup_shadow()) {
-            // BD2 E2 shadow (verify only): the 2ca63ec8 scan.
-            const auto held = methods.find(identity);
-            shadow_check_members(specializations_,
-                &semantic::sv::ClassSpecialization::methods, identity,
-                held == methods.end() ? nullptr : &held->second,
-                "application_class_hir_execution.cpp:is_string_expression: methods by identity");
-        }
         if (const auto listed = methods.find(identity);
             listed != methods.end()) {
             for (const auto* candidate : listed->second) {

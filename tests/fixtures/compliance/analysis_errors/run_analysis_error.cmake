@@ -3,10 +3,11 @@
 # Analyzes one invalid VHDL unit with `fsim compile` and requires analysis to
 # fail with the diagnostic code named on the fixture's first line:
 #
-#   -- fsim-expect: <code> [std=<standard>] [after=<file>]
+#   -- fsim-expect: <code> [std=<standard>] [after=<file>] [once]
 #
 # With after=<file>, prerequisites/<file> is compiled first (it must be
 # accepted), so a unit analyzed after its primary unit is checked alone.
+# With once, the diagnostic must be reported exactly once.
 
 if(NOT DEFINED FSIM_EXECUTABLE OR NOT EXISTS "${FSIM_EXECUTABLE}")
   message(FATAL_ERROR "FSIM_EXECUTABLE must name the built fsim command")
@@ -65,5 +66,14 @@ if(NOT output MATCHES "error\\[${expected}\\]")
   message(FATAL_ERROR
     "${fixture_name} failed without ${expected}:\n${output}\n"
     "workspace: ${workspace}")
+endif()
+if(header MATCHES " once( |$)")
+  string(REGEX MATCHALL "error\\[${expected}\\]" reports "${output}")
+  list(LENGTH reports report_count)
+  if(NOT report_count EQUAL 1)
+    message(FATAL_ERROR
+      "${fixture_name} reported ${expected} ${report_count} times, "
+      "expected once:\n${output}\nworkspace: ${workspace}")
+  endif()
 endif()
 file(REMOVE_RECURSE "${workspace}")

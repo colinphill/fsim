@@ -150,14 +150,14 @@ GenerateRegion VhdlParser::parse_vhdl_iterative_generate(
       result.variable,
       {},
       variable.span};
-  result.condition = {
+  result.condition = vhdl_operator_node(
       ExpressionKind::Binary,
-      descending ? ">=" : "<=",
+      descending ? support::VhdlOperator::ge : support::VhdlOperator::le,
       {loop_variable, std::move(limit)},
-      expression_span};
-  result.iteration = {
+      expression_span);
+  result.iteration = vhdl_operator_node(
       ExpressionKind::Binary,
-      descending ? "-" : "+",
+      descending ? support::VhdlOperator::minus : support::VhdlOperator::plus,
       {
           std::move(loop_variable),
           Expression{
@@ -165,7 +165,7 @@ GenerateRegion VhdlParser::parse_vhdl_iterative_generate(
               "1",
               {},
               expression_span}},
-      expression_span};
+      expression_span);
   const bool has_declarations = parse_vhdl_generate_declarations(
       result.then_body,
       VhdlComponentDeclarationRegion::Generate);
@@ -1794,7 +1794,8 @@ Process VhdlParser::parse_process(
             process.functions,
             process.procedures,
             process.vhdl_attributes,
-            process.vhdl_groups)) {
+            process.vhdl_groups,
+            &process.vhdl_local_packages)) {
       continue;
     }
     if (!match_keyword("variable", true)) {

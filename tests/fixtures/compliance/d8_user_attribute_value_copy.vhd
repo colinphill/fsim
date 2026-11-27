@@ -13,6 +13,9 @@ package d8_attr_pack is
   attribute num of d8_attr_pack : package is base + 1;
 end package;
 
+-- The prefix d8_attr_pack is a name resolved by visibility (8.6, 10.4):
+-- `use work.d8_attr_pack;` makes the package's simple name visible.
+use work.d8_attr_pack;
 use work.d8_attr_pack.all;
 
 entity d8_user_attribute_value_copy is

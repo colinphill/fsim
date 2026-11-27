@@ -14,8 +14,8 @@ module top;
   import tsl_p::*;
   int failures;
   initial begin
-    item a = new(5);
-    item b = new(7);
+    static item a = new(5);
+    static item b = new(7);
     registry#(8)::add(a, 8'hA5);
     registry#(8)::add(b, 8'h3C);
     if (registry#(8)::count != 12 || registry#(8)::last !== 8'h3C)

@@ -36,7 +36,6 @@ class SystemVerilogModelSymbols;
 struct ClassHirSpecializationMaps;
 /// First positions of expression and statement ids, for the verify-mode
 /// shadow of the id lookups (BD2 E2).
-struct ClassHirShadowTables;
 
 /// Executes the parser-independent subset of specialized class bodies. The
 /// owning frontend specialization is deliberately absent from this type.
@@ -162,13 +161,14 @@ public:
         runtime::SystemVerilogClassHandle,
         std::string_view,
         std::span<const runtime::SystemVerilogClassHandle>)>;
-    /// The native UVM root's `find_all` and `get_children`: the components
-    /// the call returns for a receiver, or nullopt when the receiver is not
-    /// the root.
+    /// The native UVM root's `find_all` and `get_children`, named by the
+    /// role of the library method (support::UvmRole::root_find_all or
+    /// component_get_children): the components the call returns for a
+    /// receiver, or nullopt when the receiver is not the root.
     using RootContainerMethod = std::function<std::optional<
         std::vector<runtime::SystemVerilogClassHandle>>(
         runtime::SystemVerilogClassHandle,
-        std::string_view,
+        support::UvmRole,
         std::string_view,
         runtime::SystemVerilogClassHandle)>;
     using ClassHandleFixedArrayWrite = std::function<void(
@@ -621,8 +621,11 @@ private:
     static_container_element(const semantic::sv::Expression& index,
         runtime::SystemVerilogClassHandle handle,
         PackedEnvironment& environment);
+    // A method of a class's static array, queue or associative array of
+    // values (IEEE 1800-2023 7.5, 7.9, 7.10.2): the built-in method the call
+    // stores. nullopt when the call names none of these.
     std::optional<runtime::PackedLogic4> static_container_method(
-        const semantic::sv::Expression& call, std::string_view method_name,
+        const semantic::sv::Expression& call, support::BuiltinMethod method,
         runtime::SystemVerilogClassHandle handle,
         PackedEnvironment& environment);
     [[nodiscard]] std::optional<HandleContainerTarget> handle_container_target(
@@ -641,11 +644,12 @@ private:
         PackedEnvironment& environment);
     // A method of a class-handle container property (IEEE 1800-2023 7.5.1,
     // 7.9, 7.10.2): size, num, exists, delete, push_back, push_front,
-    // pop_front, pop_back. nullopt when the call names none.
+    // pop_front, pop_back, insert: the built-in method the call stores.
+    // nullopt when the call names none.
     [[nodiscard]] std::optional<runtime::PackedLogic4>
     evaluate_handle_container_method(
         const semantic::sv::Expression& call,
-        std::string_view method_name,
+        support::BuiltinMethod method,
         runtime::SystemVerilogClassHandle handle,
         PackedEnvironment& environment);
     [[nodiscard]] OwnerParameterBinding owner_parameter(
@@ -687,7 +691,7 @@ private:
         const semantic::sv::Expression& call,
         runtime::SystemVerilogClassHandle caller,
         runtime::SystemVerilogClassHandle receiver,
-        std::string_view method_name,
+        support::UvmRole method,
         PackedEnvironment& environment);
     /// A queue or dynamic array of class handles declared in a method body
     /// (IEEE 1800-2017 7.10, 7.5): its elements, kept per invocation (the
@@ -831,7 +835,6 @@ private:
     [[nodiscard]] const ClassHirSpecializationMaps& specialization_index() const;
     // Verify mode only (BD2 E2): first position of each expression and
     // statement id, current while the tables keep storage and size.
-    [[nodiscard]] const ClassHirShadowTables& shadow_tables() const;
     // Whether a package in the declaration's own scope lists it.
     [[nodiscard]] bool is_package_member(
         const semantic::sv::Declaration& declaration) const;
@@ -934,7 +937,6 @@ private:
     mutable std::optional<HirLookupIndex> hir_index_;
     mutable std::shared_ptr<const ClassHirSpecializationMaps>
         specialization_index_;
-    mutable std::shared_ptr<ClassHirShadowTables> shadow_tables_;
     // Type names of semantics_ by symbol (made on the first type lookup).
     mutable std::shared_ptr<systemverilog_hir_detail::SystemVerilogModelSymbols>
         model_symbols_;

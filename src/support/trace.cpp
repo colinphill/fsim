@@ -1,0 +1,192 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "fsim/support/trace.hpp"
+
+#include "fsim/support/environment.hpp"
+#include "fsim/support/native_filesystem.hpp"
+
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <mutex>
+
+namespace fsim::support {
+
+namespace {
+
+[[nodiscard]] std::string_view trimmed(std::string_view text) noexcept
+{
+    constexpr std::string_view blanks { " \t\r\n" };
+    const auto first = text.find_first_not_of(blanks);
+    if (first == std::string_view::npos) {
+        return { };
+    }
+    const auto last = text.find_last_not_of(blanks);
+    return text.substr(first, last - first + 1U);
+}
+
+[[nodiscard]] std::uint64_t every_channel() noexcept
+{
+    std::uint64_t mask { };
+    for (const auto& info : trace_channels) {
+        mask |= trace_detail::bit(info.channel);
+    }
+    return mask;
+}
+
+/// Where the records go: FSIM_TRACE_FILE (appended), else stderr. Opened on
+/// the first record; one mutex keeps each line whole across threads.
+class TraceSink final {
+public:
+    void write(const std::string& line)
+    {
+        const std::scoped_lock lock { mutex_ };
+        if (!opened_) {
+            open();
+        }
+        if (file_.is_open()) {
+            file_.write(line.data(), static_cast<std::streamsize>(line.size()));
+            file_.flush();
+            return;
+        }
+        std::fwrite(line.data(), 1U, line.size(), stderr);
+        std::fflush(stderr);
+    }
+
+private:
+    void open()
+    {
+        opened_ = true;
+        const auto path = environment_variable("FSIM_TRACE_FILE");
+        if (!path || path->empty()) {
+            return;
+        }
+        file_ = native_fs::open_ofstream(
+            std::filesystem::path { *path }, std::ios::out | std::ios::app);
+        if (!file_.is_open()) {
+            std::fprintf(stderr,
+                "fsim-trace: cannot open FSIM_TRACE_FILE '%s'; "
+                "trace records go to stderr\n",
+                path->c_str());
+        }
+    }
+
+    std::mutex mutex_;
+    std::ofstream file_;
+    bool opened_ { };
+};
+
+[[nodiscard]] TraceSink& sink()
+{
+    static TraceSink instance;
+    return instance;
+}
+
+} // namespace
+
+TraceSelection parse_trace_selection(const std::string_view text)
+{
+    TraceSelection selection;
+    std::size_t start { };
+    while (start <= text.size()) {
+        const auto comma = text.find(',', start);
+        const auto end = comma == std::string_view::npos ? text.size() : comma;
+        const auto item = trimmed(text.substr(start, end - start));
+        start = end + 1U;
+        if (item.empty()) {
+            continue;
+        }
+        if (item == "all") {
+            selection.mask |= every_channel();
+            continue;
+        }
+        bool known { };
+        // Configuration parsing: the table is a handful of rows.
+        for (const auto& info : trace_channels) {
+            if (info.name == item) {
+                selection.mask |= trace_detail::bit(info.channel);
+                known = true;
+                break;
+            }
+        }
+        if (!known) {
+            selection.unknown.emplace_back(item);
+        }
+    }
+    return selection;
+}
+
+std::string trace_selection_warning(const TraceSelection& selection)
+{
+    if (selection.unknown.empty()) {
+        return { };
+    }
+    std::string text { "fsim-trace: warning: FSIM_TRACE names no channel " };
+    for (std::size_t index { }; index < selection.unknown.size(); ++index) {
+        text += (index == 0U ? "'" : ", '") + selection.unknown[index] + "'";
+    }
+    text += " (ignored); valid names: all";
+    for (const auto& info : trace_channels) {
+        text += ", ";
+        text += info.name;
+    }
+    text += '\n';
+    return text;
+}
+
+std::string_view trace_channel_name(const TraceChannel channel) noexcept
+{
+    const auto index = static_cast<std::size_t>(channel);
+    return index < trace_channels.size() ? trace_channels[index].name
+                                         : std::string_view { "?" };
+}
+
+std::uint64_t trace_detail::configured_mask() noexcept
+{
+    static const std::uint64_t configured = [] {
+        try {
+            const auto value = environment_variable("FSIM_TRACE");
+            if (!value) {
+                return std::uint64_t { };
+            }
+            const auto selection = parse_trace_selection(*value);
+            if (const auto warning = trace_selection_warning(selection);
+                !warning.empty()) {
+                std::fwrite(warning.data(), 1U, warning.size(), stderr);
+                std::fflush(stderr);
+            }
+            return selection.mask;
+        } catch (...) {
+            return std::uint64_t { };
+        }
+    }();
+    return configured;
+}
+
+void trace(const TraceChannel channel, const TraceLocation& location,
+    const std::string_view message)
+{
+    std::string line { "fsim-trace " };
+    line.reserve(line.size() + 32U + location.path.size() + message.size());
+    line += trace_channel_name(channel);
+    if (!location.path.empty()) {
+        line += ' ';
+        line += location.path;
+        line += ':';
+        line += std::to_string(location.line);
+        line += ':';
+        line += std::to_string(location.column);
+    }
+    line += ": ";
+    for (const char c : message) {
+        line += c == '\n' || c == '\r' ? ' ' : c;
+    }
+    line += '\n';
+    sink().write(line);
+}
+
+void trace(const TraceChannel channel, const std::string_view message)
+{
+    trace(channel, TraceLocation { }, message);
+}
+
+} // namespace fsim::support

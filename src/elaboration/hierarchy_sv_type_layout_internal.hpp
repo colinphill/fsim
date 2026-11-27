@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <string>
 #include <string_view>
 
 namespace fsim::elaboration::hierarchy_sv_type_layout_detail {
@@ -22,6 +23,26 @@ namespace fsim::elaboration::hierarchy_sv_type_layout_detail {
 [[nodiscard]] std::optional<std::size_t> systemverilog_declaration_width(
     const semantic::SpecializedHirUnit& working_specialization,
     const semantic::sv::Declaration& declaration);
+
+// Packed dimensions declared over a named type whose actual is not a packed
+// type (IEEE 1800-2023 7.4.1): `over` names that type, and `member` the
+// structure member or class property that declares them when it is not the
+// declared type itself.
+struct PackedElementViolation {
+    std::string over;
+    std::string member;
+};
+
+// The first such violation in a declared type of `scope`: in the type
+// itself, the typedef it selects, the members of the structure or union it
+// names, the element types of its containers, or the properties of the
+// parameterized class it names, each resolved in this specialization (the
+// class's properties in the unit its actuals derive). Built-in types are
+// skipped without a lookup.
+[[nodiscard]] std::optional<PackedElementViolation>
+systemverilog_packed_element_violation(
+    const semantic::SpecializedHirUnit& specialization,
+    const semantic::sv::TypeReference& type, semantic::ScopeId scope);
 
 // A tagged union with a member that has no packed form (a real, a string, an
 // unpacked array or aggregate) is an unpacked aggregate of its tag and its

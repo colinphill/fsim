@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "application_simulation_internal.hpp"
+#include "fsim/semantic/lookup_verify.hpp"
 #include "fsim/runtime/simir_interpreter.hpp"
 #include "fsim/runtime/vpi_control.hpp"
 
@@ -357,9 +358,13 @@ void Simulation::Impl::schedule_uvm_report_settings()
     const auto now = scheduler.now();
     (void)apply_uvm_report_settings("time", now);
     std::set<SimulationTick> offsets;
+    // A time setting (`+uvm_set_verbosity=<comp>,<id>,<verbosity>,time,
+    // <time>`, IEEE 1800.2-2020 G.2.3) is the one with a stored offset: the
+    // command-line parser stores the offset exactly when the phase field is
+    // the keyword `time` (SystemVerilogUvmCommandLineService::parse), so the
+    // stored offset decides it, not the field's text.
     for (const auto& setting : uvm_command_line.settings().verbosity_settings) {
-        if (setting.phase == "time" && setting.time_offset
-            && *setting.time_offset > now) {
+        if (setting.time_offset && *setting.time_offset > now) {
             offsets.insert(*setting.time_offset);
         }
     }
@@ -529,7 +534,78 @@ const Simulation::Impl::RunLookupMaps& Simulation::Impl::run_lookup() const
 {
     if (run_lookup_maps)
         return *run_lookup_maps;
+    auto maps = build_run_lookup();
+    // The one verify layer of the run-time lookups (gate BD2 K6): the tables
+    // are made once from the finished tables of `built`; verify mode builds
+    // them again and compares.
+    semantic::verify_index(
+        "application_simulation_impl_core.cpp: run_lookup tables",
+        "sim-run-lookup", *maps,
+        [&] { return std::move(*build_run_lookup()); },
+        [](RunLookupMaps& tables) { tables.instances_by_id[~0U].clear(); });
+    run_lookup_maps = std::move(maps);
+    return *run_lookup_maps;
+}
+
+std::shared_ptr<Simulation::Impl::RunLookupMaps>
+Simulation::Impl::build_run_lookup() const
+{
     auto maps = std::make_shared<RunLookupMaps>();
+    {
+        const auto& design_ir = built.design_ir;
+        const auto path_count = design_ir.hierarchy_paths().size();
+        const auto findable = [&](const semantic::design::Object& object) {
+            // A variable of an unnamed block has no hierarchical name
+            // (IEEE 1800-2023 6.21), so no path finds it.
+            return design_object_is_signal_bearing(object)
+                && !object.no_hierarchical_name && object.path.valid()
+                && object.path.value() < path_count
+                && object.runtime_index
+                <= std::numeric_limits<runtime::simir::SignalId>::max();
+        };
+        auto& by_path = maps->signal_objects_by_path;
+        for (const auto& object : design_ir.objects()) {
+            if (findable(object)) {
+                by_path.try_emplace(object.path.value(), &object);
+            }
+        }
+        // Keyed by path text as find_signal is asked, through the path
+        // table's own lookup.
+        semantic::verify_first_match_index(
+            "RunLookupMaps::signal_objects_by_path", design_ir.objects(),
+            by_path.size(), findable,
+            [&](const semantic::design::Object& object) {
+                return design_ir.path(object.path);
+            },
+            [&](const std::string_view path) -> const semantic::design::Object* {
+                const auto id = design_ir.hierarchy_paths().find(path);
+                if (!id) {
+                    return nullptr;
+                }
+                const auto found = by_path.find(id->value());
+                return found == by_path.end() ? nullptr : found->second;
+            });
+        const auto named = [&](const semantic::design::Object& object) {
+            return design_object_is_signal_bearing(object)
+                && object.path.valid() && object.path.value() < path_count;
+        };
+        auto& by_index = maps->signal_objects_by_runtime_index;
+        for (const auto& object : design_ir.objects()) {
+            if (named(object)) {
+                by_index.try_emplace(object.runtime_index, &object);
+            }
+        }
+        semantic::verify_first_match_index(
+            "RunLookupMaps::signal_objects_by_runtime_index",
+            design_ir.objects(), by_index.size(), named,
+            [](const semantic::design::Object& object) {
+                return object.runtime_index;
+            },
+            [&](const std::uint64_t index) -> const semantic::design::Object* {
+                const auto found = by_index.find(index);
+                return found == by_index.end() ? nullptr : found->second;
+            });
+    }
     for (const auto& process : built.design_ir.processes()) {
         maps->processes_by_runtime_index[process.runtime_index]
             .push_back(&process);
@@ -541,12 +617,27 @@ const Simulation::Impl::RunLookupMaps& Simulation::Impl::run_lookup() const
                 .push_back(&instance);
         }
     }
+    semantic::verify_first_match_index("RunLookupMaps::instances_by_path",
+        built.design_ir.instances(), maps->instances_by_path.size(),
+        [](const semantic::design::InstanceOccurrence& instance) {
+            return instance.path.valid();
+        },
+        [&](const semantic::design::InstanceOccurrence& instance) {
+            return built.design_ir.path(instance.path);
+        },
+        [&](const std::string_view path)
+            -> const semantic::design::InstanceOccurrence* {
+            const auto found = maps->instances_by_path.find(path);
+            return found == maps->instances_by_path.end()
+                ? nullptr : found->second.front();
+        });
+    const auto unit_library_name = [](const semantic::sv::Unit& unit) {
+        return std::pair<std::string_view, std::string_view> {
+            unit.library, unit.name };
+    };
     for (const auto& unit : built.systemverilog_hir.units()) {
         maps->units_by_id[unit.id.value()].push_back(&unit);
-        maps->units_by_library_name.try_emplace(
-            std::pair<std::string_view, std::string_view> {
-                unit.library, unit.name },
-            &unit);
+        maps->units_by_library_name.try_emplace(unit_library_name(unit), &unit);
         for (const auto& declaration : unit.coverage) {
             maps->covergroup_declarations.try_emplace(
                 declaration.canonical_identity, &declaration);
@@ -569,6 +660,15 @@ const Simulation::Impl::RunLookupMaps& Simulation::Impl::run_lookup() const
             }
         }
     }
+    semantic::verify_first_match_index("RunLookupMaps::units_by_library_name",
+        built.systemverilog_hir.units(), maps->units_by_library_name.size(),
+        [](const semantic::sv::Unit&) { return true; }, unit_library_name,
+        [&](const std::pair<std::string_view, std::string_view>& key)
+            -> const semantic::sv::Unit* {
+            const auto found = maps->units_by_library_name.find(key);
+            return found == maps->units_by_library_name.end()
+                ? nullptr : found->second;
+        });
     for (const auto& candidate : built.systemverilog_hir.classes()) {
         maps->classes_by_identity.try_emplace(
             candidate.canonical_identity, &candidate);
@@ -609,8 +709,7 @@ const Simulation::Impl::RunLookupMaps& Simulation::Impl::run_lookup() const
     maps->vpi_units = make_vpi_unit_identity_index(built.semantics);
     maps->uvm = make_uvm_specialization_index(
         built.compiled_systemverilog_class_specializations);
-    run_lookup_maps = std::move(maps);
-    return *run_lookup_maps;
+    return maps;
 }
 
 semantic::sv::CovergroupInstance* Simulation::Impl::coverage_instance(
@@ -621,35 +720,35 @@ semantic::sv::CovergroupInstance* Simulation::Impl::coverage_instance(
         || coverage_maps->instances_size != state.instances.size()
         || coverage_maps->options_data != state.options.data()
         || coverage_maps->options_size != state.options.size()) {
-        auto& maps = coverage_maps.emplace();
-        maps.instances_data = state.instances.data();
-        maps.instances_size = state.instances.size();
-        maps.options_data = state.options.data();
-        maps.options_size = state.options.size();
-        for (std::size_t index { }; index < state.instances.size(); ++index) {
-            maps.instances.try_emplace(
-                state.instances[index].runtime_identity, index);
-        }
-        for (std::size_t index { }; index < state.options.size(); ++index) {
-            maps.options.try_emplace(
-                state.options[index].runtime_identity, index);
-        }
+        const auto build = [&state] {
+            CoverageRuntimeMaps maps;
+            maps.instances_data = state.instances.data();
+            maps.instances_size = state.instances.size();
+            maps.options_data = state.options.data();
+            maps.options_size = state.options.size();
+            for (std::size_t index { }; index < state.instances.size(); ++index) {
+                maps.instances.try_emplace(
+                    state.instances[index].runtime_identity, index);
+            }
+            for (std::size_t index { }; index < state.options.size(); ++index) {
+                maps.options.try_emplace(
+                    state.options[index].runtime_identity, index);
+            }
+            return maps;
+        };
+        coverage_maps = build();
+        // Checked at each (re)build, the point the tables can go stale.
+        semantic::verify_index(
+            "application_simulation_impl_core.cpp: coverage maps",
+            "sim-coverage-maps", *coverage_maps, build,
+            [](CoverageRuntimeMaps& maps) {
+                maps.instances.try_emplace("\x01corrupt", 0U);
+            });
     }
     const auto found = coverage_maps->instances.find(runtime_identity);
     auto* const result = found == coverage_maps->instances.end()
         ? nullptr
         : &state.instances[found->second];
-    if (semantic::detail::verify_lookup_shadow()) {
-        // BD2 E2 shadow (verify only): the 2ca63ec8 find.
-        const auto old_instance = std::ranges::find(
-            state.instances, runtime_identity,
-            &semantic::sv::CovergroupInstance::runtime_identity);
-        if ((old_instance == state.instances.end() ? nullptr : &*old_instance)
-            != result) {
-            semantic::detail::lookup_shadow_mismatch(
-                "application_simulation_impl_core.cpp:coverage_instance: instance by runtime identity");
-        }
-    }
     return result;
 }
 
@@ -662,15 +761,6 @@ Simulation::Impl::coverage_options(const std::string_view runtime_identity)
     auto* const result = found == coverage_maps->options.end()
         ? nullptr
         : &built.systemverilog_coverage.options[found->second].options;
-    if (semantic::detail::verify_lookup_shadow()) {
-        // BD2 E2 shadow (verify only): the 2ca63ec8 find.
-        if (systemverilog_covergroup_option_state(
-                built.systemverilog_coverage, runtime_identity)
-            != result) {
-            semantic::detail::lookup_shadow_mismatch(
-                "application_simulation_impl_core.cpp:coverage_options: options by runtime identity");
-        }
-    }
     return result;
 }
 
@@ -682,34 +772,6 @@ Simulation::Impl::hir_covergroup_declaration(
     const auto found = declarations.find(identity);
     const auto* const result
         = found == declarations.end() ? nullptr : found->second;
-    if (semantic::detail::verify_lookup_shadow()) {
-        // BD2 E2 shadow (verify only): the 2ca63ec8 loops (units, then
-        // classes).
-        const semantic::sv::CovergroupDeclaration* old_declaration = nullptr;
-        for (const auto& unit : built.systemverilog_hir.units()) {
-            const auto listed = std::ranges::find(unit.coverage, identity,
-                &semantic::sv::CovergroupDeclaration::canonical_identity);
-            if (listed != unit.coverage.end()) {
-                old_declaration = &*listed;
-                break;
-            }
-        }
-        if (old_declaration == nullptr) {
-            for (const auto& owner : built.systemverilog_hir.classes()) {
-                const auto listed = std::ranges::find(owner.covergroups,
-                    identity,
-                    &semantic::sv::CovergroupDeclaration::canonical_identity);
-                if (listed != owner.covergroups.end()) {
-                    old_declaration = &*listed;
-                    break;
-                }
-            }
-        }
-        if (old_declaration != result) {
-            semantic::detail::lookup_shadow_mismatch(
-                "application_simulation_impl_core.cpp:hir_covergroup_declaration: declaration by identity");
-        }
-    }
     return result;
 }
 
@@ -721,17 +783,6 @@ semantic::sv::CovergroupInstance* Simulation::Impl::hir_covergroup_instance(
     auto* const result = found == positions.end()
         ? nullptr
         : &built.systemverilog_hir.mutable_covergroup_instances()[found->second];
-    if (semantic::detail::verify_lookup_shadow()) {
-        // BD2 E2 shadow (verify only): the 2ca63ec8 find.
-        const auto& instances = built.systemverilog_hir.covergroup_instances();
-        const auto old_instance = std::ranges::find(instances, identity,
-            &semantic::sv::CovergroupInstance::runtime_identity);
-        if ((old_instance == instances.end()
-                ? nullptr : &*old_instance) != result) {
-            semantic::detail::lookup_shadow_mismatch(
-                "application_simulation_impl_core.cpp:hir_covergroup_instance: instance by runtime identity");
-        }
-    }
     return result;
 }
 
@@ -739,53 +790,55 @@ semantic::sv::CovergroupInstance* Simulation::Impl::hir_covergroup_instance(
 Simulation::Impl::class_specialization(const std::string_view identity) const
 {
     const auto& maps = run_lookup();
-    const semantic::sv::ClassSpecialization* found { };
-    if (const auto same = maps.specialization_by_identity.find(identity);
-        same != maps.specialization_by_identity.end()) {
-        found = same->second;
-    } else {
+    if (!maps.specialization_by_identity.contains(identity)) {
         if (const auto* generated = generated_class_specialization(identity)) {
             return *generated;
         }
-        if (const auto listed = maps.specializations_by_declaration.find(identity);
-            listed != maps.specializations_by_declaration.end()) {
-            if (listed->second.size() == 1U) {
-                found = listed->second.front();
-            } else {
+    }
+    // The first specialization of the identity, else the one the bare class
+    // name denotes: the only one of the declaration, or its default (the
+    // maps are the indexed answer, the table scans the old one).
+    const auto* const found = semantic::checked_find(
+        "application_simulation_impl_core.cpp:class_specialization: specialization by identity",
+        [&]() -> const semantic::sv::ClassSpecialization* {
+            if (const auto same = maps.specialization_by_identity.find(identity);
+                same != maps.specialization_by_identity.end()) {
+                return same->second;
+            }
+            if (const auto listed
+                = maps.specializations_by_declaration.find(identity);
+                listed != maps.specializations_by_declaration.end()) {
+                if (listed->second.size() == 1U) {
+                    return listed->second.front();
+                }
                 // A bare class name denotes its default specialization.
                 const auto standard
                     = maps.default_specialization_by_declaration.find(identity);
                 if (standard != maps.default_specialization_by_declaration.end())
-                    found = standard->second;
+                    return standard->second;
             }
-        }
-    }
-    if (semantic::detail::verify_lookup_shadow()) {
-        // BD2 E2 shadow (verify only): the 2ca63ec8 scans.
-        const auto& table = built.compiled_systemverilog_class_specializations;
-        auto old_found = std::ranges::find(table, identity,
-            &semantic::sv::ClassSpecialization::specialization_identity);
-        if (old_found == table.end()) {
-            const auto matches = std::ranges::count(table, identity,
-                &semantic::sv::ClassSpecialization::declaration_identity);
-            if (matches == 1) {
-                old_found = std::ranges::find(table, identity,
+            return nullptr;
+        },
+        [&]() -> const semantic::sv::ClassSpecialization* {
+            const auto& table = built.compiled_systemverilog_class_specializations;
+            auto old_found = std::ranges::find(table, identity,
+                &semantic::sv::ClassSpecialization::specialization_identity);
+            if (old_found == table.end()) {
+                const auto matches = std::ranges::count(table, identity,
                     &semantic::sv::ClassSpecialization::declaration_identity);
-            } else if (matches > 1) {
-                old_found = std::ranges::find_if(table,
-                    [&](const semantic::sv::ClassSpecialization& candidate) {
-                        return candidate.declaration_identity == identity
-                            && candidate.default_specialization;
-                    });
+                if (matches == 1) {
+                    old_found = std::ranges::find(table, identity,
+                        &semantic::sv::ClassSpecialization::declaration_identity);
+                } else if (matches > 1) {
+                    old_found = std::ranges::find_if(table,
+                        [&](const semantic::sv::ClassSpecialization& candidate) {
+                            return candidate.declaration_identity == identity
+                                && candidate.default_specialization;
+                        });
+                }
             }
-        }
-        const semantic::sv::ClassSpecialization* const old_pointer
-            = old_found == table.end() ? nullptr : &*old_found;
-        if (old_pointer != found) {
-            semantic::detail::lookup_shadow_mismatch(
-                "application_simulation_impl_core.cpp:class_specialization: specialization by identity");
-        }
-    }
+            return old_found == table.end() ? nullptr : &*old_found;
+        });
     if (found == nullptr) {
         throw std::out_of_range {
             "SystemVerilog class specialization '" + std::string { identity }
@@ -817,21 +870,6 @@ Simulation::Impl::class_instance_parameters(
             if (listed != by_path.end())
                 occurrence = listed->second.front();
         }
-        if (semantic::detail::verify_lookup_shadow()) {
-            // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
-            const semantic::design::InstanceOccurrence* old_occurrence = nullptr;
-            for (const auto& candidate : built.design_ir.instances()) {
-                if (candidate.path.valid()
-                    && built.design_ir.path(candidate.path) == instance->second) {
-                    old_occurrence = &candidate;
-                    break;
-                }
-            }
-            if (old_occurrence != occurrence) {
-                semantic::detail::lookup_shadow_mismatch(
-                    "application_simulation_impl_core.cpp:class_instance_parameters: instance by path");
-            }
-        }
         const auto* owner = occurrence == nullptr
             ? nullptr
             : exact_specialization(
@@ -842,20 +880,6 @@ Simulation::Impl::class_instance_parameters(
             const auto listed = by_id.find(owner->unit.value());
             if (listed != by_id.end())
                 unit = listed->second.front();
-            if (semantic::detail::verify_lookup_shadow()) {
-                // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
-                const semantic::sv::Unit* old_unit = nullptr;
-                for (const auto& candidate : built.systemverilog_hir.units()) {
-                    if (candidate.id == owner->unit) {
-                        old_unit = &candidate;
-                        break;
-                    }
-                }
-                if (old_unit != unit) {
-                    semantic::detail::lookup_shadow_mismatch(
-                        "application_simulation_impl_core.cpp:class_instance_parameters: unit by id");
-                }
-            }
         }
         if (unit == nullptr) {
             throw std::logic_error {
@@ -934,22 +958,6 @@ Simulation::Impl::constraint_state_variables(
     const auto& class_map = run_lookup().classes_by_identity;
     const auto declaration_found
         = class_map.find(specialization.declaration_identity);
-    if (semantic::detail::verify_lookup_shadow()) {
-        // BD2 E2 shadow (verify only): the 2ca63ec8 find.
-        const auto& classes = built.systemverilog_hir.classes();
-        const auto old_declaration = std::ranges::find(
-            classes, specialization.declaration_identity,
-            &semantic::sv::ClassDeclaration::canonical_identity);
-        const semantic::sv::ClassDeclaration* const old_pointer
-            = old_declaration == classes.end() ? nullptr : &*old_declaration;
-        const semantic::sv::ClassDeclaration* const new_pointer
-            = declaration_found == class_map.end() ? nullptr
-                                                   : declaration_found->second;
-        if (old_pointer != new_pointer) {
-            semantic::detail::lookup_shadow_mismatch(
-                "application_simulation_impl_core.cpp:constraint_state_variables: class by identity");
-        }
-    }
     if (declaration_found == class_map.end()) {
         return states;
     }
@@ -976,25 +984,6 @@ Simulation::Impl::constraint_state_variables(
     for (const auto& composed : declaration->composed_constraints) {
         const auto& constraints = run_lookup().constraints_by_identity;
         const auto constraint = constraints.find(composed.selected_identity);
-        if (semantic::detail::verify_lookup_shadow()) {
-            // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
-            const semantic::sv::ClassConstraint* old_constraint = nullptr;
-            for (const auto& owner : built.systemverilog_hir.classes()) {
-                const auto found = std::ranges::find(
-                    owner.constraints, composed.selected_identity,
-                    &semantic::sv::ClassConstraint::canonical_identity);
-                if (found != owner.constraints.end()) {
-                    old_constraint = &*found;
-                    break;
-                }
-            }
-            if (old_constraint
-                != (constraint == constraints.end() ? nullptr
-                                                    : constraint->second)) {
-                semantic::detail::lookup_shadow_mismatch(
-                    "application_simulation_impl_core.cpp:constraint_state_variables: constraint by identity");
-            }
-        }
         if (constraint == constraints.end()) {
             continue;
         }
@@ -2010,26 +1999,6 @@ void Simulation::Impl::add_constraint_state_variables(
                         listed != by_name.end() && listed->second.size() == 1U) {
                         definition = listed->second.front();
                     }
-                    if (semantic::detail::verify_lookup_shadow()) {
-                        // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
-                        const semantic::sv::TypeDefinition* old_definition
-                            = nullptr;
-                        for (const auto& candidate :
-                            built.systemverilog_hir.types()) {
-                            if (candidate.name != element.target.spelling) {
-                                continue;
-                            }
-                            if (old_definition != nullptr) {
-                                old_definition = nullptr;
-                                break;
-                            }
-                            old_definition = &candidate;
-                        }
-                        if (old_definition != definition) {
-                            semantic::detail::lookup_shadow_mismatch(
-                                "application_simulation_impl_core.cpp:add_constraint_state_variables: unique type by name");
-                        }
-                    }
                 }
                 if (definition == nullptr || !definition->members.empty()) {
                     break;
@@ -2798,18 +2767,6 @@ std::string Simulation::Impl::static_property_specialization(
             == run_lookup().specialization_by_identity.end()) {
             continue;
         }
-        if (semantic::detail::verify_lookup_shadow()) {
-            // BD2 E2 shadow (verify only): the 2ca63ec8 find.
-            const auto& table = built.compiled_systemverilog_class_specializations;
-            const auto old_class = std::ranges::find(table,
-                implemented.specialization_identity,
-                &semantic::sv::ClassSpecialization::specialization_identity);
-            if (old_class == table.end()
-                || &*old_class != interface_found->second) {
-                semantic::detail::lookup_shadow_mismatch(
-                    "application_simulation_impl_core.cpp:static_property_specialization: interface class by identity");
-            }
-        }
         const auto* const interface_class = interface_found->second;
         if (interface_class->base) {
             interfaces.push_back(&*interface_class->base);
@@ -2827,22 +2784,6 @@ std::string Simulation::Impl::static_property_specialization(
     }
     const auto declaration_found = run_lookup().classes_by_identity.find(
         specialization.declaration_identity);
-    if (semantic::detail::verify_lookup_shadow()) {
-        // BD2 E2 shadow (verify only): the 2ca63ec8 find.
-        const auto& classes = built.systemverilog_hir.classes();
-        const auto old_declaration = std::ranges::find(classes,
-            specialization.declaration_identity,
-            &semantic::sv::ClassDeclaration::canonical_identity);
-        const semantic::sv::ClassDeclaration* const old_pointer
-            = old_declaration == classes.end() ? nullptr : &*old_declaration;
-        const semantic::sv::ClassDeclaration* const new_pointer
-            = declaration_found == run_lookup().classes_by_identity.end()
-            ? nullptr : declaration_found->second;
-        if (old_pointer != new_pointer) {
-            semantic::detail::lookup_shadow_mismatch(
-                "application_simulation_impl_core.cpp:static_property_specialization: class by identity");
-        }
-    }
     if (declaration_found != run_lookup().classes_by_identity.end()) {
         const auto* const declaration = declaration_found->second;
         for (const auto& constraint : declaration->composed_constraints) {
@@ -2927,31 +2868,6 @@ runtime::simir::ClassConstruction Simulation::Impl::service_construction(
     if (owner_design_process) {
         owner_process_context = owner_design_process;
         const semantic::design::ProcessOccurrence* owner_occurrence = nullptr;
-        if (semantic::detail::verify_lookup_shadow()) {
-            // BD2 E2 shadow (verify only): the 2ca63ec8 loop (first match,
-            // and whether a second one exists).
-            const semantic::design::ProcessOccurrence* old_first = nullptr;
-            bool old_ambiguous = false;
-            for (const auto& process : built.design_ir.processes()) {
-                if (process.runtime_index != *owner_design_process) {
-                    continue;
-                }
-                if (old_first != nullptr) {
-                    old_ambiguous = true;
-                    break;
-                }
-                old_first = &process;
-            }
-            const auto held = run_lookup().processes_by_runtime_index.find(
-                *owner_design_process);
-            const bool listed = held
-                != run_lookup().processes_by_runtime_index.end();
-            if ((listed ? held->second.front() : nullptr) != old_first
-                || (listed && held->second.size() > 1U) != old_ambiguous) {
-                semantic::detail::lookup_shadow_mismatch(
-                    "application_simulation_impl_core.cpp:service_construction: owner process by runtime index");
-            }
-        }
         if (const auto listed = run_lookup().processes_by_runtime_index.find(
                 *owner_design_process);
             listed != run_lookup().processes_by_runtime_index.end()) {
@@ -2985,30 +2901,6 @@ runtime::simir::ClassConstruction Simulation::Impl::service_construction(
             };
         }
         const semantic::sv::Unit* owner_unit = nullptr;
-        if (semantic::detail::verify_lookup_shadow()) {
-            // BD2 E2 shadow (verify only): the 2ca63ec8 loop (first match,
-            // and whether a second one exists).
-            const semantic::sv::Unit* old_first = nullptr;
-            bool old_ambiguous = false;
-            for (const auto& unit : built.systemverilog_hir.units()) {
-                if (unit.id != owner_specialization.unit) {
-                    continue;
-                }
-                if (old_first != nullptr) {
-                    old_ambiguous = true;
-                    break;
-                }
-                old_first = &unit;
-            }
-            const auto held = run_lookup().units_by_id.find(
-                owner_specialization.unit.value());
-            const bool listed = held != run_lookup().units_by_id.end();
-            if ((listed ? held->second.front() : nullptr) != old_first
-                || (listed && held->second.size() > 1U) != old_ambiguous) {
-                semantic::detail::lookup_shadow_mismatch(
-                    "application_simulation_impl_core.cpp:service_construction: owner unit by id");
-            }
-        }
         if (const auto listed = run_lookup().units_by_id.find(
                 owner_specialization.unit.value());
             listed != run_lookup().units_by_id.end()) {
@@ -4772,17 +4664,6 @@ void Simulation::Impl::publish_assertion_disabled(
         return;
     }
     const auto* const occurrence = listed->second.front();
-    if (semantic::detail::verify_lookup_shadow()) {
-        // BD2 E2 shadow (verify only): the 2ca63ec8 find.
-        const auto old_occurrence = std::ranges::find_if(
-            built.design_ir.processes(),
-            [&](const auto& item) { return item.runtime_index == design_process; });
-        if (old_occurrence == built.design_ir.processes().end()
-            || &*old_occurrence != occurrence) {
-            semantic::detail::lookup_shadow_mismatch(
-                "application_simulation_impl_core.cpp:publish_assertion_disabled: process by runtime index");
-        }
-    }
     ConcurrentAssertionEvent event;
     event.name = std::string { name };
     event.process = occurrence->name;

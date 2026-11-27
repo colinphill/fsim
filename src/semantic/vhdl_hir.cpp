@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "fsim/semantic/vhdl_hir.hpp"
+#include "fsim/semantic/vhdl_standard_declaration.hpp"
 #include "fsim/support/symbol.hpp"
 #include "fsim/support/vhdl_identifier.hpp"
 
@@ -43,12 +44,19 @@ bool operator_designator(std::string_view name)
 
 namespace {
 
-// The last component of a (possibly selected) type mark, as written.
-std::string_view last_name_component(const std::string_view spelling)
+// The STD.STANDARD type or subtype (IEEE 1076-2019 16.3) a subtype
+// indication's mark denotes: the row name analysis stored on the written
+// mark (12.3, 12.4), else the provided type the resolution pass stamped;
+// none for any other mark. Never the mark's spelling (gate BD2 K3).
+support::StandardDeclaration mark_standard(const SubtypeIndication& subtype)
 {
-    const auto dot = spelling.rfind('.');
-    return dot == std::string_view::npos ? spelling
-                                         : spelling.substr(dot + 1U);
+    if (subtype.written_type_mark
+        && subtype.written_type_mark->standard
+            != support::StandardDeclaration::none) {
+        return subtype.written_type_mark->standard;
+    }
+    return standard_declaration_of(subtype.provided_type)
+        .value_or(support::StandardDeclaration::none);
 }
 
 void widen_integer_subtype(SubtypeIndication& subtype)
@@ -74,19 +82,20 @@ void widen_integer_subtype(SubtypeIndication& subtype)
         || *range.right != std::numeric_limits<std::int32_t>::max()) {
         return;
     }
-    const auto mark = last_name_component(subtype.type_mark.spelling);
-    const auto low = support::equal_ignoring_ascii_case(mark, "integer")
+    using SD = support::StandardDeclaration;
+    const auto mark = mark_standard(subtype);
+    const auto low = mark == SD::integer
         ? std::optional<std::int64_t> {
               std::numeric_limits<std::int32_t>::min() }
-        : support::equal_ignoring_ascii_case(mark, "natural")
+        : mark == SD::natural
         ? std::optional<std::int64_t> { 0 }
-        : support::equal_ignoring_ascii_case(mark, "positive")
+        : mark == SD::positive
         ? std::optional<std::int64_t> { 1 }
         : std::nullopt;
     if (!low || *range.left != *low) {
         return;
     }
-    if (support::equal_ignoring_ascii_case(mark, "integer")) {
+    if (mark == SD::integer) {
         range.left = std::numeric_limits<std::int64_t>::min();
     }
     range.right = std::numeric_limits<std::int64_t>::max();
@@ -213,76 +222,39 @@ std::optional<ForeignDirectBinding> foreign_direct_binding(
 }
 
 std::optional<ForeignArchitectureBinding> foreign_architecture_binding(
-    const Hir& hir, const Unit& architecture)
+    const Unit& architecture)
 {
-    if (architecture.kind != UnitKind::architecture) {
+    // The value of the FOREIGN attribute an attribute specification in the
+    // architecture's own declarative part decorates it with (IEEE 1076-2019
+    // 7.2, 20.2.4), as typing decided at analysis.
+    if (architecture.kind != UnitKind::architecture || !architecture.foreign_value) {
         return std::nullopt;
     }
-    // The attribute is specified in the architecture's own declarative part
-    // (IEEE 1076-2019 7.2), naming the architecture or `all`.
-    for (const auto id : architecture.declarations) {
-        const auto* const candidate = hir.find_declaration(id);
-        if (candidate == nullptr
-            || candidate->form != DeclarationForm::attribute_specification
-            || !candidate->attribute || !candidate->attribute->value
-            || !support::equal_ignoring_ascii_case(candidate->name, "foreign")
-            || candidate->attribute->entity_class_kind
-                != support::VhdlEntityClass::architecture
-            || (candidate->attribute->name_list
-                    != support::VhdlEntityNameList::all
-                && std::ranges::none_of(candidate->attribute->entity_names,
-                    [&](const Name& name) {
-                        return support::equal_ignoring_ascii_case(
-                            name.spelling, architecture.name);
-                    }))) {
-            continue;
-        }
-        const auto* const value
-            = hir.find_expression(*candidate->attribute->value);
-        if (semantic::detail::verify_lookup_shadow()) {
-            // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
-            const auto& old_expressions = hir.expressions();
-            const auto old_value = std::ranges::find(
-                old_expressions, *candidate->attribute->value, &Expression::id);
-            const auto* const old_found
-                = old_value == old_expressions.end() ? nullptr : &*old_value;
-            if (old_found != value) {
-                semantic::detail::lookup_shadow_mismatch(
-                    "vhdl_hir.cpp:foreign_architecture_binding: "
-                    "expression by id");
+    const auto& text = *architecture.foreign_value;
+    if (const auto direct = foreign_direct_binding(text, true)) {
+        return ForeignArchitectureBinding { text, true, direct->library,
+            architecture.name, direct->elaboration, direct->execution };
+    }
+    // Identifiers separated by one or more SPACE or NBSP characters, with
+    // leading and trailing ones ignored (20.2.4.1).
+    std::vector<std::string> words;
+    std::string word;
+    for (const auto character : text) {
+        if (character == ' ' || character == '\xa0') {
+            if (!word.empty()) {
+                words.push_back(std::move(word));
+                word.clear();
             }
+        } else {
+            word.push_back(character);
         }
-        if (value == nullptr || !value->decoded_string) {
-            return std::nullopt;
-        }
-        const auto& text = *value->decoded_string;
-        if (const auto direct = foreign_direct_binding(text, true)) {
-            return ForeignArchitectureBinding { text, true, direct->library,
-                architecture.name, direct->elaboration, direct->execution };
-        }
-        // Identifiers separated by one or more SPACE or NBSP characters,
-        // with leading and trailing ones ignored (20.2.4.1).
-        std::vector<std::string> words;
-        std::string word;
-        for (const auto character : text) {
-            if (character == ' ' || character == '\xa0') {
-                if (!word.empty()) {
-                    words.push_back(std::move(word));
-                    word.clear();
-                }
-            } else {
-                word.push_back(character);
-            }
-        }
-        if (!word.empty()) {
-            words.push_back(std::move(word));
-        }
-        // The reserved words are case sensitive (20.2.4.2).
-        if (words.size() == 3U && words.front() == "VHPI") {
-            return ForeignArchitectureBinding { text, false, words[1],
-                words[2], { }, { } };
-        }
-        return std::nullopt;
+    }
+    if (!word.empty()) {
+        words.push_back(std::move(word));
+    }
+    // The reserved words are case sensitive (20.2.4.2).
+    if (words.size() == 3U && words.front() == "VHPI") {
+        return ForeignArchitectureBinding { text, false, words[1], words[2], { }, { } };
     }
     return std::nullopt;
 }

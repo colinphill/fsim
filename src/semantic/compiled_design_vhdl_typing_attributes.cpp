@@ -250,8 +250,9 @@ std::optional<AttributeProfile> value_profile(const Types& types,
             return std::nullopt;
         return make(attribute, type, AttributeArgument::string);
     case PredefinedAttribute::base: {
-        // T'BASE: a type or subtype mark (16.2.2).
-        if (!is_type || types.class_of(type) == TypeClass::none)
+        // T'BASE: a type or subtype mark; from 1076-2019 also a prefix
+        // appropriate for an object of the type (16.2.2).
+        if ((!is_type && year < 2019) || types.class_of(type) == TypeClass::none)
             return std::nullopt;
         AttributeProfile profile = make(attribute, type);
         profile.subtype = true;

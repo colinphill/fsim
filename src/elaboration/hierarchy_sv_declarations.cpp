@@ -55,6 +55,54 @@ namespace {
         || type.net_kind != support::SystemVerilogNetKind::none;
 }
 
+// The FSIM-ELAB-SVTYPEPARAM-005 message for a declaration whose type, or a
+// member or property of it, declares packed dimensions over a named type
+// whose actual is not a packed type (IEEE 1800-2023 7.4.1); empty when it
+// has none. One rule for every declaration kind: signals, variables
+// (static and automatic), callable formals and results, parameters and
+// typedefs.
+[[nodiscard]] std::optional<std::string> packed_element_violation_message(
+    const semantic::SpecializedHirUnit& specialization,
+    const semantic::sv::Declaration& declaration)
+{
+    using Form = semantic::sv::DeclarationForm;
+    const auto kind = [&]() -> std::string_view {
+        switch (declaration.form) {
+        case Form::parameter:
+        case Form::local_parameter:
+            return "parameter";
+        case Form::typedef_declaration:
+            return "typedef";
+        case Form::port:
+            return "port";
+        case Form::net:
+            return "net";
+        case Form::variable:
+            return "variable";
+        case Form::function:
+            return "function";
+        default:
+            return { };
+        }
+    }();
+    if (kind.empty() || !declaration.type) {
+        return std::nullopt;
+    }
+    const auto violation
+        = hierarchy_sv_type_layout_detail::systemverilog_packed_element_violation(
+            specialization, *declaration.type, declaration.scope);
+    if (!violation) {
+        return std::nullopt;
+    }
+    return std::string { kind } + " '" + declaration.name + "' "
+        + (declaration.form == Form::function ? "returns a type that " : "")
+        + (violation->member.empty()
+                ? std::string { }
+                : "has member '" + violation->member + "' that ")
+        + "declares packed dimensions over '" + violation->over
+        + "', whose actual type is not a packed type (IEEE 1800-2023 7.4.1)";
+}
+
 // The declared type of a structure, union, enumeration or packed array of
 // them, or a fixed unpacked array of structures or unions, as VPI
 // describes it; null for every other type. Builtin types are skipped
@@ -1089,6 +1137,14 @@ bool HierarchyBuilder::materialize_compiled_systemverilog_static_storage(
             return false;
         }
         const auto& source = *record->systemverilog;
+        // Every local of a procedure or callable, static or automatic, and
+        // every formal (IEEE 1800-2023 7.4.1).
+        if (const auto message = packed_element_violation_message(
+                specialization, source)) {
+            report("FSIM-ELAB-SVTYPEPARAM-005", *message,
+                compiled_source_span(*compiled_, source.source));
+            return false;
+        }
         if (!scope_path.empty() && !source.name.empty()
             && !declared_here.emplace(source.name).second) {
             report("FSIM-ELAB-053",
@@ -1435,6 +1491,16 @@ bool HierarchyBuilder::materialize_compiled_systemverilog_declaration(
     };
     const auto& materialized_path = materialization.path;
     using Form = semantic::sv::DeclarationForm;
+    // Packed dimensions over a named type whose actual is not a packed type
+    // (`U [2:0]` with U bound to shortint, IEEE 1800-2023 7.4.1) stay
+    // uncomposed: declared on the declaration, on a typedef its type selects
+    // (`V::arr_t`), or on a member or class property of its type.
+    if (const auto message = packed_element_violation_message(
+            working_specialization, declaration)) {
+        report("FSIM-ELAB-SVTYPEPARAM-005", *message,
+            compiled_source_span(*compiled_, declaration.source));
+        return false;
+    }
     if (declaration.callable) {
         if (declaration.callable->function
             && declaration.callable->lifetime != semantic::sv::Lifetime::automatic
@@ -2087,9 +2153,6 @@ bool HierarchyBuilder::materialize_compiled_systemverilog_declaration(
                 // BD2 E1 R2: object ids are info-table positions.
                 const auto* const info
                     = container_object_info_for(alias->second);
-                verify_container_object_info(alias->second, info,
-                    "hierarchy_sv_declarations.cpp:materialize_compiled_"
-                    "systemverilog_declaration: container object info");
                 if (info == nullptr) {
                     report(
                         "FSIM-ELAB-HIR-001",
@@ -2369,6 +2432,11 @@ bool HierarchyBuilder::materialize_compiled_systemverilog_declaration(
                     == semantic::sv::TypeForm::unpacked_structure) {
                 auto value = default_container_value(*type);
                 const auto& members = definition->systemverilog->members;
+                // The initializers are expressions of the structure's
+                // declaration: a class-scoped structure's evaluate in its
+                // class unit (8.25.1).
+                const auto& member_unit = semantic::systemverilog_member_unit(
+                    *structure, working_specialization);
                 bool defaulted { };
                 for (std::size_t member_index { };
                     member_index < members.size()
@@ -2383,7 +2451,7 @@ bool HierarchyBuilder::materialize_compiled_systemverilog_declaration(
                     }
                     const auto width = leaf.type.element_width;
                     // `'0` and `'1` fill the member (5.7.1).
-                    const auto fill = working_specialization.find_expression(
+                    const auto fill = member_unit.find_expression(
                         *members[member_index].initializer);
                     const auto literal = fill && fill->systemverilog != nullptr
                         ? fill->systemverilog->unbased_unsized
@@ -2398,7 +2466,7 @@ bool HierarchyBuilder::materialize_compiled_systemverilog_declaration(
                     }
                     std::string member_error;
                     const auto constant = evaluate_hir_systemverilog_constant(
-                        working_specialization, *members[member_index].initializer,
+                        member_unit, *members[member_index].initializer,
                         member_error);
                     if (!constant || constant->unbounded) {
                         continue;
@@ -2607,22 +2675,6 @@ bool HierarchyBuilder::materialize_compiled_systemverilog_declaration(
             materialization.read_only_containers.emplace(full_name);
         }
         return true;
-    }
-    if (declaration.type && declaration.type->packed_over_named_type) {
-        const auto effective = semantic::CompiledDesignResolver {
-            working_specialization
-        }.effective_systemverilog_type(*declaration.type, declaration.scope);
-        if (!effective || effective->packed_over_named_type) {
-            report(
-                "FSIM-ELAB-SVTYPEPARAM-005",
-                "signal '" + declaration.name + "' declares packed "
-                    + "dimensions over '" + declaration.type->target.spelling
-                    + "', whose actual type is not a packed type "
-                    + "(IEEE 1800-2023 7.4.1)",
-                compiled_source_span(
-                    *compiled_, declaration.source));
-            return false;
-        }
     }
     const auto executable_width
         = hierarchy_sv_type_layout_detail::systemverilog_declaration_width(

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "fsim/elaboration/elaborator.hpp"
+#include "fsim/semantic/lookup_verify.hpp"
 #include "fsim/runtime/simir_interpreter.hpp"
 #include "fsim/runtime/simir_shared_body_scan.hpp"
 #include "fsim/support/parallel_for.hpp"
@@ -247,37 +248,31 @@ const std::vector<std::uint32_t>* SignalInfoTable::positions_named_ignoring_case
             static_cast<std::uint32_t>(index.indexed));
         index.keys.push_back(std::move(key));
     }
-    const auto found = index.positions.find(fold(name));
-    const auto* const result
-        = found == index.positions.end() ? nullptr : &found->second;
-    static const bool verify = [] {
-        const char* value = std::getenv("FSIM_VERIFY_LOOKUP_INDEXES");
-        return value != nullptr && value[0] == '1';
-    }();
-    if (verify) {
-        const auto wanted = fold(name);
-        std::optional<std::size_t> first;
-        for (std::size_t position { }; position < size_; ++position) {
-            const auto folded = fold((*this)[position].name);
-            if (index.keys[position] != folded) {
-                std::fprintf(stderr,
-                    "FSIM_VERIFY_LOOKUP_INDEXES: signal name index holds a "
-                    "stale name at position %zu\n", position);
-                std::abort();
+    // A signal renamed in place leaves a stale key; verify mode finds the
+    // writer (any stale key, or a different first position).
+    return semantic::checked_find("SignalInfoTable::positions_named_ignoring_case",
+        [&]() -> const std::vector<std::uint32_t>* {
+            const auto found = index.positions.find(fold(name));
+            return found == index.positions.end() ? nullptr : &found->second;
+        },
+        [&] {
+            const auto wanted = fold(name);
+            bool stale = false;
+            std::optional<std::size_t> first;
+            for (std::size_t position { }; position < size_; ++position) {
+                const auto folded = fold((*this)[position].name);
+                stale = stale || index.keys[position] != folded;
+                if (!first && folded == wanted) {
+                    first = position;
+                }
             }
-            if (!first && folded == wanted) {
-                first = position;
-            }
-        }
-        if (first.has_value() != (result != nullptr)
-            || (first && result->front() != *first)) {
-            std::fprintf(stderr,
-                "FSIM_VERIFY_LOOKUP_INDEXES: signal name index disagrees "
-                "with the scan\n");
-            std::abort();
-        }
-    }
-    return result;
+            return std::pair { stale, first };
+        },
+        [](const std::vector<std::uint32_t>* result, const auto& scanned) {
+            const auto& [stale, first] = scanned;
+            return !stale && first.has_value() == (result != nullptr)
+                && (!first || result->front() == *first);
+        });
 }
 
 namespace {
@@ -494,20 +489,56 @@ bool adopt_paths(const semantic::HierarchyPathTable& table,
 
 } // namespace
 
-void ElaboratedDesign::freeze_hierarchy_paths()
+void ElaboratedDesign::index_systemc_objects()
 {
-    // BD2 E1 R1b: index of the first SystemC object per name that has a
-    // signal (find_signal's fallback). systemc_objects_ is final here: its
+    // Positions of the SystemC objects by name (find_signal's fallback,
+    // systemc_object_positions). systemc_objects_ is final here: its
     // writers (hierarchy_systemc.cpp push_back x3, the stable_sort in
     // hierarchy_resolution.cpp, the restore assignment) all run before
-    // freeze_hierarchy_paths.
-    systemc_signal_by_name_.clear();
+    // freeze_hierarchy_paths, and a restore that adopts the canonical path
+    // table (no freeze) calls this itself.
+    systemc_objects_by_name_.clear();
     for (std::size_t index = 0; index < systemc_objects_.size(); ++index) {
-        if (systemc_objects_[index].signal.has_value()) {
-            systemc_signal_by_name_.emplace(
-                systemc_objects_[index].name, index);
-        }
+        systemc_objects_by_name_[systemc_objects_[index].name].push_back(
+            static_cast<std::uint32_t>(index));
     }
+    systemc_objects_indexed_ = systemc_objects_.size();
+    // Verify mode, once per build (gate BD2 K6, the one check of this
+    // index): the index equals one built again from the objects.
+    semantic::verify_index("ElaboratedDesign::systemc_objects_by_name_",
+        systemc_objects_by_name_, [&] {
+            std::map<std::string, std::vector<std::uint32_t>, std::less<>>
+                fresh;
+            for (std::size_t index = 0; index < systemc_objects_.size();
+                 ++index) {
+                fresh[systemc_objects_[index].name].push_back(
+                    static_cast<std::uint32_t>(index));
+            }
+            return fresh;
+        });
+}
+
+std::span<const std::uint32_t> ElaboratedDesign::systemc_object_positions(
+    const std::string_view name) const
+{
+    // Verify mode checks the index is current (gate BD2 K6): it was built
+    // over the objects there are now, so a query made before the index was
+    // built, or after an object was added, aborts.
+    if (semantic::lookup_verify_enabled()
+        && systemc_objects_indexed_ != systemc_objects_.size()) {
+        semantic::lookup_mismatch(
+            "ElaboratedDesign::systemc_object_positions");
+    }
+    const auto found = systemc_objects_by_name_.find(name);
+    if (found == systemc_objects_by_name_.end()) {
+        return { };
+    }
+    return found->second;
+}
+
+void ElaboratedDesign::freeze_hierarchy_paths()
+{
+    index_systemc_objects();
     const auto adopt_canonical_paths
         = [&](detail::CanonicalHierarchyPaths& canonical) {
               if (!adopt_paths(canonical.table(), signal_by_name_,
@@ -729,6 +760,27 @@ const std::vector<SignalInfo>& ElaboratedDesign::signals() const
     return signal_info_.contiguous();
 }
 
+const SignalInfo* ElaboratedDesign::find_signal_info(
+    const runtime::simir::SignalId signal) const
+{
+    // Signal ids are dense: each signal is appended with its position as its
+    // id (validated on restore), so the entry at `signal` is the one.
+    return semantic::checked_find("ElaboratedDesign::find_signal_info",
+        [&]() -> const SignalInfo* {
+            return signal < signal_info_.size()
+                    && signal_info_[signal].id == signal
+                ? &signal_info_[signal] : nullptr;
+        },
+        [&]() -> const SignalInfo* {
+            for (std::size_t index = 0; index < signal_info_.size(); ++index) {
+                if (signal_info_[index].id == signal) {
+                    return &signal_info_[index];
+                }
+            }
+            return nullptr;
+        });
+}
+
 const std::optional<runtime::simir::SignalDriverInventory>&
 ElaboratedDesign::signal_driver_inventory() const noexcept
 {
@@ -800,21 +852,41 @@ void ElaboratedDesign::invalidate_container_alias_indexes() noexcept
 std::span<const std::uint32_t> ElaboratedDesign::specialization_positions(
     const std::string_view instance) const
 {
-    auto& index = specialization_path_index_;
-    if (index.exact_indexed > specializations_.size()) {
-        index.exact.clear();
-        index.exact_indexed = 0U;
-    }
-    for (; index.exact_indexed < specializations_.size();
-         ++index.exact_indexed) {
-        index.exact[specializations_[index.exact_indexed].instance]
-            .push_back(static_cast<std::uint32_t>(index.exact_indexed));
-    }
-    const auto found = index.exact.find(instance);
-    if (found == index.exact.end()) {
-        return { };
-    }
-    return found->second;
+    // The index catches up on appended entries, so verify mode compares each
+    // answer with a fresh scan (an entry changed in place would go stale).
+    return semantic::checked_find(
+        "ElaboratedDesign::specialization_positions",
+        [&]() -> std::span<const std::uint32_t> {
+            auto& index = specialization_path_index_;
+            if (index.exact_indexed > specializations_.size()) {
+                index.exact.clear();
+                index.exact_indexed = 0U;
+            }
+            for (; index.exact_indexed < specializations_.size();
+                 ++index.exact_indexed) {
+                index.exact[specializations_[index.exact_indexed].instance]
+                    .push_back(static_cast<std::uint32_t>(index.exact_indexed));
+            }
+            const auto found = index.exact.find(instance);
+            if (found == index.exact.end()) {
+                return { };
+            }
+            return found->second;
+        },
+        [&] {
+            std::vector<std::uint32_t> positions;
+            for (std::size_t position = 0; position < specializations_.size();
+                 ++position) {
+                if (specializations_[position].instance == instance) {
+                    positions.push_back(static_cast<std::uint32_t>(position));
+                }
+            }
+            return positions;
+        },
+        [](const std::span<const std::uint32_t> indexed,
+            const std::vector<std::uint32_t>& fresh) {
+            return std::ranges::equal(indexed, fresh);
+        });
 }
 
 std::span<const std::uint32_t>
@@ -899,31 +971,28 @@ SystemVerilogInterfaceHandleMap::paths_with_prefix(
 {
     std::lock_guard lock { mutex_ };
     catch_up_locked();
-    std::vector<const std::string*> result;
-    for (auto at = ordered_keys_.lower_bound(prefix);
-        at != ordered_keys_.end()
-        && std::string_view { **at }.starts_with(prefix);
-        ++at) {
-        result.push_back(*at);
-    }
-    static const bool verify = [] {
-        const char* value = std::getenv("FSIM_VERIFY_LOOKUP_INDEXES");
-        return value != nullptr && value[0] == '1';
-    }();
-    if (verify) {
-        std::size_t scanned { };
-        for (const auto& entry : static_cast<const Base&>(*this)) {
-            scanned += std::string_view { entry.first }.starts_with(prefix)
-                ? 1U : 0U;
-        }
-        if (scanned != result.size()) {
-            std::fprintf(stderr,
-                "FSIM_VERIFY_LOOKUP_INDEXES: interface handle prefix index "
-                "disagrees with the scan\n");
-            std::abort();
-        }
-    }
-    return result;
+    return semantic::checked_find(
+        "SystemVerilogInterfaceHandleMap::paths_with_prefix",
+        [&] {
+            std::vector<const std::string*> result;
+            for (auto at = ordered_keys_.lower_bound(prefix);
+                at != ordered_keys_.end()
+                && std::string_view { **at }.starts_with(prefix);
+                ++at) {
+                result.push_back(*at);
+            }
+            return result;
+        },
+        [&] {
+            std::size_t scanned { };
+            for (const auto& entry : static_cast<const Base&>(*this)) {
+                scanned += std::string_view { entry.first }.starts_with(prefix)
+                    ? 1U : 0U;
+            }
+            return scanned;
+        },
+        [](const std::vector<const std::string*>& result,
+            const std::size_t scanned) { return result.size() == scanned; });
 }
 
 std::vector<const std::string*>
@@ -932,41 +1001,34 @@ SystemVerilogInterfaceHandleMap::paths_with_handle(
 {
     std::lock_guard lock { mutex_ };
     catch_up_locked();
-    const auto found = by_handle_.find(handle);
-    auto result = found == by_handle_.end()
-        ? std::vector<const std::string*> { }
-        : found->second;
-    if (semantic::detail::verify_lookup_shadow()) {
-        // BD2 E2 shadow (verify only): the 2ca63ec8 whole-table loop; the
-        // old table order is unspecified, so the key sets are compared.
-        std::vector<const std::string*> old_paths;
-        for (const auto& entry : static_cast<const Base&>(*this)) {
-            if (entry.second == handle) {
-                old_paths.push_back(&entry.first);
+    // by_handle_ follows the logged inserts; verify mode compares the key
+    // set with the table (whose order is unspecified).
+    return semantic::checked_find(
+        "SystemVerilogInterfaceHandleMap::paths_with_handle",
+        [&] {
+            const auto found = by_handle_.find(handle);
+            return found == by_handle_.end()
+                ? std::vector<const std::string*> { }
+                : found->second;
+        },
+        [&] {
+            std::vector<const std::string*> old_paths;
+            for (const auto& entry : static_cast<const Base&>(*this)) {
+                if (entry.second == handle) {
+                    old_paths.push_back(&entry.first);
+                }
             }
-        }
-        auto sorted_new = result;
-        std::sort(old_paths.begin(), old_paths.end());
-        std::sort(sorted_new.begin(), sorted_new.end());
-        if (old_paths != sorted_new) {
-            semantic::detail::lookup_shadow_mismatch(
-                "elaborated_design.cpp:paths_with_handle: keys with a "
-                "handle");
-        }
-    }
-    return result;
+            std::sort(old_paths.begin(), old_paths.end());
+            return old_paths;
+        },
+        [](std::vector<const std::string*> result,
+            const std::vector<const std::string*>& old_paths) {
+            std::sort(result.begin(), result.end());
+            return result == old_paths;
+        });
 }
 
 namespace {
-
-[[nodiscard]] bool verify_protected_object_index() noexcept
-{
-    static const bool verify = [] {
-        const char* value = std::getenv("FSIM_VERIFY_LOOKUP_INDEXES");
-        return value != nullptr && value[0] == '1';
-    }();
-    return verify;
-}
 
 [[nodiscard]] std::uint64_t protected_span_key(
     const frontend::SourceSpan& span) noexcept
@@ -975,12 +1037,18 @@ namespace {
         ^ static_cast<std::uint64_t>(span.end.offset);
 }
 
-[[noreturn]] void protected_object_index_mismatch(const char* what)
+// The first protected object (with members) for which `matches` holds: the
+// old scan the protected object index answers for.
+template <typename Matches>
+[[nodiscard]] std::optional<std::uint32_t> first_protected_object(
+    const std::vector<VhdlProtectedObjectInfo>& objects, Matches&& matches)
 {
-    std::fprintf(stderr,
-        "FSIM_VERIFY_LOOKUP_INDEXES: protected object index (%s) disagrees "
-        "with the scan\n", what);
-    std::abort();
+    for (std::size_t position { }; position < objects.size(); ++position) {
+        if (!objects[position].members.empty() && matches(objects[position])) {
+            return static_cast<std::uint32_t>(position);
+        }
+    }
+    return std::nullopt;
 }
 
 } // namespace
@@ -1004,26 +1072,19 @@ bool ElaboratedDesign::container_change_signals_below(
             index.largest = signal;
         }
     }
-    static const bool verify = [] {
-        const char* value = std::getenv("FSIM_VERIFY_LOOKUP_INDEXES");
-        return value != nullptr && value[0] == '1';
-    }();
-    if (verify) {
-        std::optional<runtime::simir::SignalId> scanned;
-        for (const auto& object : container_objects_) {
-            if (object.change_signal
-                && (!scanned || *scanned < *object.change_signal)) {
-                scanned = object.change_signal;
+    const auto largest = semantic::checked_find(
+        "container change-signal maximum", [&] { return index.largest; },
+        [&] {
+            std::optional<runtime::simir::SignalId> scanned;
+            for (const auto& object : container_objects_) {
+                if (object.change_signal
+                    && (!scanned || *scanned < *object.change_signal)) {
+                    scanned = object.change_signal;
+                }
             }
-        }
-        if (scanned != index.largest) {
-            std::fprintf(stderr,
-                "FSIM_VERIFY_LOOKUP_INDEXES: container change-signal maximum "
-                "disagrees with the scan\n");
-            std::abort();
-        }
-    }
-    return !index.largest || *index.largest < limit;
+            return scanned;
+        });
+    return !largest || *largest < limit;
 }
 
 void ElaboratedDesign::set_container_change_signal(
@@ -1067,137 +1128,110 @@ std::optional<std::uint32_t> ElaboratedDesign::protected_object_first_with_prefi
     const std::string_view prefix) const
 {
     auto& index = vhdl_protected_object_index_;
-    std::optional<std::uint32_t> found;
-    {
-        std::lock_guard lock { index.mutex };
-        protected_object_index_catch_up(index);
-        // The first position among the distinct names with the prefix: each
-        // name maps to its own first position, so the minimum is the first
-        // object of the table with such a name.
-        for (auto name = index.first_named.lower_bound(prefix);
-             name != index.first_named.end()
-             && std::string_view { name->first }.starts_with(prefix);
-             ++name) {
-            if (!found || name->second < *found) {
-                found = name->second;
+    return semantic::checked_find("protected object index (prefix)",
+        [&] {
+            std::optional<std::uint32_t> found;
+            std::lock_guard lock { index.mutex };
+            protected_object_index_catch_up(index);
+            // The first position among the distinct names with the prefix:
+            // each name maps to its own first position, so the minimum is
+            // the first object of the table with such a name.
+            for (auto name = index.first_named.lower_bound(prefix);
+                 name != index.first_named.end()
+                 && std::string_view { name->first }.starts_with(prefix);
+                 ++name) {
+                if (!found || name->second < *found) {
+                    found = name->second;
+                }
             }
-        }
-    }
-    if (verify_protected_object_index()) {
-        std::optional<std::uint32_t> scanned;
-        for (std::size_t position { };
-             position < vhdl_protected_object_info_.size(); ++position) {
-            const auto& candidate = vhdl_protected_object_info_[position];
-            if (candidate.name.starts_with(prefix)
-                && !candidate.members.empty()) {
-                scanned = static_cast<std::uint32_t>(position);
-                break;
-            }
-        }
-        if (scanned != found) {
-            protected_object_index_mismatch("prefix");
-        }
-    }
-    return found;
+            return found;
+        },
+        [&] {
+            return first_protected_object(vhdl_protected_object_info_,
+                [&](const VhdlProtectedObjectInfo& candidate) {
+                    return candidate.name.starts_with(prefix);
+                });
+        });
 }
 
 std::optional<std::uint32_t> ElaboratedDesign::protected_object_first_named(
     const std::string_view name) const
 {
     auto& index = vhdl_protected_object_index_;
-    std::optional<std::uint32_t> found;
-    {
-        std::lock_guard lock { index.mutex };
-        protected_object_index_catch_up(index);
-        if (const auto entry = index.first_named.find(name);
-            entry != index.first_named.end()) {
-            found = entry->second;
-        }
-    }
-    if (verify_protected_object_index()) {
-        std::optional<std::uint32_t> scanned;
-        for (std::size_t position { };
-             position < vhdl_protected_object_info_.size(); ++position) {
-            const auto& candidate = vhdl_protected_object_info_[position];
-            if (candidate.name == name && !candidate.members.empty()) {
-                scanned = static_cast<std::uint32_t>(position);
-                break;
-            }
-        }
-        if (scanned != found) {
-            protected_object_index_mismatch("name");
-        }
-    }
-    return found;
+    return semantic::checked_find("protected object index (name)",
+        [&] {
+            std::lock_guard lock { index.mutex };
+            protected_object_index_catch_up(index);
+            const auto entry = index.first_named.find(name);
+            return entry != index.first_named.end()
+                ? std::optional<std::uint32_t> { entry->second }
+                : std::nullopt;
+        },
+        [&] {
+            return first_protected_object(vhdl_protected_object_info_,
+                [&](const VhdlProtectedObjectInfo& candidate) {
+                    return candidate.name == name;
+                });
+        });
 }
 
 std::optional<std::uint32_t> ElaboratedDesign::protected_object_first_anchored(
     const runtime::simir::ContainerObjectId storage) const
 {
     auto& index = vhdl_protected_object_index_;
-    std::optional<std::uint32_t> found;
-    {
-        std::lock_guard lock { index.mutex };
-        protected_object_index_catch_up(index);
-        if (const auto entry
-            = index.first_anchored.find(static_cast<std::uint64_t>(storage));
-            entry != index.first_anchored.end()) {
-            found = entry->second;
-        }
-    }
-    if (verify_protected_object_index()) {
-        std::optional<std::uint32_t> scanned;
-        for (std::size_t position { };
-             position < vhdl_protected_object_info_.size(); ++position) {
-            const auto& candidate = vhdl_protected_object_info_[position];
-            if (!candidate.members.empty()
-                && candidate.members.front().storage == storage) {
-                scanned = static_cast<std::uint32_t>(position);
-                break;
-            }
-        }
-        if (scanned != found) {
-            protected_object_index_mismatch("anchor");
-        }
-    }
-    return found;
+    return semantic::checked_find("protected object index (anchor)",
+        [&] {
+            std::lock_guard lock { index.mutex };
+            protected_object_index_catch_up(index);
+            const auto entry
+                = index.first_anchored.find(static_cast<std::uint64_t>(storage));
+            return entry != index.first_anchored.end()
+                ? std::optional<std::uint32_t> { entry->second }
+                : std::nullopt;
+        },
+        [&] {
+            return first_protected_object(vhdl_protected_object_info_,
+                [&](const VhdlProtectedObjectInfo& candidate) {
+                    return candidate.members.front().storage == storage;
+                });
+        });
 }
 
 std::vector<std::uint32_t> ElaboratedDesign::protected_objects_at_span(
     const frontend::SourceSpan& span) const
 {
     auto& index = vhdl_protected_object_index_;
-    std::vector<std::uint32_t> found;
-    {
-        std::lock_guard lock { index.mutex };
-        protected_object_index_catch_up(index);
-        if (const auto entry = index.by_span.find(protected_span_key(span));
-            entry != index.by_span.end()) {
-            found = entry->second;
-        }
-    }
-    if (verify_protected_object_index()) {
-        std::vector<std::uint32_t> scanned;
-        for (std::size_t position { };
-             position < vhdl_protected_object_info_.size(); ++position) {
-            if (vhdl_protected_object_info_[position].declaration_span
-                == span) {
-                scanned.push_back(static_cast<std::uint32_t>(position));
+    return semantic::checked_find("protected object index (span)",
+        [&] {
+            std::lock_guard lock { index.mutex };
+            protected_object_index_catch_up(index);
+            const auto entry = index.by_span.find(protected_span_key(span));
+            return entry != index.by_span.end() ? entry->second
+                                                : std::vector<std::uint32_t> { };
+        },
+        [&] {
+            std::vector<std::uint32_t> scanned;
+            for (std::size_t position { };
+                 position < vhdl_protected_object_info_.size(); ++position) {
+                if (vhdl_protected_object_info_[position].declaration_span
+                    == span) {
+                    scanned.push_back(static_cast<std::uint32_t>(position));
+                }
             }
-        }
+            return scanned;
+        },
         // The key is a superset: every scanned object must be listed, in
         // order.
-        std::size_t next { };
-        for (const auto position : found) {
-            if (next < scanned.size() && scanned[next] == position) {
-                ++next;
+        [](const std::vector<std::uint32_t>& found,
+            const std::vector<std::uint32_t>& scanned) {
+            std::size_t next { };
+            for (const auto position : found) {
+                if (next < scanned.size() && scanned[next] == position) {
+                    ++next;
+                }
             }
-        }
-        if (next != scanned.size()) {
-            protected_object_index_mismatch("span");
-        }
-    }
-    return found;
+            return next == scanned.size();
+        });
 }
 
 const std::vector<runtime::simir::ContainerElementSignalAlias>&
@@ -1734,28 +1768,15 @@ ElaboratedDesign::find_signal(
             return found->second;
         }
     }
-    if (semantic::detail::verify_lookup_shadow()) {
-        // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
-        const auto old_object = std::find_if(
-            systemc_objects_.begin(), systemc_objects_.end(),
-            [&](const SystemCNamedObjectInfo& candidate) {
-                return candidate.name == name && candidate.signal.has_value();
-            });
-        const auto new_object = systemc_signal_by_name_.find(name);
-        const bool old_found = old_object != systemc_objects_.end();
-        const bool new_found = new_object != systemc_signal_by_name_.end();
-        if (old_found != new_found
-            || (old_found
-                && old_object - systemc_objects_.begin()
-                    != static_cast<std::ptrdiff_t>(new_object->second))) {
-            semantic::detail::lookup_shadow_mismatch(
-                "elaborated_design.cpp:ElaboratedDesign::find_signal: "
-                "systemc signal by name");
+    // The first SystemC object with the name and a signal (indexed by
+    // index_systemc_objects, which checks the index in verify mode).
+    if (const auto found = systemc_objects_by_name_.find(name);
+        found != systemc_objects_by_name_.end()) {
+        for (const auto position : found->second) {
+            if (systemc_objects_[position].signal) {
+                return systemc_objects_[position].signal;
+            }
         }
-    }
-    if (const auto object = systemc_signal_by_name_.find(name);
-        object != systemc_signal_by_name_.end()) {
-        return systemc_objects_[object->second].signal;
     }
     return std::nullopt;
 }
@@ -3177,6 +3198,8 @@ ElaboratedDesign::from_state_with_process_rows(
             && resolve(state.container_names,
                 result.container_objects_.size(), result.container_by_path_)) {
             result.hierarchy_paths_ = table;
+            // freeze_hierarchy_paths is skipped on this path.
+            result.index_systemc_objects();
             canonical->mark_adopted();
             paths_adopted = true;
         } else {

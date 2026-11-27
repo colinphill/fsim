@@ -2,6 +2,7 @@
 #include "elaboration_vhdl_configuration_hir.hpp"
 #include "fsim/support/stack_growth.hpp"
 #include "fsim/support/active_set.hpp"
+#include "fsim/support/vhdl_range_bounds.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -405,84 +406,26 @@ const semantic::vhdl::Declaration* named_declaration(
         return nullptr;
     }
     const auto& name = *expression.referenced_name;
+    // A name of a block configuration's generate specification is
+    // resolved by analysis where the enclosing block configuration's items
+    // are (IEEE 1076-2008 3.4.2, 12.3): the stored declaration, none when
+    // it denotes nothing analysis stored (an alternative label).
     const auto id = name.selected;
-    if (id) {
-        const auto declaration = compiled.find_declaration(*id);
-        return declaration ? declaration->vhdl : nullptr;
+    if (!id) {
+        return nullptr;
     }
-    // A configuration's names are not resolved against the configured
-    // architecture or its packages; accept a design-wide constant, type or
-    // subtype only when the name is unique.
-    const auto* const result = [&]() -> const semantic::vhdl::Declaration* {
-    const semantic::vhdl::Declaration* found = nullptr;
-    // BD2 E1 R1: the declarations of this name ignoring ASCII case (the
-    // design's name index, table order; a superset of what
-    // configuration_name_equal accepts, which the test below still decides).
-    for (const auto candidate :
-        compiled.vhdl_declarations_named_ignoring_case(expression.text)) {
-        const auto view = compiled.find_declaration(candidate);
-        if (!view || view->vhdl == nullptr) {
-            continue;
-        }
-        const auto& declaration = *view->vhdl;
-        using Form = semantic::vhdl::DeclarationForm;
-        if ((declaration.form != Form::constant
-                && declaration.form != Form::generic_constant
-                && declaration.form != Form::signal
-                && declaration.form != Form::type
-                && declaration.form != Form::subtype)
-            || !configuration_name_equal(declaration.name, expression.text)
-            // A deferred constant's value is in its package body.
-            || ((declaration.form == Form::constant
-                    || declaration.form == Form::generic_constant)
-                && !declaration.initializer)) {
-            continue;
-        }
-        if (found != nullptr) {
-            return nullptr;
-        }
-        found = &declaration;
-    }
-    return found;
-    }();
-    if (semantic::detail::verify_lookup_shadow()) {
-        // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
-        const semantic::vhdl::Declaration* old_found = nullptr;
-        bool old_ambiguous = false;
-        for (const auto& declaration : compiled.vhdl_hir.declarations()) {
-            using Form = semantic::vhdl::DeclarationForm;
-            if ((declaration.form != Form::constant
-                    && declaration.form != Form::generic_constant
-                    && declaration.form != Form::signal
-                    && declaration.form != Form::type
-                    && declaration.form != Form::subtype)
-                || !configuration_name_equal(declaration.name, expression.text)
-                // A deferred constant's value is in its package body.
-                || ((declaration.form == Form::constant
-                        || declaration.form == Form::generic_constant)
-                    && !declaration.initializer)) {
-                continue;
-            }
-            if (old_found != nullptr) {
-                old_ambiguous = true;
-                break;
-            }
-            old_found = &declaration;
-        }
-        if ((old_ambiguous ? nullptr : old_found) != result) {
-            semantic::detail::lookup_shadow_mismatch(
-                "elaboration_vhdl_configuration_hir.cpp:named_declaration: "
-                "unique design-wide declaration");
-        }
-    }
-    return result;
+    const auto declaration = compiled.find_declaration(*id);
+    return declaration ? declaration->vhdl : nullptr;
 }
 
-// A bound of a scalar subtype's range: 'LEFT, 'RIGHT, 'LOW or 'HIGH.
+// A bound of a scalar subtype's range: 'LEFT, 'RIGHT, 'LOW or 'HIGH, the
+// predefined attribute typing stored on the attribute name (16.2). 'LOW and
+// 'HIGH follow the range's direction, never the bounds' order (16.2.2):
+// (2 to 1)'LOW is 2.
 std::optional<std::int64_t> static_range_bound(
     const semantic::CompiledDesign& compiled,
     const semantic::vhdl::SubtypeIndication& subtype,
-    const std::string_view attribute,
+    const semantic::vhdl::PredefinedAttribute attribute,
     const std::size_t depth)
 {
     const semantic::vhdl::RangeConstraint* range = nullptr;
@@ -524,19 +467,24 @@ std::optional<std::int64_t> static_range_bound(
     if (!left || !right) {
         return std::nullopt;
     }
-    if (attribute == "'left") {
+    // A direction inherited from a referenced range is not known here; its
+    // bounds then give it.
+    const bool descending = range->direction_from_bounds
+        ? *left > *right
+        : range->descending;
+    using Attribute = semantic::vhdl::PredefinedAttribute;
+    switch (attribute) {
+    case Attribute::left:
         return left;
-    }
-    if (attribute == "'right") {
+    case Attribute::right:
         return right;
+    case Attribute::low:
+        return support::vhdl_range_low(*left, *right, descending);
+    case Attribute::high:
+        return support::vhdl_range_high(*left, *right, descending);
+    default:
+        return std::nullopt;
     }
-    if (attribute == "'low") {
-        return std::min(*left, *right);
-    }
-    if (attribute == "'high") {
-        return std::max(*left, *right);
-    }
-    return std::nullopt;
 }
 
 std::optional<std::int64_t> static_integer(
@@ -556,6 +504,15 @@ std::optional<std::int64_t> static_integer(
         // A constant whose initializer is itself static (IEEE 1076-2008
         // 9.4.2).
         const auto* declaration = named_declaration(compiled, *expression);
+        // A deferred constant is globally static (9.4.3) and a generate
+        // specification need only be static (3.4.2): its value is the full
+        // declaration's in the package body, which analysis links as its
+        // completion (4.8).
+        if (declaration != nullptr && declaration->deferred
+            && declaration->completion) {
+            const auto full = compiled.find_declaration(*declaration->completion);
+            declaration = full ? full->vhdl : nullptr;
+        }
         // A generic of the configured entity takes its default.
         if (declaration == nullptr
             || (declaration->form != semantic::vhdl::DeclarationForm::constant
@@ -573,8 +530,15 @@ std::optional<std::int64_t> static_integer(
             active };
         return support::with_stack([&] { return static_integer(compiled, *declaration->initializer, depth + 1U); });
     }
+    using Attribute = semantic::vhdl::PredefinedAttribute;
+    const auto attribute = semantic::vhdl::attribute_name_node(*expression)
+        ? expression->predefined_attribute
+        : std::nullopt;
     if (expression->kind == Kind::call && expression->operands.size() == 1U
-        && (semantic::vhdl::is_scalar_bound_attribute(expression->text))) {
+        && attribute
+        && (*attribute == Attribute::left || *attribute == Attribute::right
+            || *attribute == Attribute::low
+            || *attribute == Attribute::high)) {
         const auto* prefix = expression_for(
             compiled, expression->operands.front());
         const auto* declaration = prefix != nullptr
@@ -592,27 +556,37 @@ std::optional<std::int64_t> static_integer(
             bound_active };
         if (declaration->subtype) {
             return static_range_bound(
-                compiled, *declaration->subtype, expression->text, depth);
+                compiled, *declaration->subtype, *attribute, depth);
         }
         if (declaration->declared_type) {
             const auto type = compiled.find_type(*declaration->declared_type);
             if (type && type->vhdl != nullptr) {
                 return static_range_bound(
-                    compiled, type->vhdl->base, expression->text, depth);
+                    compiled, type->vhdl->base, *attribute, depth);
             }
         }
         return std::nullopt;
     }
+    // The predefined adding and sign operators of an integer type (9.2.5,
+    // 9.2.6), by the operation typing applied (12.5); an operator function
+    // the design declares has no static value here.
+    using Operation = semantic::vhdl::PredefinedOperation;
+    const auto applied = semantic::vhdl::applied_operator(*expression);
+    const auto operation
+        = applied.application == semantic::vhdl::OperatorApplication::predefined
+        ? applied.operation
+        : Operation::none;
     if (expression->kind == Kind::binary
         && expression->operands.size() == 2U
-        && (expression->text == "+" || expression->text == "-")) {
+        && (operation == Operation::add
+            || operation == Operation::subtract)) {
         const auto left = support::with_stack([&] { return static_integer(
             compiled, expression->operands[0], depth + 1U); });
         const auto right = support::with_stack([&] { return static_integer(
             compiled, expression->operands[1], depth + 1U); });
         std::int64_t result { };
         if (!left || !right
-            || (expression->text == "+"
+            || (operation == Operation::add
                     ? __builtin_add_overflow(*left, *right, &result)
                     : __builtin_sub_overflow(*left, *right, &result))) {
             return std::nullopt;
@@ -626,10 +600,10 @@ std::optional<std::int64_t> static_integer(
         if (!operand) {
             return std::nullopt;
         }
-        if (expression->text == "+") {
+        if (operation == Operation::identity) {
             return operand;
         }
-        if (expression->text == "-"
+        if (operation == Operation::negation
             && *operand != std::numeric_limits<std::int64_t>::min()) {
             return -*operand;
         }
@@ -685,9 +659,14 @@ std::optional<std::vector<std::string>> configuration_block_scopes(
     // subtype (IEEE 1076-2008 5.3.2.1).
     if (index != nullptr) {
         const semantic::vhdl::Expression* subtype_name = nullptr;
+        using Attribute = semantic::vhdl::PredefinedAttribute;
+        const auto attribute = semantic::vhdl::attribute_name_node(*index)
+            ? index->predefined_attribute
+            : std::nullopt;
         if (index->kind == semantic::vhdl::ExpressionKind::call
             && !index->operands.empty() && index->operands.size() <= 2U
-            && (index->text == "'range" || index->text == "'reverse_range")) {
+            && (attribute == Attribute::range
+                || attribute == Attribute::reverse_range)) {
             subtype_name = expression_for(compiled, index->operands.front());
         } else if (index->kind == semantic::vhdl::ExpressionKind::name) {
             subtype_name = index;
@@ -702,13 +681,17 @@ std::optional<std::vector<std::string>> configuration_block_scopes(
             std::optional<std::int64_t> low;
             std::optional<std::int64_t> high;
             if (declaration->subtype) {
-                low = static_range_bound(compiled, *declaration->subtype, "'low", 0U);
-                high = static_range_bound(compiled, *declaration->subtype, "'high", 0U);
+                low = static_range_bound(compiled, *declaration->subtype,
+                    semantic::vhdl::PredefinedAttribute::low, 0U);
+                high = static_range_bound(compiled, *declaration->subtype,
+                    semantic::vhdl::PredefinedAttribute::high, 0U);
             } else if (declaration->declared_type) {
                 const auto type = compiled.find_type(*declaration->declared_type);
                 if (type && type->vhdl != nullptr) {
-                    low = static_range_bound(compiled, type->vhdl->base, "'low", 0U);
-                    high = static_range_bound(compiled, type->vhdl->base, "'high", 0U);
+                    low = static_range_bound(compiled, type->vhdl->base,
+                        semantic::vhdl::PredefinedAttribute::low, 0U);
+                    high = static_range_bound(compiled, type->vhdl->base,
+                        semantic::vhdl::PredefinedAttribute::high, 0U);
                 }
             }
             if (!low || !high) {

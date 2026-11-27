@@ -21,6 +21,7 @@
 #include "fsim/support/native_filesystem.hpp"
 #include "fsim/support/parallel_for.hpp"
 #include "fsim/support/path.hpp"
+#include "fsim/support/trace.hpp"
 #include "fsim/support/payload_checksum.hpp"
 #include "fsim/support/sha256.hpp"
 #include "fsim/support/teardown.hpp"
@@ -154,27 +155,6 @@ namespace {
         const std::string_view fallback)
     {
         const auto found = units.find(alias);
-        if (semantic::detail::verify_lookup_shadow()) {
-            // BD2 E2 shadow (verify only): the 2ca63ec8 find_if over every
-            // specialization.
-            const auto old_found = std::ranges::find_if(
-                project.design.specializations(),
-                [&](const auto& specialization) {
-                    return specialization.instance == alias;
-                });
-            const auto old_identity = old_found
-                    == project.design.specializations().end()
-                ? std::string { fallback }
-                : old_found->unit;
-            const auto new_identity = std::string {
-                found == units.end() ? fallback : found->second
-            };
-            if (old_identity != new_identity) {
-                semantic::detail::lookup_shadow_mismatch(
-                    "application_phase_design.cpp:selected_root_identity: "
-                    "first specialization of an instance");
-            }
-        }
         return std::string { found == units.end() ? fallback : found->second };
     }
 
@@ -399,21 +379,6 @@ namespace {
         };
         const auto checked_systemc_parent = [&](const std::string& path) {
             const auto indexed = has_systemc_parent(path);
-            if (semantic::detail::verify_lookup_shadow()) {
-                // BD2 E2 shadow (verify only): the 2ca63ec8 any_of over
-                // every instance path.
-                const auto old_parent = std::ranges::any_of(
-                    instance_paths, [&](const auto& parent) {
-                        return parent.size() < path.size()
-                            && path.starts_with(parent)
-                            && path[parent.size()] == '.';
-                    });
-                if (old_parent != indexed) {
-                    semantic::detail::lookup_shadow_mismatch(
-                        "application_phase_design.cpp:rehydrate_systemc: "
-                        "SystemC parent instance of a path");
-                }
-            }
             return indexed;
         };
         std::map<std::string, std::uint64_t> new_handles_by_path;
@@ -1442,23 +1407,25 @@ std::optional<BuiltProject> load_design_artifact(
     // The artifact carries the specializations the design was elaborated
     // with. An untrusted load (FSIM_VERIFY_ARTIFACT=1) re-derives them from
     // the compiled HIR and requires the persisted copy to match byte for byte.
-    const bool class_trace = std::getenv("FSIM_SV_CLASS_SPEC_TRACE") != nullptr;
+    const bool class_trace
+        = support::trace_enabled(support::TraceChannel::sv_class_spec);
     if (!trusted || class_trace) {
         const auto derived
             = semantic::sv::specialize_classes(*semantics, *constraint_hir);
         if (class_trace) {
             for (const auto& specialization : derived.specializations) {
-                std::cerr << "[fsim-sv-class-spec] specialization "
-                          << specialization.specialization_identity << '\n';
+                support::trace(support::TraceChannel::sv_class_spec,
+                    "specialization " + specialization.specialization_identity);
             }
             for (const auto& [declaration, identity] :
                 derived.declaration_specializations) {
-                std::cerr << "[fsim-sv-class-spec] declaration "
-                          << declaration.value() << " -> " << identity << '\n';
+                support::trace(support::TraceChannel::sv_class_spec,
+                    "declaration " + std::to_string(declaration.value())
+                        + " -> " + identity);
             }
             for (const auto& error : derived.errors) {
-                std::cerr << "[fsim-sv-class-spec] " << error.declaration_identity << ": "
-                          << error.message << '\n';
+                support::trace(support::TraceChannel::sv_class_spec,
+                    error.declaration_identity + ": " + error.message);
             }
         }
         if (!trusted) {

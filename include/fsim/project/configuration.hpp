@@ -3,6 +3,7 @@
 
 #include "fsim/project/project.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <map>
@@ -10,6 +11,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -41,6 +43,10 @@ struct ConfigOrigin {
 };
 
 [[nodiscard]] std::string describe(const ConfigOrigin& origin);
+// As describe(origin), naming a script inside `root` relative to it, so a
+// record of the origin does not depend on where the project lies.
+[[nodiscard]] std::string describe(
+    const ConfigOrigin& origin, const std::filesystem::path& root);
 
 enum class ConfigValueKind : std::uint8_t {
     text,
@@ -95,6 +101,25 @@ enum class ConfigChange : std::uint8_t {
 };
 
 [[nodiscard]] std::string_view to_string(ConfigChange change) noexcept;
+
+// The resolver a project binding (`fsim::bind add ... -resolver R`) gives
+// the boundary nets of its instance: fsim's binding vocabulary, not a VHDL
+// or SystemVerilog name. The keyword is parsed once, here; every reader
+// decides by the enumerator.
+enum class BindingResolver : std::uint8_t {
+    // The STD_LOGIC resolution table of IEEE.STD_LOGIC_1164 RESOLVED (IEEE
+    // 1076-2019 16.7); keyword `std_logic`.
+    std_logic,
+    // The resolution of a SystemVerilog wire (IEEE 1800-2023 6.6.1);
+    // keyword `sv_wire`.
+    sv_wire,
+};
+
+// The resolver a keyword names, or nothing for any other text.
+[[nodiscard]] std::optional<BindingResolver> parse_binding_resolver(
+    std::string_view keyword) noexcept;
+// The keyword of a resolver, as a binding is written.
+[[nodiscard]] std::string_view to_string(BindingResolver resolver) noexcept;
 
 // Validation shared by the configuration commands. Each returns the
 // diagnostic text of the first problem, or nothing.
@@ -153,15 +178,26 @@ public:
     }
     void clear_exclusions() noexcept { exclusions_.clear(); }
 
-    // Keyed by instance path.
+    // Keyed by the instance path exactly as written: put_binding replaces
+    // only a binding of the same string, so paths differing only in case are
+    // separate bindings. Which elaborated instance a binding names is
+    // decided at elaboration, where the language of each part is known
+    // (support::binding_path_part_names).
     [[nodiscard]] std::optional<std::string> put_binding(Binding binding,
         ConfigOrigin origin, ConfigChange& change);
     [[nodiscard]] bool remove_binding(std::string_view instance);
+    // The binding of exactly this instance path, or nullptr.
+    [[nodiscard]] const ConfigBinding* find_binding(
+        std::string_view instance) const;
     [[nodiscard]] const std::vector<ConfigBinding>& bindings() const noexcept
     {
         return bindings_;
     }
-    void clear_bindings() noexcept { bindings_.clear(); }
+    void clear_bindings() noexcept
+    {
+        bindings_.clear();
+        binding_positions_.clear();
+    }
 
     // The scripts that were run, in order.
     [[nodiscard]] const std::vector<std::filesystem::path>& scripts()
@@ -187,8 +223,10 @@ public:
     void apply_elaboration_settings(Config& config) const;
 
     // Every `elaborate.*` key in force and every keyed entry, sorted by
-    // key, as a snapshot records them.
-    [[nodiscard]] std::vector<RecordedSetting> elaboration_record() const;
+    // key, as a snapshot records them; a script inside `root` (the
+    // workspace) is named relative to it (describe).
+    [[nodiscard]] std::vector<RecordedSetting> elaboration_record(
+        const std::filesystem::path& root = { }) const;
 
 private:
     std::map<std::string, ConfigSetting, std::less<>> layers_[3];
@@ -196,6 +234,9 @@ private:
     std::vector<ConfigExclusion> exclusions_;
     std::uint64_t next_exclusion_ { 1 };
     std::vector<ConfigBinding> bindings_;
+    // By instance path as written: the position of its binding in
+    // bindings_.
+    std::unordered_map<std::string, std::size_t> binding_positions_;
     std::vector<std::filesystem::path> scripts_;
 };
 

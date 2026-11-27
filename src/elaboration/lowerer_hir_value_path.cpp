@@ -7,18 +7,24 @@
 // structures uses one mechanism.
 #include "lowerer_internal.hpp"
 
+#include "fsim/support/trace.hpp"
+
 #include <cstdlib>
 #include <iostream>
 
 namespace fsim::elaboration {
 namespace {
 
-    // FSIM_SV_VALUE_PATH_TRACE is read once per process.
+    // The hir-sv-value-path trace channel (FSIM_TRACE=hir-sv-value-path).
     [[nodiscard]] bool sv_value_path_trace_enabled()
     {
-        static const bool enabled
-            = std::getenv("FSIM_SV_VALUE_PATH_TRACE") != nullptr;
-        return enabled;
+        return support::trace_enabled(
+            support::TraceChannel::hir_sv_value_path);
+    }
+
+    void sv_value_path_trace(const std::string_view message)
+    {
+        support::trace(support::TraceChannel::hir_sv_value_path, message);
     }
 
     [[nodiscard]] bool aggregate_value_type(const ContainerType& type)
@@ -104,9 +110,9 @@ std::optional<Lowerer::HirSvValuePath> Lowerer::hir_sv_value_path(
     const auto rejected = [&](const int line)
         -> std::optional<HirSvValuePath> {
         if (sv_value_path_trace_enabled()) {
-            std::cerr << "[fsim-sv-value-path] expression="
-                      << expression_id.value() << " rejected line=" << line
-                      << '\n';
+            sv_value_path_trace("expression="
+                + std::to_string(expression_id.value())
+                + " rejected line=" + std::to_string(line));
         }
         return std::nullopt;
     };
@@ -267,10 +273,10 @@ std::optional<Lowerer::HirSvValuePath> Lowerer::hir_sv_value_path(
             break;
         }
         if (sv_value_path_trace_enabled()) {
-            std::cerr << "[fsim-sv-value-path] unknown step kind="
-                      << static_cast<int>(source.kind) << " text="
-                      << source.text << " operands="
-                      << source.operands.size() << '\n';
+            sv_value_path_trace("unknown step kind="
+                + std::to_string(static_cast<int>(source.kind)) + " text="
+                + std::string { source.text } + " operands="
+                + std::to_string(source.operands.size()));
         }
         return rejected(__LINE__);
     }
@@ -1030,12 +1036,14 @@ std::vector<Lowerer::HirPackedRange> Lowerer::hir_sv_value_path_leaf_shape(
         width *= index_distance(dimension.left, dimension.right) + 1U;
     }
     if (sv_value_path_trace_enabled()) {
-        std::cerr << "[fsim-sv-value-path] leaf-shape members=" << members
-                  << " object=" << path.root.object << " recorded="
-                  << (recorded != design_.container_element_packed_shape_.end())
-                  << " declaration=" << declaration.has_value()
-                  << " dimensions=" << shape.size() << " width=" << width
-                  << " element_width=" << path.type.element_width << '\n';
+        sv_value_path_trace("leaf-shape members=" + members
+            + " object=" + std::to_string(path.root.object) + " recorded="
+            + std::to_string(
+                recorded != design_.container_element_packed_shape_.end())
+            + " declaration=" + std::to_string(declaration.has_value())
+            + " dimensions=" + std::to_string(shape.size())
+            + " width=" + std::to_string(width) + " element_width="
+            + std::to_string(path.type.element_width));
     }
     // The innermost elements can be wider than one bit (`packet_t [1:0]`
     // of a packed structure type, IEEE 1800-2017 7.4.1).
@@ -1238,8 +1246,8 @@ bool Lowerer::lower_hir_sv_value_path_write(
 {
     const auto write_rejected = [](const int line) {
         if (sv_value_path_trace_enabled()) {
-            std::cerr << "[fsim-sv-value-path] write rejected line=" << line
-                      << '\n';
+            sv_value_path_trace(
+                "write rejected line=" + std::to_string(line));
         }
         return false;
     };
@@ -1585,8 +1593,8 @@ bool Lowerer::lower_hir_sv_value_path_nonblocking_write(
 {
     const auto write_rejected = [](const int line) {
         if (sv_value_path_trace_enabled()) {
-            std::cerr << "[fsim-sv-value-path] nonblocking-write rejected line=" << line
-                      << '\n';
+            sv_value_path_trace("nonblocking-write rejected line="
+                + std::to_string(line));
         }
         return false;
     };

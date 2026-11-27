@@ -5,7 +5,9 @@
 
 #include "fsim/semantic/compiled_design_normalization.hpp"
 #include "fsim/semantic/compiled_design_resolver.hpp"
+#include "fsim/semantic/lookup_verify.hpp"
 #include "fsim/support/ctype_whitespace.hpp"
+#include "fsim/support/trace.hpp"
 #include "fsim/support/design_library.hpp"
 #include "fsim/support/vhdl_identifier.hpp"
 
@@ -221,6 +223,62 @@ void project(Value& value, const Projection& projection)
     } else if constexpr (std::is_aggregate_v<Type>) {
         boost::pfr::for_each_field(
             value, [&](auto& field) { project(field, projection); });
+    }
+}
+
+// Calls `visit(slot)` for each type slot of a SystemVerilog HIR record, in
+// one fixed order: each TypeId field and each optional TypeId field (engaged
+// or not), reached through the same members `project` walks. An element of
+// a TypeId vector is no slot (a projection erases the dropped ones, so its
+// position does not survive). The order is that of the record's fields, so
+// the n-th slot of a record before its projection is the n-th slot of the
+// record after it, after relocation and after an artifact round trip
+// (gate BD2 K3: cross-object type targets are restored by this position).
+template <typename Value, typename Visit>
+void visit_type_slots(Value& value, Visit& visit)
+{
+    using Type = std::remove_cvref_t<Value>;
+    constexpr bool constant = std::is_const_v<std::remove_reference_t<Value>>;
+    if constexpr (std::same_as<Type, TypeId>) {
+        visit(value);
+    } else if constexpr (IsId<Type>::value || std::is_arithmetic_v<Type>
+        || std::is_enum_v<Type> || std::same_as<Type, std::string>
+        || std::same_as<Type, std::filesystem::path>) {
+        return;
+    } else if constexpr (IsVector<Type>::value) {
+        if constexpr (!IsId<typename Type::value_type>::value) {
+            for (auto& item : value) {
+                visit_type_slots(item, visit);
+            }
+        }
+    } else if constexpr (IsOptional<Type>::value) {
+        using Element = typename Type::value_type;
+        if constexpr (std::same_as<Element, TypeId>) {
+            visit(value);
+        } else if constexpr (!IsId<Element>::value) {
+            if (value) {
+                visit_type_slots(*value, visit);
+            }
+        }
+    } else if constexpr (IsPair<Type>::value) {
+        visit_type_slots(value.first, visit);
+        visit_type_slots(value.second, visit);
+    } else if constexpr (IsSharedPtr<Type>::value) {
+        if (value) {
+            if constexpr (constant) {
+                const auto& pointee = *value;
+                visit_type_slots(pointee, visit);
+            } else {
+                // The pointee may be shared: visit a copy of it.
+                auto copy = std::make_shared<
+                    std::remove_const_t<typename Type::element_type>>(*value);
+                visit_type_slots(*copy, visit);
+                value = std::move(copy);
+            }
+        }
+    } else if constexpr (std::is_aggregate_v<Type>) {
+        boost::pfr::for_each_field(
+            value, [&](auto& field) { visit_type_slots(field, visit); });
     }
 }
 
@@ -1155,6 +1213,10 @@ vhdl::Hir project_hir(
 std::vector<CompiledReference> project_systemverilog_package_member_uses(
     const CompiledDesign& design, const Projection& projection);
 
+std::vector<CompiledReference> project_systemverilog_type_targets(
+    const CompiledDesign& design, const Projection& projection,
+    const std::function<bool(const sv::ClassDeclaration&)>& select_class);
+
 template <typename UnitPredicate, typename LibraryPredicate,
     typename ScopePredicate, typename ClassPredicate, typename UdpPredicate>
 CompiledLinkResult project_compiled_design(
@@ -1182,6 +1244,10 @@ CompiledLinkResult project_compiled_design(
         return { std::nullopt,
             "compiled-HIR library projection produced an invalid semantic model" };
     }
+    auto type_targets = project_systemverilog_type_targets(design,
+        projection, [&](const sv::ClassDeclaration& declaration) {
+            return select_class(declaration);
+        });
     auto systemverilog = project_hir(
         design.systemverilog_hir, select_class, select_udp, projection);
     auto vhdl = project_hir(design.vhdl_hir, projection);
@@ -1190,6 +1256,9 @@ CompiledLinkResult project_compiled_design(
     };
     for (auto& reference : project_systemverilog_package_member_uses(
              design, projection)) {
+        output.mutable_references().push_back(std::move(reference));
+    }
+    for (auto& reference : type_targets) {
         output.mutable_references().push_back(std::move(reference));
     }
     refresh_compiled_design_metadata(output);
@@ -1709,7 +1778,6 @@ std::string vhdl_reference_name(
 class HirUnitLookup {
 public:
     explicit HirUnitLookup(const CompiledDesign& design)
-        : design_(design)
     {
         systemverilog_.reserve(design.systemverilog_hir.units().size());
         for (const auto& unit : design.systemverilog_hir.units()) {
@@ -1726,20 +1794,6 @@ public:
         const auto found = systemverilog_.find(id.value());
         const auto* const result
             = found == systemverilog_.end() ? nullptr : found->second;
-        if (semantic::detail::verify_lookup_shadow()) {
-            // BD2 E2 shadow (verify only): the 2ca63ec8 find.
-            const auto old_found = std::ranges::find(
-                design_.systemverilog_hir.units(), id, &sv::Unit::id);
-            const auto* const old_result
-                = old_found == design_.systemverilog_hir.units().end()
-                ? nullptr
-                : &*old_found;
-            if (old_result != result) {
-                semantic::detail::lookup_shadow_mismatch(
-                    "compiled_design_linker.cpp:HirUnitLookup::systemverilog: "
-                    "HIR unit by id");
-            }
-        }
         return result;
     }
 
@@ -1748,25 +1802,10 @@ public:
         const auto found = vhdl_.find(id.value());
         const auto* const result
             = found == vhdl_.end() ? nullptr : found->second;
-        if (semantic::detail::verify_lookup_shadow()) {
-            // BD2 E2 shadow (verify only): the 2ca63ec8 find.
-            const auto old_found = std::ranges::find(
-                design_.vhdl_hir.units(), id, &vhdl::Unit::id);
-            const auto* const old_result
-                = old_found == design_.vhdl_hir.units().end()
-                ? nullptr
-                : &*old_found;
-            if (old_result != result) {
-                semantic::detail::lookup_shadow_mismatch(
-                    "compiled_design_linker.cpp:HirUnitLookup::vhdl: HIR "
-                    "unit by id");
-            }
-        }
         return result;
     }
 
 private:
-    const CompiledDesign& design_;
     std::unordered_map<std::uint32_t, const sv::Unit*> systemverilog_;
     std::unordered_map<std::uint32_t, const vhdl::Unit*> vhdl_;
 };
@@ -1989,7 +2028,20 @@ public:
         }
     }
 
+    // The unit of the reference; verify mode checks the by-name buckets
+    // (with the selection predicate on top) against the scan of every unit.
     [[nodiscard]] std::optional<UnitId> resolve(
+        const CompiledReference& reference) const
+    {
+        return semantic::checked_find(
+            "compiled_design_linker.cpp:UnitReferenceResolver::resolve: unit "
+            "by reference",
+            [&] { return resolve_indexed(reference); },
+            [&] { return resolve_by_scan(reference); });
+    }
+
+private:
+    [[nodiscard]] std::optional<UnitId> resolve_indexed(
         const CompiledReference& reference) const
     {
         // Class references resolve through ClassReferenceIndex, the only
@@ -2079,19 +2131,9 @@ public:
         const auto result = selected != nullptr && !ambiguous
             ? std::optional<UnitId> { selected->id }
             : std::nullopt;
-        if (semantic::detail::verify_lookup_shadow()) {
-            // BD2 E2 shadow (verify only): the 2ca63ec8 resolve_reference
-            // (a scan of every unit).
-            if (resolve_by_scan(reference) != result) {
-                semantic::detail::lookup_shadow_mismatch(
-                    "compiled_design_linker.cpp:"
-                    "UnitReferenceResolver::resolve: unit by reference");
-            }
-        }
         return result;
     }
 
-private:
     // The 2ca63ec8 resolve_reference body (class references never reach
     // the resolver: resolve returns nullopt for them).
     [[nodiscard]] std::optional<UnitId> resolve_by_scan(
@@ -2434,29 +2476,6 @@ void resolve_linked_vhdl_type_marks(CompiledDesign& design)
             {
                 const auto [first, last]
                     = declarations_by_id.equal_range(type.declaration.value());
-                if (semantic::detail::verify_lookup_shadow()) {
-                    // BD2 E2 shadow (verify only): the 2ca63ec8 loop's
-                    // declarations of this id (the loop below only writes
-                    // targets, never an id).
-                    std::vector<std::size_t> old_positions;
-                    for (std::size_t position = 0;
-                        position < declarations.size(); ++position) {
-                        if (declarations[position].id == type.declaration) {
-                            old_positions.push_back(position);
-                        }
-                    }
-                    std::vector<std::size_t> new_positions;
-                    for (auto at = first; at != last; ++at) {
-                        new_positions.push_back(at->second);
-                    }
-                    std::ranges::sort(new_positions);
-                    if (old_positions != new_positions) {
-                        semantic::detail::lookup_shadow_mismatch(
-                            "compiled_design_linker.cpp:"
-                            "resolve_linked_vhdl_type_marks: declarations of "
-                            "a subtype declaration id");
-                    }
-                }
                 for (auto at = first; at != last; ++at) {
                     auto& declaration = declarations[at->second];
                     if (declaration.subtype
@@ -2479,161 +2498,6 @@ void resolve_linked_vhdl_type_marks(CompiledDesign& design)
             type.designated_subtype->type_mark.target = entry.target;
             break;
         }
-    }
-    design.refresh_lookup_indexes();
-}
-
-// Calls `visit(type, scope)` for each type reference of the classes (their
-// parameters, properties, and the actuals of their base and interface
-// relations) with the scope that declares it, in one fixed order.
-template <typename Classes, typename Visit>
-void visit_class_type_references(Classes& classes, Visit&& visit)
-{
-    for (auto& declaration : classes) {
-        const auto scope = declaration.scope;
-        for (auto& parameter : declaration.parameters) {
-            if (parameter.type) {
-                visit(*parameter.type, scope);
-            }
-            if (parameter.default_type) {
-                visit(*parameter.default_type, scope);
-            }
-        }
-        for (auto& property : declaration.properties) {
-            visit(property.type, scope);
-        }
-        const auto relation = [&](auto& related) {
-            for (auto& actual : related.actuals) {
-                if (actual.type) {
-                    visit(*actual.type, scope);
-                }
-            }
-        };
-        if (declaration.base) {
-            relation(*declaration.base);
-        }
-        for (auto& related : declaration.extended_interfaces) {
-            relation(related);
-        }
-        for (auto& related : declaration.implemented_interfaces) {
-            relation(related);
-        }
-    }
-}
-
-// Projecting one object drops the type identities another object owns, so a
-// class parameter or property, or a typedef or structure member, whose type
-// names a typedef declared elsewhere keeps only the spelling. Rebind those
-// once every object is linked, resolving the name in the scope that declares
-// it (IEEE 1800-2023 6.18, 8.25, 26.3), so that a class specialization sees
-// the type the name denotes.
-void resolve_linked_systemverilog_types(CompiledDesign& design)
-{
-    const auto scope_valid = [&](const ScopeId scope) {
-        return scope.valid()
-            && scope.value() < design.semantics.scopes().size();
-    };
-    const auto resolve = [&](const sv::TypeReference& type,
-                             const ScopeId scope) -> std::optional<TypeId> {
-        if (type.target.resolved() || !type.names_type()
-            || !type.class_identity.empty() || !scope_valid(scope)
-            || type.implicit || !type.named) {
-            return std::nullopt;
-        }
-        const CompiledDesignResolver resolver {
-            design, design.semantics.scopes()[scope.value()].unit
-        };
-        const auto selected = resolver
-            .resolve_systemverilog_named_type(
-                type.target.spelling, scope, false, type.source_order)
-            .unique();
-        const auto declaration = selected
-            ? design.find_declaration(*selected)
-            : std::nullopt;
-        if (!declaration || declaration->systemverilog == nullptr
-            || !declaration->systemverilog->declared_type) {
-            return std::nullopt;
-        }
-        return declaration->systemverilog->declared_type;
-    };
-    // The targets found, in the order the references are visited.
-    std::vector<std::optional<TypeId>> class_targets;
-    bool found { };
-    visit_class_type_references(design.systemverilog_hir.classes(),
-        [&](const sv::TypeReference& type, const ScopeId scope) {
-            class_targets.push_back(resolve(type, scope));
-            found = found || class_targets.back().has_value();
-        });
-    struct Definition {
-        std::size_t position { };
-        std::size_t member { };
-        bool base { };
-        TypeId target;
-    };
-    std::vector<Definition> definitions;
-    const auto& hir = design.systemverilog_hir;
-    for (std::size_t position = 0; position < hir.types().size();
-        ++position) {
-        const auto& definition = hir.types()[position];
-        const auto declaration
-            = design.find_declaration(definition.declaration);
-        if (!declaration || declaration->systemverilog == nullptr) {
-            continue;
-        }
-        const auto scope = declaration->systemverilog->scope;
-        if (const auto target = resolve(definition.base, scope);
-            target && *target != definition.id) {
-            definitions.push_back({ position, 0U, true, *target });
-        }
-        for (std::size_t member = 0; member < definition.members.size();
-            ++member) {
-            if (const auto target
-                = resolve(definition.members[member].type, scope)) {
-                definitions.push_back({ position, member, false, *target });
-            }
-        }
-    }
-    // A typed assignment pattern `T'{...}` (10.9) whose T another object
-    // declares, resolved from the pattern's scope like a typedef's name.
-    std::vector<std::pair<std::size_t, TypeId>> patterns;
-    for (std::size_t position = 0; position < hir.expressions().size();
-        ++position) {
-        const auto& expression = hir.expressions()[position];
-        if (expression.kind != sv::ExpressionKind::assignment_pattern
-            || expression.nominal_type.empty()
-            || expression.nominal_type_target
-            || !scope_valid(expression.scope)) {
-            continue;
-        }
-        sv::TypeReference named;
-        named.target.spelling = expression.nominal_type;
-        named.named = true;
-        if (const auto target = resolve(named, expression.scope)) {
-            patterns.emplace_back(position, *target);
-        }
-    }
-    if (!found && definitions.empty() && patterns.empty()) {
-        return;
-    }
-    std::size_t next { };
-    visit_class_type_references(design.systemverilog_hir.mutable_classes(),
-        [&](sv::TypeReference& type, const ScopeId) {
-            if (const auto& target = class_targets[next++]) {
-                type.target.target = *target;
-                type.standard_class = support::SystemVerilogStandardClass::none;
-            }
-        });
-    auto& types = design.systemverilog_hir.mutable_types();
-    for (const auto& entry : definitions) {
-        auto& type = entry.base
-            ? types[entry.position].base
-            : types[entry.position].members[entry.member].type;
-        type.target.target = entry.target;
-        type.standard_class = support::SystemVerilogStandardClass::none;
-    }
-    auto& expressions = design.systemverilog_hir.mutable_expressions();
-    for (const auto& [position, target] : patterns) {
-        expressions[position].nominal_type_target = target;
     }
     design.refresh_lookup_indexes();
 }
@@ -2821,18 +2685,16 @@ public:
     explicit VhdlUnitIndex(const CompiledDesign& design)
         : design_(design)
     {
-        for (const auto& unit : design.vhdl_hir.units()) {
-            const auto library = key(normalized_library(unit.library));
-            if (unit.kind == vhdl::UnitKind::entity) {
-                entities_[library + '\0' + key(unit.name)].push_back(&unit);
-            } else if (unit.kind == vhdl::UnitKind::architecture) {
-                architectures_[library + '\0' + key(unit.primary_name)]
-                    .push_back(&unit);
-            } else if (unit.kind == vhdl::UnitKind::package
-                && unit.primary_name.empty()) {
-                packages_[support::ascii_lower(unit.name)].push_back(&unit);
-            }
-        }
+        auto built = build(design);
+        // Verify mode: the index built again from the HIR units.
+        semantic::verify_index(
+            "compiled_design_linker.cpp:VhdlUnitIndex: units by library and "
+            "name",
+            "linker-vhdl-units", built, [&] { return build(design); },
+            [](auto& index) { perturb(index.entities); });
+        entities_ = std::move(built.entities);
+        architectures_ = std::move(built.architectures);
+        packages_ = std::move(built.packages);
     }
 
     [[nodiscard]] const CompiledDesign& design() const noexcept
@@ -2845,26 +2707,7 @@ public:
     [[nodiscard]] std::span<const vhdl::Unit* const> entities(
         const std::string_view library, const std::string_view name) const
     {
-        const auto result = bucket(entities_, key(library) + '\0' + key(name));
-        if (semantic::detail::verify_lookup_shadow()) {
-            // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
-            std::vector<const vhdl::Unit*> old_result;
-            for (const auto& candidate : design_.vhdl_hir.units()) {
-                if (candidate.kind != vhdl::UnitKind::entity
-                    || !same_vhdl_identifier(
-                        normalized_library(candidate.library), library)
-                    || !same_vhdl_identifier(candidate.name, name)) {
-                    continue;
-                }
-                old_result.push_back(&candidate);
-            }
-            if (!std::ranges::equal(result, old_result)) {
-                semantic::detail::lookup_shadow_mismatch(
-                    "compiled_design_linker.cpp:VhdlUnitIndex::entities: "
-                    "entities by library and name");
-            }
-        }
-        return result;
+        return bucket(entities_, key(library) + '\0' + key(name));
     }
 
     // The architectures of the entity `primary_name`.
@@ -2872,28 +2715,8 @@ public:
         const std::string_view library,
         const std::string_view primary_name) const
     {
-        const auto result = bucket(
+        return bucket(
             architectures_, key(library) + '\0' + key(primary_name));
-        if (semantic::detail::verify_lookup_shadow()) {
-            // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
-            std::vector<const vhdl::Unit*> old_result;
-            for (const auto& candidate : design_.vhdl_hir.units()) {
-                if (candidate.kind != vhdl::UnitKind::architecture
-                    || !same_vhdl_identifier(
-                        normalized_library(candidate.library), library)
-                    || !same_vhdl_identifier(
-                        candidate.primary_name, primary_name)) {
-                    continue;
-                }
-                old_result.push_back(&candidate);
-            }
-            if (!std::ranges::equal(result, old_result)) {
-                semantic::detail::lookup_shadow_mismatch(
-                    "compiled_design_linker.cpp:VhdlUnitIndex::"
-                    "architectures: architectures by library and entity");
-            }
-        }
-        return result;
     }
 
     // The first package declaration (table order) of `library` that
@@ -2906,53 +2729,92 @@ public:
             support::is_extended_vhdl_identifier(package_name)
                 ? support::decode_vhdl_identifier(package_name)
                 : std::string { package_name });
-        const vhdl::Unit* result = nullptr;
-        for (const auto* const candidate : bucket(packages_, folded)) {
-            if (!vhdl::unit_name_matches(*candidate, package_name)
-                || !same_vhdl_identifier(
-                    normalized_library(candidate->library), library)) {
-                continue;
-            }
-            if (members(*candidate).contains(key(member_name))) {
-                result = candidate;
-                break;
-            }
-        }
-        if (semantic::detail::verify_lookup_shadow()) {
-            // BD2 E2 shadow (verify only): the 2ca63ec8 find_if.
-            const auto old_found = std::ranges::find_if(
-                design_.vhdl_units(), [&](const vhdl::Unit& candidate) {
-                    if (candidate.kind != vhdl::UnitKind::package
-                        || !candidate.primary_name.empty()
-                        || !vhdl::unit_name_matches(candidate, package_name)
+        // The first matching package of the bucket, in table order; verify
+        // mode checks it against the scan of every VHDL unit.
+        return semantic::checked_find(
+            "compiled_design_linker.cpp:VhdlUnitIndex::package_declaring: "
+            "package declaring a member",
+            [&]() -> const vhdl::Unit* {
+                for (const auto* const candidate : bucket(packages_, folded)) {
+                    if (!vhdl::unit_name_matches(*candidate, package_name)
                         || !same_vhdl_identifier(
-                            normalized_library(candidate.library), library)) {
-                        return false;
+                            normalized_library(candidate->library), library)) {
+                        continue;
                     }
-                    return std::ranges::any_of(candidate.declarations,
-                        [&](const DeclarationId declaration_id) {
-                            const auto declaration
-                                = design_.find_declaration(declaration_id);
-                            return declaration && declaration->vhdl != nullptr
-                                && same_vhdl_identifier(
-                                    declaration->vhdl->name, member_name);
-                        });
-                });
-            const auto* const old_result
-                = old_found == design_.vhdl_units().end() ? nullptr
-                                                          : &*old_found;
-            if (old_result != result) {
-                semantic::detail::lookup_shadow_mismatch(
-                    "compiled_design_linker.cpp:VhdlUnitIndex::"
-                    "package_declaring: package declaring a member");
-            }
-        }
-        return result;
+                    if (members(*candidate).contains(key(member_name))) {
+                        return candidate;
+                    }
+                }
+                return nullptr;
+            },
+            [&]() -> const vhdl::Unit* {
+                const auto found = std::ranges::find_if(
+                    design_.vhdl_units(), [&](const vhdl::Unit& candidate) {
+                        if (candidate.kind != vhdl::UnitKind::package
+                            || !candidate.primary_name.empty()
+                            || !vhdl::unit_name_matches(
+                                candidate, package_name)
+                            || !same_vhdl_identifier(
+                                normalized_library(candidate.library),
+                                library)) {
+                            return false;
+                        }
+                        return std::ranges::any_of(candidate.declarations,
+                            [&](const DeclarationId declaration_id) {
+                                const auto declaration
+                                    = design_.find_declaration(declaration_id);
+                                return declaration
+                                    && declaration->vhdl != nullptr
+                                    && same_vhdl_identifier(
+                                        declaration->vhdl->name, member_name);
+                            });
+                    });
+                return found == design_.vhdl_units().end() ? nullptr : &*found;
+            });
     }
 
 private:
     using Buckets
         = std::unordered_map<std::string, std::vector<const vhdl::Unit*>>;
+
+    struct Built {
+        Buckets entities;
+        Buckets architectures;
+        Buckets packages;
+
+        friend bool operator==(const Built&, const Built&) = default;
+    };
+
+    [[nodiscard]] static Built build(const CompiledDesign& design)
+    {
+        Built built;
+        for (const auto& unit : design.vhdl_hir.units()) {
+            const auto library = key(normalized_library(unit.library));
+            if (unit.kind == vhdl::UnitKind::entity) {
+                built.entities[library + '\0' + key(unit.name)].push_back(
+                    &unit);
+            } else if (unit.kind == vhdl::UnitKind::architecture) {
+                built.architectures[library + '\0' + key(unit.primary_name)]
+                    .push_back(&unit);
+            } else if (unit.kind == vhdl::UnitKind::package
+                && unit.primary_name.empty()) {
+                built.packages[support::ascii_lower(unit.name)].push_back(
+                    &unit);
+            }
+        }
+        return built;
+    }
+
+    // What a faulty builder would leave: one bucket dropped, or a bucket
+    // with no unit when the table is empty.
+    static void perturb(Buckets& buckets)
+    {
+        if (buckets.empty()) {
+            buckets.try_emplace(std::string { });
+        } else {
+            buckets.erase(buckets.begin());
+        }
+    }
 
     [[nodiscard]] static std::string key(const std::string_view name)
     {
@@ -3053,12 +2915,20 @@ void add_vhdl_selected_package_reference(const VhdlUnitIndex& units,
 }
 
 // A type mark that is an expanded name `lib.pkg.t` (IEEE 1076-2008 8.3)
-// depends on package `pkg` even without a use clause naming it.
+// depends on package `pkg` even without a use clause naming it. Only a mark
+// the source writes (SubtypeIndication::written_type_mark) names a package:
+// the spelling of a subtype the front end made up (a type declaration's own,
+// `<source path>:<line>:<name>`) is no name, and a source path with a dot in
+// it would read as `lib.pkg.t` and store that path as a library.
 void add_vhdl_type_mark_package_reference(
     std::vector<CompiledReference>& references, const vhdl::Unit& owner,
-    const TypeReference& type_mark)
+    const vhdl::SubtypeIndication& subtype)
 {
-    const auto parts = support::split_vhdl_selected_name(type_mark.spelling);
+    if (!subtype.written_type_mark) {
+        return;
+    }
+    const auto& type_mark = subtype.type_mark;
+    const auto parts = support::split_vhdl_selected_name(subtype.written_type_mark->spelling);
     if (parts.size() != 3U
         || !vhdl::use_name_has_library_prefix(owner, parts.size(), parts[0])) {
         return;
@@ -3484,40 +3354,6 @@ void append_systemverilog_package_uses(const CompiledDesign& design,
             ? spelling.substr(first + 2U, second - first - 2U)
             : spelling.substr(0U, first);
         const sv::Unit* selected { };
-        // BD2 E2 shadow (verify only): the 2ca63ec8 loops; `ambiguous` is
-        // the old early return of an unqualified name with two packages.
-        const auto shadow = [&](const bool ambiguous) {
-            if (!semantic::detail::verify_lookup_shadow()) {
-                return;
-            }
-            const sv::Unit* old_selected { };
-            bool old_ambiguous = false;
-            for (const auto& [id, package] : packages) {
-                (void)id;
-                if (package->name == name && package->library == library) {
-                    old_selected = package;
-                    break;
-                }
-            }
-            if (old_selected == nullptr && !explicit_library) {
-                for (const auto& [id, package] : packages) {
-                    (void)id;
-                    if (package->name != name)
-                        continue;
-                    if (old_selected != nullptr) {
-                        old_ambiguous = true;
-                        break;
-                    }
-                    old_selected = package;
-                }
-            }
-            if (old_ambiguous != ambiguous
-                || (!ambiguous && old_selected != selected)) {
-                semantic::detail::lookup_shadow_mismatch(
-                    "compiled_design_linker.cpp:symbolic_use: package by "
-                    "name and library");
-            }
-        };
         const auto named = packages_by_name.find(name);
         if (named != packages_by_name.end()) {
             for (const auto* package : named->second) {
@@ -3529,13 +3365,11 @@ void append_systemverilog_package_uses(const CompiledDesign& design,
             // Without an explicit library the one package of the name.
             if (selected == nullptr && !explicit_library) {
                 if (named->second.size() != 1U) {
-                    shadow(true);
                     return;
                 }
                 selected = named->second.front();
             }
         }
-        shadow(false);
         if (selected != nullptr)
             append(scope, selected->scope, source);
     };
@@ -3583,6 +3417,8 @@ void append_systemverilog_package_uses(const CompiledDesign& design,
         name_use(statement.scope, statement.task, statement.source,
             statement.task_marker == support::ExpressionMarker::sv_task
                     || statement.task_marker
+                        == support::ExpressionMarker::sv_base_method
+                    || statement.task_marker
                         == support::ExpressionMarker::sv_static_task
                 ? std::string_view { statement.task_marker_argument }
                 : std::string_view { });
@@ -3623,15 +3459,11 @@ bool systemverilog_callable_form(const sv::DeclarationForm form)
 }
 
 // The declarations of a package a use can lead to and the library objects keep
-// by identity: callables, and the variables, nets and parameters a name
-// expression names (IEEE 1800-2023 26.3).
+// by identity (IEEE 1800-2023 26.3): the one table shared with
+// CompiledDesign::valid.
 bool systemverilog_package_member_form(const sv::DeclarationForm form)
 {
-    return systemverilog_callable_form(form)
-        || form == sv::DeclarationForm::variable
-        || form == sv::DeclarationForm::net
-        || form == sv::DeclarationForm::parameter
-        || form == sv::DeclarationForm::local_parameter;
+    return sv::package_member_kept_by_identity(form);
 }
 
 struct SystemVerilogPackageTarget {
@@ -3702,29 +3534,20 @@ external_systemverilog_package_target(const CompiledDesign& design,
         = design.semantics.scopes()[declaration.scope.value()].unit;
     if (!provider.valid() || provider == owner
         || provider.value() >= design.semantics.units().size()
-        || design.semantics.units()[provider.value()].kind
-            != UnitKind::systemverilog_package) {
+        || (design.semantics.units()[provider.value()].kind
+                != UnitKind::systemverilog_package
+            && design.semantics.units()[provider.value()].kind
+                != UnitKind::systemverilog_compilation_unit)) {
         return std::nullopt;
     }
     const auto* const package = provider.value() < hir_units.size()
         ? hir_units[provider.value()]
         : nullptr;
-    if (semantic::detail::verify_lookup_shadow()) {
-        // BD2 E2 shadow (verify only): the 2ca63ec8 find.
-        const auto old_package = std::ranges::find(
-            design.systemverilog_hir.units(), provider, &sv::Unit::id);
-        const auto* const old_result
-            = old_package == design.systemverilog_hir.units().end()
-            ? nullptr
-            : &*old_package;
-        if (old_result != package) {
-            semantic::detail::lookup_shadow_mismatch(
-                "compiled_design_linker.cpp:"
-                "external_systemverilog_package_target: HIR unit of the "
-                "provider");
-        }
-    }
-    if (package == nullptr || package->kind != sv::UnitKind::package) {
+    // A compilation-unit scope's declarations (IEEE 1800-2023 3.12.1)
+    // are kept through the library objects like a package's.
+    if (package == nullptr
+        || (package->kind != sv::UnitKind::package
+            && package->kind != sv::UnitKind::compilation_unit)) {
         return std::nullopt;
     }
     return SystemVerilogPackageTarget {
@@ -3734,6 +3557,299 @@ external_systemverilog_package_target(const CompiledDesign& design,
         systemverilog_package_declaration_identity(
             design, declaration, *package)
     };
+}
+
+// The HIR record holding a type slot, named for the sv-lookup record.
+struct SystemVerilogTypeSlotHolder {
+    std::string_view kind;
+    std::uint32_t id { };
+    std::string_view name;
+};
+
+// Gate BD2 K3: each type slot of a retained SystemVerilog HIR record whose
+// stored target another library object owns (a typedef of a package or of a
+// compilation-unit scope, IEEE 1800-2023 26.3, 3.12.1) is dropped by the
+// projection (its target is not retained). Each such slot is kept by an
+// anchor (CompiledSystemVerilogTypeTarget: the holder, the slot's position,
+// the typedef's source-backed identity) on a package reference to the
+// provider; the link restores the target from it
+// (restore_systemverilog_type_targets). Anchors the input design already
+// carries (targets a link did not restore) are kept while their holder is.
+// Each slot is recorded on the sv-lookup channel: kept by its anchor, or
+// dropped and why.
+std::vector<CompiledReference> project_systemverilog_type_targets(
+    const CompiledDesign& design, const Projection& projection,
+    const std::function<bool(const sv::ClassDeclaration&)>& select_class)
+{
+    std::vector<CompiledReference> result;
+    for (const auto& source : design.references()) {
+        if (!source.systemverilog_type_target) {
+            continue;
+        }
+        // A provider this projection keeps holds the typedef itself.
+        if (source.target && retained(*source.target, projection)) {
+            continue;
+        }
+        auto reference = source;
+        project(reference, projection);
+        const auto& anchor = *reference.systemverilog_type_target;
+        if (reference.owner.valid()
+            && (anchor.unit || anchor.declaration || anchor.type
+                || anchor.expression || anchor.statement || anchor.process
+                || anchor.instance || !anchor.class_identity.empty())) {
+            result.push_back(std::move(reference));
+        }
+    }
+    const auto& hir = design.systemverilog_hir;
+    const auto& model = design.semantics;
+    std::vector<const sv::Declaration*> declarations(
+        model.declarations().size());
+    for (const auto& declaration : hir.declarations()) {
+        if (declaration.id.valid()
+            && declaration.id.value() < declarations.size()) {
+            declarations[declaration.id.value()] = &declaration;
+        }
+    }
+    std::vector<const sv::Unit*> hir_units(model.units().size());
+    for (const auto& unit : hir.units()) {
+        if (unit.id.valid() && unit.id.value() < hir_units.size()
+            && hir_units[unit.id.value()] == nullptr) {
+            hir_units[unit.id.value()] = &unit;
+        }
+    }
+    const bool tracing
+        = support::trace_enabled(support::TraceChannel::sv_lookup);
+    // The typedef whose written data type names each type (a typedef that
+    // renames an anonymous structure, union or enumeration, 6.18), of the
+    // typedefs a package or compilation-unit scope declares; built on the
+    // first dropped type no typedef declares. Several: kNoTypedef.
+    constexpr auto kNoTypedef = std::numeric_limits<std::uint32_t>::max();
+    std::optional<std::unordered_map<std::uint32_t, std::uint32_t>>
+        renaming_typedefs;
+    const auto renaming_typedef = [&](const TypeId type)
+        -> std::optional<DeclarationId> {
+        if (!renaming_typedefs) {
+            renaming_typedefs.emplace();
+            for (const auto& declaration : hir.declarations()) {
+                if (declaration.form != sv::DeclarationForm::typedef_declaration
+                    || !declaration.type
+                    || !declaration.type->target.target.valid()
+                    || declaration.type->target.target
+                        == declaration.declared_type) {
+                    continue;
+                }
+                const auto [found, inserted] = renaming_typedefs->try_emplace(
+                    declaration.type->target.target.value(),
+                    declaration.id.value());
+                if (!inserted && found->second != declaration.id.value()) {
+                    found->second = kNoTypedef;
+                }
+            }
+        }
+        const auto found = renaming_typedefs->find(type.value());
+        if (found == renaming_typedefs->end() || found->second == kNoTypedef) {
+            return std::nullopt;
+        }
+        return DeclarationId::from_index(found->second);
+    };
+    // `set_holder` names the record in an anchor.
+    // `more` visits further records the holder carries after its own.
+    const auto holder = [&](const auto& record, const ScopeId scope,
+                            const SystemVerilogTypeSlotHolder& named,
+                            const auto& set_holder, const auto&... more) {
+        const auto owner
+            = scope.valid() && scope.value() < model.scopes().size()
+            ? model.scopes()[scope.value()].unit
+            : UnitId { };
+        SourceSpanId source;
+        if constexpr (requires { record.source; }) {
+            source = record.source;
+        }
+        std::uint32_t ordinal { };
+        auto visit = [&](const auto& slot) {
+            const auto position = ordinal++;
+            const std::optional<TypeId> target = slot;
+            if (!target || !target->valid()
+                || retained(*target, projection)) {
+                return;
+            }
+            const auto* const definition = hir.find_type(*target);
+            // The typedef declaring the type, else the one renaming it.
+            // The provider may be the holder's own unit: a typedef of a
+            // class (8.23) of that package or compilation unit, which
+            // another object carries (a class is selected per object).
+            const auto typedef_target
+                = [&](const DeclarationId typedef_declaration) {
+                      return external_systemverilog_package_target(design,
+                          typedef_declaration, UnitId { }, declarations,
+                          hir_units);
+                  };
+            bool written_type { };
+            auto package = definition != nullptr
+                    && definition->declaration.valid()
+                    && definition->declaration.value() < declarations.size()
+                    && declarations[definition->declaration.value()]
+                        != nullptr
+                    && declarations[definition->declaration.value()]
+                            ->declared_type
+                        == target
+                ? typedef_target(definition->declaration)
+                : std::nullopt;
+            if (!package && definition != nullptr) {
+                if (const auto renaming = renaming_typedef(*target)) {
+                    package = typedef_target(*renaming);
+                    written_type = package.has_value();
+                }
+            }
+            const char* dropped { };
+            if (definition == nullptr) {
+                dropped = "no type definition";
+            } else if (!package) {
+                dropped = "no typedef of a package or compilation unit "
+                          "declares or renames it";
+            } else if (!package->declaration) {
+                dropped = "its typedef has no source identity";
+            }
+            if (tracing) {
+                support::TraceLocation location;
+                if (source.valid()
+                    && source.value() < model.source_spans().size()) {
+                    const auto& span = model.source_spans()[source.value()];
+                    if (span.file.valid()
+                        && span.file.value() < model.source_files().size()) {
+                        location = { model.source_files()[span.file.value()]
+                                         .physical_name,
+                            span.begin.line, span.begin.column };
+                    }
+                }
+                support::trace(support::TraceChannel::sv_lookup, location,
+                    "linker projection: type slot " + std::to_string(position)
+                        + " of " + std::string { named.kind } + " "
+                        + std::to_string(named.id) + " '"
+                        + std::string { named.name } + "' names type "
+                        + std::to_string(target->value()) + " '"
+                        + (definition != nullptr ? definition->name
+                                                 : std::string { })
+                        + "' of another object: "
+                        + (dropped != nullptr
+                                ? "dropped (" + std::string { dropped } + ")"
+                                : "kept by anchor " + package->library + "::"
+                                    + package->package + "::"
+                                    + package->declaration->name
+                                    + (written_type ? " (its written type)"
+                                                    : "")));
+            }
+            if (dropped != nullptr) {
+                return;
+            }
+            CompiledSystemVerilogTypeTarget anchor;
+            set_holder(anchor);
+            anchor.slot = position;
+            anchor.typedef_declaration = *package->declaration;
+            anchor.written_type = written_type;
+            CompiledReference reference { CompiledReferenceKind::package,
+                owner, package->library, package->package, { }, source,
+                package->unit };
+            reference.systemverilog_type_target = std::move(anchor);
+            project(reference, projection);
+            if (reference.owner.valid()) {
+                result.push_back(std::move(reference));
+            }
+        };
+        visit_type_slots(record, visit);
+        (more(visit), ...);
+    };
+    // A compilation unit's DPI declarations are design-level records (IEEE
+    // 1800-2023 35.5.4, 3.12.1); the unit owning their scope holds their
+    // type slots after its own, so a formal or result type of another
+    // object's package is kept by an anchor. Indexed once, table order.
+    std::unordered_map<std::uint32_t, std::vector<const sv::DpiDeclaration*>>
+        dpi_by_scope;
+    for (const auto& declaration : hir.dpi_declarations()) {
+        if (declaration.owner_scope.valid()) {
+            dpi_by_scope[declaration.owner_scope.value()].push_back(
+                &declaration);
+        }
+    }
+    for (const auto& unit : hir.units()) {
+        if (retained(unit.id, projection)) {
+            holder(unit, unit.scope, { "unit", unit.id.value(), unit.name },
+                [&](auto& anchor) { anchor.unit = unit.id; },
+                [&](auto& visit) {
+                    if (const auto found = dpi_by_scope.find(unit.scope.value());
+                        found != dpi_by_scope.end()) {
+                        for (const auto* const declaration : found->second) {
+                            visit_type_slots(*declaration, visit);
+                        }
+                    }
+                });
+        }
+    }
+    for (const auto& declaration : hir.declarations()) {
+        if (retained(declaration.id, projection)) {
+            holder(declaration, declaration.scope,
+                { "declaration", declaration.id.value(), declaration.name },
+                [&](auto& anchor) {
+                    anchor.declaration = declaration.id;
+                });
+        }
+    }
+    for (const auto& type : hir.types()) {
+        if (retained(type.id, projection)
+            && type.id.value() < model.types().size()) {
+            holder(type, model.types()[type.id.value()].scope,
+                { "type", type.id.value(), type.name },
+                [&](auto& anchor) { anchor.type = type.id; });
+        }
+    }
+    for (const auto& expression : hir.expressions()) {
+        if (retained(expression.id, projection)) {
+            holder(expression, expression.scope,
+                { "expression", expression.id.value(), expression.text },
+                [&](auto& anchor) {
+                    anchor.expression = expression.id;
+                });
+        }
+    }
+    for (const auto& statement : hir.statements()) {
+        if (retained(statement.id, projection)) {
+            holder(statement, statement.scope,
+                { "statement", statement.id.value(), statement.label },
+                [&](auto& anchor) {
+                    anchor.statement = statement.id;
+                });
+        }
+    }
+    for (const auto& process : hir.processes()) {
+        if (retained(process.id, projection)) {
+            holder(process, process.scope,
+                { "process", process.id.value(), process.name },
+                [&](auto& anchor) {
+                    anchor.process = process.id;
+                });
+        }
+    }
+    for (const auto& declaration : hir.classes()) {
+        if (retained(declaration.scope, projection)
+            && select_class(declaration)) {
+            holder(declaration, declaration.scope,
+                { "class", declaration.scope.value(), declaration.name },
+                [&](auto& anchor) {
+                    anchor.class_identity
+                        = sv::class_declaration_identity(declaration);
+                });
+        }
+    }
+    for (const auto& instance : hir.instances()) {
+        if (retained(instance.id, projection)) {
+            holder(instance, instance.scope,
+                { "instance", instance.id.value(), instance.name },
+                [&](auto& anchor) {
+                    anchor.instance = instance.id;
+                });
+        }
+    }
+    return result;
 }
 
 void mark_projected_package_member_use(
@@ -3950,7 +4066,9 @@ systemverilog_package_declaration_index(const CompiledDesign& design)
             = design.semantics.scopes()[declaration.scope.value()].unit;
         if (!package_id.valid() || package_id.value() >= units.size()
             || units[package_id.value()] == nullptr
-            || units[package_id.value()]->kind != sv::UnitKind::package) {
+            || (units[package_id.value()]->kind != sv::UnitKind::package
+                && units[package_id.value()]->kind
+                    != sv::UnitKind::compilation_unit)) {
             continue;
         }
         if (auto identity = systemverilog_package_declaration_identity(
@@ -4073,21 +4191,6 @@ void restore_systemverilog_package_member_uses(CompiledDesign& design)
             const bool in_table = statement != nullptr && !statements.empty()
                 && statement >= statements.data()
                 && statement < statements.data() + statements.size();
-            if (semantic::detail::verify_lookup_shadow()) {
-                // BD2 E2 shadow (verify only): the 2ca63ec8 find.
-                const auto old_statement = std::ranges::find(statements,
-                    StatementId::from_index(callsite.second),
-                    &sv::Statement::id);
-                const auto* const old_result = old_statement == statements.end()
-                    ? nullptr
-                    : &*old_statement;
-                if (old_result != (in_table ? statement : nullptr)) {
-                    semantic::detail::lookup_shadow_mismatch(
-                        "compiled_design_linker.cpp:"
-                        "restore_systemverilog_package_member_uses: statement "
-                        "by id");
-                }
-            }
             if (!in_table) {
                 continue;
             }
@@ -4104,22 +4207,6 @@ void restore_systemverilog_package_member_uses(CompiledDesign& design)
             const bool in_table = expression != nullptr && !expressions.empty()
                 && expression >= expressions.data()
                 && expression < expressions.data() + expressions.size();
-            if (semantic::detail::verify_lookup_shadow()) {
-                // BD2 E2 shadow (verify only): the 2ca63ec8 find.
-                const auto old_expression = std::ranges::find(expressions,
-                    ExpressionId::from_index(callsite.second),
-                    &sv::Expression::id);
-                const auto* const old_result
-                    = old_expression == expressions.end()
-                    ? nullptr
-                    : &*old_expression;
-                if (old_result != (in_table ? expression : nullptr)) {
-                    semantic::detail::lookup_shadow_mismatch(
-                        "compiled_design_linker.cpp:"
-                        "restore_systemverilog_package_member_uses: "
-                        "expression by id");
-                }
-            }
             if (!in_table) {
                 continue;
             }
@@ -4131,6 +4218,241 @@ void restore_systemverilog_package_member_uses(CompiledDesign& design)
                 restore_name(*record.referenced_name, use, callsite);
             }
         }
+    }
+}
+
+// Gate BD2 K3: sets each type slot a projection dropped (its target a
+// typedef another library object owns, IEEE 1800-2023 26.3, 3.12.1) to the
+// type that typedef declares in the linked design, from its anchor
+// (CompiledSystemVerilogTypeTarget, project_systemverilog_type_targets):
+// the holder by its id (or a class by its declaration identity), the slot by
+// its position, the typedef by its source-backed identity. Nothing is looked
+// up by spelling. A slot already set, an anchor whose typedef this design
+// lacks, and two anchors of one slot that disagree are left as they are, and
+// recorded on the sv-lookup channel.
+void restore_systemverilog_type_targets(CompiledDesign& design)
+{
+    std::vector<const CompiledSystemVerilogTypeTarget*> anchors;
+    for (const auto& reference : design.references()) {
+        if (reference.systemverilog_type_target) {
+            anchors.push_back(&*reference.systemverilog_type_target);
+        }
+    }
+    if (anchors.empty()) {
+        return;
+    }
+    const bool tracing
+        = support::trace_enabled(support::TraceChannel::sv_lookup);
+    const auto note = [&](const CompiledSystemVerilogTypeTarget& anchor,
+                          const std::string_view outcome) {
+        if (tracing) {
+            support::trace(support::TraceChannel::sv_lookup,
+                "linker link: type slot " + std::to_string(anchor.slot)
+                    + " anchored to " + anchor.typedef_declaration.library
+                    + "::" + anchor.typedef_declaration.package + "::"
+                    + anchor.typedef_declaration.name + ": "
+                    + std::string { outcome });
+        }
+    };
+    enum class Table : std::uint8_t {
+        unit,
+        declaration,
+        type,
+        expression,
+        statement,
+        process,
+        instance,
+        class_declaration,
+    };
+    const auto& hir = design.systemverilog_hir;
+    const auto position_in = [](const auto* const record, const auto& table)
+        -> std::optional<std::size_t> {
+        if (record == nullptr || table.empty() || record < table.data()
+            || record >= table.data() + table.size()) {
+            return std::nullopt;
+        }
+        return static_cast<std::size_t>(record - table.data());
+    };
+    const auto holder_of = [&](const CompiledSystemVerilogTypeTarget& anchor)
+        -> std::optional<std::pair<Table, std::size_t>> {
+        const auto at = [](const Table table,
+                            const std::optional<std::size_t> position)
+            -> std::optional<std::pair<Table, std::size_t>> {
+            if (!position) {
+                return std::nullopt;
+            }
+            return std::pair { table, *position };
+        };
+        if (anchor.unit) {
+            return at(Table::unit,
+                position_in(hir.find_unit(*anchor.unit), hir.units()));
+        }
+        if (anchor.declaration) {
+            return at(Table::declaration,
+                position_in(hir.find_declaration(*anchor.declaration),
+                    hir.declarations()));
+        }
+        if (anchor.type) {
+            return at(Table::type,
+                position_in(hir.find_type(*anchor.type), hir.types()));
+        }
+        if (anchor.expression) {
+            return at(Table::expression,
+                position_in(hir.find_expression(*anchor.expression),
+                    hir.expressions()));
+        }
+        if (anchor.statement) {
+            return at(Table::statement,
+                position_in(hir.find_statement(*anchor.statement),
+                    hir.statements()));
+        }
+        if (anchor.process) {
+            return at(Table::process,
+                position_in(hir.find_process(*anchor.process),
+                    hir.processes()));
+        }
+        if (anchor.instance) {
+            return at(Table::instance,
+                position_in(hir.find_instance(*anchor.instance),
+                    hir.instances()));
+        }
+        if (!anchor.class_identity.empty()) {
+            const auto positions
+                = design.systemverilog_classes_with_declaration_identity(
+                    anchor.class_identity);
+            if (positions.size() == 1U) {
+                return std::pair { Table::class_declaration,
+                    static_cast<std::size_t>(positions.front()) };
+            }
+        }
+        return std::nullopt;
+    };
+    const auto declaration_index
+        = systemverilog_package_declaration_index(design);
+    // The targets by holder and slot; an empty target: anchors disagree.
+    std::map<std::pair<Table, std::size_t>,
+        std::map<std::uint32_t, std::optional<TypeId>>>
+        writes;
+    for (const auto* const anchor : anchors) {
+        const auto holder = holder_of(*anchor);
+        if (!holder) {
+            note(*anchor, "not restored (no holder record)");
+            continue;
+        }
+        const auto typedefs
+            = declaration_index.find(anchor->typedef_declaration);
+        if (typedefs == declaration_index.end()
+            || typedefs->second.size() != 1U) {
+            // A link without the provider (the typedef is linked later).
+            note(*anchor, typedefs == declaration_index.end()
+                    ? "not restored (no typedef of its identity in this link)"
+                    : "not restored (" + std::to_string(typedefs->second.size())
+                        + " typedefs of its identity)");
+            continue;
+        }
+        const auto* const record
+            = hir.find_declaration(typedefs->second.front());
+        // A typedef, or a nettype (which declares a type name a net is
+        // declared with, IEEE 1800-2023 6.6.7), declares the type.
+        const auto type = record == nullptr
+                || (record->form != sv::DeclarationForm::typedef_declaration
+                    && record->form
+                        != sv::DeclarationForm::nettype_declaration)
+            ? std::optional<TypeId> { }
+            : anchor->written_type
+            ? (record->type && record->type->target.target.valid()
+                      ? std::optional { record->type->target.target }
+                      : std::nullopt)
+            : record->declared_type;
+        if (!type || !type->valid()) {
+            note(*anchor, "not restored (its typedef names no type)");
+            continue;
+        }
+        const auto [found, inserted]
+            = writes[*holder].try_emplace(anchor->slot, *type);
+        if (!inserted && found->second != type) {
+            found->second.reset();
+            note(*anchor, "not restored (anchors of the slot disagree)");
+        }
+    }
+    bool restored { };
+    const auto restore = [&](auto& record, const auto& slots,
+                             const auto&... more) {
+        std::uint32_t ordinal { };
+        auto visit = [&](auto& slot) {
+            const auto position = ordinal++;
+            const auto found = slots.find(position);
+            if (found == slots.end() || !found->second) {
+                return;
+            }
+            const std::optional<TypeId> current = slot;
+            if (current && current->valid()) {
+                return;
+            }
+            slot = *found->second;
+            restored = true;
+            if (tracing) {
+                support::trace(support::TraceChannel::sv_lookup,
+                    "linker link: type slot " + std::to_string(position)
+                        + " restored from its anchor to type "
+                        + std::to_string(found->second->value()));
+            }
+        };
+        visit_type_slots(record, visit);
+        (more(visit), ...);
+    };
+    auto& mutable_hir = design.systemverilog_hir;
+    // The design-level DPI declarations by owner scope, in table order: a
+    // compilation unit holds their type slots after its own (as projected).
+    std::unordered_map<std::uint32_t, std::vector<sv::DpiDeclaration*>>
+        dpi_by_scope;
+    for (auto& declaration : mutable_hir.mutable_dpi_declarations()) {
+        if (declaration.owner_scope.valid()) {
+            dpi_by_scope[declaration.owner_scope.value()].push_back(
+                &declaration);
+        }
+    }
+    for (const auto& [holder, slots] : writes) {
+        const auto [table, position] = holder;
+        switch (table) {
+        case Table::unit: {
+            auto& unit = mutable_hir.mutable_units()[position];
+            restore(unit, slots, [&](auto& visit) {
+                if (const auto found = dpi_by_scope.find(unit.scope.value());
+                    found != dpi_by_scope.end()) {
+                    for (auto* const declaration : found->second) {
+                        visit_type_slots(*declaration, visit);
+                    }
+                }
+            });
+            break;
+        }
+        case Table::declaration:
+            restore(mutable_hir.mutable_declarations()[position], slots);
+            break;
+        case Table::type:
+            restore(mutable_hir.mutable_types()[position], slots);
+            break;
+        case Table::expression:
+            restore(mutable_hir.mutable_expressions()[position], slots);
+            break;
+        case Table::statement:
+            restore(mutable_hir.mutable_statements()[position], slots);
+            break;
+        case Table::process:
+            restore(mutable_hir.mutable_processes()[position], slots);
+            break;
+        case Table::instance:
+            restore(mutable_hir.mutable_instances()[position], slots);
+            break;
+        case Table::class_declaration:
+            restore(mutable_hir.mutable_classes()[position], slots);
+            break;
+        }
+    }
+    if (restored) {
+        // Declaration type targets key the lookup indexes.
+        design.refresh_lookup_indexes();
     }
 }
 
@@ -4202,7 +4524,8 @@ void refresh_compiled_design_metadata(CompiledDesign& design)
     auto& references = design.mutable_references();
     std::vector<CompiledReference> package_member_uses;
     for (const auto& reference : references) {
-        if (reference.systemverilog_package_member) {
+        if (reference.systemverilog_package_member
+            || reference.systemverilog_type_target) {
             package_member_uses.push_back(reference);
         }
     }
@@ -4412,7 +4735,7 @@ void refresh_compiled_design_metadata(CompiledDesign& design)
             continue;
         }
         add_vhdl_type_mark_package_reference(references, *owner_view->vhdl,
-            declaration.subtype->type_mark);
+            *declaration.subtype);
     }
     for (const auto& instance : design.systemverilog_hir.instances()) {
         const auto* owner = instance_owner(instance.scope);
@@ -4453,7 +4776,8 @@ void refresh_compiled_design_metadata(CompiledDesign& design)
         return std::tie(
             reference.owner, reference.kind, reference.library,
             reference.name, reference.secondary_name, reference.source,
-            reference.systemverilog_package_member);
+            reference.systemverilog_package_member,
+            reference.systemverilog_type_target);
     });
     design.refresh_lookup_indexes();
     const ClassReferenceIndex classes { design };
@@ -4556,14 +4880,6 @@ CompiledLinkResult extract_compiled_units(
     }();
     return project_compiled_design(design,
         [&](const Unit& unit) {
-            if (semantic::detail::verify_lookup_shadow()
-                && selected_units.contains(unit.id.value())
-                    != (std::ranges::find(units, unit.id) != units.end())) {
-                // BD2 E2 shadow (verify only): the 2ca63ec8 find.
-                semantic::detail::lookup_shadow_mismatch(
-                    "compiled_design_linker.cpp:extract_compiled_units: "
-                    "selected unit id");
-            }
             return selected_units.contains(unit.id.value())
                 || select_supporting_library(unit.library);
         }, select_supporting_library,
@@ -4616,16 +4932,6 @@ CompiledLinkResult extract_compiled_objects_impl(
         }
         const bool selected = selected_class_identities.contains(
             sv::class_declaration_identity(declaration));
-        if (semantic::detail::verify_lookup_shadow()
-            && selected
-                != (std::ranges::find(class_identities,
-                        sv::class_declaration_identity(declaration))
-                    != class_identities.end())) {
-            // BD2 E2 shadow (verify only): the 2ca63ec8 find.
-            semantic::detail::lookup_shadow_mismatch(
-                "compiled_design_linker.cpp:extract_compiled_objects_impl: "
-                "selected class identity");
-        }
         return selected;
     };
     std::vector<bool> excluded_scopes(scopes.size());
@@ -4662,19 +4968,6 @@ CompiledLinkResult extract_compiled_objects_impl(
         const bool selected = selected_udp_names.contains(
             { normalized_library(declaration.library),
                 std::string_view { declaration.name } });
-        if (semantic::detail::verify_lookup_shadow()
-            && selected
-                != std::ranges::any_of(udp_identities,
-                    [&](const CompiledUdpIdentity& candidate) {
-                        return normalized_library(declaration.library)
-                                == normalized_library(candidate.library)
-                            && declaration.name == candidate.name;
-                    })) {
-            // BD2 E2 shadow (verify only): the 2ca63ec8 any_of.
-            semantic::detail::lookup_shadow_mismatch(
-                "compiled_design_linker.cpp:extract_compiled_objects_impl: "
-                "selected UDP identity");
-        }
         return supporting_library(declaration.library) || selected;
     };
     // The UDP-holder units a unit may stand for: the (primitive name,
@@ -4704,23 +4997,6 @@ CompiledLinkResult extract_compiled_objects_impl(
                     { std::string_view { unit.udp_primitive },
                         unit.source.value(),
                         normalized_library(unit.library) });
-                if (semantic::detail::verify_lookup_shadow()) {
-                    // BD2 E2 shadow (verify only): the 2ca63ec8 any_of.
-                    const bool old_selected = std::ranges::any_of(
-                        design.systemverilog_hir.udps(),
-                        [&](const sv::UdpDeclaration& declaration) {
-                            return unit.udp_primitive == declaration.name
-                                && unit.source == declaration.source
-                                && normalized_library(unit.library)
-                                    == normalized_library(declaration.library)
-                                && select_udp(declaration);
-                        });
-                    if (old_selected != selected) {
-                        semantic::detail::lookup_shadow_mismatch(
-                            "compiled_design_linker.cpp:"
-                            "extract_compiled_objects_impl: UDP holder unit");
-                    }
-                }
                 return selected;
             }
             // A unit of a precompiled standard library is a mapped
@@ -4735,17 +5011,6 @@ CompiledLinkResult extract_compiled_objects_impl(
                     && found->standard_package_form
                         == support::VhdlStandardPackageForm::artifact;
             };
-            if (semantic::detail::verify_lookup_shadow()
-                && (selected_units.contains(unit.id.value())
-                        != (std::ranges::find(units, unit.id) != units.end())
-                    || class_owner_ids.contains(unit.id.value())
-                        != (std::ranges::find(class_owners, unit.id)
-                            != class_owners.end()))) {
-                // BD2 E2 shadow (verify only): the 2ca63ec8 finds.
-                semantic::detail::lookup_shadow_mismatch(
-                    "compiled_design_linker.cpp:extract_compiled_objects_impl: "
-                    "selected unit / class owner id");
-            }
             return selected_units.contains(unit.id.value())
                 || class_owner_ids.contains(unit.id.value())
                 || (supporting_library(unit.library)
@@ -4776,24 +5041,6 @@ CompiledLinkResult extract_compiled_objects_impl(
         const bool held = udp_holders.contains(
             { std::string { normalized_library(library) }, declaration.name,
                 declaration.source.value() });
-        if (semantic::detail::verify_lookup_shadow()) {
-            // BD2 E2 shadow (verify only): the 2ca63ec8 any_of.
-            const bool old_held = std::ranges::any_of(
-                output.systemverilog_hir.units(), [&](const sv::Unit& unit) {
-                    return unit.kind == sv::UnitKind::compilation_unit
-                        && normalized_library(unit.library)
-                            == normalized_library(library)
-                        && output.semantics.units()[unit.id.value()].udp_holder
-                        && output.semantics.units()[unit.id.value()]
-                                .udp_primitive == declaration.name
-                        && unit.source == declaration.source;
-                });
-            if (old_held != held) {
-                semantic::detail::lookup_shadow_mismatch(
-                    "compiled_design_linker.cpp:extract_compiled_objects_impl: "
-                    "UDP holder compilation unit of the output");
-            }
-        }
         if (held) {
             continue;
         }
@@ -4920,6 +5167,7 @@ static CompiledLinkResult finalize_linked_design(CompiledDesign output)
 {
     refresh_compiled_design_metadata(output);
     restore_systemverilog_package_member_uses(output);
+    restore_systemverilog_type_targets(output);
     if (const auto error = vhdl_architecture_primary_profile_error(output);
         !error.empty()) {
         return { std::nullopt, error, "FSIM-FE-VHORDER-011" };
@@ -4928,7 +5176,6 @@ static CompiledLinkResult finalize_linked_design(CompiledDesign output)
         !error.empty()) {
         return { std::nullopt, std::move(error), "FSIM-SEM-0003" };
     }
-    resolve_linked_systemverilog_types(output);
     resolve_linked_vhdl_architecture_names(output);
     resolve_linked_vhdl_type_marks(output);
     if (!normalize_compiled_design(output)) {
@@ -4983,34 +5230,34 @@ CompiledLinkResult link_compiled_designs(
     }
     {
         // One key per input (decorate, sort, undecorate), not two per
-        // comparison.
-        std::vector<CompiledInputOrderKey> keys;
-        keys.reserve(inputs.size());
-        for (const auto& input : inputs) {
-            keys.push_back(compiled_input_order_key(input));
-        }
-        std::vector<std::size_t> order(inputs.size());
-        std::iota(order.begin(), order.end(), std::size_t { });
-        std::stable_sort(order.begin(), order.end(),
-            [&](const std::size_t left, const std::size_t right) {
-                return keys[left] < keys[right];
+        // comparison; verify mode checks the order against the key rebuilt
+        // per comparison.
+        const auto order = semantic::checked_find(
+            "compiled_design_linker.cpp:link_compiled_designs: input order",
+            [&] {
+                std::vector<CompiledInputOrderKey> keys;
+                keys.reserve(inputs.size());
+                for (const auto& input : inputs) {
+                    keys.push_back(compiled_input_order_key(input));
+                }
+                std::vector<std::size_t> indexed(inputs.size());
+                std::iota(indexed.begin(), indexed.end(), std::size_t { });
+                std::stable_sort(indexed.begin(), indexed.end(),
+                    [&](const std::size_t left, const std::size_t right) {
+                        return keys[left] < keys[right];
+                    });
+                return indexed;
+            },
+            [&] {
+                std::vector<std::size_t> scanned(inputs.size());
+                std::iota(scanned.begin(), scanned.end(), std::size_t { });
+                std::stable_sort(scanned.begin(), scanned.end(),
+                    [&](const std::size_t left, const std::size_t right) {
+                        return compiled_input_order_key(inputs[left])
+                            < compiled_input_order_key(inputs[right]);
+                    });
+                return scanned;
             });
-        if (semantic::detail::verify_lookup_shadow()) {
-            // BD2 E2 shadow (verify only): the 2ca63ec8 stable_sort (the
-            // key rebuilt per comparison), as an index order.
-            std::vector<std::size_t> old_order(inputs.size());
-            std::iota(old_order.begin(), old_order.end(), std::size_t { });
-            std::stable_sort(old_order.begin(), old_order.end(),
-                [&](const std::size_t left, const std::size_t right) {
-                    return compiled_input_order_key(inputs[left])
-                        < compiled_input_order_key(inputs[right]);
-                });
-            if (old_order != order) {
-                semantic::detail::lookup_shadow_mismatch(
-                    "compiled_design_linker.cpp:link_compiled_designs: input "
-                    "order");
-            }
-        }
         std::vector<CompiledDesign> sorted;
         sorted.reserve(inputs.size());
         for (const auto index : order) {
@@ -5041,15 +5288,6 @@ CompiledLinkResult link_compiled_designs(
             }
             auto projected = project_compiled_design(input,
                 [&](const Unit& unit) {
-                    if (semantic::detail::verify_lookup_shadow()
-                        && copy_ids.contains(unit.id.value())
-                            != (std::ranges::find(copies, unit.id)
-                                != copies.end())) {
-                        // BD2 E2 shadow (verify only): the 2ca63ec8 find.
-                        semantic::detail::lookup_shadow_mismatch(
-                            "compiled_design_linker.cpp:link_compiled_designs: "
-                            "identical unit copy id");
-                    }
                     return !copy_ids.contains(unit.id.value());
                 },
                 [](const std::string_view) { return true; },
@@ -5075,7 +5313,8 @@ CompiledLinkResult link_compiled_designs(
         relocate_hir(input.vhdl_hir, relocation);
         std::vector<CompiledReference> references;
         for (auto reference : input.references()) {
-            if (!reference.systemverilog_package_member) {
+            if (!reference.systemverilog_package_member
+                && !reference.systemverilog_type_target) {
                 continue;
             }
             relocate(reference, relocation);

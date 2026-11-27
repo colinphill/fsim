@@ -12,7 +12,7 @@ module sv_net_data_types;
   assign bit0 = source[1];
 
   initial begin
-    int failures = 0;
+    static int failures = 0;
     #1;
     if (copy !== 8'h5a) failures++;
     if (negative != -5 || $bits(negative) != 32) failures++;

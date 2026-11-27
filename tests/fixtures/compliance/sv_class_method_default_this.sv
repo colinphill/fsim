@@ -32,10 +32,10 @@ module top;
   int failures;
 
   initial begin
-    C a = new(7);
-    C b = new(9);
-    D d = new(4);
-    C as_c = d;
+    static C a = new(7);
+    static C b = new(9);
+    static D d = new(4);
+    static C as_c = d;
     a.trigger();
     b.trigger();
     if (a.last != 7 || b.last != 9) failures++;

@@ -24,7 +24,7 @@ function shortreal narrow(real x);
 endfunction
 
 function int rounded(real x);
-  real twice = x * 2.0;
+  automatic real twice = x * 2.0;
   return int'(twice);
 endfunction
 

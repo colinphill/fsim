@@ -5,6 +5,7 @@
 
 #include "fsim/semantic/compiled_design_resolver.hpp"
 #include "fsim/semantic/systemverilog_type_descriptor.hpp"
+#include "fsim/support/trace.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -220,7 +221,7 @@ HierarchyBuilder::compiled_systemverilog_scoped_parameter(
     const std::span<const std::string> scope_names,
     const std::string_view name) const
 {
-    const auto indexed_result = [&]() -> std::optional<semantic::DeclarationId> {
+    const auto indexed = [&]() -> std::optional<semantic::DeclarationId> {
         std::optional<semantic::DeclarationId> found;
         // BD2 E1 R2: the declarations of this exact name, in table order.
         for (const auto declaration_id :
@@ -266,54 +267,48 @@ HierarchyBuilder::compiled_systemverilog_scoped_parameter(
             }
         }
         return found;
-    }();
-    if (semantic::detail::verify_lookup_shadow()) {
-        // BD2 E2 shadow (verify only): the 2ca63ec8 walk over every
-        // declaration of the design.
-        const auto old_result = [&]() -> std::optional<semantic::DeclarationId> {
-            std::optional<semantic::DeclarationId> found;
-            for (const auto& declaration :
-                compiled_->systemverilog_hir.declarations()) {
-                if (declaration.form != semantic::sv::DeclarationForm::parameter
-                    || declaration.name != name
-                    || declaration.scope == child.systemverilog->scope) {
-                    continue;
-                }
-                std::vector<std::string_view> names;
-                bool inside { };
-                std::optional<semantic::ScopeId> current { declaration.scope };
-                while (current) {
-                    if (*current == child.systemverilog->scope) {
-                        inside = true;
-                        break;
-                    }
-                    const auto* scope = compiled_->find_scope(*current);
-                    if (scope == nullptr) {
-                        break;
-                    }
-                    if (!scope->name.empty()
-                        && scope->role == semantic::ScopeRole::named) {
-                        names.push_back(scope->name);
-                    }
-                    current = scope->parent;
-                }
-                if (inside && std::ranges::equal(names | std::views::reverse,
-                                  scope_names)) {
-                    if (found) {
-                        return std::nullopt;
-                    }
-                    found = declaration.id;
-                }
+    };
+    const auto scanned = [&]() -> std::optional<semantic::DeclarationId> {
+        std::optional<semantic::DeclarationId> found;
+        for (const auto& declaration :
+            compiled_->systemverilog_hir.declarations()) {
+            if (declaration.form != semantic::sv::DeclarationForm::parameter
+                || declaration.name != name
+                || declaration.scope == child.systemverilog->scope) {
+                continue;
             }
-            return found;
-        }();
-        if (old_result != indexed_result) {
-            semantic::detail::lookup_shadow_mismatch(
-                "hierarchy_sv_parameters.cpp:compiled_systemverilog_scoped_"
-                "parameter: parameter by name");
+            std::vector<std::string_view> names;
+            bool inside { };
+            std::optional<semantic::ScopeId> current { declaration.scope };
+            while (current) {
+                if (*current == child.systemverilog->scope) {
+                    inside = true;
+                    break;
+                }
+                const auto* scope = compiled_->find_scope(*current);
+                if (scope == nullptr) {
+                    break;
+                }
+                if (!scope->name.empty()
+                    && scope->role == semantic::ScopeRole::named) {
+                    names.push_back(scope->name);
+                }
+                current = scope->parent;
+            }
+            if (inside && std::ranges::equal(names | std::views::reverse,
+                              scope_names)) {
+                if (found) {
+                    return std::nullopt;
+                }
+                found = declaration.id;
+            }
         }
-    }
-    return indexed_result;
+        return found;
+    };
+    return semantic::checked_find(
+        "hierarchy_sv_parameters.cpp:compiled_systemverilog_scoped_parameter: "
+        "parameter by name",
+        indexed, scanned);
 }
 
 HierarchyBuilder::CompiledSystemVerilogParameterResult
@@ -721,11 +716,11 @@ HierarchyBuilder::resolve_compiled_systemverilog_parameters(
                         constant_error);
                 }
                 if (!constant
-                    && std::getenv("FSIM_SV_PARAM_TRACE") != nullptr) {
-                    std::fprintf(stderr, "FSIM_SV_PARAM %s.%s: %s\n",
-                        record.name.c_str(),
-                        formal->systemverilog->name.c_str(),
-                        constant_error.c_str());
+                    && support::trace_enabled(
+                        support::TraceChannel::elab_parameters)) {
+                    support::trace(support::TraceChannel::elab_parameters,
+                        record.name + "." + formal->systemverilog->name
+                            + ": " + constant_error);
                 }
                 if (constant) {
                     identity_value = constant->canonical();
@@ -740,13 +735,14 @@ HierarchyBuilder::resolve_compiled_systemverilog_parameters(
                 }
             }
         }
-        if (std::getenv("FSIM_SV_PARAM_TRACE") != nullptr) {
+        if (support::trace_enabled(support::TraceChannel::elab_parameters)) {
             const auto traced = compiled_->find_declaration(binding.formal);
-            std::fprintf(stderr, "FSIM_SV_PARAM %s.%s = %s (binding %s)\n",
-                record.name.c_str(),
-                traced && traced->systemverilog != nullptr
-                    ? traced->systemverilog->name.c_str() : "?",
-                identity_value.c_str(), binding.identity.c_str());
+            support::trace(support::TraceChannel::elab_parameters,
+                record.name + "."
+                    + (traced && traced->systemverilog != nullptr
+                            ? traced->systemverilog->name : std::string { "?" })
+                    + " = " + identity_value + " (binding " + binding.identity
+                    + ")");
         }
         result.actuals.push_back({
             binding.formal,

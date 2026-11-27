@@ -85,7 +85,7 @@ module top;
   endfunction
 
   initial begin
-    Holder h = new;
+    static Holder h = new;
     fork begin @(h.pe[1]); $display("#c class pe1 at %0d", $time); end join_none
     #1 h.fire(1);
     #1;

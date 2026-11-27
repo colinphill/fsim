@@ -4,6 +4,7 @@
 #include "fsim/frontend/coverage_limits.hpp"
 #include "fsim/frontend/coverage_options.hpp"
 #include "fsim/support/stack_growth.hpp"
+#include "fsim/support/trace.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -868,11 +869,10 @@ namespace {
         syntax.runtime_identity = instance.runtime_identity;
         if (!initialize_systemverilog_cross_inventory(
                 instance, *entry.declaration, diagnostics)) {
-            if (std::getenv("FSIM_SV_COVERAGE_TRACE") != nullptr) {
-                std::fprintf(stderr,
-                    "[fsim-sv-coverage] instance %s rejected by its cross "
-                    "inventory\n",
-                    instance.name.c_str());
+            if (fsim::support::trace_enabled(fsim::support::TraceChannel::sv_coverage)) {
+                fsim::support::trace(fsim::support::TraceChannel::sv_coverage,
+                    "instance " + instance.name
+                        + " rejected by its cross inventory");
             }
             return;
         }
@@ -1951,14 +1951,15 @@ namespace {
         for (auto& statement : statements) {
             if (statement.kind == StatementKind::Assignment
                 && is_new_expression(statement.value)
-                && std::getenv("FSIM_SV_COVERAGE_TRACE") != nullptr) {
+                && fsim::support::trace_enabled(fsim::support::TraceChannel::sv_coverage)) {
                 const auto name = covergroup_handle_name(statement.target);
-                std::fprintf(stderr,
-                    "[fsim-sv-coverage] new owner=%s target=%.*s found=%d\n",
-                    owner.c_str(), static_cast<int>(name.size()), name.data(),
-                    static_cast<int>(
-                        find_covergroup_instance(design, owner, name)
-                        != nullptr));
+                fsim::support::trace(fsim::support::TraceChannel::sv_coverage,
+                    "new owner=" + owner + " target=" + std::string(name)
+                        + " found="
+                        + (find_covergroup_instance(design, owner, name)
+                                    != nullptr
+                                ? "1"
+                                : "0"));
             }
             // `v = new(...)` of a covergroup variable constructs the
             // instance its declaration already names (IEEE 1800-2023 19.4);
@@ -2153,12 +2154,11 @@ bool resolve_systemverilog_covergroups(
         for (const auto& variable : unit.variables) {
             auto candidates = find_covergroups(
                 entries, variable.type.named_type, owner);
-            if (std::getenv("FSIM_SV_COVERAGE_TRACE") != nullptr) {
-                std::fprintf(stderr,
-                    "[fsim-sv-coverage] variable owner=%s name=%s type=%s "
-                    "candidates=%zu\n",
-                    owner.c_str(), variable.name.c_str(),
-                    variable.type.named_type.c_str(), candidates.size());
+            if (fsim::support::trace_enabled(fsim::support::TraceChannel::sv_coverage)) {
+                fsim::support::trace(fsim::support::TraceChannel::sv_coverage,
+                    "variable owner=" + owner + " name=" + variable.name
+                        + " type=" + variable.type.named_type
+                        + " candidates=" + std::to_string(candidates.size()));
             }
             if (candidates.size() == 1U) {
                 add_instance(

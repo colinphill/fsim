@@ -19,6 +19,7 @@
 #include "fsim/frontend/source.hpp"
 #include "fsim/frontend/token.hpp"
 #include "fsim/support/stack_growth.hpp"
+#include "fsim/support/trace.hpp"
 
 #include <algorithm>
 #include <functional>
@@ -3478,9 +3479,7 @@ private:
 
 [[nodiscard]] bool trace_enabled()
 {
-    static const bool enabled
-        = support::environment_variable("FSIM_SVA_TRACE").has_value();
-    return enabled;
+    return support::trace_enabled(support::TraceChannel::sva);
 }
 
 void strip_semicolons(std::vector<Token>& tokens)
@@ -5949,9 +5948,9 @@ bool VerilogParser::resolve_sva_monitor(DesignUnit& unit,
     const auto reject = [&](const std::string& reason) {
         sva_reject_reason_ = reason;
         if (trace_enabled()) {
-            std::cerr << "fsim sva: directive " << index << " in "
-                      << unit.name << " uses the earlier evaluator: " << reason
-                      << '\n';
+            support::trace(support::TraceChannel::sva,
+                "directive " + std::to_string(index) + " in " + unit.name
+                    + " uses the earlier evaluator: " + reason);
         }
         return false;
     };
@@ -5978,8 +5977,9 @@ bool VerilogParser::resolve_sva_monitor(DesignUnit& unit,
     }
     const auto& encoded = prepared->plan;
     if (trace_enabled()) {
-        std::cerr << "fsim sva: directive " << index << " in " << unit.name
-                  << " plan " << encoded << '\n';
+        support::trace(support::TraceChannel::sva,
+            "directive " + std::to_string(index) + " in " + unit.name
+                + " plan " + std::string(encoded));
     }
 
     // The actions of each outcome, as the earlier evaluators ran them.

@@ -42,10 +42,13 @@ namespace {
         const elaboration::ElaboratedDesign& elaborated,
         const std::string_view instance_path)
     {
+        // The only VHDL specialization at that path; positions in table order.
         const elaboration::SpecializationInfo* result = nullptr;
-        for (const auto& specialization : elaborated.specializations()) {
-            if (specialization.instance != instance_path
-                || specialization.language != frontend::Language::Vhdl2008) {
+        for (const auto position :
+            elaborated.specialization_positions(instance_path)) {
+            const auto& specialization
+                = elaborated.specializations()[position];
+            if (specialization.language != frontend::Language::Vhdl2008) {
                 continue;
             }
             if (result != nullptr)
@@ -53,17 +56,6 @@ namespace {
             result = &specialization;
         }
         return result;
-    }
-
-    [[nodiscard]] const elaboration::SignalInfo* find_signal(
-        const elaboration::ElaboratedDesign& elaborated,
-        const runtime::simir::SignalId signal) noexcept
-    {
-        const auto& signals = elaborated.signals();
-        if (signal >= signals.size() || signals[signal].id != signal) {
-            return nullptr;
-        }
-        return &signals[signal];
     }
 
     [[nodiscard]] std::string port_identity(
@@ -112,7 +104,7 @@ namespace {
         std::set<std::string> paths;
         target.ports.reserve(mapping.endpoints.size());
         for (const auto& endpoint : mapping.endpoints) {
-            const auto* signal = find_signal(elaborated, endpoint.signal);
+            const auto* signal = elaborated.find_signal_info(endpoint.signal);
             const auto selected_width
                 = endpoint.select ? endpoint.select->width : endpoint.object_width;
             if (endpoint.language != SdfScopeRootLanguage::Vhdl

@@ -36,6 +36,7 @@
 #include "fsim/support/vhdl_standard_declaration.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <span>
 #include <string>
@@ -363,16 +364,25 @@ struct AttributeProfile {
 /// 2008, 2019); 0 when unknown.
 [[nodiscard]] std::uint16_t edition_of(const Regions& regions, ScopeId scope);
 
+/// The scope the text at `text` is resolved in (12.1, 12.3) when a node
+/// of scope `used` holds it: a node the front end copied from another
+/// declaration (the value of a user attribute, 7.2) keeps the text position
+/// of the declaration it was written in and denotes what is visible there
+/// (name analysis decides it, Analysis::scope_of_source).
+using WrittenScope = std::function<ScopeId(ScopeId used, SourceSpanId text)>;
+
 /// Types every expression of the VHDL units `units` (12.5): each complete
 /// context once, recording on each node its type, interpretation and the
 /// declaration, STANDARD row, implicit operation or attribute it denotes,
 /// and the formals of each call's actuals. Reports FSIM-VHDL-TYPE-001 (no
 /// interpretation fits), -002 (more than one does) and -003 (the context
 /// does not determine the type of a literal, aggregate or null). Returns
-/// false when it reported an error.
+/// false when it reported an error. `written` gives the scope each node of
+/// a user attribute's copied value (7.2) is typed in; without it a copy is
+/// typed in the scope of its use.
 [[nodiscard]] bool type_vhdl_expressions(CompiledDesign& design,
     const Regions& regions, const Lookup& lookup, std::span<const UnitId> units,
-    diagnostic::Engine& diagnostics);
+    diagnostic::Engine& diagnostics, const WrittenScope* written = nullptr);
 
 /// The same for the records of `unit` declared within the region `region`
 /// and the regions it encloses only: an uninstantiated package declared

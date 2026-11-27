@@ -23,10 +23,14 @@
 #include "fsim/support/expression_marker.hpp"
 #include "fsim/support/native_filesystem.hpp"
 #include "fsim/support/symbol.hpp"
+#include "fsim/semantic/trace_location.hpp"
 #include "fsim/support/vhdl_identifier.hpp"
 
 #include <map>
+#include <set>
+#include <tuple>
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cstdint>
 #include <cstdlib>
@@ -96,6 +100,10 @@ struct Meaning {
     /// A parameter or index type this pass cannot determine: the node is
     /// not typed (census), rather than letting any operand fit.
     bool open { };
+    /// The implicit dereferences of this reading (vhdl::Expression::
+    /// implicit_dereferences: bit 0 the prefix, bit i a selected name's
+    /// value before part i; 8.1, 8.3).
+    std::uint64_t dereferences { };
 };
 
 struct Interpretations {
@@ -129,14 +137,18 @@ struct Interpretations {
 class Typing {
 public:
     // `edition`: the edition of the units typed (Types' canonical target).
+    // `written`: the scope a copied node's text is resolved in (7.2;
+    // type_vhdl_expressions), or nullptr.
     Typing(CompiledDesign& design, const Regions& regions, const Lookup& lookup,
-        diagnostic::Engine& diagnostics, std::string edition)
+        diagnostic::Engine& diagnostics, std::string edition,
+        const WrittenScope* written = nullptr)
         : design_ { design }
         , regions_ { regions }
         , lookup_ { lookup }
         , diagnostics_ { diagnostics }
         , types_ { regions.design(), std::move(edition) }
         , operations_ { types_ }
+        , written_scope_ { written != nullptr && *written ? written : nullptr }
     {
         auto& expressions = design_.vhdl_hir.mutable_expressions();
         for (std::size_t index { }; index < expressions.size(); ++index) {
@@ -154,7 +166,34 @@ public:
         }
         for (const auto& declaration : design_.vhdl_hir.declarations()) {
             scope_declarations_[declaration.scope.value()].push_back(declaration.id);
+            // 7.2: the attribute specifications of each declarative region,
+            // by the simple name of the attribute they specify (a
+            // specification declares no name of the region, 12.3; 12.3 i:
+            // an attribute name selects the attribute by that name).
+            if (declaration.form == vhdl::DeclarationForm::attribute_specification
+                && declaration.attribute && declaration.attribute->designator) {
+                const auto& designator = *declaration.attribute->designator;
+                const auto parts = selected_parts(designator);
+                if (designator.analyzed && parts.size() == 1U
+                    && (designator.selected
+                        || designator.standard != support::StandardDeclaration::none)) {
+                    specifications_[{ declaration.scope.value(), parts.front().index() }]
+                        .push_back(declaration.id);
+                }
+            }
         }
+    }
+
+    /// The identity of an attribute: its declaration, or the STD.STANDARD
+    /// attribute (FOREIGN, 16.3).
+    [[nodiscard]] static std::uint64_t attribute_key(const DeclarationId attribute) noexcept
+    {
+        return attribute.value();
+    }
+    [[nodiscard]] static std::uint64_t attribute_key(
+        const support::StandardDeclaration attribute) noexcept
+    {
+        return (std::uint64_t { 1 } << 63U) | static_cast<std::uint64_t>(attribute);
     }
 
     bool run(const std::span<const UnitId> units)
@@ -162,6 +201,27 @@ public:
         for (const auto unit : units) {
             if (unit.valid()) {
                 units_.insert(unit.value());
+            }
+        }
+        // 7.2, 8.6: each user-defined attribute name is given the value of
+        // the specification decorating the named entity its prefix denotes.
+        bind_user_attribute_names();
+        // 7.2, 20.2.4: the subprograms and architectures FOREIGN decorates.
+        mark_foreign();
+        // 7.2: an attribute of a design unit is specified in its own
+        // declarative part.
+        check_design_unit_specifications();
+        // 7.2: the value of a user-defined attribute name is a copy of its
+        // specification's expression, which keeps the text positions of the
+        // specification: its nodes are typed where that text is written
+        // (12.3), as name analysis resolved its names, not in the scope of
+        // the use with the specification's positions.
+        if (written_scope_ != nullptr) {
+            for (const auto position : owned_positions(&CompiledVhdlUnitItems::expressions)) {
+                const auto& e = design_.vhdl_hir.expressions()[position];
+                if (e.user_attribute_value) {
+                    note_copied_value(e);
+                }
             }
         }
         // Parameters first (10.10, 11.8): a parameter's type is that of
@@ -240,6 +300,21 @@ public:
         for (const auto position : statement_items) {
             type_statement(statement_table[position]);
         }
+        // A process's sensitivity list (11.3: each name is a static signal
+        // name, 10.2) is typed as a wait statement's sensitivity clause is:
+        // an attribute name in it (S'TRANSACTION, S'STABLE) stores its
+        // predefined attribute (16.2.4), which lowering reads.
+        shadow_owned(design_.vhdl_hir.processes(), &CompiledVhdlUnitItems::processes,
+            [&](const vhdl::Process& process) { return owned(process.scope); },
+            [](const vhdl::Process&) { return true; },
+            "compiled_design_vhdl_typing.cpp:Typing::run: processes of the units");
+        for (const auto position : owned_positions(&CompiledVhdlUnitItems::processes)) {
+            for (const auto& sensitivity : design_.vhdl_hir.processes()[position].sensitivities) {
+                if (sensitivity.expression) {
+                    (void)select(*sensitivity.expression, { });
+                }
+            }
+        }
         shadow_owned(design_.vhdl_hir.instances(), &CompiledVhdlUnitItems::instances,
             [&](const vhdl::Instance& instance) { return owned(instance.scope); },
             [](const vhdl::Instance&) { return true; },
@@ -303,6 +378,7 @@ public:
             }
         }
         census();
+        operator_census();
         return !failed_;
     }
 
@@ -347,6 +423,9 @@ private:
                 if (table == &CompiledVhdlUnitItems::instances) {
                     return regions_.instance_copy(hir.instances()[position].scope);
                 }
+                if (table == &CompiledVhdlUnitItems::processes) {
+                    return regions_.instance_copy(hir.processes()[position].scope);
+                }
                 return false;
             };
             std::erase_if(positions, copy);
@@ -369,6 +448,9 @@ private:
                     if (table == &CompiledVhdlUnitItems::instances) {
                         return !in_region(hir.instances()[position].scope);
                     }
+                    if (table == &CompiledVhdlUnitItems::processes) {
+                        return !in_region(hir.processes()[position].scope);
+                    }
                     return false;
                 };
                 std::erase_if(positions, outside);
@@ -385,24 +467,31 @@ private:
         std::vector<std::uint32_t> CompiledVhdlUnitItems::* member,
         const OldOwned& old_owned, const Accept& accept, const char* site) const
     {
-        if (!semantic::detail::verify_lookup_shadow()) {
+        if (!semantic::lookup_verify_enabled()) {
             return;
         }
-        std::vector<std::uint32_t> old_positions;
-        for (std::size_t position { }; position < table.size(); ++position) {
-            if (old_owned(table[position])) {
-                old_positions.push_back(static_cast<std::uint32_t>(position));
-            }
-        }
-        std::vector<std::uint32_t> new_positions;
-        for (const auto position : owned_positions(member)) {
-            if (accept(table[position])) {
-                new_positions.push_back(position);
-            }
-        }
-        if (old_positions != new_positions) {
-            semantic::detail::lookup_shadow_mismatch(site);
-        }
+        static_cast<void>(semantic::checked_find(
+            site,
+            [&] {
+                std::vector<std::uint32_t> positions;
+                for (const auto position : owned_positions(member)) {
+                    if (accept(table[position])) {
+                        positions.push_back(position);
+                    }
+                }
+                return positions;
+            },
+            [&] {
+                std::vector<std::uint32_t> positions;
+                for (std::size_t position { }; position < table.size();
+                    ++position) {
+                    if (old_owned(table[position])) {
+                        positions.push_back(
+                            static_cast<std::uint32_t>(position));
+                    }
+                }
+                return positions;
+            }));
     }
 
     [[nodiscard]] bool owned(const ScopeId scope) const
@@ -448,6 +537,38 @@ private:
         return found == expression_index_.end()
             ? nullptr
             : &design_.vhdl_hir.mutable_expressions()[found->second];
+    }
+
+    /// The scope the names, literals and operators of node `e` are
+    /// resolved in (12.3): the node's scope, or for a node of a user
+    /// attribute's copied value the scope its text is written in (7.2).
+    [[nodiscard]] ScopeId scope_of(const Expression& e) const
+    {
+        if (const auto found = copied_scopes_.find(e.id.value()); found != copied_scopes_.end()) {
+            return found->second;
+        }
+        return e.scope;
+    }
+
+    /// Records the scope of every node of the copied value `copy` (7.2):
+    /// where its text is written, as name analysis decides it.
+    void note_copied_value(const Expression& copy)
+    {
+        std::vector<ExpressionId> pending { copy.id };
+        while (!pending.empty()) {
+            const auto id = pending.back();
+            pending.pop_back();
+            const auto* const e = node(id);
+            if (e == nullptr || copied_scopes_.contains(id.value())) {
+                continue;
+            }
+            copied_scopes_.emplace(id.value(), (*written_scope_)(e->scope, e->source));
+            pending.insert(pending.end(), e->operands.begin(), e->operands.end());
+            for (const auto& association : e->associations) {
+                pending.insert(pending.end(), association.choices.begin(), association.choices.end());
+                pending.push_back(association.value);
+            }
+        }
     }
 
     /// Whether `id` is a subprogram body (its declarative region holds its
@@ -590,6 +711,13 @@ private:
     }
 
     // ---- diagnostics -----------------------------------------------------
+
+    /// One record of a typing trace channel at `source`.
+    void trace_typing(const support::TraceChannel channel, const SourceSpanId source,
+        const std::string& text) const
+    {
+        support::trace(channel, trace_location(design_.semantics, source), text);
+    }
 
     void error(const char* code, const std::string& message, const SourceSpanId source,
         std::vector<std::string> notes = { })
@@ -799,6 +927,41 @@ private:
                 return !signature_matches(*signature, profile);
             });
         };
+        // 12.3: within the region R declaring type `type`, an explicit
+        // homograph declared immediately within R hides the implicit
+        // operation `implicit` of the type; outside R the operation is
+        // reached only through R (a use clause or a selected name), which
+        // then identifies that homograph in its place (12.4, 1076-2008 and
+        // later: `use P.T` identifies the implicit operations for T not
+        // hidden by such homographs, and the homographs that hide them).
+        // Within R, visibility already gives the homograph where its scope
+        // has begun. The profile to add: the homograph's, else `implicit`.
+        const auto unhidden = [&](const vhdl::Declaration& type, Profile implicit,
+                                  const support::SymbolId named) -> Profile {
+            if (regions_.encloses(type.scope, scope)) {
+                return implicit;
+            }
+            const auto* const region = regions_.find(type.scope);
+            if (region == nullptr) {
+                return implicit;
+            }
+            const auto found = region->declared.find(named.index());
+            if (found == region->declared.end()) {
+                return implicit;
+            }
+            for (const auto id : found->second) {
+                const auto* const homograph = declaration(id);
+                if (homograph == nullptr || !homograph->callable) {
+                    continue;
+                }
+                auto profile = operations_.of_declaration(*homograph);
+                if (profile.parameters == implicit.parameters
+                    && profile.result == implicit.result) {
+                    return profile;
+                }
+            }
+            return implicit;
+        };
         // The implicitly declared operations (5.2.6, 5.3.2.4, 9.2) and the
         // STANDARD functions (16.3) a resolution denotes: they have no
         // declaration a name could store; `signature` (an alias's) selects.
@@ -817,7 +980,8 @@ private:
             }
             for (const auto id : resolution.implicit) {
                 if (const auto* type = declaration(id)) {
-                    for (auto& profile : operations_.implicit(*type, named, edition)) {
+                    for (auto& implicit : operations_.implicit(*type, named, edition)) {
+                        auto profile = unhidden(*type, std::move(implicit), named);
                         if ((signature == nullptr || signature_matches(*signature, profile))
                             && admitted(profile)) {
                             add(std::move(profile));
@@ -930,8 +1094,8 @@ private:
         }
         for (const auto id : resolution.implicit) {
             if (const auto* type = declaration(id)) {
-                for (auto& profile : operations_.implicit(*type, designator, edition)) {
-                    add(std::move(profile));
+                for (auto& implicit : operations_.implicit(*type, designator, edition)) {
+                    add(unhidden(*type, std::move(implicit), designator));
                 }
             }
         }
@@ -939,6 +1103,28 @@ private:
             add(std::move(profile));
         }
         return result;
+    }
+
+    /// Whether the whole of `name` (`parts` parts) is, as analysis stored
+    /// it, an entity that is no object or value (7.1, 9.1): a library
+    /// (13.2), a library unit (13.1), STD.STANDARD itself (16.3), or an
+    /// enclosing named construct (8.3) other than a subprogram, whose
+    /// simple name in a call is the subprogram.
+    [[nodiscard]] static bool denotes_no_value(const vhdl::Name& name,
+        const std::size_t parts) noexcept
+    {
+        switch (name.entity) {
+        case vhdl::NameEntity::library:
+        case vhdl::NameEntity::library_unit:
+        case vhdl::NameEntity::standard_package:
+            return true;
+        case vhdl::NameEntity::construct:
+            return static_cast<std::size_t>(name.construct_parts) == parts
+                && name.construct.kind != vhdl::ConstructKind::none
+                && name.construct.kind != vhdl::ConstructKind::subprogram;
+        default:
+            return false;
+        }
     }
 
     /// The type or subtype of the compiler-served STD.REFLECTION (2019
@@ -989,7 +1175,7 @@ private:
     {
         std::vector<Meaning> result;
         const auto resolution = lookup_.visible(support::vhdl_symbol(expression.text),
-            expression.scope, regions_.begin(expression.source));
+            scope_of(expression), regions_.begin(expression.source));
         for (const auto id : resolution.candidates) {
             const auto* found = declaration(id);
             if (found == nullptr || found->form != vhdl::DeclarationForm::enumeration_literal) {
@@ -1022,7 +1208,7 @@ private:
     {
         std::vector<Meaning> result;
         const auto symbol = support::vhdl_symbol(expression.text);
-        const auto resolution = lookup_.visible(symbol, expression.scope,
+        const auto resolution = lookup_.visible(symbol, scope_of(expression),
             regions_.begin(expression.source));
         for (const auto id : resolution.candidates) {
             const auto* found = declaration(id);
@@ -1038,7 +1224,7 @@ private:
                 result.push_back(std::move(meaning));
             }
         }
-        const auto edition = year(expression.scope);
+        const auto edition = year(scope_of(expression));
         for (const auto row : { support::StandardDeclaration::bit,
                  support::StandardDeclaration::character }) {
             const auto type = standard_type(row);
@@ -1341,6 +1527,18 @@ private:
         return result;
     }
 
+    /// Notes that this run met `found`, a subprogram instance whose copy
+    /// is not made yet (generic_subprogram), when the analysis of these
+    /// units copies it after this run (it has its template and is no member
+    /// of a copy; Analysis::instantiate_subprograms, 4.4): the units are
+    /// typed again against the copy, so this run's census is provisional.
+    void note_pending_instance(const vhdl::Declaration& found)
+    {
+        if (found.package && !found.nested_scope && !regions_.instance_copy(found.scope)) {
+            instances_pending_ = true;
+        }
+    }
+
     /// Whether `profile` is a function's, also when its result is of an
     /// interface type (6.5.3), which has no type here.
     [[nodiscard]] bool function_profile(const Profile& profile) const
@@ -1454,7 +1652,11 @@ private:
                 found != nullptr && generic_subprogram(*found)) {
                 // An instance of a generic subprogram whose copy is not
                 // made yet (4.4): its profile is the copy's; the call is
-                // census-counted, not typed.
+                // census-counted, not typed. An instantiation the analysis
+                // of these units copies after this run (it has its template
+                // and is no member of a copy) makes this run provisional:
+                // the units are typed again against the copy.
+                note_pending_instance(*found);
                 Meaning meaning;
                 meaning.type = profile.result;
                 meaning.open = true;
@@ -1758,12 +1960,12 @@ private:
         case ExpressionKind::name:
             return name(e);
         case ExpressionKind::unary:
-            return operation(e, support::vhdl_symbol(e.text), 0U, operator_name(e));
+            return operation(e, operator_designator(e.operator_symbol), 0U, operator_name(e));
         case ExpressionKind::binary:
             if (range_node(e)) {
                 return range(e);
             }
-            return operation(e, support::vhdl_symbol(e.text), 0U, operator_name(e));
+            return operation(e, operator_designator(e.operator_symbol), 0U, operator_name(e));
         case ExpressionKind::call:
             return call(e);
         case ExpressionKind::index:
@@ -1872,12 +2074,37 @@ private:
             result.unmodeled = true;
             return result;
         }
+        // 8.3: an expanded name whose prefix denotes a process, block,
+        // generate, loop or other statement, or a subprogram, is written only
+        // within that construct (an entity, architecture or package is named
+        // from anywhere).
+        if (e.marker == Marker::none && name.construct_parts == 1U && parts.size() > 1U
+            && name.construct.scope && construct_outside(e, name)) {
+            report_once(e.id.value(), "FSIM-VHDL-NAME-010",
+                "expanded name '" + std::string { name.text() }
+                    + "' does not denote a declaration of the construct named by its prefix: "
+                      "it is written outside that construct (IEEE 1076-2019 8.3)",
+                e.source);
+            result.unmodeled = true;
+            return result;
+        }
         // A library logical name (13.2) denotes no object or value, so it
         // has no interpretation as a primary (9.1): an operation with it as
         // an operand fits nothing.
         if (parts.size() == 1U && !name.selected && name.overloads.empty()
             && name.standard == support::StandardDeclaration::none
-            && regions_.library_visible(parts.front(), e.scope, regions_.begin(e.source))) {
+            && regions_.library_visible(parts.front(), scope_of(e), regions_.begin(e.source))) {
+            return result;
+        }
+        // The only names that are primaries denote objects or values (IEEE
+        // 1076-1993 7.1, 1076-2019 9.1): a name analysis resolved, as a
+        // whole, to a library, a library unit, STD.STANDARD itself or an
+        // enclosing named construct other than a subprogram (an entity or
+        // architecture name, a label, 8.3) denotes neither, so it has no
+        // interpretation (12.5).
+        if (!name.selected && name.overloads.empty()
+            && name.standard == support::StandardDeclaration::none
+            && denotes_no_value(name, parts.size())) {
             return result;
         }
         // A STANDARD type or subtype mark.
@@ -1906,7 +2133,7 @@ private:
         }
         // A member of a package instance or a generic subprogram (4.9,
         // 4.4): typed with the instance in BD2 (V4).
-        if (generic_named(parts.back(), e.scope, e.source, name)) {
+        if (generic_named(parts.back(), scope_of(e), e.source, name)) {
             result.unmodeled = true;
             return result;
         }
@@ -1924,6 +2151,7 @@ private:
                     std::size_t consumed = parts.size();
                     const bool stored_split
                         = name.selected_parts != 0U && name.selected_parts < parts.size();
+                    bool matched { };
                     if (stored_split) {
                         consumed = name.selected_parts;
                     } else {
@@ -1934,6 +2162,7 @@ private:
                         for (std::size_t index { }; index < parts.size(); ++index) {
                             if (parts[index] == designator) {
                                 consumed = index + 1U;
+                                matched = true;
                                 break;
                             }
                         }
@@ -1943,19 +2172,36 @@ private:
                         return result;
                     }
                     auto type = object->type;
+                    static const auto all = support::vhdl_symbol("all"); // interned once
+                    // Whether the suffixes before `index` only dereference
+                    // the object (`p.all`), so they still denote it.
+                    bool object_itself = true;
+                    std::uint64_t dereferences { };
                     for (std::size_t index = consumed; index < parts.size() && type; ++index) {
+                        // 8.3: the suffix `all` denotes the object the
+                        // access value designates (`p.all.m` of a protected
+                        // object p designates, 5.4.1).
+                        if (parts[index] == all) {
+                            type = types_.class_of(type) == TypeClass::access
+                                ? types_.designated(type) : Type { };
+                            continue;
+                        }
                         if (types_.class_of(type) == TypeClass::access) {
                             type = types_.designated(type); // implicit dereference (8.3)
+                            if (index < 64U) {
+                                dereferences |= std::uint64_t { 1 } << index;
+                            }
                         }
                         // The last suffix of a protected-type object is a
                         // method: a call without actuals (5.6.2, 9.3.4).
-                        if (index + 1U == parts.size() && index == consumed
+                        if (index + 1U == parts.size() && object_itself
                             && types_.class_of(type) == TypeClass::protected_type) {
                             for (const auto& profile : method_overloads(name, parts[index])) {
                                 if (!function_profile(profile)) {
                                     continue;
                                 }
                                 if (auto meaning = apply(profile, e.operands, e.argument_symbols, 0U)) {
+                                    meaning->dereferences = dereferences;
                                     result.list.push_back(std::move(*meaning));
                                 }
                             }
@@ -1964,18 +2210,19 @@ private:
                             }
                             return result;
                         }
-                        // `.all` (8.3) is not modeled here.
-                        static const auto all = support::vhdl_symbol("all"); // interned once
-                        if (parts[index] == all) {
-                            type = { };
-                            break;
-                        }
+                        object_itself = false;
                         const auto element = types_.record_element(type, parts[index]);
                         // 8.3: a suffix selecting from an object of a record
                         // type is the simple name of an element of that
                         // record type.
+                        // An object of no record, access or protected type
+                        // has no elements a suffix could select (an array
+                        // object's are selected by index, 8.4).
                         if (!element && stored_split
                             && types_.lacks_record_element(type, parts[index])) {
+                            report_missing_element(e, index);
+                        } else if (!element && (stored_split || matched)
+                            && selects_nothing(type)) {
                             report_missing_element(e, index);
                         }
                         type = element;
@@ -1987,7 +2234,30 @@ private:
                     object->type = type;
                     object->kind = consumed == parts.size() ? Interpretation::object
                                                             : Interpretation::member;
+                    object->dereferences = dereferences;
                     result.list.push_back(std::move(*object));
+                    return result;
+                }
+                // 6.6.2, 8.3: an alias whose aliased name has no stored
+                // declaration (a library logical name, or a library unit,
+                // package or library prefix analysis selected nothing of,
+                // Lookup::aliased) denotes no object: no suffix selects an
+                // element of it, and the selected name denotes nothing
+                // elaboration could resolve.
+                if (found->form == vhdl::DeclarationForm::alias && !found->alias_signature
+                    && found->alias_target
+                    && found->alias_target->standard == support::StandardDeclaration::none
+                    && (found->alias_target->entity != vhdl::NameEntity::none
+                        || !found->alias_target->selected)
+                    && (!found->initializer || node(*found->initializer) == nullptr
+                        || node(*found->initializer)->kind == ExpressionKind::name)) {
+                    report_once(e.id.value(), "FSIM-VHDL-NAME-003",
+                        "'" + shown(e) + "': the alias '" + found->name
+                            + "' that its prefix names denotes no object, and no library, "
+                              "library unit or package whose declaration a suffix selects "
+                              "(IEEE 1076-2019 6.6.2, 8.3)",
+                        e.source);
+                    result.unmodeled = true;
                     return result;
                 }
             }
@@ -2012,18 +2282,29 @@ private:
         if (parts.size() == 1U && !name.selected && name.overloads.empty()) {
             // A statement label (implicitly declared, 11.1) denotes no
             // value: the name has no interpretation (12.3, 12.5).
-            const auto visible = lookup_.visible(designator, e.scope, regions_.begin(e.source));
+            const auto visible = lookup_.visible(designator, scope_of(e), regions_.begin(e.source));
             if (visible.undeclared
                 && visible.candidates.empty() && visible.units.empty()) {
                 return result;
             }
         }
-        for (const auto& profile : overloads(designator, e.scope, e.source, &name)) {
-            if (auto meaning = apply(profile, { }, { }, 0U); meaning && meaning->type) {
+        // 9.3.4, 12.5: a name that denotes only subprograms is a function
+        // call without actuals; it has no interpretation when every one of
+        // them is a procedure (no value, 4.2.1) or has a formal without a
+        // default (6.5.7.1: a missing actual). A function whose result is of
+        // an unknown type (6.5.3), or an uncopied subprogram instance (4.4),
+        // leaves it unmodeled.
+        const auto profiles = overloads(designator, scope_of(e), e.source, &name);
+        bool fits_none = !profiles.empty();
+        for (const auto& profile : profiles) {
+            auto meaning = apply(profile, { }, { }, 0U);
+            if (meaning && meaning->type) {
                 result.list.push_back(std::move(*meaning));
+            } else if (meaning && (meaning->open || function_profile(profile))) {
+                fits_none = false;
             }
         }
-        if (result.list.empty()) {
+        if (result.list.empty() && !fits_none) {
             // A name the pass has no model for.
             result.unmodeled = true;
         }
@@ -2066,13 +2347,47 @@ private:
         return std::ranges::all_of(name.overloads, template_declaration) && any;
     }
 
+    /// Whether the construct the prefix of the expanded name `name` denotes
+    /// is a statement or subprogram the node `e` is outside of (8.3).
+    [[nodiscard]] bool construct_outside(const Expression& e, const vhdl::Name& name) const
+    {
+        using Kind = vhdl::ConstructKind;
+        switch (name.construct.kind) {
+        case Kind::process:
+        case Kind::block:
+        case Kind::generate:
+        case Kind::loop:
+        case Kind::statement:
+        case Kind::subprogram:
+            break;
+        default:
+            return false;
+        }
+        return !semantic::scope_within(design_.semantics, scope_of(e), *name.construct.scope);
+    }
+
+    /// Whether no suffix selects from an object of `type` (8.3): its type
+    /// is known and is no record, access or protected type.
+    [[nodiscard]] bool selects_nothing(const Type& type) const
+    {
+        switch (types_.class_of(type)) {
+        case TypeClass::none:
+        case TypeClass::record:
+        case TypeClass::access:
+        case TypeClass::protected_type:
+            return false;
+        default:
+            return !unknown_type(type);
+        }
+    }
+
     /// 8.3: the suffix at `index` (0-based) of the selected name `e`
     /// selects from an object of a record type but is the simple name of no
-    /// element of that type. The name is wrong in any context it
-    /// is interpreted in (its interpretation is made once, bottom-up), so it
-    /// is reported once, also while a context is typed quietly, with the
-    /// code of that rule (FSIM-ELAB-VHNAME-003, which the elaboration check
-    /// of a name whose first part is the object gives).
+    /// element of that type, or from an object of a type that has no
+    /// elements a suffix selects (selects_nothing). The name is wrong in any
+    /// context it is interpreted in (its interpretation is made once,
+    /// bottom-up), so it is reported once, also while a context is typed
+    /// quietly.
     void report_missing_element(const Expression& e, const std::size_t index)
     {
         if (!reported_.insert(e.id.value()).second) {
@@ -2080,7 +2395,7 @@ private:
         }
         const auto saved = quiet_;
         quiet_ = 0U;
-        error("FSIM-ELAB-VHNAME-003",
+        error("FSIM-VHDL-NAME-009",
             "selected name '" + shown(e) + "': suffix " + std::to_string(index + 1U)
                 + " is not the simple name of an element of the record type of the "
                   "object its prefix denotes (IEEE 1076-2019 8.3)",
@@ -2100,6 +2415,487 @@ private:
                 "shall not be called except recursively within its own body "
                 "(IEEE 1076-2019 4.2.1)",
             source);
+    }
+
+    // ---- rules of names, conversions and calls (BD2 K5 A2a) ----------------
+
+    /// Reports `text` with `code` at `source` once per key `key`, also while
+    /// a context is typed quietly (report_missing_element): the construct is
+    /// wrong in every reading of its context.
+    void report_once(const std::uint32_t key, const char* code, const std::string& text,
+        const SourceSpanId source)
+    {
+        if (!reported_.insert(key).second) {
+            return;
+        }
+        if (support::trace_enabled(support::TraceChannel::vhdl_typing)) {
+            trace_typing(support::TraceChannel::vhdl_typing, source,
+                "rejected (" + std::string { code } + "): " + text);
+        }
+        const auto saved = quiet_;
+        quiet_ = 0U;
+        error(code, text, source);
+        quiet_ = saved;
+    }
+
+    /// What a name written where a value is required denotes when it is no
+    /// value (IEEE 1076-2019 9.1: "the only names allowed as primaries are
+    /// attribute names that yield values and names denoting objects or
+    /// values"): a type or subtype mark, a component, a package instance or
+    /// the label of a block or generate statement (`mark`, its declaration
+    /// as analysis stored it); or, as an actual (6.5.7.1), an enclosing
+    /// named construct (an entity, architecture or statement label, 8.3:
+    /// `construct`).
+    enum class NoValue : std::uint8_t { none, mark, construct };
+
+    [[nodiscard]] NoValue no_value(const ExpressionId id, const bool actual)
+    {
+        const auto* const e = node(id);
+        if (e == nullptr || e->kind != ExpressionKind::name || e->marker != Marker::none
+            || !e->referenced_name || !e->operands.empty() || e->user_attribute_value) {
+            return NoValue::none;
+        }
+        const auto& name = *e->referenced_name;
+        const auto parts = selected_parts(name);
+        if (parts.empty()) {
+            return NoValue::none;
+        }
+        if (actual) {
+            if (name.selected || !name.overloads.empty()
+                || name.standard != support::StandardDeclaration::none
+                || name.entity != vhdl::NameEntity::construct
+                || static_cast<std::size_t>(name.construct_parts) != parts.size()) {
+                return NoValue::none;
+            }
+            using Kind = vhdl::ConstructKind;
+            switch (name.construct.kind) {
+            case Kind::entity:
+            case Kind::architecture:
+            case Kind::process:
+            case Kind::block:
+            case Kind::generate:
+            case Kind::loop:
+            case Kind::statement:
+            case Kind::instance:
+                return NoValue::construct;
+            default:
+                return NoValue::none;
+            }
+        }
+        const auto& found = interpret(id);
+        if (!found.unmodeled && !found.list.empty()
+            && std::ranges::all_of(found.list, [](const Meaning& meaning) {
+                   return meaning.type_mark && meaning.kind == Interpretation::type_mark;
+               })) {
+            return NoValue::mark;
+        }
+        if (name.selected && name.overloads.size() <= 1U
+            && (name.selected_parts == 0U || name.selected_parts >= parts.size())) {
+            using Form = vhdl::DeclarationForm;
+            if (const auto* const found_declaration = declaration(*name.selected);
+                found_declaration != nullptr
+                && (found_declaration->form == Form::component
+                    || found_declaration->form == Form::package_instance
+                    || found_declaration->form == Form::generated)) {
+                return NoValue::mark;
+            }
+        }
+        return NoValue::none;
+    }
+
+    /// 9.1: reports the name `id` written where a value (or, `actual`, the
+    /// actual of a formal generic constant or port, 6.5.7.1) is required
+    /// when it denotes none. True when it denotes none (reported here or
+    /// before): the caller does not type it.
+    bool report_no_value(const ExpressionId id, const bool actual)
+    {
+        const auto kind = no_value(id, actual);
+        if (kind == NoValue::none) {
+            return false;
+        }
+        const auto* const e = node(id);
+        unmodeled_.insert(id.value());
+        if (kind == NoValue::mark) {
+            report_once(id.value(), "FSIM-VHDL-NAME-007",
+                "VHDL name '" + shown(*e)
+                    + "' denotes a type, subtype or design unit, not a value (IEEE 1076-2019 9.1)",
+                e->source);
+        } else {
+            report_once(id.value(), "FSIM-VHDL-NAME-008",
+                "VHDL label or design unit name '" + shown(*e)
+                    + "' is not a value and cannot be an actual (IEEE 1076-2019 9.1, 6.5.7.1)",
+                e->source);
+        }
+        return true;
+    }
+
+    /// 5.2.1: both bounds of a range are expressions (9.1); a bound that is
+    /// a name of no value is reported. True when one is.
+    bool range_bounds_name_no_value(const vhdl::RangeConstraint& range)
+    {
+        if (!range.left_expression || !range.right_expression) {
+            return false;
+        }
+        const bool left = report_no_value(*range.left_expression, false);
+        const bool right = report_no_value(*range.right_expression, false);
+        return left || right;
+    }
+
+    /// 5.2.3.1, 5.2.5.1: the bounds of the range constraint of an integer
+    /// type definition are each of some integer type, those of a floating
+    /// type definition each of some floating-point type (the two need not
+    /// have one type): bounds of an integer and a floating type, or of any
+    /// other class, define neither. Decided on the bounds as typed alone.
+    void check_scalar_definition_bounds(const vhdl::RangeConstraint& range,
+        const vhdl::Declaration& d)
+    {
+        if (!range.left_expression || !range.right_expression) {
+            return;
+        }
+        enum class Domain : std::uint8_t { other, integer, floating };
+        const auto domain = [&](const ExpressionId id) -> std::optional<Domain> {
+            const auto* const bound = node(id);
+            if (bound == nullptr || !typed_.contains(id.value()) || !bound->type) {
+                return std::nullopt;
+            }
+            switch (types_.class_of(bound->type)) {
+            case TypeClass::integer:
+            case TypeClass::universal_integer:
+                return Domain::integer;
+            case TypeClass::floating:
+            case TypeClass::universal_real:
+                return Domain::floating;
+            case TypeClass::none:
+                return std::nullopt;
+            default:
+                return Domain::other;
+            }
+        };
+        const auto left = domain(*range.left_expression);
+        const auto right = domain(*range.right_expression);
+        if (!left || !right || (*left == *right && *left != Domain::other)) {
+            return;
+        }
+        report_once(range.left_expression->value(), "FSIM-VHDL-RANGE-001",
+            "the bounds of a VHDL range must have the same type, integer or floating point: "
+            "the bounds of the range of type '" + d.name
+                + "' are of an integer type and a floating-point type, or of neither "
+                  "(IEEE 1076-2019 5.2.3.1, 5.2.5.1)",
+            range.source.valid() ? range.source : node(*range.left_expression)->source);
+    }
+
+    /// IEEE 1076-1993 7.3.5 (1987-2002): two array types are closely related
+    /// only when, for each index position, the index types are the same or
+    /// closely related. Types::closely_related decides the index types it
+    /// knows; a dimension written as a discrete range has the type of its
+    /// bounds (5.3.2.2), which index_of decides here.
+    void check_conversion_index_types(const Expression& e, const Type& target, const Type& source)
+    {
+        const auto edition = year(scope_of(e));
+        if (edition == 0U || edition >= 2008U || target == source
+            || types_.class_of(target) != TypeClass::array
+            || types_.class_of(source) != TypeClass::array) {
+            return;
+        }
+        const auto dimensions = types_.dimensions(target);
+        if (dimensions != types_.dimensions(source)) {
+            return;
+        }
+        const auto integer_class = [&](const Type& type) {
+            const auto type_class = types_.class_of(type);
+            return type_class == TypeClass::integer || type_class == TypeClass::universal_integer;
+        };
+        for (std::size_t dimension { }; dimension < dimensions; ++dimension) {
+            const auto target_index = index_of(target, dimension);
+            const auto source_index = index_of(source, dimension);
+            if (!target_index || !source_index || target_index == source_index
+                || (integer_class(target_index) && integer_class(source_index))) {
+                continue;
+            }
+            report_once(e.id.value(), "FSIM-VHDL-CONV-002",
+                "a VHDL array type conversion requires closely related index types: index "
+                    + std::to_string(dimension + 1U) + " of " + types_.describe(target) + " is "
+                    + types_.describe(target_index) + ", of the operand's type "
+                    + types_.describe(source_index) + " (IEEE 1076-1993 7.3.5)",
+                e.source);
+            return;
+        }
+    }
+
+    /// Whether `subtype` is an array subtype that is not fully constrained
+    /// (5.3.2.1): its type mark denotes an unconstrained array type, or a
+    /// subtype of one adding no index constraint, and it adds none. False
+    /// when that is not known here.
+    [[nodiscard]] bool unconstrained_array(const vhdl::SubtypeIndication& subtype,
+        const unsigned depth = 0U) const
+    {
+        if (depth > 64U || !subtype.constraints.empty() || !subtype.element_constraints.empty()
+            || types_.class_of(types_.of_subtype(subtype)) != TypeClass::array) {
+            return false;
+        }
+        const auto& mark = subtype.written_type_mark;
+        if (!mark || !mark->analyzed) {
+            return false;
+        }
+        if (mark->standard != support::StandardDeclaration::none) {
+            return true; // the array types of STD.STANDARD are unconstrained (16.3)
+        }
+        const auto* const marked = mark->selected ? declaration(*mark->selected) : nullptr;
+        if (marked == nullptr) {
+            return false;
+        }
+        using Form = vhdl::DeclarationForm;
+        if (marked->form == Form::subtype && marked->subtype) {
+            return unconstrained_array(*marked->subtype, depth + 1U);
+        }
+        if (marked->form == Form::type && marked->declared_type) {
+            const auto* const definition = design_.vhdl_hir.find_type(*marked->declared_type);
+            return definition != nullptr && definition->form == vhdl::TypeForm::array
+                && std::ranges::any_of(definition->array_dimensions,
+                    [](const vhdl::ArrayDimension& dimension) { return dimension.unconstrained; });
+        }
+        return false;
+    }
+
+    /// Whether the aggregate `e` (as written) has an others choice (9.3.3).
+    [[nodiscard]] bool others_choice(const Expression& e)
+    {
+        for (const auto& association : e.associations) {
+            if (association.choice_marker == Marker::vhdl_others_choice) {
+                return true;
+            }
+            for (const auto choice : association.choices) {
+                const auto* const written = node(choice);
+                if (written != nullptr
+                    && (written->kind == ExpressionKind::default_choice
+                        || written->marker == Marker::vhdl_others_choice)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /// Whether the actual `id` may be a name denoting a signal (4.2.2.2);
+    /// false only when it is known to denote none (a literal, an operation,
+    /// a variable, constant or function result). An external name (8.7) or
+    /// an object alias is not decided here.
+    [[nodiscard]] bool may_be_signal(const ExpressionId id)
+    {
+        const auto* const actual = node(id);
+        if (actual == nullptr || actual->marker == Marker::vhdl_external) {
+            return true;
+        }
+        if (actual->referenced_name && actual->referenced_name->selected) {
+            const auto* const named = declaration(*actual->referenced_name->selected);
+            if (named == nullptr || named->form == vhdl::DeclarationForm::alias) {
+                return true;
+            }
+        }
+        for (const auto operand : actual->operands) {
+            const auto* const prefix = node(operand);
+            if (prefix != nullptr && prefix->marker == Marker::vhdl_external) {
+                return true;
+            }
+        }
+        const auto& found = interpret(id);
+        if (found.unmodeled || found.list.empty()) {
+            return true;
+        }
+        return std::ranges::any_of(found.list, [](const Meaning& meaning) { return meaning.signal; });
+    }
+
+    /// The actuals of the call of the subprogram `chosen` declares (4.2.2.2,
+    /// 6.5.7.1, 9.3.3.3): the actual of a formal of class signal is a name
+    /// denoting a signal; an array aggregate with an others choice is the
+    /// actual of no formal that is not of a fully constrained array subtype.
+    /// Whole-formal associations only (a formal designator that is a slice
+    /// name gives the aggregate its index range).
+    void check_call_actuals(const Meaning& chosen, const std::vector<ExpressionId>& actuals,
+        const bool function, const SourceSpanId source)
+    {
+        const auto* const callee = chosen.operation == vhdl::PredefinedOperation::none
+                && chosen.declaration.valid()
+            ? declaration(chosen.declaration)
+            : nullptr;
+        if (callee == nullptr || !callee->callable) {
+            return;
+        }
+        const std::string what = function ? "function" : "procedure";
+        for (std::size_t index { }; index < actuals.size() && index < chosen.formals.size(); ++index) {
+            const auto position = chosen.formals[index];
+            if (position == vhdl::no_formal || position >= callee->callable->formals.size()
+                || (index < chosen.inner.size() && chosen.inner[index].valid())) {
+                continue;
+            }
+            const auto* const formal = declaration(callee->callable->formals[position]);
+            const auto* const actual = node(actuals[index]);
+            if (formal == nullptr || actual == nullptr || vhdl::open_actual(*actual)
+                || (actual->kind == ExpressionKind::aggregate
+                    && (actual->marker == Marker::vhdl_formal_subelements
+                        || actual->marker == Marker::vhdl_formal_subelements_nested))) {
+                continue;
+            }
+            if (formal->object_class == vhdl::ObjectClass::signal && !may_be_signal(actuals[index])) {
+                report_once(actuals[index].value(), "FSIM-VHDL-ASSOC-002",
+                    "the actual for signal formal '" + formal->name + "' of " + what + " '"
+                        + callee->name + "' is not a signal name (IEEE 1076-2019 4.2.2.2, "
+                        "6.5.7.1)",
+                    function ? source : actual->source);
+                continue;
+            }
+            if (actual->kind == ExpressionKind::aggregate && actual->marker == Marker::none
+                && formal->subtype && others_choice(*actual) && unconstrained_array(*formal->subtype)) {
+                report_once(actuals[index].value(), "FSIM-VHDL-ASSOC-003",
+                    "the actual for formal '" + formal->name + "' of " + what + " '" + callee->name
+                        + "' is an array aggregate with an others choice, but the formal is not "
+                          "of a fully constrained array subtype (IEEE 1076-2019 9.3.3.3)",
+                    actual->source);
+            }
+        }
+    }
+
+    /// 7.2: an attribute specification names, by simple names, named
+    /// entities of its entity class declared before it immediately within
+    /// its declarative part; one with `others` or `all` is the last for its
+    /// attribute and entity class there; its value has the attribute's type.
+    /// The entity classes decided: signal, variable, constant, type, subtype.
+    void check_attribute_specification(const vhdl::Declaration& d)
+    {
+        const auto& profile = *d.attribute;
+        using Class = support::VhdlEntityClass;
+        using Form = vhdl::DeclarationForm;
+        const auto* const attribute = profile.designator && profile.designator->analyzed
+                && profile.designator->selected
+            ? declaration(*profile.designator->selected)
+            : nullptr;
+        const std::uint64_t attribute_key = attribute != nullptr
+            ? (std::uint64_t { 1 } << 63U) | attribute->id.value()
+            : support::vhdl_symbol(d.name).index();
+        const auto key = std::tuple { d.scope.value(), attribute_key,
+            static_cast<std::uint8_t>(profile.entity_class_kind) };
+        const bool closed = closed_specifications_.contains(key);
+        if (profile.name_list != support::VhdlEntityNameList::designators) {
+            closed_specifications_.insert(key);
+        }
+        const auto decided = profile.entity_class_kind == Class::signal
+            || profile.entity_class_kind == Class::variable
+            || profile.entity_class_kind == Class::constant
+            || profile.entity_class_kind == Class::type
+            || profile.entity_class_kind == Class::subtype;
+        const auto class_of_entity = [&](const vhdl::Declaration& entity) {
+            // A subprogram formal's class follows its mode and explicit
+            // class (6.5.2), which its form does not keep.
+            if (entity.form == Form::port && callables_.contains(entity.scope.value())) {
+                return true;
+            }
+            switch (profile.entity_class_kind) {
+            case Class::signal:
+                return entity.form == Form::signal || entity.form == Form::port;
+            case Class::variable:
+                return entity.form == Form::variable;
+            case Class::constant:
+                return entity.form == Form::constant || entity.form == Form::generic_constant;
+            case Class::type:
+                return entity.form == Form::type;
+            case Class::subtype:
+                return entity.form == Form::subtype;
+            default:
+                return true;
+            }
+        };
+        const auto* const region = regions_.find(d.scope);
+        for (const auto& entity : profile.entity_names) {
+            if (closed) {
+                report_once(d.id.value() | 0x80000000U, "FSIM-VHDL-ATTR-001",
+                    "an attribute specification for '" + entity.spelling
+                        + "' follows one for others or all (IEEE 1076-2019 7.2)",
+                    d.source);
+                break;
+            }
+            if (!decided) {
+                continue;
+            }
+            const auto parts = selected_parts(entity);
+            if (parts.size() > 1U) {
+                report_once(d.id.value() | 0x80000000U, "FSIM-VHDL-ATTR-001",
+                    "an attribute specification names entities by simple names: '"
+                        + entity.spelling + "' is no entity tag (IEEE 1076-2019 7.2)",
+                    d.source);
+                continue;
+            }
+            if (parts.size() != 1U || region == nullptr) {
+                continue;
+            }
+            const auto declared = region->declared.find(parts.front().index());
+            if (declared == region->declared.end()) {
+                continue;
+            }
+            const auto visible = lookup_.visible(parts.front(), d.scope, regions_.begin(d.source));
+            bool any { };
+            bool before { };
+            bool matching { };
+            bool alias { };
+            for (const auto id : declared->second) {
+                const auto* const entity_declaration = declaration(id);
+                if (entity_declaration == nullptr
+                    || entity_declaration->form == Form::attribute_declaration
+                    || entity_declaration->form == Form::attribute_specification) {
+                    continue;
+                }
+                any = true;
+                alias = alias || entity_declaration->form == Form::alias;
+                if (std::ranges::find(visible.candidates, id) != visible.candidates.end()) {
+                    before = true;
+                    matching = matching || class_of_entity(*entity_declaration);
+                }
+            }
+            if (!any || alias) {
+                continue;
+            }
+            if (!before) {
+                report_once(d.id.value() | 0x80000000U, "FSIM-VHDL-ATTR-001",
+                    "attribute specification names '" + entity.spelling
+                        + "' before its declaration (IEEE 1076-2019 7.2)",
+                    d.source);
+            } else if (!matching) {
+                report_once(d.id.value() | 0x80000000U, "FSIM-VHDL-ATTR-001",
+                    "'" + entity.spelling + "' is not of entity class " + profile.entity_class
+                        + " (IEEE 1076-2019 7.2)",
+                    d.source);
+            }
+        }
+        // The value has the type of the attribute (7.2).
+        const auto value = profile.value ? profile.value : d.initializer;
+        if (attribute == nullptr || attribute->form != Form::attribute_declaration || !value) {
+            return;
+        }
+        const auto* const subtype = attribute->subtype ? &*attribute->subtype
+            : attribute->attribute && attribute->attribute->subtype ? &*attribute->attribute->subtype
+                                                                    : nullptr;
+        const auto type = subtype != nullptr ? types_.of_subtype(*subtype) : Type { };
+        if (unknown_type(type)) {
+            return;
+        }
+        const auto& found = interpret(*value);
+        // The value is an expression of the attribute's type (7.2): typed
+        // in that context when it fits, as a constant's initial value is.
+        if (found.unmodeled) {
+            (void)select(*value, type);
+            return;
+        }
+        if (found.list.empty()) {
+            return;
+        }
+        if (operand_cost(*value, type)) {
+            (void)select(*value, type);
+            return;
+        }
+        const auto* const written = node(*value);
+        report_once(value->value(), "FSIM-VHDL-ATTR-001",
+            "the value of attribute '" + d.name + "' does not have the attribute's type "
+                + types_.describe(type) + " (IEEE 1076-2019 7.2)",
+            written != nullptr ? written->source : d.source);
     }
 
     /// A subprogram instance whose copy is not made yet (4.4): its profile
@@ -2145,7 +2941,7 @@ private:
     /// method a method alias's signature names (6.6.3); empty when the
     /// prefix is no object of a protected type.
     [[nodiscard]] std::vector<Profile> method_overloads(const vhdl::Name& name,
-        const support::SymbolId designator) const
+        const support::SymbolId designator, const unsigned depth = 0U) const
     {
         std::vector<Profile> result;
         const auto* object = name.selected ? declaration(*name.selected) : nullptr;
@@ -2181,11 +2977,13 @@ private:
             return result;
         }
         auto type = types_.of_subtype(*object->subtype);
-        // A mirror of the compiler-served STD.REFLECTION (2019 16.12) is
-        // an access value designating a protected type, implicitly
-        // dereferenced by the selected name (8.3); the methods are the
-        // package's (5.6.2), which have no declarations.
-        if (type.kind == Type::Kind::served && types_.class_of(type) == TypeClass::access) {
+        // 8.3: a prefix that denotes an access value is implicitly
+        // dereferenced (`p.m` and `p.all.m` with p of an access type
+        // designating a protected type, 5.4.1): the methods are those of
+        // the designated protected type (5.6.2). A mirror of the
+        // compiler-served STD.REFLECTION (2019 16.12) is such an access
+        // value; its methods are the package's, which have no declarations.
+        if (types_.class_of(type) == TypeClass::access) {
             type = types_.designated(type);
         }
         if (type.kind == Type::Kind::served) {
@@ -2208,10 +3006,35 @@ private:
         }
         for (const auto id : definition->protected_members) {
             const auto* const member = declaration(id);
-            if (member != nullptr && member->callable
-                && support::vhdl_symbol(member->name) == member_designator) {
+            if (member == nullptr || !(support::vhdl_symbol(member->name) == member_designator)) {
+                continue;
+            }
+            if (member->callable) {
                 auto profile = operations_.of_declaration(*member);
                 if (signature == nullptr || alias_signature_matches(*signature, profile)) {
+                    result.push_back(std::move(profile));
+                }
+                continue;
+            }
+            // 5.6.2 (2019), 6.6.3: a method alias the protected type
+            // declares (`alias inc1 is c1.increment [];` of its private
+            // variable c1) denotes the method of the target's object whose
+            // profile its signature names: `obj.inc1` calls it.
+            if (member->form != vhdl::DeclarationForm::alias || !member->alias_signature
+                || !member->alias_target || !member->alias_target->selected) {
+                continue;
+            }
+            const auto target_parts = selected_parts(*member->alias_target);
+            if (target_parts.size() < 2U) {
+                continue;
+            }
+            if (depth > 64U) {
+                throw std::logic_error { "VHDL typing: a method alias refers to itself" };
+            }
+            for (auto& profile :
+                method_overloads(*member->alias_target, target_parts.back(), depth + 1U)) {
+                if (alias_signature_matches(*member->alias_signature, profile)
+                    && (signature == nullptr || alias_signature_matches(*signature, profile))) {
                     result.push_back(std::move(profile));
                 }
             }
@@ -2241,6 +3064,36 @@ private:
 
     /// Whether `name` selects a method of a protected-type object (5.6.2):
     /// the prefix denotes an object.
+    /// The implicit dereference of the method call `name` (`p.m`, p an
+    /// object of an access type designating a protected type; 8.3, 5.6.2):
+    /// the bit of the method's part (vhdl::Expression::implicit_dereferences);
+    /// none for `p.all.m` or an alias of a method (6.6.3).
+    [[nodiscard]] std::uint64_t method_dereferences(const vhdl::Name& name) const
+    {
+        if (!method_name(name)) {
+            return 0U;
+        }
+        const auto parts = selected_parts(name);
+        static const auto all = support::vhdl_symbol("all"); // interned once
+        if (parts.size() < 2U || parts.size() > 64U || parts[parts.size() - 2U] == all
+            || (name.selected_parts != 0U && name.selected_parts + 1U != parts.size())) {
+            return 0U;
+        }
+        const auto* object = declaration(*name.selected);
+        if (object != nullptr && object->form == vhdl::DeclarationForm::alias) {
+            if (object->alias_signature || !object->alias_target
+                || !object->alias_target->selected) {
+                return 0U;
+            }
+            object = declaration(*object->alias_target->selected);
+        }
+        if (object == nullptr || !object->subtype
+            || types_.class_of(types_.of_subtype(*object->subtype)) != TypeClass::access) {
+            return 0U;
+        }
+        return std::uint64_t { 1 } << (parts.size() - 1U);
+    }
+
     [[nodiscard]] bool method_name(const vhdl::Name& name) const
     {
         if (!name.selected) {
@@ -2310,14 +3163,15 @@ private:
     /// is not made yet (4.4), or `I.F` of a package instance whose copy is
     /// not made (4.9): the profile is known from the copy.
     [[nodiscard]] bool generic_named(const support::SymbolId designator,
-        const ScopeId scope, const SourceSpanId source, const vhdl::Name& name) const
+        const ScopeId scope, const SourceSpanId source, const vhdl::Name& name)
     {
         const auto generic = [&](const DeclarationId id) {
             const auto* found = declaration(id);
-            if (found == nullptr) {
+            if (found == nullptr || !generic_subprogram(*found)) {
                 return false;
             }
-            return generic_subprogram(*found);
+            note_pending_instance(*found);
+            return true;
         };
         const auto parts = selected_parts(name);
         if (parts.size() > 1U) {
@@ -2443,6 +3297,22 @@ private:
         return false;
     }
 
+    /// The designator an operator node looks up (4.2, 9.2, 12.3): the symbol
+    /// of the operator the parser assigned (Expression::operator_symbol,
+    /// gate BD2 E7.0), interned once per operator.
+    [[nodiscard]] static support::SymbolId operator_designator(const support::VhdlOperator op)
+    {
+        static const auto designators = [] {
+            std::array<support::SymbolId, support::vhdl_operator_texts.size()> table { };
+            for (std::size_t index { }; index < table.size(); ++index) {
+                table[index] = support::vhdl_symbol(support::vhdl_operator_texts[index]);
+            }
+            return table;
+        }();
+        const auto index = static_cast<std::size_t>(op);
+        return index < designators.size() ? designators[index] : designators.front();
+    }
+
     /// The name of an operator symbol call `P."-"(x)` (4.2.1, 8.3): its
     /// expanded name selects the operator from P; an operator written as an
     /// expression has none (nullptr).
@@ -2458,18 +3328,28 @@ private:
         // `P."+"(a, b)` (4.2.1, 8.3): the operator is selected from the
         // package P, not by visibility.
         const bool selected = expanded_name != nullptr && selected_parts(*expanded_name).size() > 1U;
-        if (unmodeled_operand(e, first)
-            || (selected ? undeclared(selected_parts(*expanded_name).back(), e.scope, e.source,
-                               *expanded_name)
-                        || generic_named(selected_parts(*expanded_name).back(), e.scope, e.source,
-                            *expanded_name)
-                         : lookup_.visible(designator, e.scope, regions_.begin(e.source)).undeclared)) {
+        const char* unmodeled = nullptr;
+        if (unmodeled_operand(e, first)) {
+            unmodeled = "an operand is unmodeled";
+        } else if (selected) {
+            if (undeclared(selected_parts(*expanded_name).back(), scope_of(e), e.source,
+                    *expanded_name)) {
+                unmodeled = "the selected prefix declares no such operator (a package without declarations)";
+            } else if (generic_named(selected_parts(*expanded_name).back(), scope_of(e), e.source,
+                           *expanded_name)) {
+                unmodeled = "the operator is selected from a generic-named prefix";
+            }
+        } else if (lookup_.visible(designator, scope_of(e), regions_.begin(e.source)).undeclared) {
+            unmodeled = "a package without declarations supplies the operator";
+        }
+        if (unmodeled != nullptr) {
             // An operator a package without declarations supplies (the
             // Synopsys packages, BD2) is census-counted, not typed.
+            note_undecided(e, unmodeled);
             result.unmodeled = true;
             return result;
         }
-        for (const auto& profile : overloads(designator, e.scope, e.source,
+        for (const auto& profile : overloads(designator, scope_of(e), e.source,
                  selected ? expanded_name : nullptr)) {
             if (profile.parameters.size() != e.operands.size() - first
                 || !function_profile(profile)) {
@@ -2479,7 +3359,11 @@ private:
                 result.list.push_back(std::move(*meaning));
             }
         }
-        return without_open(std::move(result));
+        result = without_open(std::move(result));
+        if (result.unmodeled) {
+            note_undecided(e, "an interpretation has a parameter of unknown type (open)");
+        }
+        return result;
     }
 
     /// A node one of whose interpretations has a parameter of unknown type
@@ -2501,8 +3385,21 @@ private:
             return attribute(e);
         }
         if (e.operator_symbol_call) {
-            return operation(e, support::vhdl_symbol(e.text), 0U,
-                e.referenced_name ? &*e.referenced_name : nullptr);
+            // 4.5.2, 9.3.4: an operator symbol call is the operator applied
+            // to its actuals; its designator is the operator the parser
+            // stored (gate BD2 E7.0), never its text. The parser makes such
+            // a call an operator node; a call node without a stored
+            // operator is not modeled.
+            if (e.operator_symbol == support::VhdlOperator::none) {
+                if (support::trace_enabled(support::TraceChannel::vhdl_typing)) {
+                    trace_typing(support::TraceChannel::vhdl_typing, e.source,
+                        "operator symbol call '" + e.text
+                            + "' has no stored operator: left untyped (unmodeled)");
+                }
+                result.unmodeled = true;
+                return result;
+            }
+            return operation(e, operator_designator(e.operator_symbol), 0U, operator_name(e));
         }
         if (!e.referenced_name) {
             result.unmodeled = true;
@@ -2549,6 +3446,15 @@ private:
                 // An index constraint (5.3.2.2): `T(1 to N)` is a subtype.
                 if (types_.class_of(prefix->type) != TypeClass::array
                     || types_.dimensions(prefix->type) != e.operands.size()) {
+                    // A type mark of no array type takes no index
+                    // constraint (5.3.2.2): `T(x)` is a type conversion
+                    // (9.3.6), whose operand is an expression (9.1).
+                    if (e.operands.size() == 1U
+                        && types_.class_of(prefix->type) != TypeClass::array
+                        && types_.class_of(prefix->type) != TypeClass::access
+                        && types_.class_of(prefix->type) != TypeClass::none) {
+                        (void)report_no_value(e.operands.front(), false);
+                    }
                     result.unmodeled = true;
                     return result;
                 }
@@ -2566,6 +3472,25 @@ private:
             }
             if (prefix && prefix->type_mark) {
                 if (e.operands.size() != 1U) {
+                    // 9.3.6: a type conversion has one operand; a type mark
+                    // with a list of expressions (no discrete range) is no
+                    // index constraint either (5.3.2.2).
+                    if (std::ranges::all_of(e.operands, [&](const ExpressionId operand) {
+                            const auto* const written = node(operand);
+                            if (written == nullptr || range_node(*written)) {
+                                return false;
+                            }
+                            const auto& found = interpret(operand);
+                            return !found.unmodeled && !found.list.empty()
+                                && std::ranges::none_of(found.list, [](const Meaning& meaning) {
+                                       return meaning.range || meaning.type_mark;
+                                   });
+                        })) {
+                        report_once(e.id.value(), "FSIM-VHDL-CONV-001",
+                            "the VHDL type conversion '" + shown(e)
+                                + "' has more than one operand (IEEE 1076-2019 9.3.6)",
+                            e.source);
+                    }
                     result.unmodeled = true;
                     return result;
                 }
@@ -2580,8 +3505,12 @@ private:
             }
             if (prefix) {
                 auto type = prefix->type;
+                // The named object's own dereferences, and the prefix's
+                // (8.4, 8.5: an indexed or slice name of an access value).
+                auto dereferences = prefix->dereferences;
                 if (types_.class_of(type) == TypeClass::access) {
                     type = types_.designated(type);
+                    dereferences |= 1U;
                 }
                 if (types_.class_of(type) == TypeClass::array && e.operands.size() == 1U
                     && discrete_ranges(e, 0U)) {
@@ -2596,6 +3525,7 @@ private:
                     meaning.kind = Interpretation::slice;
                     meaning.declaration = prefix->declaration;
                     meaning.signal = prefix->signal;
+                    meaning.dereferences = dereferences;
                     meaning.cost = *cost;
                     meaning.operands = { want };
                     meaning.formals.resize(1U, vhdl::no_formal);
@@ -2609,6 +3539,7 @@ private:
                     meaning.kind = Interpretation::index;
                     meaning.declaration = prefix->declaration;
                     meaning.signal = prefix->signal;
+                    meaning.dereferences = dereferences;
                     for (std::size_t dimension { }; dimension < e.operands.size(); ++dimension) {
                         const auto want = index_of(type, dimension);
                         const auto cost = operand_cost(e.operands[dimension], want);
@@ -2626,26 +3557,36 @@ private:
                 return result;
             }
         }
-        // A function call (a method of a protected object too, 5.6.2).
+        // A function call (a method of a protected object too, 5.6.2). Its
+        // actuals decide among the overloads as a procedure call's do
+        // (12.5): the group of the subelement associations of one formal
+        // (6.5.7.1) is modeled when its actuals are, and OPEN supplies no
+        // value (6.5.7.1: the formal's default is used), so it fits every
+        // formal (operand_cost) and leaves the call typed.
         if (unmodeled_method(name, parts.back())
-            || undeclared(parts.back(), e.scope, e.source, name)
-            || generic_named(parts.back(), e.scope, e.source, name)
-            || unmodeled_operand(e, 0U)) {
+            || undeclared(parts.back(), scope_of(e), e.source, name)
+            || generic_named(parts.back(), scope_of(e), e.source, name)
+            || std::ranges::any_of(e.operands, [&](const ExpressionId operand) {
+                   const auto* const actual = node(operand);
+                   return !(actual != nullptr && vhdl::open_actual(*actual))
+                       && actual_unmodeled(operand);
+               })) {
             result.unmodeled = true;
             return result;
         }
-        for (const auto& profile : overloads(parts.back(), e.scope, e.source, &name)) {
+        for (const auto& profile : overloads(parts.back(), scope_of(e), e.source, &name)) {
             if (!function_profile(profile)) {
                 continue;
             }
             if (auto meaning = apply(profile, e.operands, e.argument_symbols, 0U)) {
+                meaning->dereferences = method_dereferences(name);
                 result.list.push_back(std::move(*meaning));
             }
         }
         // A call without actuals whose result is indexed: `f(i)` with an f
         // every formal of which has a default, returning an array (8.4,
         // 4.2.2.1).
-        for (const auto& profile : overloads(parts.back(), e.scope, e.source, &name)) {
+        for (const auto& profile : overloads(parts.back(), scope_of(e), e.source, &name)) {
             if (!profile.result
                 || !std::ranges::all_of(profile.defaults, [](const bool d) { return d; })
                 || profile.defaults.size() != profile.parameters.size()
@@ -2716,6 +3657,7 @@ private:
                                                    : Interpretation::slice;
                 meaning.type_mark = candidate.type_mark;
                 meaning.signal = candidate.signal;
+                meaning.dereferences = !candidate.type_mark && !(type == candidate.type) ? 1U : 0U;
                 meaning.operands = { candidate.type, want };
                 meaning.cost = candidate.cost + *cost;
                 result.list.push_back(std::move(meaning));
@@ -2729,6 +3671,7 @@ private:
             meaning.type = types_.element(type);
             meaning.kind = Interpretation::index;
             meaning.signal = candidate.signal;
+            meaning.dereferences = !candidate.type_mark && !(type == candidate.type) ? 1U : 0U;
             meaning.operands.push_back(candidate.type);
             meaning.cost = candidate.cost;
             bool ok = true;
@@ -2784,6 +3727,7 @@ private:
                                                : Interpretation::slice;
             meaning.type_mark = candidate.type_mark;
             meaning.signal = candidate.signal;
+            meaning.dereferences = !candidate.type_mark && !(type == candidate.type) ? 1U : 0U;
             meaning.operands = { candidate.type, want, want };
             meaning.cost = candidate.cost + *left + *right;
             result.list.push_back(std::move(meaning));
@@ -2858,7 +3802,7 @@ private:
     {
         Interpretations result;
         const auto symbol = support::vhdl_symbol(e.marker_argument);
-        const auto resolution = lookup_.visible(symbol, e.scope, regions_.begin(e.source));
+        const auto resolution = lookup_.visible(symbol, scope_of(e), regions_.begin(e.source));
         // The unit name a physical literal uses (5.2.4.1): a declared unit
         // (its declaration) or a unit of STD.STANDARD.TIME (its row).
         struct Found {
@@ -3002,10 +3946,68 @@ private:
         return result;
     }
 
+    /// 8.3: `F.e`, F the simple name of one function and the name outside
+    /// it, selects an element of the record F's call without actuals
+    /// returns: reported when the result type is a scalar or array type, or
+    /// a record type without that element (an expanded name of F's own
+    /// declarations is written only within F). True when reported.
+    bool report_function_result_selection(const Expression& e, const support::SymbolId element)
+    {
+        const auto* const prefix = node(e.operands.front());
+        if (e.marker != Marker::vhdl_member || prefix == nullptr
+            || prefix->kind != ExpressionKind::name || !prefix->referenced_name) {
+            return false;
+        }
+        const auto& name = *prefix->referenced_name;
+        if (!name.analyzed || name.overloads.size() != 1U || name.selected_parts != 0U) {
+            return false;
+        }
+        const auto* const function = declaration(name.overloads.front());
+        if (function == nullptr || !function->callable || !function->callable->function
+            || !function->callable->return_type) {
+            return false;
+        }
+        if (function->nested_scope
+            && semantic::scope_within(design_.semantics, scope_of(e), *function->nested_scope)) {
+            return false;
+        }
+        const auto result = types_.of_subtype(*function->callable->return_type);
+        if (unknown_type(result)) {
+            return false;
+        }
+        switch (types_.class_of(result)) {
+        case TypeClass::record:
+            if (!types_.lacks_record_element(result, element)) {
+                return false;
+            }
+            break;
+        case TypeClass::enumeration:
+        case TypeClass::integer:
+        case TypeClass::floating:
+        case TypeClass::physical:
+        case TypeClass::array:
+            break;
+        default:
+            return false; // access, protected, file: selected through the value
+        }
+        report_once(e.id.value(), "FSIM-VHDL-NAME-010",
+            "expanded name '" + prefix->text + "." + e.marker_argument
+                + "' does not denote a declaration of the construct named by its prefix, "
+                  "nor an element of the function's result (IEEE 1076-2019 8.3)",
+            e.source);
+        return true;
+    }
+
     Interpretations member(const Expression& e)
     {
         Interpretations result;
         if (e.operands.size() != 1U) {
+            result.unmodeled = true;
+            return result;
+        }
+        if (report_function_result_selection(e, support::vhdl_symbol(e.marker_argument.empty()
+                    ? std::string_view { e.text }
+                    : std::string_view { e.marker_argument }))) {
             result.unmodeled = true;
             return result;
         }
@@ -3019,7 +4021,8 @@ private:
                 : std::string_view { e.marker_argument });
         for (const auto& candidate : prefix.list) {
             auto type = candidate.type;
-            if (types_.class_of(type) == TypeClass::access) {
+            const bool dereferenced = types_.class_of(type) == TypeClass::access;
+            if (dereferenced) {
                 type = types_.designated(type);
             }
             const auto selected = types_.record_element(type, element);
@@ -3028,6 +4031,7 @@ private:
             }
             Meaning meaning;
             meaning.type = selected;
+            meaning.dereferences = dereferenced ? 1U : 0U;
             meaning.kind = Interpretation::member;
             meaning.signal = candidate.signal;
             meaning.operands = { candidate.type };
@@ -3073,7 +4077,7 @@ private:
     Interpretations user_attribute(const Expression& e, const support::SymbolId designator)
     {
         Interpretations result;
-        const auto resolution = lookup_.visible(designator, e.scope, regions_.begin(e.source));
+        const auto resolution = lookup_.visible(designator, scope_of(e), regions_.begin(e.source));
         const vhdl::Declaration* found = nullptr;
         for (const auto id : resolution.candidates) {
             const auto* candidate = declaration(id);
@@ -3104,6 +4108,933 @@ private:
         return result;
     }
 
+    // ---- user-defined attribute names (7.2, 8.6) ------------------------
+
+    /// A named entity an attribute specification can decorate (7.2): a
+    /// declaration (aliases followed, 6.6, 8.6), a design unit, or a
+    /// statement label without a declaration of its own (11.1). `region`
+    /// is the declarative region whose attribute specifications may
+    /// decorate it; `designator` the simple name of a unit or label.
+    struct AttributedEntity {
+        enum class Kind : std::uint8_t { declaration, unit, label };
+        Kind kind { Kind::declaration };
+        DeclarationId declaration;
+        UnitId unit;
+        ScopeId region;
+        support::SymbolId designator;
+    };
+
+    /// Whether `e` is a user-defined attribute name the parser wrote
+    /// (`x'a`, operand 0 the prefix) and typing has not given its value.
+    [[nodiscard]] bool unbound_user_attribute(const Expression& e) const
+    {
+        if (e.user_attribute_value || e.kind != vhdl::ExpressionKind::call
+            || e.marker != support::ExpressionMarker::none || e.operands.size() != 1U
+            || e.text.size() < 2U || e.text.front() != '\'') {
+            return false;
+        }
+        return !predefined_attribute(
+            support::vhdl_symbol(std::string_view { e.text }.substr(1U)), year(e.scope));
+    }
+
+    /// 7.2, 8.6: every user-defined attribute name of the units typed here
+    /// becomes the qualified expression of its attribute's type mark whose
+    /// operand is a copy of the value of the specification decorating the
+    /// named entity its prefix denotes (bind_user_attribute).
+    void bind_user_attribute_names()
+    {
+        std::vector<ExpressionId> names;
+        for (const auto position : owned_positions(&CompiledVhdlUnitItems::expressions)) {
+            const auto& e = design_.vhdl_hir.expressions()[position];
+            if (unbound_user_attribute(e)) {
+                names.push_back(e.id);
+            }
+        }
+        for (const auto id : names) {
+            bind_user_attribute(id, 0U);
+        }
+    }
+
+    /// The attribute name `id` (`x'a`): the named entity its prefix
+    /// denotes as name analysis stored it (with the signature after it,
+    /// 8.6), and the attribute specification decorating that entity with an
+    /// attribute whose simple name is the designator (12.3 i: the attribute
+    /// is visible by selection there; 7.2: the specification is declared in
+    /// the declarative part that declares the entity and precedes the name).
+    /// The node becomes the qualified expression of the attribute
+    /// declaration's type mark (6.7, 9.3.5; the mark as analysis resolved it
+    /// where the attribute is declared) whose operand is a copy of the
+    /// specification's value; the copy keeps the specification's names and
+    /// text positions (12.3).
+    void bind_user_attribute(const ExpressionId id, const unsigned depth)
+    {
+        const auto* const found = node(id);
+        if (found == nullptr || !unbound_user_attribute(*found)) {
+            return;
+        }
+        const Expression written = *found;
+        const auto designator_text = std::string { std::string_view { written.text }.substr(1U) };
+        const auto designator = support::vhdl_symbol(designator_text);
+        const auto at = regions_.begin(written.source);
+        const auto* const prefix = node(written.operands.front());
+        if (prefix == nullptr || !prefix->referenced_name) {
+            return;
+        }
+        const auto prefix_name = *prefix->referenced_name;
+        const auto prefix_text = std::string { prefix_name.spelling.empty()
+                ? prefix_name.text() : std::string_view { prefix_name.spelling } };
+        if (prefix_name.selected_parts != 0U) {
+            report_once(id.value(), "FSIM-VHDL-ATTR-002",
+                "the prefix of the attribute name '" + prefix_text + "'" + designator_text
+                    + "' denotes an element of an object, which no attribute decorates "
+                      "(IEEE 1076-2019 8.6)",
+                written.source);
+            return;
+        }
+        const auto entities = attributed_entities(prefix_name, written);
+        // The specifications decorating each entity the prefix denotes.
+        std::vector<const vhdl::Declaration*> decorated;
+        for (const auto& entity : entities) {
+            const auto specifications = decorating_specifications(entity, designator, at);
+            decorated.insert(decorated.end(), specifications.begin(), specifications.end());
+        }
+        if (decorated.size() > 1U
+            || (decorated.size() == 1U && entities.size() > 1U)) {
+            report_once(id.value(), "FSIM-VHDL-ATTR-002",
+                "the attribute name '" + prefix_text + "'" + designator_text
+                    + "' is ambiguous: its prefix denotes several named entities (overloaded "
+                      "subprograms or enumeration literals a signature selects one of), or "
+                      "several attributes of that name decorate it (IEEE 1076-2019 8.6, 12.3)",
+                written.source);
+            return;
+        }
+        if (decorated.empty()) {
+            // An attribute of that name visible where the name is written
+            // (an attribute declaration or STD.STANDARD's FOREIGN) decorates
+            // no named entity the prefix denotes (7.2 NOTE 1); otherwise the
+            // designator names no attribute at all.
+            const auto visible = lookup_.visible(designator, scope_of(written), at);
+            const auto declared = std::ranges::any_of(visible.candidates,
+                                      [&](const DeclarationId candidate) {
+                                          const auto* const found = declaration(candidate);
+                                          return found != nullptr
+                                              && found->form
+                                                  == vhdl::DeclarationForm::attribute_declaration;
+                                      })
+                || std::ranges::any_of(visible.standard, [](const StandardEntry& entry) {
+                       return entry.kind == StandardEntry::Kind::attribute;
+                   });
+            if (declared) {
+                report_once(id.value(), "FSIM-VHDL-ATTR-002",
+                    "'" + prefix_text + "' has no attribute '" + designator_text
+                        + "': no attribute specification of it decorates the named entity '"
+                        + prefix_text + "' before this name (IEEE 1076-2019 7.2, 8.6)",
+                    written.source);
+            } else {
+                report_once(id.value(), "FSIM-VHDL-SEM-030",
+                    "'" + designator_text
+                        + "' is no predefined attribute, no attribute of that name decorates '"
+                        + prefix_text
+                        + "', and no attribute declaration of it is visible (IEEE 1076-2019 "
+                          "8.6, 12.3)",
+                    written.source);
+            }
+            return;
+        }
+        const auto* const specification = decorated.front();
+        const auto value = specification->attribute->value
+            ? specification->attribute->value
+            : specification->initializer;
+        // The attribute the specification's designator denotes where it is
+        // written (7.2): an attribute declaration, or STD.STANDARD's FOREIGN.
+        const auto& specified = *specification->attribute->designator;
+        const auto* const attribute
+            = specified.selected ? declaration(*specified.selected) : nullptr;
+        const auto standard = specified.standard;
+        // The attribute declaration's type mark, as name analysis resolved
+        // it where the attribute is declared (6.7); FOREIGN's is STRING.
+        std::optional<vhdl::Name> mark;
+        if (attribute != nullptr) {
+            const auto* const subtype = attribute->attribute && attribute->attribute->subtype
+                ? &*attribute->attribute->subtype
+                : attribute->subtype ? &*attribute->subtype : nullptr;
+            if (subtype != nullptr && subtype->written_type_mark
+                && subtype->written_type_mark->analyzed) {
+                mark = *subtype->written_type_mark;
+            }
+        } else if (standard == support::StandardDeclaration::attribute_foreign) {
+            vhdl::Name string;
+            string.spelling = "string";
+            string.canonical = "string";
+            string.symbol = support::vhdl_symbol("string");
+            string.standard = support::StandardDeclaration::string;
+            string.analyzed = true;
+            mark = std::move(string);
+        }
+        if (!value || !mark) {
+            return;
+        }
+        if (support::trace_enabled(support::TraceChannel::vhdl_typing)) {
+            trace_typing(support::TraceChannel::vhdl_typing, written.source,
+                "user attribute '" + designator_text + "' of '" + prefix_text
+                    + "': the value of the specification at "
+                    + trace_source_text(design_.semantics, specification->source));
+        }
+        // A user-defined attribute name in the value is given its own value
+        // first (where the specification is written), then copied.
+        if (depth > 64U) {
+            report_once(id.value(), "FSIM-VHDL-ATTR-002",
+                "the value of attribute '" + designator_text + "' of '" + prefix_text + "' depends on itself (IEEE 1076-2019 7.2)",
+                written.source);
+            return;
+        }
+        for (const auto inner : value_nodes(*value)) {
+            bind_user_attribute(inner, depth + 1U);
+        }
+        // The value takes the place of the prefix, which no node refers to
+        // once the attribute name denotes the value (a prefix is one name
+        // node: 8.6, its element forms are rejected above).
+        const auto copy = copy_value(*value, written.scope, written.origin, written.operands.front());
+        if (support::trace_enabled(support::TraceChannel::vhdl_typing)) {
+            trace_typing(support::TraceChannel::vhdl_typing, written.source,
+                "user attribute '" + designator_text + "' of '" + prefix_text + "': value node #"
+                    + std::to_string(copy.value())
+                    + (copy == written.operands.front() ? " replaces the prefix node"
+                                                       : " is a new node"));
+        }
+        auto& target = *node(id);
+        mark->source = written.source;
+        target.text.clear();
+        target.marker = support::ExpressionMarker::vhdl_qualified;
+        target.marker_argument = mark->spelling.empty() ? std::string { mark->text() }
+                                                        : mark->spelling;
+        target.referenced_name = *mark;
+        target.qualified_type_mark = std::move(*mark);
+        target.operands = { copy };
+        target.nominal_type.clear();
+        target.attribute_signature.reset();
+        target.user_attribute_value = true;
+    }
+
+    /// 7.2: "An attribute specification for an attribute of a design unit
+    /// (i.e., an entity declaration, an architecture, a configuration, or a
+    /// package) shall appear immediately within the declarative part of
+    /// that design unit." A specification of one of those entity classes
+    /// in a design unit of another kind, in a region nested in the design
+    /// unit's (a block, process or subprogram), or naming a design unit
+    /// other than the one it is written in, is FSIM-VHDL-SEM-118. The design unit
+    /// is the one whose region holds the specification (a package body's
+    /// is its package's, 12.1 d); a package declared as a declarative item
+    /// (4.7) is no design unit.
+    void check_design_unit_specifications()
+    {
+        using Class = support::VhdlEntityClass;
+        for (const auto position : owned_positions(&CompiledVhdlUnitItems::declarations)) {
+            const auto& d = design_.vhdl_hir.declarations()[position];
+            if (d.form != vhdl::DeclarationForm::attribute_specification || !d.attribute) {
+                continue;
+            }
+            const auto& profile = *d.attribute;
+            std::optional<vhdl::UnitKind> required;
+            switch (profile.entity_class_kind) {
+            case Class::entity:
+                required = vhdl::UnitKind::entity;
+                break;
+            case Class::architecture:
+                required = vhdl::UnitKind::architecture;
+                break;
+            case Class::package:
+                required = vhdl::UnitKind::package;
+                break;
+            case Class::configuration:
+                required = vhdl::UnitKind::configuration;
+                break;
+            default:
+                break;
+            }
+            const auto* const unit = required ? regions_.unit_of(d.scope) : nullptr;
+            if (unit == nullptr) {
+                continue;
+            }
+            // Immediately within: the unit's own region, not a block,
+            // process or subprogram in it (vests tc3106).
+            bool outside = unit->kind != *required || unit->scope != d.scope;
+            if (!outside && profile.name_list == support::VhdlEntityNameList::designators) {
+                const auto unit_symbol = support::vhdl_symbol(
+                    support::encode_vhdl_identifier(unit->name, unit->extended_name));
+                for (const auto& written : profile.entity_names) {
+                    const auto parts = selected_parts(written);
+                    if (parts.size() == 1U && parts.front() != unit_symbol) {
+                        outside = true;
+                    }
+                }
+            }
+            if (outside) {
+                error("FSIM-VHDL-SEM-118",
+                    "an attribute of a design unit must be specified in that unit's own "
+                    "declarative part (IEEE 1076-2019 7.2)",
+                    d.source);
+            }
+        }
+    }
+
+    // ---- the FOREIGN attribute (7.2, 16.3, 20.2.4) ----------------------
+
+    /// The value of a FOREIGN specification when it is a string literal.
+    [[nodiscard]] std::optional<std::string> foreign_value(
+        const vhdl::Declaration& specification) const
+    {
+        const auto value = specification.attribute->value
+            ? specification.attribute->value
+            : specification.initializer;
+        const auto* const found = value ? design_.vhdl_hir.find_expression(*value) : nullptr;
+        if (found == nullptr || !found->decoded_string) {
+            return std::nullopt;
+        }
+        return *found->decoded_string;
+    }
+
+    /// 7.2, 20.2.4 (14.4.1, 20.4.2): each subprogram declaration and each
+    /// architecture of the units typed here that an attribute specification
+    /// of STD.STANDARD's FOREIGN decorates is foreign, with that
+    /// specification's value; the first specification decorating an entity
+    /// gives it (an `others` one decorates only entities no earlier one
+    /// named). Then each subprogram body of these units completing a foreign
+    /// declaration (4.10: in the same region, or in the package declaration
+    /// a package body's region extends, 12.1 d) is foreign with its value.
+    void mark_foreign()
+    {
+        using Form = vhdl::DeclarationForm;
+        using Class = support::VhdlEntityClass;
+        std::vector<std::pair<DeclarationId, std::optional<std::string>>> subprograms;
+        std::unordered_set<std::uint32_t> named;
+        std::vector<std::pair<const vhdl::Unit*, std::optional<std::string>>> architectures;
+        const auto positions = owned_positions(&CompiledVhdlUnitItems::declarations);
+        std::unordered_set<std::uint32_t> owned;
+        owned.reserve(positions.size());
+        for (const auto position : positions) {
+            owned.insert(design_.vhdl_hir.declarations()[position].id.value());
+        }
+        const auto subprogram = [](const vhdl::Declaration& d) {
+            return d.callable && (d.form == Form::function || d.form == Form::procedure);
+        };
+        for (const auto position : positions) {
+            const auto& d = design_.vhdl_hir.declarations()[position];
+            if (d.form != Form::attribute_specification || !d.attribute
+                || !d.attribute->designator || !d.attribute->designator->analyzed
+                || d.attribute->designator->standard
+                    != support::StandardDeclaration::attribute_foreign) {
+                continue;
+            }
+            const auto& profile = *d.attribute;
+            const auto value = foreign_value(d);
+            if (profile.entity_class_kind == Class::architecture) {
+                const auto* const unit = regions_.unit_of(d.scope);
+                if (unit == nullptr || unit->scope != d.scope
+                    || unit->kind != vhdl::UnitKind::architecture) {
+                    continue;
+                }
+                AttributedEntity entity;
+                entity.kind = AttributedEntity::Kind::unit;
+                entity.unit = unit->id;
+                entity.region = d.scope;
+                entity.designator = support::vhdl_symbol(
+                    support::encode_vhdl_identifier(unit->name, unit->extended_name));
+                if (decorates(d, entity)) {
+                    architectures.emplace_back(unit, value);
+                }
+                continue;
+            }
+            if (profile.entity_class_kind != Class::function
+                && profile.entity_class_kind != Class::procedure) {
+                continue;
+            }
+            const auto decorate = [&](const vhdl::Declaration& candidate) {
+                if (!subprogram(candidate)) {
+                    return;
+                }
+                AttributedEntity entity;
+                entity.kind = AttributedEntity::Kind::declaration;
+                entity.declaration = candidate.id;
+                entity.region = d.scope;
+                if (decorates(d, entity)) {
+                    subprograms.emplace_back(candidate.id, value);
+                }
+            };
+            if (profile.name_list == support::VhdlEntityNameList::designators) {
+                // The subprograms of the region its designators name.
+                const auto* const region = regions_.find(d.scope);
+                if (region == nullptr) {
+                    continue;
+                }
+                for (const auto& written : profile.entity_names) {
+                    const auto parts = selected_parts(written);
+                    if (parts.size() != 1U) {
+                        continue;
+                    }
+                    const auto declared = region->declared.find(parts.front().index());
+                    if (declared == region->declared.end()) {
+                        continue;
+                    }
+                    // 7.2: a designator denotes the named entities its
+                    // simple name declares in the region; an alias there
+                    // denotes the entity it aliases, wherever that is
+                    // declared ("An attribute specification may reference a
+                    // named entity by using an alias for that entity in the
+                    // entity name list"). Only a declaration of the units
+                    // typed here can be marked: another design unit's stored
+                    // HIR is not this analysis's to change.
+                    for (const auto id : declared->second) {
+                        const auto* const entity = aliased_entity(id);
+                        if (entity == nullptr) {
+                            continue;
+                        }
+                        if (!owned.contains(entity->id.value())) {
+                            if (support::trace_enabled(support::TraceChannel::vhdl_typing)) {
+                                trace_typing(support::TraceChannel::vhdl_typing, d.source,
+                                    "FOREIGN of '" + entity->name
+                                        + "' through an alias: declared in another design unit, "
+                                          "not marked");
+                            }
+                            continue;
+                        }
+                        named.insert(entity->id.value());
+                        decorate(*entity);
+                    }
+                }
+                continue;
+            }
+            // `others` and `all`: every subprogram of the class declared
+            // immediately within the region (NOTE 7 excludes no
+            // subprogram), `others` only those no earlier one named.
+            if (const auto found = scope_declarations_.find(d.scope.value());
+                found != scope_declarations_.end()) {
+                for (const auto id : found->second) {
+                    const auto* const candidate = declaration(id);
+                    if (candidate == nullptr
+                        || (profile.name_list == support::VhdlEntityNameList::others
+                            && named.contains(id.value()))) {
+                        continue;
+                    }
+                    decorate(*candidate);
+                }
+            }
+        }
+        auto& declarations = design_.vhdl_hir.mutable_declarations();
+        const auto mark = [&](const DeclarationId id, const std::optional<std::string>& value) {
+            const auto* const found = design_.vhdl_hir.find_declaration(id);
+            if (found == nullptr || !found->callable || found->callable->foreign) {
+                return;
+            }
+            auto& callable = *declarations[static_cast<std::size_t>(
+                found - design_.vhdl_hir.declarations().data())].callable;
+            callable.foreign = true;
+            if (value) {
+                callable.foreign_value = *value;
+            }
+            if (support::trace_enabled(support::TraceChannel::vhdl_typing)) {
+                trace_typing(support::TraceChannel::vhdl_typing, found->source,
+                    "foreign subprogram '" + found->name + "'"
+                        + (value ? ": " + *value : std::string { }));
+            }
+        };
+        for (const auto& [id, value] : subprograms) {
+            mark(id, value);
+        }
+        auto& units = design_.vhdl_hir.mutable_units();
+        for (const auto& [unit, value] : architectures) {
+            const auto* const begin = design_.vhdl_hir.units().data();
+            if (value && unit >= begin && unit < begin + units.size() && !unit->foreign_value) {
+                units[static_cast<std::size_t>(unit - begin)].foreign_value = *value;
+                if (support::trace_enabled(support::TraceChannel::vhdl_typing)) {
+                    trace_typing(support::TraceChannel::vhdl_typing, unit->source,
+                        "foreign architecture '" + unit->name + "': " + *value);
+                }
+            }
+        }
+        // The bodies completing foreign declarations.
+        for (const auto position : positions) {
+            const auto& body = design_.vhdl_hir.declarations()[position];
+            if (!subprogram(body) || !body.callable->defined || body.callable->foreign) {
+                continue;
+            }
+            if (const auto* const completed = completed_declaration(body);
+                completed != nullptr && completed->callable->foreign) {
+                mark(body.id, completed->callable->foreign_value
+                        ? std::optional<std::string> { *completed->callable->foreign_value }
+                        : std::nullopt);
+            }
+        }
+    }
+
+    /// 4.10, 12.1 d: the subprogram declaration the subprogram body `body`
+    /// completes: one of its designator declared before it in its region,
+    /// or in the region a secondary unit's region extends (a package
+    /// body's package), of the same kind and with a profile of the same
+    /// types; none for a body that is its own declaration.
+    [[nodiscard]] const vhdl::Declaration* completed_declaration(
+        const vhdl::Declaration& body) const
+    {
+        const auto symbol = declaration_symbol(body);
+        const auto* region = regions_.find(body.scope);
+        const auto* const unit = regions_.unit_of(body.scope);
+        const auto body_profile = operations_.of_declaration(body);
+        for (unsigned step { }; region != nullptr && step < 2U; ++step) {
+            if (const auto declared = region->declared.find(symbol.index());
+                declared != region->declared.end()) {
+                for (const auto id : declared->second) {
+                    const auto* const candidate = declaration(id);
+                    if (candidate == nullptr || candidate->id == body.id || !candidate->callable
+                        || candidate->callable->defined
+                        || candidate->form != body.form) {
+                        continue;
+                    }
+                    const auto profile = operations_.of_declaration(*candidate);
+                    if (profile.parameters == body_profile.parameters
+                        && profile.result == body_profile.result) {
+                        return candidate;
+                    }
+                }
+            }
+            // The region a secondary unit's region extends (12.1 d).
+            if (unit == nullptr || unit->scope != region->scope || !region->enclosing) {
+                break;
+            }
+            region = regions_.find(*region->enclosing);
+        }
+        return nullptr;
+    }
+
+    /// The nodes of the expression tree `root` (operands and aggregate
+    /// associations), root first.
+    [[nodiscard]] std::vector<ExpressionId> value_nodes(const ExpressionId root)
+    {
+        std::vector<ExpressionId> result;
+        std::unordered_set<std::uint32_t> seen;
+        std::vector<ExpressionId> pending { root };
+        while (!pending.empty()) {
+            const auto id = pending.back();
+            pending.pop_back();
+            const auto* const e = node(id);
+            if (e == nullptr || !seen.insert(id.value()).second) {
+                continue;
+            }
+            result.push_back(id);
+            pending.insert(pending.end(), e->operands.begin(), e->operands.end());
+            for (const auto& association : e->associations) {
+                pending.insert(pending.end(), association.choices.begin(),
+                    association.choices.end());
+                pending.push_back(association.value);
+            }
+        }
+        return result;
+    }
+
+    /// A copy of the expression tree `root` as nodes of `scope` (the
+    /// attribute name's), with new identities; the names keep what analysis
+    /// stored where the original's text is written, and the nodes its text
+    /// positions (7.2, 12.3). The copy of `root` takes the place of the
+    /// node `into` (the attribute name's prefix, which the value replaces):
+    /// its identity and its slot of the expression table, so no node is
+    /// left that nothing refers to.
+    [[nodiscard]] ExpressionId copy_value(const ExpressionId root, const ScopeId scope,
+        const OriginId parent, const ExpressionId into)
+    {
+        const auto originals = value_nodes(root);
+        std::unordered_map<std::uint32_t, ExpressionId> copies;
+        std::vector<Expression> made;
+        made.reserve(originals.size());
+        // The slot of `into`, when it is a node with no nodes of its own.
+        std::optional<std::size_t> replaced;
+        OriginId replaced_origin;
+        if (const auto* const found = node(into);
+            found != nullptr && found->operands.empty() && found->associations.empty()) {
+            replaced = static_cast<std::size_t>(
+                found - design_.vhdl_hir.expressions().data());
+            replaced_origin = found->origin;
+        }
+        for (const auto original : originals) {
+            auto copy = *node(original);
+            if (original == root && replaced) {
+                copy.origin = replaced_origin;
+                copy.id = into;
+            } else {
+                copy.origin = design_.semantics.add_origin(
+                    OriginKind::parsed, copy.source, parent, "VHDL user attribute value");
+                copy.id = design_.semantics.add_expression_identity(scope, copy.source, copy.origin);
+            }
+            copy.scope = scope;
+            // The unfolded call of a folded literal indexes the original's
+            // nodes (VHPI static model only).
+            copy.unfolded_call.reset();
+            copies.emplace(original.value(), copy.id);
+            made.push_back(std::move(copy));
+        }
+        const auto mapped = [&](ExpressionId& id) {
+            if (const auto found = copies.find(id.value()); found != copies.end()) {
+                id = found->second;
+            }
+        };
+        for (auto& copy : made) {
+            for (auto& operand : copy.operands) {
+                mapped(operand);
+            }
+            for (auto& association : copy.associations) {
+                for (auto& choice : association.choices) {
+                    mapped(choice);
+                }
+                mapped(association.value);
+            }
+        }
+        const auto result = copies.at(root.value());
+        auto& table = design_.vhdl_hir.mutable_expressions();
+        for (auto& copy : made) {
+            if (replaced && copy.id == into) {
+                table[*replaced] = std::move(copy);
+                continue;
+            }
+            expression_index_.emplace(copy.id.value(), table.size());
+            table.push_back(std::move(copy));
+        }
+        design_.vhdl_hir.note_structure_changed();
+        return result;
+    }
+
+    /// The named entities the analyzed prefix `name` of attribute name
+    /// `written` denotes (7.2, 8.6): its declarations (several only for
+    /// overloaded subprograms or enumeration literals, which the signature
+    /// after the prefix narrows, 4.5.3), the design unit, or the label.
+    [[nodiscard]] std::vector<AttributedEntity> attributed_entities(
+        const vhdl::Name& name, const Expression& written) const
+    {
+        std::vector<AttributedEntity> result;
+        const auto parts = selected_parts(name);
+        const auto simple = parts.empty() ? support::SymbolId { } : parts.back();
+        std::vector<DeclarationId> candidates = name.overloads;
+        if (candidates.empty() && name.selected) {
+            candidates.push_back(*name.selected);
+        }
+        if (!candidates.empty()) {
+            // A subprogram body visible with its declaration denotes the
+            // declaration it completes (7.2: subprogram bodies cannot be
+            // decorated).
+            std::unordered_set<std::uint32_t> completions;
+            for (const auto candidate : candidates) {
+                if (const auto* const found = declaration(candidate);
+                    found != nullptr && found->completion) {
+                    completions.insert(found->completion->value());
+                }
+            }
+            std::unordered_set<std::uint32_t> added;
+            for (const auto candidate : candidates) {
+                if (completions.contains(candidate.value())) {
+                    continue;
+                }
+                const auto* const entity = aliased_entity(candidate);
+                if (entity == nullptr) {
+                    continue;
+                }
+                if (written.attribute_signature && !signature_selects(*written.attribute_signature, *entity)) {
+                    continue;
+                }
+                if (!added.insert(entity->id.value()).second) {
+                    continue;
+                }
+                AttributedEntity attributed;
+                attributed.kind = AttributedEntity::Kind::declaration;
+                attributed.declaration = entity->id;
+                attributed.region = entity->scope;
+                result.push_back(attributed);
+            }
+            return result;
+        }
+        const auto unit_entity = [&](const UnitId unit) {
+            const auto view = design_.find_unit(unit);
+            const auto scope = view && view->vhdl != nullptr ? view->vhdl->scope : ScopeId { };
+            if (!scope.valid()) {
+                return;
+            }
+            AttributedEntity attributed;
+            attributed.kind = AttributedEntity::Kind::unit;
+            attributed.unit = unit;
+            attributed.region = scope;
+            attributed.designator = support::vhdl_symbol(support::encode_vhdl_identifier(
+                view->vhdl->name, view->vhdl->extended_name));
+            result.push_back(attributed);
+        };
+        if (name.entity == vhdl::NameEntity::library_unit && name.entity_unit.valid()) {
+            const auto units = regions_.primary_units(
+                name.entity_library, name.entity_unit, regions_.unit_of(written.scope));
+            if (units.size() == 1U) {
+                unit_entity(units.front());
+            }
+            return result;
+        }
+        if (name.entity == vhdl::NameEntity::construct && name.construct.scope
+            && (name.construct.kind == vhdl::ConstructKind::entity
+                || name.construct.kind == vhdl::ConstructKind::architecture
+                || name.construct.kind == vhdl::ConstructKind::package)) {
+            if (const auto* const unit = regions_.unit_of(*name.construct.scope);
+                unit != nullptr && unit->scope == *name.construct.scope) {
+                unit_entity(unit->id);
+            }
+            return result;
+        }
+        if ((name.entity == vhdl::NameEntity::construct
+                || name.entity == vhdl::NameEntity::undeclared)
+            && parts.size() == 1U) {
+            // A label (11.1): declared in the innermost enclosing region
+            // that declares it (12.3).
+            std::optional<ScopeId> current = written.scope;
+            for (std::size_t steps { }; current && steps < 4096U; ++steps) {
+                const auto* const region = regions_.find(*current);
+                if (region == nullptr) {
+                    break;
+                }
+                if (region->undeclared.contains(simple.index())) {
+                    AttributedEntity attributed;
+                    attributed.kind = AttributedEntity::Kind::label;
+                    attributed.region = *current;
+                    attributed.designator = simple;
+                    result.push_back(attributed);
+                    break;
+                }
+                current = region->enclosing;
+            }
+        }
+        return result;
+    }
+
+    /// The entity `id` denotes: an alias denotes the aliased entity (6.6,
+    /// 7.2, 8.6), as name analysis or typing stored its target.
+    [[nodiscard]] const vhdl::Declaration* aliased_entity(const DeclarationId id) const
+    {
+        const auto* entity = declaration(id);
+        for (unsigned steps { }; entity != nullptr && steps < 64U; ++steps) {
+            if (entity->form != vhdl::DeclarationForm::alias || !entity->alias_target
+                || !entity->alias_target->selected) {
+                return entity;
+            }
+            entity = declaration(*entity->alias_target->selected);
+        }
+        return entity;
+    }
+
+    /// 4.5.3: whether the signature names the parameter and result type
+    /// profile of the subprogram or enumeration literal `entity` (none
+    /// matches any other entity, 8.6).
+    [[nodiscard]] bool signature_selects(
+        const vhdl::AliasSignature& signature, const vhdl::Declaration& entity) const
+    {
+        if (entity.form != vhdl::DeclarationForm::enumeration_literal && !entity.callable) {
+            return false;
+        }
+        return alias_signature_matches(signature, operations_.of_declaration(entity));
+    }
+
+    /// The attribute specifications that decorate `entity` (7.2) with an
+    /// attribute whose simple name is `designator` (12.3 i), one per
+    /// attribute: for each, the first one declared immediately within the
+    /// entity's declarative region, before `at`, whose entity class is the
+    /// entity's and whose entity name list names it (a designator denoting
+    /// it, with a matching signature), or is `others` (with no earlier
+    /// specification naming it) or `all`.
+    [[nodiscard]] std::vector<const vhdl::Declaration*> decorating_specifications(
+        const AttributedEntity& entity, const support::SymbolId designator,
+        const TextPoint& at) const
+    {
+        std::vector<const vhdl::Declaration*> result;
+        const auto found = specifications_.find({ entity.region.value(), designator.index() });
+        if (found == specifications_.end()) {
+            return result;
+        }
+        std::unordered_set<std::uint64_t> attributes;
+        for (const auto id : found->second) {
+            const auto* const specification = declaration(id);
+            if (specification == nullptr || !specification->attribute
+                || !specification->attribute->designator) {
+                continue;
+            }
+            const auto& specified = *specification->attribute->designator;
+            const auto key = specified.selected ? attribute_key(*specified.selected)
+                                                : attribute_key(specified.standard);
+            if (attributes.contains(key)) {
+                continue;
+            }
+            // 7.2: it precedes every reference to the attribute.
+            const auto end = regions_.end(specification->source);
+            if (end.ordered && at.ordered && end.file == at.file && !precedes(end, at)) {
+                continue;
+            }
+            if (decorates(*specification, entity)) {
+                attributes.insert(key);
+                result.push_back(specification);
+            }
+        }
+        return result;
+    }
+
+    /// 7.2: whether the specification decorates `entity`, declared in its
+    /// region.
+    [[nodiscard]] bool decorates(
+        const vhdl::Declaration& specification, const AttributedEntity& entity) const
+    {
+        const auto& profile = *specification.attribute;
+        if (!of_entity_class(profile.entity_class_kind, entity)) {
+            return false;
+        }
+        if (profile.name_list != support::VhdlEntityNameList::designators) {
+            // NOTE 7: never an interface object of a design unit, block or
+            // subprogram.
+            return !interface_entity(entity);
+        }
+        for (std::size_t index { }; index < profile.entity_names.size(); ++index) {
+            const auto parts = selected_parts(profile.entity_names[index]);
+            if (parts.size() != 1U) {
+                continue; // no entity tag (FSIM-VHDL-ATTR-001)
+            }
+            const auto tag = parts.front();
+            const auto* const signature = index < profile.entity_signatures.size()
+                    && profile.entity_signatures[index]
+                ? &*profile.entity_signatures[index]
+                : nullptr;
+            if (designates(tag, signature, specification.scope, entity)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// 7.2: whether the entity designator `tag` (with `signature`) of a
+    /// specification in `scope` denotes `entity`: a named entity of that
+    /// simple name declared immediately within the region (an alias of it,
+    /// 7.2), its signature naming its profile (4.5.3).
+    [[nodiscard]] bool designates(const support::SymbolId tag,
+        const vhdl::AliasSignature* signature, const ScopeId scope,
+        const AttributedEntity& entity) const
+    {
+        if (entity.kind != AttributedEntity::Kind::declaration) {
+            return tag == entity.designator;
+        }
+        const auto* const region = regions_.find(scope);
+        if (region == nullptr) {
+            return false;
+        }
+        const auto declared = region->declared.find(tag.index());
+        if (declared == region->declared.end()) {
+            return false;
+        }
+        for (const auto id : declared->second) {
+            const auto* const named = aliased_entity(id);
+            if (named == nullptr || named->id != entity.declaration) {
+                continue;
+            }
+            if (signature == nullptr || signature_selects(*signature, *named)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// NOTE 7 of 7.2: an interface object (a port or generic of a design
+    /// unit or block, a formal parameter of a subprogram).
+    [[nodiscard]] bool interface_entity(const AttributedEntity& entity) const
+    {
+        if (entity.kind != AttributedEntity::Kind::declaration) {
+            return false;
+        }
+        const auto* const found = declaration(entity.declaration);
+        return found != nullptr
+            && (found->form == vhdl::DeclarationForm::port
+                || vhdl::is_generic_formal(found->form));
+    }
+
+    /// 7.2: whether `entity` is of the entity class `entity_class`.
+    [[nodiscard]] bool of_entity_class(
+        const support::VhdlEntityClass entity_class, const AttributedEntity& entity) const
+    {
+        using Class = support::VhdlEntityClass;
+        using Form = vhdl::DeclarationForm;
+        if (entity.kind == AttributedEntity::Kind::label) {
+            return entity_class == Class::label;
+        }
+        if (entity.kind == AttributedEntity::Kind::unit) {
+            const auto view = design_.find_unit(entity.unit);
+            if (!view || view->vhdl == nullptr) {
+                return false;
+            }
+            switch (view->vhdl->kind) {
+            case vhdl::UnitKind::entity:
+                return entity_class == Class::entity;
+            case vhdl::UnitKind::architecture:
+                return entity_class == Class::architecture;
+            case vhdl::UnitKind::configuration:
+                return entity_class == Class::configuration;
+            case vhdl::UnitKind::package:
+                return entity_class == Class::package;
+            default:
+                return false;
+            }
+        }
+        const auto* const found = declaration(entity.declaration);
+        if (found == nullptr) {
+            return false;
+        }
+        // A subprogram formal's class follows its mode and explicit class
+        // (6.5.2), which its form does not keep.
+        if (found->form == Form::port && callables_.contains(found->scope.value())) {
+            return entity_class == Class::signal || entity_class == Class::variable
+                || entity_class == Class::constant || entity_class == Class::file;
+        }
+        if (physical_units_.contains(found->id.value())) {
+            return entity_class == Class::units;
+        }
+        switch (found->form) {
+        case Form::signal:
+        case Form::port:
+            return entity_class == Class::signal;
+        case Form::variable:
+            return entity_class == Class::variable;
+        case Form::constant:
+        case Form::generic_constant:
+            return entity_class == Class::constant;
+        case Form::type:
+        case Form::generic_type:
+            return entity_class == Class::type;
+        case Form::subtype:
+            return entity_class == Class::subtype;
+        case Form::function:
+        case Form::generic_function:
+        case Form::generic_function_template:
+        case Form::generic_function_instance:
+            return entity_class == Class::function;
+        case Form::procedure:
+        case Form::generic_procedure:
+        case Form::generic_procedure_template:
+        case Form::generic_procedure_instance:
+            return entity_class == Class::procedure;
+        case Form::component:
+            return entity_class == Class::component;
+        case Form::enumeration_literal:
+            return entity_class == Class::literal;
+        case Form::group_instance:
+            return entity_class == Class::group;
+        case Form::file:
+            return entity_class == Class::file;
+        case Form::package_instance:
+        case Form::package_declaration:
+        case Form::generic_package:
+            return entity_class == Class::package;
+        case Form::mode_view:
+            return entity_class == Class::view;
+        case Form::generated:
+            // The label of a block or generate statement (11.2, 11.8).
+            return entity_class == Class::label;
+        default:
+            return false;
+        }
+    }
+
     Interpretations attribute(const Expression& e)
     {
         Interpretations result;
@@ -3111,7 +5042,7 @@ private:
             result.unmodeled = true;
             return result;
         }
-        const auto edition = year(e.scope);
+        const auto edition = year(scope_of(e));
         const auto designator = support::vhdl_symbol(std::string_view { e.text }.substr(1U));
         const auto predefined = predefined_attribute(designator, edition);
         if (!predefined) {
@@ -3133,6 +5064,17 @@ private:
             unmodeled_.insert(e.operands.front().value());
             result.list.push_back(std::move(meaning));
             return result;
+        }
+        if (!prefix.unmodeled && prefix.list.empty()) {
+            // A prefix that is itself an attribute name of no interpretation
+            // (16.2: `O'BASE` of an object O, whose prefix is no type mark)
+            // leaves this attribute name none: the context reports it.
+            if (const auto* const inner = node(e.operands.front());
+                inner != nullptr && inner->kind == ExpressionKind::call
+                && inner->marker == Marker::none && inner->text.size() > 1U
+                && inner->text.front() == '\'') {
+                return result;
+            }
         }
         if (prefix.unmodeled || prefix.list.size() != 1U) {
             // The prefix of an attribute name is typed without context
@@ -3161,12 +5103,14 @@ private:
         }
         auto profile = attribute_profile(types_, *predefined, prefix_kind,
             candidate.type, dimension, edition);
+        bool dereferenced { };
         if (!profile && !candidate.type_mark
             && types_.class_of(candidate.type) == TypeClass::access) {
             // A prefix of an access type is appropriate for the designated
             // type (8.1): `p'length` of an access to an array.
             profile = attribute_profile(types_, *predefined, AttributePrefix::object,
                 types_.designated(candidate.type), dimension, edition);
+            dereferenced = profile.has_value();
         }
         if (!profile) {
             Meaning none;
@@ -3197,6 +5141,7 @@ private:
         Meaning meaning;
         meaning.type = profile->result;
         meaning.kind = Interpretation::attribute;
+        meaning.dereferences = dereferenced ? 1U : 0U;
         meaning.convertible = true;
         meaning.attribute = profile->attribute;
         meaning.type_mark = profile->subtype;
@@ -3240,11 +5185,18 @@ private:
     /// Selects the interpretation of complete context `id` that fits
     /// `expected` (none: the context gives no type; the node's own
     /// interpretations must agree), stores it and its operands'. Returns the
-    /// selected type (none on error or for an untyped node).
-    Type select(const ExpressionId id, const Type& expected, const bool condition = false)
+    /// selected type (none on error or for an untyped node). `mark`: the
+    /// node may be a type mark (a discrete range or the prefix of an index
+    /// constraint, 5.3.2.2, 8.5; a subtype actual, 6.5.7.2); otherwise a
+    /// context of a type requires a value (9.1).
+    Type select(const ExpressionId id, const Type& expected, const bool condition = false,
+        const bool mark = false)
     {
         auto* e = node(id);
         if (e == nullptr) {
+            return { };
+        }
+        if (expected && !mark && report_no_value(id, false)) {
             return { };
         }
         auto found = interpret(id); // copy: the map may grow
@@ -3256,13 +5208,29 @@ private:
         }
         if (expected && unknown_type(expected)) {
             found.unmodeled = true; // a classified interface type (6.5.3, 5.8.3-5.8.10)
+            note_undecided(*e, "its context is a classified interface type");
         }
         if (found.unmodeled) {
             unmodeled_.insert(id.value());
+            if (quiet_ == 0U && support::trace_enabled(support::TraceChannel::vhdl_typing)) {
+                trace_typing(support::TraceChannel::vhdl_typing, e->source,
+                    "'" + shown(*e) + "' is left untyped here (unmodeled"
+                        + (expected && unknown_type(expected)
+                                ? std::string { ": a classified interface type" }
+                                : std::string { }) + "); its operands type themselves");
+            }
             // Operands are still typed where they decide themselves; no
-            // error is reported under a node the pass does not type.
+            // error is reported under a node the pass does not type, but the
+            // operand of an operator is a value whatever the operator (9.1,
+            // 9.2): a name of no value there is wrong in any reading.
+            const bool operator_node = (e->kind == ExpressionKind::unary
+                                           || e->kind == ExpressionKind::binary)
+                && e->marker == Marker::none && !range_node(*e);
             ++quiet_;
             for (const auto operand : e->operands) {
+                if (operator_node && report_no_value(operand, false)) {
+                    continue;
+                }
                 select_free(operand);
             }
             --quiet_;
@@ -3275,6 +5243,13 @@ private:
             }
             if (!reported_.contains(id.value())) {
                 reported_.insert(id.value());
+                note_undecided(*e, quiet_ == 0U
+                        ? "no interpretation fits its operands (FSIM-VHDL-TYPE-001)"
+                        : "no interpretation fits its operands under an untyped context");
+                if (quiet_ == 0U && support::trace_enabled(support::TraceChannel::vhdl_typing)) {
+                    trace_typing(support::TraceChannel::vhdl_typing, e->source,
+                        "'" + shown(*e) + "' has no interpretation (FSIM-VHDL-TYPE-001)");
+                }
                 error("FSIM-VHDL-TYPE-001",
                     "no interpretation of '" + shown(*e) + "' fits"
                         + (e->operands.empty() ? std::string { }
@@ -3311,10 +5286,10 @@ private:
         }
         // 2008 9.2.9: a condition that is not BOOLEAN is converted by the
         // condition operator ?? when exactly one such operator fits.
-        if (candidates.empty() && condition && year(e->scope) >= 2008U) {
+        if (candidates.empty() && condition && year(scope_of(*e)) >= 2008U) {
             static const auto symbol = support::vhdl_symbol("??"); // interned once
             std::vector<Type> converted;
-            for (const auto& profile : overloads(symbol, e->scope, e->source, nullptr)) {
+            for (const auto& profile : overloads(symbol, scope_of(*e), e->source, nullptr)) {
                 if (profile.parameters.size() != 1U || profile.result != expected) {
                     continue;
                 }
@@ -3327,12 +5302,26 @@ private:
                 }
             }
             if (converted.size() == 1U) {
+                if (support::trace_enabled(support::TraceChannel::vhdl_typing)) {
+                    trace_typing(support::TraceChannel::vhdl_typing, e->source,
+                        "condition '" + shown(*e) + "' is converted by ?? from "
+                            + types_.describe(converted.front()) + " (9.2.9)");
+                }
                 return select(id, converted.front(), false);
             }
         }
         if (candidates.empty()) {
             if (!reported_.contains(id.value())) {
                 reported_.insert(id.value());
+                note_undecided(*e, quiet_ == 0U
+                        ? "no interpretation has the context type (FSIM-VHDL-TYPE-001)"
+                        : "no interpretation has the context type under an untyped context");
+                if (quiet_ == 0U && support::trace_enabled(support::TraceChannel::vhdl_typing)) {
+                    trace_typing(support::TraceChannel::vhdl_typing, e->source,
+                        "none of the " + std::to_string(found.list.size()) + " interpretations of '"
+                            + shown(*e) + "' has type " + types_.describe(expected)
+                            + " (FSIM-VHDL-TYPE-001)");
+                }
                 error("FSIM-VHDL-TYPE-001",
                     "no interpretation of '" + shown(*e) + "' has type "
                         + types_.describe(expected)
@@ -3359,8 +5348,22 @@ private:
             }
         }
         if (candidates.size() > 1U) {
+            note_undecided(*e, quiet_ == 0U ? "ambiguous (FSIM-VHDL-TYPE-002)"
+                                            : "ambiguous under an untyped context");
             if (!reported_.contains(id.value())) {
                 reported_.insert(id.value());
+                if (quiet_ == 0U && support::trace_enabled(support::TraceChannel::vhdl_overload)) {
+                    std::string listed;
+                    for (const auto* candidate : candidates) {
+                        listed += (listed.empty() ? "" : "; ") + describe_meaning(*candidate);
+                    }
+                    trace_typing(support::TraceChannel::vhdl_overload, e->source,
+                        "'" + shown(*e) + "' is ambiguous: " + std::to_string(candidates.size())
+                            + " of " + std::to_string(found.list.size())
+                            + " interpretations fit at cost " + std::to_string(best)
+                            + (expected ? " for type " + types_.describe(expected) : std::string { })
+                            + ": " + listed + " (FSIM-VHDL-TYPE-002)");
+                }
                 std::vector<std::string> notes;
                 for (const auto* candidate : candidates) {
                     notes.push_back("candidate: " + describe_meaning(*candidate));
@@ -3377,14 +5380,35 @@ private:
         }
         const auto chosen = *candidates.front();
         if (chosen.pseudo != Pseudo::none && !expected) {
+            note_undecided(*e, quiet_ == 0U
+                    ? "its type is not determined by its context (FSIM-VHDL-TYPE-003)"
+                    : "its type is not determined under an untyped context");
             if (!reported_.contains(id.value())) {
                 reported_.insert(id.value());
+                if (quiet_ == 0U && support::trace_enabled(support::TraceChannel::vhdl_typing)) {
+                    trace_typing(support::TraceChannel::vhdl_typing, e->source,
+                        "the type of '" + shown(*e)
+                            + "' is not determined by its context (FSIM-VHDL-TYPE-003)");
+                }
                 error("FSIM-VHDL-TYPE-003",
                     "the type of '" + shown(*e)
                         + "' is not determined by its context (IEEE 1076-2019 9.3.2, 9.3.3, 12.5)",
                     e->source);
             }
             return { };
+        }
+        if (found.list.size() > 1U && support::trace_enabled(support::TraceChannel::vhdl_overload)) {
+            std::size_t fitting { };
+            for (const auto& meaning : found.list) {
+                fitting += cost_of(meaning) ? 1U : 0U;
+            }
+            trace_typing(support::TraceChannel::vhdl_overload, e->source,
+                "'" + shown(*e) + "' chose " + describe_meaning(chosen) + " among "
+                    + std::to_string(found.list.size()) + " interpretations ("
+                    + std::to_string(fitting) + " fit"
+                    + (expected ? " type " + types_.describe(expected)
+                                : std::string { " with no context type" })
+                    + "; least cost " + std::to_string(best) + ")");
         }
         store(*e, chosen, expected);
         // Operands, top down (an aggregate's operands are its element
@@ -3393,15 +5417,20 @@ private:
             // 9.3.6: the operand is typed alone; its type shall be closely
             // related to the target type.
             const auto operand = e->operands.front();
+            if (report_no_value(operand, false)) {
+                return node(id)->type;
+            }
             const auto source = select(operand, { });
             if (source && types_.class_of(source) != TypeClass::none
                 && types_.class_of(chosen.type) != TypeClass::none
-                && !types_.closely_related(chosen.type, source, year(e->scope))) {
+                && !types_.closely_related(chosen.type, source, year(scope_of(*e)))) {
                 error("FSIM-VHDL-TYPE-001",
                     "the operand of the conversion to " + types_.describe(chosen.type)
                         + " has type " + types_.describe(source)
                         + ", which is not closely related (IEEE 1076-2019 9.3.6)",
                     e->source);
+            } else if (source) {
+                check_conversion_index_types(*node(id), chosen.type, source);
             }
             return node(id)->type;
         }
@@ -3410,6 +5439,16 @@ private:
             : e->operands;
         for (std::size_t index { }; index < operands.size(); ++index) {
             auto want = index < chosen.operands.size() ? chosen.operands[index] : Type { };
+            // A type mark is a discrete range of a slice or an index
+            // constraint, or the prefix of a name (5.3.2.2, 8.4, 8.5); any
+            // other operand of a chosen interpretation is a value (9.1).
+            const bool operand_mark = chosen.kind == Interpretation::type_mark
+                || chosen.kind == Interpretation::slice
+                || (index == 0U
+                    && (chosen.kind == Interpretation::index
+                        || chosen.kind == Interpretation::member
+                        || chosen.kind == Interpretation::dereference
+                        || chosen.kind == Interpretation::attribute));
             if (chosen.range && expected && range_node(*e)) {
                 want = expected; // the bounds of a range have the range's type
             }
@@ -3427,7 +5466,7 @@ private:
                 continue;
             }
             if (want) {
-                select(operands[index], want);
+                select(operands[index], want, false, operand_mark);
             } else {
                 select_free(operands[index]);
             }
@@ -3438,6 +5477,10 @@ private:
         // After the operands are typed in written order (chosen.operands is
         // parallel to it).
         operator_call(*node(id), chosen);
+        if (chosen.kind == Interpretation::function_call
+            && chosen.operation == vhdl::PredefinedOperation::none) {
+            check_call_actuals(chosen, node(id)->operands, true, node(id)->source);
+        }
         return node(id)->type;
     }
 
@@ -3638,7 +5681,7 @@ private:
             const auto value = interpret(association.value); // copy: the map may grow
             bool element_fits = value.unmodeled;
             bool array_fits = false;
-            const bool slices = dimensions == 1U && year(e->scope) >= 2008U;
+            const bool slices = dimensions == 1U && year(scope_of(*e)) >= 2008U;
             for (const auto& meaning : value.list) {
                 element_fits = element_fits || fits(meaning, element) != 0;
                 // A nested aggregate or string literal (pseudo) as well.
@@ -3818,6 +5861,11 @@ private:
             (void)select(left, { });
             return type;
         }
+        // 5.2.1: each bound of a range is an expression (9.1).
+        const bool left_mark = report_no_value(left, false);
+        if (report_no_value(*right, false) || left_mark) {
+            return { };
+        }
         const auto& lefts = interpret(left);
         const auto& rights = interpret(*right);
         if (lefts.unmodeled || rights.unmodeled) {
@@ -3890,6 +5938,51 @@ private:
         subtype.written_type_mark = std::move(mark);
     }
 
+    /// P'BASE denotes the base type of the type or subtype P denotes (or,
+    /// from 1076-2019, of the object P names) and is allowed only as the
+    /// prefix of another attribute (IEEE 1076-2019 16.2.2): the attribute
+    /// name becomes the type mark of that base type, stored analyzed (the
+    /// type's declaration, or its STD.STANDARD row), so every later reader
+    /// reads the prefix `T'BASE'LEFT` as the type mark of the base type.
+    /// The base type is typing's (a Type is a base type, 5.1), never the
+    /// prefix's spelling. A base type without a declaration (none, a
+    /// universal or served type) leaves the attribute name as written.
+    void denote_base_type(Expression& e, const Type& type)
+    {
+        vhdl::Name mark;
+        if (type.kind == Type::Kind::standard) {
+            mark.standard = type.standard;
+            mark.spelling = std::string { support::name(type.standard) };
+        } else if (type.kind == Type::Kind::declared) {
+            const auto* const definition = design_.vhdl_hir.find_type(type.declared);
+            if (definition == nullptr || !definition->declaration.valid()) {
+                return;
+            }
+            mark.selected = definition->declaration;
+            mark.spelling = definition->name;
+        } else {
+            return;
+        }
+        mark.canonical = support::canonical_vhdl_spelling(mark.spelling);
+        mark.symbol = support::vhdl_symbol(mark.text());
+        mark.source = e.source;
+        mark.analyzed = true;
+        e.kind = vhdl::ExpressionKind::name;
+        e.text = mark.spelling;
+        e.operands.clear();
+        e.argument_names.clear();
+        e.argument_symbols.clear();
+        e.predefined_attribute.reset();
+        e.resolved_declaration.reset();
+        e.resolved_formals.clear();
+        e.interpretation = Interpretation::type_mark;
+        e.type = type;
+        const auto declared = mark.selected ? *mark.selected : DeclarationId { };
+        const auto standard = mark.standard;
+        e.referenced_name = std::move(mark);
+        stamp_denoted(e, standard, declared);
+    }
+
     /// No type, or a type the pass does not model: a classified interface
     /// type (5.8.3-5.8.10). An unclassified or private interface type is
     /// modeled (its operations are "=" and "/=", 5.8.2).
@@ -3911,6 +6004,7 @@ private:
         // The STD.REFLECTION method the call selected (16.12): no
         // declaration exists for it; the lowering decides by the row.
         e.served_method = meaning.served_method;
+        e.implicit_dereferences = meaning.dereferences;
         e.resolved_formals.clear();
         if (meaning.kind != Interpretation::operation
             && std::ranges::any_of(meaning.formals, [](const std::uint32_t formal) { return formal != vhdl::no_formal; })) {
@@ -3923,7 +6017,7 @@ private:
             && meaning.declaration.valid()) {
             e.resolved_declaration = meaning.declaration;
             if (meaning.kind == Interpretation::function_call) {
-                check_1987_file_parameters(meaning.declaration, e.scope, e.source);
+                check_1987_file_parameters(meaning.declaration, scope_of(e), e.source);
             }
         } else if (meaning.kind == Interpretation::index && meaning.declaration.valid()) {
             // `f(i)` read as `f()(i)` (8.4, 4.2.2.1): the element of the
@@ -3935,6 +6029,11 @@ private:
             }
         }
         record_on_name(e, meaning);
+        if (meaning.kind == Interpretation::attribute
+            && meaning.attribute == vhdl::PredefinedAttribute::base) {
+            denote_base_type(e, e.type);
+            return;
+        }
         // A name that denotes a type (the prefix TIME of TIME'VALUE, 16.2)
         // and a qualified expression (`time'(x)`, 9.3.5) record the
         // compiler-provided type their mark denotes (16.3-16.8).
@@ -4038,54 +6137,6 @@ private:
         }
     }
 
-    /// The operator symbol (9.2) of a predefined operation applied to
-    /// `operands` operands; empty for an operation that is no operator.
-    [[nodiscard]] static std::string_view operator_symbol(
-        const vhdl::PredefinedOperation operation, const std::size_t operands)
-    {
-        using Op = vhdl::PredefinedOperation;
-        switch (operation) {
-        case Op::eq: return "=";
-        case Op::ne: return "/=";
-        case Op::lt: return "<";
-        case Op::le: return "<=";
-        case Op::gt: return ">";
-        case Op::ge: return ">=";
-        case Op::match_eq: return "?=";
-        case Op::match_ne: return "?/=";
-        case Op::match_lt: return "?<";
-        case Op::match_le: return "?<=";
-        case Op::match_gt: return "?>";
-        case Op::match_ge: return "?>=";
-        case Op::logical_and: return "and";
-        case Op::logical_or: return "or";
-        case Op::logical_nand: return "nand";
-        case Op::logical_nor: return "nor";
-        case Op::logical_xor: return "xor";
-        case Op::logical_xnor: return "xnor";
-        case Op::logical_not: return "not";
-        case Op::add: return "+";
-        case Op::subtract: return "-";
-        case Op::multiply: return "*";
-        case Op::divide: return "/";
-        case Op::modulus: return "mod";
-        case Op::remainder: return "rem";
-        case Op::power: return "**";
-        case Op::absolute: return "abs";
-        case Op::identity: return operands == 1U ? "+" : "";
-        case Op::negation: return operands == 1U ? "-" : "";
-        case Op::concatenate: return "&";
-        case Op::shift_sll: return "sll";
-        case Op::shift_srl: return "srl";
-        case Op::shift_sla: return "sla";
-        case Op::shift_sra: return "sra";
-        case Op::shift_rol: return "rol";
-        case Op::shift_ror: return "ror";
-        case Op::condition: return "??";
-        default: return "";
-        }
-    }
-
     /// A function call whose name denotes a predefined operator through a
     /// subprogram alias (6.6.3: an alias of an implicitly declared operation
     /// or of a STANDARD operator), with no declaration of its own: the call
@@ -4103,15 +6154,14 @@ private:
                 && meaning.kind != Interpretation::function_call)) {
             return;
         }
-        std::string_view symbol = operator_symbol(meaning.operation, e.operands.size());
-        if (symbol.empty() && meaning.standard != support::StandardDeclaration::none) {
-            const std::string_view name
-                = vhdl_standard_catalog()[support::catalog_row(meaning.standard)].name;
-            if (name.size() > 2U && name.front() == '"' && name.back() == '"') {
-                symbol = name.substr(1U, name.size() - 2U);
-            }
+        auto op = vhdl::operator_of_predefined(meaning.operation, e.operands.size());
+        if (op == support::VhdlOperator::none
+            && meaning.standard != support::StandardDeclaration::none) {
+            // A STANDARD operator row (16.3): its designator is an operator
+            // symbol (4.2).
+            op = vhdl::standard_operator_symbol(meaning.standard);
         }
-        if (symbol.empty()) {
+        if (op == support::VhdlOperator::none) {
             return;
         }
         if (meaning.formals.size() == e.operands.size()) {
@@ -4133,7 +6183,8 @@ private:
         }
         e.kind = e.operands.size() == 2U ? vhdl::ExpressionKind::binary
                                          : vhdl::ExpressionKind::unary;
-        e.text = std::string { symbol };
+        e.text = std::string { support::vhdl_operator_text(op) };
+        e.operator_symbol = op;
         e.operator_symbol_call = true;
         e.argument_names.clear();
         e.argument_symbols.clear();
@@ -4166,24 +6217,43 @@ private:
             : base;
         for (std::size_t index { }; index < subtype.constraints.size(); ++index) {
             const auto& range = subtype.constraints[index];
-            const auto want = types_.class_of(constrained) == TypeClass::array
-                ? index_of(constrained, index)
-                : base;
+            const bool array = types_.class_of(constrained) == TypeClass::array;
+            if (array && range.kind != vhdl::RangeKind::array_index) {
+                // 5.2.1: the bounds of a range constraint are of the type
+                // mark's base type, here an array type, which no range has
+                // (a range constraint on an array mark is an analysis
+                // error, 6.3); they are not of an index type, which only an
+                // index constraint gives them (5.3.2.2).
+                for (const auto& bound : { range.left_expression, range.right_expression }) {
+                    if (bound) {
+                        unmodeled_.insert(bound->value());
+                    }
+                }
+                continue;
+            }
+            const auto want = array ? index_of(constrained, index) : base;
             type_range(range, want);
         }
         // 5.3.3 record constraints (and 5.3.2.2 array element constraints):
         // each element constraint's path selects an element by type (8.3),
         // and its index constraint's bounds are of that element's index
-        // types.
+        // types. Each path step is one selection (ElementConstraint): ""
+        // the element subtype of an array (5.3.2.2), a simple name the
+        // record element it names (5.3.3).
         for (const auto& element : subtype.element_constraints) {
             auto current = constrained;
             for (const auto& step : element.path) {
-                while (current && types_.class_of(current) == TypeClass::array) {
-                    current = types_.element(current);
+                if (!current) {
+                    break;
                 }
-                current = current && types_.class_of(current) == TypeClass::record
-                    ? types_.record_element(current, support::vhdl_symbol(step))
-                    : Type { };
+                const auto type_class = types_.class_of(current);
+                if (step.empty()) {
+                    current = type_class == TypeClass::array ? types_.element(current) : Type { };
+                } else {
+                    current = type_class == TypeClass::record
+                        ? types_.record_element(current, support::vhdl_symbol(step))
+                        : Type { };
+                }
             }
             for (std::size_t index { }; index < element.constraints.size(); ++index) {
                 const auto want = current && types_.class_of(current) == TypeClass::array
@@ -4209,6 +6279,10 @@ private:
     /// is common to both.
     void type_scalar_bounds(const ExpressionId left, const ExpressionId right)
     {
+        const bool left_mark = report_no_value(left, false);
+        if (report_no_value(right, false) || left_mark) {
+            return;
+        }
         const auto& lefts = interpret(left);
         const auto& rights = interpret(right);
         if (lefts.unmodeled || rights.unmodeled || bound_types(lefts, rights).size() != 1U) {
@@ -4221,6 +6295,9 @@ private:
 
     void type_range(const vhdl::RangeConstraint& range, const Type& want)
     {
+        if (range_bounds_name_no_value(range)) {
+            return;
+        }
         if (range.left_expression && range.right_expression && !want) {
             (void)select_bounds(*range.left_expression, range.right_expression);
             return;
@@ -4251,11 +6328,15 @@ private:
             // integer (floating) type, typed without context (5.2.3.1,
             // 5.2.5.1); the INTEGER/REAL representation is no context.
             for (const auto& range : d.subtype->constraints) {
+                if (range_bounds_name_no_value(range)) {
+                    continue;
+                }
                 for (const auto& bound : { range.left_expression, range.right_expression }) {
                     if (bound) {
                         select_range_or_value(*bound, Type { });
                     }
                 }
+                check_scalar_definition_bounds(range, d);
             }
         } else if (d.subtype) {
             // An array type declaration's indication is its type definition:
@@ -4330,6 +6411,10 @@ private:
                 unmodeled_.insert(d.initializer->value());
                 break;
             }
+        }
+        if (d.form == vhdl::DeclarationForm::attribute_specification && d.attribute
+            && !d.attribute->subtype) {
+            check_attribute_specification(d);
         }
         if (d.file_open_kind) {
             (void)select(*d.file_open_kind, standard_type(support::StandardDeclaration::file_open_kind));
@@ -4594,7 +6679,9 @@ private:
                 }
                 break;
             }
-            if (s.target) {
+            // 10.5.2.1, 10.6.2.1: the target names a signal or a variable,
+            // so it denotes an object (9.1).
+            if (s.target && !report_no_value(*s.target, false)) {
                 target = select(*s.target, { });
             }
             if (s.value) {
@@ -4652,7 +6739,10 @@ private:
         if (s.condition) {
             const bool selection = s.kind == Kind::selection || s.selected_assignment;
             if (selection) {
-                const auto selector = select(*s.condition, { });
+                // 10.9, 10.5.4: the selector is an expression (9.1).
+                const auto selector = report_no_value(*s.condition, false)
+                    ? Type { }
+                    : select(*s.condition, { });
                 for (const auto& alternative : s.alternatives) {
                     for (const auto choice : alternative.choices) {
                         if (selector) {
@@ -4834,6 +6924,7 @@ private:
             }
         }
         check_variable_formals(chosen, actuals);
+        check_call_actuals(chosen, actuals, false, s.source);
     }
 
     /// 6.5.7.1, 4.2.2.2: the actual associated with a formal of class
@@ -4885,6 +6976,10 @@ private:
     struct InterfaceClause {
         std::vector<DeclarationId> generics;
         std::vector<DeclarationId> ports;
+        /// The instantiated unit has no VHDL declaration: a design entity of
+        /// another language bound at elaboration (UG900 mixed language), so
+        /// no formal gives its actuals a type.
+        bool undeclared { };
     };
 
     void type_instance(const vhdl::Instance& instance)
@@ -4904,7 +6999,10 @@ private:
 
     /// The generic map and port map of a component instantiation or of a
     /// block header (6.5.6.2, 6.5.6.3, 11.2) whose formals `clause` lists,
-    /// typed as type_instance says.
+    /// typed as type_instance says. The actual of a formal generic
+    /// subprogram is no typed expression here: analysis decides it on the
+    /// typed profiles (bind_instance_subprograms, bind_block_subprograms;
+    /// 6.5.6.2, 6.5.7.2).
     void type_interface_maps(const InterfaceClause& clause,
         const std::vector<vhdl::Association>& generic_map,
         const std::vector<vhdl::Association>& port_map)
@@ -4940,6 +7038,13 @@ private:
                         select_subtype_actual(id);
                         continue;
                     }
+                }
+                // 6.5.7.1, 9.1: the actual of a formal generic constant or
+                // port is an expression (or a signal name, which denotes an
+                // object): a label or design unit name is none.
+                if (formal_id && association.kind == vhdl::AssociationKind::expression
+                    && report_no_value(id, true)) {
+                    continue;
                 }
                 Type type;
                 if (association.kind == vhdl::AssociationKind::expression && formal_id) {
@@ -4980,9 +7085,70 @@ private:
                 }
                 if (type && types_.class_of(type) != TypeClass::none) {
                     (void)select(id, type);
+                    select_formal_group_choices(id, type);
+                } else if (const auto universal = clause.undeclared && !formal_id
+                        && association.kind == vhdl::AssociationKind::expression
+                        ? context_free_universal(id)
+                        : Type { }) {
+                    // 9.3.6, 12.5: no formal declaration gives the actual a
+                    // type, so a universal expression keeps its universal
+                    // type (`-3`: predefined "-" of universal_integer).
+                    (void)select(id, universal);
                 } else {
                     unmodeled_.insert(id.value());
                 }
+            }
+        }
+    }
+
+    /// The universal type of the expression `id` typed without a context
+    /// (9.3.6): its one interpretation of type universal_integer or
+    /// universal_real (abstract literals and the predefined operators of
+    /// the universal types, 9.2); none when it has no such interpretation,
+    /// several, or an unmodeled part.
+    [[nodiscard]] Type context_free_universal(const ExpressionId id)
+    {
+        const auto& found = interpret(id);
+        if (found.unmodeled) {
+            return { };
+        }
+        Type universal;
+        for (const auto& meaning : found.list) {
+            if (meaning.pseudo != Pseudo::none
+                || (meaning.type.kind != Type::Kind::universal_integer
+                    && meaning.type.kind != Type::Kind::universal_real)) {
+                continue;
+            }
+            if (universal && universal != meaning.type) {
+                return { };
+            }
+            universal = meaning.type;
+        }
+        return universal;
+    }
+
+    /// The choices of the parser's group of the subelement associations of
+    /// one array formal (`f(i) =>`, `f(a to b) =>`, `f(x'range) =>`; 4.3.2.2,
+    /// 6.5.7.1): each is a value or a discrete range of the formal's index
+    /// subtype, typed as an array aggregate's choices are (9.3.3.3), so a
+    /// range attribute in one stores its predefined attribute (16.2). The
+    /// group itself has no type of its own and stays unmodeled.
+    void select_formal_group_choices(const ExpressionId id, const Type& type)
+    {
+        const auto* const group = node(id);
+        if (group == nullptr || group->kind != ExpressionKind::aggregate
+            || group->marker != Marker::vhdl_formal_subelements
+            || types_.class_of(type) != TypeClass::array) {
+            return;
+        }
+        const auto index_type = index_of(type, 0U);
+        if (!index_type) {
+            return;
+        }
+        const auto associations = group->associations;
+        for (const auto& association : associations) {
+            for (const auto choice : association.choices) {
+                select_range_or_value(choice, index_type);
             }
         }
     }
@@ -5141,6 +7307,9 @@ private:
         const auto denotation = lookup_.denote_name(
             instance.target, instance.scope, regions_.end(instance.source));
         if (denotation.kind != Denotation::Kind::unit) {
+            // An entity instantiation naming no VHDL design unit (11.7.2):
+            // a module of another language bound at elaboration.
+            clause.undeclared = denotation.kind == Denotation::Kind::none;
             return clause;
         }
         const auto scope = regions_.unit_scope(denotation.unit);
@@ -5185,12 +7354,55 @@ private:
 
     void type_block_configuration(vhdl::BlockConfiguration& block, const ScopeId scope)
     {
+        if (block.generate_index) {
+            type_generate_specification(block, scope);
+        }
         for (auto& item : block.components) {
             type_component_configuration(item, scope);
         }
         for (auto& nested : block.blocks) {
             type_block_configuration(nested, scope);
         }
+    }
+
+    /// The generate specification of the block configuration `block` of the
+    /// configuration declaration whose region is `scope` (3.4.2,
+    /// `for g(k - 1)`): for a for generate statement, a static expression
+    /// or discrete range whose type is that of the generate parameter. The
+    /// block specification denotes the generate statement's region (analysis
+    /// registered it, Regions::configure_block), whose first declaration is
+    /// its parameter (the HIR declares it with the statement's header,
+    /// before the body, 11.8). An alternative label (an if or case generate
+    /// statement), or a block analysis did not find, stays unmodeled.
+    void type_generate_specification(const vhdl::BlockConfiguration& block, const ScopeId scope)
+    {
+        const auto id = *block.generate_index;
+        const auto* const configuration = design_.find_scope(scope);
+        const auto* const configured = configuration != nullptr
+            ? regions_.configured_block(configuration->unit, regions_.begin(block.source))
+            : nullptr;
+        const auto members = configured != nullptr
+            ? design_.vhdl_declarations_in_scope(configured->block)
+            : std::nullopt;
+        const auto* const parameter = members && !members->empty()
+            ? declaration(members->front())
+            : nullptr;
+        if (parameter == nullptr || parameter->form != vhdl::DeclarationForm::generate_parameter
+            || parameter->scope != configured->block || !parameter->subtype) {
+            unmodeled_.insert(id.value());
+            return;
+        }
+        // The type typing decided for the parameter (type_generate), stored
+        // on its subtype's mark when another run typed the architecture.
+        const auto decided = parameter_types_.find(parameter->id.value());
+        const auto type = decided != parameter_types_.end()
+            ? decided->second
+            : types_.of_subtype(*parameter->subtype);
+        if (!type || types_.class_of(type) == TypeClass::none) {
+            unmodeled_.insert(id.value());
+            return;
+        }
+        select_range_or_value(id, type);
     }
 
     void type_component_configuration(vhdl::ComponentConfiguration& item,
@@ -5221,7 +7433,10 @@ private:
     /// terms of the component's interface types. A formal generic type's
     /// actual is a subtype indication, an interface package's the name of
     /// a package. Partial formals, formal conversions and formals the
-    /// binding does not decide stay unmodeled.
+    /// binding does not decide stay unmodeled. The actual of a formal
+    /// generic subprogram is no typed expression here: analysis decides it
+    /// on the typed profiles, as an instance's (bind_binding_subprograms;
+    /// 6.5.6.2, 6.5.7.2).
     void type_binding(vhdl::BindingIndication& binding, const vhdl::Declaration& component,
         const ScopeId scope)
     {
@@ -5611,7 +7826,7 @@ private:
             store(*e, meaning, type);
             return;
         }
-        (void)select(id, type);
+        (void)select(id, type, false, true);
     }
 
     /// The type, under `generic_map`, of the formal copy member `member` of
@@ -5658,19 +7873,25 @@ private:
                             store_parameter_type(*parameter, type);
                         }
                     }
-                    // The parser's iteration scheme over an integer range:
-                    // the compare of the parameter with the right bound and
-                    // the step, of the parameter's type (11.8).
+                    // The parser's iteration scheme: the compare of the
+                    // parameter with the right bound, an ordering operator
+                    // of every discrete type (9.2.3), and over an integer
+                    // range the step, of the parameter's type (11.8). Over
+                    // an enumeration range the step `+ 1` denotes no
+                    // operation (no "+" of the type): it stays unmodeled.
                     const auto parameter_class = type ? types_.class_of(type) : TypeClass::none;
-                    if (region.parameter && (parameter_class == TypeClass::integer
-                            || parameter_class == TypeClass::universal_integer)) {
+                    const bool integer = parameter_class == TypeClass::integer
+                        || parameter_class == TypeClass::universal_integer;
+                    if (region.parameter
+                        && (integer || parameter_class == TypeClass::enumeration)) {
                         condition(*region.condition);
-                        if (region.iteration) {
-                            (void)select(*region.iteration, type);
-                        }
                     } else {
                         unmodeled_.insert(region.condition->value());
-                        if (region.iteration) {
+                    }
+                    if (region.iteration) {
+                        if (region.parameter && integer) {
+                            (void)select(*region.iteration, type);
+                        } else {
                             unmodeled_.insert(region.iteration->value());
                         }
                     }
@@ -5682,7 +7903,10 @@ private:
             // (11.8, 10.9): the selector decides alone, each choice (a value
             // or the bounds of a range) is typed against it.
             if (region.condition) {
-                const auto selector = select(*region.condition, { });
+                // 11.8: the selector is an expression (9.1).
+                const auto selector = report_no_value(*region.condition, false)
+                    ? Type { }
+                    : select(*region.condition, { });
                 for (const auto& alternative : region.alternatives) {
                     for (const auto& choice : alternative.choices) {
                         if (!selector) {
@@ -5733,6 +7957,86 @@ private:
 
     // ---- census -------------------------------------------------------------
 
+    /// Whether `e` is an operator node (9.2): unary or binary, not a range,
+    /// not synthesized.
+    [[nodiscard]] static bool operator_node(const Expression& e)
+    {
+        return (e.kind == ExpressionKind::unary || e.kind == ExpressionKind::binary)
+            && e.marker == Marker::none && !range_node(e);
+    }
+
+    /// Records why typing leaves operator node `e` undecided, for the
+    /// census (vhdl-operator-undecided); the first reason noted stays.
+    void note_undecided(const Expression& e, const char* reason)
+    {
+        if (support::trace_enabled(support::TraceChannel::vhdl_operator_undecided)
+            && operator_node(e)) {
+            undecided_reasons_.try_emplace(e.id.value(), reason);
+        }
+    }
+
+    /// The census of trace channel vhdl-operator-undecided (gate BD2 E7.0):
+    /// one record per operator node of the units this run typed that has
+    /// neither a predefined operation nor a declared function
+    /// (vhdl::applied_operator reads it as undecided), with the operator,
+    /// its arity and the reason. It reads results only.
+    void operator_census()
+    {
+        if (!support::trace_enabled(support::TraceChannel::vhdl_operator_undecided)) {
+            return;
+        }
+        // 4.4: a run that met calls of subprogram instances not yet copied
+        // is followed by the run over the same units against the copies
+        // (Analysis: instantiate_subprograms, then typing again); that run
+        // reports the operators it leaves undecided.
+        if (instances_pending_) {
+            trace_typing(support::TraceChannel::vhdl_operator_undecided, SourceSpanId { },
+                "provisional run (subprogram instances are copied and the units typed "
+                "again, IEEE 1076-2019 4.4): its operators are counted by that run");
+            return;
+        }
+        static constexpr std::array<std::string_view, 18> interpretations {
+            "none", "object", "function_call", "enumeration_literal", "operation",
+            "conversion", "qualified", "index", "slice", "member", "dereference",
+            "attribute", "literal", "aggregate", "allocator", "null_value",
+            "physical_literal", "type_mark",
+        };
+        static_assert(interpretations.size()
+            == static_cast<std::size_t>(Interpretation::last) + 1U);
+        for (const auto position : owned_positions(&CompiledVhdlUnitItems::expressions)) {
+            const auto& e = design_.vhdl_hir.expressions()[position];
+            if (!operator_node(e) || !owned(e.scope)
+                || vhdl::applied_operator(e).application
+                    != vhdl::OperatorApplication::undecided) {
+                continue;
+            }
+            std::string reason;
+            if (e.operator_symbol == support::VhdlOperator::none) {
+                // A node a pass synthesized without the operator it applies
+                // (gate BD2 E7.0: every operator node carries one).
+                reason = "no operator symbol (synthesized without one)";
+            } else if (const auto noted = undecided_reasons_.find(e.id.value());
+                noted != undecided_reasons_.end()) {
+                reason = noted->second;
+            } else if (typed_.contains(e.id.value())) {
+                reason = "typed as "
+                    + std::string { interpretations[static_cast<std::size_t>(e.interpretation)] }
+                    + (e.resolved_standard != support::StandardDeclaration::none
+                              ? std::string { " (a STANDARD row)" }
+                              : std::string { })
+                    + " with neither an operation nor a declaration";
+            } else if (unmodeled_.contains(e.id.value())) {
+                reason = "left untyped (unmodeled) by its context";
+            } else {
+                reason = "no typed context reached it";
+            }
+            trace_typing(support::TraceChannel::vhdl_operator_undecided, e.source,
+                "'" + std::string { support::vhdl_operator_text(e.operator_symbol) } + "' ("
+                    + (e.kind == ExpressionKind::unary ? "unary" : "binary")
+                    + ") undecided: " + reason);
+        }
+    }
+
     /// Development census (gate BD D4/D4b): with FSIM_D4_TYPING_CENSUS set
     /// to a file, every analyzed unit appends one line per expression the
     /// pass did not type (`unmodeled|unreached<TAB>kind<TAB>marker<TAB>text`)
@@ -5776,10 +8080,19 @@ private:
     VhdlInterfacePackageMap interface_packages_ { design_ };
     Operations operations_;
     std::unordered_set<std::uint32_t> units_;
+    /// The attribute specifications of each declarative region by the
+    /// simple name (symbol index) of the attribute they specify, in
+    /// declaration order (7.2, 12.3 i).
+    std::map<std::pair<std::uint32_t, std::uint64_t>, std::vector<DeclarationId>>
+        specifications_;
     /// The region a run is limited to (type_vhdl_region), none for units.
     std::optional<ScopeId> within_;
     std::unordered_map<std::uint32_t, std::size_t> expression_index_;
     std::unordered_map<std::uint32_t, DeclarationId> callables_;
+    /// The scope each node of a user attribute's copied value is typed in
+    /// (7.2; note_copied_value), by expression id.
+    const WrittenScope* written_scope_ { };
+    std::unordered_map<std::uint32_t, ScopeId> copied_scopes_;
     std::unordered_map<std::uint32_t, TypeId> physical_units_;
     std::unordered_map<std::uint32_t, Type> parameter_types_;
     std::unordered_map<std::uint32_t, std::vector<DeclarationId>> scope_declarations_;
@@ -5787,16 +8100,27 @@ private:
     std::unordered_set<std::uint32_t> typed_;
     std::unordered_set<std::uint32_t> unmodeled_;
     std::unordered_set<std::uint32_t> reported_;
+    /// The reason each operator node is left undecided, by expression id
+    /// (note_undecided; filled only when vhdl-operator-undecided is on).
+    std::unordered_map<std::uint32_t, const char*> undecided_reasons_;
+    /// The attribute specifications with `others` or `all` seen (7.2), by
+    /// declarative region, attribute and entity class.
+    std::set<std::tuple<std::uint32_t, std::uint64_t, std::uint8_t>> closed_specifications_;
     std::size_t open_operands_ { };
     unsigned quiet_ { };
     std::size_t quiet_errors_ { };
     bool failed_ { };
+    /// Whether this run met a call of a subprogram instance the analysis
+    /// copies after it (apply; 4.4): the units are typed again against the
+    /// copy, so this run's census is provisional (operator_census).
+    bool instances_pending_ { };
 };
 
 } // namespace
 
 bool type_vhdl_expressions(CompiledDesign& design, const Regions& regions, const Lookup& lookup,
-    const std::span<const UnitId> units, diagnostic::Engine& diagnostics)
+    const std::span<const UnitId> units, diagnostic::Engine& diagnostics,
+    const WrittenScope* const written)
 {
     // Every edition mixes (owner 11-23): the units of each edition are typed
     // with that edition's view of the compiler-served types (Types), the
@@ -5810,7 +8134,7 @@ bool type_vhdl_expressions(CompiledDesign& design, const Regions& regions, const
     }
     bool typed = true;
     for (auto& [edition, group] : by_edition) {
-        Typing typing { design, regions, lookup, diagnostics, edition };
+        Typing typing { design, regions, lookup, diagnostics, edition, written };
         typed = typing.run(group) && typed;
     }
     return typed;

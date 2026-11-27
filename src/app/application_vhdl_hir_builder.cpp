@@ -51,7 +51,6 @@ void VhdlHirBuilder::add_design(const frontend::ParsedDesign& parsed)
     // stores (compose_vhdl_mode_views; gate BD2 K3).
     link_deferred_package_constants(parsed);
     rebuild_overload_sets();
-    mark_foreign_subprograms();
 }
 
 [[nodiscard]] semantic::DeclarationId VhdlHirBuilder::add_parameter(
@@ -90,6 +89,9 @@ void VhdlHirBuilder::add_design(const frontend::ParsedDesign& parsed)
     auto& output = declaration(id);
     output.local = input.local;
     output.deferred = input.vhdl_deferred;
+    if (!input.vhdl_subtype_lexemes.empty()) {
+        output.subtype_lexemes = input.vhdl_subtype_lexemes;
+    }
     output.object_class = vhdl_object_class(input.object_class);
     output.direction = vhdl_direction(input.direction);
     output.subtype = subtype(input.type, input.span, scope, output.origin);
@@ -407,39 +409,11 @@ void VhdlHirBuilder::add_interface_type_parts(vh::SubtypeIndication& owner,
         found != lookups_.model_instance_by_key.end()) {
         id = found->second;
     }
-    if (semantic::detail::verify_lookup_shadow()) {
-        // BD2 E2 shadow (verify only): the 2ca63ec8 scan of the model
-        // instances (first record with the key).
-        semantic::InstanceId old_id;
-        for (const auto& instance : model_.instances()) {
-            if (instance.scope == scope && instance.source == instance_source
-                && instance.name == input.name) {
-                old_id = instance.id;
-                break;
-            }
-        }
-        if (old_id != id) {
-            semantic::detail::lookup_shadow_mismatch(
-                "application_vhdl_hir_builder.cpp:add_instance: model "
-                "instance by (scope, source, name)");
-        }
-    }
     const auto instance_origin = origin(
         instance_source, parent, input.name);
     if (!id.valid()) {
         id = model_.add_instance(scope, input.name, input.unit_name,
             instance_source, instance_origin);
-    }
-    if (semantic::detail::verify_lookup_shadow()) {
-        // BD2 E2 shadow (verify only): the 2ca63ec8 find.
-        const bool old_present = std::ranges::find(
-                                     hir_.instances(), id, &vh::Instance::id)
-            != hir_.instances().end();
-        if (old_present != (hir_.find_instance(id) != nullptr)) {
-            semantic::detail::lookup_shadow_mismatch(
-                "application_vhdl_hir_builder.cpp:add_instance: HIR "
-                "instance by id");
-        }
     }
     if (hir_.find_instance(id) != nullptr) {
         return id;
@@ -527,8 +501,12 @@ void VhdlHirBuilder::add_interface_type_parts(vh::SubtypeIndication& owner,
         vh::DeclarationForm::port,
         semantic::DeclarationKind::port,
         semantic::ValueKind::parameter,
+        // A VHDL-2019 impure function's formal of class variable, written
+        // or assumed for mode inout or out (IEEE 1076-2019 4.2.2.1): the
+        // parser marks it as a reference.
         input.vhdl_file ? vh::ObjectClass::file
             : input.vhdl_signal ? vh::ObjectClass::signal
+            : input.reference   ? vh::ObjectClass::variable
                                 : vh::ObjectClass::constant,
         vhdl_direction(input.direction),
         input.default_value);
@@ -688,6 +666,12 @@ void VhdlHirBuilder::add_interface_type_parts(vh::SubtypeIndication& owner,
         profile.name_list = input.name_list;
         for (const auto& entity_name : input.entity_names) {
             profile.entity_names.push_back(name(entity_name, input.span, scope));
+        }
+        for (const auto& entity_signature : input.entity_signatures) {
+            profile.entity_signatures.push_back(entity_signature
+                    ? std::optional { signature(*entity_signature, input.span, scope,
+                          declaration_origin) }
+                    : std::nullopt);
         }
         if (input.value.valid()) {
             profile.value = expression(input.value, scope, declaration_origin);
@@ -1053,7 +1037,8 @@ void VhdlHirBuilder::queue_vhdl_local_declarations(
     const std::span<const frontend::GenericSubprogramInstantiation>
         function_instances,
     const std::span<const frontend::GenericSubprogramInstantiation>
-        procedure_instances)
+        procedure_instances,
+    const std::span<const frontend::DesignUnit> local_packages)
 {
     // VHDL elaborates local declarations in source order. The parser retains
     // them in category-specific vectors, so merge those vectors before the
@@ -1099,6 +1084,9 @@ void VhdlHirBuilder::queue_vhdl_local_declarations(
     queue(function_instances, 9, &VhdlHirBuilder::add_generic_function_instance);
     queue(procedure_instances, 10,
         &VhdlHirBuilder::add_generic_procedure_instance);
+    // Package declarations and bodies of a process or subprogram body
+    // (IEEE 1076-2008 4.7, 4.8, 11.3).
+    queue(local_packages, 11, &VhdlHirBuilder::add_local_package);
     std::stable_sort(pending.begin(), pending.end(), [](const auto& left, const auto& right) {
         return std::tuple {
             left.physical_source, left.offset, left.category, left.index
@@ -1185,7 +1173,8 @@ void VhdlHirBuilder::add_generate_body(
         process_origin,
         output.declarations,
         span(input.generic_function_instances),
-        span(input.generic_procedure_instances));
+        span(input.generic_procedure_instances),
+        span(input.vhdl_local_packages));
     add_statement_regions(
         input.statements, process_scope, process_origin);
     hir_.mutable_processes().push_back(std::move(output));
@@ -1736,19 +1725,6 @@ void VhdlHirBuilder::link_deferred_package_constants(
         const auto* const result = found == unit_position_by_id.end()
             ? nullptr
             : &hir_.units()[found->second];
-        if (semantic::detail::verify_lookup_shadow()) {
-            // BD2 E2 shadow (verify only): the 2ca63ec8 find_if.
-            const auto old_found = std::ranges::find_if(
-                hir_.units(),
-                [&](const vh::Unit& unit) { return unit.id == id; });
-            const auto* const old_result
-                = old_found == hir_.units().end() ? nullptr : &*old_found;
-            if (old_result != result) {
-                semantic::detail::lookup_shadow_mismatch(
-                    "application_vhdl_hir_builder.cpp:"
-                    "link_deferred_package_constants: unit by id");
-            }
-        }
         return result;
     };
     // The package body of a package specification: the first unit that is a
@@ -1791,33 +1767,6 @@ void VhdlHirBuilder::link_deferred_package_constants(
         const auto body_found = body_index_by_key.find(
             { spec.library.empty() ? std::string { "work" } : spec.library,
                 spec.name });
-        if (semantic::detail::verify_lookup_shadow()) {
-            // BD2 E2 shadow (verify only): the 2ca63ec8 find_if over the
-            // parsed units for the package body.
-            const auto old_body = std::ranges::find_if(
-                parsed.units, [&](const frontend::DesignUnit& candidate) {
-                    const auto candidate_library = candidate.library.empty()
-                        ? std::string_view { "work" }
-                        : std::string_view { candidate.library };
-                    const auto spec_library = spec.library.empty()
-                        ? std::string_view { "work" }
-                        : std::string_view { spec.library };
-                    return candidate.kind == frontend::UnitKind::VhdlPackage
-                        && candidate.primary_name == spec.name
-                        && candidate.name == spec.name
-                        && candidate_library == spec_library;
-                });
-            if ((old_body == parsed.units.end())
-                    != (body_found == body_index_by_key.end())
-                || (old_body != parsed.units.end()
-                    && static_cast<std::size_t>(std::distance(
-                           parsed.units.begin(), old_body))
-                        != body_found->second)) {
-                semantic::detail::lookup_shadow_mismatch(
-                    "application_vhdl_hir_builder.cpp:"
-                    "link_deferred_package_constants: package body");
-            }
-        }
         if (body_found == body_index_by_key.end()) {
             continue;
         }
@@ -1839,67 +1788,6 @@ void VhdlHirBuilder::link_deferred_package_constants(
             auto& output = declaration(*spec_declaration);
             output.completion = *body_declaration;
             output.completion_source = declaration(*body_declaration).source;
-        }
-    }
-}
-
-void VhdlHirBuilder::mark_foreign_subprograms()
-{
-    std::set<std::pair<semantic::ScopeId, std::string>> named;
-    for (const auto& declaration : hir_.declarations()) {
-        if (declaration.form != vh::DeclarationForm::attribute_specification
-            || !declaration.attribute
-            || support::canonical_vhdl_spelling(declaration.name)
-                != "foreign") {
-            continue;
-        }
-        if (declaration.attribute->entity_class_kind != support::VhdlEntityClass::function
-            && declaration.attribute->entity_class_kind
-                != support::VhdlEntityClass::procedure) {
-            continue;
-        }
-        for (const auto& name : declaration.attribute->entity_names) {
-            named.emplace(declaration.scope,
-                support::canonical_vhdl_spelling(name.spelling));
-        }
-    }
-    if (named.empty()) {
-        return;
-    }
-    // The body completing a foreign subprogram declaration is foreign too.
-    std::vector<semantic::DeclarationId> completions;
-    auto& declarations = hir_.mutable_declarations();
-    for (auto& declaration : declarations) {
-        if (declaration.callable
-            && (declaration.form == vh::DeclarationForm::function
-                || declaration.form == vh::DeclarationForm::procedure)
-            && named.contains({ declaration.scope,
-                support::canonical_vhdl_spelling(declaration.name) })) {
-            declaration.callable->foreign = true;
-            if (declaration.completion) {
-                completions.push_back(*declaration.completion);
-            }
-        }
-    }
-    for (const auto id : completions) {
-        // BD2 E1 R2: the indexed find (first record with the id).
-        const auto* found = hir_.find_declaration(id);
-        if (semantic::detail::verify_lookup_shadow()) {
-            // BD2 E2 shadow (verify only): the 2ca63ec8 find.
-            const auto old_found = std::ranges::find(
-                declarations, id, &vh::Declaration::id);
-            const auto* const old_result
-                = old_found == declarations.end() ? nullptr : &*old_found;
-            if (old_result != found) {
-                semantic::detail::lookup_shadow_mismatch(
-                    "application_vhdl_hir_builder.cpp:"
-                    "mark_foreign_subprograms: declaration by id");
-            }
-        }
-        if (found != nullptr && found->callable) {
-            declarations[static_cast<std::size_t>(
-                             found - hir_.declarations().data())]
-                .callable->foreign = true;
         }
     }
 }

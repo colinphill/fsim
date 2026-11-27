@@ -9,7 +9,7 @@ module sv_string_containers;
   counts_t counts;
 
   initial begin
-    int failures = 0;
+    static int failures = 0;
     names[3] = "three";
     names[7] = "seven";
     counts["a"] = 1;

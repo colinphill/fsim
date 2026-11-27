@@ -115,45 +115,6 @@ namespace {
                     const bool is_stale = !current_providers.contains(
                         provider_key(dependency.library, dependency.fingerprint,
                             workspace::unit_identity(dependency.unit)));
-                    if (semantic::detail::verify_lookup_shadow()) {
-                        // BD2 E2 shadow (verify only): the 2ca63ec8 walk
-                        // over every catalog, artifact and owned unit.
-                        const auto identity
-                            = workspace::unit_identity(dependency.unit);
-                        bool old_stale = true;
-                        for (const auto& catalog : catalogs) {
-                            if (catalog.location.name != dependency.library) {
-                                continue;
-                            }
-                            for (const auto& provider : catalog.artifacts) {
-                                if (provider.fingerprint
-                                    != dependency.fingerprint) {
-                                    continue;
-                                }
-                                if (std::ranges::any_of(provider.units,
-                                        [&](const auto& owned) {
-                                            return workspace::unit_identity(
-                                                       owned.unit)
-                                                == identity
-                                                && (catalog.location.name
-                                                        != sources.library
-                                                    || std::ranges::find(
-                                                           replaced_sources,
-                                                           owned.source_key)
-                                                        == replaced_sources
-                                                               .end());
-                                        })) {
-                                    old_stale = false;
-                                }
-                            }
-                        }
-                        if (old_stale != is_stale) {
-                            semantic::detail::lookup_shadow_mismatch(
-                                "application_workspace_compile.cpp:"
-                                "compile_environment_catalogs: stale "
-                                "dependency");
-                        }
-                    }
                     return is_stale;
                 });
         };
@@ -174,17 +135,6 @@ namespace {
                 const bool outdated
                     = outdated_artifacts.contains({ catalog.location.name, artifact.id });
                 std::erase_if(artifact.units, [&](const auto& owned) {
-                    if (semantic::detail::verify_lookup_shadow()
-                        && (std::ranges::find(
-                                replaced_sources, owned.source_key)
-                               != replaced_sources.end())
-                            != replaced_keys.contains(owned.source_key)) {
-                        // BD2 E2 shadow (verify only): the 2ca63ec8 find.
-                        semantic::detail::lookup_shadow_mismatch(
-                            "application_workspace_compile.cpp:"
-                            "compile_environment_catalogs: replaced source "
-                            "key");
-                    }
                     if (catalog.location.name == sources.library
                         && replaced_keys.contains(owned.source_key)) {
                         return true;
@@ -400,17 +350,16 @@ namespace {
     bool has_shared_compilation_state(const semantic::CompiledDesign& design,
         const SharedCompilationFacts& facts, const semantic::UnitId container)
     {
-        const bool result
-            = has_shared_compilation_state_indexed(design, facts, container);
-        if (semantic::detail::verify_lookup_shadow()
-            && shadow_has_shared_compilation_state(design, container)
-                != result) {
-            semantic::detail::lookup_shadow_mismatch(
-                "application_workspace_compile.cpp:"
-                "has_shared_compilation_state: shared compilation-unit "
-                "state");
-        }
-        return result;
+        return semantic::checked_find(
+            "application_workspace_compile.cpp:has_shared_compilation_state: "
+            "shared compilation-unit state",
+            [&] {
+                return has_shared_compilation_state_indexed(
+                    design, facts, container);
+            },
+            [&] {
+                return shadow_has_shared_compilation_state(design, container);
+            });
     }
 
     void append_source(CompiledObject& group, const std::string& source)
@@ -429,16 +378,6 @@ namespace {
                 combined.source = group.source;
             }
             for (const auto id : group.units) {
-                if (semantic::detail::verify_lookup_shadow()
-                    && (std::ranges::find(combined.units, id)
-                           == combined.units.end())
-                        != !combined_units.contains(id.value())) {
-                    // BD2 E2 shadow (verify only): the 2ca63ec8 find.
-                    semantic::detail::lookup_shadow_mismatch(
-                        "application_workspace_compile.cpp:"
-                        "merge_shared_compilation_objects: unit already "
-                        "combined");
-                }
                 if (combined_units.insert(id.value()).second) {
                     combined.units.push_back(id);
                 }
@@ -483,23 +422,6 @@ namespace {
                 continue;
             }
             const auto found_entry = entry_of_unit.find(id.value());
-            if (semantic::detail::verify_lookup_shadow()) {
-                // BD2 E2 shadow (verify only): the 2ca63ec8 find_if.
-                const auto old_entry = std::ranges::find_if(unit_entries,
-                    [&](const auto& candidate) { return candidate.first == id; });
-                const auto old_position = old_entry == unit_entries.end()
-                    ? std::optional<std::size_t> { }
-                    : std::optional<std::size_t> { static_cast<std::size_t>(
-                          old_entry - unit_entries.begin()) };
-                const auto position = found_entry == entry_of_unit.end()
-                    ? std::optional<std::size_t> { }
-                    : std::optional<std::size_t> { found_entry->second };
-                if (old_position != position) {
-                    semantic::detail::lookup_shadow_mismatch(
-                        "application_workspace_compile.cpp:partition_objects: "
-                        "catalog entry of a unit");
-                }
-            }
             if (found_entry == entry_of_unit.end()) {
                 workspace_error(diagnostics, "compiled unit has no catalog identity: " + unit.name);
                 return std::nullopt;
@@ -550,30 +472,6 @@ namespace {
             } else if (const auto held = group_of_unit.find(owner->id.value());
                 held != group_of_unit.end()) {
                 found_group = held->second;
-            }
-            if (semantic::detail::verify_lookup_shadow()) {
-                // BD2 E2 shadow (verify only): the 2ca63ec8 find_if over
-                // every group.
-                const auto old_group = std::ranges::find_if(
-                    result, [&](const auto& candidate) {
-                        if (owner->kind
-                            == semantic::sv::UnitKind::compilation_unit) {
-                            return std::ranges::find(candidate.classes,
-                                       declaration->enclosing_identity)
-                                != candidate.classes.end();
-                        }
-                        return std::ranges::find(candidate.units, owner->id)
-                            != candidate.units.end();
-                    });
-                const auto old_position = old_group == result.end()
-                    ? std::optional<std::size_t> { }
-                    : std::optional<std::size_t> { static_cast<std::size_t>(
-                          old_group - result.begin()) };
-                if (old_position != found_group) {
-                    semantic::detail::lookup_shadow_mismatch(
-                        "application_workspace_compile.cpp:partition_objects: "
-                        "group of a class");
-                }
             }
             if (!found_group) {
                 result.push_back({ *source, { owner->id }, { }, { } });
@@ -630,21 +528,6 @@ namespace {
             const auto result = found == identity_of_unit.end()
                 ? std::string_view { }
                 : found->second;
-            if (semantic::detail::verify_lookup_shadow()) {
-                // BD2 E2 shadow (verify only): the 2ca63ec8 find.
-                const auto old_found = std::ranges::find(
-                    checked.systemverilog_hir.units(), id,
-                    &semantic::sv::Unit::id);
-                const auto old_result
-                    = old_found == checked.systemverilog_hir.units().end()
-                    ? std::string_view { }
-                    : std::string_view { old_found->compilation_unit_identity };
-                if (old_result != result) {
-                    semantic::detail::lookup_shadow_mismatch(
-                        "application_workspace_compile.cpp:partition_objects: "
-                        "compilation-unit identity of a unit");
-                }
-            }
             return result;
         };
         std::vector<std::unordered_set<std::uint32_t>> group_units(result.size());
@@ -669,31 +552,8 @@ namespace {
                     const auto identity = unit_identity(id);
                     const bool result = !identity.empty()
                         && group_identities[position].contains(identity);
-                    if (semantic::detail::verify_lookup_shadow()) {
-                        // BD2 E2 shadow (verify only): the 2ca63ec8 any_of
-                        // over the group's units.
-                        const bool old_result = !identity.empty()
-                            && std::ranges::any_of(group.units,
-                                [&](const semantic::UnitId unit) {
-                                    return unit_identity(unit) == identity;
-                                });
-                        if (old_result != result) {
-                            semantic::detail::lookup_shadow_mismatch(
-                                "application_workspace_compile.cpp:"
-                                "partition_objects: group holds a unit of the "
-                                "same compilation unit");
-                        }
-                    }
                     return result;
                 };
-                if (semantic::detail::verify_lookup_shadow()
-                    && (std::ranges::find(group.units, id) == group.units.end())
-                        != !group_units[position].contains(id.value())) {
-                    // BD2 E2 shadow (verify only): the 2ca63ec8 find.
-                    semantic::detail::lookup_shadow_mismatch(
-                        "application_workspace_compile.cpp:partition_objects: "
-                        "group already holds a unit");
-                }
                 if ((source == group.source
                         || (config.source_sets.front().compilation_unit == "source-set"
                             && same_unit()))
@@ -719,16 +579,6 @@ namespace {
                     front_units.insert(unit.value());
                 }
                 for (const auto& [id, source] : containers) {
-                    if (semantic::detail::verify_lookup_shadow()
-                        && (std::ranges::find(result.front().units, id)
-                               == result.front().units.end())
-                            != !front_units.contains(id.value())) {
-                        // BD2 E2 shadow (verify only): the 2ca63ec8 find.
-                        semantic::detail::lookup_shadow_mismatch(
-                            "application_workspace_compile.cpp:"
-                            "partition_objects: merged group already holds a "
-                            "unit");
-                    }
                     if (front_units.insert(id.value()).second) {
                         result.front().units.push_back(id);
                     }
@@ -787,15 +637,6 @@ namespace {
                 continue;
             }
             std::erase_if(artifact.units, [&](const auto& unit) {
-                if (semantic::detail::verify_lookup_shadow()
-                    && (std::ranges::find(sources, unit.source_key)
-                           != sources.end())
-                        != replaced_source_keys.contains(unit.source_key)) {
-                    // BD2 E2 shadow (verify only): the 2ca63ec8 find.
-                    semantic::detail::lookup_shadow_mismatch(
-                        "application_workspace_compile.cpp:"
-                        "replace_catalog_sources: replaced source key");
-                }
                 return replaced_source_keys.contains(unit.source_key)
                     || (unit.unit.language == "vhdl"
                         && (replaced_units.contains(workspace::unit_identity(unit.unit))
@@ -810,7 +651,7 @@ namespace {
     }
 
     // The analysis rules of each newly analyzed architecture (IEEE 1076-2019
-    // 9, 10, 11) on the unit as analyzed: nothing is elaborated, and a rule
+    // 9, 10, 11) and package (4.7, 4.8, 5) on the unit as analyzed: nothing is elaborated, and a rule
     // that needs a generic value or an actual is left to elaboration.
     // Diagnostics outside the analyzed files are not reported here.
     bool check_vhdl_analysis_rules(const CheckedProject& checked,
@@ -830,7 +671,10 @@ namespace {
         bool clean = true;
         elaboration::VhdlAnalysisFacts analysis_facts;
         for (const auto& unit : checked.vhdl_hir.units()) {
-            if (unit.kind != semantic::vhdl::UnitKind::architecture
+            // Architectures, and the type declarations of packages and
+            // package bodies (5.2, 5.3.2, 5.2.4.1).
+            if ((unit.kind != semantic::vhdl::UnitKind::architecture
+                    && unit.kind != semantic::vhdl::UnitKind::package)
                 || !analyzed.contains(unit.id.value())) {
                 continue;
             }
@@ -1169,19 +1013,6 @@ static int workspace_compile(const cli::Invocation& invocation, const project::C
         const std::unordered_set<std::string_view> group_sources {
             group.sources.begin(), group.sources.end() };
         for (std::size_t index = 0; index < checked.hdl_sources.size(); ++index) {
-            if (semantic::detail::verify_lookup_shadow()
-                && std::ranges::any_of(source_keys[index], [&](const auto& key) {
-                       return std::ranges::find(group.sources, key)
-                           != group.sources.end();
-                   }) != std::ranges::any_of(
-                       source_keys[index], [&](const auto& key) {
-                           return group_sources.contains(key);
-                       })) {
-                // BD2 E2 shadow (verify only): the 2ca63ec8 find.
-                semantic::detail::lookup_shadow_mismatch(
-                    "application_workspace_compile.cpp:workspace_compile: "
-                    "source of an object group");
-            }
             if (std::ranges::any_of(source_keys[index], [&](const auto& key) {
                     return group_sources.contains(key);
                 })) {
@@ -1244,21 +1075,6 @@ static int workspace_compile(const cli::Invocation& invocation, const project::C
             const bool own = dependency.library == sources.library
                 && own_identities.contains(
                     workspace::unit_identity(dependency.unit));
-            if (semantic::detail::verify_lookup_shadow()) {
-                // BD2 E2 shadow (verify only): the 2ca63ec8 any_of over the
-                // record's units.
-                const bool old_own = dependency.library == sources.library
-                    && std::ranges::any_of(records[index].units,
-                        [&](const auto& unit) {
-                            return workspace::unit_identity(unit.unit)
-                                == workspace::unit_identity(dependency.unit);
-                        });
-                if (old_own != own) {
-                    semantic::detail::lookup_shadow_mismatch(
-                        "application_workspace_compile.cpp:workspace_compile: "
-                        "dependency on the record's own unit");
-                }
-            }
             return own;
         });
     }

@@ -17,10 +17,12 @@
 // (operation 0, through the process prologue) still runs the original body.
 #include "simir_static_kernel_compiled_internal.hpp"
 #include "fsim/runtime/simir_interpreter.hpp"
+#include "fsim/support/trace.hpp"
 
 #include <algorithm>
 #include <bit>
 #include <cstdlib>
+#include <sstream>
 #include <string>
 #include <iostream>
 #include <unordered_map>
@@ -1976,16 +1978,16 @@ bool Interpreter::Impl::StaticKernel::specialize_member(
     member.call_stack = saved_stack;
     const bool accepted = !abandoned && reads_after <= reads_before
         && out.size() <= size_limit;
-    static const bool debug = std::getenv("FSIM_STATIC_KERNEL_SPECIALIZE_DEBUG") != nullptr;
-    if (debug) {
-        std::cerr << "fsim-kernel-specialize: "
-                  << impl_.processes.program_view(member.process).name()
-                  << " reachable=" << reachable << " out=" << out.size()
-                  << " reads=" << reads_before << "->" << reads_after
-                  << " steps=" << steps << " blocks=" << blocks.size()
-                  << (identity != nullptr ? " shared" : "")
-                  << (abandoned ? " abandoned" : accepted ? " accepted" : " rejected")
-                  << '\n';
+    if (support::trace_enabled(support::TraceChannel::kernel_plan)) {
+        std::ostringstream record;
+        record << "specialize: "
+               << impl_.processes.program_view(member.process).name()
+               << " reachable=" << reachable << " out=" << out.size()
+               << " reads=" << reads_before << "->" << reads_after
+               << " steps=" << steps << " blocks=" << blocks.size()
+               << (identity != nullptr ? " shared" : "")
+               << (abandoned ? " abandoned" : accepted ? " accepted" : " rejected");
+        support::trace(support::TraceChannel::kernel_plan, record.str());
     }
     if (!accepted) {
         out.clear();

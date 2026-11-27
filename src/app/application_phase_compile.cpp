@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "application_internal.hpp"
+#include "application_standard_library_artifact.hpp"
 #include "application_phase_profile.hpp"
 #include "application_workspace.hpp"
 
@@ -86,8 +87,13 @@ std::filesystem::path relative_source_path(
 // Objects reference sources by their path relative to the source root (the
 // compiling workspace or --base-directory); a source outside it is reached
 // with "..". Where the object is saved does not change its bytes. A source
-// with no relative path (on Windows, on another drive or share than the
-// root) is referenced by its absolute path.
+// outside the root that lies in fsim's standard library directory (a UVM
+// include file) is referenced by its logical name ("fsim-standard/...",
+// standard_library_source_name), so neither the root's depth nor fsim's
+// install location changes the bytes. A source with no relative path (on
+// Windows, on another drive or share than the root) is referenced by its
+// absolute path, as is a project file whose relative path starts with the
+// logical form's reserved component.
 std::optional<std::filesystem::path> source_reference(
     const std::filesystem::path& path,
     const std::filesystem::path& base,
@@ -95,6 +101,13 @@ std::optional<std::filesystem::path> source_reference(
   const auto root = std::filesystem::absolute(base).lexically_normal();
   const auto absolute = (path.is_absolute() ? path : root / path).lexically_normal();
   auto relative = relative_source_path(absolute, root);
+  if (relative.empty() || *relative.begin() == std::filesystem::path { ".." }) {
+    if (auto standard = standard_library_source_name(absolute)) {
+      return standard;
+    }
+  } else if (is_standard_library_source_name(relative)) {
+    return absolute;
+  }
   if (relative.empty()) {
     return absolute;
   }

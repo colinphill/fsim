@@ -468,7 +468,7 @@ end architecture;
     assert(!malformed);
     assert(std::ranges::any_of(
         malformed_diagnostics.diagnostics(), [](const auto& diagnostic) {
-            return diagnostic.code == "FSIM-FE-VHENV-002";
+            return diagnostic.code == "FSIM-VHDL-TYPE-001";
         }));
 
     const auto wrong_type_source = directory / "data-time-wrong-type.vhd";
@@ -766,7 +766,7 @@ end architecture;
         malformed_config, malformed_diagnostics));
     assert(std::ranges::any_of(
         malformed_diagnostics.diagnostics(), [](const auto& diagnostic) {
-            return diagnostic.code == "FSIM-FE-VHENV-003";
+            return diagnostic.code == "FSIM-VHDL-TYPE-001";
         }));
 
     const auto wrong_type_source = directory / "directory-api-wrong-type.vhd";
@@ -1009,7 +1009,7 @@ end architecture;
         malformed_diagnostics));
     assert(std::ranges::any_of(
         malformed_diagnostics.diagnostics(), [](const auto& diagnostic) {
-            return diagnostic.code == "FSIM-FE-VHENV-002";
+            return diagnostic.code == "FSIM-VHDL-TYPE-001";
         }));
 
     const auto wrong_type_source = directory
@@ -1329,7 +1329,7 @@ end architecture;
         malformed_diagnostics));
     assert(std::ranges::any_of(
         malformed_diagnostics.diagnostics(), [](const auto& diagnostic) {
-            return diagnostic.code == "FSIM-FE-VHENV-002";
+            return diagnostic.code == "FSIM-VHDL-TYPE-001";
         }));
 
     const auto invalid_source = directory / "assert-api-invalid-format.vhd";

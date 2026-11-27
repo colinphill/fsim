@@ -255,28 +255,6 @@ bool HierarchyBuilder::forward_compiled_systemverilog_interface_port(
                 source_prefix)) {
             nested_interfaces.push_back(*nested_path);
         }
-        if (semantic::detail::verify_lookup_shadow()) {
-            // BD2 E2 shadow (verify only): the 2ca63ec8 walk over every
-            // handle. It ran in hash order; the copies do not depend on the
-            // order, so the two are compared as sorted sets.
-            std::vector<std::string> old_nested;
-            for (const auto& [nested_path, nested_handle]
-                : static_cast<const std::unordered_map<std::string,
-                      std::uint64_t>&>(systemverilog_interface_handles_)) {
-                (void)nested_handle;
-                if (nested_path.starts_with(source_prefix)) {
-                    old_nested.push_back(nested_path);
-                }
-            }
-            auto new_nested = nested_interfaces;
-            std::ranges::sort(old_nested);
-            std::ranges::sort(new_nested);
-            if (old_nested != new_nested) {
-                semantic::detail::lookup_shadow_mismatch(
-                    "hierarchy_sv_interface_ports.cpp:forward_compiled_"
-                    "systemverilog_interface_port: nested interface handles");
-            }
-        }
         record_forwarded_interface();
         const auto target_prefix
             = child_path + "." + formal.name + ".";
@@ -320,29 +298,6 @@ bool HierarchyBuilder::forward_compiled_systemverilog_interface_port(
             [&](const std::string& name, const SignalId signal_id) {
                 members.emplace_back(name.substr(prefix.size()), signal_id);
             });
-        if (semantic::detail::verify_lookup_shadow()) {
-            // BD2 E2 shadow (verify only): the 2ca63ec8 walk over every
-            // signal name (hash order; compared as sets sorted by name).
-            std::vector<std::pair<std::string, SignalId>> old_members;
-            for (const auto& [name, signal_id] : design_.signal_by_name_) {
-                if (name.starts_with(prefix)) {
-                    old_members.emplace_back(
-                        name.substr(prefix.size()), signal_id);
-                }
-            }
-            auto new_members = members;
-            const auto by_name = [](const auto& left, const auto& right) {
-                return left.first < right.first;
-            };
-            std::ranges::sort(old_members, by_name);
-            std::ranges::sort(new_members, by_name);
-            if (old_members != new_members) {
-                semantic::detail::lookup_shadow_mismatch(
-                    "hierarchy_sv_interface_ports.cpp:forward_compiled_"
-                    "systemverilog_interface_port: signals under the "
-                    "interface prefix");
-            }
-        }
         for (const auto& [member, signal_id] : members) {
             const auto local_name = formal.name + "." + member;
             const auto qualified_name = child_path + "." + local_name;
@@ -363,30 +318,6 @@ bool HierarchyBuilder::forward_compiled_systemverilog_interface_port(
                             + "." + name.substr(prefix.size()),
                         object);
                 });
-            if (semantic::detail::verify_lookup_shadow()) {
-                // BD2 E2 shadow (verify only): the 2ca63ec8 walk over every
-                // object name (hash order; compared as sorted name lists).
-                std::vector<std::string> old_names;
-                for (const auto& [name, object] : objects) {
-                    (void)object;
-                    if (name.starts_with(prefix)) {
-                        old_names.push_back(child_path + "." + formal.name
-                            + "." + name.substr(prefix.size()));
-                    }
-                }
-                std::vector<std::string> new_names;
-                for (const auto& entry : forwarded) {
-                    new_names.push_back(entry.first);
-                }
-                std::ranges::sort(old_names);
-                std::ranges::sort(new_names);
-                if (old_names != new_names) {
-                    semantic::detail::lookup_shadow_mismatch(
-                        "hierarchy_sv_interface_ports.cpp:forward_compiled_"
-                        "systemverilog_interface_port: objects under the "
-                        "interface prefix");
-                }
-            }
             for (auto& [name, object] : forwarded) {
                 objects.insert_or_assign(std::move(name), object);
             }

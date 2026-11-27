@@ -35,8 +35,7 @@ void HierarchyBuilder::append_vhdl_foreign_architecture_process(
     const std::string_view path,
     SpecializationInfo& specialization)
 {
-    if (!semantic::vhdl::foreign_architecture_binding(
-            compiled_->vhdl_hir, architecture)) {
+    if (!semantic::vhdl::foreign_architecture_binding(architecture)) {
         return;
     }
     Process placeholder;

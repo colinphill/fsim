@@ -80,7 +80,10 @@ namespace fsim::app::application_detail {
                   input.vhdl_return_identifier },
         function_scope,
         declaration_origin,
-        children);
+        children,
+        { },
+        { },
+        span(input.vhdl_local_packages));
     declaration(id).children = std::move(children);
     add_statement_regions(
         input.statements, function_scope, declaration_origin);
@@ -141,7 +144,10 @@ namespace fsim::app::application_detail {
         std::nullopt,
         procedure_scope,
         declaration_origin,
-        children);
+        children,
+        { },
+        { },
+        span(input.vhdl_local_packages));
     declaration(id).children = std::move(children);
     add_statement_regions(
         input.statements, procedure_scope, declaration_origin);

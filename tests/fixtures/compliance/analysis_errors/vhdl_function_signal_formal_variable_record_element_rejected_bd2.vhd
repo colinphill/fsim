@@ -1,4 +1,4 @@
--- fsim-expect: FSIM-ELAB-VHCALL-003 std=2008
+-- fsim-expect: FSIM-VHDL-ASSOC-002 std=2008
 -- SPDX-License-Identifier: Apache-2.0
 -- A record element of a variable is not a signal name (IEEE 1076-2019 8.3,
 -- 4.2.2.2), so it is no actual for a user function's signal formal.

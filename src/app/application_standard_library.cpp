@@ -1120,42 +1120,43 @@ bool compiled_vhdl_package_dependencies_match(
         std::size_t matches { };
         // BD2 E1 R2: the VHDL units whose name equals the package name
         // ignoring ASCII case (a superset of the exact compare below).
-        if (semantic::detail::verify_lookup_shadow()) {
-            // BD2 E2 shadow (verify only): the 2ca63ec8 walk over every unit,
-            // compared with the indexed candidates under the same filter.
-            const auto passes = [&](const semantic::vhdl::Unit& unit) {
-                return unit.kind == semantic::vhdl::UnitKind::package
-                    && unit.primary_name.empty()
-                    && unit.library == library_name
-                    && unit.name == package_name
-                    && unit.standard == dependency.standard
-                    && unit.predefined_environment.identity
-                        == dependency.predefined_environment
-                    && unit.standard_package_revision == dependency.revision;
-            };
-            const auto& all_units = design.vhdl_hir.units();
-            std::vector<std::size_t> old_matches;
-            for (std::size_t position { }; position < all_units.size();
-                 ++position) {
-                if (passes(all_units[position])) {
-                    old_matches.push_back(position);
+        const auto passes = [&](const semantic::vhdl::Unit& unit) {
+            return unit.kind == semantic::vhdl::UnitKind::package
+                && unit.primary_name.empty()
+                && unit.library == library_name
+                && unit.name == package_name
+                && unit.standard == dependency.standard
+                && unit.predefined_environment.identity
+                    == dependency.predefined_environment
+                && unit.standard_package_revision == dependency.revision;
+        };
+        const auto& all_units = design.vhdl_hir.units();
+        // The units named like the package that pass the filter; the old
+        // walk over every unit is compared with them in verify mode.
+        const auto candidates = semantic::checked_find(
+            "application_standard_library.cpp:compiled_vhdl_package_"
+            "dependencies_match: units of a package dependency",
+            [&] {
+                std::vector<std::size_t> positions;
+                for (const auto position :
+                    design.vhdl_units_named_ignoring_case(package_name)) {
+                    if (passes(all_units[position])) {
+                        positions.push_back(position);
+                    }
                 }
-            }
-            std::vector<std::size_t> new_matches;
-            for (const auto position :
-                design.vhdl_units_named_ignoring_case(package_name)) {
-                if (passes(all_units[position])) {
-                    new_matches.push_back(position);
+                return positions;
+            },
+            [&] {
+                std::vector<std::size_t> positions;
+                for (std::size_t position { }; position < all_units.size();
+                     ++position) {
+                    if (passes(all_units[position])) {
+                        positions.push_back(position);
+                    }
                 }
-            }
-            if (old_matches != new_matches) {
-                semantic::detail::lookup_shadow_mismatch(
-                    "application_standard_library.cpp:compiled_vhdl_package_"
-                    "dependencies_match: units of a package dependency");
-            }
-        }
-        for (const auto position :
-            design.vhdl_units_named_ignoring_case(package_name)) {
+                return positions;
+            });
+        for (const auto position : candidates) {
             const auto& unit = design.vhdl_hir.units()[position];
             if (unit.kind != semantic::vhdl::UnitKind::package
                 || !unit.primary_name.empty()

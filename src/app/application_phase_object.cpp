@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "application_internal.hpp"
+#include "application_standard_library_artifact.hpp"
 
 #include "fsim/app/design_artifact.hpp"
 #include "fsim/artifact/object.hpp"
@@ -69,20 +70,42 @@ bool source_differs(const std::filesystem::path& path, const std::string_view di
       && support::Sha256::hex(support::Sha256::digest(contents.str())) != digest;
 }
 
+// A design names a source the way an object does (source_reference):
+// relative to the consumer's directory, by its logical name when it lies
+// outside that directory in fsim's standard library directory (the
+// precompiled UVM library's sources, a UVM include file), so the design's
+// bytes depend on neither the consumer's depth nor fsim's install location.
+// A recorded logical name stays as it is.
 std::filesystem::path consumer_path(const std::filesystem::path& root,
     const std::filesystem::path& recorded, const std::filesystem::path& base) {
+  if (is_standard_library_source_name(recorded)) {
+    return recorded;
+  }
   const auto absolute = (root / recorded).lexically_normal();
   std::error_code error;
   const auto consumer = base.empty() ? std::filesystem::current_path(error)
                                      : std::filesystem::absolute(base, error);
+  std::filesystem::path relative;
   if (!error) {
-    auto relative = application_detail::relative_source_path(
+    relative = application_detail::relative_source_path(
         absolute, consumer.lexically_normal());
-    if (!relative.empty()) {
-      return relative;
-    }
   }
-  return absolute;
+  if (!relative.empty() && *relative.begin() != std::filesystem::path { ".." }) {
+    return is_standard_library_source_name(relative) ? absolute : relative;
+  }
+  if (auto standard = standard_library_source_name(absolute)) {
+    return std::move(*standard);
+  }
+  return relative.empty() ? absolute : relative;
+}
+
+// The file a recorded source name denotes for the consumer.
+std::filesystem::path recorded_source_file(const std::filesystem::path& root,
+    const std::filesystem::path& recorded) {
+  if (auto standard = standard_library_source_file(recorded)) {
+    return std::move(*standard);
+  }
+  return (root / recorded).lexically_normal();
 }
 
 }  // namespace
@@ -282,11 +305,11 @@ application_detail::load_object_workspace(
       const auto& indexed = metadata->sources[index];
       const auto recorded = support::path_from_utf8(indexed.logical_name);
       if (!warned_root
-          && source_differs((recorded_root / recorded).lexically_normal(),
+          && source_differs(recorded_source_file(recorded_root, recorded),
               indexed.checksum)) {
         warned_root = true;
         diagnostics.warning("FSIM-ART-0006",
-            "source '" + support::path_to_utf8((recorded_root / recorded).lexically_normal())
+            "source '" + support::path_to_utf8(recorded_source_file(recorded_root, recorded))
                 + "' differs from the one compiled into "
                 + support::path_to_utf8(object)
                 + "; the object names its sources relative to the directory it was"

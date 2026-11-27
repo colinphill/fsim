@@ -80,6 +80,37 @@ struct CompiledSystemVerilogPackageMemberUse {
         const CompiledSystemVerilogPackageMemberUse&) = default;
 };
 
+/// A type slot of a SystemVerilog HIR record whose stored target is a
+/// typedef another library object owns: a package's or a compilation-unit
+/// scope's (IEEE 1800-2023 26.3, 3.12.1). Projecting the record's object
+/// drops the target (it is not retained there); the link restores it from
+/// this anchor (gate BD2 K3), so that no reader looks the type up by its
+/// spelling. The holder is the record: exactly one of the ids (they relocate
+/// with the consumer object), or a class by its class_declaration_identity
+/// (a class has no id). `slot` is the slot's position among the record's
+/// type slots (each TypeId and optional TypeId field, in field order). The
+/// target is the typedef by its source-backed identity, resolved once its
+/// provider is linked: the type that declaration declares, or with
+/// `written_type` the type its written data type names (the anonymous
+/// structure, union or enumeration a typedef renames, 6.18, which a packed
+/// array over the typedef selects as its element, 7.4.1).
+struct CompiledSystemVerilogTypeTarget {
+    std::optional<UnitId> unit;
+    std::optional<DeclarationId> declaration;
+    std::optional<TypeId> type;
+    std::optional<ExpressionId> expression;
+    std::optional<StatementId> statement;
+    std::optional<ProcessId> process;
+    std::optional<InstanceId> instance;
+    std::string class_identity;
+    std::uint32_t slot { };
+    CompiledSystemVerilogPackageDeclarationIdentity typedef_declaration;
+    bool written_type { };
+
+    friend auto operator<=>(const CompiledSystemVerilogTypeTarget&,
+        const CompiledSystemVerilogTypeTarget&) = default;
+};
+
 /// One deterministic link edge retained by a compiled HIR bundle. Names are
 /// canonical logical-library identities; physical checkout paths never
 /// participate in linking or artifact identity.
@@ -93,6 +124,8 @@ struct CompiledReference {
     std::optional<UnitId> target;
     std::optional<CompiledSystemVerilogPackageMemberUse>
         systemverilog_package_member { };
+    std::optional<CompiledSystemVerilogTypeTarget>
+        systemverilog_type_target { };
 
     friend bool operator==(const CompiledReference&,
         const CompiledReference&) = default;
@@ -350,9 +383,11 @@ public:
     /// The VHDL unit that owns a scope, or null.
     [[nodiscard]] const vhdl::Unit* vhdl_scope_unit(
         ScopeId scope) const noexcept;
-    /// Whether a VHDL scope belongs to package `library`.`package`.
-    [[nodiscard]] bool vhdl_scope_in_package(ScopeId scope,
-        std::string_view library, std::string_view package) const noexcept;
+    /// Whether a VHDL scope belongs to the package STD.STANDARD (IEEE
+    /// 1076-2019 16.3): its unit is the library unit STANDARD (a basic
+    /// identifier) of the library STD, the identity analysis gives it
+    /// (13.1, 13.2; identifiers compared as symbols, 15.4).
+    [[nodiscard]] bool vhdl_scope_in_standard_package(ScopeId scope) const;
     /// Return the compiled declaration identities owned by one semantic
     /// scope. A disengaged result means that the non-owning lookup indexes are
     /// stale, so callers which must remain correct during mutation fall back
@@ -748,6 +783,12 @@ public:
     /// generation) and no section was rebuilt into a copy since the last
     /// refresh.
     [[nodiscard]] bool lookup_indexes_current() const noexcept;
+    /// Looks up the lookup section named `name` (its LookupSection
+    /// enumerator) and returns whether it holds anything; false for an unknown
+    /// name. The section guards (fsim.semantic.verify-lookup-section-guard-*)
+    /// use it: with FSIM_VERIFY_LOOKUP_CORRUPT naming the section, its
+    /// verify-mode check aborts.
+    [[nodiscard]] bool lookup_section_has_content(std::string_view name);
     /// Apply only linker-owned VHDL expression annotations. The input must
     /// contain one record per expression, in collection order, with matching
     /// identities. Only builtin_operator is changed (names keep what
@@ -863,6 +904,10 @@ private:
     };
     static constexpr std::size_t lookup_section_count
         = static_cast<std::size_t>(LookupSection::count_);
+    /// The owner name of each lookup section's guard
+    /// (FSIM_VERIFY_LOOKUP_CORRUPT), in LookupSection order.
+    [[nodiscard]] static const std::array<std::string_view,
+        lookup_section_count>& lookup_section_names() noexcept;
 
     // Section vhdl_units (reads V:units).
     struct VhdlUnitsLookup {
@@ -1017,7 +1062,7 @@ private:
 
         bool operator==(const VhdlScopeItemsLookup&) const = default;
     };
-    // Section systemverilog_classes (reads S:classes S:declarations).
+    // Section systemverilog_classes (reads M:scopes S:classes S:declarations).
     struct SystemverilogClassesLookup {
         std::unordered_map<std::string_view, LookupPositions>
             systemverilog_classes_by_identity;
@@ -1305,11 +1350,15 @@ private:
 
     struct LookupSectionState {
         std::atomic<bool> built { };
+        // Verify mode: compared with a fresh build since it was built (at
+        // the snapshot's revisions).
+        std::atomic<bool> verified { };
         LookupSnapshot snapshot;
 
         LookupSectionState() = default;
         LookupSectionState(const LookupSectionState& other) noexcept
             : built { other.built.load(std::memory_order_relaxed) }
+            , verified { other.verified.load(std::memory_order_relaxed) }
             , snapshot { other.snapshot }
         {
         }
@@ -1317,6 +1366,8 @@ private:
             const LookupSectionState& other) noexcept
         {
             built.store(other.built.load(std::memory_order_relaxed),
+                std::memory_order_relaxed);
+            verified.store(other.verified.load(std::memory_order_relaxed),
                 std::memory_order_relaxed);
             snapshot = other.snapshot;
             return *this;
@@ -1409,9 +1460,11 @@ private:
         LookupIndexes& indexes, LookupSection section) const;
     [[nodiscard]] bool build_extended_lookup_section(
         LookupIndexes& indexes, LookupSection section) const;
-    // FSIM_VERIFY_LOOKUP_INDEXES: a section kept across an in-place change
-    // equals a fresh build of it (else std::abort, naming the missing
-    // report).
+    // FSIM_VERIFY_LOOKUP_INDEXES (lookup_verify.hpp): once after each build
+    // and again after each in-place change of its tables, a section equals
+    // a fresh build of it, bucket by bucket (else std::abort). This covers
+    // every lookup answered from a section, so the lookups themselves keep
+    // no per-query old-scan shadow (gate BD2 K6).
     void verify_lookup_section(
         const LookupIndexes& indexes, LookupSection section) const noexcept;
     // Every section empty and unbuilt, record positions unbuilt.

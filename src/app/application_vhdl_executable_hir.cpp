@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "application_internal.hpp"
+#include "application_vhdl_hir_internal.hpp"
 #include "fsim/support/stack_growth.hpp"
 
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <unordered_map>
 
 namespace fsim::app::application_detail {
@@ -31,19 +33,6 @@ class VhdlExecutableBuilder final {
       const auto position = unit_position(unit_id);
       if (!position) {
         throw std::logic_error{"missing VHDL HIR unit"};
-      }
-      if (semantic::detail::verify_lookup_shadow()) {
-        // BD2 E2 shadow (verify only): the 2ca63ec8 find_if.
-        const auto old_found = std::ranges::find_if(
-            hir_.mutable_units(),
-            [&](const vh::Unit& unit) { return unit.id == unit_id; });
-        if (static_cast<std::size_t>(std::distance(
-                hir_.mutable_units().begin(), old_found))
-            != *position) {
-          semantic::detail::lookup_shadow_mismatch(
-              "application_vhdl_executable_hir.cpp:add_design: HIR unit by "
-              "id");
-        }
       }
       fill_unit(input, hir_.mutable_units()[*position]);
     }
@@ -82,6 +71,30 @@ class VhdlExecutableBuilder final {
     result.spelling = std::string { spelling };
     result.canonical = support::canonical_vhdl_spelling(std::string { spelling });
     result.source = source(span);
+    return result;
+  }
+
+  // A signature's type marks as written (4.5.3): name analysis resolves
+  // them by visibility (12.3), and the typing reads the marks it stores.
+  [[nodiscard]] vh::AliasSignature signature(
+      const frontend::VhdlAliasSignature& input) {
+    const auto mark = [&](const frontend::Type& type) {
+      vh::SubtypeIndication result;
+      const auto& written = type.vhdl_written_type_mark.empty()
+          ? type.spelling
+          : type.vhdl_written_type_mark;
+      result.type_mark.spelling = written;
+      result.type_mark.source = source(type.vhdl_written_type_mark_span);
+      result.written_type_mark = name(written, type.vhdl_written_type_mark_span);
+      return result;
+    };
+    vh::AliasSignature result;
+    for (const auto& parameter : input.parameters) {
+      result.parameters.push_back(mark(parameter));
+    }
+    if (input.result) {
+      result.result = mark(*input.result);
+    }
     return result;
   }
 
@@ -149,16 +162,6 @@ class VhdlExecutableBuilder final {
       output.id = id;
       output.scope = scope;
       output.kind = expression_kind(input);
-      if (input.kind == frontend::ExpressionKind::Identifier
-          && (input.text == "std.env.pslassertfailed"
-              || input.text == "std.env.psliscovered"
-              || input.text == "std.env.getpslcoverassert"
-              || input.text == "std.env.pslisassertcovered")) {
-          // VHDL permits a parameterless function call without parentheses.
-          // Retain these standardized PSL queries as calls so type profiling
-          // and executable lowering do not confuse them with constants.
-          output.kind = vh::ExpressionKind::call;
-      }
       output.text = input.text;
       // The parser keeps a range's or slice's reserved word, lowered, as the
       // node's text (5.2.1, 8.5); the HIR stores the direction it means.
@@ -167,11 +170,16 @@ class VhdlExecutableBuilder final {
         output.range_direction
             = vh::range_direction_of_reserved_word(input.text);
       }
+      store_operator_symbol(output, input);
       output.source = expression_source;
       output.origin = expression_origin;
       output.nominal_type = input.nominal_type;
       output.builtin_nominal = input.builtin_nominal;
-      output.user_attribute_value = input.vhdl_user_attribute_value;
+      // The signature after an attribute name's prefix (8.6): its type
+      // marks as written, which name analysis resolves (12.3).
+      if (input.vhdl_attribute_signature) {
+          output.attribute_signature = signature(*input.vhdl_attribute_signature);
+      }
       if (input.kind == frontend::ExpressionKind::Call
           && input.marker == support::ExpressionMarker::vhdl_external
           && input.operands.size() == 2U
@@ -426,20 +434,6 @@ class VhdlExecutableBuilder final {
     subtype.signed_value = true;
     catch_up_units();
     const auto owner = unit_position(scope_unit(scope));
-    if (semantic::detail::verify_lookup_shadow()) {
-      // BD2 E2 shadow (verify only): the 2ca63ec8 find.
-      const auto old_owner = std::ranges::find(
-          hir_.units(), scope_unit(scope), &vh::Unit::id);
-      if ((old_owner == hir_.units().end()
-              ? hir_.units().size()
-              : static_cast<std::size_t>(
-                  std::distance(hir_.units().begin(), old_owner)))
-          != (owner ? *owner : hir_.units().size())) {
-        semantic::detail::lookup_shadow_mismatch(
-            "application_vhdl_executable_hir.cpp:parameter declaration: "
-            "owner unit by id");
-      }
-    }
     const auto integer_width = owner
             && hir_.units()[*owner].standard == "2019"
         ? 64U
@@ -495,27 +489,6 @@ class VhdlExecutableBuilder final {
           enclosing_scope.value(), statement_source.value(),
           static_cast<std::uint32_t>(semantic::ScopeRole::loop_parameters),
           std::string { } });
-      if (semantic::detail::verify_lookup_shadow()) {
-        // BD2 E2 shadow (verify only): the 2ca63ec8 find_if.
-        const auto old_existing = std::ranges::find_if(
-            model_.scopes(), [&](const semantic::Scope& candidate) {
-              return candidate.parent == enclosing_scope
-                  && candidate.role == semantic::ScopeRole::loop_parameters
-                  && candidate.source == statement_source;
-            });
-        const auto old_position = old_existing == model_.scopes().end()
-            ? model_.scopes().size()
-            : static_cast<std::size_t>(
-                std::distance(model_.scopes().begin(), old_existing));
-        const auto new_position = existing == scope_by_key_.end()
-            ? model_.scopes().size()
-            : static_cast<std::size_t>(existing->second);
-        if (old_position != new_position) {
-          semantic::detail::lookup_shadow_mismatch(
-              "application_vhdl_executable_hir.cpp:statement: loop "
-              "parameter scope");
-        }
-      }
       child_scope = existing != scope_by_key_.end()
           ? model_.scopes()[existing->second].id
           : model_.add_scope(
@@ -541,29 +514,6 @@ class VhdlExecutableBuilder final {
                   ? semantic::ScopeRole::unnamed_block
                   : semantic::ScopeRole::named),
           input.label });
-      if (semantic::detail::verify_lookup_shadow()) {
-        // BD2 E2 shadow (verify only): the 2ca63ec8 find_if.
-        const auto old_scope_found = std::ranges::find_if(
-            model_.scopes(), [&](const semantic::Scope& candidate) {
-              return candidate.parent == enclosing_scope
-                  && (input.label.empty()
-                          ? candidate.role == semantic::ScopeRole::unnamed_block
-                          : candidate.role == semantic::ScopeRole::named
-                              && candidate.name == input.label)
-                  && candidate.source == statement_source;
-            });
-        const auto old_position = old_scope_found == model_.scopes().end()
-            ? model_.scopes().size()
-            : static_cast<std::size_t>(
-                std::distance(model_.scopes().begin(), old_scope_found));
-        const auto new_position = found_scope == scope_by_key_.end()
-            ? model_.scopes().size()
-            : static_cast<std::size_t>(found_scope->second);
-        if (old_position != new_position) {
-          semantic::detail::lookup_shadow_mismatch(
-              "application_vhdl_executable_hir.cpp:statement: block scope");
-        }
-      }
       if (found_scope == scope_by_key_.end()) {
         throw std::logic_error{"missing VHDL sequential block scope"};
       }
@@ -571,30 +521,6 @@ class VhdlExecutableBuilder final {
       output.nested_scope = child_scope;
       // The declarations of the block's scope, in table order.
       catch_up_declarations();
-      if (semantic::detail::verify_lookup_shadow()) {
-        // BD2 E2 shadow (verify only): the 2ca63ec8 loop over every
-        // declaration.
-        std::vector<semantic::DeclarationId> old_declarations;
-        for (const auto& declaration : hir_.declarations()) {
-          if (declaration.scope == child_scope) {
-            old_declarations.push_back(declaration.id);
-          }
-        }
-        std::vector<semantic::DeclarationId> new_declarations;
-        if (const auto shadow_scope = declarations_by_scope_.find(
-                child_scope.value());
-            shadow_scope != declarations_by_scope_.end()) {
-          for (const auto declaration_index : shadow_scope->second) {
-            new_declarations.push_back(
-                hir_.declarations()[declaration_index].id);
-          }
-        }
-        if (old_declarations != new_declarations) {
-          semantic::detail::lookup_shadow_mismatch(
-              "application_vhdl_executable_hir.cpp:statement: declarations "
-              "of the block scope");
-        }
-      }
       if (const auto in_scope = declarations_by_scope_.find(
               child_scope.value());
           in_scope != declarations_by_scope_.end()) {
@@ -766,17 +692,6 @@ class VhdlExecutableBuilder final {
     // BD2 E1 R2: the indexed find (first record with the id), then the same
     // record through the mutable table.
     const auto* found = hir_.find_process(id);
-    if (semantic::detail::verify_lookup_shadow()) {
-      // BD2 E2 shadow (verify only): the 2ca63ec8 find_if.
-      const auto old_found = std::ranges::find_if(
-          hir_.processes(),
-          [&](const vh::Process& process) { return process.id == id; });
-      if ((old_found == hir_.processes().end() ? nullptr : &*old_found)
-          != found) {
-        semantic::detail::lookup_shadow_mismatch(
-            "application_vhdl_executable_hir.cpp:process: process by id");
-      }
-    }
     if (found == nullptr) {
       throw std::logic_error{"missing VHDL HIR process"};
     }
@@ -801,35 +716,15 @@ class VhdlExecutableBuilder final {
     fill_callable_bodies(
         input.functions, input.procedures, process_scope);
     fill_protected_types(input.type_aliases, process_scope);
+    fill_local_packages(input.vhdl_local_packages, process_scope);
   }
 
   [[nodiscard]] vh::Declaration* find_callable(
-      const std::string_view callable_name,
+      const std::string_view /*callable_name*/,
       const frontend::SourceSpan& span,
       const semantic::ScopeId scope,
       const vh::DeclarationForm form) {
-    auto* const result = find_callable_indexed(span, scope, form);
-    if (semantic::detail::verify_lookup_shadow()) {
-      // BD2 E2 shadow (verify only): the 2ca63ec8 find_if.
-      const auto callable_source = source(span);
-      const auto old_found = std::ranges::find_if(
-          hir_.mutable_declarations(),
-          [&](const vh::Declaration& declaration) {
-            return declaration.scope == scope && declaration.form == form
-                && declaration.source == callable_source
-                && support::canonical_vhdl_spelling(declaration.name)
-                == support::canonical_vhdl_spelling(
-                    std::string { callable_name });
-          });
-      if ((old_found == hir_.mutable_declarations().end() ? nullptr
-                                                          : &*old_found)
-          != result) {
-        semantic::detail::lookup_shadow_mismatch(
-            "application_vhdl_executable_hir.cpp:find_callable: callable "
-            "declaration by scope, form, source and name");
-      }
-    }
-    return result;
+    return find_callable_indexed(span, scope, form);
   }
 
   // The HIR declaration the region builder made of a parsed item: the first
@@ -877,15 +772,13 @@ class VhdlExecutableBuilder final {
             item, callable_scope, callable_origin));
       }
       const auto* refreshed_found = hir_.find_declaration(id);
-      shadow_declaration(id, refreshed_found,
-          "application_vhdl_executable_hir.cpp:fill_callable_bodies: "
-          "refreshed declaration by id");
       hir_.mutable_declarations()[static_cast<std::size_t>(
           refreshed_found - hir_.declarations().data())]
           .statements = std::move(statements);
       fill_callable_bodies(
           input.functions, input.procedures, callable_scope);
       fill_protected_types(input.type_aliases, callable_scope);
+      fill_local_packages(input.vhdl_local_packages, callable_scope);
     }
     for (const auto& input : procedures) {
       auto* output = find_callable(
@@ -902,15 +795,13 @@ class VhdlExecutableBuilder final {
             item, callable_scope, callable_origin));
       }
       const auto* refreshed_found = hir_.find_declaration(id);
-      shadow_declaration(id, refreshed_found,
-          "application_vhdl_executable_hir.cpp:fill_callable_bodies: "
-          "refreshed declaration by id");
       hir_.mutable_declarations()[static_cast<std::size_t>(
           refreshed_found - hir_.declarations().data())]
           .statements = std::move(statements);
       fill_callable_bodies(
           input.functions, input.procedures, callable_scope);
       fill_protected_types(input.type_aliases, callable_scope);
+      fill_local_packages(input.vhdl_local_packages, callable_scope);
     }
   }
 
@@ -951,23 +842,6 @@ class VhdlExecutableBuilder final {
           scope, input_source, vh::DeclarationForm::type);
       const vh::Declaration* found
           = position ? &hir_.declarations()[*position] : nullptr;
-      if (semantic::detail::verify_lookup_shadow()) {
-        // BD2 E2 shadow (verify only): the 2ca63ec8 find_if.
-        const auto old_found = std::ranges::find_if(
-            hir_.declarations(), [&](const vh::Declaration& declaration) {
-              return declaration.scope == scope
-                  && declaration.form == vh::DeclarationForm::type
-                  && declaration.source == input_source
-                  && support::canonical_vhdl_spelling(declaration.name)
-                      == support::canonical_vhdl_spelling(input.name);
-            });
-        if ((old_found == hir_.declarations().end() ? nullptr : &*old_found)
-            != found) {
-          semantic::detail::lookup_shadow_mismatch(
-              "application_vhdl_executable_hir.cpp:fill_protected_types: "
-              "protected type declaration");
-        }
-      }
       if (found == nullptr || !found->nested_scope) {
         continue;
       }
@@ -1121,22 +995,6 @@ class VhdlExecutableBuilder final {
   // appended and never rewritten here.
   using Positions = std::vector<std::uint32_t>;
 
-  // BD2 E2 shadows (verify only): the 2ca63ec8 find / find_if over the whole
-  // table, compared with the indexed answer (the same record).
-  void shadow_declaration(const semantic::DeclarationId id,
-      const vh::Declaration* indexed, const char* site) const {
-    if (!semantic::detail::verify_lookup_shadow()) {
-      return;
-    }
-    const auto old_found = std::ranges::find_if(
-        hir_.declarations(),
-        [&](const vh::Declaration& declaration) { return declaration.id == id; });
-    if ((old_found == hir_.declarations().end() ? nullptr : &*old_found)
-        != indexed) {
-      semantic::detail::lookup_shadow_mismatch(site);
-    }
-  }
-
   struct Key {
     std::uint32_t first { };
     std::uint32_t second { };
@@ -1159,10 +1017,26 @@ class VhdlExecutableBuilder final {
       units_indexed_ = 0U;
       unit_by_id_.clear();
     }
+    const auto before = units_indexed_;
     for (auto position = units_indexed_; position < units.size(); ++position) {
       unit_by_id_.try_emplace(units[position].id.value(), position);
     }
     units_indexed_ = units.size();
+    if (before != units_indexed_) {
+      // The one verify layer of the builder's indexes (gate BD2 K6): the map
+      // is built again from the table and compared at each extension.
+      semantic::verify_index(
+          "application_vhdl_executable_hir.cpp: unit index",
+          "vhdl-exec-builder", unit_by_id_,
+          [&units] {
+            std::unordered_map<std::uint32_t, std::size_t> fresh;
+            for (std::size_t position { }; position < units.size(); ++position) {
+              fresh.try_emplace(units[position].id.value(), position);
+            }
+            return fresh;
+          },
+          [](auto& index) { index.try_emplace(~0U, 0U); });
+    }
   }
 
   // The first HIR unit with this id.
@@ -1181,17 +1055,38 @@ class VhdlExecutableBuilder final {
       declaration_by_site_.clear();
       declarations_by_scope_.clear();
     }
-    for (auto position = declarations_indexed_; position < declarations.size();
-        ++position) {
+    const auto before = declarations_indexed_;
+    const auto add = [&declarations](auto& by_site, auto& by_scope,
+                         const std::size_t position) {
       const auto& declaration = declarations[position];
       const auto index = static_cast<std::uint32_t>(position);
-      declaration_by_site_.try_emplace(
+      by_site.try_emplace(
           Key { declaration.scope.value(), declaration.source.value(),
               static_cast<std::uint32_t>(declaration.form), std::string { } },
           index);
-      declarations_by_scope_[declaration.scope.value()].push_back(index);
+      by_scope[declaration.scope.value()].push_back(index);
+    };
+    for (auto position = declarations_indexed_; position < declarations.size();
+        ++position) {
+      add(declaration_by_site_, declarations_by_scope_, position);
     }
     declarations_indexed_ = declarations.size();
+    if (before != declarations_indexed_) {
+      auto view = std::tie(declaration_by_site_, declarations_by_scope_);
+      semantic::verify_index(
+          "application_vhdl_executable_hir.cpp: declaration indexes",
+          "vhdl-exec-builder", view,
+          [&] {
+            std::unordered_map<Key, std::uint32_t, KeyHash> by_site;
+            std::unordered_map<std::uint32_t, Positions> by_scope;
+            for (std::size_t position { }; position < declarations.size();
+                ++position) {
+              add(by_site, by_scope, position);
+            }
+            return std::tuple { std::move(by_site), std::move(by_scope) };
+          },
+          [](auto& indexes) { std::get<1>(indexes)[~0U].push_back(0U); });
+    }
   }
 
   void catch_up_scopes() {
@@ -1200,20 +1095,37 @@ class VhdlExecutableBuilder final {
       scopes_indexed_ = 0U;
       scope_by_key_.clear();
     }
-    for (auto position = scopes_indexed_; position < scopes.size(); ++position) {
+    const auto before = scopes_indexed_;
+    const auto add = [&scopes](auto& by_key, const std::size_t position) {
       const auto& scope = scopes[position];
       if (!scope.parent) {
-        continue;
+        return;
       }
       // Only a named scope is looked up by its name.
-      scope_by_key_.try_emplace(
+      by_key.try_emplace(
           Key { scope.parent->value(), scope.source.value(),
               static_cast<std::uint32_t>(scope.role),
               scope.role == semantic::ScopeRole::named ? scope.name
                                                        : std::string { } },
           static_cast<std::uint32_t>(position));
+    };
+    for (auto position = scopes_indexed_; position < scopes.size(); ++position) {
+      add(scope_by_key_, position);
     }
     scopes_indexed_ = scopes.size();
+    if (before != scopes_indexed_) {
+      semantic::verify_index(
+          "application_vhdl_executable_hir.cpp: scope index",
+          "vhdl-exec-builder", scope_by_key_,
+          [&] {
+            std::unordered_map<Key, std::uint32_t, KeyHash> fresh;
+            for (std::size_t position { }; position < scopes.size(); ++position) {
+              add(fresh, position);
+            }
+            return fresh;
+          },
+          [](auto& index) { index.try_emplace(Key { ~0U, 0U, 0U, { } }, 0U); });
+    }
   }
 
   // The persisted overload-set table (vh::Hir::overload_sets: codec, linker

@@ -20,7 +20,7 @@ module b58_block_wildcard_import_scope;
   logic [7:0] imported_v;
 
   initial begin : local_scope
-    int before_import = imported_p;
+    static int before_import = imported_p;
     import b58_block_scope_pkg::*;
     nibble_t local_word;
     int local_override;

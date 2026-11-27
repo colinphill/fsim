@@ -114,6 +114,34 @@ Resolver::Resolver(ParsedDesign& design, std::vector<Diagnostic>& diagnostics)
   }
 }
 void Resolver::run() {
+  // A DPI import's formal and result types are its declared data types
+  // (IEEE 1800-2023 35.5.6). A type a class declares, `C::t` or
+  // `p::C::t` (8.23), is the typedef of the class the qualifier selects
+  // in the declaring scope (26.3). The type keeps its name and records
+  // that class by identity, so analysis selects the class's own typedef.
+  const auto anchor_dpi_import_types =
+      [&](SystemVerilogDpiDeclaration& declaration, const Scope& scope) {
+        if (declaration.direction != SystemVerilogDpiDirection::Import
+            || !declaration.resolved_profile) {
+          return;
+        }
+        const auto anchor = [&](Type& type) {
+          if (type.systemverilog_type_scope.empty()
+              || !resolve_class_scoped_type(type, scope)) {
+            return;
+          }
+          const auto owners = resolve_class_name(
+              std::string_view{type.named_type}.substr(
+                  0U, type.named_type.rfind("::")),
+              scope);
+          if (owners.size() == 1U) {
+            type.systemverilog_type_scope = owners.front()->canonical_identity;
+          }
+        };
+        auto& profile = *declaration.resolved_profile;
+        if (profile.return_type) anchor(*profile.return_type);
+        for (auto& formal : profile.formals) anchor(formal.type);
+      };
   for (auto& declaration : design_.systemverilog_classes) {
     Scope scope{
         effective_library(declaration.library),
@@ -157,6 +185,21 @@ void Resolver::run() {
       }
     }
     resolve_class(declaration, scope);
+  }
+  // Compilation-unit DPI imports see the packages imported where they are
+  // declared and the classes of their compilation unit (3.12.1, 26.3).
+  for (auto& declaration : design_.systemverilog_dpi_declarations) {
+    const auto library = effective_library(declaration.library);
+    auto lexical = library + "::$unit";
+    if (!declaration.compilation_unit_identity.empty()) {
+      lexical += "@" + declaration.compilation_unit_identity;
+    }
+    Scope scope{library, declaration.compilation_unit_identity,
+        std::move(lexical), nullptr, {}};
+    for (const auto& import : declaration.compilation_unit_imports) {
+      scope.imports.push_back(&import);
+    }
+    anchor_dpi_import_types(declaration, scope);
   }
   for (auto& unit : design_.units) {
     if (unit.language != Language::SystemVerilog2017) continue;
@@ -344,6 +387,9 @@ void Resolver::run() {
       resolve_function(function, scope);
     }
     for (auto& task : unit.tasks) resolve_task(task, scope);
+    for (auto& declaration : unit.systemverilog_dpi_declarations) {
+      anchor_dpi_import_types(declaration, scope);
+    }
     for (auto& process : unit.processes) {
       auto process_scope = scope;
       for (auto& alias : process.type_aliases) {
@@ -550,6 +596,8 @@ bool Resolver::hydrate_task_call(
   std::string_view canonical;
   if (statement.kind == StatementKind::TaskCall
       && (statement.task_marker == support::ExpressionMarker::sv_task
+          || statement.task_marker
+              == support::ExpressionMarker::sv_base_method
           || statement.task_marker
               == support::ExpressionMarker::sv_static_task)) {
     canonical = statement.task_marker_argument;
@@ -2347,7 +2395,14 @@ Resolver::resolve_own_class_selection(
             if (const auto alias = class_aliases_.find(
                     *owner + "::" + retained.named_type.substr(cut + 2U));
                 alias != class_aliases_.end()) {
-              retained = *alias->second;
+              // In the specialization T is bound to: its parameters size
+              // the typedef (`typedef logic [W-1:0] word_t` of `P#(10)`)
+              // and its typedefs type it (`typedef word_t [1:0] dword_t`).
+              const auto* const bound_class = find_class(*owner);
+              retained = bound_class == nullptr
+                  ? *alias->second
+                  : specialize_selected_type(*alias->second,
+                        ClassSelection{bound_class, found->second});
               if (outer_container) {
                 retained.systemverilog_container = outer_container;
               }

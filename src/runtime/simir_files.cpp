@@ -319,6 +319,36 @@ Interpreter::Impl::FileState& Interpreter::Impl::checked_file(
     const ProcessId process,
     const FileHandle handle)
 {
+    // The STDIN descriptor (IEEE 1800-2023 21.3.1), which a VHDL file
+    // opened for reading on STD_INPUT holds (IEEE 1076-2008 16.4), reads
+    // the host standard input. It is set up when a VHDL process first uses
+    // it, and again after a restored run state, which keeps no stream.
+    if (handle == file_descriptor_flag
+        && processes.scheduling_domain(process)
+            != ProcessSchedulingDomain::systemverilog) {
+        auto found = files.find(handle);
+        if (found == files.end()) {
+            found = files.emplace(handle,
+                FileState {
+                    process,
+                    { },
+                    "STD_INPUT",
+                    "r",
+                    nullptr,
+                    std::nullopt,
+                    { },
+                    false,
+                    true,
+                    false,
+                    true }).first;
+        }
+        if (!found->second.closed && !found->second.stream) {
+            auto stream = std::make_unique<std::fstream>();
+            // The stream reads through the host standard input's buffer.
+            static_cast<std::ios&>(*stream).rdbuf(std::cin.rdbuf());
+            found->second.stream = std::move(stream);
+        }
+    }
     // A SystemVerilog operation through a descriptor that names no open
     // file reads end of file and records the error for $ferror (IEEE
     // 1800-2017 21.3).

@@ -4,6 +4,7 @@
 // pruning, 'U' tracking and dead-constant elimination.
 #include "simir_static_kernel_compiled_internal.hpp"
 #include "fsim/runtime/simir_interpreter.hpp"
+#include "fsim/support/trace.hpp"
 #include "fsim/support/stack_growth.hpp"
 
 #include <array>
@@ -11,6 +12,7 @@
 #include <limits>
 #include <map>
 #include <numeric>
+#include <sstream>
 #include <string>
 #include <tuple>
 #include <unordered_map>
@@ -495,24 +497,22 @@ void Interpreter::Impl::StaticKernel::prune_operations(
             }
         }
     }
-    static const char* const prune_debug = std::getenv("FSIM_KERNEL_PRUNE_DEBUG");
-    if (const char* debug = prune_debug) {
+    if (support::trace_enabled(support::TraceChannel::kernel_plan)) {
         const auto name = impl_.processes.program_view(member.process).name();
-        if (name.find(debug) != std::string::npos) {
-            std::cerr << "fsim-kernel-prune: " << name << " entry=" << entry
-                      << " stop=" << stop << " targets=";
-            for (const auto target : return_targets) {
-                std::cerr << target << ',';
-            }
-            std::cerr << " live_after:";
-            for (std::uint32_t pc = 0U; pc < size && pc < 24U; ++pc) {
-                std::cerr << ' ' << pc << (reachable[pc] != 0U ? "" : "u") << ':';
-                for (const auto successor : succ[pc]) {
-                    std::cerr << (live_in[successor * words] & 1U);
-                }
-            }
-            std::cerr << '\n';
+        std::ostringstream record;
+        record << "prune: " << name << " entry=" << entry
+               << " stop=" << stop << " targets=";
+        for (const auto target : return_targets) {
+            record << target << ',';
         }
+        record << " live_after:";
+        for (std::uint32_t pc = 0U; pc < size && pc < 24U; ++pc) {
+            record << ' ' << pc << (reachable[pc] != 0U ? "" : "u") << ':';
+            for (const auto successor : succ[pc]) {
+                record << (live_in[successor * words] & 1U);
+            }
+        }
+        support::trace(support::TraceChannel::kernel_plan, record.str());
     }
     if (entry < size) {
         const auto first = static_cast<std::ptrdiff_t>(entry * words);
@@ -2765,9 +2765,9 @@ Interpreter::Impl::StaticKernel::decide_delta_collapse()
     std::vector<std::uint32_t> dropped;
     auto& planned = plan.planned;
     auto& impurities = plan.impurities;
-    // FSIM_KERNEL_COLLAPSE_CENSUS: each refusal's root reason, the members
+    // The kernel-plan trace channel records each refusal's root reason, the members
     // its drop cascades to, and what the impure instructions compute.
-    static const bool census = std::getenv("FSIM_KERNEL_COLLAPSE_CENSUS") != nullptr;
+    const bool census = support::trace_enabled(support::TraceChannel::kernel_plan);
     std::vector<std::string> root_cause(census ? count : 0U);
     std::vector<std::uint8_t> direct(census ? count : 0U, 0U);
     std::map<std::string, std::uint32_t> census_details;
@@ -3087,17 +3087,18 @@ Interpreter::Impl::StaticKernel::decide_delta_collapse()
             }
         }
         for (const auto& [cause, counts] : causes) {
-            std::cerr << "fsim-profile: collapse-census cause=" << cause
-                      << " direct=" << counts.first << " cascade=" << counts.second
-                      << '\n';
+            support::trace(support::TraceChannel::kernel_plan,
+                "collapse-census cause=" + cause
+                    + " direct=" + std::to_string(counts.first)
+                    + " cascade=" + std::to_string(counts.second));
         }
         for (const auto& [detail, members] : census_details) {
             const auto example = census_example[detail];
-            std::cerr << "fsim-profile: collapse-census-detail members=" << members
-                      << ' ' << detail << " example="
-                      << (example < profile_names_.size() ? profile_names_[example]
-                                                          : std::string { "?" })
-                      << '\n';
+            support::trace(support::TraceChannel::kernel_plan,
+                "collapse-census-detail members=" + std::to_string(members)
+                    + ' ' + detail + " example="
+                    + (example < profile_names_.size() ? profile_names_[example]
+                                                       : std::string { "?" }));
         }
     }
     std::vector<std::uint32_t> level(count, 0U);

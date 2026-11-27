@@ -265,7 +265,7 @@ namespace {
                 }
             }
             return {
-                LexResult { std::move(output_), std::move(diagnostics_) },
+                LexResult { std::move(output_), std::move(diagnostics_), { } },
                 std::move(roots_),
                 std::move(inputs_)
             };

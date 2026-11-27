@@ -12,6 +12,7 @@
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <unordered_set>
 #include <utility>
 
 namespace fsim::elaboration {
@@ -94,7 +95,10 @@ Lowerer::hir_vhdl_shaped_record_profile(
         const auto width = effective ? vhdl_subtype_width(*effective)
                                      : std::nullopt;
         ContainerType member_type;
-        if (width && *width <= std::numeric_limits<std::uint32_t>::max()) {
+        // An open element has no layout of its own, whatever width its
+        // element subtype reports (5.3.2.2).
+        if (width && !effective->unconstrained
+            && *width <= std::numeric_limits<std::uint32_t>::max()) {
             member.width = *width;
             member.domain = packed_member_domain(
                 vhdl_value_domain(effective->domain));
@@ -155,10 +159,20 @@ Lowerer::hir_vhdl_shaped_record_name_path(
         || !declaration->vhdl->subtype) {
         return std::nullopt;
     }
-    const auto* access = hir_vhdl_access_type_definition(
-        *declaration->vhdl->subtype);
-    auto root = access != nullptr ? hir_vhdl_shaped_heap_profile(*access)
-                                  : std::nullopt;
+    // A shaped record object itself, or the record its access value
+    // designates.
+    const auto object = hir_vhdl_shaped_locals_.find(declaration_id->value());
+    const bool record_object = object != hir_vhdl_shaped_locals_.end()
+        && !object->second.profile.members.empty()
+        && !object->second.heap_handle
+        && !object->second.heap_handle_declaration
+        && !object->second.record_container;
+    const auto* access = record_object
+        ? nullptr
+        : hir_vhdl_access_type_definition(*declaration->vhdl->subtype);
+    auto root = record_object ? std::optional { object->second.profile }
+        : access != nullptr   ? hir_vhdl_shaped_heap_profile(*access)
+                              : std::nullopt;
     if (!root || root->members.empty()) {
         return std::nullopt;
     }
@@ -175,7 +189,11 @@ Lowerer::hir_vhdl_shaped_record_name_path(
         return std::nullopt;
     }
     HirVhdlShapedRecordPath path;
-    path.handle_declaration = *declaration_id;
+    if (record_object) {
+        path.record = object->second.container;
+    } else {
+        path.handle_declaration = *declaration_id;
+    }
     path.access_type = access;
     path.shaped = std::make_shared<const HirVhdlShapedProfile>(
         std::move(*root));
@@ -235,6 +253,18 @@ Lowerer::hir_vhdl_shaped_record_path(
         return std::nullopt;
     }
     auto path = hir_vhdl_shaped_record_path(source.operands.front());
+    // `r.e` of a shaped record object `r` (8.3).
+    if (!path || !path->shaped) {
+        if (const auto* object = hir_vhdl_shaped_name(source.operands.front());
+            object != nullptr && !object->profile.members.empty()
+            && !object->heap_handle && !object->heap_handle_declaration
+            && !object->record_container) {
+            path.emplace();
+            path->record = object->container;
+            path->shaped = std::make_shared<const HirVhdlShapedProfile>(
+                object->profile);
+        }
+    }
     if (!path || !path->shaped) {
         path = designated(source.operands.front());
     }
@@ -259,6 +289,7 @@ const Lowerer::HirVhdlShapedLocal* Lowerer::hir_vhdl_shaped_member_view(
     view.heap_handle_declaration = path.handle_declaration;
     view.access_type = path.access_type;
     view.heap_members = path.members;
+    view.record_container = path.record;
     return &view;
 }
 
@@ -285,16 +316,36 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_shaped_handle(
     return handle;
 }
 
+std::optional<std::pair<ContainerRegisterId, RegisterId>>
+Lowerer::lower_hir_vhdl_shaped_record_root(
+    const HirVhdlShapedRecordPath& path, const frontend::SourceSpan& span)
+{
+    // A record object's container is the aggregate itself: the index
+    // register is ignored for an aggregate value.
+    if (path.record) {
+        return std::pair { *path.record,
+            load_integer(0, 32U, frontend::ValueDomain::Bit2) };
+    }
+    if (path.access_type == nullptr) {
+        return std::nullopt;
+    }
+    auto* heap = hir_vhdl_access_heap(*path.access_type, span);
+    if (heap == nullptr || !heap->shaped) {
+        return std::nullopt;
+    }
+    const auto handle = lower_hir_vhdl_shaped_handle(path, *heap, span);
+    if (!handle) {
+        return std::nullopt;
+    }
+    return std::pair { heap->objects, *handle };
+}
+
 std::optional<RegisterId> Lowerer::lower_hir_vhdl_shaped_record_read(
     const semantic::ExpressionId expression_id,
     const HirVhdlShapedRecordPath& path,
     const std::size_t expected_width,
     const frontend::SourceSpan& span)
 {
-    auto* heap = hir_vhdl_access_heap(*path.access_type, span);
-    if (heap == nullptr || !heap->shaped) {
-        return std::nullopt;
-    }
     if (!path.shaped && path.member == nullptr) {
         return std::nullopt;
     }
@@ -303,22 +354,23 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_shaped_record_read(
         return record_rejected("record read width",
             std::optional<RegisterId> { });
     }
-    const auto handle = lower_hir_vhdl_shaped_handle(path, *heap, span);
-    if (!handle) {
+    const auto root = lower_hir_vhdl_shaped_record_root(path, span);
+    if (!root) {
         return std::nullopt;
     }
+    const auto [objects, handle] = *root;
     if (!path.shaped) {
         const auto& member = *path.member;
         const auto value = allocate_register(member.width, member.domain);
         process_.operations.emplace_back(ContainerAggregateRead {
-            value, heap->objects, *handle, path.members, false });
+            value, objects, handle, path.members, false });
         return expected_width != 0U && expected_width != member.width
             ? resize_register(value, expected_width, member.signed_value)
             : value;
     }
     const auto record = allocate_container_register(path.shaped->type);
     process_.operations.emplace_back(ContainerElementRead {
-        record, heap->objects, *handle, false, path.members });
+        record, objects, handle, false, path.members });
     const auto value = allocate_register(expected_width,
         packed_member_domain(hir_expression_domain(
             expression_id, hir_process_scope_)
@@ -344,15 +396,14 @@ bool Lowerer::lower_hir_vhdl_shaped_record_write(
     const semantic::ExpressionId value_id,
     const frontend::SourceSpan& span)
 {
-    auto* heap = hir_vhdl_access_heap(*path.access_type, span);
-    if (heap == nullptr || !heap->shaped
-        || (!path.shaped && path.member == nullptr)) {
+    if (!path.shaped && path.member == nullptr) {
         return false;
     }
-    const auto handle = lower_hir_vhdl_shaped_handle(path, *heap, span);
-    if (!handle) {
+    const auto root = lower_hir_vhdl_shaped_record_root(path, span);
+    if (!root) {
         return false;
     }
+    const auto [objects, handle] = *root;
     if (!path.shaped) {
         const auto& member = *path.member;
         auto value = lower_hir_expression(value_id, member.width);
@@ -363,7 +414,7 @@ bool Lowerer::lower_hir_vhdl_shaped_record_write(
             value = resize_register(*value, member.width, member.signed_value);
         }
         process_.operations.emplace_back(ContainerAggregateWrite {
-            heap->objects, *handle, *value, path.members, false });
+            objects, handle, *value, path.members, false });
         return true;
     }
     // A whole record keeps its elements' bounds; the value must match them
@@ -378,7 +429,7 @@ bool Lowerer::lower_hir_vhdl_shaped_record_write(
     }
     const auto record = allocate_container_register(path.shaped->type);
     process_.operations.emplace_back(ContainerElementRead {
-        record, heap->objects, *handle, false, path.members });
+        record, objects, handle, false, path.members });
     process_.operations.emplace_back(VhdlShaped {
         VhdlShapedOperation::from_packed,
         record,
@@ -393,7 +444,7 @@ bool Lowerer::lower_hir_vhdl_shaped_record_write(
         { },
     });
     process_.operations.emplace_back(ContainerElementWrite {
-        heap->objects, *handle, record, false, path.members });
+        objects, handle, record, false, path.members });
     return true;
 }
 
@@ -518,6 +569,68 @@ std::optional<ContainerRegisterId> Lowerer::lower_hir_vhdl_shaped_create(
     return container;
 }
 
+std::optional<std::vector<std::optional<semantic::ExpressionId>>>
+Lowerer::hir_vhdl_shaped_record_aggregate_values(
+    const HirVhdlShapedProfile& profile,
+    const semantic::vhdl::Expression& aggregate) const
+{
+    using Values = std::vector<std::optional<semantic::ExpressionId>>;
+    // Each element's value, by position, name or `others` (9.3.3.2).
+    const auto& members = profile.members;
+    Values values(members.size());
+    std::size_t position { };
+    const auto member_index = [&](const std::string_view name)
+        -> std::optional<std::size_t> {
+        for (std::size_t index { }; index < members.size(); ++index) {
+            if (same_hir_identifier(members[index].name, name, true)) {
+                return index;
+            }
+        }
+        return std::nullopt;
+    };
+    for (const auto& association : aggregate.associations) {
+        if (association.positional()) {
+            if (position >= values.size()) {
+                return std::nullopt;
+            }
+            values[position++] = association.value;
+            continue;
+        }
+        if (association.choice_marker
+            == support::ExpressionMarker::vhdl_others_choice) {
+            for (auto& entry : values) {
+                if (!entry) {
+                    entry = association.value;
+                }
+            }
+            continue;
+        }
+        std::vector<std::string> names;
+        for (const auto choice_id : association.choices) {
+            const auto choice
+                = specialized_hir_unit_->find_expression(choice_id);
+            if (!choice || choice->vhdl == nullptr
+                || choice->vhdl->kind
+                    != semantic::vhdl::ExpressionKind::name) {
+                return std::nullopt;
+            }
+            names.push_back(choice->vhdl->text);
+        }
+        if (names.empty()) {
+            names.push_back(association.choice_spelling);
+        }
+        for (const auto& name : names) {
+            const auto index = member_index(name);
+            if (!index) {
+                return record_rejected("aggregate choice " + name,
+                    std::optional<Values> { });
+            }
+            values[*index] = association.value;
+        }
+    }
+    return values;
+}
+
 std::optional<ContainerRegisterId> Lowerer::lower_hir_vhdl_shaped_materialize(
     const HirVhdlShapedProfile& profile,
     const semantic::ExpressionId value_id,
@@ -561,58 +674,12 @@ std::optional<ContainerRegisterId> Lowerer::lower_hir_vhdl_shaped_materialize(
         // (9.3.3.2).
         if (source->vhdl->kind == semantic::vhdl::ExpressionKind::aggregate) {
             const auto& members = profile.members;
-            std::vector<std::optional<semantic::ExpressionId>> values(
-                members.size());
-            std::size_t position { };
-            const auto member_index = [&](const std::string_view name)
-                -> std::optional<std::size_t> {
-                for (std::size_t index { }; index < members.size(); ++index) {
-                    if (same_hir_identifier(members[index].name, name, true)) {
-                        return index;
-                    }
-                }
+            const auto associated = hir_vhdl_shaped_record_aggregate_values(
+                profile, *source->vhdl);
+            if (!associated) {
                 return std::nullopt;
-            };
-            for (const auto& association : source->vhdl->associations) {
-                if (association.positional()) {
-                    if (position >= values.size()) {
-                        return std::nullopt;
-                    }
-                    values[position++] = association.value;
-                    continue;
-                }
-                if (association.choice_marker
-                    == support::ExpressionMarker::vhdl_others_choice) {
-                    for (auto& entry : values) {
-                        if (!entry) {
-                            entry = association.value;
-                        }
-                    }
-                    continue;
-                }
-                std::vector<std::string> names;
-                for (const auto choice_id : association.choices) {
-                    const auto choice
-                        = specialized_hir_unit_->find_expression(choice_id);
-                    if (!choice || choice->vhdl == nullptr
-                        || choice->vhdl->kind
-                            != semantic::vhdl::ExpressionKind::name) {
-                        return std::nullopt;
-                    }
-                    names.push_back(choice->vhdl->text);
-                }
-                if (names.empty()) {
-                    names.push_back(association.choice_spelling);
-                }
-                for (const auto& name : names) {
-                    const auto index = member_index(name);
-                    if (!index) {
-                        return record_rejected("aggregate choice " + name,
-                            std::optional<ContainerRegisterId> { });
-                    }
-                    values[*index] = association.value;
-                }
             }
+            const auto& values = *associated;
             const auto container = allocate_container_register(profile.type);
             const auto at = load_integer(0, 32U, frontend::ValueDomain::Bit2);
             for (std::size_t index { }; index < members.size(); ++index) {
@@ -659,16 +726,26 @@ std::optional<ContainerRegisterId> Lowerer::lower_hir_vhdl_shaped_materialize(
         // A designated record: its value, ranges included.
         if (const auto path = hir_vhdl_shaped_record_path(value);
             path && path->shaped && path->shaped->type == profile.type) {
-            auto* heap = hir_vhdl_access_heap(*path->access_type, span);
-            const auto handle = heap != nullptr
-                ? lower_hir_vhdl_shaped_handle(*path, *heap, span)
-                : std::nullopt;
-            if (!handle) {
+            const auto root = lower_hir_vhdl_shaped_record_root(*path, span);
+            if (!root) {
                 return std::nullopt;
             }
             const auto container = allocate_container_register(profile.type);
             process_.operations.emplace_back(ContainerElementRead {
-                container, heap->objects, *handle, false, path->members });
+                container, root->first, root->second, false, path->members });
+            return container;
+        }
+        // A shaped record object: its value, ranges included.
+        if (const auto* object = hir_vhdl_shaped_name(value);
+            object != nullptr && object->profile.type == profile.type
+            && !object->profile.members.empty()) {
+            const auto bound = bind_hir_vhdl_shaped(*object, span);
+            if (!bound) {
+                return std::nullopt;
+            }
+            const auto container = allocate_container_register(profile.type);
+            process_.operations.emplace_back(CopyContainerRegister {
+                container, bound->local.container });
             return container;
         }
         // A packed record value: its own shape gives the open elements'
@@ -740,6 +817,25 @@ std::optional<ContainerRegisterId> Lowerer::lower_hir_vhdl_shaped_materialize(
             profile, value, span)) {
         return *string_value;
     }
+    // A call whose result has the bounds of the value its function
+    // returns (4.2.1): that value, as the call gives it.
+    if (const auto call = hir_vhdl_shaped_call_profile(value);
+        call && call->type == profile.type) {
+        return lower_hir_vhdl_shaped_call(value, *call);
+    }
+    // `(l to r => e)` with bounds known only at run time, an element of a
+    // record aggregate (9.3.3.3): the element's type is the profile's.
+    if (source->vhdl->kind == semantic::vhdl::ExpressionKind::aggregate
+        && profile.members.empty() && profile.constraints.size() == 1U
+        && profile.outer_rank == 0U
+        && hir_vhdl_single_dynamic_range_aggregate(*source->vhdl)) {
+        auto saved = std::exchange(hir_vhdl_shaped_context_profile_, profile);
+        const auto shaped = lower_hir_vhdl_shaped_container(value, span);
+        hir_vhdl_shaped_context_profile_ = std::move(saved);
+        if (shaped && shaped->second.type == profile.type) {
+            return shaped->first;
+        }
+    }
     // An array: another shaped value, or a packed one with its own ranges.
     if (hir_vhdl_shaped_value_profile(value)) {
         const auto shaped = lower_hir_vhdl_shaped_container(value, span);
@@ -768,9 +864,14 @@ std::optional<ContainerRegisterId> Lowerer::lower_hir_vhdl_shaped_materialize(
         const auto effective = hir_effective_vhdl_subtype(shaped_subtype)
             .value_or(shaped_subtype);
         const auto width = vhdl_subtype_width(effective);
-        const auto container = width
+        // A null array has no elements to write (5.3.2.2).
+        const bool null_value = shape->null() || (width && *width == 0U);
+        const auto container = width || null_value
             ? lower_hir_vhdl_shaped_create(profile, shaped_subtype)
             : std::nullopt;
+        if (container && null_value) {
+            return container;
+        }
         auto packed = !container ? std::nullopt
             : source->vhdl->kind == semantic::vhdl::ExpressionKind::aggregate
             ? lower_hir_vhdl_aggregate(value, *width, &effective)
@@ -814,6 +915,408 @@ std::optional<ContainerRegisterId> Lowerer::lower_hir_vhdl_shaped_materialize(
     });
     from_packed(container, *packed);
     return container;
+}
+
+std::optional<Lowerer::HirVhdlShapedProfile>
+Lowerer::hir_vhdl_shaped_record_base_profile(
+    const semantic::vhdl::SubtypeIndication& subtype) const
+{
+    if (specialized_hir_unit_ == nullptr) {
+        return std::nullopt;
+    }
+    // The record type itself, past the subtypes that constrain it: every
+    // object of the type has the same elements, each open element's ranges
+    // its own (5.3.3), whatever subtype it is declared with.
+    auto current = subtype;
+    std::unordered_set<std::uint32_t> visited;
+    for (;;) {
+        if (!current.type_mark.target.valid()
+            || !visited.insert(current.type_mark.target.value()).second) {
+            return std::nullopt;
+        }
+        const auto type = specialized_hir_unit_->find_type(
+            current.type_mark.target);
+        if (!type || type->vhdl == nullptr) {
+            return std::nullopt;
+        }
+        if (type->vhdl->form == semantic::vhdl::TypeForm::record) {
+            break;
+        }
+        if (type->vhdl->form != semantic::vhdl::TypeForm::subtype
+            && type->vhdl->form != semantic::vhdl::TypeForm::alias) {
+            return std::nullopt;
+        }
+        current = type->vhdl->base;
+    }
+    semantic::vhdl::SubtypeIndication open;
+    open.type_mark = current.type_mark;
+    open.domain = current.domain;
+    open.unconstrained = true;
+    return hir_vhdl_shaped_record_profile(open);
+}
+
+std::optional<Lowerer::HirVhdlShapedProfile>
+Lowerer::hir_vhdl_shaped_record_formal_profile(
+    const semantic::DeclarationId formal,
+    const semantic::ExpressionId actual,
+    const bool runtime_shape) const
+{
+    const auto declaration = specialized_hir_unit_ != nullptr
+        ? specialized_hir_unit_->find_declaration(formal)
+        : std::nullopt;
+    if (!declaration || declaration->vhdl == nullptr
+        || !declaration->vhdl->subtype
+        || declaration->vhdl->object_class
+            == semantic::vhdl::ObjectClass::signal
+        || declaration->vhdl->object_class
+            == semantic::vhdl::ObjectClass::file) {
+        return std::nullopt;
+    }
+    // A formal whose record subtype leaves an element's index ranges open
+    // takes them from its actual (5.3.2.2 e) 3), 4.2.2.2).
+    const auto subtype = hir_effective_vhdl_subtype(
+        *declaration->vhdl->subtype);
+    if (!subtype || !hir_vhdl_partially_constrained_record(*subtype)) {
+        return std::nullopt;
+    }
+    auto profile = hir_vhdl_shaped_record_base_profile(
+        *declaration->vhdl->subtype);
+    if (!profile || runtime_shape) {
+        return profile;
+    }
+    // Ranges known only at run time: those of a shaped record object.
+    if (const auto* object = hir_vhdl_shaped_name(actual);
+        object != nullptr && !object->profile.members.empty()) {
+        return object->profile.type == profile->type ? profile
+                                                      : std::nullopt;
+    }
+    // An aggregate takes its elements' ranges from their values (9.3.3.2),
+    // which the formal's open subtype cannot give a packed layout; a
+    // qualified one whose type mark leaves them open, when they do not
+    // fold.
+    auto value = actual;
+    bool qualified { };
+    for (;;) {
+        const auto expression = specialized_hir_unit_->find_expression(value);
+        if (!expression || expression->vhdl == nullptr
+            || expression->vhdl->kind != semantic::vhdl::ExpressionKind::call
+            || expression->vhdl->marker
+                != support::ExpressionMarker::vhdl_qualified
+            || expression->vhdl->operands.size() != 1U) {
+            break;
+        }
+        value = expression->vhdl->operands.front();
+        qualified = true;
+    }
+    const auto expression = specialized_hir_unit_->find_expression(value);
+    if (!expression || expression->vhdl == nullptr
+        || expression->vhdl->kind != semantic::vhdl::ExpressionKind::aggregate
+        || (qualified
+            && hir_vhdl_record_value_shape(
+                actual, *subtype, expression->vhdl->scope))) {
+        return std::nullopt;
+    }
+    return profile;
+}
+
+std::optional<Lowerer::HirVhdlShapedProfile>
+Lowerer::hir_vhdl_shaped_record_object_profile(
+    const semantic::vhdl::Declaration& declaration) const
+{
+    if ((declaration.form != semantic::vhdl::DeclarationForm::variable
+            && declaration.form != semantic::vhdl::DeclarationForm::constant)
+        || declaration.object_class == semantic::vhdl::ObjectClass::signal
+        || !declaration.subtype) {
+        return std::nullopt;
+    }
+    auto profile = hir_vhdl_shaped_record_base_profile(*declaration.subtype);
+    if (!profile) {
+        return std::nullopt;
+    }
+    // Each open array element takes the index ranges met first along the
+    // declared subtype's chain (5.3.2.2, 6.4.2.3); one whose bounds do not
+    // fold makes the object's shape a value of its elaboration (14.4.2.5).
+    bool runtime { };
+    const auto folds = [&](const std::optional<std::int64_t> constant,
+                           const std::optional<semantic::ExpressionId> source) {
+        return constant.has_value()
+            || (source && hir_constant_integer(*source).has_value());
+    };
+    const auto visit = [&](const auto& self,
+                           const HirVhdlShapedProfile& record,
+                           const semantic::vhdl::SubtypeIndication& shape)
+        -> bool {
+        for (const auto& member : record.members) {
+            if (!member.shaped) {
+                continue;
+            }
+            const auto element = hir_vhdl_chain_element_subtype(
+                shape, member.subtype, member.name);
+            if (!member.shaped->members.empty()) {
+                if (!self(self, *member.shaped, element)) {
+                    return false;
+                }
+                continue;
+            }
+            if (member.shaped->outer_rank != 0U) {
+                return false;
+            }
+            std::size_t ranges { };
+            auto current = element;
+            std::unordered_set<std::uint32_t> visited;
+            for (;;) {
+                for (const auto& constraint : current.constraints) {
+                    if (constraint.kind
+                        != semantic::vhdl::RangeKind::array_index) {
+                        continue;
+                    }
+                    ++ranges;
+                    if (!folds(constraint.left, constraint.left_expression)
+                        || !folds(
+                            constraint.right, constraint.right_expression)) {
+                        runtime = true;
+                    }
+                }
+                if (ranges != 0U || !current.type_mark.target.valid()
+                    || !visited.insert(current.type_mark.target.value())
+                            .second) {
+                    break;
+                }
+                const auto type = specialized_hir_unit_->find_type(
+                    current.type_mark.target);
+                if (!type || type->vhdl == nullptr
+                    || (type->vhdl->form != semantic::vhdl::TypeForm::subtype
+                        && type->vhdl->form
+                            != semantic::vhdl::TypeForm::alias)) {
+                    break;
+                }
+                current = type->vhdl->base;
+            }
+            if (ranges != member.shaped->constraints.size()) {
+                return false;
+            }
+        }
+        return true;
+    };
+    if (!visit(visit, *profile, *declaration.subtype) || !runtime) {
+        return std::nullopt;
+    }
+    return profile;
+}
+
+bool Lowerer::lower_hir_vhdl_shaped_record_assign(
+    const ContainerRegisterId target,
+    const HirVhdlShapedProfile& profile,
+    const semantic::ExpressionId value_id,
+    const frontend::SourceSpan& span)
+{
+    // An aggregate: each element assigned its value in the target's own
+    // shape, so that `(others => e)` takes the target element's ranges
+    // (9.3.3.2, 9.3.3.3, 10.6.2.1).
+    auto value = value_id;
+    for (;;) {
+        const auto qualified = specialized_hir_unit_->find_expression(value);
+        if (!qualified || qualified->vhdl == nullptr
+            || qualified->vhdl->kind != semantic::vhdl::ExpressionKind::call
+            || qualified->vhdl->marker
+                != support::ExpressionMarker::vhdl_qualified
+            || qualified->vhdl->operands.size() != 1U) {
+            break;
+        }
+        value = qualified->vhdl->operands.front();
+    }
+    if (const auto aggregate = specialized_hir_unit_->find_expression(value);
+        aggregate && aggregate->vhdl != nullptr
+        && aggregate->vhdl->kind == semantic::vhdl::ExpressionKind::aggregate) {
+        const auto values = hir_vhdl_shaped_record_aggregate_values(
+            profile, *aggregate->vhdl);
+        if (!values) {
+            return false;
+        }
+        const auto at = load_integer(0, 32U, frontend::ValueDomain::Bit2);
+        for (std::size_t index { }; index < profile.members.size(); ++index) {
+            const auto& member = profile.members[index];
+            const auto element_value = (*values)[index];
+            if (!element_value) {
+                return record_rejected(
+                    "record assignment element " + member.name, false);
+            }
+            const std::vector<std::uint32_t> path {
+                static_cast<std::uint32_t>(index)
+            };
+            if (!member.shaped) {
+                const auto element = specialized_hir_unit_->find_expression(
+                    *element_value);
+                const auto context = hir_effective_vhdl_subtype(member.subtype)
+                    .value_or(member.subtype);
+                auto lowered = element && element->vhdl != nullptr
+                        && element->vhdl->kind
+                            == semantic::vhdl::ExpressionKind::aggregate
+                    ? lower_hir_vhdl_aggregate(
+                          *element_value, member.width, &context)
+                    : lower_hir_expression(*element_value, member.width);
+                if (!lowered) {
+                    return false;
+                }
+                if (register_width(*lowered) != member.width) {
+                    lowered = resize_register(
+                        *lowered, member.width, member.signed_value);
+                }
+                process_.operations.emplace_back(ContainerAggregateWrite {
+                    target, at, *lowered, path, false });
+                continue;
+            }
+            const auto element = allocate_container_register(
+                member.shaped->type);
+            process_.operations.emplace_back(ContainerElementRead {
+                element, target, at, false, path });
+            const bool assigned = member.shaped->members.empty()
+                ? lower_hir_vhdl_shaped_whole_assignment(
+                      element, *member.shaped, *element_value)
+                : lower_hir_vhdl_shaped_record_assign(
+                      element, *member.shaped, *element_value, span);
+            if (!assigned) {
+                return false;
+            }
+            process_.operations.emplace_back(ContainerElementWrite {
+                target, at, element, false, path });
+        }
+        return true;
+    }
+    const auto source = lower_hir_vhdl_shaped_materialize(
+        profile, value_id, span);
+    if (!source) {
+        return record_rejected("record assignment value", false);
+    }
+    const auto at = load_integer(0, 32U, frontend::ValueDomain::Bit2);
+    // Element by element: a static element is copied, an array keeps the
+    // target's index ranges and takes the value's elements (10.6.2.1).
+    const auto assign = [&](const auto& self,
+                            const HirVhdlShapedProfile& record,
+                            std::vector<std::uint32_t>& path) -> void {
+        for (std::size_t index { }; index < record.members.size(); ++index) {
+            const auto& member = record.members[index];
+            path.push_back(static_cast<std::uint32_t>(index));
+            if (!member.shaped) {
+                const auto element = allocate_register(
+                    member.width, member.domain);
+                process_.operations.emplace_back(ContainerAggregateRead {
+                    element, *source, at, path, false });
+                process_.operations.emplace_back(ContainerAggregateWrite {
+                    target, at, element, path, false });
+            } else if (!member.shaped->members.empty()) {
+                self(self, *member.shaped, path);
+            } else {
+                const auto to = allocate_container_register(
+                    member.shaped->type);
+                const auto from = allocate_container_register(
+                    member.shaped->type);
+                process_.operations.emplace_back(ContainerElementRead {
+                    to, target, at, false, path });
+                process_.operations.emplace_back(ContainerElementRead {
+                    from, *source, at, false, path });
+                process_.operations.emplace_back(VhdlShaped {
+                    VhdlShapedOperation::assign,
+                    to,
+                    from,
+                    { },
+                    { },
+                    { },
+                    { },
+                    0U,
+                    VhdlShapedAttribute::length,
+                    0U,
+                    { },
+                });
+                process_.operations.emplace_back(ContainerElementWrite {
+                    target, at, to, false, path });
+            }
+            path.pop_back();
+        }
+    };
+    std::vector<std::uint32_t> path;
+    assign(assign, profile, path);
+    return true;
+}
+
+std::optional<bool> Lowerer::lower_hir_vhdl_shaped_record_declaration(
+    const semantic::DeclarationId declaration_id)
+{
+    const auto declaration = specialized_hir_unit_ != nullptr
+        ? specialized_hir_unit_->find_declaration(declaration_id)
+        : std::nullopt;
+    if (!declaration || declaration->vhdl == nullptr) {
+        return std::nullopt;
+    }
+    auto profile = hir_vhdl_shaped_record_object_profile(*declaration->vhdl);
+    if (!profile) {
+        return std::nullopt;
+    }
+    // Each element starts at its default, its open arrays with the ranges
+    // the declared subtype gives, evaluated now (6.4.2.3, 14.4.2.5).
+    const auto container = lower_hir_vhdl_shaped_create(
+        *profile, *declaration->vhdl->subtype);
+    if (!container) {
+        return record_rejected("record declaration " + declaration->vhdl->name,
+            false);
+    }
+    HirVhdlShapedLocal local;
+    local.container = *container;
+    local.profile = std::move(*profile);
+    hir_vhdl_shaped_locals_.insert_or_assign(
+        declaration_id.value(), std::move(local));
+    if (declaration->vhdl->initializer
+        && !lower_hir_vhdl_shaped_record_assign(*container,
+            hir_vhdl_shaped_locals_.at(declaration_id.value()).profile,
+            *declaration->vhdl->initializer,
+            hir_source_span(declaration->vhdl->source))) {
+        hir_vhdl_shaped_locals_.erase(declaration_id.value());
+        return false;
+    }
+    return true;
+}
+
+bool Lowerer::lower_hir_vhdl_shaped_record_copy_out(
+    const semantic::ExpressionId actual,
+    const ContainerRegisterId value,
+    const HirVhdlShapedProfile& profile,
+    const frontend::SourceSpan& span)
+{
+    // A shaped record object: its value, whose ranges are the formal's
+    // (5.3.2.2 e) 3)).
+    if (const auto* object = hir_vhdl_shaped_name(actual);
+        object != nullptr && object->profile.type == profile.type) {
+        const auto bound = bind_hir_vhdl_shaped(*object, span);
+        if (!bound) {
+            return false;
+        }
+        process_.operations.emplace_back(CopyContainerRegister {
+            bound->local.container, value });
+        store_hir_vhdl_shaped(*bound);
+        return true;
+    }
+    // A record of static layout: the formal's value in that layout.
+    const auto width = hir_expression_width(actual, hir_process_scope_);
+    if (!width || *width == 0U) {
+        return record_rejected("record copy-out width", false);
+    }
+    const auto packed = allocate_register(*width,
+        packed_member_domain(hir_expression_domain(actual, hir_process_scope_)
+                .value_or(frontend::ValueDomain::Unknown)));
+    process_.operations.emplace_back(VhdlShaped {
+        VhdlShapedOperation::to_packed,
+        { },
+        value,
+        packed,
+        { },
+        { },
+        { },
+        0U,
+        VhdlShapedAttribute::length,
+        static_cast<std::uint32_t>(*width),
+        { },
+    });
+    return lower_hir_packed_copy_out(actual, packed);
 }
 
 } // namespace fsim::elaboration

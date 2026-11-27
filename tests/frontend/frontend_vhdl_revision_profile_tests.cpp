@@ -250,13 +250,13 @@ end entity;
         "VHDL-2019 subtype and array-index metadata retain signed 64-bit bounds");
     require(entity != nullptr && entity->ports.size() == 3U
             && entity->ports[0].type.width() == 64U
-            && entity->ports[0].type.integer_range->left
-                == std::numeric_limits<std::int64_t>::min()
+            && !entity->ports[0].type.integer_range
             && entity->ports[1].type.width() == 64U
-            && entity->ports[1].type.integer_range->left == 0
+            && !entity->ports[1].type.integer_range
             && entity->ports[2].type.width() == 64U
-            && entity->ports[2].type.integer_range->left == 1,
-        "all predefined VHDL-2019 integer subtypes share 64-bit storage");
+            && !entity->ports[2].type.integer_range,
+        "all predefined VHDL-2019 integer subtypes share 64-bit storage; "
+        "their ranges are the resolved STANDARD rows' (analysis)");
 
     constexpr std::array older_standards {
         VhdlStandard::Vhdl1987,
@@ -275,10 +275,8 @@ end entity;
         require(parsed.ok() && parsed.design.vhdl_profile_compatible
                 && legacy != nullptr
                 && legacy->ports.front().type.width() == 32U
-                && legacy->ports.front().type.integer_range->left
-                    == std::numeric_limits<std::int32_t>::min()
-                && legacy->ports.front().type.integer_range->right
-                    == std::numeric_limits<std::int32_t>::max(),
+                && !legacy->ports.front().type.integer_range,
+            // The range is the resolved STANDARD row's (analysis).
             "every older VHDL profile retains its portable 32-bit INTEGER range");
     }
 }
@@ -404,8 +402,7 @@ void test_vhdl_2019_conditional_analysis()
         Language::Vhdl2008, VhdlStandard::Vhdl2019);
     require(
         std::ranges::none_of(bounded.diagnostics, [](const Diagnostic& diagnostic) {
-            return diagnostic.code == "FSIM-VHDL-CA-004"
-                || diagnostic.code == "FSIM-VHDL-CA-003";
+            return diagnostic.code == "FSIM-VHDL-CA-003";
         }),
         "conditional analysis nests without a fixed depth limit");
 

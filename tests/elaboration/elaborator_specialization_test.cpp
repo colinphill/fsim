@@ -919,9 +919,7 @@ endmodule
     }
     assert(hydrated_class_type_scope_result.ok());
 
-    const auto invalid_systemverilog_packages = fsim::frontend::parse_text(
-        "invalid_systemverilog_packages.sv",
-        R"(
+    const std::string invalid_systemverilog_package_source = R"(
 package first_values;
   import second_values::*;
   localparam int VALUE = OTHER + 1;
@@ -1002,17 +1000,39 @@ module invalid_systemverilog_package_user;
   assign value = first_values::second_values::VALUE;
   assign value = invalid_packet.payload;
 endmodule
-)",
+)";
+    // `fsim compile` rejects the source: a package no library holds
+    // (FSIM-SV-PACKAGE-002) and a constant two wildcard imports make
+    // ambiguous (FSIM-SV-PACKAGE-003) are analysis errors (IEEE 1800-2023
+    // 26.2, 26.3).
+    const auto invalid_systemverilog_packages = fsim::frontend::parse_text(
+        "invalid_systemverilog_packages.sv",
+        invalid_systemverilog_package_source,
         fsim::frontend::Language::SystemVerilog2017);
     assert(invalid_systemverilog_packages.ok());
+    const auto invalid_systemverilog_package_analysis = compile_diagnostics(
+        invalid_systemverilog_packages.design);
+    assert(has_compile_code(
+        invalid_systemverilog_package_analysis, "FSIM-SV-PACKAGE-002"));
+    assert(has_compile_code(
+        invalid_systemverilog_package_analysis, "FSIM-SV-PACKAGE-003"));
+    // The variant compile accepts (without the missing package and the
+    // ambiguous use) has the elaboration-time rules.
+    const auto analyzable_systemverilog_packages = fsim::frontend::parse_text(
+        "invalid_systemverilog_packages.sv",
+        without_text(without_text(invalid_systemverilog_package_source,
+                         "import missing_values::*;\n"),
+            "  initial value = SHARED;\n"),
+        fsim::frontend::Language::SystemVerilog2017);
+    assert(analyzable_systemverilog_packages.ok());
+    assert(compile_diagnostics(analyzable_systemverilog_packages.design)
+               .empty());
     const auto invalid_systemverilog_package_result = compile_and_elaborate(
-        invalid_systemverilog_packages.design,
+        analyzable_systemverilog_packages.design,
         "sv:work.invalid_systemverilog_package_user");
     assert(!invalid_systemverilog_package_result.ok());
     for (const auto code : {
-             "FSIM-ELAB-SVPKG-001",
              "FSIM-ELAB-SVPKG-002",
-             "FSIM-ELAB-SVPKG-003",
              "FSIM-ELAB-SVPKG-004",
              "FSIM-ELAB-SVPKG-005",
              "FSIM-ELAB-SVPKG-006",

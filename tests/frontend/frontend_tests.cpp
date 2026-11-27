@@ -419,6 +419,7 @@ int main()
         test_vhdl_2019_profile_isolation();
         test_vhdl_2019_frontend_recovery_corpus();
         test_vhdl_revision_expression_profiles();
+        test_vhdl_operator_identity();
         test_vhdl_synopsys_declaration_profiles();
         test_vhdl_revision_statement_profiles();
         test_vhdl_revision_exact_diagnostics();

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "vhdl_parser_internal.hpp"
 #include "fsim/support/vhdl_standard_enumeration.hpp"
+#include "fsim/support/vhdl_identifier.hpp"
 
 #include <algorithm>
 #include <array>
@@ -262,6 +263,8 @@ std::shared_ptr<VhdlProtectedInfo> VhdlParser::parse_vhdl_protected_type(
   protected_info->constants = std::move(body_constants);
   protected_info->type_aliases = std::move(protected_region.type_aliases);
   protected_info->object_aliases = std::move(protected_region.signal_aliases);
+  protected_info->vhdl_attributes = std::move(protected_region.vhdl_attributes);
+  protected_info->vhdl_groups = std::move(protected_region.vhdl_groups);
   protected_info->span = span_from(start, previous());
   return protected_info;
 }
@@ -1090,7 +1093,16 @@ void VhdlParser::parse_type_declaration(DesignUnit &unit, const Token &start,
           member_type.packed_range, member_type.is_signed,
           member_type.packed_range_expression, 0,
           cover(member_start.span, previous().span),
+          // An integer element keeps its subtype (its storage width; its
+          // range is the resolved mark's, 6.4.2.3); so do a REAL element
+          // and one of a STANDARD enumeration type (SEVERITY_LEVEL, ...):
+          // their packed width is a representation, not an index range
+          // (5.2.5, 5.2.2, 6.3).
           member_type.named_type.empty() && !member_type.integer_range
+                  && member_type.domain != ValueDomain::Integer
+                  && member_type.systemverilog_scalar
+                      != SystemVerilogScalarKind::Real
+                  && member_type.enumeration_literals.empty()
                   && member_type.vhdl_resolution_function.empty()
                   && !member_type.integer_range_expression
                   && !member_type.discrete_range_expression
@@ -1172,11 +1184,14 @@ void VhdlParser::parse_type_declaration(DesignUnit &unit, const Token &start,
 }
 
 void VhdlParser::parse_vhdl_shared_variable(DesignUnit &unit,
-                                            const Token &start) {
+                                            const Token &start,
+                                            const bool shared) {
+  if (shared) {
     require_vhdl_standard(
         start, VhdlStandard::Vhdl1993, "a shared variable declaration",
         "select VHDL-1993 or use a process-local ordinary variable");
     expect_keyword("variable", true, "FSIM-VHDL-PARSE-251");
+  }
     std::vector<Token> names { expect_identifier("shared variable name") };
     while (match(TokenKind::Comma)) {
         names.push_back(expect_identifier("shared variable name"));
@@ -1208,7 +1223,7 @@ void VhdlParser::parse_vhdl_shared_variable(DesignUnit &unit,
       continue;
     }
     unit.variables.push_back(VariableDeclaration{
-        canonical, type, initializer, span_from(start, previous()), true});
+        canonical, type, initializer, span_from(start, previous()), shared});
     note_vhdl_access_object(canonical, type);
   }
 }
@@ -1289,16 +1304,10 @@ void VhdlParser::parse_vhdl_attribute_declaration(DesignUnit &unit,
   const auto name = vhdl_name(name_token.text);
   if (match(TokenKind::Colon)) {
     auto type = parse_vhdl_type(true, true);
-    auto type_mark = type.spelling;
     expect(TokenKind::Semicolon, "';' after attribute declaration",
            "FSIM-VHDL-PARSE-265");
-    if (std::ranges::any_of(unit.vhdl_attributes, [&](const auto &attribute) {
-          return !attribute.specification && attribute.name == name;
-        })) {
-      error(name_token, "FSIM-VHDL-SEM-098",
-            "duplicate VHDL attribute declaration '" + name + "'");
-      return;
-    }
+    // Two attribute declarations of one designator in a region are
+    // homographs (IEEE 1076-2019 12.3): FSIM-VHDL-NAME-004 at analysis.
     unit.vhdl_attributes.push_back(
         VhdlAttributeDeclaration{name,
                                  std::move(type),
@@ -1309,7 +1318,6 @@ void VhdlParser::parse_vhdl_attribute_declaration(DesignUnit &unit,
                                  span_from(start, previous()),
                                  support::VhdlEntityClass::none,
                                  support::VhdlEntityNameList::designators});
-    vhdl_declared_attributes_.insert_or_assign(name, std::move(type_mark));
     return;
   }
   if (!match_keyword("of", true)) {
@@ -1321,7 +1329,9 @@ void VhdlParser::parse_vhdl_attribute_declaration(DesignUnit &unit,
   }
 
   std::vector<std::string> entity_names;
+  std::vector<std::optional<VhdlAliasSignature>> entity_signatures;
   std::string entity_name;
+  std::optional<VhdlAliasSignature> entity_signature;
   // `all` and `others` are reserved words that stand for the whole entity
   // name list (IEEE 1076-2019 7.2).
   auto name_list = support::VhdlEntityNameList::designators;
@@ -1342,26 +1352,31 @@ void VhdlParser::parse_vhdl_attribute_declaration(DesignUnit &unit,
               "an attribute entity-name list cannot contain an empty item");
       } else {
         entity_names.push_back(std::move(entity_name));
+        entity_signatures.push_back(std::move(entity_signature));
         entity_name.clear();
+        entity_signature.reset();
       }
       continue;
     }
-    // An entity designator's signature selects among overloads (IEEE
-    // 1076-2008 7.2); the attribute value is looked up by the name.
+    // An entity designator's signature selects one of the overloaded
+    // subprograms or enumeration literals its tag names (IEEE 1076-2019
+    // 7.2, 4.5.3); analysis matches it.
     if (match(TokenKind::LeftBracket)) {
-      while (!at_end() && !at(TokenKind::RightBracket)
-             && !at(TokenKind::Semicolon)) {
-        advance();
-      }
-      (void)match(TokenKind::RightBracket);
+      entity_signature = parse_vhdl_alias_signature();
       continue;
     }
+    // An extended identifier keeps its backslashes (15.4.3): `\others\`
+    // is an entity designator distinct from the reserved word, and from a
+    // basic identifier of the same letters.
     const auto token = advance();
-    entity_name += token.kind == TokenKind::Identifier ? vhdl_name(token.text)
-                                                       : token.text;
+    entity_name += token.kind == TokenKind::Identifier
+                       && !support::is_extended_vhdl_identifier(token.text)
+                   ? vhdl_name(token.text)
+                   : token.text;
   }
   if (!entity_name.empty()) {
     entity_names.push_back(std::move(entity_name));
+    entity_signatures.push_back(std::move(entity_signature));
   }
   if (entity_names.empty()
       && name_list == support::VhdlEntityNameList::designators) {
@@ -1371,110 +1386,10 @@ void VhdlParser::parse_vhdl_attribute_declaration(DesignUnit &unit,
   expect(TokenKind::Colon, "':' before attribute entity class",
          "FSIM-VHDL-PARSE-266");
   const auto entity_class = expect_identifier("attribute entity class");
-  // An attribute of a design unit is specified immediately within that
-  // unit's declarative part (IEEE 1076-2008 7.2).
-  {
-    const auto entity_class_kind
-        = support::vhdl_entity_class(vhdl_name(entity_class.text));
-    const auto required = entity_class_kind == support::VhdlEntityClass::entity
-        ? std::optional { UnitKind::VhdlEntity }
-        : entity_class_kind == support::VhdlEntityClass::architecture
-        ? std::optional { UnitKind::VhdlArchitecture }
-        : entity_class_kind == support::VhdlEntityClass::package
-        ? std::optional { UnitKind::VhdlPackage }
-        : entity_class_kind == support::VhdlEntityClass::configuration
-        ? std::optional { UnitKind::VhdlConfiguration }
-        : std::nullopt;
-    if (required
-        && (unit.kind != *required
-            || (name_list == support::VhdlEntityNameList::designators
-                && std::ranges::any_of(entity_names,
-                    [&](const std::string& entity_name) {
-                      return entity_name != unit.name;
-                    })))) {
-      error(entity_class, "FSIM-VHDL-SEM-118",
-            "an attribute of a design unit must be specified in that "
-            "unit's own declarative part");
-    }
-  }
   expect_keyword("is", true, "FSIM-VHDL-PARSE-267");
   auto value = parse_expression();
   expect(TokenKind::Semicolon, "';' after attribute specification",
          "FSIM-VHDL-PARSE-265");
-  // The value is evaluated in the declarative region of the specification
-  // (IEEE 1076-2008 7.2, 8.6), but an attribute name (`e'attr`) reads it
-  // elsewhere, where the unit's constants are not visible. Replace each
-  // constant of this unit named by the value with its initial expression.
-  // The constants being replaced on the path to `expr`; a constant whose
-  // initial expression names itself is replaced once.
-  std::vector<std::string> expanding;
-  const auto bind_declared_constants = [&](auto &&self,
-                                           Expression &expr) -> void {
-    if (expr.kind == ExpressionKind::Identifier) {
-      const auto constant = std::ranges::find_if(
-          unit.parameters, [&](const ParameterDeclaration &parameter) {
-            return parameter.local
-                && parameter.name == vhdl_name(expr.text)
-                && parameter.default_value.kind != ExpressionKind::Invalid;
-          });
-      if (constant != unit.parameters.end()
-          && std::ranges::find(expanding, constant->name) == expanding.end()) {
-        const auto span = expr.span;
-        expanding.push_back(constant->name);
-        expr = constant->default_value;
-        expr.span = span;
-        self(self, expr);
-        expanding.pop_back();
-      }
-      return;
-    }
-    for (auto &operand : expr.operands) {
-      self(self, operand);
-    }
-  };
-  bind_declared_constants(bind_declared_constants, value);
-  // The attribute may be declared in the unit, its entity, or a package
-  // analyzed earlier (IEEE 1076-2008 7.2).
-  // An attribute declared in a package of another source is visible through
-  // a use clause (IEEE 1076-2019 7.2, 12.4); a package the parser cannot read
-  // leaves the declaration to the later stages.
-  if (!std::ranges::any_of(unit.vhdl_attributes, [&](const auto &attribute) {
-        return !attribute.specification && attribute.name == name;
-      })
-      && !vhdl_declared_attributes_.contains(name)) {
-    const auto visible = vhdl_attribute_from_use_clauses(name);
-    if (visible.type_mark) {
-      vhdl_declared_attributes_.try_emplace(name, *visible.type_mark);
-    } else if (!visible.unknown) {
-      error(name_token, "FSIM-VHDL-SEM-099",
-            "VHDL attribute specification references undeclared attribute '" +
-                name + "'");
-    }
-  }
-  // The value has the attribute's type, as a qualified expression of
-  // its type mark (IEEE 1076-2008 7.2, 9.3.5).
-  auto named_value = value;
-  if (const auto declared = vhdl_declared_attributes_.find(name);
-      declared != vhdl_declared_attributes_.end()
-      && !declared->second.empty()) {
-    named_value = marked_expression(
-        support::ExpressionMarker::vhdl_qualified, declared->second, {value},
-        value.span);
-  }
-  auto& attribute_values = vhdl_attribute_values_[name];
-  for (const auto& specified : entity_names) {
-    attribute_values.named.insert_or_assign(specified, named_value);
-  }
-  // `all` and `others` apply to the named entity class only.
-  if (name_list == support::VhdlEntityNameList::others) {
-    attribute_values.others_by_class.insert_or_assign(
-        vhdl_name(entity_class.text), named_value);
-    attribute_values.latest_others = named_value;
-  } else if (name_list == support::VhdlEntityNameList::all) {
-    attribute_values.all_by_class.insert_or_assign(
-        vhdl_name(entity_class.text), named_value);
-    attribute_values.latest_all = named_value;
-  }
   unit.vhdl_attributes.push_back(
       VhdlAttributeDeclaration{name,
                                {},
@@ -1485,7 +1400,8 @@ void VhdlParser::parse_vhdl_attribute_declaration(DesignUnit &unit,
                                span_from(start, previous()),
                                support::vhdl_entity_class(
                                    vhdl_name(entity_class.text)),
-                               name_list});
+                               name_list,
+                               std::move(entity_signatures)});
 }
 
 void VhdlParser::parse_vhdl_group_declaration(DesignUnit &unit,
@@ -2295,20 +2211,25 @@ void VhdlParser::parse_vhdl_object_alias(
   const auto target_start = position();
   const auto actual = parse_vhdl_selected_name("alias target");
   // An object alias may denote an element or slice of an object (IEEE
-  // 1076-2008 6.6.2): the whole name is kept as an expression.
+  // 1076-2008 6.6.2): the whole name is kept as an expression. A selected
+  // name without a signature is kept too: whether it is an expanded name
+  // of a whole object or a type, subprogram, ... (`p.s`, `work.p.s`, 8.3)
+  // or names a record element (`r.f`) is what its prefix denotes, which
+  // name analysis decides (complete_whole_object_aliases drops the
+  // expression of a name that denotes a whole named entity).
   std::optional<Expression> actual_expression;
-  if (at(TokenKind::LeftParen)) {
+  const bool indexed_target = at(TokenKind::LeftParen);
+  if (indexed_target) {
     rewind(target_start);
     actual_expression = parse_expression();
   } else if (actual.find('.') != std::string::npos
-      && !at(TokenKind::LeftBracket)
-      && !actual.starts_with("work.") && !actual.starts_with("ieee.")
-      && !actual.starts_with("std.")) {
-    // A record element (`r.f`) is a subelement of its object too.
+      && !at(TokenKind::LeftBracket)) {
     rewind(target_start);
     actual_expression = parse_expression();
   }
-  if (!actual_expression) {
+  // The front end's user-attribute values (7.2) follow an alias of a
+  // named object to that object's simple name.
+  if (!indexed_target) {
     const auto separator = actual.find_last_of('.');
     vhdl_object_alias_targets_.insert_or_assign(vhdl_name(name.text),
         separator == std::string::npos ? actual
@@ -2345,7 +2266,8 @@ bool VhdlParser::parse_vhdl_local_nonobject_declaration(
     std::vector<FunctionDeclaration> &functions,
     std::vector<ProcedureDeclaration> &procedures,
     std::vector<VhdlAttributeDeclaration> &attributes,
-    std::vector<VhdlGroupDeclaration> &groups) {
+    std::vector<VhdlGroupDeclaration> &groups,
+    std::vector<DesignUnit> *local_packages) {
   if (match_keyword("constant", true)) {
     GenerateBody declarations;
     declarations.constants = std::move(constants);
@@ -2369,6 +2291,27 @@ bool VhdlParser::parse_vhdl_local_nonobject_declaration(
       keyword("is", 2, true) && keyword("new", 3, true)) {
     const auto package_start = advance();
     parse_local_vhdl_package_instantiation(package_instances, package_start);
+    return true;
+  }
+  // A package declaration or body in a process statement, subprogram body
+  // or protected type body declarative part (IEEE 1076-2008 11.3, 4.3,
+  // 5.6.3): a declaration of the region with its own nested declarative
+  // region (4.7, 4.8).
+  if (local_packages != nullptr && keyword("package", 0, true) &&
+      (keyword("body", 1, true) ||
+       (at(TokenKind::Identifier, 1) && keyword("is", 2, true)))) {
+    const auto package_start = advance();
+    const bool package_body = match_keyword("body", true);
+    (void)require_vhdl_standard(
+        package_start, VhdlStandard::Vhdl2008,
+        package_body ? "a package body in a process, subprogram or protected type body"
+                     : "a package declaration in a process, subprogram or protected type body",
+        "select VHDL-2008 or declare the package in a design unit");
+    ++vhdl_sequential_local_package_depth_;
+    auto nested = parse_local_vhdl_package(package_start, package_body);
+    --vhdl_sequential_local_package_depth_;
+    check_vhdl_sequential_local_package(nested);
+    local_packages->push_back(std::move(nested));
     return true;
   }
   if (keyword("pure", 0, true) || keyword("impure", 0, true)) {
@@ -2667,59 +2610,33 @@ void VhdlParser::parse_concurrent_statement(DesignUnit &unit) {
   skip_to_semicolon();
 }
 
-VhdlParser::VisibleAttribute VhdlParser::vhdl_attribute_from_use_clauses(
-    const std::string& name) const
-{
-  VisibleAttribute result;
-  const auto consider = [&](const std::string& selected) {
-    std::vector<std::string> parts;
-    for (std::size_t begin {}; begin <= selected.size();) {
-      const auto dot = selected.find('.', begin);
-      parts.push_back(selected.substr(
-          begin, dot == std::string::npos ? std::string::npos : dot - begin));
-      if (dot == std::string::npos) {
-        break;
-      }
-      begin = dot + 1U;
-    }
-    // `use library.package.all` and `use library.package.name` make the
-    // declarations of the package visible; `use library.package` does not.
-    if (parts.size() < 3U || (parts[2] != "all" && parts[2] != name)) {
-      return;
-    }
-    // The declarations of a package of another source file or library are not
-    // in this parse: the specification is left to the later stages.
-    result.unknown = true;
+void VhdlParser::check_vhdl_sequential_local_package(const DesignUnit &package) {
+  const auto reject = [&](const SourceSpan &span, const std::string_view what) {
+    diagnostics_.push_back(Diagnostic{
+        DiagnosticSeverity::Error, "FSIM-VHDL-SEM-131",
+        std::string{"a package declared in a subprogram body, process statement or "
+                    "protected type body declares no "} +
+            std::string{what} + " (IEEE 1076-2008 4.7)",
+        span, {}});
   };
-  for (const auto& selected : context_use_names_) {
-    consider(selected);
-    if (result.type_mark) {
-      return result;
+  for (const auto &signal : package.signals) {
+    reject(signal.span, "signal");
+  }
+  for (const auto &variable : package.variables) {
+    if (variable.vhdl_shared) {
+      reject(variable.span, "shared variable");
     }
   }
-  for (const auto& selected : region_use_names_) {
-    consider(selected);
-    if (result.type_mark) {
-      return result;
-    }
+  for (const auto &disconnection : package.vhdl_disconnections) {
+    reject(disconnection.span, "disconnection specification");
   }
-  // The context clause and declarative part of a primary unit apply to its
-  // secondary units (IEEE 1076-2019 13.1, 12.4); a primary unit that is not
-  // in this parse leaves the decision to the later stages.
-  if (secondary_primary_key_) {
-    const auto primary = primary_use_names_.find(*secondary_primary_key_);
-    if (primary == primary_use_names_.end()) {
-      result.unknown = true;
-      return result;
-    }
-    for (const auto& selected : primary->second) {
-      consider(selected);
-      if (result.type_mark) {
-        return result;
-      }
-    }
+  for (const auto &psl : package.vhdl_psl_declarations) {
+    reject(psl.span, "PSL declaration");
   }
-  return result;
+  // A package nested in such a package appears in that body too.
+  for (const auto &nested : package.vhdl_local_packages) {
+    check_vhdl_sequential_local_package(nested);
+  }
 }
 
 } // namespace fsim::frontend

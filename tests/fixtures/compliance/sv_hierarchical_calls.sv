@@ -22,7 +22,7 @@ module sv_hierarchical_calls;
   end
 
   initial begin
-    int failures = 0;
+    static int failures = 0;
     u.bump(3);
     u.bump(4);
     if (u.count != 7) failures++;

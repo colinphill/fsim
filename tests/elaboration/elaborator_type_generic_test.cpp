@@ -657,9 +657,11 @@ end architecture;
                ";enum-range=0:1:0")
             != std::string::npos);
 
-    const auto invalid = fsim::frontend::parse_text(
-        "invalid-interface-type-generics.vhd",
-        R"(
+    // The subtype indication of a type actual obeys the rules of any
+    // subtype indication (IEEE 1076-2019 6.5.7.2, 5.2.1): ranges outside
+    // their base subtypes are analysis errors, which `fsim compile`
+    // reports.
+    constexpr std::string_view invalid_source = R"(
 entity required_type is
   generic (type Data_T);
 end entity;
@@ -704,19 +706,50 @@ begin
     generic map (Small_State_T range Idle to Stop)
     port map ();
 end architecture;
-)",
+)";
+    constexpr std::string_view invalid_subtype_actuals
+        = "  outside_integer: entity work.required_type(rtl)\n"
+          "    generic map (Small_Integer_T range 0 to 4)\n"
+          "    port map ();\n"
+          "  outside_enumeration: entity work.required_type(rtl)\n"
+          "    generic map (Small_State_T range Idle to Stop)\n"
+          "    port map ();\n";
+    // `Word_T(1 downto 0)`, a constrained array constrained again, is an
+    // error of the analysis of the generic map (5.3.2.2, 6.3, 6.5.7.2).
+    constexpr std::string_view reconstrained_actual
+        = "  reconstrained_vector: entity work.required_type(rtl)\n"
+          "    generic map (Word_T(1 downto 0))\n"
+          "    port map ();\n";
+    const auto reconstrained = fsim::frontend::parse_text(
+        "invalid-interface-type-generics.vhd", invalid_source,
+        fsim::frontend::Language::Vhdl2008);
+    assert(reconstrained.ok());
+    assert(has_compile_code(
+        compile_diagnostics(reconstrained.design), "FSIM-VHDL-TYPE-006"));
+    const auto invalid = fsim::frontend::parse_text(
+        "invalid-interface-type-generics.vhd",
+        without_text(invalid_source, reconstrained_actual),
         fsim::frontend::Language::Vhdl2008);
     assert(invalid.ok());
+    const auto compiled_invalid = compile_diagnostics(invalid.design);
+    assert(has_compile_code(compiled_invalid, "FSIM-ELAB-VHSUBTYPE-002"));
+    assert(has_compile_code(compiled_invalid, "FSIM-ELAB-VHENUMRANGE-003"));
+    // Without those actuals the source compiles; the generic map
+    // associations that do not fit their formals are elaboration errors.
+    const auto invalid_associations = fsim::frontend::parse_text(
+        "invalid-interface-type-associations.vhd",
+        without_text(without_text(invalid_source, reconstrained_actual),
+            invalid_subtype_actuals),
+        fsim::frontend::Language::Vhdl2008);
+    assert(invalid_associations.ok());
+    assert(compile_diagnostics(invalid_associations.design).empty());
     const auto rejected = compile_and_elaborate(
-        invalid.design,
+        invalid_associations.design,
         "vhdl:work.invalid_type_top(rtl)");
     assert(!rejected.ok());
     assert(has_diagnostic(rejected, "FSIM-ELAB-GENTYPE-001"));
     assert(has_diagnostic(rejected, "FSIM-ELAB-GENTYPE-002"));
     assert(has_diagnostic(rejected, "FSIM-ELAB-GENTYPE-005"));
-    assert(has_diagnostic(rejected, "FSIM-ELAB-VHSUBTYPE-004"));
-    assert(has_diagnostic(rejected, "FSIM-ELAB-VHSUBTYPE-002"));
-    assert(has_diagnostic(rejected, "FSIM-ELAB-VHENUMRANGE-003"));
 
     // An index constraint applies only to an array type (5.3.2.2, 6.3): on
     // an unclassified generic type (6.5.3) the analysis rejects it.
@@ -884,7 +917,10 @@ end architecture;
         negative.design,
         "vhdl:work.numeric_bit_subtype_shadow_negative(rtl)");
     assert(!rejected.ok());
-    assert(has_diagnostic(rejected, "FSIM-VHDL-TYPE-001"));
+    // An index constraint after the enumeration type mark `unsigned` (the
+    // local homograph hides NUMERIC_BIT's) is an error (IEEE 1076-2019
+    // 5.3.2.2, 6.3).
+    assert(has_diagnostic(rejected, "FSIM-VHDL-TYPE-006"));
 
     const auto ambiguous = fsim::frontend::parse_text(
         "numeric-bit-subtype-ambiguous-import-negative.vhd",

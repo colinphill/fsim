@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <optional>
@@ -601,6 +602,23 @@ void test_keyed_entries_and_record()
             == std::vector<std::string> { "elaborate.seed",
                 "elaborate.time_resolution" },
         "changed and added settings are reported in key order");
+
+    // A snapshot names a script inside the workspace relative to it, so
+    // its record does not depend on where the workspace lies.
+    const auto root = std::filesystem::path { "/ws" } / "project";
+    const fsim::project::ConfigOrigin inside {
+        fsim::project::ConfigLayer::workspace, root / "cfg" / "fsim.tcl", 3U
+    };
+    const fsim::project::ConfigOrigin outside {
+        fsim::project::ConfigLayer::user,
+        std::filesystem::path { "/ws" } / "user.tcl", 2U
+    };
+    check(fsim::project::describe(inside, root) == "cfg/fsim.tcl:3"
+            && fsim::project::describe(outside, root)
+                == (std::filesystem::path { "/ws" } / "user.tcl").generic_string() + ":2"
+            && fsim::project::describe(inside)
+                == (root / "cfg" / "fsim.tcl").generic_string() + ":3",
+        "a script inside the workspace is recorded relative to it");
 }
 
 } // namespace

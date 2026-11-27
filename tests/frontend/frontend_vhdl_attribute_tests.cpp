@@ -117,10 +117,11 @@ begin
 end architecture;
 )",
         Language::Vhdl2008);
-    require(!unsupported.ok() && std::ranges::any_of(unsupported.diagnostics, [](const auto& diagnostic) {
-        return diagnostic.code == "FSIM-VHDL-SEM-030";
-    }),
-        "unsupported VHDL attributes must be targeted");
+    // A designator that is no predefined attribute is a user-defined
+    // attribute name (IEEE 1076-2019 8.6): analysis decides whether an
+    // attribute declaration of it is visible (FSIM-VHDL-SEM-030 otherwise).
+    require(unsupported.ok() && unsupported.diagnostics.empty(),
+        "a user-defined attribute name parses");
 }
 
 void test_vhdl_2019_predefined_attributes()
@@ -339,7 +340,10 @@ end entity;
             malformed.diagnostics,
             [&](const Diagnostic& diagnostic) { return diagnostic.code == code; });
     };
-    require(!malformed.ok() && has_code("FSIM-VHDL-SEM-098") && has_code("FSIM-VHDL-SEM-099") && has_code("FSIM-VHDL-SEM-100") && has_code("FSIM-VHDL-SEM-101"),
+    // An undeclared attribute designator (FSIM-VHDL-SEM-099) is decided
+    // at analysis, by visibility (IEEE 1076-2019 7.2); two declarations of
+    // one attribute are homographs, FSIM-VHDL-NAME-004 at analysis (12.3).
+    require(!malformed.ok() && !has_code("FSIM-VHDL-SEM-098") && !has_code("FSIM-VHDL-SEM-099") && has_code("FSIM-VHDL-SEM-100") && has_code("FSIM-VHDL-SEM-101"),
         "attribute/group duplicates and unresolved references need exact "
         "diagnostics");
 }

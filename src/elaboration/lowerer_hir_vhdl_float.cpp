@@ -152,21 +152,25 @@ bool logb_signed_form(const semantic::SpecializedHirUnit& unit,
     return false;
 }
 
-bool float_arithmetic_operator(const std::string_view text)
+// The operators of the floating types, by the operator symbol of the node
+// (IEEE 1076-2019 9.2; gate BD2 E7.1): the callee is the float_generic_pkg
+// operator (checked separately), so the symbol only selects within it.
+bool float_arithmetic_operator(const support::VhdlOperator op)
 {
-    return text == "+" || text == "-" || text == "*" || text == "/"
-        || text == "rem" || text == "mod";
+    return op == support::VhdlOperator::plus
+        || op == support::VhdlOperator::minus
+        || support::is_multiplying(op);
 }
 
-bool float_relational_operator(const std::string_view text)
+bool float_relational_operator(const support::VhdlOperator op)
 {
-    return text == "=" || text == "/=" || text == "<" || text == "<="
-        || text == ">" || text == ">=";
+    return support::is_relational(op);
 }
 
-bool float_unary_operator(const std::string_view text)
+bool float_unary_operator(const support::VhdlOperator op)
 {
-    return text == "-" || text == "abs";
+    return op == support::VhdlOperator::minus
+        || op == support::VhdlOperator::abs;
 }
 
 // E2 F2c: the trailing arguments round_style, guard, check_error and
@@ -250,13 +254,13 @@ FloatStylePositions float_style_positions(const Name name,
 // subprogram is lowered for: the intermediate fractions are 64-bit
 // registers (a value of more bits is a FSIM-ELAB-VHFLT-001 error, never a
 // silent narrowing); -1 for a subprogram without guard bits.
-std::int64_t float_guard_limit(const Name name, const std::string_view text)
+std::int64_t float_guard_limit(const Name name, const support::VhdlOperator op)
 {
-    if (!text.empty()) {
-        if (text == "*") {
+    if (op != support::VhdlOperator::none) {
+        if (op == support::VhdlOperator::times) {
             return 23;
         }
-        if (text == "/") {
+        if (op == support::VhdlOperator::divide) {
             return 15;
         }
         return 24;
@@ -545,12 +549,12 @@ bool Lowerer::hir_vhdl_float_valued(
     }
     const auto& source = *expression->vhdl;
     if (source.kind == semantic::vhdl::ExpressionKind::binary) {
-        return float_arithmetic_operator(source.text)
+        return float_arithmetic_operator(source.operator_symbol)
             && is_hir_vhdl_float_operator(expression_id);
     }
     if (source.kind == semantic::vhdl::ExpressionKind::unary) {
         // The unary "-" and "abs" of FLOAT (G.5.3) have a FLOAT result.
-        return float_unary_operator(source.text)
+        return float_unary_operator(source.operator_symbol)
             && source.operands.size() == 1U
             && hir_vhdl_template_native(expression_id,
                    semantic::VhdlNativePackage::ieee_float_generic_pkg)
@@ -592,8 +596,8 @@ bool Lowerer::is_hir_vhdl_float_operator(
     if (!expression || expression->vhdl == nullptr
         || expression->vhdl->kind != semantic::vhdl::ExpressionKind::binary
         || expression->vhdl->operands.size() != 2U
-        || (!float_arithmetic_operator(expression->vhdl->text)
-            && !float_relational_operator(expression->vhdl->text))) {
+        || (!float_arithmetic_operator(expression->vhdl->operator_symbol)
+            && !float_relational_operator(expression->vhdl->operator_symbol))) {
         return false;
     }
     // Only the operator float_generic_pkg declares (stamped native, any
@@ -716,7 +720,7 @@ bool Lowerer::is_hir_vhdl_float_function(
     }
     // The unary "-" and "abs" of FLOAT (G.5.3): no other operand type.
     if (source.kind == semantic::vhdl::ExpressionKind::unary) {
-        return float_unary_operator(source.text)
+        return float_unary_operator(source.operator_symbol)
             && source.operands.size() == 1U
             && hir_vhdl_float_valued(source.operands.front());
     }
@@ -809,7 +813,7 @@ Lowerer::hir_vhdl_float_function_profile(
     const auto expression = specialized_hir_unit_->find_expression(
         expression_id);
     if (expression->vhdl->kind == semantic::vhdl::ExpressionKind::binary) {
-        return float_relational_operator(expression->vhdl->text)
+        return float_relational_operator(expression->vhdl->operator_symbol)
             ? HirVhdlIntrinsicProfile {
                   1U, frontend::ValueDomain::Boolean, false }
             : HirVhdlIntrinsicProfile {
@@ -1212,11 +1216,11 @@ Lowerer::HirVhdlIntrinsicAttempt Lowerer::lower_hir_vhdl_float_function(
     }
     {
         const auto limit = is_binary
-            ? (float_arithmetic_operator(source.text)
-                      ? float_guard_limit(Name::add, source.text)
+            ? (float_arithmetic_operator(source.operator_symbol)
+                      ? float_guard_limit(Name::add, source.operator_symbol)
                       : std::int64_t { -1 })
             : is_unary ? std::int64_t { -1 }
-                       : float_guard_limit(name, std::string_view { });
+                       : float_guard_limit(name, support::VhdlOperator::none);
         if (limit >= 0 && style.guard > limit) {
             return fail("FSIM-ELAB-VHFLT-001",
                 "the floating profile lowers this operation for at most "
@@ -2241,7 +2245,7 @@ Lowerer::HirVhdlIntrinsicAttempt Lowerer::lower_hir_vhdl_float_function(
         if (!operand) {
             return { true, std::nullopt };
         }
-        if (source.text == "abs") {
+        if (source.operator_symbol == support::VhdlOperator::abs) {
             // Sign bit forced to '0' (:699); a metavalue makes every other
             // bit 'X' (to_01 (arg, 'X')).
             auto pattern = PackedLogic4(32U, Logic4::x);
@@ -2265,19 +2269,20 @@ Lowerer::HirVhdlIntrinsicAttempt Lowerer::lower_hir_vhdl_float_function(
     };
     std::optional<Operation> operation;
     if (is_binary) {
-        const auto& text = source.text;
-        operation = text == "+" ? Operation::add
-            : text == "-"       ? Operation::subtract
-            : text == "*"       ? Operation::multiply
-            : text == "/"       ? Operation::divide
-            : text == "rem"     ? Operation::remainder
-            : text == "mod"     ? Operation::modulo
-            : text == "="       ? Operation::eq
-            : text == "/="      ? Operation::ne
-            : text == "<"       ? Operation::lt
-            : text == "<="      ? Operation::le
-            : text == ">"       ? Operation::gt
-                                : Operation::ge;
+        using Op = support::VhdlOperator;
+        const auto op = source.operator_symbol;
+        operation = op == Op::plus ? Operation::add
+            : op == Op::minus      ? Operation::subtract
+            : op == Op::times      ? Operation::multiply
+            : op == Op::divide     ? Operation::divide
+            : op == Op::rem        ? Operation::remainder
+            : op == Op::mod        ? Operation::modulo
+            : op == Op::eq         ? Operation::eq
+            : op == Op::ne         ? Operation::ne
+            : op == Op::lt         ? Operation::lt
+            : op == Op::le         ? Operation::le
+            : op == Op::gt         ? Operation::gt
+                                   : Operation::ge;
     } else {
         switch (name) {
         case Name::add: operation = Operation::add; break;

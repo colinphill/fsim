@@ -146,7 +146,7 @@ module sv_language_details_batch50;
     shifted = 1'b1 << 3;
     if (shifted != 8) failures++;
     begin
-      batch50_painter painter = new;
+      static batch50_painter painter = new;
       string text;
       integer unknown_delay;
       repeat (8) begin

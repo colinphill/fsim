@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include "fsim/semantic/model.hpp"
+
+#include <span>
+
 namespace fsim::diagnostic {
 class Engine;
 }
@@ -26,12 +30,16 @@ namespace fsim::app::application_detail {
 // its declaration, one of another standard, a missing or nondeferred full
 // declaration (FSIM-FE-VHORDER-002/011, FSIM-FE-VHDECL-001/003). After
 // analysis and typing: the conformance of each pair and of each subprogram
-// body (FSIM-FE-VHDECL-002/004), decided on the stored results.
+// body (FSIM-FE-VHDECL-002/004), decided on the stored results; and the
+// completion of each package declared as a declarative item by its body
+// (FSIM-FE-VHDECL-001..004), for the packages whose body is in one of
+// `source_units`, the units this compile analyzed (gate BD2 E5).
 [[nodiscard]] bool link_vhdl_package_completions(
     semantic::CompiledDesign&, diagnostic::Engine&,
     bool allow_missing_package_bodies);
 [[nodiscard]] bool validate_vhdl_package_conformance(
     semantic::CompiledDesign&, diagnostic::Engine&,
-    bool allow_missing_package_bodies);
+    bool allow_missing_package_bodies,
+    std::span<const semantic::UnitId> source_units);
 
 } // namespace fsim::app::application_detail

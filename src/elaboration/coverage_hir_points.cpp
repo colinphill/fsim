@@ -200,17 +200,6 @@ namespace {
 
     using Operator = CoverageConditionOperator;
 
-    std::string lower_ascii(std::string_view text)
-    {
-        std::string result { text };
-        for (auto& character : result) {
-            if (character >= 'A' && character <= 'Z') {
-                character = static_cast<char>(character - 'A' + 'a');
-            }
-        }
-        return result;
-    }
-
     // System functions with no side effect, which atoms may repeat.
     bool pure_system_function(const std::string_view name) noexcept
     {
@@ -256,11 +245,11 @@ namespace {
             });
     }
 
-    bool logical_text(const std::string_view text) noexcept
+    // Whether a VHDL operator node writes a logical operator (IEEE
+    // 1076-2019 9.2.2): its stored operator symbol (gate BD2 E7.0).
+    bool logical_symbol(const support::VhdlOperator op) noexcept
     {
-        return text == "not" || text == "and" || text == "or"
-            || text == "nand" || text == "nor" || text == "xor"
-            || text == "xnor";
+        return support::is_logical(op) || op == support::VhdlOperator::not_;
     }
 
     // Whether a VHDL operand has a scalar logic type by its form: a
@@ -276,7 +265,7 @@ namespace {
         }
         const auto& expression = *view->vhdl;
         using Kind = semantic::vhdl::ExpressionKind;
-        const auto text = lower_ascii(expression.text);
+        const auto op = expression.operator_symbol;
         switch (expression.kind) {
         case Kind::boolean_literal:
             return true;
@@ -286,13 +275,12 @@ namespace {
                 && scalar_logic_declaration(
                     *expression.referenced_name->selected, declarations);
         case Kind::binary:
-            if (text == "=" || text == "/=" || text == "<" || text == "<="
-                || text == ">" || text == ">=") {
+            if (support::is_relational(op)) {
                 return true;
             }
             [[fallthrough]];
         case Kind::unary:
-            return logical_text(text)
+            return logical_symbol(op)
                 && std::ranges::any_of(expression.operands,
                     [&](const semantic::ExpressionId operand) {
                         return support::with_stack([&] { return scalar_logic_operand(operand, expressions,
@@ -344,34 +332,28 @@ namespace {
                 })) {
             return std::nullopt;
         }
-        const auto text = lower_ascii(expression.text);
+        // The operator the node writes (its stored symbol, 9.2.2): a
+        // condition's terms are those of the logical operators, the
+        // predefined ones and the IEEE.STD_LOGIC_1164 ones alike.
+        using Op = support::VhdlOperator;
+        const auto op = expression.operator_symbol;
         if (expression.kind == semantic::vhdl::ExpressionKind::unary
-            && text == "not" && expression.operands.size() == 1U) {
+            && op == Op::not_ && expression.operands.size() == 1U) {
             return Operator::logical_not;
         }
         if (expression.kind != semantic::vhdl::ExpressionKind::binary
             || expression.operands.size() != 2U) {
             return std::nullopt;
         }
-        if (text == "and") {
-            return Operator::logical_and;
+        switch (op) {
+        case Op::and_: return Operator::logical_and;
+        case Op::or_: return Operator::logical_or;
+        case Op::nand: return Operator::logical_nand;
+        case Op::nor: return Operator::logical_nor;
+        case Op::xor_: return Operator::logical_xor;
+        case Op::xnor: return Operator::logical_xnor;
+        default: return std::nullopt;
         }
-        if (text == "or") {
-            return Operator::logical_or;
-        }
-        if (text == "nand") {
-            return Operator::logical_nand;
-        }
-        if (text == "nor") {
-            return Operator::logical_nor;
-        }
-        if (text == "xor") {
-            return Operator::logical_xor;
-        }
-        if (text == "xnor") {
-            return Operator::logical_xnor;
-        }
-        return std::nullopt;
     }
 
     // Whether evaluating `id` again could have an effect: an update, a

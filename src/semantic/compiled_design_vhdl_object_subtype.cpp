@@ -62,6 +62,12 @@ public:
     bool complete(SubtypeIndication& indication, const ScopeId scope, const OriginId origin,
         const int depth = 0)
     {
+        // O'SUBTYPE is the subtype of O itself (16.2.2): its marker only
+        // told analysis that the written mark is the attribute's prefix
+        // (6.3); no later reader applies it.
+        if (indication.predefined_attribute == vhdl::PredefinedAttribute::subtype) {
+            indication.predefined_attribute.reset();
+        }
         if (depth > 64 || !indication.written_type_mark) {
             return false;
         }
@@ -74,8 +80,9 @@ public:
         // (`variable b : a'subtype; variable c : b'subtype`).
         complete_declaration(*object, depth + 1);
         const auto* const completed = design_.vhdl_hir.find_declaration(object->id);
-        auto base = *completed->subtype;
-        if (!select_elements(base, mark, *completed)) {
+        SubtypeIndication base;
+        if (!subtype_of(*completed, base, depth + 1)
+            || !select_elements(base, mark, *completed)) {
             return false;
         }
         // The indication is then written as the object's subtype is: its
@@ -173,15 +180,69 @@ private:
             return nullptr;
         }
         const auto* const found = design_.vhdl_hir.find_declaration(*mark.selected);
-        if (found == nullptr || !found->subtype) {
+        if (found == nullptr) {
             return nullptr;
         }
-        if (vhdl::is_value_object_form(found->form) || found->form == vhdl::DeclarationForm::file
-            || (found->form == vhdl::DeclarationForm::alias && !found->alias_signature
-                && !found->declared_type)) {
+        if (found->subtype
+            && (vhdl::is_value_object_form(found->form)
+                || found->form == vhdl::DeclarationForm::file)) {
+            return found;
+        }
+        // An object alias, with a subtype indication or without one (6.6.2:
+        // its subtype is then the subtype of the object its name denotes).
+        if (found->form == vhdl::DeclarationForm::alias && !found->alias_signature
+            && !found->declared_type
+            && (found->subtype || aliased_object(*found) != nullptr)) {
             return found;
         }
         return nullptr;
+    }
+
+    /// The object (or object alias) an object alias without a subtype
+    /// indication names (6.6.2) when its name denotes that whole object or
+    /// a record element of it (8.3); none for an indexed name or a slice,
+    /// whose subtype is not decided here.
+    [[nodiscard]] const vhdl::Declaration* aliased_object(const vhdl::Declaration& alias) const
+    {
+        if (alias.subtype || !alias.alias_target || !alias.alias_target->analyzed
+            || !alias.alias_target->selected) {
+            return nullptr;
+        }
+        if (alias.initializer) {
+            const auto* const named = design_.vhdl_hir.find_expression(*alias.initializer);
+            if (named == nullptr || named->kind != vhdl::ExpressionKind::name) {
+                return nullptr;
+            }
+        }
+        const auto* const target = design_.vhdl_hir.find_declaration(*alias.alias_target->selected);
+        if (target == nullptr || target->id == alias.id) {
+            return nullptr;
+        }
+        if (vhdl::is_value_object_form(target->form) || target->form == vhdl::DeclarationForm::file
+            || (target->form == vhdl::DeclarationForm::alias && !target->alias_signature
+                && !target->declared_type)) {
+            return target;
+        }
+        return nullptr;
+    }
+
+    /// The subtype of `object` (16.2.2 O'SUBTYPE): its own subtype
+    /// indication, or, for an object alias without one, the subtype of the
+    /// object (or record element of it) the alias name denotes (6.6.2).
+    bool subtype_of(const vhdl::Declaration& object, SubtypeIndication& result, const int depth)
+    {
+        if (object.subtype) {
+            result = *object.subtype;
+            return true;
+        }
+        const auto* const target = depth > 64 ? nullptr : aliased_object(object);
+        if (target == nullptr) {
+            return false;
+        }
+        complete_declaration(*target, depth + 1);
+        const auto* const completed = design_.vhdl_hir.find_declaration(target->id);
+        return subtype_of(*completed, result, depth + 1)
+            && select_elements(result, *object.alias_target, *completed);
     }
 
     /// The type an indication's mark denotes: the declared type of the

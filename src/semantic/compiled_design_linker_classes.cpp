@@ -36,7 +36,7 @@ void append_reference(std::vector<CompiledReference>& references,
         std::string { identity }, source, std::nullopt });
 }
 
-// HIR records by id and defined classes by name, built once per pass.
+// HIR records by id, built once per pass.
 // Ids in a linked design need not be dense, and a missed dense slot made
 // every lookup a scan over all records.
 class ReferenceLookup {
@@ -46,15 +46,6 @@ public:
         index(hir.statements(), statements_);
         index(hir.declarations(), declarations_);
         index(hir.expressions(), expressions_);
-        for (const auto& candidate : hir.classes()) {
-            if (candidate.forward_declaration)
-                continue;
-            // A second definition makes the name ambiguous.
-            const auto [found, inserted]
-                = classes_.try_emplace(candidate.name, &candidate);
-            if (!inserted)
-                found->second = nullptr;
-        }
     }
 
     [[nodiscard]] const sv::Statement* statement(const StatementId id) const
@@ -70,12 +61,6 @@ public:
         const ExpressionId id) const
     {
         return lookup(expressions_, id);
-    }
-    [[nodiscard]] const sv::ClassDeclaration* unique_class(
-        const std::string& name) const
-    {
-        const auto found = classes_.find(name);
-        return found == classes_.end() ? nullptr : found->second;
     }
 
 private:
@@ -103,7 +88,6 @@ private:
     std::unordered_map<std::uint32_t, const sv::Statement*> statements_;
     std::unordered_map<std::uint32_t, const sv::Declaration*> declarations_;
     std::unordered_map<std::uint32_t, const sv::Expression*> expressions_;
-    std::unordered_map<std::string, const sv::ClassDeclaration*> classes_;
 };
 
 void append_type_reference(const ReferenceLookup& lookup,
@@ -115,15 +99,14 @@ void append_type_reference(const ReferenceLookup& lookup,
         type.target.source.valid() ? type.target.source : fallback_source);
     // A class-scoped type (`A::q_t`, IEEE 1800-2017 8.23) is declared in
     // its class, so the design links that class even when nothing else
-    // names it.
+    // names it: the class analysis stored as the qualifier (gate BD2 K3).
+    // A link before analysis records no class for it; the link after
+    // analysis records the one stored.
     if (type.class_identity.empty() && !type.target.resolved()
         && !type.class_scope.empty()) {
-        if (const auto* selected = lookup.unique_class(type.class_scope)) {
-            append_reference(references, owner,
-                sv::class_declaration_identity(*selected),
-                type.target.source.valid() ? type.target.source
-                                           : fallback_source);
-        }
+        append_reference(references, owner, type.qualifier.class_identity,
+            type.target.source.valid() ? type.target.source
+                                       : fallback_source);
     }
     // A virtual interface names an interface that need not be instantiated
     // (IEEE 1800-2017 25.9); the design links its definition.
@@ -141,19 +124,20 @@ void append_type_reference(const ReferenceLookup& lookup,
                 lookup, references, owner, *actual.type, actual.source);
             continue;
         }
-        // A class named as a type actual (`C#(Item)`).
+        // A class named as a type actual (`C#(Item)`): the class analysis
+        // recorded for the name (Name::selected_class, IEEE 1800-2023 8.25).
         const auto* found = actual.expression
             ? lookup.expression(*actual.expression)
             : nullptr;
-        if (found == nullptr
-            || found->kind != sv::ExpressionKind::name
-            || found->text.find("::") != std::string::npos) {
+        if (found != nullptr && found->referenced_name
+            && !found->referenced_name->selected_class.empty()) {
+            append_reference(references, owner,
+                found->referenced_name->selected_class, actual.source);
             continue;
         }
-        if (const auto* selected = lookup.unique_class(found->text)) {
-            append_reference(references, owner,
-                sv::class_declaration_identity(*selected), actual.source);
-        }
+        // Only analysis decides which class a name denotes (gate BD2 K3):
+        // a link before analysis records no class for it; the link after
+        // analysis records the one stored above.
     }
     for (const auto& element : type.container_element_types) {
         append_type_reference(lookup,
@@ -298,6 +282,8 @@ void append_scoped_class_references(const CompiledDesign& design,
             statement.source);
         if (statement.task_marker != support::ExpressionMarker::sv_task
             && statement.task_marker
+                != support::ExpressionMarker::sv_base_method
+            && statement.task_marker
                 != support::ExpressionMarker::sv_static_task)
             continue;
         const std::string_view spelling { statement.task_marker_argument };
@@ -370,28 +356,9 @@ std::optional<UnitId> class_owner(const CompiledDesign& design,
     const auto file
         = design.semantics.source_spans()[declaration.source.value()].file;
     const auto found = by_file.find(file.value());
-    const auto result = found == by_file.end()
+    return found == by_file.end()
         ? std::nullopt
         : std::optional<UnitId> { found->second };
-    if (semantic::detail::verify_lookup_shadow()) {
-        // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
-        const auto unit = std::ranges::find_if(
-            design.systemverilog_hir.units(), [&](const sv::Unit& item) {
-                return item.source.valid()
-                    && item.source.value() < design.semantics.source_spans().size()
-                    && design.semantics.source_spans()[item.source.value()].file
-                        == file;
-            });
-        const auto old_result = unit == design.systemverilog_hir.units().end()
-            ? std::nullopt
-            : std::optional<UnitId> { unit->id };
-        if (result != old_result) {
-            semantic::detail::lookup_shadow_mismatch(
-                "compiled_design_linker_classes.cpp:class_owner: "
-                "first unit by source file");
-        }
-    }
-    return result;
 }
 
 } // namespace

@@ -1082,21 +1082,16 @@ end architecture;
 )",
       fsim::frontend::Language::Vhdl2008);
   assert(nonconforming_bodies.ok());
-  const auto nonconforming_body_result =
-      compile_and_elaborate(
-          nonconforming_bodies.design,
-          "vhdl:work.broken_body_top(rtl)");
-  assert(!nonconforming_body_result.ok());
   // The body subprograms are overloads local to the body (IEEE 1076-2019
-  // 4.8, 12.3); the declarations without a conforming body are errors.
-  assert(!has_diagnostic(
-      nonconforming_body_result, "FSIM-ELAB-VHLEGAL-001"));
-  assert(has_diagnostic(
-      nonconforming_body_result, "FSIM-ELAB-VHLEGAL-002"));
-  assert(!has_diagnostic(
-      nonconforming_body_result, "FSIM-ELAB-VHLEGAL-003"));
-  assert(has_diagnostic(
-      nonconforming_body_result, "FSIM-ELAB-VHLEGAL-004"));
+  // 4.8, 12.3); the declarations without a conforming body are errors of
+  // the package's completion (4.10), one for each.
+  const auto nonconforming_body_result
+      = compile_diagnostics(nonconforming_bodies.design);
+  const auto count_code = [](const auto& diagnostics, const std::string_view code) {
+      return std::ranges::count_if(diagnostics,
+          [&](const auto& diagnostic) { return diagnostic.code == code; });
+  };
+  assert(count_code(nonconforming_body_result, "FSIM-FE-VHDECL-004") == 2);
 
   const auto deferred_constants = fsim::frontend::parse_text(
       "vhdl-deferred-package-constants.vhd",
@@ -1122,16 +1117,12 @@ architecture rtl of mismatched_constant_top is begin end architecture;
 )",
       fsim::frontend::Language::Vhdl2008);
   assert(deferred_constants.ok());
-  const auto missing_constant_result = compile_and_elaborate(
-      deferred_constants.design,
-      "vhdl:work.missing_constant_top(rtl)");
-  const auto mismatched_constant_result = compile_and_elaborate(
-      deferred_constants.design,
-      "vhdl:work.mismatched_constant_top(rtl)");
-  assert(has_diagnostic(
-      missing_constant_result, "FSIM-ELAB-VHLEGAL-010"));
-  assert(has_diagnostic(
-      mismatched_constant_result, "FSIM-ELAB-VHLEGAL-011"));
+  // A deferred constant without a full declaration (4.8) and one whose
+  // full declaration does not conform (4.10).
+  const auto deferred_constant_result
+      = compile_diagnostics(deferred_constants.design);
+  assert(count_code(deferred_constant_result, "FSIM-FE-VHDECL-001") == 1);
+  assert(count_code(deferred_constant_result, "FSIM-FE-VHDECL-002") == 1);
 
   // A full constant declaration in the body of a package whose declaration
   // already declares the constant is a homograph (IEEE 1076-2019 12.3);
@@ -1762,11 +1753,16 @@ end architecture;
   assert(duplicate.ok());
   const auto duplicate_result = compile_and_elaborate(
       duplicate.design, "vhdl:work.callable_duplicate(rtl)");
+  // IEEE 1076-2019 12.3, 4.5.1: the second REPEATED and REPEATED_PROC are
+  // homographs of the first in the architecture's declarative region,
+  // rejected when the unit is analyzed.
   assert(!duplicate_result.ok());
-  assert(has_diagnostic(
+  assert(has_diagnostic_quoting(
+      duplicate_result, "FSIM-VHDL-NAME-004", "'repeated'"));
+  assert(has_diagnostic_quoting(
+      duplicate_result, "FSIM-VHDL-NAME-004", "'repeated_proc'"));
+  assert(!has_diagnostic(
       duplicate_result, "FSIM-ELAB-VHOVER-003"));
-  assert(has_diagnostic(
-      duplicate_result, "FSIM-ELAB-VHOVER-006"));
 
   const auto unspecified_homographs = fsim::frontend::parse_text(
       "vhdl-2019-unspecified-homographs.vhd",
@@ -1810,11 +1806,16 @@ end architecture;
       compile_and_elaborate(
           unspecified_homographs.design,
           "vhdl:work.unspecified_homographs(rtl)");
+  // IEEE 1076-2019 4.5.1: a parameter of an unspecified type has the same
+  // base type as any for the profile, so each pair are homographs (12.3),
+  // rejected when the unit is analyzed.
   assert(!unspecified_homograph_result.ok());
-  assert(has_diagnostic(
+  assert(has_diagnostic_quoting(
+      unspecified_homograph_result, "FSIM-VHDL-NAME-004", "'repeated'"));
+  assert(has_diagnostic_quoting(
+      unspecified_homograph_result, "FSIM-VHDL-NAME-004", "'repeated_proc'"));
+  assert(!has_diagnostic(
       unspecified_homograph_result, "FSIM-ELAB-VHOVER-003"));
-  assert(has_diagnostic(
-      unspecified_homograph_result, "FSIM-ELAB-VHOVER-006"));
 
   const auto unspecified_body_conformance =
       fsim::frontend::parse_text(

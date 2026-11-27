@@ -2,6 +2,7 @@
 #include "fsim/elaboration/dpi_c_type.hpp"
 #include "fsim/support/stack_growth.hpp"
 #include "fsim/support/active_set.hpp"
+#include "fsim/support/trace.hpp"
 #include "fsim/frontend/design_core.hpp"
 #include "fsim/frontend/systemverilog_scalars.hpp"
 #include "fsim/semantic/model.hpp"
@@ -17,6 +18,7 @@
 #include <map>
 #include <memory>
 #include <set>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -647,8 +649,7 @@ std::optional<DpiCType> dpi_reference_c_type(
 // A member that is a string, dynamic or a class handle has no mapping.
 std::optional<DpiCType> dpi_struct_c_type(
     const semantic::sv::TypeDefinition& definition,
-    const std::string_view spelling, const DpiTypeContext& context,
-    const std::size_t depth)
+    const DpiTypeContext& context, const std::size_t depth)
 {
     if (definition.members.empty()) {
         return std::nullopt;
@@ -700,12 +701,13 @@ std::optional<DpiCType> dpi_struct_c_type(
     }
     aggregate.width = static_cast<std::size_t>(bits);
     if (context.struct_tag) {
-        aggregate.tag = context.struct_tag(definition.id, spelling);
+        aggregate.tag = context.struct_tag(
+            definition.id, semantic::DeclarationId { });
     }
     return aggregate;
 }
 
-// FSIM_DPI_TYPE_TRACE=1 names each reference the mapping rejects.
+// The elab-dpi-type trace channel records each reference mapped.
 std::optional<DpiCType> dpi_reference_c_type(
     const semantic::sv::TypeReference& type, const DpiTypeContext& context,
     const std::size_t depth)
@@ -718,29 +720,29 @@ std::optional<DpiCType> dpi_reference_c_type(
     const support::ActiveSet<semantic::sv::TypeReference>::Entry entry {
         active };
     auto result = dpi_reference_c_type_impl(type, context, depth);
-    static const bool trace = std::getenv("FSIM_DPI_TYPE_TRACE") != nullptr;
-    if (trace) {
-        std::cerr << "[fsim-dpi-type] depth=" << depth << " spelling='"
-                  << type.target.spelling << "' target="
-                  << (type.target.target.valid()
-                             ? std::to_string(type.target.target.value())
-                             : std::string { "-" })
-                  << " packed_range="
-                  << (type.packed_range
-                             ? "[" + (type.packed_range->left
-                                          ? std::to_string(*type.packed_range->left)
-                                          : std::string { "e" })
-                                 + ":"
-                                 + (type.packed_range->right
-                                         ? std::to_string(*type.packed_range->right)
-                                         : std::string { "e" })
-                                 + "]"
-                             : std::string { "-" })
-                  << " dims=" << type.packed_dimensions.size()
-                  << " -> " << (result ? std::string(1, support::dpi_c_type_letter(result->code)) + ":"
-                                       + std::to_string(result->width)
-                                       : std::string { "none" })
-                  << '\n';
+    if (support::trace_enabled(support::TraceChannel::elab_dpi_type)) {
+        std::ostringstream record;
+        record << "depth=" << depth << " spelling='"
+               << type.target.spelling << "' target="
+               << (type.target.target.valid()
+                          ? std::to_string(type.target.target.value())
+                          : std::string { "-" })
+               << " packed_range="
+               << (type.packed_range
+                          ? "[" + (type.packed_range->left
+                                       ? std::to_string(*type.packed_range->left)
+                                       : std::string { "e" })
+                              + ":"
+                              + (type.packed_range->right
+                                      ? std::to_string(*type.packed_range->right)
+                                      : std::string { "e" })
+                              + "]"
+                          : std::string { "-" })
+               << " dims=" << type.packed_dimensions.size()
+               << " -> " << (result ? std::string(1, support::dpi_c_type_letter(result->code)) + ":"
+                                    + std::to_string(result->width)
+                                    : std::string { "none" });
+        support::trace(support::TraceChannel::elab_dpi_type, record.str());
     }
     return result;
 }
@@ -821,8 +823,7 @@ std::optional<DpiCType> dpi_reference_c_type_impl(
         text.string = true;
         element = text;
     } else if (definition->form == Form::unpacked_structure) {
-        element = dpi_struct_c_type(
-            *definition, type.target.spelling, context, depth);
+        element = dpi_struct_c_type(*definition, context, depth);
     } else if (definition->form != Form::unpacked_union
         && definition->form != Form::tagged_union
         && definition->form != Form::class_handle
@@ -833,6 +834,13 @@ std::optional<DpiCType> dpi_reference_c_type_impl(
         && definition->base != type) {
         // A typedef, enumeration or type parameter maps like its base.
         element = support::with_stack([&] { return dpi_reference_c_type(definition->base, context, depth + 1U); });
+        // The typedef the reference names gives a structure its C name
+        // (H.7.8); an outer typedef of a typedef names it last.
+        if (element && element->code == support::DpiCTypeCode::structure
+            && context.struct_tag && definition->declaration.valid()) {
+            element->tag = context.struct_tag(
+                definition->base.target.target, definition->declaration);
+        }
     }
     // An unpacked structure has no packed dimensions (IEEE 1800-2023 7.2):
     // a range on its reference is the members' summed width, which leaves
@@ -864,33 +872,34 @@ std::optional<DpiCType> dpi_reference_c_type_impl(
 
 }  // namespace
 
-std::optional<DpiCType> dpi_c_type(
-    const std::span<const semantic::sv::SourceToken> tokens,
+std::optional<DpiCType> dpi_formal_c_type(
+    const semantic::sv::TypeReference& type,
+    const std::span<const semantic::sv::SourceToken> type_tokens,
     const DpiTypeContext& context)
 {
-    if (auto result = dpi_builtin_c_type(tokens, context)) {
+    auto result = dpi_reference_c_type(type, context, 0U);
+    // `[]` written in the data type is the open packed dimension of a bit
+    // or logic element (IEEE 1800-2023 35.5.6.1): the actual gives its
+    // width.
+    bool open_packed { };
+    for (std::size_t index = 0U; index + 1U < type_tokens.size(); ++index) {
+        if (type_tokens[index].text == "[" && type_tokens[index + 1U].text == "]")
+            open_packed = true;
+    }
+    if (!open_packed || !result) {
         return result;
     }
-    // A typedef name, possibly package-qualified (`pkg::name_t`).
-    if (tokens.empty() || !context.named_type) {
+    if (result->code != support::DpiCTypeCode::bit
+        && result->code != support::DpiCTypeCode::logic) {
         return std::nullopt;
     }
-    for (std::size_t index = 1U; index < tokens.size(); index += 2U) {
-        if (tokens[index].text != "::" || index + 1U >= tokens.size()) {
-            return std::nullopt;
-        }
-    }
-    const auto type = context.named_type(tokens.back().text);
-    if (!type) {
-        return std::nullopt;
-    }
-    auto result = dpi_reference_c_type(*type, context, 0U);
-    // The typedef the declaration names gives its structure the C name.
-    if (result && result->code == support::DpiCTypeCode::structure && context.struct_tag
-        && type->target.target.valid()) {
-        result->tag
-            = context.struct_tag(type->target.target, tokens.back().text);
-    }
+    const bool four_state = result->code == support::DpiCTypeCode::logic;
+    result->code = four_state ? support::DpiCTypeCode::logic_vector
+                              : support::DpiCTypeCode::bit_vector;
+    result->domain = four_state ? frontend::ValueDomain::Logic4
+                                : frontend::ValueDomain::Bit2;
+    result->open_packed = true;
+    result->width = 0U;
     return result;
 }
 
@@ -901,26 +910,10 @@ std::optional<DpiCType> dpi_c_type(
 }
 
 std::optional<DpiTypeIssue> dpi_type_issue(
-    const std::span<const semantic::sv::SourceToken> tokens,
-    const DpiTypeContext& context)
+    const semantic::sv::TypeReference& written, const DpiTypeContext& context)
 {
-    if (tokens.empty()) {
-        return std::nullopt;
-    }
-    for (std::size_t index = 1U; index < tokens.size(); index += 2U) {
-        if (tokens[index].text != "::" || index + 1U >= tokens.size()) {
-            return std::nullopt;
-        }
-    }
-    const auto& name = tokens.back().text;
-    if (context.class_named && context.class_named(name)) {
-        return DpiTypeIssue::class_handle;
-    }
-    if (!context.named_type) {
-        return std::nullopt;
-    }
     using Form = semantic::sv::TypeForm;
-    auto type = context.named_type(name);
+    std::optional<semantic::sv::TypeReference> type = written;
     // A typedef may name another typedef; follow the chain to the form.
     std::vector<semantic::sv::TypeReference> visited;
     while (type) {
@@ -984,9 +977,9 @@ std::uint64_t dpi_c_type_stream_bits(const DpiCType& type)
 
 namespace {
 
-// BD2 E1 R1: the SystemVerilog HIR's typedefs by name and by type, class
-// names and units by scope, each built once on first use and shared by the
-// contexts of one header, so no query walks a table.
+// BD2 E1 R1: the SystemVerilog HIR's typedefs by type and units by scope,
+// each built once on first use and shared by the contexts of one header, so
+// no query walks a table.
 struct DpiHirIndex {
     explicit DpiHirIndex(const semantic::sv::Hir& source) noexcept
         : hir { source }
@@ -995,32 +988,6 @@ struct DpiHirIndex {
 
     const semantic::sv::Hir& hir;
 
-    // Typedef declarations with a type, by name, in table order.
-    [[nodiscard]] const std::vector<const semantic::sv::Declaration*>&
-    typedefs_named(const std::string_view name)
-    {
-        build_typedefs();
-        const auto found = by_name_.find(name);
-        const auto& result = found == by_name_.end() ? none_ : found->second;
-        if (semantic::detail::verify_lookup_shadow()) {
-            // BD2 E2 shadow (verify only): the 2ca63ec8 loop's matches.
-            std::vector<const semantic::sv::Declaration*> old_result;
-            for (const auto& declaration : hir.declarations()) {
-                if (declaration.form
-                        != semantic::sv::DeclarationForm::typedef_declaration
-                    || declaration.name != name || !declaration.type) {
-                    continue;
-                }
-                old_result.push_back(&declaration);
-            }
-            if (old_result != result) {
-                semantic::detail::lookup_shadow_mismatch(
-                    "dpi_c_type.cpp:DpiHirIndex::typedefs_named: typedefs of a name");
-            }
-        }
-        return result;
-    }
-
     // Typedef declarations declaring `type` or whose type names it, in
     // table order.
     [[nodiscard]] const std::vector<const semantic::sv::Declaration*>&
@@ -1028,49 +995,7 @@ struct DpiHirIndex {
     {
         build_typedefs();
         const auto found = by_type_.find(type.value());
-        const auto& result = found == by_type_.end() ? none_ : found->second;
-        if (semantic::detail::verify_lookup_shadow()) {
-            // BD2 E2 shadow (verify only): the 2ca63ec8 loop's matches.
-            using Form = semantic::sv::DeclarationForm;
-            std::vector<const semantic::sv::Declaration*> old_result;
-            for (const auto& candidate : hir.declarations()) {
-                if (candidate.form != Form::typedef_declaration
-                    || (candidate.declared_type != type
-                        && (!candidate.type
-                            || candidate.type->target.target != type))) {
-                    continue;
-                }
-                old_result.push_back(&candidate);
-            }
-            if (old_result != result) {
-                semantic::detail::lookup_shadow_mismatch(
-                    "dpi_c_type.cpp:DpiHirIndex::typedefs_of: typedefs of a type");
-            }
-        }
-        return result;
-    }
-
-    [[nodiscard]] bool class_named(const std::string_view name)
-    {
-        if (!classes_built_) {
-            classes_built_ = true;
-            for (const auto& declaration : hir.classes()) {
-                class_names_.insert(declaration.name);
-            }
-        }
-        const bool result = class_names_.contains(name);
-        if (semantic::detail::verify_lookup_shadow()) {
-            // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
-            const bool old_result = std::ranges::any_of(hir.classes(),
-                [name](const semantic::sv::ClassDeclaration& declaration) {
-                    return declaration.name == name;
-                });
-            if (result != old_result) {
-                semantic::detail::lookup_shadow_mismatch(
-                    "dpi_c_type.cpp:DpiHirIndex::class_named: class name");
-            }
-        }
-        return result;
+        return found == by_type_.end() ? none_ : found->second;
     }
 
     // The name of the first unit whose scope is `scope`, or null.
@@ -1084,24 +1009,28 @@ struct DpiHirIndex {
             }
         }
         const auto found = unit_by_scope_.find(scope.value());
-        const auto* const result
-            = found == unit_by_scope_.end() ? nullptr : found->second;
-        if (semantic::detail::verify_lookup_shadow()) {
-            // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
-            const std::string* old_result { };
-            for (const auto& unit : hir.units()) {
-                if (unit.scope == scope) {
-                    old_result = &unit.name;
-                    break;
-                }
-            }
-            if (result != old_result) {
-                semantic::detail::lookup_shadow_mismatch(
-                    "dpi_c_type.cpp:DpiHirIndex::unit_name_of: unit of a scope");
+        return found == unit_by_scope_.end() ? nullptr : found->second;
+    }
+
+    // The class whose body is `scope`, or null.
+    [[nodiscard]] const semantic::sv::ClassDeclaration* class_of(
+        const semantic::ScopeId scope)
+    {
+        if (!classes_built_) {
+            classes_built_ = true;
+            for (const auto& declaration : hir.classes()) {
+                class_by_scope_.emplace(declaration.scope.value(), &declaration);
             }
         }
-        return result;
+        const auto found = class_by_scope_.find(scope.value());
+        return found == class_by_scope_.end() ? nullptr : found->second;
     }
+
+    // The C names given to structures, shared by every declaration of one
+    // header: by typedef declaration, or by type for a structure no
+    // typedef names, and the names taken.
+    std::map<std::pair<bool, std::uint64_t>, std::string> struct_tags;
+    std::set<std::string, std::less<>> struct_tags_used;
 
 private:
     void build_typedefs()
@@ -1114,9 +1043,6 @@ private:
             if (declaration.form
                 != semantic::sv::DeclarationForm::typedef_declaration) {
                 continue;
-            }
-            if (declaration.type) {
-                by_name_[declaration.name].push_back(&declaration);
             }
             if (declaration.declared_type) {
                 by_type_[declaration.declared_type->value()].push_back(
@@ -1133,88 +1059,53 @@ private:
     }
 
     bool typedefs_built_ { };
-    bool classes_built_ { };
     bool units_built_ { };
-    std::unordered_map<std::string_view,
-        std::vector<const semantic::sv::Declaration*>>
-        by_name_;
+    bool classes_built_ { };
+    std::unordered_map<std::uint32_t, const semantic::sv::ClassDeclaration*>
+        class_by_scope_;
     std::unordered_map<std::uint32_t,
         std::vector<const semantic::sv::Declaration*>>
         by_type_;
-    std::unordered_set<std::string_view> class_names_;
     std::unordered_map<std::uint32_t, const std::string*> unit_by_scope_;
     const std::vector<const semantic::sv::Declaration*> none_;
 };
 
 DpiTypeContext dpi_hir_type_context_indexed(const semantic::sv::Hir& hir,
-    const semantic::ScopeId scope,
     const std::shared_ptr<DpiHirIndex>& index)
 {
     DpiTypeContext context;
-    context.named_type = [index, scope](const std::string_view name)
-        -> std::optional<semantic::sv::TypeReference> {
-        const semantic::sv::Declaration* found { };
-        std::size_t matches { };
-        for (const auto* const declaration : index->typedefs_named(name)) {
-            if (declaration->scope == scope) {
-                return declaration->type;
-            }
-            found = declaration;
-            ++matches;
-        }
-        return matches == 1U ? found->type : std::nullopt;
-    };
     context.definition = [&hir](const semantic::TypeId type) {
         return hir.find_type(type);
     };
-    context.class_named = [index](const std::string_view name) {
-        return index->class_named(name);
-    };
     // A structure's C name is its typedef name qualified by the unit that
-    // declares it (a package or module), so equal names of different
-    // scopes stay distinct; a clash that remains takes the type's id.
-    struct Tags {
-        // By typedef declaration, or by type for a structure no typedef
-        // names.
-        std::map<std::pair<bool, std::uint64_t>, std::string> by_owner;
-        std::set<std::string, std::less<>> used;
-    };
-    const auto tags = std::make_shared<Tags>();
-    context.struct_tag = [&hir, tags, index](const semantic::TypeId type,
-                             const std::string_view spelling) {
+    // declares it (a package or module), or by the class and its package
+    // for a class's typedef (IEEE 1800-2023 8.23), so equal names of
+    // different scopes stay distinct; a clash that remains takes the
+    // type's id. The names are shared by every declaration of the header.
+    context.struct_tag = [&hir, index](const semantic::TypeId type,
+                             const semantic::DeclarationId naming) {
         // A structure body is anonymous and shared by equal layouts: the
-        // typedef the reference names gives its name, else the first
-        // typedef declaring it.
+        // typedef the reference reached it through gives its name, else
+        // the typedef declaring the body, else the first typedef of it.
         using Form = semantic::sv::DeclarationForm;
-        std::string_view name = spelling;
-        if (const auto qualifier = name.rfind("::");
-            qualifier != std::string_view::npos) {
-            name.remove_prefix(qualifier + 2U);
-        }
-        while (!name.empty() && name.front() == ' ') {
-            name.remove_prefix(1U);
-        }
-        name = name.substr(0U, name.find_first_of(" ["));
+        const auto typedef_declaration
+            = [&](const semantic::DeclarationId id)
+            -> const semantic::sv::Declaration* {
+            const auto* const found
+                = id.valid() ? hir.find_declaration(id) : nullptr;
+            return found != nullptr && found->form == Form::typedef_declaration
+                ? found
+                : nullptr;
+        };
         const auto* const definition = hir.find_type(type);
-        const auto* declaration = definition != nullptr
-            ? hir.find_declaration(definition->declaration)
-            : nullptr;
-        if (declaration == nullptr
-            || declaration->form != Form::typedef_declaration
-            || (!name.empty() && declaration->name != name)) {
-            const semantic::sv::Declaration* first { };
-            const semantic::sv::Declaration* named { };
-            for (const auto* const candidate : index->typedefs_of(type)) {
-                if (first == nullptr) {
-                    first = candidate;
-                }
-                if (candidate->name == name) {
-                    named = candidate;
-                    break;
-                }
-            }
-            if (named != nullptr || first != nullptr) {
-                declaration = named != nullptr ? named : first;
+        const auto* declaration = typedef_declaration(naming);
+        if (declaration == nullptr && definition != nullptr) {
+            declaration = typedef_declaration(definition->declaration);
+        }
+        if (declaration == nullptr) {
+            const auto& typedefs = index->typedefs_of(type);
+            if (!typedefs.empty()) {
+                declaration = typedefs.front();
             }
         }
         const bool by_typedef = declaration != nullptr
@@ -1222,8 +1113,8 @@ DpiTypeContext dpi_hir_type_context_indexed(const semantic::sv::Hir& hir,
         const std::pair key { by_typedef,
             by_typedef ? static_cast<std::uint64_t>(declaration->id.value())
                        : static_cast<std::uint64_t>(type.value()) };
-        if (const auto found = tags->by_owner.find(key);
-            found != tags->by_owner.end()) {
+        if (const auto found = index->struct_tags.find(key);
+            found != index->struct_tags.end()) {
             return found->second;
         }
         std::string base = "fsim_dpi_";
@@ -1231,6 +1122,27 @@ DpiTypeContext dpi_hir_type_context_indexed(const semantic::sv::Hir& hir,
             if (const auto* const unit = index->unit_name_of(declaration->scope);
                 unit != nullptr) {
                 base += *unit + '_';
+            } else if (const auto* const owner
+                = index->class_of(declaration->scope);
+                owner != nullptr) {
+                // The identity's units and classes after its library; a
+                // compilation unit ($unit) adds no name.
+                std::string_view identity { owner->canonical_identity };
+                if (const auto library = identity.find("::");
+                    library != std::string_view::npos) {
+                    identity.remove_prefix(library + 2U);
+                }
+                while (!identity.empty()) {
+                    const auto cut = identity.find("::");
+                    const auto component = identity.substr(0U, cut);
+                    if (!component.starts_with('$')) {
+                        base += std::string { component } + '_';
+                    }
+                    if (cut == std::string_view::npos) {
+                        break;
+                    }
+                    identity.remove_prefix(cut + 2U);
+                }
             }
         }
         base += by_typedef
@@ -1243,11 +1155,11 @@ DpiTypeContext dpi_hir_type_context_indexed(const semantic::sv::Hir& hir,
                 character = '_';
             }
         }
-        if (!tags->used.insert(base).second) {
+        if (!index->struct_tags_used.insert(base).second) {
             base += '_' + std::to_string(key.second);
-            tags->used.insert(base);
+            index->struct_tags_used.insert(base);
         }
-        tags->by_owner.emplace(key, base);
+        index->struct_tags.emplace(key, base);
         return base;
     };
     return context;
@@ -1255,11 +1167,10 @@ DpiTypeContext dpi_hir_type_context_indexed(const semantic::sv::Hir& hir,
 
 } // namespace
 
-DpiTypeContext dpi_hir_type_context(
-    const semantic::sv::Hir& hir, const semantic::ScopeId scope)
+DpiTypeContext dpi_hir_type_context(const semantic::sv::Hir& hir)
 {
     return dpi_hir_type_context_indexed(
-        hir, scope, std::make_shared<DpiHirIndex>(hir));
+        hir, std::make_shared<DpiHirIndex>(hir));
 }
 
 namespace {
@@ -1442,27 +1353,39 @@ std::optional<DpiCSignature> dpi_c_signature(
             names.push_back(formal.name);
         }
     } else {
+        // An import's types are the ones analysis stored for its profile
+        // (IEEE 1800-2023 35.5.4, 35.5.6).
+        if (!declaration.resolved_profile
+            || declaration.resolved_profile->formals.size()
+                != declaration.formals.size()) {
+            return std::nullopt;
+        }
+        const auto& profile = *declaration.resolved_profile;
         if (task) {
             // A task returns its disable status (IEEE 1800-2023 35.9).
             result = "int";
-        } else if (declaration.return_type_tokens.size() == 1U
-            && declaration.return_type_tokens.front().builtin
-                == support::SystemVerilogBuiltinType::void_type) {
+        } else if (!profile.return_type) {
+            return std::nullopt;
+        } else if (profile.return_type->builtin
+            == support::SystemVerilogBuiltinType::void_type) {
             result = "void";
         } else {
             const auto type = dpi_c_result(
-                dpi_c_type(declaration.return_type_tokens, context));
+                dpi_c_type(*profile.return_type, context));
             if (!type) {
                 return std::nullopt;
             }
             result = *type;
         }
-        for (const auto& formal : declaration.formals) {
+        for (std::size_t index = 0U; index < declaration.formals.size();
+             ++index) {
+            const auto& formal = declaration.formals[index];
             // `[]` dimensions and an open packed range make an open array
             // (H.12); sized dimensions pass the elements by pointer.
             const auto dimensions = dpi_unpacked_dimensions(
                 formal.dimension_tokens, context);
-            const auto type = dpi_c_type(formal.type_tokens, context);
+            const auto type = dpi_formal_c_type(
+                profile.formals[index].type, formal.type_tokens, context);
             if (!dimensions || !type) {
                 return std::nullopt;
             }
@@ -1612,8 +1535,7 @@ std::string systemverilog_dpi_header(const semantic::sv::Hir& hir)
         const bool import
             = declaration.direction == semantic::sv::DpiDirection::import;
         const auto signature = dpi_c_signature(declaration,
-            dpi_hir_type_context_indexed(
-                hir, declaration.owner_scope, hir_index));
+            dpi_hir_type_context_indexed(hir, hir_index));
         const auto prototype = signature
             ? std::optional { dpi_c_declarator(
                   *signature, declaration.linkage_name) }

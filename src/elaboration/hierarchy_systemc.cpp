@@ -482,6 +482,7 @@ HierarchyBuilder::construct_systemc_instance(const std::string& path,
             info.name = full_name;
             info.width = static_cast<std::size_t>(*width);
             info.type_name = type.spelling;
+            info.vhdl_std_logic_resolved = type.vhdl_std_logic_resolved;
             info.source_domain = type.domain;
             info.systemverilog_scalar = type.systemverilog_scalar;
             info.systemverilog_net_type = type.systemverilog_net_type;

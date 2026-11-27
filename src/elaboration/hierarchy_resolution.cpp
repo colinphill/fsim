@@ -5,7 +5,9 @@
 #include "fsim/runtime/logic.hpp"
 #include "fsim/semantic/compiled_design_resolver.hpp"
 #include "fsim/support/phase_profile.hpp"
+#include "fsim/support/trace.hpp"
 #include "fsim/support/systemverilog_builtin_type.hpp"
+#include "fsim/support/vhdl_identifier.hpp"
 #include "../runtime/simir_process_program.hpp"
 #include "elaboration_targets.hpp"
 #include "elaborator_internal.hpp"
@@ -2170,12 +2172,11 @@ void HierarchyBuilder::finish()
             const SystemCNamedObjectInfo& right) {
             return left.native_handle < right.native_handle;
         });
-    for (const auto& [path, binding] : bindings_) {
-        (void)binding;
-        if (!used_bindings_.contains(path)) {
+    for (const auto* binding : binding_order_) {
+        if (!used_bindings_.contains(binding)) {
             report(
                 "FSIM-ELAB-BIND-011",
-                "binding instance path '" + path
+                "binding instance path '" + binding->instance
                     + "' was not found in the elaborated hierarchy",
                 { });
         }
@@ -2212,21 +2213,6 @@ void HierarchyBuilder::finish()
                     && retained.message == diagnostic.message
                     && retained.span == diagnostic.span;
             });
-        if (semantic::detail::verify_lookup_shadow()) {
-            // BD2 E2 shadow (verify only): the 2ca63ec8 walk over every
-            // retained diagnostic.
-            const auto old_duplicate = std::ranges::any_of(
-                unique_diagnostics, [&](const Diagnostic& retained) {
-                    return retained.code == diagnostic.code
-                        && retained.message == diagnostic.message
-                        && retained.span == diagnostic.span;
-                });
-            if (old_duplicate != duplicate) {
-                semantic::detail::lookup_shadow_mismatch(
-                    "hierarchy_resolution.cpp:HierarchyBuilder::finish: "
-                    "duplicate diagnostic");
-            }
-        }
         if (!duplicate) {
             bucket.push_back(unique_diagnostics.size());
             unique_diagnostics.push_back(std::move(diagnostic));
@@ -2257,8 +2243,10 @@ ResolutionKind HierarchyBuilder::native_resolution(
     // name that spells the same word is not a net type.
     using NetKind = support::SystemVerilogNetKind;
     const auto net_type = signal.systemverilog_net_kind;
-    if (signal.type_name == "std_logic"
-        || signal.type_name == "std_logic_vector") {
+    // A VHDL signal of IEEE.STD_LOGIC_1164 STD_LOGIC or STD_LOGIC_VECTOR
+    // (or a subtype of one) resolves by RESOLVED (IEEE 1076-2019 16.7), as
+    // its creation recorded from the type's native identity.
+    if (signal.vhdl_std_logic_resolved) {
         return ResolutionKind::std_logic;
     }
     // A record whose elements are all resolved STD_LOGIC values resolves
@@ -2266,9 +2254,8 @@ ResolutionKind HierarchyBuilder::native_resolution(
     if (!signal.packed_members.empty()
         && std::ranges::all_of(signal.packed_members,
             [](const PackedMemberMetadata& member) {
-                const auto type = lowercase_vhdl_simple_name(member.spelling);
                 return member.domain == frontend::ValueDomain::Logic9
-                    && (type == "std_logic" || type == "std_logic_vector");
+                    && member.vhdl_std_logic_resolved;
             })) {
         return ResolutionKind::std_logic;
     }
@@ -2322,13 +2309,15 @@ HierarchyBuilder::explicit_resolution(
     if (found->second.record_resolution) {
         return ResolutionKind::user_function;
     }
+    if (const auto native = found->second.native) {
+        switch (*native) {
+        case project::BindingResolver::std_logic:
+            return ResolutionKind::std_logic;
+        case project::BindingResolver::sv_wire:
+            return ResolutionKind::sv_wire;
+        }
+    }
     const auto& designator = found->second.designator;
-    if (designator == "std_logic") {
-        return ResolutionKind::std_logic;
-    }
-    if (designator == "sv_wire") {
-        return ResolutionKind::sv_wire;
-    }
     if (const auto user = vhdl_resolution_kinds_.find(designator);
         user != vhdl_resolution_kinds_.end()) {
         return user->second;
@@ -2350,22 +2339,6 @@ void HierarchyBuilder::register_systemverilog_resolution_functions(
     const auto first_registration
         = systemverilog_resolution_unit_registrations_.insert(unit.id.value())
               .second;
-    if (semantic::detail::verify_lookup_shadow()) {
-        // BD2 E2 shadow (verify only): the 2ca63ec8 find over the vector of
-        // registered units, kept beside the set only under the flag.
-        const auto old_registered = std::ranges::find(
-            systemverilog_resolution_unit_registrations_verify_, unit.id)
-            != systemverilog_resolution_unit_registrations_verify_.end();
-        if (old_registered == first_registration) {
-            semantic::detail::lookup_shadow_mismatch(
-                "hierarchy_resolution.cpp:register_systemverilog_resolution_"
-                "functions: unit already registered");
-        }
-        if (first_registration) {
-            systemverilog_resolution_unit_registrations_verify_.push_back(
-                unit.id);
-        }
-    }
     if (!first_registration) {
         return;
     }
@@ -2472,25 +2445,6 @@ HierarchyBuilder::systemverilog_nettype_function(
                         !holders.empty()) {
                         owner = &compiled_->systemverilog_hir
                                      .classes()[holders.front()];
-                    }
-                    if (semantic::detail::verify_lookup_shadow()) {
-                        // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
-                        const semantic::sv::ClassDeclaration* old_owner
-                            = nullptr;
-                        for (const auto& candidate :
-                            compiled_->systemverilog_hir.classes()) {
-                            if (candidate.canonical_identity
-                                == next->base->declaration_identity) {
-                                old_owner = &candidate;
-                                break;
-                            }
-                        }
-                        if (old_owner != owner) {
-                            semantic::detail::lookup_shadow_mismatch(
-                                "hierarchy_resolution.cpp:"
-                                "systemverilog_nettype_function: base class "
-                                "by identity");
-                        }
                     }
                 }
             }
@@ -3448,22 +3402,128 @@ void HierarchyBuilder::validate_process_drivers()
             })) {
             continue;
         }
+        // A VHDL signal with several sources that is not resolved (IEEE
+        // 1076-2008 6.4.2.3); a SystemVerilog variable with a continuous
+        // assignment and another driver (IEEE 1800-2017 6.5).
         report(
             "FSIM-ELAB-DRV-001",
-            "unresolved variable '" + info.name
-                + "' has multiple process drivers",
+            std::ranges::any_of(process_drivers,
+                [](const auto& driver) { return driver.vhdl; })
+                ? "unresolved signal '" + info.name
+                    + "' has multiple sources (IEEE 1076-2008 6.4.2.3)"
+                : "unresolved variable '" + info.name
+                    + "' has multiple process drivers",
             { });
     }
 }
 
-const Binding* HierarchyBuilder::binding_for(const std::string& path)
+HierarchyBuilder::BindingLookup HierarchyBuilder::binding_for(
+    const std::string& path, const BindingPartLanguage language)
 {
-    const auto found = bindings_.find(path);
-    if (found == bindings_.end()) {
-        return nullptr;
+    if (bindings_.empty()) {
+        return { };
     }
-    used_bindings_.insert(path);
-    return found->second;
+    const auto key = support::binding_path_key(path);
+    if (!binding_key_prefixes_.contains(key)) {
+        return { };
+    }
+    if (!binding_path_parts_.contains(path)) {
+        // The parts after the nearest recorded instance path above are
+        // declared in the unit holding this instance statement (its block,
+        // generate and instance labels); with none above, the top unit's
+        // name is that unit's too. Every instance path above whose folded
+        // key is a binding key prefix was recorded before (an instance is
+        // bound before its unit's instances are).
+        const auto parts = support::split_binding_path(path);
+        BindingPathParts recorded { 0U, language };
+        for (auto index = parts.size(); index-- > 1U;) {
+            const auto start = static_cast<std::size_t>(
+                parts[index].data() - path.data());
+            if (binding_path_parts_.contains(path.substr(0U, start - 1U))) {
+                recorded.start = start;
+                break;
+            }
+        }
+        binding_path_parts_.emplace(path, recorded);
+    }
+    const auto found = bindings_.find(key);
+    if (found == bindings_.end()) {
+        return { };
+    }
+    // The candidates are the case variants of this path only (one folded
+    // key), so filtering them is no scan of the bindings.
+    std::vector<const Binding*> naming;
+    for (const auto* const binding : found->second) {
+        if (binding_names_path(*binding, path)) {
+            naming.push_back(binding);
+        }
+    }
+    if (naming.empty()) {
+        return { };
+    }
+    for (const auto* const binding : naming) {
+        used_bindings_.insert(binding);
+    }
+    if (support::trace_enabled(support::TraceChannel::elab_binding)) {
+        std::string names;
+        for (const auto* const binding : naming) {
+            names += (names.empty() ? "'" : ", '") + binding->instance + "'";
+        }
+        support::trace(support::TraceChannel::elab_binding,
+            "instance path '" + path + "' is named by "
+                + std::to_string(naming.size()) + " project binding"
+                + (naming.size() == 1U ? " " : "s ") + names
+                + (naming.size() == 1U ? std::string { }
+                                       : std::string { " (duplicate: none applies)" }));
+    }
+    if (naming.size() == 1U) {
+        return { naming.front(), false };
+    }
+    if (duplicate_bound_paths_.insert(path).second) {
+        std::string spellings;
+        for (std::size_t index { }; index < naming.size(); ++index) {
+            spellings += index == 0U ? ""
+                : index + 1U == naming.size() ? " and "
+                                              : ", ";
+            spellings += "'" + naming[index]->instance + "'";
+        }
+        report(
+            "FSIM-ELAB-BIND-010",
+            "duplicate binding for instance '" + path + "': the bindings "
+                + spellings + (naming.size() == 2U ? " both" : " all")
+                + " name it",
+            { });
+    }
+    return { nullptr, true };
+}
+
+bool HierarchyBuilder::binding_names_path(
+    const Binding& binding, const std::string& path) const
+{
+    const auto written = support::split_binding_path(binding.instance);
+    const auto elaborated = support::split_binding_path(path);
+    if (written.size() != elaborated.size()) {
+        return false;
+    }
+    for (std::size_t index { }; index < written.size(); ++index) {
+        if (written[index] == elaborated[index]) {
+            continue;
+        }
+        // The language of the unit declaring this part: the recorded
+        // instance path whose own parts begin at or before it.
+        const auto offset = static_cast<std::size_t>(
+            elaborated[index].data() - path.data());
+        auto holder = binding_path_parts_.find(path);
+        while (holder != binding_path_parts_.end() && offset < holder->second.start) {
+            holder = binding_path_parts_.find(path.substr(0U, holder->second.start - 1U));
+        }
+        if (holder == binding_path_parts_.end()
+            || !support::binding_path_part_names(written[index], elaborated[index],
+                holder->second.language == BindingPartLanguage::vhdl)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 std::optional<UnitResolutionCandidate>
@@ -3479,9 +3539,22 @@ HierarchyBuilder::compiled_instance_target(
     if (compiled_ == nullptr) {
         return std::nullopt;
     }
+    // elab-binding: the unit the instance binds to, and why.
+    const auto trace_target = [&](const std::string& outcome) {
+        if (!support::trace_enabled(support::TraceChannel::elab_binding)) {
+            return;
+        }
+        support::trace(support::TraceChannel::elab_binding,
+            support::TraceLocation { source.source_name.str(),
+                source.begin.line, source.begin.column },
+            "instance '" + path + "' naming unit '" + std::string { name }
+                + "': " + outcome);
+    };
     if (binding != nullptr && binding->target) {
         const auto target = parse_target(*binding->target);
         if (!target) {
+            trace_target("the project binding target '" + *binding->target
+                + "' is malformed (FSIM-ELAB-BIND-013)");
             report(
                 "FSIM-ELAB-BIND-013",
                 "malformed binding target '" + *binding->target + "'",
@@ -3489,10 +3562,14 @@ HierarchyBuilder::compiled_instance_target(
             return std::nullopt;
         }
         if (target->language == "systemc") {
+            trace_target("bound to SystemC target '" + *binding->target
+                + "' by the project binding '" + binding->instance + "'");
             return UnitResolutionCandidate {
                 binding->target, *binding->target, std::nullopt, nullptr };
         }
         if (target->language == "vhdl" && !target->architecture) {
+            trace_target("the project binding target '" + *binding->target
+                + "' names no architecture (FSIM-ELAB-BIND-016)");
             report(
                 "FSIM-ELAB-BIND-016",
                 "an explicit VHDL binding target must name an "
@@ -3502,6 +3579,8 @@ HierarchyBuilder::compiled_instance_target(
         }
         auto selected = choose_bound_unit(*compiled_, *target);
         if (!selected) {
+            trace_target("the project binding target '" + *binding->target
+                + "' was not found (FSIM-ELAB-BIND-015)");
             report(
                 "FSIM-ELAB-BIND-015",
                 "binding target '" + *binding->target
@@ -3511,6 +3590,8 @@ HierarchyBuilder::compiled_instance_target(
         }
         UnitResolutionCandidate result;
         result.identity = unit_identity(*selected);
+        trace_target("bound to '" + result.identity + "' by the project binding '"
+            + binding->instance + "' -> '" + *binding->target + "'");
         result.compiled_unit = std::move(selected);
         return result;
     }
@@ -3533,6 +3614,8 @@ HierarchyBuilder::compiled_instance_target(
         && (linked_systemverilog_unit || linked_vhdl_unit)) {
         UnitResolutionCandidate result;
         result.identity = unit_identity(*linked_target);
+        trace_target("bound to '" + result.identity
+            + "', the target analysis linked (authoritative)");
         result.compiled_unit = std::move(linked_target);
         return result;
     }
@@ -3593,6 +3676,8 @@ HierarchyBuilder::compiled_instance_target(
             }
             unavailable += entry;
         }
+        trace_target("the search scope [" + formatted_scope
+            + "] names unavailable libraries [" + unavailable + "] (FSIM-ELAB-BIND-059)");
         report(
             "FSIM-ELAB-BIND-059",
             "instance '" + path
@@ -3604,6 +3689,8 @@ HierarchyBuilder::compiled_instance_target(
         return std::nullopt;
     }
     if (candidates.empty()) {
+        trace_target("no candidate in search scope [" + formatted_scope
+            + "] (FSIM-ELAB-BIND-012)");
         report(
             "FSIM-ELAB-BIND-012",
             "instance '" + path + "' names unit '"
@@ -3615,6 +3702,9 @@ HierarchyBuilder::compiled_instance_target(
         return std::nullopt;
     }
     if (candidates.size() != 1U) {
+        trace_target(std::to_string(candidates.size()) + " candidates in search scope ["
+            + formatted_scope + "]: " + format_resolution_candidates(candidates)
+            + " (FSIM-ELAB-BIND-017)");
         report(
             "FSIM-ELAB-BIND-017",
             "instance '" + path + "' names ambiguous unit '"
@@ -3624,6 +3714,10 @@ HierarchyBuilder::compiled_instance_target(
             source);
         return std::nullopt;
     }
+    trace_target("bound to '" + candidates.front().identity
+        + "', the one candidate in search scope [" + formatted_scope + "]"
+        + (linked_target ? " (analysis linked a target, not authoritatively)"
+                         : std::string { }));
     return candidates.front();
 }
 

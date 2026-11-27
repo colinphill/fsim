@@ -2,11 +2,24 @@
 #pragma once
 
 
+#include <array>
 #include <optional>
 #include <string_view>
 
 // Name helpers shared by the VITAL (IEEE 1076.4) lowerers.
 namespace fsim::elaboration::vital_detail {
+
+// The value of VITAL_Primitives' VitalDefaultResultMap ('U', 'X', '0', '1')
+// or, with `z`, VitalDefaultResultZMap ('U', 'X', '0', '1', 'Z') (IEEE
+// 1076.4-2000 13.3), leftmost element first: STD_ULOGIC values, not a name.
+inline constexpr std::array<char, 5U> vital_default_result_map_values {
+    'U', 'X', '0', '1', 'Z'
+};
+[[nodiscard]] constexpr std::string_view vital_default_result_map(
+    const bool z) noexcept
+{
+    return { vital_default_result_map_values.data(), z ? 5U : 4U };
+}
 
 // The last '.'-separated part of a VITAL subprogram or type name.
 [[nodiscard]] constexpr std::string_view vital_simple_name(

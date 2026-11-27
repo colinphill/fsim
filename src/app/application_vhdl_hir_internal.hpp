@@ -8,6 +8,7 @@
 #include "fsim/frontend/token.hpp"
 #include "fsim/semantic/model.hpp"
 #include "fsim/semantic/vhdl_hir.hpp"
+#include "fsim/semantic/lookup_verify.hpp"
 #include <functional>
 #include <map>
 #include <string_view>
@@ -23,6 +24,26 @@
 
 namespace fsim::app::application_detail {
 namespace vh = semantic::vhdl;
+
+/// The operator identity of an HIR expression (gate BD2 E7.0): the
+/// operator the parser assigned to the front-end node (frontend
+/// Expression::vhdl_operator), copied as range_direction is. Both HIR
+/// builders store it through this one function, `output.kind` and
+/// `output.text` set. Under FSIM_VERIFY_LOOKUP_INDEXES=1 it checks the one
+/// invariant of the identity: the stored operator is the one the text
+/// spells (vh::operator_symbol_agrees_with_text), so a node made without
+/// the parser's operator (a missed synthesizer) aborts here.
+inline void store_operator_symbol(
+    vh::Expression& output, const frontend::Expression& input)
+{
+    output.operator_symbol = input.vhdl_operator;
+    if (semantic::lookup_verify_enabled()
+        && !vh::operator_symbol_agrees_with_text(output)) {
+        semantic::lookup_mismatch(
+            "VHDL HIR builder: Expression::operator_symbol (the parser's "
+            "operator) and the operator its text spells");
+    }
+}
 
 [[nodiscard]] vh::UnitKind vhdl_unit_kind(frontend::UnitKind kind) noexcept;
 [[nodiscard]] vh::Direction vhdl_direction(
@@ -489,7 +510,8 @@ private:
         std::span<const frontend::GenericSubprogramInstantiation>
             function_instances = { },
         std::span<const frontend::GenericSubprogramInstantiation>
-            procedure_instances = { });
+            procedure_instances = { },
+        std::span<const frontend::DesignUnit> local_packages = { });
 
     void add_generate_body(
         const frontend::GenerateBody& input,
@@ -538,7 +560,6 @@ private:
         const frontend::ParsedDesign& parsed);
 
     void rebuild_overload_sets();
-    void mark_foreign_subprograms();
 
     semantic::Model& model_;
 

@@ -11,12 +11,23 @@
 
 void run_compiled_design_tests();
 int run_verify_lookup_guard();
+int run_verify_lookup_section_guard(std::string_view section);
+int run_verify_lookup_linker_index_guard();
 
 int main(int argc, char** argv) {
     using namespace fsim::semantic;
 
     if (argc > 1 && std::string_view { argv[1] } == "--verify-lookup-guard") {
         return run_verify_lookup_guard();
+    }
+    if (argc > 1
+        && std::string_view { argv[1] } == "--verify-lookup-linker-index-guard") {
+        return run_verify_lookup_linker_index_guard();
+    }
+
+    if (argc > 2
+        && std::string_view { argv[1] } == "--verify-lookup-section-guard") {
+        return run_verify_lookup_section_guard(argv[2]);
     }
 
     Model model;

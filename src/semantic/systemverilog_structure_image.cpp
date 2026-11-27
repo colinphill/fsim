@@ -41,28 +41,7 @@ namespace {
         }
         // The only type of this name (none when 0 or 2+), indexed by the
         // Hir (gate BD2 E1: no scan).
-        const auto* const unique = hir.unique_type_named(spelling);
-        if (semantic::detail::verify_lookup_shadow()) {
-            // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
-            const TypeDefinition* found = nullptr;
-            bool ambiguous = false;
-            for (const auto& candidate : hir.types()) {
-                if (candidate.name != spelling) {
-                    continue;
-                }
-                if (found != nullptr) {
-                    ambiguous = true;
-                    break;
-                }
-                found = &candidate;
-            }
-            if ((ambiguous ? nullptr : found) != unique) {
-                semantic::detail::lookup_shadow_mismatch(
-                    "systemverilog_structure_image.cpp:named_definition: "
-                    "unique type by name");
-            }
-        }
-        return unique;
+        return hir.unique_type_named(spelling);
     }
 
     // The bits of a packed value of `type` outside any structure.
@@ -147,22 +126,6 @@ std::vector<std::uint64_t> systemverilog_enumeration_values(
         if (literal.value) {
             const auto* expression
                 = hir.find_expression(*literal.value);
-            if (semantic::detail::verify_lookup_shadow()) {
-                // BD2 E2 shadow (verify only): the 2ca63ec8 lookup (dense
-                // position, else a search by id).
-                const Expression* old_expression = nullptr;
-                for (const auto& candidate : hir.expressions()) {
-                    if (candidate.id == *literal.value) {
-                        old_expression = &candidate;
-                        break;
-                    }
-                }
-                if (old_expression != expression) {
-                    semantic::detail::lookup_shadow_mismatch(
-                        "systemverilog_structure_image.cpp:"
-                        "systemverilog_enumeration_values: expression by id");
-                }
-            }
             value = std::nullopt;
             if (expression != nullptr
                 && expression->kind == ExpressionKind::logic_literal) {

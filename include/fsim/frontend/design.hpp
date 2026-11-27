@@ -468,6 +468,10 @@ struct ProcedureDeclaration {
     std::vector<TypeAliasDeclaration> type_aliases;
     std::vector<SignalAliasDeclaration> signal_aliases;
     std::vector<PackageInstantiation> package_instances;
+    // VHDL-2008 package declarations and package bodies of this declarative
+    // part (IEEE 1076-2008 4.7, 4.8, 11.3; 4.3 for a subprogram body): each
+    // a declaration of the region with its own nested declarative region.
+    std::vector<DesignUnit> vhdl_local_packages;
     std::vector<FunctionDeclaration> functions;
     std::vector<ProcedureDeclaration> procedures;
     std::vector<VariableDeclaration> variables;
@@ -513,6 +517,10 @@ struct VhdlProtectedInfo {
     std::vector<ParameterDeclaration> constants;
     std::vector<TypeAliasDeclaration> type_aliases;
     std::vector<SignalAliasDeclaration> object_aliases;
+    // Attribute declarations and specifications and group template and
+    // group declarations of a protected body (IEEE 1076-2008 5.6.3).
+    std::vector<VhdlAttributeDeclaration> vhdl_attributes;
+    std::vector<VhdlGroupDeclaration> vhdl_groups;
     // Source-ordered packed offsets for private variables after resolution.
     // Each member remains independently stored at runtime; this layout is the
     // stable debugger/provenance view and validates the bounded representation.
@@ -1353,6 +1361,14 @@ struct VerilogUdpDeclaration {
 /// resource guard rather than an IEEE 1364 terminal- or row-count limit.
 inline constexpr std::size_t maximum_udp_table_storage_bytes = 256U * 1024U * 1024U;
 
+/// The width `extent0 * extent1 * ... * element` of packed dimensions
+/// (outermost first) whose bounds are not all literals, folded at
+/// elaboration (IEEE 1800-2023 7.4.1, 20.6.2). `element` is the width of one
+/// innermost element; without it an element is one bit.
+[[nodiscard]] Expression packed_width_expression(
+    const std::vector<PackedRangeExpression>& dimensions,
+    const SourceSpan& span, std::optional<Expression> element = std::nullopt);
+
 /// The flattened range `[extent0 * extent1 * ... * element - 1 : 0]` of
 /// packed dimensions (outermost first) whose bounds are not all literals,
 /// folded at elaboration (IEEE 1800-2023 7.4.1). `element` is the width of
@@ -1566,6 +1582,10 @@ struct SystemVerilogDpiDeclaration {
         SystemVerilogDpiOwnerKind::CompilationUnit
     };
     std::string owner_identity;
+    // Package imports in effect where a compilation-unit ($unit)
+    // declaration appears (IEEE 1800-2023 26.3); its formal and result
+    // types name what they import. Empty for other owners.
+    std::vector<SystemVerilogImport> compilation_unit_imports;
     std::string link_name;
     std::optional<Token> link_name_token;
     SystemVerilogDpiQualifier qualifier { SystemVerilogDpiQualifier::None };

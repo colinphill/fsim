@@ -4,6 +4,7 @@
 #include "fsim/elaboration/elaborator.hpp"
 #include "fsim/semantic/compiled_design.hpp"
 #include "fsim/support/index_distance.hpp"
+#include "fsim/support/trace.hpp"
 #include "fsim/support/vhdl_identifier.hpp"
 #include "fsim/support/vhdl_time.hpp"
 
@@ -38,13 +39,12 @@ using CoverageFsmDrafts
 void merge_coverage_fsm_machine(
     std::vector<CoverageFsmMachine>& machines, CoverageFsmMachine machine);
 
-// Whether FSIM_HIR_LOWER_TRACE_FAILURES asks for rejected-lowering traces.
-// Read once: rejection paths are taken routinely during elaboration.
+// Whether the hir-lower-failures trace channel (FSIM_TRACE=hir-lower-failures)
+// asks for rejected-lowering traces. Rejection paths are taken routinely
+// during elaboration; the test is one relaxed load.
 [[nodiscard]] inline bool trace_lowering_failures() noexcept
 {
-    static const bool enabled
-        = std::getenv("FSIM_HIR_LOWER_TRACE_FAILURES") != nullptr;
-    return enabled;
+    return support::trace_enabled(support::TraceChannel::hir_lower_failures);
 }
 
 // A resolved subelement of a composite VHDL signal whose own subtype is
@@ -150,6 +150,15 @@ vhdl_character_control_literal_code(const std::string_view name)
 {
     return StorageKey { StorageKey::Kind::callable_static,
         { declaration.value() }, std::move(path) };
+}
+
+// The binding key of a VHDL object of a region: its declaration (see
+// StorageKey::Kind::vhdl_object).
+[[nodiscard]] inline StorageKey vhdl_object_key(
+    const semantic::DeclarationId declaration)
+{
+    return StorageKey { StorageKey::Kind::vhdl_object,
+        { declaration.value() }, { } };
 }
 
 // An element of a named-event array declaration, by the element's index

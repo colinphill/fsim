@@ -1360,9 +1360,7 @@ end architecture;
       Language::Vhdl2008);
   require(
       !invalid_local_region.ok()
-          && has_code(invalid_local_region, "FSIM-VHDL-SEM-082")
-          && !has_code(
-              invalid_local_region, "FSIM-VHDL-UNSUPPORTED-054"),
+          && has_code(invalid_local_region, "FSIM-VHDL-SEM-082"),
       "local collisions are targeted; an alias may omit its subtype");
 
   // A variable of a generate declarative part must be shared (IEEE

@@ -20,7 +20,7 @@ module sv_parameter_types;
   assign pair = '{foo: TWENTYONE % 8 + 1, bar: (TWENTYONE / 8) + 1};
 
   initial begin
-    int failures = 0;
+    static int failures = 0;
     logic [15:0] widened;
     if ($bits(P) != 4 || P != 5) failures++;
     if ($bits(Q) != 3 || Q != 5 || Q < 0) failures++;

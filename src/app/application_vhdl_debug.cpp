@@ -97,16 +97,6 @@ namespace {
         const auto found = provenance.by_unit.find(unit.value());
         const auto* const result
             = found == provenance.by_unit.end() ? nullptr : found->second;
-        if (semantic::detail::verify_lookup_shadow()) {
-            // BD2 E2 shadow (verify only): the 2ca63ec8 find.
-            const auto old_found = std::ranges::find(
-                provenance.table, unit, &VhdlUnitProvenance::unit);
-            if ((old_found == provenance.table.end() ? nullptr : &*old_found)
-                != result) {
-                semantic::detail::lookup_shadow_mismatch(
-                    "application_vhdl_debug.cpp:unit_provenance: provenance by unit");
-            }
-        }
         return result;
     }
 
@@ -428,16 +418,6 @@ namespace {
         const auto found = units.by_id.find(id.value());
         const auto* const result
             = found == units.by_id.end() ? nullptr : found->second;
-        if (semantic::detail::verify_lookup_shadow()) {
-            // BD2 E2 shadow (verify only): the 2ca63ec8 find.
-            const auto old_found = std::ranges::find(units.hir->units(), id,
-                &semantic::vhdl::Unit::id);
-            if ((old_found == units.hir->units().end() ? nullptr : &*old_found)
-                != result) {
-                semantic::detail::lookup_shadow_mismatch(
-                    "application_vhdl_debug.cpp:unit_for: unit by id");
-            }
-        }
         return result;
     }
 
@@ -497,37 +477,6 @@ namespace {
     {
         const auto* const result
             = vhdl_process_for_indexed(hir, names, process);
-        if (semantic::detail::verify_lookup_shadow()) {
-            // BD2 E2 shadow (verify only): the 2ca63ec8 scans.
-            const auto expected_name = leaf_path_name(process.name);
-            const semantic::vhdl::Process* old_result { };
-            bool decided = false;
-            if (process.source_process) {
-                const auto identified = std::ranges::find(hir.processes(),
-                    *process.source_process, &semantic::vhdl::Process::id);
-                if (identified != hir.processes().end()
-                    && identified->name == expected_name) {
-                    old_result = &*identified;
-                    decided = true;
-                }
-            }
-            if (!decided) {
-                for (const auto& candidate : hir.processes()) {
-                    if (candidate.name != expected_name) {
-                        continue;
-                    }
-                    if (old_result) {
-                        old_result = nullptr;
-                        break;
-                    }
-                    old_result = &candidate;
-                }
-            }
-            if (old_result != result) {
-                semantic::detail::lookup_shadow_mismatch(
-                    "application_vhdl_debug.cpp:vhdl_process_for: process by id or unique name");
-            }
-        }
         return result;
     }
 
@@ -735,23 +684,6 @@ namespace application_detail {
                 const auto entity = entities.find(
                     std::pair<std::string_view, std::string_view> {
                         unit->library, unit->primary_name });
-                if (semantic::detail::verify_lookup_shadow()) {
-                    // BD2 E2 shadow (verify only): the 2ca63ec8 find_if.
-                    const auto old_entity = std::ranges::find_if(
-                        project.vhdl_hir.units(), [&](const auto& candidate) {
-                            return candidate.kind
-                                    == semantic::vhdl::UnitKind::entity
-                                && candidate.library == unit->library
-                                && candidate.name == unit->primary_name;
-                        });
-                    if ((old_entity == project.vhdl_hir.units().end()
-                            ? nullptr : &*old_entity)
-                        != (entity == entities.end() ? nullptr
-                                                     : entity->second)) {
-                        semantic::detail::lookup_shadow_mismatch(
-                            "application_vhdl_debug.cpp:publish: entity of architecture");
-                    }
-                }
                 if (entity != entities.end()) {
                     publish_declarations(*entity->second);
                 }
@@ -939,16 +871,6 @@ VhdlDebugSnapshot Simulation::vhdl_debug_snapshot(
         const auto found = driver_counts.find(object.value());
         const auto result = static_cast<std::uint32_t>(
             found == driver_counts.end() ? 0U : found->second);
-        if (semantic::detail::verify_lookup_shadow()) {
-            // BD2 E2 shadow (verify only): the 2ca63ec8 count.
-            const auto old_count = static_cast<std::uint32_t>(
-                std::ranges::count(design_ir().drivers(), object,
-                    &semantic::design::Driver::object));
-            if (old_count != result) {
-                semantic::detail::lookup_shadow_mismatch(
-                    "application_vhdl_debug.cpp:vhdl_debug_snapshot: driver count by object");
-            }
-        }
         return result;
     };
     for (const auto& specialization : design_ir().specializations()) {
@@ -1031,25 +953,6 @@ VhdlDebugSnapshot Simulation::vhdl_debug_snapshot(
                 item.vhpi_handle = handle.value.handle;
             }
             const auto object_found = objects_by_path.find(item.path);
-            if (semantic::detail::verify_lookup_shadow()) {
-                // BD2 E2 shadow (verify only): the 2ca63ec8 find_if.
-                const auto old_object = std::ranges::find_if(
-                    design_ir().objects(), [&](const auto& candidate) {
-                        if (candidate.specialization != specialization.id) {
-                            return false;
-                        }
-                        return occurrence_path(
-                                   instance_path, design.path(candidate.path))
-                            == item.path;
-                    });
-                if ((old_object == design_ir().objects().end()
-                        ? nullptr : &*old_object)
-                    != (object_found == objects_by_path.end()
-                            ? nullptr : object_found->second)) {
-                    semantic::detail::lookup_shadow_mismatch(
-                        "application_vhdl_debug.cpp:vhdl_debug_snapshot: object by occurrence path");
-                }
-            }
             if (object_found != objects_by_path.end()) {
                 const auto* const object = object_found->second;
                 item.driver_count = driver_count_of(object->id);

@@ -245,14 +245,6 @@ SdfMixedVerilogApplication::SdfMixedVerilogApplication(
         && destination.source_domain == conversion.actual_domain;
 }
 
-[[nodiscard]] const elaboration::SignalInfo* find_signal(
-    const elaboration::ElaboratedDesign& elaborated, const SignalId signal)
-{
-    const auto found = std::ranges::find(
-        elaborated.signals(), signal, &elaboration::SignalInfo::id);
-    return found == elaborated.signals().end() ? nullptr : &*found;
-}
-
 const std::shared_ptr<const SdfInterconnectTimingApplication>&
 SdfMixedVerilogApplication::timing() const noexcept
 {
@@ -332,10 +324,10 @@ SdfMixedVerilogResult apply_sdf_mixed_verilog(
         const elaboration::SignalInfo* destination_info = nullptr;
         if (!direction_and_signals(
                 *conversion, boundary.source_signal, boundary.destination_signal)
-            || (source_info = find_signal(elaborated, boundary.source_signal))
+            || (source_info = elaborated.find_signal_info(boundary.source_signal))
                 == nullptr
             || (destination_info
-                   = find_signal(elaborated, boundary.destination_signal))
+                   = elaborated.find_signal_info(boundary.destination_signal))
                 == nullptr
             || !profiles_match(*conversion, *source_info, *destination_info)
             || !endpoint_languages(applied, boundary.source_signal,

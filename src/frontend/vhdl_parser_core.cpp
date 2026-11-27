@@ -164,18 +164,6 @@ ParseResult VhdlParser::run()
                 return name == "ieee.numeric_bit" || name.starts_with("ieee.numeric_bit.");
             });
         });
-        // The use clauses of the context clause are visible to the unit's
-        // attribute specifications (IEEE 1076-2019 7.2, 12.4); those of its
-        // own declarative regions are added as they are read.
-        region_use_names_.clear();
-        context_use_names_.clear();
-        secondary_primary_key_.reset();
-        for (const auto& item : pending_context) {
-            if (item.kind == VhdlContextItemKind::UseClause) {
-                context_use_names_.insert(context_use_names_.end(),
-                    item.selected_names.begin(), item.selected_names.end());
-            }
-        }
         if (at(TokenKind::PslDirective)) {
             const auto marker = advance();
             skip_vhdl_psl_markers();
@@ -215,7 +203,6 @@ ParseResult VhdlParser::run()
             }
         } else if (match_keyword("entity", true)) {
             auto unit = parse_entity(previous());
-            record_primary_use_names("entity:" + unit.name);
             attach_context(unit);
             design.units.push_back(std::move(unit));
         } else if (match_keyword("architecture", true)) {
@@ -236,12 +223,10 @@ ParseResult VhdlParser::run()
                 // A design-unit package instantiation (IEEE 1076-2019 4.9,
                 // 13.1): an instance unit, no declarations of its own.
                 auto unit = parse_vhdl_library_package_instance(start);
-                record_primary_use_names("package:" + unit.name);
                 attach_context(unit);
                 design.units.push_back(std::move(unit));
             } else {
                 auto unit = parse_package(start);
-                record_primary_use_names("package:" + unit.name);
                 attach_context(unit);
                 design.units.push_back(std::move(unit));
             }
@@ -308,14 +293,6 @@ ParseResult VhdlParser::run()
     }
     design.vhdl_profile_compatible = vhdl_profile_compatible_;
     return ParseResult { std::move(design), std::move(diagnostics_) };
-}
-
-void VhdlParser::record_primary_use_names(const std::string& key)
-{
-    auto& names = primary_use_names_[key];
-    names = context_use_names_;
-    names.insert(
-        names.end(), region_use_names_.begin(), region_use_names_.end());
 }
 
 SourceSpan VhdlParser::span_from(const Token& first, const Token& last)
@@ -446,8 +423,6 @@ std::optional<VhdlContextItem> VhdlParser::parse_context_item()
     // for the rest of the design unit (IEEE 1076-2008 12.4); the unit's
     // context clause resets this flag for the next unit.
     if (item.kind == VhdlContextItemKind::UseClause) {
-        region_use_names_.insert(region_use_names_.end(),
-            item.selected_names.begin(), item.selected_names.end());
         for (const auto& name : item.selected_names) {
             numeric_bit_context_ = numeric_bit_context_
                 || name == "ieee.numeric_bit"
@@ -541,7 +516,6 @@ DesignUnit VhdlParser::parse_local_vhdl_package(const Token& start, const bool b
     // implicit subprogram instances of calls) stays the unit's.
     auto saved_types = vhdl_named_types_;
     auto saved_kinds = vhdl_named_type_kinds_;
-    auto saved_key = secondary_primary_key_;
     auto saved_context = std::move(deferred_context_items_);
     auto saved_functions = std::move(pending_call_function_instances_);
     auto saved_procedures = std::move(pending_call_procedure_instances_);
@@ -551,7 +525,6 @@ DesignUnit VhdlParser::parse_local_vhdl_package(const Token& start, const bool b
     auto nested = parse_package(start, body);
     vhdl_named_types_ = std::move(saved_types);
     vhdl_named_type_kinds_ = std::move(saved_kinds);
-    secondary_primary_key_ = std::move(saved_key);
     pending_call_function_instances_ = std::move(saved_functions);
     pending_call_procedure_instances_ = std::move(saved_procedures);
     // Its use clauses (of its own declarative part and of the subprograms
@@ -581,7 +554,6 @@ DesignUnit VhdlParser::parse_package(const Token& start, const bool body)
         // unit until elaboration merges its bounded subprogram bodies.
         unit.primary_name = unit.name;
         unit.vhdl_extended_primary_name = unit.vhdl_extended_name;
-        secondary_primary_key_ = "package:" + unit.name;
     }
     expect_keyword("is", true, "FSIM-VHDL-PARSE-086");
     while (!at_end() && !keyword("end", 0, true)) {
@@ -624,6 +596,11 @@ DesignUnit VhdlParser::parse_package(const Token& start, const bool body)
         } else if (match_keyword("shared", true)) {
             // Package shared variables (IEEE 1076-2008 4.7, 4.8, 6.4.2.4).
             parse_vhdl_shared_variable(unit, previous());
+        } else if (vhdl_sequential_local_package_depth_ != 0U
+            && match_keyword("variable", true)) {
+            // A package declared in a process statement, subprogram body or
+            // protected type body declares ordinary variables (4.7).
+            parse_vhdl_shared_variable(unit, previous(), false);
         } else if (match_keyword("view", true)) {
             parse_vhdl_mode_view_declaration(
                 unit.type_aliases, previous());
@@ -696,7 +673,8 @@ DesignUnit VhdlParser::parse_package(const Token& start, const bool body)
         expect(TokenKind::Semicolon, "';' after package body",
             "FSIM-VHDL-PARSE-167");
     } else {
-        parse_vhdl_end("package");
+        // 4.7: a simple name at the end repeats the package's.
+        parse_vhdl_end("package", unit.name);
     }
     flush_pending_call_instances(unit);
     for (auto& item : deferred_context_items_) {
@@ -717,7 +695,11 @@ void VhdlParser::parse_package_constant(DesignUnit& unit, const Token& start,
     }
     expect(TokenKind::Colon, "':' after package constant names",
         "FSIM-VHDL-PARSE-087");
+    const auto type_start = position();
     const auto type = parse_vhdl_type(true);
+    // A deferred constant's subtype indication and its full declaration's
+    // conform (IEEE 1076-2019 4.8, 4.10).
+    const auto type_lexemes = vhdl_lexical_elements(tokens_, type_start, position());
     Expression value;
     bool deferred = false;
     if (match(TokenKind::ColonEqual)) {
@@ -779,6 +761,7 @@ void VhdlParser::parse_package_constant(DesignUnit& unit, const Token& start,
             ParameterKind::Value, std::nullopt
         };
         declaration.vhdl_deferred = deferred;
+        declaration.vhdl_subtype_lexemes = type_lexemes;
         unit.parameters.push_back(std::move(declaration));
     }
 }
@@ -858,6 +841,21 @@ DesignUnit VhdlParser::parse_entity(const Token& start)
         } else if (match_keyword("disconnect", true)) {
             parse_vhdl_disconnection_specification(
                 unit.vhdl_disconnections, previous());
+        } else if (keyword("package", 0, true)
+            && (keyword("body", 1, true)
+                || (at(TokenKind::Identifier, 1) && keyword("is", 2, true)
+                    && !keyword("new", 3, true)))) {
+            // A package declaration or body in an entity or architecture
+            // declarative part (IEEE 1076-2008 3.2.3, 3.3.2, 4.7, 4.8): a
+            // declaration of the unit's region with its own nested region.
+            const auto package_start = advance();
+            const bool package_body = match_keyword("body", true);
+            (void)require_vhdl_standard(package_start, VhdlStandard::Vhdl2008,
+                package_body ? "a package body in an entity or architecture"
+                             : "a package declaration in an entity or architecture",
+                "select VHDL-2008 or declare the package as a design unit");
+            unit.vhdl_local_packages.push_back(
+                parse_local_vhdl_package(package_start, package_body));
         } else if (match_keyword("package", true)) {
             const auto package_start = previous();
             parse_local_vhdl_package_instantiation(
@@ -922,7 +920,8 @@ DesignUnit VhdlParser::parse_entity(const Token& start)
         }
     }
 
-    parse_vhdl_end("entity");
+    // 3.2.1: a simple name at the end repeats the entity's.
+    parse_vhdl_end("entity", unit.name);
     flush_pending_call_instances(unit);
     for (auto& item : deferred_context_items_) {
         unit.vhdl_context.push_back(std::move(item));
@@ -1424,18 +1423,13 @@ Type VhdlParser::parse_vhdl_type_mark_and_constraint(const bool allow_integer)
         spelling += vhdl_name(selected.text);
     }
 
-    // `T'BASE` denotes the base type of T (IEEE 1076-2008 16.2.2), here as
-    // the type mark of a subtype indication.
+    // `T'BASE` is allowed only as the prefix of the name of another
+    // attribute (IEEE 1076-2019 16.2.2), never as a type mark (6.3).
     if (at(TokenKind::Apostrophe) && keyword("base", 1, true)) {
-        const auto separator = spelling.find_last_of('.');
-        if (const auto base = vhdl_base_type_mark(
-                separator == std::string::npos
-                    ? spelling
-                    : spelling.substr(separator + 1U))) {
-            advance();
-            advance();
-            spelling = *base;
-        }
+        advance();
+        error(advance(), "FSIM-VHDL-SEM-113",
+            "the predefined attribute 'base is allowed only as the prefix of "
+            "another attribute, not as a type mark (IEEE 1076-2019 16.2.2)");
     }
     // `obj'subtype` denotes the subtype of an object (IEEE 1076-2008
     // 16.2.2); the HIR resolves the object.
@@ -1618,21 +1612,26 @@ Type VhdlParser::parse_vhdl_type_mark_and_constraint(const bool allow_integer)
     } else if (simple_name == "time"
         || (simple_name == "delay_length"
             && vhdl_standard_ >= VhdlStandard::Vhdl1993)) {
-        // DELAY_LENGTH is TIME range 0 fs to TIME'HIGH (IEEE 1076-2008
-        // 16.3).
+        // A 64-bit representation only: the range of STD.STANDARD's TIME
+        // and of DELAY_LENGTH (TIME range 0 fs to TIME'HIGH, IEEE 1076-2008
+        // 16.3) is given by analysis from the STANDARD row the mark denotes
+        // (12.3, 12.4), and a design's own type of that name has its own
+        // range and representation, never one decided by the spelling.
+        // (A packed range would be read as an index constraint, 5.3.2.2.)
         type.domain = ValueDomain::Integer;
         type.is_signed = true;
-        type.packed_range = PackedRange { 63, 0, true };
         type.vhdl_integer_storage_width = 64U;
-        type.integer_range = IntegerRange {
-            simple_name == "time" ? std::numeric_limits<std::int64_t>::min() : 0,
-            std::numeric_limits<std::int64_t>::max(), false };
         type.nominal_type = "time";
         type.builtin_nominal = true;
         type.vhdl_type_declaration = type.nominal_type;
         type.builtin_declaration = true;
     } else if (simple_name == "integer" || simple_name == "natural" || simple_name == "positive") {
+        // An integer representation only: the mark's range is the one of
+        // the declaration analysis resolves it to (12.3, 12.4), the
+        // STANDARD row of INTEGER, NATURAL or POSITIVE (16.3) or a design's
+        // own type of that name, never one decided by the spelling.
         type = vhdl_predefined_integer_type(vhdl_standard_, simple_name);
+        type.integer_range.reset();
     } else if ((simple_name == "index" || simple_name == "natural_index"
                    || simple_name == "positive_index"
                    || simple_name == "dimension")
@@ -1968,7 +1967,6 @@ DesignUnit VhdlParser::parse_architecture(const Token& start)
     unit.primary_name = vhdl_name(entity.text);
     unit.vhdl_extended_primary_name
         = support::is_extended_vhdl_identifier(entity.text);
-    secondary_primary_key_ = "entity:" + unit.primary_name;
     expect_keyword("is", true, "FSIM-VHDL-PARSE-015");
 
     while (!at_end() && !keyword("begin", 0, true)) {
@@ -2009,6 +2007,21 @@ DesignUnit VhdlParser::parse_architecture(const Token& start)
             parse_vhdl_function_item(unit, previous(), true, true);
         } else if (match_keyword("procedure", true)) {
             parse_vhdl_procedure_item(unit, previous(), true);
+        } else if (keyword("package", 0, true)
+            && (keyword("body", 1, true)
+                || (at(TokenKind::Identifier, 1) && keyword("is", 2, true)
+                    && !keyword("new", 3, true)))) {
+            // A package declaration or body in an entity or architecture
+            // declarative part (IEEE 1076-2008 3.2.3, 3.3.2, 4.7, 4.8): a
+            // declaration of the unit's region with its own nested region.
+            const auto package_start = advance();
+            const bool package_body = match_keyword("body", true);
+            (void)require_vhdl_standard(package_start, VhdlStandard::Vhdl2008,
+                package_body ? "a package body in an entity or architecture"
+                             : "a package declaration in an entity or architecture",
+                "select VHDL-2008 or declare the package as a design unit");
+            unit.vhdl_local_packages.push_back(
+                parse_local_vhdl_package(package_start, package_body));
         } else if (match_keyword("package", true)) {
             const auto package_start = previous();
             parse_local_vhdl_package_instantiation(

@@ -8,6 +8,65 @@
 namespace fsim::elaboration {
 namespace {
 
+// The generated nominal name (`library.package.designator`) of the native
+// type declaration `name` of `package`, composed from the native identity
+// of the declaration the design holds (gate BD2 E8); empty when the design
+// holds none.
+std::string native_type_nominal_name(const semantic::SpecializedHirUnit& unit,
+    const semantic::VhdlNativePackage package,
+    const semantic::VhdlNativeName name)
+{
+    for (const auto id :
+        semantic::vhdl_native_declarations(unit.design(), package, name)) {
+        const auto declaration = unit.find_declaration(id);
+        if (!declaration || declaration->vhdl == nullptr) {
+            continue;
+        }
+        if (const auto* const entry
+            = semantic::vhdl_native_of(*declaration->vhdl);
+            entry != nullptr && entry->kind == semantic::VhdlNativeKind::type) {
+            return std::string { entry->library } + "."
+                + std::string { entry->package } + "."
+                + std::string { semantic::vhdl_native_designator(*entry) };
+        }
+    }
+    return { };
+}
+
+// The generated nominal name of STD.ENV's CALL_PATH_ELEMENT, an ordinary
+// declaration of the package (16.5.7): the type of the one formal of the
+// native one-argument TO_STRING, named `library.package.name` from that
+// callee's native identity and the type's declaration; empty when the design
+// holds none.
+std::string environment_call_path_element_nominal_name(
+    const semantic::SpecializedHirUnit& unit)
+{
+    for (const auto id : semantic::vhdl_native_declarations(unit.design(),
+             semantic::VhdlNativePackage::std_env,
+             semantic::VhdlNativeName::to_string)) {
+        const auto callee = unit.find_declaration(id);
+        if (!callee || callee->vhdl == nullptr || !callee->vhdl->callable
+            || callee->vhdl->callable->formals.size() != 1U) {
+            continue;
+        }
+        const auto* const entry = semantic::vhdl_native_of(*callee->vhdl);
+        const auto formal = unit.find_declaration(
+            callee->vhdl->callable->formals.front());
+        const auto type = formal && formal->vhdl != nullptr
+                && formal->vhdl->subtype
+            ? unit.find_type(formal->vhdl->subtype->type_mark.target)
+            : std::nullopt;
+        const auto declared = type && type->vhdl != nullptr
+            ? unit.find_declaration(type->vhdl->declaration)
+            : std::nullopt;
+        if (entry != nullptr && declared && declared->vhdl != nullptr) {
+            return std::string { entry->library } + "."
+                + std::string { entry->package } + "." + declared->vhdl->name;
+        }
+    }
+    return { };
+}
+
 struct SelectedVhdlName {
     std::string_view object;
     std::string_view member;
@@ -622,40 +681,6 @@ const semantic::vhdl::TypeDefinition* find_protected_type(
     const semantic::SpecializedHirUnit& unit,
     const semantic::vhdl::SubtypeIndication& subtype);
 
-// BD2 E2 shadow (verify only): the stored VHDL declaration with `id`, by the
-// 2ca63ec8 search (position `id` first, then a linear search by id) over the
-// declaration table, against the Hir's indexed find_declaration.
-const semantic::vhdl::Declaration* shadow_checked_hir_declaration(
-    const semantic::SpecializedHirUnit& unit,
-    const semantic::DeclarationId id)
-{
-    const auto* const result = unit.design().vhdl_hir.find_declaration(id);
-    if (semantic::detail::verify_lookup_shadow()) {
-        const semantic::vhdl::Declaration* old_result = nullptr;
-        if (id.valid()) {
-            const auto& declarations
-                = unit.design().vhdl_hir.declarations();
-            if (id.value() < declarations.size()
-                && declarations[id.value()].id == id) {
-                old_result = &declarations[id.value()];
-            } else {
-                for (const auto& record : declarations) {
-                    if (record.id == id) {
-                        old_result = &record;
-                        break;
-                    }
-                }
-            }
-        }
-        if (old_result != result) {
-            semantic::detail::lookup_shadow_mismatch(
-                "lowerer_hir_vhdl_special.cpp:shadow_checked_hir_declaration: "
-                "stored declaration by id");
-        }
-    }
-    return result;
-}
-
 // The object `name` denotes in `scope`. `stored` is the analyzed name that
 // denotes that object itself (IEEE 1076-2019 12.3, 12.4): the prefix
 // expression's referenced name, or a whole name that is the object. A
@@ -702,7 +727,7 @@ std::optional<semantic::DeclarationId> find_vhdl_object(
         const auto specialized = unit.find_declaration(*stored->selected);
         const auto* declaration = specialized && specialized->vhdl != nullptr
             ? specialized->vhdl
-            : shadow_checked_hir_declaration(unit, *stored->selected);
+            : unit.design().vhdl_hir.find_declaration(*stored->selected);
         // Name analysis stops at the first object of a selected name
         // (8.3): the stored selection is the object `name` denotes when it
         // is an object whose designator is the last part of `name`.
@@ -738,7 +763,7 @@ std::optional<semantic::DeclarationId> find_vhdl_object(
         if (specialized && specialized->vhdl != nullptr) {
             return specialized->vhdl;
         }
-        return shadow_checked_hir_declaration(unit, id);
+        return unit.design().vhdl_hir.find_declaration(id);
     };
     while (found) {
         const auto* alias = declaration_of(*found);
@@ -779,7 +804,7 @@ const semantic::vhdl::Declaration* find_vhdl_declaration(
     if (specialized && specialized->vhdl != nullptr) {
         return specialized->vhdl;
     }
-    return shadow_checked_hir_declaration(unit, declaration_id);
+    return unit.design().vhdl_hir.find_declaration(declaration_id);
 }
 
 // A subprogram alias of a protected method (`alias inc is pt.increment
@@ -1303,13 +1328,16 @@ Lowerer::hir_vhdl_protected_method_resolutions(
         package_instance = instance->package_instance;
         enclosing_package_instances = instance->enclosing_package_instances;
     }
+    // Every method body of the object's protected type body (5.6.3) is a
+    // candidate: the caller selects the one completing the method the
+    // typing stored (hir_vhdl_stored_candidate, 12.5, 4.10), never one
+    // whose designator matches the call's spelling.
     for (const auto member_id : body->protected_members) {
         const auto* member = find_vhdl_declaration(
             *specialized_hir_unit_, member_id);
         if (member == nullptr || !member->callable
             || member->callable->function != function
-            || !member->callable->defined
-            || !equal_ignoring_ascii_case(member->name, selected->member)) {
+            || !member->callable->defined) {
             continue;
         }
         // An alias's signature selects among the method's overloads by
@@ -1322,7 +1350,7 @@ Lowerer::hir_vhdl_protected_method_resolutions(
             continue;
         }
         result.push_back({ member_id, member_id, package_instance,
-            enclosing_package_instances, { } });
+            enclosing_package_instances });
         // A method of an object the instance's own subprogram names runs
         // with that instance's generics (IEEE 1076-2008 4.9).
         if (!package_instance && active_hir_callable_
@@ -1354,9 +1382,15 @@ bool Lowerer::is_hir_vhdl_protected_expression(
                 != semantic::vhdl::ExpressionKind::index)) {
         return false;
     }
-    return !hir_vhdl_protected_method_resolutions(
-        *expression->vhdl->referenced_name, expression->vhdl->scope, true)
-                .empty();
+    // A call of the method of a protected object whose declaration the
+    // typing stored (12.5).
+    return expression->vhdl->resolved_declaration
+        && hir_vhdl_stored_candidate(
+               hir_vhdl_protected_method_resolutions(
+                   *expression->vhdl->referenced_name,
+                   expression->vhdl->scope, true),
+               *expression->vhdl->resolved_declaration, true)
+               .has_value();
 }
 
 std::optional<ContainerObjectId> Lowerer::hir_vhdl_protected_anchor(
@@ -1801,25 +1835,6 @@ bool Lowerer::hir_vhdl_design_level_declaration(
                 && scope_callable_record->callable
                 && scope_callable_record->nested_scope
                 && *scope_callable_record->nested_scope == scope);
-        if (semantic::detail::verify_lookup_shadow()) {
-            // BD2 E2 shadow (verify only): the 2ca63ec8 any_of loops over
-            // every process and every declaration.
-            const bool old_hosts_code = std::ranges::any_of(
-                scope_design.vhdl_hir.processes(),
-                [&](const auto& process) { return process.scope == scope; })
-                || std::ranges::any_of(
-                    scope_design.vhdl_hir.declarations(),
-                    [&](const semantic::vhdl::Declaration& candidate) {
-                        return candidate.callable && candidate.nested_scope
-                            && *candidate.nested_scope == scope;
-                    });
-            if (old_hosts_code != scope_hosts_code) {
-                semantic::detail::lookup_shadow_mismatch(
-                    "lowerer_hir_vhdl_special.cpp:"
-                    "hir_vhdl_design_level_declaration: scope hosts a process "
-                    "or callable");
-            }
-        }
         if (scope_hosts_code) {
             return false;
         }
@@ -1840,7 +1855,9 @@ std::vector<Lowerer::HirVhdlGlobalFile> Lowerer::bind_hir_vhdl_global_files(
         return bound;
     }
     for (const auto actual : actuals) {
-        const auto declaration_id = hir_referenced_declaration(actual);
+        // The file a name or an object alias of it denotes (IEEE 1076-2008
+        // 6.6.2).
+        const auto declaration_id = hir_vhdl_file_object(actual);
         if (!declaration_id
             || hir_local_registers_.contains(declaration_id->value())) {
             continue;
@@ -2666,7 +2683,8 @@ ContainerType Lowerer::hir_vhdl_environment_directory_container_type() const
     ContainerType type;
     type.element_kind = ContainerElementKind::String;
     type.element_width = 0U;
-    type.element_nominal_type = "std.textio.line";
+    type.element_nominal_type = native_type_nominal_name(*specialized_hir_unit_,
+        semantic::VhdlNativePackage::std_textio, semantic::VhdlNativeName::line);
     type.element_builtin_nominal = true;
     return type;
 }
@@ -2709,7 +2727,9 @@ Lowerer::hir_vhdl_environment_call_path_container_type() const
     string_member.element_width = 0U;
     string_member.fixed = true;
     string_member.dimensions = { { 0, 0 } };
-    string_member.element_nominal_type = "std.textio.line";
+    string_member.element_nominal_type = native_type_nominal_name(
+        *specialized_hir_unit_, semantic::VhdlNativePackage::std_textio,
+        semantic::VhdlNativeName::line);
     string_member.element_builtin_nominal = true;
 
     ContainerType line_member;
@@ -2725,7 +2745,8 @@ Lowerer::hir_vhdl_environment_call_path_container_type() const
     ContainerType type;
     type.element_kind = ContainerElementKind::Aggregate;
     type.element_width = 0U;
-    type.element_nominal_type = "std.env.call_path_element";
+    type.element_nominal_type
+        = environment_call_path_element_nominal_name(*specialized_hir_unit_);
     type.element_builtin_nominal = true;
     type.element_types = {
         string_member,
@@ -3887,17 +3908,10 @@ bool Lowerer::is_hir_vhdl_environment_expression(
             && (native->name == semantic::VhdlNativeName::op_plus
                 || native->name == semantic::VhdlNativeName::op_minus);
     }
-    // Without a stored resolution, an operator the design resolved to
-    // another predefined operator is not one.
-    if (source.kind != semantic::vhdl::ExpressionKind::binary
-        || (source.text != "+" && source.text != "-")
-        || source.operands.size() != 2U || source.resolved_declaration
-        || source.builtin_operator
-            != semantic::vhdl::BuiltinOperatorIdentity::none) {
-        return false;
-    }
-    return hir_vhdl_time_record_expression(source.operands.front())
-        || hir_vhdl_time_record_expression(source.operands.back());
+    // An operator node typing left without the STD.ENV declaration is not
+    // one: it takes no STD.ENV path by its operator symbol (gate BD2
+    // E7.1; applied_operator).
+    return false;
 }
 
 std::optional<RegisterId>
@@ -4270,7 +4284,8 @@ Lowerer::lower_hir_vhdl_environment_expression(
         source.operands.front());
     const bool right_record = hir_vhdl_time_record_expression(
         source.operands.back());
-    const bool difference = source.text == "-"
+    const bool difference
+        = source.operator_symbol == support::VhdlOperator::minus
         && left_record && right_record;
     if ((!left_record && !right_record)
         || (!difference && left_record == right_record)) {
@@ -4292,7 +4307,7 @@ Lowerer::lower_hir_vhdl_environment_expression(
     }
     const auto kind = difference
         ? Kind::difference_seconds
-        : source.text == "+"
+        : source.operator_symbol == support::VhdlOperator::plus
         ? Kind::add_seconds
         : left_record ? Kind::subtract_seconds
                       : Kind::reverse_subtract_seconds;

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
-#include <cstdlib>
-#include <cstdio>
+#include "fsim/semantic/lookup_verify.hpp"
+
 #include <shared_mutex>
 #include <mutex>
 #include <cstddef>
@@ -47,38 +47,6 @@ private:
     std::uint32_t value_{invalid_value};
 };
 
-namespace detail {
-// Test-only cross-checks of the scan-free lookups (FSIM_VERIFY_LOOKUP_INDEXES=1).
-[[nodiscard]] inline bool verify_dense_record_tables() noexcept
-{
-    static const bool verify = [] {
-        const char* value = std::getenv("FSIM_VERIFY_LOOKUP_INDEXES");
-        return value != nullptr && value[0] == '1';
-    }();
-    return verify;
-}
-
-// Gate BD2 E2 (owner 11-21): every whole-table loop converted to an index in
-// E1 keeps its old loop as a verify-mode shadow. Under
-// FSIM_VERIFY_LOOKUP_INDEXES=1 the site runs the old loop too and compares
-// the answers (the same results in the same order); a difference aborts and
-// names the site.
-[[nodiscard]] inline bool verify_lookup_shadow() noexcept
-{
-    return verify_dense_record_tables();
-}
-
-[[noreturn]] inline void lookup_shadow_mismatch(const char* site) noexcept
-{
-    std::fprintf(stderr,
-        "FSIM_VERIFY_LOOKUP_INDEXES: %s differs from the old whole-table "
-        "loop\n",
-        site);
-    std::abort();
-}
-
-} // namespace detail
-
 /// The record with `id` in a DENSE table (record `n` has id `n`): the
 /// semantic Model's tables, which Model::add_* number by position. It never
 /// searches (gate BD2 E1, owner 11-21: no linear scans); HIR tables, whose
@@ -95,13 +63,10 @@ template <typename Records, typename Tag>
         && records[id.value()].id == id) {
         return &records[id.value()];
     }
-    if (detail::verify_dense_record_tables()) {
+    if (lookup_verify_enabled()) {
         for (const auto& record : records) {
             if (record.id == id) {
-                std::fprintf(stderr,
-                    "FSIM_VERIFY_LOOKUP_INDEXES: find_by_id on a table that is not dense (id %u)\n",
-                    static_cast<unsigned>(id.value()));
-                std::abort();
+                lookup_mismatch("find_by_id (a table that is not dense)");
             }
         }
     }
@@ -174,7 +139,9 @@ public:
                 found = at(records, id);
             }
         }
-        if (verify_record_id_index()) {
+        // An id rewritten in place without a structure-generation change
+        // leaves the positions stale; verify mode finds that writer.
+        if (lookup_verify_enabled()) {
             const Record* searched = nullptr;
             for (const auto& record : records) {
                 if (record.id == id) {
@@ -183,10 +150,7 @@ public:
                 }
             }
             if (searched != found) {
-                std::fprintf(stderr,
-                    "FSIM_VERIFY_LOOKUP_INDEXES: record id index disagrees with the search for id %u\n",
-                    static_cast<unsigned>(id.value()));
-                std::abort();
+                lookup_mismatch("RecordIdIndex::find: record by id");
             }
         }
         return found;
@@ -203,15 +167,6 @@ private:
         size_ = 0U;
         generation_ = 0U;
         built_ = false;
-    }
-    // Test-only cross-check of every non-dense lookup against a search.
-    [[nodiscard]] static bool verify_record_id_index() noexcept
-    {
-        static const bool verify = [] {
-            const char* value = std::getenv("FSIM_VERIFY_LOOKUP_INDEXES");
-            return value != nullptr && value[0] == '1';
-        }();
-        return verify;
     }
     template <typename Tag>
     [[nodiscard]] bool moved(const Id<Tag> id) const noexcept

@@ -16,6 +16,7 @@
 #include "fsim/support/sha256.hpp"
 #include "fsim/support/stack_growth.hpp"
 #include "fsim/support/symbol.hpp"
+#include "fsim/support/trace.hpp"
 
 #include "../diagnostic/artifact_identity.hpp"
 #include "../elaboration/elaborated_design_process_access.hpp"
@@ -771,6 +772,8 @@ namespace codec_detail {
         } else if constexpr (
             std::same_as<T, semantic::vhdl::WrittenRangeDirection>) {
             return value <= semantic::vhdl::WrittenRangeDirection::downto;
+        } else if constexpr (std::same_as<T, support::VhdlOperator>) {
+            return value <= support::VhdlOperator::last;
         } else if constexpr (
             std::same_as<T, semantic::vhdl::PredefinedOperation>) {
             return value <= semantic::vhdl::PredefinedOperation::last;
@@ -1367,11 +1370,11 @@ namespace codec_detail {
     {
         // Every member is listed: one added to the record and not here
         // fails the build (the binding names each member).
-        [[maybe_unused]] auto& [m0, m1, m2, m3, m4, m5, m6, m7] = value;
+        [[maybe_unused]] auto& [m0, m1, m2, m3, m4, m5, m6, m7, m8] = value;
         return std::tie(
             value.name, value.domain, value.spelling, value.packed_range,
             value.is_signed, value.lsb_offset, value.span,
-            value.nested_types);
+            value.nested_types, value.vhdl_std_logic_resolved);
     }
 
     template <typename T>
@@ -1447,7 +1450,10 @@ namespace codec_detail {
     {
         // Every member is listed: one added to the record and not here
         // fails the build (the binding names each member).
-        [[maybe_unused]] auto& [m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15, m16, m17, m18, m19, m20, m21, m22, m23, m24, m25, m26] = value;
+        // systemverilog_packed_aggregate (m28) and vhdl_standard_row (m29)
+        // decide only the default value elaboration gives an object; the
+        // artifact does not carry them.
+        [[maybe_unused]] auto& [m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15, m16, m17, m18, m19, m20, m21, m22, m23, m24, m25, m26, m27, m28, m29] = value;
         return std::tie(
             value.domain, value.spelling, value.systemverilog_scalar,
             value.systemverilog_net_type,
@@ -1458,7 +1464,7 @@ namespace codec_detail {
             value.vhdl_integer_storage_width, value.nominal_type,
             value.builtin_nominal, value.hir_type, value.vhdl_type_declaration,
             value.builtin_declaration, value.vhdl_resolution_function,
-            value.enumeration_literals, value.enumeration_range,
+            value.vhdl_std_logic_resolved, value.enumeration_literals, value.enumeration_range,
             value.enumeration_base_range,
             value.vhdl_array, value.vhdl_access, value.vhdl_physical,
             value.packed_members, value.packed_aggregate);
@@ -2438,7 +2444,6 @@ namespace codec_detail {
         void write_runtime_process_table(
             const elaboration::detail::RuntimeProcessProgramTable& table)
         {
-            static const bool account = std::getenv("FSIM_DEBUG_ARTIFACT_BYTES") != nullptr;
             const auto table_start = total_written_;
             write(table.templates);
             const auto templates_end = total_written_;
@@ -2484,13 +2489,14 @@ namespace codec_detail {
                 write(instance.startup_writable_string_object_ids);
                 write(instance.startup_writable_container_object_ids);
             }
-            if (account) {
-                std::fprintf(stderr,
-                    "fsim-artifact-bytes: process_table=%zu templates=%zu rows=%zu "
-                    "row_operations=%zu row_sensitivity=%zu template_count=%zu\n",
-                    total_written_ - table_start, templates_end - table_start,
-                    table.rows.size(), operation_bytes, sensitivity_bytes,
-                    table.templates.size());
+            if (fsim::support::trace_enabled(fsim::support::TraceChannel::artifact_bytes)) {
+                fsim::support::trace(fsim::support::TraceChannel::artifact_bytes,
+                    "process_table=" + std::to_string(total_written_ - table_start)
+                        + " templates=" + std::to_string(templates_end - table_start)
+                        + " rows=" + std::to_string(table.rows.size())
+                        + " row_operations=" + std::to_string(operation_bytes)
+                        + " row_sensitivity=" + std::to_string(sensitivity_bytes)
+                        + " template_count=" + std::to_string(table.templates.size()));
             }
         }
 

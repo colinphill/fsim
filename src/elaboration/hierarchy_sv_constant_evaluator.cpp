@@ -17,6 +17,7 @@
 #include "fsim/semantic/shared_cache_lock.hpp"
 #include "fsim/semantic/systemverilog_hir.hpp"
 #include "hierarchy_sv_constant_program.hpp"
+#include "fsim/support/trace.hpp"
 
 
 #include <array>
@@ -27,6 +28,7 @@
 #include <charconv>
 #include <cctype>
 #include <cmath>
+#include <cstdarg>
 #include <cstdlib>
 #include <iostream>
 #include <limits>
@@ -68,11 +70,33 @@ using ExpressionKind = semantic::sv::ExpressionKind;
 using Scalar = frontend::SystemVerilogScalarConstant;
 using ScalarKind = frontend::SystemVerilogScalarKind;
 
-/// FSIM_SV_CONST_TRACE and FSIM_SV_CONST_CAST_TRACE, read once.
+/// The `sv-constant` trace channel (FSIM_TRACE=sv-constant): constant
+/// evaluator steps, typed pattern casts and constant-function program
+/// compilation.
 [[nodiscard]] bool sv_const_trace()
 {
-    static const bool enabled = std::getenv("FSIM_SV_CONST_TRACE") != nullptr;
-    return enabled;
+    return support::trace_enabled(support::TraceChannel::sv_constant);
+}
+
+/// One `sv-constant` record, formatted like fprintf; call it only when
+/// sv_const_trace().
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((format(printf, 1, 2)))
+#endif
+void sv_const_printf(const char* const format, ...)
+{
+    std::va_list arguments;
+    va_start(arguments, format);
+    std::va_list copy;
+    va_copy(copy, arguments);
+    const int length = std::vsnprintf(nullptr, 0, format, copy);
+    va_end(copy);
+    std::string message(length > 0 ? static_cast<std::size_t>(length) : 0U, '\0');
+    if (length > 0) {
+        std::vsnprintf(message.data(), message.size() + 1U, format, arguments);
+    }
+    va_end(arguments);
+    support::trace(support::TraceChannel::sv_constant, message);
 }
 
 [[nodiscard]] bool sv_const_program_enabled()
@@ -93,16 +117,12 @@ using ScalarKind = frontend::SystemVerilogScalarKind;
 
 [[nodiscard]] bool sv_const_program_trace()
 {
-    static const bool enabled
-        = std::getenv("FSIM_SV_CONST_PROGRAM_TRACE") != nullptr;
-    return enabled;
+    return sv_const_trace();
 }
 
 [[nodiscard]] bool sv_const_cast_trace()
 {
-    static const bool enabled
-        = std::getenv("FSIM_SV_CONST_CAST_TRACE") != nullptr;
-    return enabled;
+    return sv_const_trace();
 }
 
 [[nodiscard]] bool systemverilog_constant_declaration(
@@ -136,20 +156,6 @@ using ScalarKind = frontend::SystemVerilogScalarKind;
             return false;
         }
         // BD2 E1 R2: any class declared in this scope.
-        if (semantic::detail::verify_lookup_shadow()) {
-            // BD2 E2 shadow (verify only): the 2ca63ec8 any_of over classes.
-            const auto old_any = std::ranges::any_of(
-                design.systemverilog_hir.classes(),
-                [&](const semantic::sv::ClassDeclaration& candidate) {
-                    return candidate.scope == record->id;
-                });
-            if (old_any
-                != !design.systemverilog_classes_in_scope(record->id).empty()) {
-                semantic::detail::lookup_shadow_mismatch(
-                    "hierarchy_sv_constant_evaluator.cpp:scope holds a "
-                    "class: classes in a scope");
-            }
-        }
         if (!design.systemverilog_classes_in_scope(record->id).empty()) {
             return true;
         }
@@ -727,7 +733,9 @@ void convert_to_two_state(Value& value)
                 auto valid = true;
                 for (const auto& member : record.members) {
                     const auto width = resolved_type_width(
-                        member.type, specialization, visiting, bound);
+                        *semantic::SystemVerilogMemberType {
+                            type, member.type },
+                        specialization, visiting, bound);
                     if (!width || *width == 0U) {
                         valid = false;
                         break;
@@ -1782,7 +1790,9 @@ public:
             const auto end = path.find_first_of(".[");
             const auto name = path.substr(0U, end);
             bool union_form { };
-            const auto* const members = aggregate_members(type, &union_form);
+            semantic::sv::TypeReference aggregate;
+            const auto* const members
+                = aggregate_members(type, &union_form, &aggregate);
             if (members == nullptr) {
                 return std::nullopt;
             }
@@ -1791,14 +1801,16 @@ public:
             if (member == members->end()) {
                 return std::nullopt;
             }
-            const auto member_offset = aggregate_member_offset(*members,
+            const auto member_offset = aggregate_member_offset(aggregate,
+                *members,
                 static_cast<std::size_t>(member - members->begin()),
                 union_form);
             if (!member_offset) {
                 return std::nullopt;
             }
             offset += *member_offset;
-            type = member->type;
+            type = *semantic::SystemVerilogMemberType {
+                aggregate, member->type };
             path = end == std::string_view::npos ? std::string_view { }
                                                  : path.substr(end);
         }
@@ -3911,15 +3923,15 @@ private:
             // An element of a packed structure array constant (7.4.1).
             if (auto element = typed_constant(record.id)) {
                 if (sv_const_trace()) {
-                    std::fprintf(stderr,
-                        "FSIM_SV_CONST structure array element = %s\n",
+                    sv_const_printf(
+                        "structure array element = %s",
                         element->first.canonical().c_str());
                 }
                 return std::move(element->first);
             }
             if (sv_const_trace()) {
-                std::fprintf(stderr,
-                    "FSIM_SV_CONST no structure array element (%s)\n",
+                sv_const_printf(
+                    "no structure array element (%s)",
                     error_.c_str());
             }
             error_.clear();
@@ -4443,9 +4455,9 @@ private:
                       *view->systemverilog->referenced_name->selected)
                 : std::nullopt;
             if (sv_const_trace()) {
-                std::fprintf(stderr,
-                    "FSIM_SV_CONST $bits operand kind=%d frames=%zu "
-                    "selected=%d typedef=%d\n",
+                sv_const_printf(
+                    "$bits operand kind=%d frames=%zu "
+                    "selected=%d typedef=%d",
                     view && view->systemverilog != nullptr
                         ? static_cast<int>(view->systemverilog->kind) : -1,
                     frames_.size(),
@@ -4658,7 +4670,7 @@ private:
                     const auto pattern_type = named_cast_type(record, name);
                     const bool aggregate = pattern_type
                         && unpacked_aggregate(*pattern_type);
-                    // FSIM_SV_CONST_CAST_TRACE names a typed pattern that
+                    // The sv-constant channel names a typed pattern that
                     // does not take its aggregate type's layout.
                     const bool trace
                         = sv_const_cast_trace();
@@ -4669,10 +4681,11 @@ private:
                         }
                     }
                     if (trace) {
-                        std::cerr << "FSIM_SV_CONST_CAST " << name
-                                  << " type=" << pattern_type.has_value()
-                                  << " aggregate=" << aggregate
-                                  << " error=" << error_ << '\n';
+                        support::trace(support::TraceChannel::sv_constant,
+                            "cast " + std::string { name }
+                                + " type=" + std::to_string(pattern_type.has_value())
+                                + " aggregate=" + std::to_string(aggregate)
+                                + " error=" + error_);
                     }
                     error_.clear();
                 }
@@ -5150,65 +5163,65 @@ private:
             // then member order); the first one of a non-forward class is the
             // old first match.
             const auto& static_design = specialization_.design();
-            if (semantic::detail::verify_lookup_shadow()) {
-                // BD2 E2 shadow (verify only): the 2ca63ec8 walk over every
-                // class; the first non-forward class with a method of this
-                // identity, and that method, are what the loop acts on.
-                const semantic::sv::ClassMethod* old_method = nullptr;
-                for (const auto& candidate :
-                    static_design.systemverilog_hir.classes()) {
-                    if (candidate.forward_declaration) continue;
-                    const auto method = std::ranges::find(candidate.methods,
-                        identity, &semantic::sv::ClassMethod::canonical_identity);
-                    if (method == candidate.methods.end()) continue;
-                    old_method = &*method;
-                    break;
-                }
-                const semantic::sv::ClassMethod* new_method = nullptr;
-                for (const auto& holder :
-                    static_design.systemverilog_class_methods_with_identity(
-                        identity)) {
-                    const auto& candidate
-                        = static_design.systemverilog_hir.classes()[
-                            holder.class_position];
-                    if (candidate.forward_declaration) continue;
-                    new_method
-                        = &*(candidate.methods.begin() + holder.member_position);
-                    break;
-                }
-                if (old_method != new_method) {
-                    semantic::detail::lookup_shadow_mismatch(
-                        "hierarchy_sv_constant_evaluator.cpp:static method "
-                        "constant call: class method by canonical identity");
-                }
-            }
-            for (const auto& holder :
-                static_design.systemverilog_class_methods_with_identity(
-                    identity)) {
-                const auto& candidate
-                    = static_design.systemverilog_hir.classes()[
-                        holder.class_position];
-                if (candidate.forward_declaration) continue;
-                const auto method
-                    = candidate.methods.begin() + holder.member_position;
+            // The first non-forward class with a method of this identity.
+            const auto first = semantic::checked_find(
+                "hierarchy_sv_constant_evaluator.cpp:static method constant "
+                "call: class method by canonical identity",
+                [&] {
+                    std::pair<const semantic::sv::ClassDeclaration*,
+                        const semantic::sv::ClassMethod*> found { };
+                    for (const auto& holder : static_design
+                            .systemverilog_class_methods_with_identity(
+                                identity)) {
+                        const auto& candidate
+                            = static_design.systemverilog_hir.classes()[
+                                holder.class_position];
+                        if (candidate.forward_declaration) continue;
+                        found = { &candidate,
+                            &*(candidate.methods.begin()
+                                + holder.member_position) };
+                        break;
+                    }
+                    return found;
+                },
+                [&] {
+                    std::pair<const semantic::sv::ClassDeclaration*,
+                        const semantic::sv::ClassMethod*> found { };
+                    for (const auto& candidate :
+                        static_design.systemverilog_hir.classes()) {
+                        if (candidate.forward_declaration) continue;
+                        const auto method = std::ranges::find(
+                            candidate.methods, identity,
+                            &semantic::sv::ClassMethod::canonical_identity);
+                        if (method == candidate.methods.end()) continue;
+                        found = { &candidate, &*method };
+                        break;
+                    }
+                    return found;
+                },
+                [](const auto& indexed, const auto& scanned) {
+                    return indexed.second == scanned.second;
+                });
+            if (first.first != nullptr) {
+                const auto& candidate = *first.first;
+                const auto* const method = first.second;
                 const auto declaration
                     = specialization_.find_declaration(method->declaration);
-                if (!method->static_method || !declaration
-                    || declaration->systemverilog == nullptr
-                    || declaration->systemverilog->form
-                        != semantic::sv::DeclarationForm::function) {
-                    break;
+                if (method->static_method && declaration
+                    && declaration->systemverilog != nullptr
+                    && declaration->systemverilog->form
+                        == semantic::sv::DeclarationForm::function) {
+                    const auto* selection = record.class_owner.empty()
+                        ? nullptr : &record.class_owner.front();
+                    if (!push_class_frame(candidate, selection)) {
+                        return std::nullopt;
+                    }
+                    struct Pop {
+                        std::vector<Frame>& frames;
+                        ~Pop() { frames.pop_back(); }
+                    } pop { frames_ };
+                    return evaluate_callable(*declaration->systemverilog, record);
                 }
-                const auto* selection = record.class_owner.empty()
-                    ? nullptr : &record.class_owner.front();
-                if (!push_class_frame(candidate, selection)) {
-                    return std::nullopt;
-                }
-                struct Pop {
-                    std::vector<Frame>& frames;
-                    ~Pop() { frames.pop_back(); }
-                } pop { frames_ };
-                return evaluate_callable(*declaration->systemverilog, record);
             }
             error_ = "unsupported SystemVerilog static method constant call '"
                 + std::string { identity } + "'";
@@ -5424,9 +5437,10 @@ private:
         }
         if (!record.nominal_type.empty()
             && sv_const_cast_trace()) {
-            std::cerr << "FSIM_SV_CONST_CAST pattern " << record.nominal_type
-                      << " target=" << record.nominal_type_target.has_value()
-                      << '\n';
+            support::trace(support::TraceChannel::sv_constant,
+                "cast pattern " + std::string { record.nominal_type }
+                    + " target="
+                    + std::to_string(record.nominal_type_target.has_value()));
         }
         if (record.associations.size() == 1U
             && record.associations.front().choice_marker == support::ExpressionMarker::sv_default_choice) {
@@ -6045,7 +6059,10 @@ private:
     /// a structure's later members occupy its lower bits (IEEE 1800-2017
     /// 7.2.1). A member width the parser could not fold (`logic [N-1:0]`
     /// from a package parameter) resolves here.
+    /// `aggregate` names the aggregate (packed_members): its class unit
+    /// types the members (semantic::SystemVerilogMemberType).
     [[nodiscard]] std::uint64_t packed_member_offset(
+        const semantic::sv::TypeReference& aggregate,
         const std::vector<semantic::sv::PackedMember>& members,
         const std::size_t index, const bool union_form) const
     {
@@ -6056,7 +6073,9 @@ private:
         for (auto later = index + 1U; later < members.size(); ++later) {
             std::unordered_set<std::uint32_t> visiting;
             const auto width = resolved_type_width(
-                members[later].type, &specialization_, visiting);
+                *semantic::SystemVerilogMemberType {
+                    aggregate, members[later].type },
+                &specialization_, visiting);
             if (!width) {
                 return members[index].lsb_offset;
             }
@@ -6065,16 +6084,25 @@ private:
         return offset;
     }
 
-    /// The members of a packed structure or union type, or null.
+    /// The members of a packed structure or union type, or null. With
+    /// `aggregate`, the type that names them is stored there: its class
+    /// unit types them (semantic::SystemVerilogMemberType).
     [[nodiscard]] const std::vector<semantic::sv::PackedMember>*
     packed_members(semantic::sv::TypeReference type,
-        bool* union_form = nullptr) const
+        bool* union_form = nullptr,
+        semantic::sv::TypeReference* const aggregate = nullptr) const
     {
-        if (const auto effective
-            = semantic::CompiledDesignResolver { specialization_ }
-                  .effective_systemverilog_type(
-                      type, specialization_.scope())) {
+        const semantic::CompiledDesignResolver resolver { specialization_ };
+        if (const auto effective = resolver.effective_systemverilog_type(
+                type, specialization_.scope())) {
             type = *effective;
+        }
+        // A type resolved in a class unit (IEEE 1800-2023 8.25.1) names its
+        // typedefs there: the resolver follows them.
+        if (type.class_scope_unit) {
+            type = resolver.underlying_systemverilog_type(
+                               type, specialization_.scope())
+                       .value_or(type);
         }
         auto definition = type.target.target.valid()
             ? find_design_type(type.target.target)
@@ -6116,6 +6144,9 @@ private:
             *union_form = definition->systemverilog->form
                 == semantic::sv::TypeForm::packed_union;
         }
+        if (aggregate != nullptr) {
+            *aggregate = std::move(type);
+        }
         return &definition->systemverilog->members;
     }
 
@@ -6138,14 +6169,17 @@ private:
 
     /// The members of a structure or packed union whose value is a bit
     /// stream (IEEE 1800-2017 6.24.3, 7.2, 7.3), or null.
+    /// With `aggregate`, the type that names them is stored there.
     [[nodiscard]] const std::vector<semantic::sv::PackedMember>*
     aggregate_members(const semantic::sv::TypeReference& input,
-        bool* const union_form = nullptr) const
+        bool* const union_form = nullptr,
+        semantic::sv::TypeReference* const aggregate = nullptr) const
     {
-        if (const auto* const packed = packed_members(input, union_form)) {
+        if (const auto* const packed
+            = packed_members(input, union_form, aggregate)) {
             return packed;
         }
-        const auto type = effective_aggregate_type(input);
+        auto type = effective_aggregate_type(input);
         const auto definition = type.target.target.valid()
             ? find_design_type(type.target.target)
             : std::nullopt;
@@ -6160,6 +6194,9 @@ private:
         }
         if (union_form != nullptr) {
             *union_form = form == semantic::sv::TypeForm::packed_union;
+        }
+        if (aggregate != nullptr) {
+            *aggregate = std::move(type);
         }
         return &definition->systemverilog->members;
     }
@@ -6245,7 +6282,9 @@ private:
             return width;
         }
         bool union_form { };
-        if (const auto* const members = aggregate_members(type, &union_form)) {
+        semantic::sv::TypeReference aggregate;
+        if (const auto* const members
+            = aggregate_members(type, &union_form, &aggregate)) {
             // An aggregate that holds itself has no width.
             if (!aggregate_width_active_.enter(type)) {
                 return std::nullopt;
@@ -6254,7 +6293,9 @@ private:
                 aggregate_entry { aggregate_width_active_ };
             std::uint64_t total { };
             for (const auto& member : *members) {
-                const auto width = support::with_stack([&] { return aggregate_width(member.type, depth + 1U); });
+                const semantic::SystemVerilogMemberType member_type {
+                    aggregate, member.type };
+                const auto width = support::with_stack([&] { return aggregate_width(*member_type, depth + 1U); });
                 if (!width || *width == 0U
                     || *width > maximum_constant_width - total) {
                     return std::nullopt;
@@ -6269,7 +6310,10 @@ private:
 
     /// The offset of `members[index]` in its aggregate's bit stream: later
     /// members occupy lower bits (IEEE 1800-2017 7.2.1, 6.24.3).
+    /// `aggregate` names the aggregate (aggregate_members): its class unit
+    /// types the members (semantic::SystemVerilogMemberType).
     [[nodiscard]] std::optional<std::uint64_t> aggregate_member_offset(
+        const semantic::sv::TypeReference& aggregate,
         const std::vector<semantic::sv::PackedMember>& members,
         const std::size_t index, const bool union_form)
     {
@@ -6278,7 +6322,9 @@ private:
         }
         std::uint64_t offset { };
         for (auto later = index + 1U; later < members.size(); ++later) {
-            const auto width = aggregate_width(members[later].type);
+            const auto width = aggregate_width(
+                *semantic::SystemVerilogMemberType {
+                    aggregate, members[later].type });
             if (!width) {
                 return std::nullopt;
             }
@@ -6399,7 +6445,9 @@ private:
             return make_value(std::move(packed), false, false);
         }
         bool union_form { };
-        const auto* const members = aggregate_members(type, &union_form);
+        semantic::sv::TypeReference aggregate;
+        const auto* const members
+            = aggregate_members(type, &union_form, &aggregate);
         if (members == nullptr || union_form) {
             return std::nullopt;
         }
@@ -6414,10 +6462,13 @@ private:
         std::unordered_set<std::string> assigned;
         const auto place_member = [&](const std::size_t index,
                                       const semantic::ExpressionId item) {
-            const auto offset
-                = aggregate_member_offset(*members, index, false);
+            const auto offset = aggregate_member_offset(
+                aggregate, *members, index, false);
             return offset
-                && place(item, (*members)[index].type, *offset);
+                && place(item,
+                    *semantic::SystemVerilogMemberType {
+                        aggregate, (*members)[index].type },
+                    *offset);
         };
         for (std::size_t index { }; index < associations.size(); ++index) {
             const auto& association = associations[index];
@@ -6687,7 +6738,7 @@ private:
             }
             auto value = evaluate(id);
             if (sv_const_trace()) {
-                std::fprintf(stderr, "FSIM_SV_CONST typed name '%s' = %s\n",
+                sv_const_printf("typed name '%s' = %s",
                     record.text.c_str(),
                     value ? value->canonical().c_str() : "none");
             }
@@ -6738,9 +6789,9 @@ private:
                 }
                 const auto& type = *declared;
                 if (sv_const_trace()) {
-                    std::fprintf(stderr,
-                        "FSIM_SV_CONST element of '%s': type '%s' range=%d "
-                        "dimensions=%zu array=%d\n",
+                    sv_const_printf(
+                        "element of '%s': type '%s' range=%d "
+                        "dimensions=%zu array=%d",
                         name.text.c_str(), type.target.spelling.c_str(),
                         type.packed_range ? 1 : 0,
                         type.packed_dimensions.size(),
@@ -6796,7 +6847,9 @@ private:
             error_.clear();
         }
         bool union_form { };
-        const auto* const members = packed_members(type, &union_form);
+        semantic::sv::TypeReference aggregate;
+        const auto* const members
+            = packed_members(type, &union_form, &aggregate);
         // An index-keyed or `default:` pattern for a packed array of
         // structures gives each element its own structure pattern (IEEE
         // 1800-2023 10.9.1).
@@ -6957,20 +7010,22 @@ private:
         const auto place = [&](const semantic::sv::PackedMember& member,
                                const semantic::ExpressionId value_id) -> bool {
             std::unordered_set<std::uint32_t> member_visiting;
+            const semantic::SystemVerilogMemberType member_type {
+                aggregate, member.type };
             const auto member_width = resolved_type_width(
-                member.type, &specialization_, member_visiting);
-            auto value = evaluate_typed(value_id, member.type);
+                *member_type, &specialization_, member_visiting);
+            auto value = evaluate_typed(value_id, *member_type);
             if (!value || !member_width) {
                 if (sv_const_trace()) {
-                    std::fprintf(stderr,
-                        "FSIM_SV_CONST pattern member '%s' failed: %s\n",
+                    sv_const_printf(
+                        "pattern member '%s' failed: %s",
                         member.name.c_str(), error_.c_str());
                 }
                 return false;
             }
             const auto fitted = resized(std::move(*value),
                 static_cast<std::uint32_t>(*member_width));
-            const auto lsb = packed_member_offset(*members,
+            const auto lsb = packed_member_offset(aggregate, *members,
                 static_cast<std::size_t>(&member - members->data()),
                 union_form);
             for (std::uint64_t bit = 0U; bit < *member_width; ++bit) {
@@ -7079,11 +7134,18 @@ private:
         while (!path.empty()) {
             const auto separator = path.find('.');
             const auto segment = path.substr(0U, separator);
-            if (const auto effective
-                = semantic::CompiledDesignResolver { specialization_ }
-                      .effective_systemverilog_type(
-                          type, specialization_.scope())) {
+            const semantic::CompiledDesignResolver resolver {
+                specialization_ };
+            if (const auto effective = resolver.effective_systemverilog_type(
+                    type, specialization_.scope())) {
                 type = *effective;
+            }
+            // A type resolved in a class unit (IEEE 1800-2023 8.25.1) names
+            // its typedefs there: the resolver follows them.
+            if (type.class_scope_unit) {
+                type = resolver.underlying_systemverilog_type(
+                                   type, specialization_.scope())
+                           .value_or(type);
             }
             auto definition = type.target.target.valid()
                 ? find_design_type(type.target.target)
@@ -7127,11 +7189,11 @@ private:
             if (member == members.end()) {
                 return std::nullopt;
             }
-            offset += packed_member_offset(members,
+            offset += packed_member_offset(type, members,
                 static_cast<std::size_t>(member - members.begin()),
                 definition->systemverilog->form
                     == semantic::sv::TypeForm::packed_union);
-            type = member->type;
+            type = *semantic::SystemVerilogMemberType { type, member->type };
             path = separator == std::string_view::npos
                 ? std::string_view { }
                 : path.substr(separator + 1U);
@@ -9646,8 +9708,9 @@ private:
         }
         compiled_callable_ = previous_callable;
         if (sv_const_program_trace()) {
-            std::cerr << "FSIM_SV_CONST_PROGRAM refused " << callable.name
-                      << ": " << refusal << '\n';
+            support::trace(support::TraceChannel::sv_constant,
+                "program refused " + std::string { callable.name } + ": "
+                    + std::string { refusal });
         }
         return nullptr;
     }
@@ -9692,8 +9755,9 @@ private:
                 program = nullptr;
             }
             if (program && sv_const_program_trace()) {
-                std::cerr << "FSIM_SV_CONST_PROGRAM compiled " << callable.name
-                          << ": " << program->ops.size() << " ops\n";
+                support::trace(support::TraceChannel::sv_constant,
+                    "program compiled " + std::string { callable.name } + ": "
+                        + std::to_string(program->ops.size()) + " ops");
             }
             SharedCacheLock lock { *constants.unit_mutex };
             known = programs.emplace(callable.id.value(), std::move(program))
@@ -10194,75 +10258,71 @@ private:
         const auto cut = identity.rfind("::");
         const auto member = cut == std::string_view::npos
             ? identity : identity.substr(cut + 2U);
-        const semantic::sv::ClassDeclaration* owner { };
-        const semantic::sv::ClassProperty* property { };
-        const semantic::sv::ClassParameter* formal { };
-        for (const auto candidate_position : class_constant_candidates(
-                 specialization_.design(), identity, cut)) {
-            const auto& candidate
-                = specialization_.design().systemverilog_hir.classes()[
-                    candidate_position];
-            if (candidate.forward_declaration) continue;
-            if (const auto found = std::ranges::find(candidate.properties,
-                    identity,
+        // The first non-forward class holding the property or, named by the
+        // identity's scope, the non-type parameter.
+        struct ClassConstantOwner {
+            const semantic::sv::ClassDeclaration* owner { };
+            const semantic::sv::ClassProperty* property { };
+            const semantic::sv::ClassParameter* formal { };
+            bool operator==(const ClassConstantOwner&) const = default;
+        };
+        const auto holds_constant = [&](
+            const semantic::sv::ClassDeclaration& candidate,
+            ClassConstantOwner& found) {
+            if (const auto property_found = std::ranges::find(
+                    candidate.properties, identity,
                     &semantic::sv::ClassProperty::canonical_identity);
-                found != candidate.properties.end()) {
-                owner = &candidate;
-                property = &*found;
-                break;
+                property_found != candidate.properties.end()) {
+                found = { &candidate, &*property_found, nullptr };
+                return true;
             }
             if (cut != std::string_view::npos
                 && identity.substr(0U, cut) == candidate.canonical_identity) {
-                if (const auto found = std::ranges::find(
+                if (const auto parameter_found = std::ranges::find(
                         candidate.parameters, member,
                         &semantic::sv::ClassParameter::name);
-                    found != candidate.parameters.end()
-                    && !found->type_parameter) {
-                    owner = &candidate;
-                    formal = &*found;
-                    break;
+                    parameter_found != candidate.parameters.end()
+                    && !parameter_found->type_parameter) {
+                    found = { &candidate, nullptr, &*parameter_found };
+                    return true;
                 }
             }
-        }
-        if (semantic::detail::verify_lookup_shadow()) {
-            // BD2 E2 shadow (verify only): the 2ca63ec8 walk over every
-            // class, with the same per-class tests.
-            const semantic::sv::ClassDeclaration* old_owner { };
-            const semantic::sv::ClassProperty* old_property { };
-            const semantic::sv::ClassParameter* old_formal { };
-            for (const auto& candidate :
-                specialization_.design().systemverilog_hir.classes()) {
-                if (candidate.forward_declaration) continue;
-                if (const auto found = std::ranges::find(candidate.properties,
-                        identity,
-                        &semantic::sv::ClassProperty::canonical_identity);
-                    found != candidate.properties.end()) {
-                    old_owner = &candidate;
-                    old_property = &*found;
-                    break;
-                }
-                if (cut != std::string_view::npos
-                    && identity.substr(0U, cut) == candidate.canonical_identity) {
-                    if (const auto found = std::ranges::find(
-                            candidate.parameters, member,
-                            &semantic::sv::ClassParameter::name);
-                        found != candidate.parameters.end()
-                        && !found->type_parameter) {
-                        old_owner = &candidate;
-                        old_formal = &*found;
+            return false;
+        };
+        const auto constant_owner = semantic::checked_find(
+            "hierarchy_sv_constant_evaluator.cpp:class constant evaluation: "
+            "owner class of a class constant",
+            [&] {
+                ClassConstantOwner found;
+                for (const auto candidate_position :
+                    class_constant_candidates(
+                        specialization_.design(), identity, cut)) {
+                    const auto& candidate
+                        = specialization_.design().systemverilog_hir.classes()[
+                            candidate_position];
+                    if (!candidate.forward_declaration
+                        && holds_constant(candidate, found)) {
                         break;
                     }
                 }
-            }
-            if (old_owner != owner || old_property != property
-                || old_formal != formal) {
-                semantic::detail::lookup_shadow_mismatch(
-                    "hierarchy_sv_constant_evaluator.cpp:class constant "
-                    "evaluation: owner class of a class constant");
-            }
-        }
+                return found;
+            },
+            [&] {
+                ClassConstantOwner found;
+                for (const auto& candidate :
+                    specialization_.design().systemverilog_hir.classes()) {
+                    if (!candidate.forward_declaration
+                        && holds_constant(candidate, found)) {
+                        break;
+                    }
+                }
+                return found;
+            });
+        const auto* const owner = constant_owner.owner;
+        const auto* const property = constant_owner.property;
+        const auto* formal = constant_owner.formal;
         if (sv_const_trace()) {
-            std::fprintf(stderr, "FSIM_SV_CONST class constant '%s' %s\n",
+            sv_const_printf("class constant '%s' %s",
                 std::string { identity }.c_str(),
                 owner == nullptr ? "has no owner" : "found");
         }
@@ -10306,8 +10366,8 @@ private:
         }
         auto value = value_for_declaration(property->declaration);
         if (sv_const_trace()) {
-            std::fprintf(stderr,
-                "FSIM_SV_CONST class constant '%s' = %s (%s)\n",
+            sv_const_printf(
+                "class constant '%s' = %s (%s)",
                 std::string { identity }.c_str(),
                 value ? value->canonical().c_str() : "none",
                 error_.c_str());
@@ -10612,19 +10672,15 @@ bool hir_systemverilog_constant_expression(
                     ? std::string_view { source.marker_argument }
                     : std::string_view { };
                 const auto cut = identity.rfind("::");
-                const bool result_before_scan = result;
-                for (const auto owner_position : class_constant_candidates(
-                         specialization.design(), identity, cut)) {
-                    const auto& owner
-                        = specialization.design().systemverilog_hir.classes()[
-                            owner_position];
-                    if (owner.forward_declaration) continue;
-                    if (std::ranges::any_of(owner.properties,
-                            [&](const semantic::sv::ClassProperty& property) {
-                                return property.parameter
-                                    && property.canonical_identity
-                                        == identity;
-                            })
+                const auto holds_static_property = [&](
+                    const semantic::sv::ClassDeclaration& owner) {
+                    return std::ranges::any_of(owner.properties,
+                               [&](const semantic::sv::ClassProperty&
+                                       property) {
+                                   return property.parameter
+                                       && property.canonical_identity
+                                           == identity;
+                               })
                         || (cut != std::string_view::npos
                             && identity.substr(0U, cut)
                                 == owner.canonical_identity
@@ -10634,45 +10690,36 @@ bool hir_systemverilog_constant_expression(
                                     return !parameter.type_parameter
                                         && parameter.name
                                             == identity.substr(cut + 2U);
-                                }))) {
-                        result = true;
-                        break;
-                    }
-                }
-                if (semantic::detail::verify_lookup_shadow()) {
-                    // BD2 E2 shadow (verify only): the 2ca63ec8 walk over
-                    // every class, with the same per-class test.
-                    bool old_found { };
-                    for (const auto& owner :
-                        specialization.design().systemverilog_hir.classes()) {
-                        if (owner.forward_declaration) continue;
-                        if (std::ranges::any_of(owner.properties,
-                                [&](const semantic::sv::ClassProperty& property) {
-                                    return property.parameter
-                                        && property.canonical_identity
-                                            == identity;
-                                })
-                            || (cut != std::string_view::npos
-                                && identity.substr(0U, cut)
-                                    == owner.canonical_identity
-                                && std::ranges::any_of(owner.parameters,
-                                    [&](const semantic::sv::ClassParameter&
-                                            parameter) {
-                                        return !parameter.type_parameter
-                                            && parameter.name
-                                                == identity.substr(cut + 2U);
-                                    }))) {
-                            old_found = true;
-                            break;
+                                }));
+                };
+                const bool owner_holds = semantic::checked_find(
+                    "hierarchy_sv_constant_evaluator.cpp:constant expression "
+                    "check: class static property owner",
+                    [&] {
+                        for (const auto owner_position :
+                            class_constant_candidates(
+                                specialization.design(), identity, cut)) {
+                            const auto& owner
+                                = specialization.design()
+                                      .systemverilog_hir.classes()[owner_position];
+                            if (!owner.forward_declaration
+                                && holds_static_property(owner)) {
+                                return true;
+                            }
                         }
-                    }
-                    if (result != (result_before_scan || old_found)) {
-                        semantic::detail::lookup_shadow_mismatch(
-                            "hierarchy_sv_constant_evaluator.cpp:constant "
-                            "expression check: class static property "
-                            "owner");
-                    }
-                }
+                        return false;
+                    },
+                    [&] {
+                        for (const auto& owner :
+                            specialization.design().systemverilog_hir.classes()) {
+                            if (!owner.forward_declaration
+                                && holds_static_property(owner)) {
+                                return true;
+                            }
+                        }
+                        return false;
+                    });
+                result = result || owner_holds;
                 break;
             }
             case ExpressionKind::call: {

@@ -141,15 +141,40 @@ same key, `remove`, `show`, `list ?PATTERN?`, and `clear`, and reports the
 origin of each entry. The [coverage guide](code-coverage.md) describes the FSM
 hint and exclusion options.
 
+A binding's instance is a hierarchical path whose parts are separated by `.`.
+The configuration keys a binding by its path exactly as written: `fsim::bind
+add` replaces only a binding of the same string, `remove` and `show` take the
+path as it was added, and `fsim::bind add top.u ...` followed by `fsim::bind
+add Top.U ...` keeps both bindings. Which instance a binding names is decided
+at elaboration, where the language of each part of an instance path is known:
+a binding names an instance when each of its parts names the instance path's
+part, a part declared in VHDL as a basic identifier ignoring case (IEEE
+1076-2019 15.4.2) and every other part exactly: a VHDL extended identifier,
+written by its characters as the elaborated path spells it (`Top.U` for the
+instance `\U\` of the entity `\Top\`), and a SystemVerilog or SystemC name
+(IEEE 1800-2023 5.6). So `TB.U_DUT` names the instance `u_dut` of a VHDL top
+`tb`, but not the instance `u_dut` of a SystemVerilog top `tb`, and the
+SystemVerilog siblings `U1` and `u1` are bound separately by `tb.U1` and
+`tb.u1`. Two bindings that both name one elaborated instance, such as `top.u`
+and `TOP.U` for a VHDL instance `u`, are `FSIM-ELAB-BIND-010`, which names the
+instance and both bindings; a binding that names no instance is
+`FSIM-ELAB-BIND-011`. The bindings digest compilation records (below) is of
+the paths as written: after any edit of a path, the case of a letter
+included, elaboration reports `FSIM-WS-004` until the sources are compiled
+again.
+
 Elaboration records each `elaborate.*` setting and keyed entry in force, with
-its origin, in the snapshot. When a snapshot is simulated with other settings
+its origin, in the snapshot; a script inside the workspace is named relative to
+it, so the snapshot does not depend on where the workspace lies. When a snapshot is simulated with other settings
 in force, `FSIM-TCL-CFG-003` names the keys that differ; run `fsim elaborate`
 to apply them.
 
 Compilation (`fsim compile`, `fsim check` and the Tcl `compile` command) reads
 the `fsim::bind` bindings too: VHDL analysis decides the box defaults of a
-direct entity instance that a binding retargets from the entity the binding
-names (IEEE 1076-2019 6.5.6.2). Each compiled object whose units hold a VHDL
+direct entity instance `L` of the top design unit that a binding `TOP.L`
+retargets from the entity the binding names (IEEE 1076-2019 6.5.6.2). When
+two bindings name that instance, analysis decides nothing from either, and
+elaboration reports `FSIM-ELAB-BIND-010`. Each compiled object whose units hold a VHDL
 direct entity instantiation records a digest of the bindings in force. When
 `fsim elaborate` runs with other bindings, `FSIM-WS-004` names each such
 object and its sources: change the bindings back or recompile those sources.

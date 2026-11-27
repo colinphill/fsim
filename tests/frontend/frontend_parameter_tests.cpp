@@ -674,7 +674,7 @@ module mutable_strings;
   endtask
 
   initial begin : worker
-    string scratch = {title, "-local"};
+    static string scratch = {title, "-local"};
     title = decorate(scratch);
     if (title != "")
       title[0] = "F";

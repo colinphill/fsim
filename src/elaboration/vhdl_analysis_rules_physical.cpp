@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// Compile-time analysis rules for physical types and for names that must
-// denote a particular kind of entity (IEEE 1076-2019 5.2.4.1, 8.3, 4.7, 4.8).
+// Compile-time analysis rules for physical types (IEEE 1076-2019 5.2.4.1,
+// 4.7, 4.8).
 // Each rule decides from the unit as analyzed and never from a generic's
 // value, an actual or an unconstrained interface object's bounds; an
 // undecidable case reports nothing, and elaboration keeps its own checks.
@@ -108,8 +108,8 @@ bool real_bound(const semantic::SpecializedHirUnit& specialization,
 void check_physical_type(const semantic::SpecializedHirUnit& specialization,
     const vh::TypeDefinition& type, std::vector<Issue>& issues)
 {
-    // A missing range or primary unit is reported by the parser and
-    // elaboration (FSIM-ELAB-VHPHYSICAL-001), not decided here.
+    // A missing range or primary unit is a syntax error the parser reports
+    // (5.2.4.1).
     if (!type.scalar_range || type.physical_units.empty()) {
         return;
     }
@@ -119,6 +119,34 @@ void check_physical_type(const semantic::SpecializedHirUnit& specialization,
             "the range of a VHDL physical type must have integer bounds",
             type.scalar_range->source });
         return;
+    }
+    // Before VHDL-2019 a physical range stays within the implementation's
+    // signed 32-bit primary-unit ticks, as INTEGER does (5.2.3.1, 5.2.4.1;
+    // VHDL-2019 requires -(2**63) to (2**63)-1 for both). Without a VHDL-2019
+    // unit in the design the range stays 32 bits: the design has one
+    // INTEGER. A bound that is not locally static is FSIM-ELAB-VHRANGE-004.
+    if (!specialization.design().vhdl_wide_integer()) {
+        const auto static_bound = [&](const std::optional<std::int64_t> value,
+                                      const std::optional<semantic::ExpressionId> id) {
+            return value ? value
+                : id     ? specialization.evaluate_integral_expression(*id)
+                         : std::nullopt;
+        };
+        const auto fits = [](const std::optional<std::int64_t> bound) {
+            return !bound
+                || (*bound >= std::numeric_limits<std::int32_t>::min()
+                    && *bound <= std::numeric_limits<std::int32_t>::max());
+        };
+        if (!fits(static_bound(type.scalar_range->left,
+                type.scalar_range->left_expression))
+            || !fits(static_bound(type.scalar_range->right,
+                type.scalar_range->right_expression))) {
+            issues.push_back({ "FSIM-ELAB-VHPHYSICAL-002",
+                "a bounded physical range must fit signed 32-bit "
+                "primary-unit ticks before VHDL-2019",
+                type.scalar_range->source });
+            return;
+        }
     }
     // The units declared so far, with their value in primary units when the
     // literals that define them are all locally static integers.
@@ -222,167 +250,6 @@ void check_physical_types(const semantic::SpecializedHirUnit& specialization,
     }
 }
 
-// ---- selected names (8.3) -------------------------------------------------
-
-/// `F.e` where F is a function (8.3: a selected name denoting a record
-/// element needs a record result with that element, and the prefix of an
-/// expanded name shall not be a function call). The parser reads `F.e` as a
-/// selection from F's result; the prefix's stored name gives F.
-void check_function_result_selection(
-    const semantic::SpecializedHirUnit& specialization,
-    const vh::Expression& member, std::vector<Issue>& issues)
-{
-    if (member.kind != vh::ExpressionKind::call
-        || member.marker != support::ExpressionMarker::vhdl_member
-        || member.operands.size() != 1U) {
-        return;
-    }
-    const auto prefix_view
-        = specialization.find_expression(member.operands.front());
-    if (!prefix_view || prefix_view->vhdl == nullptr) {
-        return;
-    }
-    const auto& prefix = *prefix_view->vhdl;
-    if (prefix.kind != vh::ExpressionKind::name || !prefix.referenced_name
-        || !prefix.referenced_name->analyzed
-        || prefix.referenced_name->overloads.size() != 1U
-        || prefix.referenced_name->selected_parts != 0U) {
-        return;
-    }
-    const auto function = specialization.find_declaration(
-        prefix.referenced_name->overloads.front());
-    if (!function || function->vhdl == nullptr || !function->vhdl->callable
-        || !function->vhdl->callable->function
-        || !function->vhdl->callable->return_type) {
-        return;
-    }
-    // Within the function itself `F.e` is an expanded name of a declaration
-    // immediately within F (8.3), not decided here.
-    if (function->vhdl->nested_scope
-        && semantic::scope_within(specialization.design().semantics,
-            member.scope, *function->vhdl->nested_scope)) {
-        return;
-    }
-    const auto& result = *function->vhdl->callable->return_type;
-    bool selects_element { };
-    if ((result.written_type_mark
-            && result.written_type_mark->standard
-                != support::StandardDeclaration::none)
-        || result.type_mark.builtin_declaration) {
-        // A STANDARD type is never a record, an access or a protected type.
-        selects_element = false;
-    } else {
-        const auto* base = result.type_mark.target.valid()
-            ? semantic::vhdl_base_type_definition(
-                specialization, result.type_mark.target)
-            : nullptr;
-        if (base == nullptr) {
-            return;
-        }
-        switch (base->form) {
-        case vh::TypeForm::record: {
-            const auto element = support::vhdl_symbol(member.marker_argument);
-            selects_element = std::ranges::any_of(base->record_elements,
-                [&](const auto& candidate) {
-                    return support::vhdl_symbol(candidate.name) == element;
-                });
-            break;
-        }
-        case vh::TypeForm::scalar:
-        case vh::TypeForm::enumeration:
-        case vh::TypeForm::array:
-        case vh::TypeForm::physical:
-            selects_element = false;
-            break;
-        default:
-            return; // access, protected, file: selected through the value
-        }
-    }
-    if (!selects_element) {
-        issues.push_back({ "FSIM-ELAB-VHNAME-014",
-            "expanded name '" + prefix.text + "." + member.marker_argument
-                + "' does not denote a declaration of the construct named "
-                  "by its prefix",
-            member.source });
-    }
-}
-
-/// An expanded name whose prefix denotes a process, block, generate, loop or
-/// subprogram is only allowed within that construct (8.3). Name analysis
-/// stores the construct the prefix denotes (Name::construct, gate BD2 E1).
-void check_construct_expanded_name(
-    const semantic::SpecializedHirUnit& specialization,
-    const std::unordered_set<std::uint32_t>& excluded,
-    const vh::Expression& expression, std::vector<Issue>& issues)
-{
-    if (expression.kind != vh::ExpressionKind::name
-        || expression.marker != support::ExpressionMarker::none
-        || excluded.contains(expression.id.value())
-        || !expression.referenced_name) {
-        return;
-    }
-    const auto& name = *expression.referenced_name;
-    if (name.construct_parts != 1U || !name.construct.scope) {
-        return;
-    }
-    switch (name.construct.kind) {
-    case vh::ConstructKind::process:
-    case vh::ConstructKind::block:
-    case vh::ConstructKind::generate:
-    case vh::ConstructKind::loop:
-    case vh::ConstructKind::statement:
-    case vh::ConstructKind::subprogram:
-        break;
-    default:
-        return; // entity, architecture, package: named from anywhere
-    }
-    if (semantic::scope_within(specialization.design().semantics,
-            expression.scope, *name.construct.scope)) {
-        return;
-    }
-    issues.push_back({ "FSIM-ELAB-VHNAME-014",
-        "expanded name '" + std::string { name.text() }
-            + "' does not denote a declaration of the construct named "
-              "by its prefix",
-        expression.source });
-}
-
-void check_selected_names(const semantic::SpecializedHirUnit& specialization,
-    const vh::Unit& entity, const vh::Unit& architecture,
-    const UnitItems& items, std::vector<Issue>& issues)
-{
-    const auto& design = specialization.design();
-    const auto& hir = design.vhdl_hir;
-    // The actuals of generic maps are not analysis names (generics are
-    // globally static, 9.4.3), and the path of an external name is a
-    // hierarchy path, not an expanded name (8.7).
-    std::unordered_set<std::uint32_t> excluded;
-    for (const auto position : items.instances) {
-        for (const auto& association : hir.instances()[position].generic_map) {
-            if (association.expression) {
-                excluded.insert(association.expression->value());
-            }
-        }
-    }
-    for (const auto position : items.expressions) {
-        const auto& expression = hir.expressions()[position];
-        if (expression.kind == vh::ExpressionKind::call
-            && expression.marker == support::ExpressionMarker::vhdl_external
-            && !expression.operands.empty()) {
-            excluded.insert(expression.operands.front().value());
-        }
-    }
-    for (const auto position : items.expressions) {
-        const auto& expression = hir.expressions()[position];
-        if (!owned_by_unit(design, expression.scope, entity, architecture)) {
-            continue;
-        }
-        check_function_result_selection(specialization, expression, issues);
-        check_construct_expanded_name(
-            specialization, excluded, expression, issues);
-    }
-}
-
 } // namespace
 
 std::vector<VhdlHirTypeValidationIssue> check_vhdl_physical_name_rules(
@@ -394,7 +261,8 @@ std::vector<VhdlHirTypeValidationIssue> check_vhdl_physical_name_rules(
     const auto items
         = unit_items(specialization.design(), entity, architecture);
     check_physical_types(specialization, entity, architecture, items, issues);
-    check_selected_names(specialization, entity, architecture, items, issues);
+    // Expanded names whose prefix denotes a construct or a function (8.3)
+    // are typing's decision (FSIM-VHDL-NAME-010; gate BD2 K5).
     return issues;
 }
 

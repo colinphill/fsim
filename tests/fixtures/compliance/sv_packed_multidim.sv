@@ -15,7 +15,7 @@ module sv_packed_multidim;
   assign c[0] = q;
 
   initial begin
-    int failures = 0;
+    static int failures = 0;
     int i;
     logic [1:0] j;
     w = 32'h44332211;

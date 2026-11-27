@@ -14,6 +14,10 @@ entity vhdl_user_attribute_subtype_context is
   attribute scalar_bit of vhdl_user_attribute_subtype_context : entity is '1';
 end entity;
 
+-- The package prefix of an attribute name is resolved by visibility
+-- (1076-1993 6.6, 10.4): `use lib.pkg;` makes the package's simple name
+-- visible, `use lib.pkg.all;` only its declarations.
+use work.vhdl_user_attribute_subtype_context_types;
 use work.vhdl_user_attribute_subtype_context_types.all;
 architecture sim of vhdl_user_attribute_subtype_context is
   signal payload : integer;

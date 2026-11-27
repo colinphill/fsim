@@ -1,0 +1,41 @@
+/* DPI-C prototypes of the design's imports and exports (IEEE 1800-2023 35, Annex H). */
+#ifndef FSIM_DPI_HEADER_H
+#define FSIM_DPI_HEADER_H
+#include "svdpi.h"
+#ifdef __cplusplus
+extern "C" {
+#endif
+extern int fsim_svdpi_export_call_v3(const char* name, void** arguments, void* result);
+typedef struct fsim_dpi_p4_s_t {
+    int k;
+    short m;
+} fsim_dpi_p4_s_t;
+typedef struct fsim_dpi_p3_holder_t {
+    char b;
+    int n;
+} fsim_dpi_p3_holder_t;
+typedef struct fsim_dpi_p1_t {
+    int a;
+    int b;
+} fsim_dpi_p1_t;
+typedef struct fsim_dpi_p2_t {
+    char c;
+} fsim_dpi_p2_t;
+typedef struct fsim_dpi_holder_t {
+    short s;
+    int i;
+} fsim_dpi_holder_t;
+/* Imported function dpi_pt_wild */
+extern int dpi_pt_wild(const fsim_dpi_p4_s_t* x);
+/* Imported function dpi_pt_nested */
+extern int dpi_pt_nested(const fsim_dpi_p3_holder_t* x);
+/* Imported function dpi_pt_first */
+extern int dpi_pt_first(const fsim_dpi_p1_t* x);
+/* Imported function dpi_pt_second */
+extern short dpi_pt_second(const fsim_dpi_p2_t* x, unsigned int* y);
+/* Imported function dpi_pt_class */
+extern int dpi_pt_class(const fsim_dpi_holder_t* x);
+#ifdef __cplusplus
+}
+#endif
+#endif

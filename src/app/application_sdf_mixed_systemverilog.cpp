@@ -72,24 +72,6 @@ namespace {
         {
             const auto* const result
                 = unique(units_, unit_key(kind, identity));
-            if (semantic::detail::verify_lookup_shadow()) {
-                // BD2 E2 shadow (verify only): the 2ca63ec8 scan.
-                const semantic::sv::Unit* old_result = nullptr;
-                for (const auto& unit : hir_->units()) {
-                    if (unit.kind != kind || unit_identity(unit) != identity)
-                        continue;
-                    if (old_result != nullptr) {
-                        old_result = nullptr;
-                        break;
-                    }
-                    old_result = &unit;
-                }
-                if (old_result != result) {
-                    semantic::detail::lookup_shadow_mismatch(
-                        "application_sdf_mixed_systemverilog.cpp:"
-                        "OwnerIndex::find_unit: unit by kind and identity");
-                }
-            }
             return result;
         }
 
@@ -98,24 +80,6 @@ namespace {
         {
             const auto* const result
                 = unique(classes_, std::string { identity });
-            if (semantic::detail::verify_lookup_shadow()) {
-                // BD2 E2 shadow (verify only): the 2ca63ec8 scan.
-                const semantic::sv::ClassDeclaration* old_result = nullptr;
-                for (const auto& declaration : hir_->classes()) {
-                    if (declaration.canonical_identity != identity)
-                        continue;
-                    if (old_result != nullptr) {
-                        old_result = nullptr;
-                        break;
-                    }
-                    old_result = &declaration;
-                }
-                if (old_result != result) {
-                    semantic::detail::lookup_shadow_mismatch(
-                        "application_sdf_mixed_systemverilog.cpp:"
-                        "OwnerIndex::find_class: class by identity");
-                }
-            }
             return result;
         }
 
@@ -127,35 +91,6 @@ namespace {
                 = found == assertions_.end() || found->second.count != 1U
                 ? AssertionOwner { }
                 : found->second.owner;
-            if (semantic::detail::verify_lookup_shadow()) {
-                // BD2 E2 shadow (verify only): the 2ca63ec8 scan.
-                AssertionOwner old_result;
-                bool ambiguous = false;
-                for (const auto& unit : hir_->units()) {
-                    for (const auto& assertion : unit.concurrent_assertions) {
-                        const auto candidate
-                            = unit_identity(unit) + "." + assertion.name;
-                        if (candidate != identity)
-                            continue;
-                        if (old_result.assertion != nullptr) {
-                            ambiguous = true;
-                            break;
-                        }
-                        old_result = { &unit, &assertion };
-                    }
-                    if (ambiguous)
-                        break;
-                }
-                if (ambiguous)
-                    old_result = { };
-                if (old_result.unit != result.unit
-                    || old_result.assertion != result.assertion) {
-                    semantic::detail::lookup_shadow_mismatch(
-                        "application_sdf_mixed_systemverilog.cpp:"
-                        "OwnerIndex::find_assertion: assertion by owner "
-                        "identity");
-                }
-            }
             return result;
         }
 

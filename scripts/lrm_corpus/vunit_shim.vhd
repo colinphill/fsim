@@ -62,7 +62,6 @@ package vunit_shim_pkg is
   procedure check_equal(constant got : in std_ulogic; constant expected : in std_ulogic; constant msg : in string := "");
   procedure check_equal(constant got : in std_ulogic; constant expected : in boolean; constant msg : in string := "");
   procedure check_equal(constant got : in boolean; constant expected : in std_ulogic; constant msg : in string := "");
-  procedure check_equal(constant got : in bit; constant expected : in bit; constant msg : in string := "");
   procedure check_equal(constant got : in character; constant expected : in character; constant msg : in string := "");
   procedure check_equal(constant got : in string; constant expected : in string; constant msg : in string := "");
   procedure check_equal(constant got : in time; constant expected : in time; constant msg : in string := "");
@@ -94,7 +93,7 @@ package body vunit_shim_pkg is
     writeline(output, output_line);
   end procedure;
 
-  function result(str : string) return string is
+  function result(str : string := "") return string is
   begin
     return check_result_tag & str;
   end function;
@@ -330,12 +329,6 @@ package body vunit_shim_pkg is
     check_result((expected = '1') = got and (expected = '0' or expected = '1'),
       "check_equal got " & boolean'image(got) & " expected "
       & std_ulogic'image(expected), msg);
-  end procedure;
-
-  procedure check_equal(constant got : in bit; constant expected : in bit; constant msg : in string := "") is
-  begin
-    check_result(got = expected, "check_equal got " & bit'image(got)
-      & " expected " & bit'image(expected), msg);
   end procedure;
 
   procedure check_equal(constant got : in character; constant expected : in character; constant msg : in string := "") is

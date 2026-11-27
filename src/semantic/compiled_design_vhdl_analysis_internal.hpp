@@ -398,6 +398,22 @@ struct Denotation {
     support::SymbolId served;
 };
 
+/// The base type of a subtype indication as the typing gives it
+/// (Types::of_subtype, compiled_design_vhdl_typing_types.cpp): the root of
+/// its type mark's target, else the STANDARD declaration its written type
+/// mark denotes (16.3: NATURAL denotes INTEGER), else the declaration it
+/// selects (6.3). A disengaged identity when it is not known.
+[[nodiscard]] vhdl::TypeIdentity vhdl_base_type_of(
+    const CompiledDesign& design, const vhdl::SubtypeIndication& subtype);
+
+/// 12.3, 4.5.1: whether two overloadable declarations (subprograms,
+/// enumeration literals, subprogram aliases) have the same parameter and
+/// result type profile, by root type identity (lookup.cpp profile_of).
+/// False when either profile is not known yet (a generic subprogram
+/// instance, a type not determined).
+[[nodiscard]] bool same_overload_profile(const CompiledDesign& design,
+    const vhdl::Declaration& a, const vhdl::Declaration& b);
+
 /// Visibility over Regions (lookup.cpp).
 class Lookup {
 public:
@@ -462,6 +478,20 @@ private:
     /// What an interface package `declaration` (6.5.5, no region of its
     /// own) denotes: the region of its generic package template.
     [[nodiscard]] Denotation template_of(const vhdl::Declaration& declaration) const;
+
+    /// What the alias `alias` without a signature denotes as a prefix
+    /// (6.6.1, 6.6.2, 8.3): what its aliased name denotes, through aliases
+    /// of aliases. None when `alias` is no such alias or its aliased name
+    /// has no stored result.
+    [[nodiscard]] std::optional<Denotation> aliased(
+        const vhdl::Declaration& alias, std::optional<ScopeId> from) const;
+
+    /// The declarations of the architecture body `from` is written in
+    /// named `designator`, when `entity` is the region of the entity
+    /// declaration that architecture body corresponds to (VHDL-2008 on:
+    /// 8.3, 12.3); none otherwise.
+    [[nodiscard]] const Region* corresponding_architecture(
+        ScopeId entity, ScopeId from) const;
 
     const Regions& regions_;
 };
@@ -528,6 +558,20 @@ enum class NameRole : std::uint8_t {
     /// signal GUARD). Nothing stored: no GUARD signal is visible, which
     /// elaboration reports (FSIM-ELAB-VHDLGUARD-001).
     implicit_guard,
+    /// The attribute designator of an attribute specification (7.2): an
+    /// attribute declaration visible at the specification (a user one, or
+    /// FOREIGN of STD.STANDARD). Resolved by visibility without the
+    /// visibility errors; a designator that is not visible, is ambiguous
+    /// or denotes no attribute is FSIM-VHDL-SEM-099, reported from that
+    /// resolution. Only an attribute found is stored.
+    attribute_designator,
+    /// The generate specification of a block configuration written as a
+    /// name (3.4.2): a constant or other value visible where the enclosing
+    /// block configuration's items are (12.3), or an alternative label of
+    /// the configured if or case generate statement, which visibility does
+    /// not find. Resolved by visibility without an error; only a result
+    /// found is stored.
+    generate_specification,
 };
 
 /// One visibility-resolved name and the site it is resolved at (a Name
@@ -567,6 +611,12 @@ struct NameSite {
     /// component region whose local generics and ports are visible by
     /// selection there (12.3 k, l), hiding any directly visible homograph.
     std::optional<ScopeId> locals;
+    /// The walk delivered a Name of the same source text in the same region
+    /// before (the same occurrence projected into the HIR twice: a type
+    /// declaration's own subtype indication and its type definition's base,
+    /// scalar range and index constraints). It is resolved as the first was,
+    /// and reported only there.
+    bool repeated { };
 };
 
 /// Every visibility-resolved Name of `unit` (walk.cpp): its expressions
@@ -611,5 +661,10 @@ void visit_names(vhdl::Hir& hir, const vhdl::Unit& unit,
 /// `\ext.id\.x`), each interned with support::vhdl_symbol; empty for a
 /// malformed text. A simple name is one part.
 [[nodiscard]] std::vector<support::SymbolId> selected_parts(const vhdl::Name& name);
+
+/// The symbol of a declaration's designator as its region declares it
+/// (Region::declared): an extended identifier keeps its spelling (15.4.3),
+/// a basic one is case folded.
+[[nodiscard]] support::SymbolId declaration_symbol(const vhdl::Declaration& d);
 
 } // namespace fsim::semantic::vhdl_names

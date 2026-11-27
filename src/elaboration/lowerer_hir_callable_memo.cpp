@@ -5,6 +5,7 @@
 // reads no process state is the same in every process up to register and
 // instruction numbering, so later processes renumber the first recording.
 #include "lowerer_internal.hpp"
+#include "fsim/support/trace.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -342,13 +343,13 @@ bool same_hir_callable_body(const HirCallableBodyRecording& left,
 std::optional<std::string> Lowerer::hir_callable_body_memo_key(
     const HirCallableFrame& frame) const
 {
-    static const bool trace
-        = std::getenv("FSIM_HIR_BODY_MEMO_TRACE") != nullptr;
     const auto refuse = [&](const std::string_view reason)
         -> std::optional<std::string> {
-        if (trace && !frame.memo_key.empty()) {
-            std::cerr << "[fsim-hir-lower] body-memo no key "
-                      << frame.memo_key << ": " << reason << '\n';
+        if (!frame.memo_key.empty()
+            && support::trace_enabled(support::TraceChannel::hir_frames)) {
+            support::trace(support::TraceChannel::hir_frames,
+                "body-memo no key " + frame.memo_key + ": "
+                    + std::string { reason });
         }
         return std::nullopt;
     };
@@ -372,18 +373,11 @@ std::optional<std::string> Lowerer::hir_callable_body_memo_key(
         || holds(frame.argument_is_container)) {
         return refuse("formals");
     }
-    // A static integer actual binds its formal like a generic; the frame key
-    // holds its value.
-    const auto static_actual = [&](const HirGenericBinding& binding) {
-        return std::ranges::find(frame.formals, binding.formal)
-            != frame.formals.end()
-            && std::ranges::find(frame.static_integer_bindings,
-                   binding.formal,
-                   &std::pair<semantic::DeclarationId, std::int64_t>::first)
-            != frame.static_integer_bindings.end();
-    };
-    if (!std::ranges::all_of(frame.generic_bindings, static_actual)
-        || frame.enclosing_callable_invocation_identity
+    // A static integer actual is no frame binding: its value is in the
+    // frame key and, while the body lowers, in the frame's derived
+    // parameter unit (K4 B3). A callee's generics are its specialization's,
+    // and a class method's parameters its class unit's (refused above).
+    if (frame.enclosing_callable_invocation_identity
         || !frame.static_variables.empty()
         || !frame.static_string_variables.empty()
         || !frame.static_container_variables.empty()
@@ -459,25 +453,21 @@ std::optional<HirCallableBodyRecording> Lowerer::record_hir_callable_body(
     const RegisterId invocation_begin,
     std::vector<HirCallableBodyRecording::DebugName> debug_names) const
 {
-    // FSIM_HIR_BODY_MEMO_TRACE prints why a body is not recorded.
-    static const bool trace
-        = std::getenv("FSIM_HIR_BODY_MEMO_TRACE") != nullptr;
+    // The hir-frames channel records why a body is not recorded.
     const auto refuse = [&](const std::string_view reason,
                             const Operation* operation = nullptr)
         -> std::optional<HirCallableBodyRecording> {
-        if (trace) {
-            std::cerr << "[fsim-hir-lower] body-memo refused "
-                      << hir_callable_frames_[callable].memo_key << ": "
-                      << reason;
+        if (support::trace_enabled(support::TraceChannel::hir_frames)) {
+            std::string message = "body-memo refused "
+                + hir_callable_frames_[callable].memo_key + ": "
+                + std::string { reason };
             if (operation != nullptr) {
-                std::cerr << ' '
-                          << visit_operation(
-                                 [](const auto& op) {
-                                     return typeid(op).name();
-                                 },
-                                 *operation);
+                message += ' ';
+                message += visit_operation(
+                    [](const auto& op) { return typeid(op).name(); },
+                    *operation);
             }
-            std::cerr << '\n';
+            support::trace(support::TraceChannel::hir_frames, message);
         }
         return std::nullopt;
     };

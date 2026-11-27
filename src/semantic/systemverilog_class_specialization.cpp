@@ -4,6 +4,7 @@
 #include "fsim/semantic/compiled_design_specialization.hpp"
 #include "fsim/semantic/systemverilog_structure_image.hpp"
 #include "fsim/semantic/systemverilog_type_state.hpp"
+#include "fsim/semantic/trace_location.hpp"
 #include "fsim/support/index_distance.hpp"
 #include "fsim/support/stack_growth.hpp"
 
@@ -153,8 +154,22 @@ struct Environment {
     // Actuals folded in the design element instance being lowered, by the
     // expression of the actual.
     std::map<ExpressionId, ValueBinding> instance_actuals;
+    // Type actuals named through a type parameter of that instance
+    // (ClassInstanceActual::type), by the expression of the actual.
+    std::map<ExpressionId, TypeBinding> instance_types;
     std::map<TypeId, TypeBinding> types;
 };
+
+// The canonical identity of a type a class declares (a structure or union)
+// selected through class specialization `specialization` (`X::t`, IEEE
+// 1800-2023 8.25.1): each specialization declares a type of its own (8.25),
+// so its identity names the specialization.
+std::string class_scope_canonical(
+    const std::string_view specialization, const std::string_view canonical)
+{
+    return "class-scope{" + encoded(specialization) + "}" + std::string {
+        canonical };
+}
 
 struct ResolvedActual {
     std::optional<std::string> formal;
@@ -302,6 +317,9 @@ public:
         static const Environment empty;
         const auto environment = environments_.find(context);
         const auto owner = materialized_.find(context);
+        const std::string owner_identity = owner == materialized_.end()
+            ? type.class_identity
+            : result_.specializations[owner->second].declaration_identity;
         const auto errors = result_.errors.size();
         // Actuals that read the instantiating design element's parameters
         // have the values folded in that instance (IEEE 1800-2023 8.25,
@@ -312,6 +330,30 @@ public:
                 instance = environment->second;
             }
             for (const auto& actual : instance_actuals) {
+                // A type named through a type parameter of the instance is
+                // the typedef of the specialization that parameter's class
+                // denotes there (8.25.1).
+                if (actual.type) {
+                    auto bound = instance_type(
+                        actual, instance, owner_identity, source);
+                    if (support::trace_enabled(
+                            support::TraceChannel::specialization)) {
+                        support::trace(support::TraceChannel::specialization,
+                            trace_location(semantics_, source),
+                            "class type actual of '" + type.class_identity
+                                + "' named through a type parameter of the "
+                                  "instance: "
+                                + (bound ? bound->canonical
+                                         : std::string { "(unresolved)" }));
+                    }
+                    if (!bound) {
+                        discard_errors(errors);
+                        return std::nullopt;
+                    }
+                    instance.instance_types.insert_or_assign(
+                        actual.expression, std::move(*bound));
+                    continue;
+                }
                 ValueBinding bound;
                 bound.display = actual.text;
                 if (actual.real) {
@@ -340,11 +382,7 @@ public:
         auto identity = nested_specialization(*target, type,
             !instance_actuals.empty() ? instance
             : environment == environments_.end() ? empty : environment->second,
-            owner == materialized_.end()
-                ? type.class_identity
-                : result_.specializations[owner->second]
-                      .declaration_identity,
-            source);
+            owner_identity, source);
         discard_errors(errors);
         return identity;
     }
@@ -542,14 +580,9 @@ public:
             }
         }
         std::unordered_set<std::string> default_identities;
-        // BD2 E2 shadow (verify only): the 2ca63ec8 vector of identities.
-        std::vector<std::string> old_default_identities;
         for (const auto* declaration : defaults) {
             if (auto identity
                 = specialize(*declaration, { }, declaration->source)) {
-                if (semantic::detail::verify_lookup_shadow()) {
-                    old_default_identities.push_back(*identity);
-                }
                 default_identities.insert(std::move(*identity));
             }
         }
@@ -657,15 +690,6 @@ public:
             specialization.default_specialization
                 = default_identities.contains(
                     specialization.specialization_identity);
-            if (semantic::detail::verify_lookup_shadow()
-                && specialization.default_specialization
-                    != (std::ranges::find(old_default_identities,
-                            specialization.specialization_identity)
-                        != old_default_identities.end())) {
-                semantic::detail::lookup_shadow_mismatch(
-                    "systemverilog_class_specialization.cpp:run: "
-                    "default specialization identity");
-            }
         }
         std::ranges::sort(result_.specializations,
             {}, &ClassSpecialization::specialization_identity);
@@ -844,33 +868,6 @@ private:
             found != class_suffixes_.end()) {
             for (const auto* declaration : found->second) {
                 add(declaration);
-            }
-        }
-        if (semantic::detail::verify_lookup_shadow()) {
-            // BD2 E2 shadow (verify only): the 2ca63ec8 identity-order
-            // walks (relation resolution with by_name, the qualified-name
-            // walk without). The callers use the count and, for one match,
-            // the class, so compare the distinct matches as a set.
-            std::vector<const ClassDeclaration*> old_matched;
-            for (const auto& [identity, declaration] : classes_) {
-                const bool match = by_name
-                    ? (declaration->name == spelling || identity == spelling
-                        || identity.ends_with("::" + std::string { spelling }))
-                    : (identity == spelling
-                        || identity.ends_with("::" + std::string { spelling }));
-                if (match
-                    && std::ranges::find(old_matched, declaration)
-                        == old_matched.end()) {
-                    old_matched.push_back(declaration);
-                }
-            }
-            auto new_sorted = matched;
-            std::ranges::sort(new_sorted);
-            std::ranges::sort(old_matched);
-            if (new_sorted != old_matched) {
-                semantic::detail::lookup_shadow_mismatch(
-                    "systemverilog_class_specialization.cpp:"
-                    "matching_classes: classes by name/identity/suffix");
             }
         }
         return matched;
@@ -1812,26 +1809,87 @@ private:
             const bool hit = found != type_by_identity().end()
                 && (separator == std::string_view::npos
                     || wanted.ends_with("::" + std::string { spelling }));
-            if (semantic::detail::verify_lookup_shadow()) {
-                // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
-                const auto old_found = std::ranges::find_if(candidates,
-                    [&](const TypeDefinition* definition) {
-                        return declaration_identity(definition->declaration)
-                            == wanted;
-                    });
-                const TypeDefinition* old_type
-                    = old_found == candidates.end() ? nullptr : *old_found;
-                if (old_type != (hit ? found->second : nullptr)) {
-                    semantic::detail::lookup_shadow_mismatch(
-                        "systemverilog_class_specialization.cpp:"
-                        "typedef_by_spelling: first candidate of identity");
-                }
-            }
             if (hit) {
                 return found->second->id;
             }
         }
         return std::nullopt;
+    }
+
+    // Whether typedef `definition`, selected as written by `input` through
+    // the class type `bound` (`X::t`, 8.25.1), renames a type the
+    // specialization `bound` names resolves (`typedef U [1:0] t`).
+    bool class_scope_renames(const TypeReference& bound,
+        const TypeDefinition& definition, const TypeReference& input) const
+    {
+        return definition.members.empty()
+            && environments_.contains(bound.class_specialization)
+            && !input.packed_range && input.packed_dimensions.empty();
+    }
+
+    // The type such a typedef renames, resolved in the environment of the
+    // specialization `bound` names.
+    std::optional<TypeBinding> class_scope_alias(const TypeReference& bound,
+        const TypeDefinition& definition, const TypeReference& input,
+        const SourceSpanId source)
+    {
+        const auto bound_environment
+            = environments_.find(bound.class_specialization)->second;
+        auto aliased = definition.base;
+        aliased.target.source = input.target.source;
+        return type(std::move(aliased), bound_environment,
+            bound.class_identity, source);
+    }
+
+    // A type actual named through a type parameter of the instance being
+    // lowered (ClassInstanceActual::type, `E #(V::t)`, 8.25.1): the typedef
+    // of the specialization the parameter's class names there. A typedef
+    // that renames a type has the canonical identity type() gives it
+    // selected through a class type parameter (`C #(type X) ... E #(X::t)`);
+    // a structure or union the class declares names the specialization
+    // (class_scope_canonical).
+    std::optional<TypeBinding> instance_type(const ClassInstanceActual& actual,
+        const Environment& environment, const std::string_view owner,
+        const SourceSpanId source)
+    {
+        // A type parameter of the instance named as the actual (`C #(U)`):
+        // the type the instance binds it to.
+        if (actual.type && !actual.scope_class) {
+            return type(*actual.type, Environment { }, owner, source);
+        }
+        const auto* definition = record_for(types_, actual.scoped_typedef);
+        if (!actual.type || !actual.scope_class || definition == nullptr) {
+            return std::nullopt;
+        }
+        const auto scope = type(*actual.scope_class, environment, owner,
+            source);
+        if (!scope) {
+            return std::nullopt;
+        }
+        TypeReference input;
+        input.target.target = actual.scoped_typedef;
+        input.target.source = actual.type->target.source;
+        input.named = true;
+        if (class_scope_renames(scope->type, *definition, input)) {
+            return class_scope_alias(scope->type, *definition, input, source);
+        }
+        if (definition->members.empty()) {
+            // A class with no specialization environment (no parameters):
+            // the type it renames, as the instance resolved it.
+            return type(*actual.type, Environment { }, owner, source);
+        }
+        auto binding = type(std::move(input), Environment { }, owner, source);
+        if (!binding) {
+            return std::nullopt;
+        }
+        if (!scope->type.class_specialization.empty()) {
+            binding->canonical = class_scope_canonical(
+                scope->type.class_specialization, binding->canonical);
+        }
+        // Resolved in the unit the class's actuals derive, so its members
+        // are typed and sized there (sv::ClassScopeUnit).
+        binding->type = *actual.type;
+        return binding;
     }
 
     std::optional<TypeBinding> type(TypeReference input,
@@ -1855,20 +1913,88 @@ private:
                 return type(*named->type, environment, owner, source);
             }
         }
-        if (!input.target.target.valid() && input.class_identity.empty()
+        // `X::T` with X a type parameter names the typedef of the class X
+        // is bound to here, whatever class the analysis took X's default
+        // for (IEEE 1800-2023 8.25.1).
+        if (input.class_identity.empty()
             && !input.container_form && input.unpacked_dimensions.empty()
             && input.target.spelling.find("::") != std::string::npos) {
             if (const auto scoped = type_parameter_scoped_typedef(
                     input.target.spelling, environment, owner)) {
-                input.target.target = *scoped;
-                input.executable_width.reset();
+                // The typedef reads the parameters of the specialization
+                // the type parameter is bound to, so it is resolved in that
+                // specialization's environment (IEEE 1800-2023 8.25.1).
+                const auto first = input.target.spelling.find("::");
+                const auto* bound = bound_type_parameter(
+                    std::string_view { input.target.spelling }.substr(
+                        0U, first),
+                    environment, owner);
+                const auto* definition = record_for(types_, *scoped);
+                if (bound != nullptr && definition != nullptr
+                    && class_scope_renames(bound->type, *definition, input)) {
+                    return class_scope_alias(
+                        bound->type, *definition, input, source);
+                }
+                if (!input.target.target.valid()) {
+                    input.target.target = *scoped;
+                    input.executable_width.reset();
+                }
+            }
+        }
+        // `C#(A)::t`: a typedef selected through an explicit
+        // specialization of class C (IEEE 1800-2023 8.23, 8.25.1), as
+        // analysis stored it (the qualifier's class, with C's actuals on the
+        // reference), names the type it renames in that specialization.
+        if (input.target.target.valid() && input.class_identity.empty()
+            && input.qualifier.analyzed && !input.qualifier.type_parameter
+            && !input.qualifier.class_identity.empty()
+            && !input.interface_parameter_actuals.empty()
+            && !input.container_form && input.unpacked_dimensions.empty()) {
+            TypeReference scope;
+            scope.value_form = TypeForm::class_handle;
+            scope.class_identity = input.qualifier.class_identity;
+            scope.interface_parameter_actuals
+                = input.interface_parameter_actuals;
+            scope.target.source = input.target.source;
+            const auto bound = type(std::move(scope), environment, owner,
+                source);
+            const auto* definition = record_for(types_, input.target.target);
+            if (bound && definition != nullptr
+                && class_scope_renames(bound->type, *definition, input)) {
+                return class_scope_alias(
+                    bound->type, *definition, input, source);
             }
         }
         if (input.target.target.valid()) {
             const auto replacement = environment.types.find(
                 input.target.target);
-            if (replacement != environment.types.end()) {
+            if (replacement != environment.types.end()
+                && !input.packed_over_named_type) {
                 return replacement->second;
+            }
+            // `U [1:0]` with U bound here: the declared dimensions come
+            // before the bound type's own, which must be a packed type
+            // (IEEE 1800-2023 7.4.1).
+            if (replacement != environment.types.end()) {
+                for (auto& dimension : input.packed_dimensions) {
+                    if (!resolve_range(dimension, environment, owner,
+                            source)) {
+                        return std::nullopt;
+                    }
+                }
+                if (compose_packed_dimensions_over(input,
+                        replacement->second.type,
+                        [this](const TypeId id) {
+                            return record_for(types_, id);
+                        })
+                    != NamedPackedDimensions::composed) {
+                    report(ClassSpecializationErrorKind::unresolved_member,
+                        std::string { owner }, source,
+                        "packed dimensions over '" + input.target.spelling
+                            + "', whose actual type is not a packed type "
+                              "(IEEE 1800-2023 7.4.1)");
+                    return std::nullopt;
+                }
             }
             // A typedef of a class type (`typedef C#(T) this_type`) denotes
             // that class type, its actuals bound where the typedef is
@@ -1913,8 +2039,7 @@ private:
                 && input.unpacked_dimensions.empty() && !input.packed_range
                 && (type_parameter_types_.contains(
                         definition->base.target.target)
-                    || (!definition->base.target.target.valid()
-                        && definition->base.target.spelling.find("::")
+                    || (definition->base.target.spelling.find("::")
                             != std::string::npos
                         && type_parameter_scoped_typedef(
                             definition->base.target.spelling, environment,
@@ -2389,7 +2514,26 @@ private:
                     ? record_for(declarations_,
                           *expression->referenced_name->selected)
                     : nullptr;
-                if (declaration != nullptr && declaration->declared_type) {
+                if (expression != nullptr && expression->referenced_name
+                    && !expression->referenced_name->selected
+                    && expression->referenced_name->class_scoped) {
+                    // A dependent name `X::t` (X a type parameter, marked
+                    // by analysis) names a type in the environment X is
+                    // bound in (IEEE 1800-2023 8.25.1, 6.20.3).
+                    const auto& name = *expression->referenced_name;
+                    TypeReference type_actual;
+                    type_actual.target.spelling = name.spelling;
+                    type_actual.target.source = expression->source;
+                    type_actual.named = true;
+                    type_actual.source_order = name.source_order;
+                    // The type parameter analysis stored with the dependent
+                    // name (gate BD2 K3): the type is selected through it,
+                    // never through its spelling.
+                    type_actual.qualifier = name.qualifier;
+                    retained.kind = ActualKind::type;
+                    retained.type = std::move(type_actual);
+                    retained.expression.reset();
+                } else if (declaration != nullptr && declaration->declared_type) {
                     TypeReference type_actual;
                     type_actual.target.target = *declaration->declared_type;
                     type_actual.target.source = expression->source;
@@ -2414,27 +2558,6 @@ private:
                             named != classes_by_name_.end()
                             && named->second.size() == 1U) {
                             named_class = named->second.front();
-                        }
-                        if (semantic::detail::verify_lookup_shadow()) {
-                            // BD2 E2 shadow (verify only): the 2ca63ec8
-                            // loop (the one class of that name, else none).
-                            const ClassDeclaration* old_class = nullptr;
-                            for (const auto& [candidate_identity, candidate] :
-                                classes_) {
-                                if (candidate->name != expression->text) {
-                                    continue;
-                                }
-                                if (old_class != nullptr) {
-                                    old_class = nullptr;
-                                    break;
-                                }
-                                old_class = candidate;
-                            }
-                            if (old_class != named_class) {
-                                semantic::detail::lookup_shadow_mismatch(
-                                    "systemverilog_class_specialization.cpp:"
-                                    "class actual by name: unique class");
-                            }
                         }
                     }
                     if (named_class != nullptr) {
@@ -2490,6 +2613,18 @@ private:
             ResolvedActual retained { actual.formal, actual.kind,
                 actual.expression, actual.type, std::nullopt,
                 std::nullopt, actual.source };
+            // A type the instance being lowered resolved (`E #(V::t)`).
+            if (const auto found = actual.expression
+                    ? environment.instance_types.find(*actual.expression)
+                    : environment.instance_types.end();
+                found != environment.instance_types.end()) {
+                retained.kind = ActualKind::type;
+                retained.expression.reset();
+                retained.type.reset();
+                retained.resolved_type = found->second;
+                actuals.push_back(std::move(retained));
+                continue;
+            }
             normalize_type_actual(retained, target, index, owner);
             if (retained.kind == ActualKind::expression
                 && retained.expression) {
@@ -3021,25 +3156,6 @@ private:
         const auto* const result = found == constraints_by_identity_.end()
             ? nullptr
             : found->second;
-        if (semantic::detail::verify_lookup_shadow()) {
-            // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
-            const ClassConstraint* old_result = nullptr;
-            for (const auto& [class_identity, declaration] : classes_) {
-                (void)class_identity;
-                const auto old_found = std::ranges::find(
-                    declaration->constraints, identity,
-                    &ClassConstraint::canonical_identity);
-                if (old_found != declaration->constraints.end()) {
-                    old_result = &*old_found;
-                    break;
-                }
-            }
-            if (old_result != result) {
-                semantic::detail::lookup_shadow_mismatch(
-                    "systemverilog_class_specialization.cpp:constraint_for: "
-                    "first class constraint by identity");
-            }
-        }
         return result;
     }
 
@@ -3056,25 +3172,6 @@ private:
                 const auto property_exists = [&](const std::string_view identity) {
                     const bool result = property_identities_.contains(
                         std::string { identity });
-                    if (semantic::detail::verify_lookup_shadow()) {
-                        // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
-                        const bool old_result = std::ranges::any_of(
-                            hir_.classes(),
-                            [&](const ClassDeclaration& declaration) {
-                                return std::ranges::any_of(
-                                    declaration.properties,
-                                    [&](const ClassProperty& property) {
-                                        return property.canonical_identity
-                                            == identity;
-                                    });
-                            });
-                        if (old_result != result) {
-                            semantic::detail::lookup_shadow_mismatch(
-                                "systemverilog_class_specialization.cpp:"
-                                "constraint_expression_resolves: property "
-                                "identity exists");
-                        }
-                    }
                     return result;
                 };
                 // A component without a scope is a member of the structure
@@ -3102,24 +3199,6 @@ private:
             if (binding.kind == ConstraintReferenceKind::method) {
                 const auto found = method_identities_.contains(
                     binding.canonical_identity);
-                if (semantic::detail::verify_lookup_shadow()) {
-                    // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
-                    const auto old_found = std::ranges::any_of(
-                        hir_.classes(),
-                        [&](const ClassDeclaration& declaration) {
-                            return std::ranges::any_of(declaration.methods,
-                                [&](const ClassMethod& method) {
-                                    return method.canonical_identity
-                                        == binding.canonical_identity;
-                                });
-                        });
-                    if (old_found != found) {
-                        semantic::detail::lookup_shadow_mismatch(
-                            "systemverilog_class_specialization.cpp:"
-                            "constraint_expression_resolves: method identity "
-                            "exists");
-                    }
-                }
                 if (!found) {
                     return false;
                 }
@@ -3660,18 +3739,16 @@ std::optional<ClassSpecializationId> ClassSpecializationIndex::specialize(
             : std::string_view { },
         source, instance_actuals);
     index_from(first);
-    static const bool trace
-        = std::getenv("FSIM_SV_CLASS_SPEC_TRACE") != nullptr;
-    if (trace) {
-        std::fprintf(stderr, "[fsim-sv-class-spec] demand %s actuals=%zu "
-                             "instance=%zu context=%s -> %s\n",
-            type.class_identity.c_str(),
-            type.interface_parameter_actuals.size(),
-            instance_actuals.size(),
-            context && *context < first
-                ? at(*context).specialization_identity.c_str()
-                : "-",
-            identity ? identity->c_str() : "(failed)");
+    if (support::trace_enabled(support::TraceChannel::sv_class_spec)) {
+        support::trace(support::TraceChannel::sv_class_spec,
+            "demand " + type.class_identity + " actuals="
+                + std::to_string(type.interface_parameter_actuals.size())
+                + " instance=" + std::to_string(instance_actuals.size())
+                + " context="
+                + (context && *context < first
+                        ? at(*context).specialization_identity
+                        : std::string { "-" })
+                + " -> " + (identity ? *identity : std::string { "(failed)" }));
     }
     return identity ? find(*identity) : std::nullopt;
 }
@@ -3861,8 +3938,89 @@ ClassSpecializationIndex::generated_specializations(
 bool ClassSpecializationIndex::bound(const ClassSpecializationId id) const
 {
     return id < size()
-        && (!at(id).generate_environment.empty()
-            || !binding_frame(id).empty());
+        && (!at(id).generate_environment.empty() || parameterized(id));
+}
+
+bool ClassSpecializationIndex::parameterized(
+    const ClassSpecializationId id) const
+{
+    std::optional current { id };
+    for (std::size_t depth { };
+         current && *current < size() && depth <= size(); ++depth) {
+        if (!at(*current).parameters.empty()) {
+            return true;
+        }
+        current = base(*current);
+    }
+    return false;
+}
+
+std::vector<SpecializedHirActualIdentity>
+ClassSpecializationIndex::unit_actual_identities(
+    const ClassSpecializationId id, const ParameterIdentity& value) const
+{
+    std::vector<SpecializedHirActualIdentity> actuals;
+    if (!parameterized(id)) {
+        return actuals;
+    }
+    // A localparam of the chain is the unit's to evaluate, also when a
+    // parameter's actual reads it: no context binding binds it.
+    std::unordered_set<std::uint32_t> localparams;
+    std::optional chain { id };
+    for (std::size_t depth { };
+         chain && *chain < size() && depth <= size(); ++depth) {
+        for (const auto& property : at(*chain).properties) {
+            if (property.parameter) {
+                localparams.insert(property.declaration.value());
+            }
+        }
+        chain = base(*chain);
+    }
+    std::unordered_set<std::uint32_t> seen;
+    const auto add = [&](SpecializedHirActualIdentity actual) {
+        if (seen.insert(actual.declaration.value()).second) {
+            actuals.push_back(std::move(actual));
+        }
+    };
+    std::optional current { id };
+    for (std::size_t depth { };
+         current && *current < size() && depth <= size(); ++depth) {
+        const auto& specialization = at(*current);
+        for (const auto& parameter : specialization.parameters) {
+            SpecializedHirActualIdentity actual;
+            actual.declaration = parameter.declaration;
+            actual.identity = parameter.canonical_identity;
+            actual.source = parameter.source;
+            if (parameter.type_parameter) {
+                actual.systemverilog_type = parameter.type;
+            } else {
+                actual.actual_expression = parameter.expression;
+                if (value) {
+                    if (auto encoded = value(parameter)) {
+                        actual.identity = std::move(*encoded);
+                    }
+                }
+            }
+            add(std::move(actual));
+        }
+        // An actual folded from the instantiating specialization's
+        // parameters reads them in the class unit too.
+        for (const auto& parameter : specialization.parameters) {
+            for (const auto& [formal, expression] :
+                parameter.context_bindings) {
+                if (localparams.contains(formal.value())) {
+                    continue;
+                }
+                SpecializedHirActualIdentity actual;
+                actual.declaration = formal;
+                actual.identity = "class-context-expression";
+                actual.actual_expression = expression;
+                add(std::move(actual));
+            }
+        }
+        current = base(*current);
+    }
+    return actuals;
 }
 
 std::optional<ClassSpecializationId> ClassSpecializationIndex::base(
@@ -3906,55 +4064,6 @@ const SpecializedClassMethod* ClassSpecializationIndex::method(
     return found == methods.end() ? nullptr : &*found;
 }
 
-CompiledBindingFrame ClassSpecializationIndex::binding_frame(
-    const ClassSpecializationId id) const
-{
-    CompiledBindingFrame frame;
-    std::optional current { id };
-    for (std::size_t depth { }; current && depth <= size(); ++depth) {
-        for (const auto& parameter : at(*current).parameters) {
-            CompiledActualBinding binding;
-            binding.formal = parameter.declaration;
-            if (parameter.type_parameter) {
-                binding.systemverilog_type = parameter.type;
-            } else {
-                binding.expression = parameter.expression;
-            }
-            frame.push_back(std::move(binding));
-        }
-        // A localparam of a parameterized class depends on its parameters,
-        // so an actual naming it is evaluated through this frame (IEEE
-        // 1800-2017 8.25).
-        if (!at(*current).parameters.empty()) {
-            for (const auto& property : at(*current).properties) {
-                if (property.parameter && property.initializer) {
-                    CompiledActualBinding binding;
-                    binding.formal = property.declaration;
-                    binding.expression = property.initializer;
-                    frame.push_back(std::move(binding));
-                }
-            }
-        }
-        // An actual folded from the instantiating specialization's
-        // parameters reads them through this frame.
-        for (const auto& parameter : at(*current).parameters) {
-            for (const auto& [formal, expression] :
-                parameter.context_bindings) {
-                if (std::ranges::find(frame, formal,
-                        &CompiledActualBinding::formal) != frame.end()) {
-                    continue;
-                }
-                CompiledActualBinding binding;
-                binding.formal = formal;
-                binding.expression = expression;
-                frame.push_back(std::move(binding));
-            }
-        }
-        current = base(*current);
-    }
-    return frame;
-}
-
 std::vector<ClassInstanceActual> class_instance_actuals(
     const SpecializedHirUnit& unit, const TypeReference& type,
     const std::function<std::optional<double>(ExpressionId)>& real_value)
@@ -3970,22 +4079,6 @@ std::vector<ClassInstanceActual> class_instance_actuals(
     const auto class_parameter = [&](const DeclarationId id) {
         const bool result
             = design.systemverilog_class_parameter(id).has_value();
-        if (semantic::detail::verify_lookup_shadow()) {
-            // BD2 E2 shadow (verify only): the 2ca63ec8 loop.
-            const bool old_result = std::ranges::any_of(
-                design.systemverilog_hir.classes(),
-                [&](const ClassDeclaration& candidate) {
-                    return std::ranges::any_of(candidate.parameters,
-                        [&](const ClassParameter& parameter) {
-                            return parameter.declaration == id;
-                        });
-                });
-            if (old_result != result) {
-                semantic::detail::lookup_shadow_mismatch(
-                    "systemverilog_class_specialization.cpp:"
-                    "class_instance_actuals: class parameter by id");
-            }
-        }
         return result;
     };
     // Whether the expression reads a parameter of the instance. Each
@@ -4036,6 +4129,87 @@ std::vector<ClassInstanceActual> class_instance_actuals(
                 return reads_instance_parameter(operand);
             });
     };
+    // A type actual written as a dependent name `V::t` (analysis marks it
+    // class-scoped), V a type parameter of the instance rather than of a
+    // class (whose specialization binds it): the type it denotes in the
+    // instance, resolved in the unit V's class actuals derive (IEEE
+    // 1800-2023 8.25.1, 6.20.3).
+    const auto dependent_type = [&](const ExpressionId id)
+        -> std::optional<ClassInstanceActual> {
+        const auto record = unit.find_expression(id);
+        if (!record || record->systemverilog == nullptr
+            || !record->systemverilog->referenced_name) {
+            return std::nullopt;
+        }
+        const auto& expression = *record->systemverilog;
+        const auto& name = *expression.referenced_name;
+        if (name.selected || !name.class_scoped) {
+            return std::nullopt;
+        }
+        const CompiledDesignResolver resolver { unit };
+        TypeReference reference;
+        reference.target.spelling = name.spelling;
+        reference.target.source = name.source;
+        reference.named = true;
+        reference.source_order = name.source_order;
+        // What analysis stored for the dependent name's qualifier (gate BD2
+        // K3): the type parameter V the typedef is selected through.
+        reference.qualifier = name.qualifier;
+        const auto scoped = resolver.systemverilog_type_parameter_scoped_typedef(
+            reference, expression.scope);
+        if (!scoped || !scoped->declared_type
+            || class_parameter(scoped->formal)) {
+            return std::nullopt;
+        }
+        auto type = resolver.systemverilog_dependent_type(
+            name, expression.scope);
+        if (!type) {
+            return std::nullopt;
+        }
+        ClassInstanceActual actual;
+        actual.expression = id;
+        actual.type = std::move(*type);
+        actual.scope_class = scoped->owner;
+        actual.scoped_typedef = *scoped->declared_type;
+        return actual;
+    };
+    // A type actual that names a type parameter of the instance rather
+    // than of a class (`C #(U)` in `module m #(type U)`): the type U is
+    // bound to in this instance (IEEE 1800-2023 8.25, 23.2.2, 6.20.3),
+    // from the declaration analysis stored for the name.
+    const auto instance_type_parameter = [&](const ExpressionId id)
+        -> std::optional<ClassInstanceActual> {
+        const auto record = unit.find_expression(id);
+        if (!record || record->systemverilog == nullptr
+            || record->systemverilog->kind != ExpressionKind::name
+            || !record->systemverilog->referenced_name) {
+            return std::nullopt;
+        }
+        const auto& expression = *record->systemverilog;
+        const CompiledDesignResolver resolver { unit };
+        const auto selected = expression.referenced_name->selected
+            ? expression.referenced_name->selected
+            : resolver.resolve_systemverilog_expression(id).unique();
+        if (!selected || class_parameter(*selected)) {
+            return std::nullopt;
+        }
+        const auto view = unit.find_declaration(*selected);
+        if (!view || view->systemverilog == nullptr
+            || view->systemverilog->form != DeclarationForm::type_parameter) {
+            return std::nullopt;
+        }
+        auto reference = named_type_reference(*view->systemverilog);
+        reference.target.source = expression.source;
+        auto type = resolver.effective_systemverilog_type(
+            reference, expression.scope);
+        if (!type) {
+            return std::nullopt;
+        }
+        ClassInstanceActual actual;
+        actual.expression = id;
+        actual.type = std::move(*type);
+        return actual;
+    };
     std::function<void(const TypeReference&)> walk_type;
     walk_type = [&](const TypeReference& reference) {
         for (const auto& actual : reference.interface_parameter_actuals) {
@@ -4043,6 +4217,14 @@ std::vector<ClassInstanceActual> class_instance_actuals(
                 walk_type(*actual.type);
             }
             if (!actual.expression) {
+                continue;
+            }
+            if (auto type = instance_type_parameter(*actual.expression)) {
+                values.push_back(std::move(*type));
+                continue;
+            }
+            if (auto type = dependent_type(*actual.expression)) {
+                values.push_back(std::move(*type));
                 continue;
             }
             visited.clear();

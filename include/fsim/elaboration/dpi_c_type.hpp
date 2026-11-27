@@ -58,26 +58,23 @@ struct DpiCMember {
 [[nodiscard]] std::optional<DpiCType> dpi_c_type(
     std::span<const semantic::sv::SourceToken> tokens);
 
-// What mapping a named or resolved type needs beyond built-in keywords:
-// the type a typedef name denotes in the DPI declaration's scope, a type's
-// definition, and a packed bound's constant value.
+// What mapping a resolved type needs beyond built-in keywords: a type's
+// definition and a packed bound's constant value. The types themselves are
+// the ones analysis stored on the declaration (DpiDeclaration::
+// resolved_profile, IEEE 1800-2023 35.5.4, 35.5.6); no name is looked up.
 struct DpiTypeContext {
-    std::function<std::optional<semantic::sv::TypeReference>(
-        std::string_view)>
-        named_type;
     std::function<const semantic::sv::TypeDefinition*(semantic::TypeId)>
         definition;
     std::function<std::optional<std::int64_t>(semantic::ExpressionId)>
         evaluate;
     // The value of a named constant (a parameter or local parameter) of
-    // the declaration's scope, for ranges spelled in tokens.
+    // the declaration's scope, for an unpacked dimension spelled in tokens.
     std::function<std::optional<std::int64_t>(std::string_view)> constant;
-    // Whether a name denotes a class.
-    std::function<bool(std::string_view)> class_named;
-    // The C typedef name of an unpacked structure type referenced with
-    // `spelling`, unique per SystemVerilog typedef: typedefs of equal
-    // layout share one structure type but keep their own C names.
-    std::function<std::string(semantic::TypeId, std::string_view spelling)>
+    // The C typedef name of an unpacked structure type, unique per
+    // SystemVerilog typedef: typedefs of equal layout share one structure
+    // type but keep their own C names. `naming` is the typedef the
+    // reference reached the structure through (invalid when none did).
+    std::function<std::string(semantic::TypeId, semantic::DeclarationId naming)>
         struct_tag;
 };
 
@@ -112,8 +109,7 @@ enum class DpiTypeIssue : std::uint8_t {
 // Why a formal or result type that maps to no C type is illegal, when the
 // type is one of the forbidden kinds.
 [[nodiscard]] std::optional<DpiTypeIssue> dpi_type_issue(
-    std::span<const semantic::sv::SourceToken> tokens,
-    const DpiTypeContext& context);
+    const semantic::sv::TypeReference& type, const DpiTypeContext& context);
 
 // The type's bit width as one stream: a vector's or atom's bits, or a
 // structure's members' (each times its elements).
@@ -123,15 +119,19 @@ enum class DpiTypeIssue : std::uint8_t {
 // built-in type maps like it, and a packed structure, union or array maps
 // to a bit or logic vector (IEEE 1800-2023 35.5.6, H.7.6).
 [[nodiscard]] std::optional<DpiCType> dpi_c_type(
-    std::span<const semantic::sv::SourceToken> tokens,
-    const DpiTypeContext& context);
-[[nodiscard]] std::optional<DpiCType> dpi_c_type(
     const semantic::sv::TypeReference& type, const DpiTypeContext& context);
+// An import formal's stored type with the data type tokens it was written
+// with: an open packed dimension `bit []` / `logic []` (IEEE 1800-2023
+// 35.5.6.1, H.12) is the empty bracket pair of the written syntax, which the
+// stored element type does not carry.
+[[nodiscard]] std::optional<DpiCType> dpi_formal_c_type(
+    const semantic::sv::TypeReference& type,
+    std::span<const semantic::sv::SourceToken> type_tokens,
+    const DpiTypeContext& context);
 
-// The type context of declarations in `scope` of a whole design's HIR: a
-// typedef of that scope, or else the only typedef of that name.
+// The type context of a whole design's HIR.
 [[nodiscard]] DpiTypeContext dpi_hir_type_context(
-    const semantic::sv::Hir& hir, semantic::ScopeId scope);
+    const semantic::sv::Hir& hir);
 
 // A C header declaring every validated DPI-C import and export with its
 // Annex H C prototype, like other simulators' DPI header generation. Each

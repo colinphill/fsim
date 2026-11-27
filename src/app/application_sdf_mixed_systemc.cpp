@@ -3,6 +3,10 @@
 #include "fsim/app/sdf_mixed_systemc.hpp"
 #include "sdf_diagnostic.hpp"
 
+#include "fsim/semantic/lookup_verify.hpp"
+
+#include <algorithm>
+#include <map>
 #include <set>
 #include <string>
 #include <string_view>
@@ -29,44 +33,68 @@ namespace {
         return timing.find_target(identity);
     }
 
+    // The only SystemC object named `path`; null when none or several.
     [[nodiscard]] const elaboration::SystemCNamedObjectInfo* find_object(
         const elaboration::ElaboratedDesign& elaborated,
         const std::string_view path)
     {
-        const elaboration::SystemCNamedObjectInfo* result = nullptr;
-        for (const auto& object : elaborated.systemc_objects()) {
-            if (object.name != path)
-                continue;
-            if (result != nullptr)
-                return nullptr;
-            result = &object;
+        const auto positions = elaborated.systemc_object_positions(path);
+        return positions.size() == 1U
+            ? &elaborated.systemc_objects()[positions.front()]
+            : nullptr;
+    }
+
+    [[nodiscard]] bool systemc_endpoint(const SdfResolvedEndpoint& endpoint)
+    {
+        return endpoint.language == SdfScopeRootLanguage::SystemC
+            && (endpoint.object_kind == SdfEndpointObjectKind::SystemCPort
+                || endpoint.object_kind == SdfEndpointObjectKind::SystemCSignal);
+    }
+
+    // For one application: per timing target (by target identity), the
+    // first SystemC port or signal endpoint (endpoint order) of each object
+    // path and signal. A target's map is built when first asked for.
+    class SystemCEndpointIndex final {
+    public:
+        [[nodiscard]] const SdfResolvedEndpoint* find(
+            const std::string_view target_identity,
+            const SdfAppliedInterconnectTiming& timing,
+            const std::string_view path, const runtime::simir::SignalId signal)
+        {
+            return semantic::checked_find("SystemCEndpointIndex::find",
+                [&]() -> const SdfResolvedEndpoint* {
+                    auto [entry, inserted]
+                        = by_target_.try_emplace(target_identity);
+                    if (inserted) {
+                        for (const auto& endpoint : timing.endpoints) {
+                            if (systemc_endpoint(endpoint)) {
+                                entry->second.try_emplace(
+                                    Key { endpoint.object_path,
+                                        endpoint.signal },
+                                    &endpoint);
+                            }
+                        }
+                    }
+                    const auto found = entry->second.find(Key { path, signal });
+                    return found == entry->second.end() ? nullptr
+                                                        : found->second;
+                },
+                [&]() -> const SdfResolvedEndpoint* {
+                    const auto found = std::ranges::find_if(timing.endpoints,
+                        [&](const SdfResolvedEndpoint& endpoint) {
+                            return systemc_endpoint(endpoint)
+                                && endpoint.object_path == path
+                                && endpoint.signal == signal;
+                        });
+                    return found == timing.endpoints.end() ? nullptr : &*found;
+                });
         }
-        return result;
-    }
 
-    [[nodiscard]] const elaboration::SignalInfo* find_signal(
-        const elaboration::ElaboratedDesign& elaborated,
-        const runtime::simir::SignalId signal)
-    {
-        const auto found = std::ranges::find(
-            elaborated.signals(), signal, &elaboration::SignalInfo::id);
-        return found == elaborated.signals().end() ? nullptr : &*found;
-    }
-
-    [[nodiscard]] const SdfResolvedEndpoint* find_endpoint(
-        const SdfAppliedInterconnectTiming& timing, const std::string_view path,
-        const runtime::simir::SignalId signal)
-    {
-        const auto found = std::ranges::find_if(timing.endpoints,
-            [&](const auto& endpoint) {
-                return endpoint.language == SdfScopeRootLanguage::SystemC
-                    && endpoint.object_path == path && endpoint.signal == signal
-                    && (endpoint.object_kind == SdfEndpointObjectKind::SystemCPort
-                        || endpoint.object_kind
-                            == SdfEndpointObjectKind::SystemCSignal);
-            });
-        return found == timing.endpoints.end() ? nullptr : &*found;
-    }
+    private:
+        using Key = std::pair<std::string_view, runtime::simir::SignalId>;
+        std::map<std::string_view, std::map<Key, const SdfResolvedEndpoint*>>
+            by_target_;
+    };
 
     [[nodiscard]] bool supported_object(
         const elaboration::SystemCNamedObjectInfo& object)
@@ -195,6 +223,7 @@ SdfMixedSystemCResult apply_sdf_mixed_systemc(
     }
 
     std::vector<SdfMixedSystemCProxyTiming> proxies;
+    SystemCEndpointIndex endpoints;
     std::set<std::string> owners;
     std::size_t identity_bytes { };
     for (const auto& binding : bindings) {
@@ -218,9 +247,9 @@ SdfMixedSystemCResult apply_sdf_mixed_systemc(
                 binding.source);
             continue;
         }
-        const auto* signal = find_signal(elaborated, *object->signal);
-        const auto* endpoint
-            = find_endpoint(*applied, binding.object_path, *object->signal);
+        const auto* signal = elaborated.find_signal_info(*object->signal);
+        const auto* endpoint = endpoints.find(binding.target_identity,
+            *applied, binding.object_path, *object->signal);
         if (signal != nullptr
             && !sample_resources(binding.samples, signal->width, limits)) {
             diagnose(result.diagnostics, "FSIM-SDF-MIXED-SYSTEMC-004",

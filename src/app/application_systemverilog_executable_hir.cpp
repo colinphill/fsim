@@ -71,20 +71,6 @@ namespace {
                     == systemverilog_hir_detail::SystemVerilogModelSymbols::npos) {
                     throw std::logic_error { "missing SystemVerilog HIR unit" };
                 }
-                if (semantic::detail::verify_lookup_shadow()) {
-                    // BD2 E2 shadow (verify only): the 2ca63ec8 find_if.
-                    const auto old_found = std::ranges::find_if(
-                        hir_.mutable_units(), [&](const sv::Unit& unit) {
-                            return unit.id == unit_id;
-                        });
-                    if (static_cast<std::size_t>(std::distance(
-                            hir_.mutable_units().begin(), old_found))
-                        != position) {
-                        semantic::detail::lookup_shadow_mismatch(
-                            "application_systemverilog_executable_hir.cpp:"
-                            "add_design: HIR unit by id");
-                    }
-                }
                 fill_unit(input, hir_.mutable_units()[position]);
             }
             fill_classes(parsed.systemverilog_classes, std::nullopt);
@@ -160,70 +146,17 @@ namespace {
         {
             const auto owner_position
                 = symbols_.hir_unit_position(scope_unit(scope));
-            if (semantic::detail::verify_lookup_shadow()
-                && owner_position == systemverilog_hir_detail::
-                       SystemVerilogModelSymbols::npos
-                && std::ranges::find(
-                       hir_.units(), scope_unit(scope), &sv::Unit::id)
-                    != hir_.units().end()) {
-                semantic::detail::lookup_shadow_mismatch(
-                    "application_systemverilog_executable_hir.cpp:"
-                    "append_imported_name_candidates: owner unit by id "
-                    "(missing)");
-            }
             if (owner_position
                 == systemverilog_hir_detail::SystemVerilogModelSymbols::npos) {
                 return false;
             }
             const auto owner = hir_.units().begin()
                 + static_cast<std::ptrdiff_t>(owner_position);
-            if (semantic::detail::verify_lookup_shadow()) {
-                // BD2 E2 shadow (verify only): the 2ca63ec8 find.
-                if (std::ranges::find(
-                        hir_.units(), scope_unit(scope), &sv::Unit::id)
-                    != owner) {
-                    semantic::detail::lookup_shadow_mismatch(
-                        "application_systemverilog_executable_hir.cpp:"
-                        "append_imported_name_candidates: owner unit by id");
-                }
-            }
             const auto append_declarations
                 = [&](const support::SymbolId package_name,
                       const support::SymbolId declaration_name) {
                 // BD2 E1 R2: the packages named like `package_name`, in
                 // table order, then the old library filter.
-                if (semantic::detail::verify_lookup_shadow()) {
-                    // BD2 E2 shadow (verify only): the 2ca63ec8 scan of every
-                    // unit, the accepted packages in table order.
-                    std::vector<std::size_t> old_positions;
-                    for (std::size_t position = 0;
-                        position < hir_.units().size(); ++position) {
-                        const auto& package = hir_.units()[position];
-                        if (package.kind != sv::UnitKind::package
-                            || package.library != owner->library
-                            || unit_symbol(package) != package_name) {
-                            continue;
-                        }
-                        old_positions.push_back(position);
-                    }
-                    std::vector<std::size_t> new_positions;
-                    for (const auto position :
-                        symbols_.hir_packages_named(package_name)) {
-                        const auto& package = hir_.units()[position];
-                        if (package.kind != sv::UnitKind::package
-                            || package.library != owner->library
-                            || unit_symbol(package) != package_name) {
-                            continue;
-                        }
-                        new_positions.push_back(position);
-                    }
-                    if (old_positions != new_positions) {
-                        semantic::detail::lookup_shadow_mismatch(
-                            "application_systemverilog_executable_hir.cpp:"
-                            "append_imported_name_candidates: packages by "
-                            "name");
-                    }
-                }
                 for (const auto package_position :
                     symbols_.hir_packages_named(package_name)) {
                     const auto& package = hir_.units()[package_position];
@@ -321,24 +254,6 @@ namespace {
                             // outside the block's scope chain.
                             for (const auto process : region.processes) {
                                 const auto* found = hir_.find_process(process);
-                                if (semantic::detail::verify_lookup_shadow()) {
-                                    // BD2 E2 shadow (verify only): the
-                                    // 2ca63ec8 find.
-                                    const auto old_found = std::ranges::find(
-                                        hir_.processes(), process,
-                                        &sv::Process::id);
-                                    const auto* const old_result
-                                        = old_found == hir_.processes().end()
-                                        ? nullptr
-                                        : &*old_found;
-                                    if (old_result != found) {
-                                        semantic::detail::
-                                            lookup_shadow_mismatch(
-                                                "application_systemverilog_"
-                                                "executable_hir.cpp:genvar "
-                                                "scopes: process by id");
-                                    }
-                                }
                                 if (found != nullptr) {
                                     genvar_scopes_->insert_or_assign(
                                         found->scope, iterator);
@@ -468,6 +383,14 @@ namespace {
                 // its name (IEEE 1800-2017 27.4).
                 if (genvar_scope(*visible_scope, lookup_symbol)) {
                     return result;
+                }
+                // A class scope holds the parameters it inherits before the
+                // enclosing scope is searched (IEEE 1800-2023 8.13, 8.15).
+                if (const auto inherited
+                    = type_builder_.find_inherited_class_constant(
+                        *visible_scope, lookup_symbol)) {
+                    result.overloads.push_back(*inherited);
+                    break;
                 }
                 if (append_imported_name_candidates(
                         result, *visible_scope, source_order)) {
@@ -606,10 +529,12 @@ namespace {
             const std::string_view identity,
             const semantic::ScopeId scope) const
         {
-            const auto* const result = visible_class_indexed(identity, scope);
-            if (semantic::detail::verify_lookup_shadow()) {
-                // BD2 E2 shadow (verify only): the 2ca63ec8 find_if over
-                // every class.
+            return semantic::checked_find(
+                "application_systemverilog_executable_hir.cpp:"
+                "visible_class: class visible from scope",
+                [&] { return visible_class_indexed(identity, scope); },
+                [&]() -> const sv::ClassDeclaration* {
+                // The 2ca63ec8 find_if over every class.
                 const auto symbol = support::systemverilog_symbol(identity);
                 const auto visible = [&](const sv::ClassDeclaration& item) {
                     if (item.canonical_identity == identity) {
@@ -631,15 +556,9 @@ namespace {
                 };
                 const auto old_found
                     = std::ranges::find_if(hir_.classes(), visible);
-                const auto* const old_result
-                    = old_found != hir_.classes().end() ? &*old_found : nullptr;
-                if (old_result != result) {
-                    semantic::detail::lookup_shadow_mismatch(
-                        "application_systemverilog_executable_hir.cpp:"
-                        "visible_class: class visible from scope");
-                }
-            }
-            return result;
+                return old_found != hir_.classes().end() ? &*old_found
+                                                         : nullptr;
+            });
         }
 
         [[nodiscard]] const sv::ClassDeclaration* visible_class_indexed(
@@ -705,22 +624,6 @@ namespace {
             }
             const auto* receiver
                 = hir_.find_expression(output.operands.front());
-            if (semantic::detail::verify_lookup_shadow()) {
-                // BD2 E2 shadow (verify only): the 2ca63ec8 find_if.
-                const auto old_receiver = std::ranges::find_if(
-                    hir_.expressions(), [&](const sv::Expression& candidate) {
-                        return candidate.id == output.operands.front();
-                    });
-                if ((old_receiver == hir_.expressions().end()
-                            ? nullptr
-                            : &*old_receiver)
-                    != receiver) {
-                    semantic::detail::lookup_shadow_mismatch(
-                        "application_systemverilog_executable_hir.cpp:"
-                        "bind_implicit_class_method: receiver expression by "
-                        "id");
-                }
-            }
             if (receiver == nullptr
                 || !receiver->referenced_name
                 || !receiver->referenced_name->selected) {
@@ -820,19 +723,6 @@ namespace {
                 return std::nullopt;
             }
             const auto* receiver = hir_.find_expression(*receiver_id);
-            if (semantic::detail::verify_lookup_shadow()) {
-                // BD2 E2 shadow (verify only): the 2ca63ec8 find.
-                const auto old_receiver = std::ranges::find(
-                    hir_.expressions(), *receiver_id, &sv::Expression::id);
-                if ((old_receiver == hir_.expressions().end()
-                            ? nullptr
-                            : &*old_receiver)
-                    != receiver) {
-                    semantic::detail::lookup_shadow_mismatch(
-                        "application_systemverilog_executable_hir.cpp:"
-                        "implicit class member: receiver expression by id");
-                }
-            }
             if (receiver == nullptr
                 || !receiver->referenced_name
                 || !receiver->referenced_name->selected) {
@@ -865,10 +755,12 @@ namespace {
         [[nodiscard]] bool enclosing_type_parameter(
             const std::string_view name, const semantic::ScopeId scope) const
         {
-            const bool result = enclosing_type_parameter_indexed(name, scope);
-            if (semantic::detail::verify_lookup_shadow()) {
-                // BD2 E2 shadow (verify only): the 2ca63ec8 loop over every
-                // class per scope step.
+            return semantic::checked_find(
+                "application_systemverilog_executable_hir.cpp:"
+                "enclosing_type_parameter: class type parameter",
+                [&] { return enclosing_type_parameter_indexed(name, scope); },
+                [&] {
+                // The 2ca63ec8 loop over every class per scope step.
                 const auto symbol = support::systemverilog_symbol(name);
                 bool old_result = false;
                 for (auto visible = std::optional<semantic::ScopeId> { scope };
@@ -886,13 +778,8 @@ namespace {
                         }
                     }
                 }
-                if (old_result != result) {
-                    semantic::detail::lookup_shadow_mismatch(
-                        "application_systemverilog_executable_hir.cpp:"
-                        "enclosing_type_parameter: class type parameter");
-                }
-            }
-            return result;
+                return old_result;
+            });
         }
 
         [[nodiscard]] bool enclosing_type_parameter_indexed(
@@ -923,11 +810,14 @@ namespace {
         [[nodiscard]] const sv::ClassDeclaration* type_parameter_default_class(
             const std::string_view name, const semantic::ScopeId scope) const
         {
-            const auto* const result
-                = type_parameter_default_class_indexed(name, scope);
-            if (semantic::detail::verify_lookup_shadow()) {
-                // BD2 E2 shadow (verify only): the 2ca63ec8 loop over every
-                // class per scope step.
+            return semantic::checked_find(
+                "application_systemverilog_executable_hir.cpp:"
+                "type_parameter_default_class: default class",
+                [&] {
+                    return type_parameter_default_class_indexed(name, scope);
+                },
+                [&] {
+                // The 2ca63ec8 loop over every class per scope step.
                 const auto symbol = support::systemverilog_symbol(name);
                 const sv::ClassDeclaration* old_result = nullptr;
                 bool done = false;
@@ -957,13 +847,8 @@ namespace {
                         break;
                     }
                 }
-                if (old_result != result) {
-                    semantic::detail::lookup_shadow_mismatch(
-                        "application_systemverilog_executable_hir.cpp:"
-                        "type_parameter_default_class: default class");
-                }
-            }
-            return result;
+                return old_result;
+            });
         }
 
         [[nodiscard]] const sv::ClassDeclaration*
@@ -1253,33 +1138,6 @@ namespace {
                                 hir_, [&](const semantic::ScopeId candidate) {
                                     const auto found
                                         = symbols_.hir_class_by_scope(candidate);
-                                    if (semantic::detail::
-                                            verify_lookup_shadow()) {
-                                        // BD2 E2 shadow (verify only): the
-                                        // 2ca63ec8 find.
-                                        const auto old_found
-                                            = std::ranges::find(
-                                                hir_.classes(), candidate,
-                                                &sv::ClassDeclaration::scope);
-                                        const auto old_position
-                                            = static_cast<std::size_t>(
-                                                std::distance(
-                                                    hir_.classes().begin(),
-                                                    old_found));
-                                        const auto new_position = found
-                                                == systemverilog_hir_detail::
-                                                    SystemVerilogModelSymbols::
-                                                        npos
-                                            ? hir_.classes().size()
-                                            : found;
-                                        if (old_position != new_position) {
-                                            semantic::detail::
-                                                lookup_shadow_mismatch(
-                                                    "application_"
-                                                    "systemverilog_executable_"
-                                                    "hir.cpp:class by scope");
-                                        }
-                                    }
                                     return found
                                             == systemverilog_hir_detail::
                                                 SystemVerilogModelSymbols::npos
@@ -1712,6 +1570,16 @@ namespace {
                 if (const auto local = model_symbols_.named(*visible_scope, written.whole);
                     !local.empty()) {
                     return local.front();
+                }
+                // A class scope holds the members it inherits before the
+                // enclosing scope is searched (IEEE 1800-2023 8.13, 8.15).
+                if (!written.qualifier.valid()) {
+                    if (const auto inherited
+                        = type_builder_.find_inherited_class_type(
+                            *visible_scope, written.whole);
+                        inherited.valid()) {
+                        return inherited;
+                    }
                 }
                 const auto block = block_imports_.find(*visible_scope);
                 if (block != block_imports_.end()) {
@@ -2860,11 +2728,16 @@ namespace {
             // BD2 E1 R2: the first class in table order that matches: by
             // canonical identity for a top-level class, else among the
             // classes of this source (a source-keyed local map).
-            std::size_t found = systemverilog_hir_detail::
+            const auto npos = systemverilog_hir_detail::
                 SystemVerilogModelSymbols::npos;
+            const std::size_t found = semantic::checked_find(
+                "application_systemverilog_executable_hir.cpp:"
+                "fill_class: class by source or identity",
+                [&] {
+                    std::size_t indexed = npos;
             if (!parent_scope) {
                 if (!input.canonical_identity.empty()) {
-                    found = symbols_.hir_class_by_identity(
+                    indexed = symbols_.hir_class_by_identity(
                         input.canonical_identity);
                 }
             } else {
@@ -2877,44 +2750,36 @@ namespace {
                         if (item.scope.valid()
                             && model_.scopes()[item.scope.value()].parent
                                 == parent_scope) {
-                            found = position;
+                            indexed = position;
                             break;
                         }
                     }
                 }
             }
-            if (semantic::detail::verify_lookup_shadow()) {
-                // BD2 E2 shadow (verify only): the 2ca63ec8 find_if over
-                // every class.
-                const auto old_found = std::ranges::find_if(
-                    hir_.mutable_classes(),
-                    [&](const sv::ClassDeclaration& item) {
-                        if (parent_scope && item.source == input_source
-                            && item.scope.valid()
-                            && model_.scopes()[item.scope.value()].parent
-                                == parent_scope) {
-                            return true;
-                        }
-                        return !parent_scope
-                            && !input.canonical_identity.empty()
-                            && item.canonical_identity
-                                == input.canonical_identity;
-                    });
-                const auto old_position = static_cast<std::size_t>(
-                    std::distance(hir_.mutable_classes().begin(), old_found));
-                const auto new_position = found
-                        == systemverilog_hir_detail::SystemVerilogModelSymbols::
-                            npos
-                    ? hir_.classes().size()
-                    : found;
-                if (new_position != old_position) {
-                    semantic::detail::lookup_shadow_mismatch(
-                        "application_systemverilog_executable_hir.cpp:"
-                        "fill_class: class by source or identity");
-                }
-            }
-            if (found == systemverilog_hir_detail::SystemVerilogModelSymbols::
-                    npos)
+                    return indexed;
+                },
+                [&] {
+                    // The 2ca63ec8 find_if over every class.
+                    const auto old_found = std::ranges::find_if(
+                        hir_.mutable_classes(),
+                        [&](const sv::ClassDeclaration& item) {
+                            if (parent_scope && item.source == input_source
+                                && item.scope.valid()
+                                && model_.scopes()[item.scope.value()].parent
+                                    == parent_scope) {
+                                return true;
+                            }
+                            return !parent_scope
+                                && !input.canonical_identity.empty()
+                                && item.canonical_identity
+                                    == input.canonical_identity;
+                        });
+                    return old_found == hir_.mutable_classes().end()
+                        ? npos
+                        : static_cast<std::size_t>(std::distance(
+                              hir_.mutable_classes().begin(), old_found));
+                });
+            if (found == npos)
                 return;
             const auto class_scope = hir_.classes()[found].scope;
             for (const auto& method : input.methods) {
@@ -3457,6 +3322,15 @@ namespace {
                     // A loop-generate genvar hides outer declarations of its
                     // name (IEEE 1800-2017 27.4).
                     if (genvar_scope(*visible_scope, lookup_symbol)) {
+                        break;
+                    }
+                    // A class scope holds the parameters it inherits before
+                    // the enclosing scope is searched (IEEE 1800-2023 8.13,
+                    // 8.15).
+                    if (const auto inherited
+                        = type_builder_.find_inherited_class_constant(
+                            *visible_scope, lookup_symbol)) {
+                        name.overloads.push_back(*inherited);
                         break;
                     }
                     if (append_imported_name_candidates(

@@ -1,7 +1,35 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "fsim/semantic/vhdl_standard_declaration.hpp"
+#include "fsim/semantic/vhdl_standard_catalog.hpp"
+
+#include <array>
+#include <string_view>
 
 namespace fsim::semantic {
+
+support::VhdlOperator vhdl::standard_operator_symbol(
+    const support::StandardDeclaration declaration) noexcept
+{
+    // Each row's designator as 16.3 writes it; an operator symbol is a
+    // string literal (4.2), read as the parser reads one (gate BD2 E7.0).
+    static const auto operators = [] {
+        std::array<support::VhdlOperator, support::standard_declaration_count() + 1U> table { };
+        const auto catalog = vhdl_standard_catalog();
+        for (std::size_t value = 1U; value < table.size(); ++value) {
+            const auto row = support::catalog_row(static_cast<support::StandardDeclaration>(value));
+            if (row >= catalog.size() || catalog[row].name == nullptr) {
+                continue;
+            }
+            const std::string_view name { catalog[row].name };
+            if (name.size() > 2U && name.front() == '"' && name.back() == '"') {
+                table[value] = support::vhdl_operator_of_symbol(name.substr(1U, name.size() - 2U));
+            }
+        }
+        return table;
+    }();
+    const auto value = static_cast<std::size_t>(declaration);
+    return value < operators.size() ? operators[value] : support::VhdlOperator::none;
+}
 
 std::optional<support::StandardDeclaration> standard_declaration_of(
     const vhdl::ProvidedType type) noexcept

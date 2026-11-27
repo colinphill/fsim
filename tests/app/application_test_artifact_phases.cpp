@@ -41,12 +41,12 @@ void ApplicationTestFixture::test_artifact_phase_semantics()
     const ScopedCurrentDirectory source_root { directory / "work" };
     static_assert(app::kRuntimeStateSchema == 138);
     static_assert(app::kSemanticStateSchema == 9);
-    static_assert(app::kDesignIrStateSchema == 22);
-    static_assert(app::kCompiledHirBundleSchema == 14);
-    static_assert(app::kSystemVerilogConstraintHirStateSchema == 47);
+    static_assert(app::kDesignIrStateSchema == 23);
+    static_assert(app::kCompiledHirBundleSchema == 15);
+    static_assert(app::kSystemVerilogConstraintHirStateSchema == 50);
     static_assert(app::kSystemVerilogCoverageStateSchema == 10);
     static_assert(app::kSystemVerilogUvmStateSchema == 3);
-    static_assert(app::kVhdlHirStateSchema == 30);
+    static_assert(app::kVhdlHirStateSchema == 32);
     const auto copy_artifact_tree = [](
                                         const std::filesystem::path& source_root,
                                         const std::filesystem::path& destination) {
@@ -457,9 +457,9 @@ end architecture;
             return diagnostic.code == "FSIM-ART-0001"
                 && diagnostic.message
                 == "unsupported .fsimobj identity: found format 12, "
-                   "portable-unit schema 16, and compiled-HIR schema 14; "
+                   "portable-unit schema 16, and compiled-HIR schema 15; "
                    "required format 11, portable-unit schema 16, and "
-                   "compiled-HIR schema 14; regenerate .fsimobj with this "
+                   "compiled-HIR schema 15; regenerate .fsimobj with this "
                    "fsim build";
         }));
     output.str({ });
@@ -590,7 +590,7 @@ end architecture;
         [](const auto& diagnostic) {
             return diagnostic.code == "FSIM-ART-0013"
                 && diagnostic.message.find(
-                       "found schema 21; required schema 22")
+                       "found schema 22; required schema 23")
                     != std::string::npos
                 && diagnostic.message.find("regenerate .fsimdesign")
                     != std::string::npos;
@@ -605,7 +605,7 @@ end architecture;
         [](const auto& diagnostic) {
             return diagnostic.code == "FSIM-ART-0013"
                 && diagnostic.message.find(
-                       "found schema 3; required schema 22")
+                       "found schema 3; required schema 23")
                     != std::string::npos
                 && diagnostic.message.find("regenerate .fsimdesign")
                     != std::string::npos;

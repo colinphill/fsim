@@ -24,7 +24,7 @@ module sv_generate_references;
   end
 
   initial begin
-    int failures = 0;
+    static int failures = 0;
     #1;
     if (row[0].nibble !== 4'b0110) failures++;
     if (row[1].nibble !== 4'b1010) failures++;
