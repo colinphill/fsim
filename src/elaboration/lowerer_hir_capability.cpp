@@ -1869,7 +1869,6 @@ std::optional<frontend::IntegerRange> vhdl_integer_range(
 }
 
 semantic::vhdl::BuiltinTypeIdentity hir_vhdl_standard_array_builtin_type(
-    const semantic::SpecializedHirUnit& unit,
     const semantic::vhdl::SubtypeIndication& subtype,
     const semantic::ScopeId use_scope,
     const semantic::CompiledDesignResolver& resolver)
@@ -4528,7 +4527,7 @@ Lowerer::hir_vhdl_open_array_range(
         : nullptr;
     const auto standard_array_identity
         = hir_vhdl_standard_array_builtin_type(
-            *specialized_hir_unit_, subtype, type_scope,
+            subtype, type_scope,
             hir_resolver());
     if (array != nullptr && array->array_dimensions.size() == 1U) {
         const auto& dimension = array->array_dimensions.front();
@@ -5063,7 +5062,7 @@ std::optional<Lowerer::HirPackedRange> Lowerer::hir_expression_direct_range(
             } else {
                 // STD.STANDARD vectors of INTEGER, TIME, REAL and BOOLEAN.
                 const auto identity = hir_vhdl_standard_array_builtin_type(
-                    *specialized_hir_unit_, *subtype, process_scope,
+                    *subtype, process_scope,
                     hir_resolver());
                 if (identity
                     == semantic::vhdl::BuiltinTypeIdentity::
@@ -7174,7 +7173,7 @@ Lowerer::HirVhdlSubtypeChain Lowerer::hir_vhdl_subtype_chain(
     // A predefined vector named directly has no type record to follow.
     if (!chain.type.valid()) {
         chain.builtin = hir_vhdl_standard_array_builtin_type(
-            *specialized_hir_unit_, subtype, scope,
+            subtype, scope,
             hir_resolver());
     }
     std::unordered_set<std::uint32_t> visited;
@@ -7195,7 +7194,7 @@ Lowerer::HirVhdlSubtypeChain Lowerer::hir_vhdl_subtype_chain(
         }
         const auto& base = chain.definition->base;
         const auto base_builtin = hir_vhdl_standard_array_builtin_type(
-            *specialized_hir_unit_, base, chain.scope,
+            base, chain.scope,
             hir_resolver());
         if (base_builtin != semantic::vhdl::BuiltinTypeIdentity::none) {
             chain.builtin = base_builtin;
@@ -7250,7 +7249,7 @@ bool Lowerer::hir_dynamic_index_supported(
     // declaration.
     auto predefined_identity = subtype
         ? hir_vhdl_standard_array_builtin_type(
-              *specialized_hir_unit_, *subtype, process_scope,
+              *subtype, process_scope,
               hir_resolver())
         : semantic::vhdl::BuiltinTypeIdentity::none;
     bool named_subtype { };
@@ -13845,13 +13844,12 @@ bool Lowerer::hir_vhdl_predefined_string_type(
 // the name is not shadowed in the expression's lexical type scope. Other
 // same-spelled declarations elsewhere in the design do not hide it.
 bool hir_vhdl_unshadowed_integer_vector(
-    const semantic::SpecializedHirUnit& unit,
     const semantic::vhdl::SubtypeIndication& subtype,
     const semantic::ScopeId use_scope,
     const semantic::CompiledDesignResolver& resolver)
 {
     return hir_vhdl_standard_array_builtin_type(
-               unit, subtype, use_scope, resolver)
+               subtype, use_scope, resolver)
         == semantic::vhdl::BuiltinTypeIdentity::
             std_standard_integer_vector;
 }
@@ -13879,7 +13877,7 @@ Lowerer::hir_vhdl_qualified_integer_vector_subtype(
     // The qualifying mark as the analysis stored it (9.3.5, 12.4).
     result.written_type_mark = expression->vhdl->qualified_type_mark;
     if (!hir_vhdl_unshadowed_integer_vector(
-            *specialized_hir_unit_, result, expression->vhdl->scope,
+            result, expression->vhdl->scope,
             hir_resolver())) {
         return std::nullopt;
     }
@@ -16034,7 +16032,7 @@ Lowerer::hir_vhdl_attribute_profile(
                 return false;
             }
             return hir_vhdl_standard_array_builtin_type(
-                       *specialized_hir_unit_, *subtype,
+                       *subtype,
                        declaration->vhdl->scope,
                        hir_resolver())
                 == semantic::vhdl::BuiltinTypeIdentity::
@@ -16286,7 +16284,7 @@ Lowerer::hir_vhdl_attribute_profile(
     auto terminal_builtin = prefix_profile->subtype.type_mark.target.valid()
         ? semantic::vhdl::BuiltinTypeIdentity::none
         : hir_vhdl_standard_array_builtin_type(
-              *specialized_hir_unit_, prefix_profile->subtype,
+              prefix_profile->subtype,
               terminal_scope, hir_resolver());
     const auto terminal_chain = hir_vhdl_subtype_chain(
         prefix_profile->subtype, terminal_scope);
@@ -21361,7 +21359,7 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_array_ordering(
     const auto array_identity = subtype && prefix_expression
             && prefix_expression->vhdl != nullptr
         ? hir_vhdl_standard_array_builtin_type(
-              *specialized_hir_unit_, *subtype,
+              *subtype,
               prefix_expression->vhdl->scope, hir_resolver())
         : semantic::vhdl::BuiltinTypeIdentity::none;
     // The other STD.STANDARD arrays (16.3) have no retained definition
@@ -21851,7 +21849,7 @@ std::optional<PackedLogic4> Lowerer::hir_vhdl_default_value(
         // STD.STANDARD vectors of INTEGER, TIME, REAL and BOOLEAN start at
         // their element's leftmost value (IEEE 1076-2008 6.4.2.3).
         const auto identity = hir_vhdl_standard_array_builtin_type(
-            *specialized_hir_unit_, subtype, hir_process_scope_,
+            subtype, hir_process_scope_,
             hir_resolver());
         std::optional<PackedLogic4> element;
         std::size_t element_width { };
@@ -23327,7 +23325,7 @@ std::optional<std::size_t> Lowerer::compute_hir_expression_width(
                     : nullptr;
                 const auto standard_identity
                     = hir_vhdl_standard_array_builtin_type(
-                        *specialized_hir_unit_, *subtype,
+                        *subtype,
                         declaration->vhdl->scope,
                         hir_resolver());
                 const bool standard_unconstrained_array
@@ -25543,7 +25541,7 @@ Lowerer::hir_vhdl_conversion_profile(
         standard_array_mark.type_mark.spelling = std::string { type_name };
         standard_array_mark.written_type_mark = stored_type_mark;
         const auto identity = hir_vhdl_standard_array_builtin_type(
-            *specialized_hir_unit_, standard_array_mark, source.scope,
+            standard_array_mark, source.scope,
             hir_resolver());
         switch (identity) {
         case semantic::vhdl::BuiltinTypeIdentity::std_standard_bit_vector:
@@ -27178,7 +27176,7 @@ Lowerer::compute_hir_vhdl_expression_subtype(
                 ? hir_vhdl_expression_subtype(element->vhdl->operands[0])
                 : std::nullopt) {
             auto identity = hir_vhdl_standard_array_builtin_type(
-                *specialized_hir_unit_, *prefix, element->vhdl->scope,
+                *prefix, element->vhdl->scope,
                 hir_resolver());
             auto target = prefix->type_mark.target;
             std::unordered_set<std::uint32_t> visited;
@@ -27192,7 +27190,7 @@ Lowerer::compute_hir_vhdl_expression_subtype(
                 }
                 const auto base_identity
                     = hir_vhdl_standard_array_builtin_type(
-                        *specialized_hir_unit_, type->vhdl->base,
+                        type->vhdl->base,
                         element->vhdl->scope, hir_resolver());
                 if (base_identity
                     != semantic::vhdl::BuiltinTypeIdentity::none) {
@@ -29243,7 +29241,7 @@ Lowerer::compute_hir_vhdl_array_selection(
             return std::nullopt;
         }
         const auto identity = hir_vhdl_standard_array_builtin_type(
-            *specialized_hir_unit_, *subtype, hir_process_scope_,
+            *subtype, hir_process_scope_,
             hir_resolver());
         const auto element_name
             = predefined_string ? std::string_view { "character" }
@@ -32444,7 +32442,7 @@ std::optional<Lowerer::HirVhdlMinMaxShape> Lowerer::hir_vhdl_min_max_shape(
         : std::nullopt;
     if (array == nullptr && subtype) {
         const auto identity = hir_vhdl_standard_array_builtin_type(
-            *specialized_hir_unit_, *subtype, hir_process_scope_,
+            *subtype, hir_process_scope_,
             hir_resolver());
         if (identity
             == semantic::vhdl::BuiltinTypeIdentity::

@@ -2829,8 +2829,7 @@ Lowerer::hir_vhdl_qualified_allocator_string_subtype(
     if (resolved.status == semantic::CompiledResolutionStatus::unique
         && resolved.type) {
         subtype.type_mark.target = *resolved.type;
-    } else if (hir_vhdl_standard_array_builtin_type(*specialized_hir_unit_,
-                   subtype, value->vhdl->scope, hir_resolver())
+    } else if (hir_vhdl_standard_array_builtin_type(subtype, value->vhdl->scope, hir_resolver())
         == semantic::vhdl::BuiltinTypeIdentity::std_standard_string) {
         // STD.STANDARD's STRING, which the tool supplies (16.3).
         subtype.builtin_type

@@ -699,8 +699,8 @@ std::vector<Profile> Operations::implicit_of(const Type& type, const Declaration
         if (element && scalar_class(types_.class_of(element))) {
             const Designated ordering[] = { { s.lt, Op::lt }, { s.le, Op::le },
                 { s.gt, Op::gt }, { s.ge, Op::ge } };
-            for (const auto& [designator, op] : ordering) {
-                e.add(designator, op, { type, type }, boolean);
+            for (const auto& [ordering_designator, op] : ordering) {
+                e.add(ordering_designator, op, { type, type }, boolean);
             }
             e.add(s.minimum, Op::minimum, { type, type }, type, { s.l, s.r });
             e.add(s.maximum, Op::maximum, { type, type }, type, { s.l, s.r });

@@ -5629,13 +5629,13 @@ private:
                     // The choice is an element simple name, selected by the
                     // aggregate's type (9.3.3.2), not a visible declaration.
                     for (const auto choice : association.choices) {
-                        if (auto* const named = node(choice);
-                            named != nullptr && named->kind == ExpressionKind::name) {
+                        if (auto* const choice_node = node(choice);
+                            choice_node != nullptr && choice_node->kind == ExpressionKind::name) {
                             store_pseudo(choice, Interpretation::member);
-                            if (named->referenced_name) {
-                                named->referenced_name->selected.reset();
-                                named->referenced_name->overloads.clear();
-                                named->referenced_name->analyzed = true;
+                            if (choice_node->referenced_name) {
+                                choice_node->referenced_name->selected.reset();
+                                choice_node->referenced_name->overloads.clear();
+                                choice_node->referenced_name->analyzed = true;
                             }
                         }
                     }
@@ -6246,11 +6246,11 @@ private:
                 if (!current) {
                     break;
                 }
-                const auto type_class = types_.class_of(current);
+                const auto step_class = types_.class_of(current);
                 if (step.empty()) {
-                    current = type_class == TypeClass::array ? types_.element(current) : Type { };
+                    current = step_class == TypeClass::array ? types_.element(current) : Type { };
                 } else {
-                    current = type_class == TypeClass::record
+                    current = step_class == TypeClass::record
                         ? types_.record_element(current, support::vhdl_symbol(step))
                         : Type { };
                 }

@@ -149,7 +149,6 @@ namespace {
     }
 
     std::string selected_root_identity(
-        const BuiltProject& project,
         const SpecializationUnits& units,
         const std::string_view alias,
         const std::string_view fallback)
@@ -674,7 +673,7 @@ static bool publish_design_artifact_impl(
             ? project.design.roots()[index]
             : root.alias;
         metadata.roots.push_back({ alias, root.target,
-            selected_root_identity(project, root_units, alias, root.target) });
+            selected_root_identity(root_units, alias, root.target) });
     }
     // A configuration with several design cells expands one selected top to
     // one root per cell (IEEE 1800-2023 33.4.1.1).
@@ -685,7 +684,7 @@ static bool publish_design_artifact_impl(
             index < project.design.roots().size(); ++index) {
             const auto& alias = project.design.roots()[index];
             metadata.roots.push_back({ alias, root.target,
-                selected_root_identity(project, root_units, alias, root.target) });
+                selected_root_identity(root_units, alias, root.target) });
         }
     }
     if (metadata.roots.empty() && !config.project.top.empty()) {
@@ -693,7 +692,7 @@ static bool publish_design_artifact_impl(
             ? std::string { "top" }
             : project.design.roots().front();
         metadata.roots.push_back({ alias, config.project.top,
-            selected_root_identity(project, root_units, alias, config.project.top) });
+            selected_root_identity(root_units, alias, config.project.top) });
     }
     fsim::runtime::SystemVerilogUvmCheckpointProvenance uvm_provenance;
     uvm_provenance.content_identity = project.cache_key;

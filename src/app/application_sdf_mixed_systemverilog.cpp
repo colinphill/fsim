@@ -52,7 +52,6 @@ namespace {
     class OwnerIndex {
     public:
         explicit OwnerIndex(const semantic::sv::Hir& hir)
-            : hir_ { &hir }
         {
             for (const auto& unit : hir.units()) {
                 note(units_, unit_key(unit.kind, unit_identity(unit)), &unit);
@@ -132,7 +131,6 @@ namespace {
                 : found->second.record;
         }
 
-        const semantic::sv::Hir* hir_ { };
         std::unordered_map<std::string, Slot<semantic::sv::Unit>> units_;
         std::unordered_map<std::string, Slot<semantic::sv::ClassDeclaration>>
             classes_;

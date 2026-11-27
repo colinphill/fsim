@@ -502,14 +502,6 @@ std::optional<TypeId> systemverilog_declared_type(
     return indexed_result;
 }
 
-bool accepted(const CompiledDesign& design,
-    const SpecializedHirUnit* effective, const DeclarationId id,
-    const CompiledDeclarationPredicate& predicate)
-{
-    const auto declaration = find_declaration(design, effective, id);
-    return declaration && (!predicate || predicate(*declaration));
-}
-
 template <typename Value>
 void sort_unique(std::vector<Value>& values)
 {
@@ -1145,55 +1137,6 @@ std::optional<TypeId> vhdl_protected_type_of_body(
         : std::nullopt;
 }
 
-// A protected type declaration and its body form one declarative region
-// (IEEE 1076-2019 12.1): the body's scope also sees the declaration's
-// items, such as its private variables. The scope of the declaration whose
-// body has `scope`, when `scope` is a protected body's.
-std::optional<ScopeId> vhdl_protected_declaration_scope(
-    const CompiledDesign& design, const SpecializedHirUnit* effective,
-    const ScopeId scope)
-{
-    const auto* record = find_scope(design, scope);
-    if (record == nullptr || !record->parent || record->name.empty()) {
-        return std::nullopt;
-    }
-    std::optional<DeclarationId> owner;
-    visit_vhdl_declarations_in_scope(design, effective, *record->parent,
-        record->name, [&](const vhdl::Declaration& declaration) {
-            if (declaration.form == vhdl::DeclarationForm::type
-                && declaration.nested_scope == scope) {
-                owner = declaration.id;
-            }
-        });
-    if (!owner) {
-        return std::nullopt;
-    }
-    // The protected body of the declaration: the type definition it
-    // declares of form protected_body (first in HIR order), by the
-    // declaration's index.
-    const auto& types = design.vhdl_hir.types();
-    const vhdl::TypeDefinition* body = nullptr;
-    for (const auto position : design.vhdl_types_declared_by(*owner)) {
-        if (position < types.size()
-            && types[position].form == vhdl::TypeForm::protected_body) {
-            body = &types[position];
-            break;
-        }
-    }
-    const auto declared = body != nullptr
-        ? vhdl_protected_type_of_body(design, *body)
-        : std::nullopt;
-    const auto type = declared
-        ? find_type(design, effective, *declared)
-        : std::nullopt;
-    const auto declaration = type && type->vhdl != nullptr
-        ? find_declaration(design, effective, type->vhdl->declaration)
-        : std::nullopt;
-    return declaration && declaration->vhdl != nullptr
-        ? declaration->vhdl->nested_scope
-        : std::nullopt;
-}
-
 VhdlProfileNominalIdentity vhdl_profile_nominal_identity(
     const CompiledDesign& design, const SpecializedHirUnit* effective,
     const vhdl::SubtypeIndication& subtype)
@@ -1444,14 +1387,6 @@ std::optional<const vhdl::Unit*> primary_vhdl_unit(
     return design.vhdl_primary_unit(secondary);
 }
 
-
-std::string_view effective_vhdl_library(const std::string_view requested,
-    const std::string_view owner)
-{
-    return same_vhdl_identifier(requested, "work")
-        ? normalized_library(owner)
-        : normalized_library(requested);
-}
 
 // Whether a STANDARD row (16.3) is a discrete type or subtype: one of its
 // enumeration types, INTEGER, NATURAL or POSITIVE (5.2.2, 5.2.3).

@@ -223,13 +223,11 @@ systemverilog_random_distribution_kind(support::SystemTf routine) noexcept;
     const semantic::SpecializedHirUnit&,
     const semantic::vhdl::TypeDefinition&);
 [[nodiscard]] bool hir_vhdl_unshadowed_integer_vector(
-    const semantic::SpecializedHirUnit&,
     const semantic::vhdl::SubtypeIndication&,
     semantic::ScopeId use_scope,
     const semantic::CompiledDesignResolver& resolver);
 [[nodiscard]] semantic::vhdl::BuiltinTypeIdentity
 hir_vhdl_standard_array_builtin_type(
-    const semantic::SpecializedHirUnit&,
     const semantic::vhdl::SubtypeIndication&,
     semantic::ScopeId use_scope,
     const semantic::CompiledDesignResolver& resolver);
@@ -353,11 +351,16 @@ struct HirCallableBodyRecording {
         frontend::ValueDomain domain { };
         friend bool operator==(const Register&, const Register&) = default;
     };
+    // A captured scalar range of the body (HirVhdlCapturedScalarRange):
+    // every field, so a replayed body keeps a run-time direction and REAL
+    // bounds.
     struct ScalarRange {
         semantic::SourceSpanId source;
         RegisterId left { };
         RegisterId right { };
         bool descending { };
+        std::optional<RegisterId> ascending { };
+        bool real { };
     };
     runtime::simir::InstructionIndex target { };
     RegisterId register_begin { };
@@ -1553,7 +1556,7 @@ private:
         // `v(a to b)(i)`: the slice name whose element the one selector
         // names (IEEE 1076-2008 8.4, 8.5); the index is checked against the
         // slice's range and the slice's bounds against the object's.
-        std::optional<semantic::ExpressionId> slice;
+        std::optional<semantic::ExpressionId> slice { };
     };
     struct HirVhdlShapedAttributeUse {
         const HirVhdlShapedLocal* local { };

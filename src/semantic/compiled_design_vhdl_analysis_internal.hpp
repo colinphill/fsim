@@ -587,7 +587,7 @@ struct NameSite {
     /// The declaration whose own subtype indication `indication` is (not a
     /// part of it, nor a profile's or a type definition's indication); the
     /// view-based interface whose mode view name `name` is (mode_view).
-    std::optional<DeclarationId> declaration;
+    std::optional<DeclarationId> declaration { };
     /// The generic map of the package instantiation whose uninstantiated
     /// package `name` is (4.9): its formal designators are bound in that
     /// package's generic clause once `name` resolves.
@@ -603,14 +603,14 @@ struct NameSite {
     /// block_specification: the region of the enclosing block, or of the
     /// entity whose architecture is named; none for the outermost block
     /// configuration of a configuration declaration (its entity's).
-    std::optional<ScopeId> within;
+    std::optional<ScopeId> within { };
     /// block_specification: the text of its block configuration, registered
     /// with the block it configures (Regions::configure_block, 3.4.2).
-    SourceSpanId configured_text;
+    SourceSpanId configured_text { };
     /// A name in the actual part of a binding indication's association: the
     /// component region whose local generics and ports are visible by
     /// selection there (12.3 k, l), hiding any directly visible homograph.
-    std::optional<ScopeId> locals;
+    std::optional<ScopeId> locals { };
     /// The walk delivered a Name of the same source text in the same region
     /// before (the same occurrence projected into the HIR twice: a type
     /// declaration's own subtype indication and its type definition's base,

@@ -315,6 +315,10 @@ CompiledActualKind CompiledActualView::kind() const noexcept {
             return CompiledActualKind::open;
         case semantic::vhdl::AssociationKind::default_box:
             return CompiledActualKind::default_box;
+        case semantic::vhdl::AssociationKind::implied:
+            // Analysis's association of an unassociated formal generic
+            // subprogram: its expression denotes the default (6.5.6.2).
+            return CompiledActualKind::expression;
         }
     }
     return CompiledActualKind::expression;

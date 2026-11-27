@@ -167,7 +167,6 @@ application_detail::load_object_workspace(
   std::size_t decoded_bundle_count { };
   uvm_identity.add("uvm-provenance-schema", "fsim-uvm-object-v1");
   for (const auto& object : objects) {
-    const auto object_index = static_cast<std::size_t>(&object - objects.data());
     const auto root = source_root(object, base_directory);
     const auto& recorded_root = root.path;
     bool warned_root = root.workspace;

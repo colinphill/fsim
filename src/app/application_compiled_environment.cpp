@@ -30,7 +30,6 @@ std::string_view library_name(const std::string_view library)
 class UnitFacts {
 public:
     explicit UnitFacts(const semantic::CompiledDesign& design)
-        : design_ { &design }
     {
         vhdl_.reserve(design.vhdl_hir.units().size());
         for (const auto& unit : design.vhdl_hir.units()) {
@@ -74,7 +73,6 @@ public:
     }
 
 private:
-    const semantic::CompiledDesign* design_;
     std::unordered_map<std::uint32_t, VhdlUnitIdentifierForms> vhdl_;
     std::unordered_map<std::uint32_t, bool> external_;
 };
@@ -162,7 +160,6 @@ OwnersByOffset owners_by_offset(
 
 std::filesystem::path unit_source_owner(const semantic::CompiledDesign& design,
     const semantic::SourceSpanId source_span, const OwnersByOffset& owners,
-    const std::span<const ParsedSourceUnitOwner> all_owners,
     const std::filesystem::path& base_directory)
 {
     if (!source_span.valid()
@@ -446,7 +443,7 @@ std::vector<CompiledSourceUnitIdentity> compiled_source_unit_identities(
     for (const auto& unit : checked.semantics.units()) {
         if (libraries.contains(std::string { library_name(unit.library) })) {
             result.push_back({ unit, facts.external(unit.id),
-                unit_source_owner(checked, unit.source, owner_index, owners,
+                unit_source_owner(checked, unit.source, owner_index,
                     config.base_directory),
                 facts.forms(unit.id) });
         }
@@ -462,7 +459,7 @@ std::vector<CompiledSourceUnitIdentity> compiled_source_unit_identities(
         checked.source_class_identities.push_back(
             semantic::sv::class_declaration_identity(declaration));
         checked.source_class_paths.push_back(unit_source_owner(checked,
-            declaration.source, owner_index, owners, config.base_directory));
+            declaration.source, owner_index, config.base_directory));
     }
     checked.source_udp_identities.clear();
     checked.source_udp_paths.clear();
@@ -472,7 +469,7 @@ std::vector<CompiledSourceUnitIdentity> compiled_source_unit_identities(
             continue;
         checked.source_udp_identities.push_back({ library, declaration.name });
         checked.source_udp_paths.push_back(unit_source_owner(checked,
-            declaration.source, owner_index, owners, config.base_directory));
+            declaration.source, owner_index, config.base_directory));
     }
     return result;
 }

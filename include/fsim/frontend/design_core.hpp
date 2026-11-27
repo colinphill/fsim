@@ -1231,7 +1231,7 @@ struct VhdlAttributeDeclaration {
         support::VhdlEntityNameList::designators };
     // The signature of each entity designator (IEEE 1076-2019 7.2), parallel
     // to entity_names; none for a designator written without one.
-    std::vector<std::optional<VhdlAliasSignature>> entity_signatures;
+    std::vector<std::optional<VhdlAliasSignature>> entity_signatures { };
 };
 
 struct VhdlGroupDeclaration {

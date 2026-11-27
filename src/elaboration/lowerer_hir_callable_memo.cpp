@@ -551,11 +551,12 @@ std::optional<HirCallableBodyRecording> Lowerer::record_hir_callable_body(
     for (auto index = start.scalar_ranges;
          index < frame.body_vhdl_scalar_ranges.size(); ++index) {
         const auto& range = frame.body_vhdl_scalar_ranges[index];
-        if (!known(range.left) || !known(range.right)) {
+        if (!known(range.left) || !known(range.right)
+            || (range.ascending && !known(*range.ascending))) {
             return refuse("scalar range");
         }
-        recording.scalar_ranges.push_back(
-            { range.source, range.left, range.right, range.descending });
+        recording.scalar_ranges.push_back({ range.source, range.left,
+            range.right, range.descending, range.ascending, range.real });
     }
     recording.debug_names = std::move(debug_names);
     for (auto index = start.debug_locals;
@@ -684,6 +685,9 @@ std::optional<HirCallableBodyRecording> Lowerer::renumber_hir_callable_body(
     for (auto& range : body.scalar_ranges) {
         (void)renumber_register(range.left);
         (void)renumber_register(range.right);
+        if (range.ascending) {
+            (void)renumber_register(*range.ascending);
+        }
     }
     for (auto& entry : body.debug_locals) {
         (void)renumber_register(entry.second.register_id);
@@ -732,8 +736,8 @@ void Lowerer::replay_hir_callable_body(
     }
     frame.body_string_registers = hir_enclosing_local_string_registers_;
     for (const auto& range : body.scalar_ranges) {
-        frame.body_vhdl_scalar_ranges.push_back(
-            { range.source, range.left, range.right, range.descending });
+        frame.body_vhdl_scalar_ranges.push_back({ range.source, range.left,
+            range.right, range.descending, range.ascending, range.real });
     }
     for (auto& profile : body.expression_profiles) {
         process_.expression_profiles.push_back(std::move(profile));

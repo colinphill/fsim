@@ -608,8 +608,8 @@ public:
                 if (parts.size() <= parts_written) {
                     return std::nullopt;
                 }
-                for (auto part = parts.begin() + parts_written; part != parts.end(); ++part) {
-                    elements.push_back(support::canonical_vhdl_spelling(*part));
+                for (auto written = parts.begin() + parts_written; written != parts.end(); ++written) {
+                    elements.push_back(support::canonical_vhdl_spelling(*written));
                 }
             }
             auto result = std::move(*root);

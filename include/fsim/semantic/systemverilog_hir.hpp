@@ -417,10 +417,10 @@ struct Name {
     /// The class a name denotes (`P #(C)`; IEEE 1800-2023 8.25: a class has
     /// no declaration record), as its class_declaration_identity; set by
     /// analysis, with no `selected` (gate BD2 K3).
-    std::string selected_class;
+    std::string selected_class { };
     /// The qualifier of a dependent name (`V::T`, class_scoped with no
     /// `selected`): the type parameter V, set by analysis (gate BD2 K3).
-    ScopeQualifier qualifier;
+    ScopeQualifier qualifier { };
 };
 
 struct Import {

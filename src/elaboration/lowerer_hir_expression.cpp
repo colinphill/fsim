@@ -1778,7 +1778,7 @@ PackedLogic4 character_string_value(const std::string_view text)
 
         const auto standard_identity
             = hir_vhdl_standard_array_builtin_type(
-                specialization, *builtin_subtype, builtin_scope,
+                *builtin_subtype, builtin_scope,
                 resolver);
         const auto standard_array_name
             = semantic::vhdl::is_standard_array_builtin(standard_identity)
@@ -6067,7 +6067,7 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_aggregate(
         }
         auto standard_identity
             = hir_vhdl_standard_array_builtin_type(
-                *specialized_hir_unit_, predefined_context,
+                predefined_context,
                 aggregate.scope, hir_resolver());
         // A contextual subtype of a generic array type names the formal;
         // its effective subtype names the actual (IEEE 1076-2008 6.5.3).
@@ -6075,7 +6075,7 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_aggregate(
             && contextual_subtype != nullptr) {
             const auto actual_identity
                 = hir_vhdl_standard_array_builtin_type(
-                    *specialized_hir_unit_, *effective, aggregate.scope,
+                    *effective, aggregate.scope,
                     hir_resolver());
             if (actual_identity
                 != semantic::vhdl::BuiltinTypeIdentity::none) {
@@ -17397,7 +17397,7 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
                 type_id = type->vhdl->base.type_mark.target;
             }
             const auto identity = hir_vhdl_standard_array_builtin_type(
-                *specialized_hir_unit_, *effective,
+                *effective,
                 expression->vhdl->scope, hir_resolver());
             if (identity
                 == semantic::vhdl::BuiltinTypeIdentity::
@@ -23656,24 +23656,24 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
             lowered = destination;
         }
         result = *lowered;
-    } else if (const auto selection = hir_vhdl_array_selection(
+    } else if (const auto null_selection = hir_vhdl_array_selection(
                    expression_id);
-               selection && selection->root_width == 0U
-               && !selection->dynamic_indices.empty()
-               && selection->width != 0U
-               && selection->width
+               null_selection && null_selection->root_width == 0U
+               && !null_selection->dynamic_indices.empty()
+               && null_selection->width != 0U
+               && null_selection->width
                    <= std::numeric_limits<std::uint32_t>::max()) {
         // An element of a null array (IEEE 1076-2008 5.3.2.2, 8.4): the
         // index checks of the offset fail when the name is evaluated, since
         // no value belongs to a null range; the element is never read.
-        if (!lower_hir_vhdl_array_offset(*selection)) {
+        if (!lower_hir_vhdl_array_offset(*null_selection)) {
             return std::nullopt;
         }
         const auto null_element = allocate_register(
-            selection->width, selection->domain);
+            null_selection->width, null_selection->domain);
         process_.operations.emplace_back(LoadConstant {
             null_element,
-            PackedLogic4(selection->width, runtime::Logic4::zero) });
+            PackedLogic4(null_selection->width, runtime::Logic4::zero) });
         result = null_element;
     } else if (const auto selection = hir_vhdl_array_selection(
                    expression_id)) {
@@ -25284,7 +25284,7 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
                     return true;
                 }
                 return hir_vhdl_standard_array_builtin_type(
-                           *specialized_hir_unit_, *subtype, scope,
+                           *subtype, scope,
                            hir_resolver())
                     == semantic::vhdl::BuiltinTypeIdentity::
                         std_standard_bit_vector;
@@ -28305,7 +28305,7 @@ report(
                                                         const semantic::ScopeId scope) {
             using Builtin = semantic::vhdl::BuiltinTypeIdentity;
             const auto identity = hir_vhdl_standard_array_builtin_type(
-                *specialized_hir_unit_, subtype, scope,
+                subtype, scope,
                 hir_resolver());
             if (semantic::vhdl::is_standard_array_builtin(identity)) {
                 return true;
@@ -28452,7 +28452,7 @@ report(
                 const auto node = specialized_hir_unit_->find_expression(id);
                 return subtype
                     && hir_vhdl_standard_array_builtin_type(
-                           *specialized_hir_unit_, *subtype,
+                           *subtype,
                            node && node->vhdl != nullptr
                                ? node->vhdl->scope
                                : vhdl_expression_scope,
@@ -28692,7 +28692,7 @@ report(
                                 && row_subtype->domain
                                     == semantic::vhdl::ValueDomain::integer
                                 && hir_vhdl_unshadowed_integer_vector(
-                                    *specialized_hir_unit_, *row_subtype,
+                                    *row_subtype,
                                     sibling_node->vhdl->scope,
                                     hir_resolver());
                             const bool integer_vector_row
@@ -34044,7 +34044,7 @@ std::optional<StringRegisterId> Lowerer::lower_hir_string_expression(
                     return false;
                 }
                 return hir_vhdl_standard_array_builtin_type(
-                           *specialized_hir_unit_, *effective, source.scope,
+                           *effective, source.scope,
                            hir_resolver())
                     == semantic::vhdl::BuiltinTypeIdentity::
                         std_standard_string;
@@ -36544,8 +36544,7 @@ Lowerer::hir_vhdl_mixed_aggregate_target_segments(
         // A STD.STANDARD array type by its family's identity.
         if (const auto family = hir_vhdl_array_type_family(subtype);
             family && semantic::vhdl::is_standard_array_builtin(
-                hir_vhdl_standard_array_builtin_type(*specialized_hir_unit_,
-                    subtype, expression->vhdl->scope, hir_resolver()))) {
+                hir_vhdl_standard_array_builtin_type(subtype, expression->vhdl->scope, hir_resolver()))) {
             return NominalType { { }, { }, *family, TypeForm::array,
                 nullptr };
         }

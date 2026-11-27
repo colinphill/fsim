@@ -198,8 +198,7 @@ std::string specparam_local_key(const ScopeId scope, const std::string& name)
 // 1800-2023 6.20.5, 30.4.1), so its references stay names: folding one into
 // the typical value here would make every use ignore --delay-mode and hide
 // the minimum and maximum alternatives from the elaborated paths.
-bool specparam_local_parameter(
-    const CompiledDesign& design, const sv::Declaration& declaration)
+bool specparam_local_parameter(const sv::Declaration& declaration)
 {
     if (normalization_indexes != nullptr) {
         return normalization_indexes->specparam_locals.contains(
@@ -512,50 +511,6 @@ std::optional<std::int64_t> checked_modulus(
     return checked_add(*remainder, right);
 }
 
-// Operator designators that a VHDL design overloads outside the STD and
-// IEEE libraries, by spelling. No fold of this file reads it (gate BD2
-// E7.1: operators fold by typing's stored operation); kept only for the
-// lowerer readers of vhdl_operator_overloaded_by_design, which patch
-// e71d-3 moves to applied_operator and then deletes it.
-const std::set<std::string>& vhdl_user_operator_overloads(
-    const CompiledDesign& design)
-{
-    thread_local const CompiledDesign* cached_design { };
-    thread_local std::uint64_t cached_revision { };
-    thread_local std::set<std::string> cached;
-    if (cached_design == &design && cached_revision == design.vhdl_hir.revision()) {
-        return cached;
-    }
-    cached_design = &design;
-    cached_revision = design.vhdl_hir.revision();
-    cached.clear();
-    std::map<std::uint32_t, const vhdl::Unit*> units;
-    for (const auto& unit : design.vhdl_hir.units()) {
-        units.emplace(unit.id.value(), &unit);
-    }
-    const auto& scopes = design.semantics.scopes();
-    for (const auto& declaration : design.vhdl_hir.declarations()) {
-        if (!declaration.callable || !declaration.callable->function
-            || !declaration.scope.valid()
-            || declaration.scope.value() >= scopes.size()) {
-            continue;
-        }
-        const auto unit = units.find(scopes[declaration.scope.value()].unit.value());
-        if (unit == units.end()
-            || !unit->second->standard_package_revision.empty()
-            || lowercase(unit->second->library) == "ieee"
-            || lowercase(unit->second->library) == "std") {
-            continue;
-        }
-        auto name = lowercase(declaration.name);
-        if (name.size() >= 2U && name.front() == '"' && name.back() == '"') {
-            name = name.substr(1U, name.size() - 2U);
-        }
-        cached.insert(std::move(name));
-    }
-    return cached;
-}
-
 // The predefined operation a VHDL operator expression is folded as: the
 // one typing stored (IEEE 1076-2019 12.5; vhdl::applied_operator): a
 // predefined operation (an implicit operation of a declared type,
@@ -762,8 +717,7 @@ const vhdl::Statement* find_statement(
     return hir.find_statement(id);
 }
 
-bool vhdl_callable_formal(
-    const CompiledDesign& design, const DeclarationId id,
+bool vhdl_callable_formal(const DeclarationId id,
     const std::vector<DeclarationId>* cached_formals = nullptr)
 {
     if (cached_formals != nullptr) {
@@ -944,7 +898,7 @@ std::optional<ConstantValue> evaluate_vhdl_constant(
         if (declaration == nullptr
             || declaration->form != vhdl::DeclarationForm::constant
             || vhdl_callable_formal(
-                design, declaration_id, cached_formals)
+                declaration_id, cached_formals)
             || !declaration->initializer
             || !active_declarations.insert(declaration_id).second) {
             return std::nullopt;
@@ -1055,7 +1009,7 @@ std::optional<ConstantValue> constant_name_value(
     if (declaration == nullptr
         || declaration->form != sv::DeclarationForm::local_parameter
         || !declaration->initializer
-        || specparam_local_parameter(design, *declaration)) {
+        || specparam_local_parameter(*declaration)) {
         return std::nullopt;
     }
     const auto* initializer = expression_for(
@@ -1997,7 +1951,7 @@ bool add_initializer_dependencies(const CompiledDesign& design,
         const auto* cached_formals = guard_cache == nullptr
             ? nullptr : &guard_cache->callable_formals;
         if (vhdl_callable_formal(
-                design, declaration_id, cached_formals)) {
+                declaration_id, cached_formals)) {
             return true;
         }
         const auto* declaration = find_declaration(

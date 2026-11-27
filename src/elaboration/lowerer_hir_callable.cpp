@@ -14325,7 +14325,6 @@ Lowerer::hir_vhdl_type_actual(
     // simple or expanded name (12.3, 12.4), by the resolver's identity. The
     // mark is the declaration's simple name in its package.
     const auto resolver = hir_resolver();
-    const auto& text = expression->vhdl->text;
     const auto scope = expression->vhdl->scope;
     // The name's stored analysis result (12.3, 12.4).
     // A subtype node (an allocator's subtype indication, 9.3.7) keeps its
@@ -15870,7 +15869,7 @@ std::optional<Lowerer::HirCallableType> Lowerer::hir_callable_type(
         using BuiltinType = semantic::vhdl::BuiltinTypeIdentity;
         const auto standard_array_identity
             = hir_vhdl_standard_array_builtin_type(
-                *specialized_hir_unit_, *subtype, source.scope,
+                *subtype, source.scope,
                 hir_resolver());
         const bool compiler_owned_standard_string
             = standard_array_identity == BuiltinType::std_standard_string;
@@ -16134,7 +16133,7 @@ Lowerer::hir_callable_formal_binding(
     // records) holds the actual's packed value.
     const auto standard_array_identity
         = hir_vhdl_standard_array_builtin_type(
-            *specialized_hir_unit_, *subtype,
+            *subtype,
             declaration->vhdl->scope, hir_resolver());
     const bool targetless_standard_array
         = standard_array_identity
@@ -17240,7 +17239,7 @@ Lowerer::compute_hir_vhdl_function_result_proof(
     }
     const auto standard_return_identity
         = hir_vhdl_standard_array_builtin_type(
-            *specialized_hir_unit_, *return_subtype,
+            *return_subtype,
             declaration->vhdl->scope, hir_resolver());
     const bool targetless_standard_return
         = !return_subtype->type_mark.target.valid()
@@ -18192,7 +18191,7 @@ Lowerer::compute_hir_vhdl_function_result_proof(
             return std::nullopt;
         }
         const auto formal_identity = hir_vhdl_standard_array_builtin_type(
-            *specialized_hir_unit_, *returned_formal->vhdl->subtype,
+            *returned_formal->vhdl->subtype,
             returned_formal->vhdl->scope, hir_resolver());
         if (formal_identity != standard_return_identity) {
             return std::nullopt;
@@ -18209,7 +18208,7 @@ Lowerer::compute_hir_vhdl_function_result_proof(
             : std::nullopt;
         const auto actual_identity = effective_actual
             ? hir_vhdl_standard_array_builtin_type(
-                  *specialized_hir_unit_, *effective_actual, process_scope,
+                  *effective_actual, process_scope,
                   hir_resolver())
             : semantic::vhdl::BuiltinTypeIdentity::none;
         const auto actual_range = hir_expression_range(
@@ -19048,7 +19047,7 @@ Lowerer::compute_hir_vhdl_function_result_proof(
                     && return_element->domain
                         == semantic::vhdl::ValueDomain::integer
                     && hir_vhdl_unshadowed_integer_vector(
-                        *specialized_hir_unit_, *return_element,
+                        *return_element,
                         declaration->vhdl->scope,
                         hir_resolver());
                 // STANDARD's vectors have no model type (16.3), so only the
@@ -21912,7 +21911,7 @@ Lowerer::HirVhdlFunctionActualShapes Lowerer::hir_vhdl_function_actual_shapes(
         }
         const auto standard_identity
             = hir_vhdl_standard_array_builtin_type(
-                *specialized_hir_unit_, subtype, use_scope,
+                subtype, use_scope,
                 hir_resolver());
         switch (standard_identity) {
         case BuiltinType::std_standard_bit_vector:
@@ -22262,7 +22261,7 @@ Lowerer::HirVhdlFunctionActualShapes Lowerer::hir_vhdl_function_actual_shapes(
                 if (formal_subtype) {
                     const auto identity
                         = hir_vhdl_standard_array_builtin_type(
-                            *specialized_hir_unit_, *formal_subtype,
+                            *formal_subtype,
                             formal->vhdl->scope,
                             hir_resolver());
                     if (const auto width

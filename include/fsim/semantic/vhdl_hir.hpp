@@ -465,8 +465,8 @@ struct Name {
     NameEntity entity { NameEntity::none };
     /// entity library / library_unit: the logical library; library_unit
     /// and served: the unit's simple name.
-    support::SymbolId entity_library;
-    support::SymbolId entity_unit;
+    support::SymbolId entity_library { };
+    support::SymbolId entity_unit { };
     /// The number of leading parts of a selected name the stored result
     /// denotes when it is an object prefix and the rest selects elements or
     /// members by its type (8.3, 8.4: `r.f`, `pt.method`), or when it is the
