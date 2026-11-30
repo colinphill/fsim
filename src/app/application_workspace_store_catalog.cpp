@@ -13,20 +13,90 @@
 #include <optional>
 #include <string>
 #include <system_error>
+#include <unordered_map>
 #include <utility>
 
 namespace fsim::app::workspace::detail {
 namespace {
 
 // The `metadata.version` of a catalog with the current table schema.
-// Version 6 records each artifact's project-binding digest
+// Version 8 records the library units a compile removed as obsolete (IEEE
+// 1076-2019 13.5) with the unit whose re-analysis made them so
+// (LibraryCatalog::obsolete), which selection reports (FSIM-WS-002); a
+// catalog of version 7 or older is refused (recompile the library), as it
+// cannot say which of its units were removed. Version 7 stores every source key (ArtifactRecord::sources,
+// OwnedUnit::source_key) relative to the library's own directory, so a
+// library directory copied, moved or installed elsewhere keeps its keys; a
+// catalog of version 6 or older stored absolute keys and is refused
+// (recompile the library). Version 6 records each artifact's project-binding digest
 // (ArtifactRecord::bindings_digest); a catalog of an older version is
 // refused (compile again), so no artifact lacks one. Version 5 records each
 // unit's content digest and lets two objects own copies of one unit;
 // version 4 records the order in which artifacts were analyzed; version 3
 // named each artifact file after its primary unit beside the catalog;
 // version 2 kept read-only `artifacts/r<hex>` trees.
-constexpr int kCatalogSchemaVersion = 6;
+constexpr int kCatalogSchemaVersion = 8;
+
+// The directory a catalog's source keys are relative to: the canonical
+// identity (workspace::source_identity) of the library directory, so a key
+// written through one spelling of the directory (a symbolic link, a relative
+// mapping) reads back as the source's canonical identity through any other.
+std::optional<std::filesystem::path> source_key_base(
+    const LibraryLocation& location, std::string& error)
+{
+    auto base = source_identity(location.directory, error);
+    if (!base)
+        return std::nullopt;
+    return support::path_from_utf8(*base);
+}
+
+// The stored form of a source key: the canonical source identity relative to
+// the library directory's (`../../src/top.vhd`). A Windows source on another
+// drive or share than the library has no relative path and keeps its
+// absolute identity, as objects keep such a source's absolute path. A key
+// that is not absolute is already relative to the library; the empty key of
+// a SystemC plug-in's unit stays empty.
+std::string stored_source_key(const std::filesystem::path& base, const std::string& key)
+{
+    const auto path = support::path_from_utf8(key);
+    if (key.empty() || !path.is_absolute())
+        return key;
+    const auto relative = path.lexically_relative(base);
+    return relative.empty() ? key : support::path_to_utf8(relative);
+}
+
+// The source identity a stored key names from this library directory.
+std::string loaded_source_key(const std::filesystem::path& base, const std::string& stored)
+{
+    const auto path = support::path_from_utf8(stored);
+    if (stored.empty() || path.is_absolute())
+        return stored;
+    return support::path_to_utf8((base / path).lexically_normal());
+}
+
+// loaded_source_key for the keys of one catalog load, computed once per
+// distinct stored key: a library's units share a few sources (the
+// precompiled UVM library: 716 rows, 2 keys), and the lexical
+// normalization was most of an SV compile's catalog cost (F-K-F143P).
+class LoadedSourceKeys final {
+public:
+    explicit LoadedSourceKeys(std::filesystem::path base)
+        : base_(std::move(base))
+    {
+    }
+
+    [[nodiscard]] const std::string& operator()(const std::string& stored)
+    {
+        if (const auto found = keys_.find(stored); found != keys_.end())
+            return found->second;
+        return keys_.emplace(stored, loaded_source_key(base_, stored))
+            .first->second;
+    }
+
+private:
+    std::filesystem::path base_;
+    std::unordered_map<std::string, std::string> keys_;
+};
 
 class PendingCatalog final {
 public:
@@ -64,9 +134,16 @@ bool read_identity(Database& database, const LibraryLocation& location,
     const auto version = query.integer(0, error);
     const auto name = query.text(1, error);
     if (version && *version < kCatalogSchemaVersion) {
+        // Version 6 differs from 7 only by its absolute source keys; older
+        // versions may have left read-only state behind.
+        const bool absolute_keys = *version == 6;
         error = "workspace library '" + location.name + "' was compiled by an older fsim (catalog "
-            "version " + std::to_string(*version) + "); "
-            + legacy_removal_advice(location.directory) + ", and compile again";
+            "version " + std::to_string(*version)
+            + (absolute_keys ? ", absolute source keys" : "") + "); recompile this library: "
+            + (*version >= 6 ? "delete the directory '"
+                      + support::path_to_utf8(location.directory) + "'"
+                             : legacy_removal_advice(location.directory))
+            + ", and compile its sources again";
         return false;
     }
     if (version != kCatalogSchemaVersion || name != location.name) {
@@ -138,7 +215,8 @@ bool read_artifacts(Database& database, LibraryCatalog& catalog,
 }
 
 bool read_sources(Database& database, LibraryCatalog& catalog,
-    const RecordMap& records, std::size_t& count, std::string& error)
+    const RecordMap& records, LoadedSourceKeys& keys, std::size_t& count,
+    std::string& error)
 {
     Statement query { database, "SELECT owner, source FROM sources ORDER BY owner, source", error };
     if (!query)
@@ -149,13 +227,14 @@ bool read_sources(Database& database, LibraryCatalog& catalog,
         auto source = query.text(1, error);
         if (!record || !source)
             return false;
-        record->sources.push_back(std::move(*source));
+        record->sources.push_back(keys(*source));
     }
     return status == support::sqlite::Step::done;
 }
 
 bool read_units(Database& database, LibraryCatalog& catalog,
-    const RecordMap& records, std::size_t& count, std::string& error)
+    const RecordMap& records, LoadedSourceKeys& keys, std::size_t& count,
+    std::string& error)
 {
     Statement query { database,
         "SELECT owner, identity, language, kind, name, primary_name, "
@@ -180,7 +259,7 @@ bool read_units(Database& database, LibraryCatalog& catalog,
             return false;
         }
         record->units.push_back(
-            { std::move(*unit), std::move(*source), *digest });
+            { std::move(*unit), keys(*source), *digest });
     }
     return status == support::sqlite::Step::done;
 }
@@ -216,8 +295,51 @@ bool read_dependencies(Database& database, LibraryCatalog& catalog,
     return status == support::sqlite::Step::done;
 }
 
+bool read_obsolete(Database& database, LibraryCatalog& catalog, std::size_t& count,
+    std::string& error)
+{
+    Statement query { database,
+        "SELECT identity, language, kind, name, primary_name, architecture, artifact, "
+        "checksum, standard, profile, name_form, primary_name_form, dependency_library, "
+        "dependency_language, dependency_kind, dependency_name, dependency_primary_name, "
+        "dependency_architecture, dependency_artifact, dependency_checksum, "
+        "dependency_standard, dependency_profile, dependency_name_form, "
+        "dependency_primary_name_form FROM obsolete ORDER BY identity",
+        error };
+    if (!query)
+        return false;
+    support::sqlite::Step status;
+    while ((status = query.step(error)) == support::sqlite::Step::row) {
+        const auto identity = query.text(0, error);
+        auto unit = read_unit(query, 1, error);
+        auto library = query.text(12, error);
+        auto dependency = read_unit(query, 13, error);
+        if (!identity || !unit || !library || !dependency)
+            return false;
+        if (*identity != unit_identity(*unit) || ++count > kMaximumRecords) {
+            error = "workspace obsolete unit record is invalid or excessive";
+            return false;
+        }
+        catalog.obsolete.push_back(
+            { std::move(*unit), std::move(*library), std::move(*dependency) });
+    }
+    return status == support::sqlite::Step::done;
+}
+
+bool insert_obsolete(Database& database, const ObsoleteUnit& obsolete, std::string& error)
+{
+    Statement query { database,
+        "INSERT INTO obsolete VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
+        "?, ?, ?, ?, ?)",
+        error };
+    return query && query.bind(1, unit_identity(obsolete.unit), error)
+        && bind_unit(query, 2, obsolete.unit, error)
+        && query.bind(13, obsolete.dependency_library, error)
+        && bind_unit(query, 14, obsolete.dependency, error) && query.finish(error);
+}
+
 bool insert_record(Database& database, const ArtifactRecord& record,
-    const int analyzed, std::string& error)
+    const int analyzed, const std::filesystem::path& base, std::string& error)
 {
     Statement artifact { database,
         "INSERT INTO artifacts(id, kind, path, fingerprint, analyzed, bindings) "
@@ -233,7 +355,8 @@ bool insert_record(Database& database, const ArtifactRecord& record,
     for (const auto& source : record.sources) {
         Statement query { database, "INSERT INTO sources VALUES(?, ?)", error };
         if (!query || !query.bind(1, record.id, error)
-            || !query.bind(2, source, error) || !query.finish(error))
+            || !query.bind(2, stored_source_key(base, source), error)
+            || !query.finish(error))
             return false;
     }
     for (const auto& owned : record.units) {
@@ -245,7 +368,7 @@ bool insert_record(Database& database, const ArtifactRecord& record,
             error };
         if (!query || !query.bind(1, unit_identity(owned.unit), error)
             || !query.bind(2, record.id, error) || !bind_unit(query, 3, owned.unit, error)
-            || !query.bind(14, owned.source_key, error)
+            || !query.bind(14, stored_source_key(base, owned.source_key), error)
             || !query.bind_digest(15, owned.content_digest, error)
             || !query.finish(error))
             return false;
@@ -287,13 +410,18 @@ std::optional<LibraryCatalog> load_catalog(const LibraryLocation& location,
         || !database.execute("BEGIN", error) || !read_identity(database, location, error)
         || !database.validate_schema(error))
         return std::nullopt;
+    const auto base = source_key_base(location, error);
+    if (!base)
+        return std::nullopt;
     LibraryCatalog catalog { location, { } };
     RecordMap records;
+    LoadedSourceKeys keys { *base };
     std::size_t count = 0U;
     if (!read_artifacts(database, catalog, records, count, error)
-        || !read_sources(database, catalog, records, count, error)
-        || !read_units(database, catalog, records, count, error)
-        || !read_dependencies(database, catalog, records, count, error))
+        || !read_sources(database, catalog, records, keys, count, error)
+        || !read_units(database, catalog, records, keys, count, error)
+        || !read_dependencies(database, catalog, records, count, error)
+        || !read_obsolete(database, catalog, count, error))
         return std::nullopt;
     for (const auto& record : catalog.artifacts) {
         if (!valid_record(record, error))
@@ -306,7 +434,7 @@ std::optional<LibraryCatalog> load_catalog(const LibraryLocation& location,
 
 bool save_catalog(const LibraryCatalog& catalog, std::string& error)
 {
-    std::size_t count = catalog.artifacts.size();
+    std::size_t count = catalog.artifacts.size() + catalog.obsolete.size();
     for (const auto& record : catalog.artifacts) {
         for (const auto size : { record.sources.size(), record.units.size(),
                  record.dependencies.size() }) {
@@ -340,14 +468,20 @@ bool save_catalog(const LibraryCatalog& catalog, std::string& error)
             || !identity.bind(2, catalog.location.name, error) || !identity.finish(error))
             return false;
     }
-    if (!database.execute("DELETE FROM artifacts", error))
+    const auto base = source_key_base(catalog.location, error);
+    if (!base || !database.execute("DELETE FROM artifacts", error)
+        || !database.execute("DELETE FROM obsolete", error))
         return false;
     // The catalog keeps artifacts in analysis order: a recompiled artifact
     // moves to the end.
     int analyzed = 0;
     for (const auto& record : catalog.artifacts) {
         if (!valid_record(record, error)
-            || !insert_record(database, record, analyzed++, error))
+            || !insert_record(database, record, analyzed++, *base, error))
+            return false;
+    }
+    for (const auto& obsolete : catalog.obsolete) {
+        if (!insert_obsolete(database, obsolete, error))
             return false;
     }
     if (!database.execute("COMMIT", error))

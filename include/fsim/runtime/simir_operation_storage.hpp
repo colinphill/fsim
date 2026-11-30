@@ -96,7 +96,7 @@ using OutputOperationGroup = OperationGroup<Display, FormatDisplay, StringDispla
     CoverageSample, CoverageQuery, CodeCoverageHit,
     CoverageControl,
     VhdlPslApi, VhdlAssertApi, VhdlReflectionApi, CodeCoverageToggle,
-    HostRequest, CoverageOption>;
+    HostRequest, CoverageOption, VhdlPslSample>;
 
 using ClassOperationGroup = OperationGroup<
     ClassAllocate, ClassPropertyRead, ClassPropertyWrite,
@@ -334,7 +334,7 @@ static_assert(
         + std::variant_size_v<ControlOperationGroup::Storage>
         + std::variant_size_v<OutputOperationGroup::Storage>
         + std::variant_size_v<ClassOperationGroup::Storage>
-    == 206);
+    == 207);
 
 template <typename Alternative>
 [[nodiscard]] Alternative* operation_get_if(Operation* operation) noexcept

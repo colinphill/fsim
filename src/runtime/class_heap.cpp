@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "fsim/runtime/class_heap.hpp"
+#include "fsim/semantic/lookup_verify.hpp"
 
 #include <algorithm>
 #include <iterator>
@@ -255,7 +256,167 @@ namespace {
   return object;
 }
 
+// The position of `name` among `names` from `first` on (the old search;
+// verify mode and the properties past a layout).
+[[nodiscard]] std::optional<std::size_t> searched_slot(
+    const std::vector<std::string>& names, const std::string_view name,
+    const std::size_t first = 0) {
+  for (auto index = first; index < names.size(); ++index) {
+    if (names[index] == name) return index;
+  }
+  return std::nullopt;
+}
+
 }  // namespace
+
+// The last `::` segment of `name` (the member name of `Owner::member`).
+[[nodiscard]] static std::string_view member_segment(const std::string_view name) {
+  const auto separator = name.rfind("::");
+  return separator == std::string_view::npos ? name
+                                             : name.substr(separator + 2U);
+}
+
+void SystemVerilogClassPropertyLayout::index(Names& slots, Members& members,
+    const std::string& name, const std::uint32_t slot) {
+  slots.try_emplace(name, slot);
+  auto& positions = members[std::string{member_segment(name)}];
+  positions.push_back(slot);
+}
+
+std::shared_ptr<const SystemVerilogClassPropertyLayout>
+SystemVerilogClassPropertyLayout::build(const SystemVerilogClassObject& object) {
+  auto layout = std::make_shared<SystemVerilogClassPropertyLayout>();
+  layout->property_names = object.property_names;
+  layout->assignable_declared_types = object.assignable_declared_types;
+  layout->slots.reserve(object.property_names.size());
+  for (std::uint32_t index{}; index < object.property_names.size(); ++index) {
+    SystemVerilogClassPropertyLayout::index(layout->slots, layout->members,
+        object.property_names[index], index);
+  }
+  for (std::uint32_t index{};
+       index < object.assignable_declared_types.size(); ++index) {
+    layout->views.try_emplace(object.assignable_declared_types[index], index);
+  }
+  return layout;
+}
+
+bool SystemVerilogClassPropertyLayout::matches(
+    const SystemVerilogClassObject& object) const noexcept {
+  return property_names == object.property_names
+      && assignable_declared_types == object.assignable_declared_types;
+}
+
+std::shared_ptr<const SystemVerilogClassPropertyLayout>
+SystemVerilogClassHeap::shared_layout(const SystemVerilogClassObject& object) {
+  auto key = object.dynamic_type;
+  key += '\n';
+  key += object.specialization_identity;
+  if (const auto found = layout_cache_.find(key);
+      found != layout_cache_.end() && found->second->matches(object)) {
+    return found->second;
+  }
+  auto layout = SystemVerilogClassPropertyLayout::build(object);
+  layout_cache_.insert_or_assign(std::move(key), layout);
+  return layout;
+}
+
+void SystemVerilogClassHeap::rebuild_layouts() {
+  layouts_.assign(slots_.size(), nullptr);
+  tails_.assign(slots_.size(), PropertyTail{});
+  // An image is saved between simulation steps, when no randomization has
+  // appended properties: each object holds its descriptor's.
+  for (std::size_t index{}; index < slots_.size(); ++index) {
+    if (slots_[index].occupied) {
+      layouts_[index] = shared_layout(slots_[index].object);
+    }
+  }
+}
+
+const SystemVerilogClassPropertyLayout* SystemVerilogClassHeap::layout(
+    const SystemVerilogClassHandle handle) const noexcept {
+  if (find(handle) == nullptr) return nullptr;
+  const auto index = slot_of(handle);
+  return index < layouts_.size() ? layouts_[index].get() : nullptr;
+}
+
+std::optional<std::size_t> SystemVerilogClassHeap::property_slot(
+    const SystemVerilogClassHandle handle, const std::string_view name) const {
+  const auto& value = object(handle);
+  const auto* const indexed = layout(handle);
+  return semantic::checked_find(
+      "SystemVerilogClassHeap::property_slot",
+      [&]() -> std::optional<std::size_t> {
+        if (indexed == nullptr) {
+          throw std::logic_error{"class object has no property layout"};
+        }
+        if (const auto found = indexed->slots.find(name);
+            found != indexed->slots.end()) {
+          return found->second;
+        }
+        const auto& tail = tails_[slot_of(handle)];
+        if (const auto found = tail.slots.find(name);
+            found != tail.slots.end()) {
+          return found->second;
+        }
+        return std::nullopt;
+      },
+      [&] { return searched_slot(value.property_names, name); });
+}
+
+std::vector<std::size_t> SystemVerilogClassHeap::member_slots(
+    const SystemVerilogClassHandle handle, const std::string_view member) const {
+  const auto* const indexed = layout(handle);
+  if (indexed == nullptr) {
+    (void)object(handle);
+    throw std::logic_error{"class object has no property layout"};
+  }
+  std::vector<std::size_t> result;
+  if (const auto found = indexed->members.find(member);
+      found != indexed->members.end()) {
+    result.assign(found->second.begin(), found->second.end());
+  }
+  const auto& tail = tails_[slot_of(handle)];
+  if (const auto found = tail.members.find(member);
+      found != tail.members.end()) {
+    result.insert(result.end(), found->second.begin(), found->second.end());
+  }
+  return result;
+}
+
+std::size_t SystemVerilogClassHeap::append_property(
+    const SystemVerilogClassHandle handle, std::string name,
+    SystemVerilogClassPropertyValue value) {
+  auto& held = object(handle);
+  const auto slot = held.properties.size();
+  if (slot >= std::numeric_limits<std::uint32_t>::max()) {
+    throw std::length_error{"SystemVerilog class property count overflows"};
+  }
+  auto& tail = tails_[slot_of(handle)];
+  SystemVerilogClassPropertyLayout::index(
+      tail.slots, tail.members, name, static_cast<std::uint32_t>(slot));
+  held.property_names.push_back(std::move(name));
+  held.properties.push_back(std::move(value));
+  return slot;
+}
+
+void SystemVerilogClassHeap::truncate_properties(
+    const SystemVerilogClassHandle handle, const std::size_t count) {
+  auto& held = object(handle);
+  const auto* const indexed = layout(handle);
+  if (indexed == nullptr || count < indexed->property_names.size()) {
+    throw std::logic_error{
+        "class property truncation would drop a declared property"};
+  }
+  if (count >= held.property_names.size()) return;
+  held.properties.resize(count);
+  held.property_names.resize(count);
+  auto& tail = tails_[slot_of(handle)];
+  tail = {};
+  for (auto slot = indexed->property_names.size(); slot < count; ++slot) {
+    SystemVerilogClassPropertyLayout::index(tail.slots, tail.members,
+        held.property_names[slot], static_cast<std::uint32_t>(slot));
+  }
+}
 
 SystemVerilogClassHeap::SystemVerilogClassHeap(
     const SystemVerilogClassHeapLimits limits,
@@ -366,6 +527,10 @@ SystemVerilogClassHandle SystemVerilogClassHeap::allocate(
     ++slot.generation;
     slot.object = std::move(object_value);
     slot.occupied = true;
+    layouts_.resize(slots_.size());
+    tails_.resize(slots_.size());
+    layouts_[slot_index] = shared_layout(slot.object);
+    tails_[slot_index] = {};
   } else {
     if (slots_.size() >= std::numeric_limits<std::uint32_t>::max()) {
       throw std::length_error{"SystemVerilog class handle slots exhausted"};
@@ -375,6 +540,10 @@ SystemVerilogClassHandle SystemVerilogClassHeap::allocate(
     slot.occupied = true;
     slot.object = std::move(object_value);
     slots_.push_back(std::move(slot));
+    layouts_.resize(slots_.size());
+    tails_.resize(slots_.size());
+    layouts_[slot_index] = shared_layout(slots_[slot_index].object);
+    tails_[slot_index] = {};
   }
   ++live_objects_;
   storage_bytes_ += slots_[slot_index].object.accounted_bytes;
@@ -408,6 +577,10 @@ bool SystemVerilogClassHeap::release(
   storage_bytes_ -= slot->object.accounted_bytes;
   slot->object = {};
   slot->occupied = false;
+  if (slot_of(handle) < layouts_.size()) {
+    layouts_[slot_of(handle)] = nullptr;
+    tails_[slot_of(handle)] = {};
+  }
   --live_objects_;
   if (slot->generation != std::numeric_limits<std::uint32_t>::max()) {
     free_slots_.insert(slot_of(handle));
@@ -421,6 +594,10 @@ void SystemVerilogClassHeap::clear() noexcept {
     if (!slot.occupied) continue;
     slot.object = {};
     slot.occupied = false;
+    if (index < layouts_.size()) {
+      layouts_[index] = nullptr;
+      tails_[index] = {};
+    }
     if (slot.generation != std::numeric_limits<std::uint32_t>::max()) {
       free_slots_.insert(index);
     }
@@ -456,29 +633,21 @@ const SystemVerilogClassObject& SystemVerilogClassHeap::object(
 SystemVerilogClassPropertyValue& SystemVerilogClassHeap::property(
     const SystemVerilogClassHandle handle,
     const std::string_view name) {
-  auto& value = object(handle);
-  const auto found = std::ranges::find(value.property_names, name);
-  if (found == value.property_names.end()) {
-    throw std::out_of_range{
-        "SystemVerilog class property '" + std::string{name}
-        + "' does not exist"};
-  }
-  return value.properties[static_cast<std::size_t>(
-      std::distance(value.property_names.begin(), found))];
+  return const_cast<SystemVerilogClassPropertyValue&>(
+      std::as_const(*this).property(handle, name));
 }
 
 const SystemVerilogClassPropertyValue& SystemVerilogClassHeap::property(
     const SystemVerilogClassHandle handle,
     const std::string_view name) const {
   const auto& value = object(handle);
-  const auto found = std::ranges::find(value.property_names, name);
-  if (found == value.property_names.end()) {
+  const auto slot = property_slot(handle, name);
+  if (!slot) {
     throw std::out_of_range{
         "SystemVerilog class property '" + std::string{name}
         + "' does not exist"};
   }
-  return value.properties[static_cast<std::size_t>(
-      std::distance(value.property_names.begin(), found))];
+  return value.properties[*slot];
 }
 
 const SystemVerilogClassPropertyValue* SystemVerilogClassHeap::member(
@@ -486,20 +655,56 @@ const SystemVerilogClassPropertyValue* SystemVerilogClassHeap::member(
     const std::string_view name,
     const std::string_view scope) const {
   const auto& value = object(handle);
-  // The chain lists the object's class first, then each base.
-  auto owner = value.assignable_declared_types.begin();
-  if (!scope.empty()) {
-    owner = std::ranges::find(value.assignable_declared_types, scope);
-  }
-  for (; owner != value.assignable_declared_types.end(); ++owner) {
-    const auto identity = *owner + "::" + std::string{name};
-    const auto found = std::ranges::find(value.property_names, identity);
-    if (found != value.property_names.end()) {
-      return &value.properties[static_cast<std::size_t>(
-          std::distance(value.property_names.begin(), found))];
+  const auto* const indexed = layout(handle);
+  // The chain lists the object's class first, then each base: the property
+  // `Owner::name` of the first owner from `scope` (the object's class when
+  // empty) that declares it.
+  const auto old_scan = [&]() -> std::optional<std::size_t> {
+    auto owner = value.assignable_declared_types.begin();
+    if (!scope.empty()) {
+      owner = std::ranges::find(value.assignable_declared_types, scope);
     }
-  }
-  return nullptr;
+    for (; owner != value.assignable_declared_types.end(); ++owner) {
+      if (const auto found = searched_slot(
+              value.property_names, *owner + "::" + std::string{name})) {
+        return found;
+      }
+    }
+    return std::nullopt;
+  };
+  const auto slot = semantic::checked_find("SystemVerilogClassHeap::member",
+      [&]() -> std::optional<std::size_t> {
+        if (indexed == nullptr) {
+          throw std::logic_error{"class object has no property layout"};
+        }
+        std::size_t first{};
+        if (!scope.empty()) {
+          const auto view = indexed->views.find(scope);
+          if (view == indexed->views.end()) return std::nullopt;
+          first = view->second;
+        }
+        // Of the properties `Owner::name`, the one whose owner comes first
+        // from `scope` (the first such property for a name given twice).
+        std::optional<std::pair<std::size_t, std::size_t>> best;
+        for (const auto slot : member_slots(handle, member_segment(name))) {
+          const std::string_view property = value.property_names[slot];
+          if (property.size() < name.size() + 2U
+              || !property.ends_with(name)
+              || property.substr(property.size() - name.size() - 2U, 2U)
+                  != "::") {
+            continue;
+          }
+          const auto view = indexed->views.find(
+              property.substr(0U, property.size() - name.size() - 2U));
+          if (view == indexed->views.end() || view->second < first) continue;
+          if (!best || view->second < best->first) {
+            best.emplace(view->second, slot);
+          }
+        }
+        return best ? std::optional<std::size_t>{best->second} : std::nullopt;
+      },
+      old_scan);
+  return slot ? &value.properties[*slot] : nullptr;
 }
 
 SystemVerilogClassPropertyValue* SystemVerilogClassHeap::member(
@@ -745,9 +950,21 @@ SystemVerilogClassHandle SystemVerilogClassHeap::checked_cast(
     const std::string_view declared_type) const {
   if (handle == 0) return 0;
   const auto& value = object(handle);
-  if (std::ranges::find(
-          value.assignable_declared_types, declared_type)
-      == value.assignable_declared_types.end()) {
+  const auto* const indexed = layout(handle);
+  const bool viewable = semantic::checked_find(
+      "SystemVerilogClassHeap::checked_cast",
+      [&] {
+        if (indexed == nullptr) {
+          throw std::logic_error{"class object has no property layout"};
+        }
+        return indexed->views.contains(declared_type);
+      },
+      [&] {
+        return std::ranges::find(value.assignable_declared_types,
+                   declared_type)
+            != value.assignable_declared_types.end();
+      });
+  if (!viewable) {
     throw std::invalid_argument{
         "class object of dynamic type '" + value.dynamic_type
         + "' cannot be viewed as '" + std::string{declared_type} + "'"};

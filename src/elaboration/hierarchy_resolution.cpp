@@ -3102,19 +3102,40 @@ void HierarchyBuilder::validate_process_drivers()
         }
         design_.replace_process_record(adapters.output, std::move(process));
     }
-    // A resolved signal starts with the resolution of its sources' initial
-    // values (IEEE 1076-2008 14.7.3.2, 14.7.5.2): the defaults of its out
-    // and inout ports, and its own default when a process outside those
-    // ports drives it.
-    const auto inside = [](const std::string_view name,
-                            const std::string_view instance) {
-        return name.size() > instance.size()
-            && name[instance.size()] == '.'
-            && std::ranges::equal(name.substr(0U, instance.size()), instance,
-                [](const char left, const char right) {
-                    return std::tolower(static_cast<unsigned char>(left))
-                        == std::tolower(static_cast<unsigned char>(right));
-                });
+    // The instance each process belongs to (SpecializationInfo::processes)
+    // and, through the instances' parents, whether it lies inside the
+    // instance of a formal port that shares its actual's storage: by the
+    // elaborated instances, never by their names.
+    constexpr auto no_specialization
+        = std::numeric_limits<SpecializationId>::max();
+    std::vector<SpecializationId> process_specialization;
+    if (!vhdl_port_sources_.empty()) {
+        process_specialization.assign(design_.process_count(), no_specialization);
+        for (const auto& specialization : design_.specializations_) {
+            for (const auto process : specialization.processes) {
+                if (process < process_specialization.size()) {
+                    process_specialization[process] = specialization.id;
+                }
+            }
+        }
+    }
+    // `inner` is `outer` or an instance below it.
+    const auto within = [&](SpecializationId inner, const SpecializationId outer) {
+        while (inner != outer) {
+            if (inner >= vhdl_specialization_parents_.size()
+                || vhdl_specialization_parents_[inner] == no_specialization) {
+                return false;
+            }
+            inner = vhdl_specialization_parents_[inner];
+        }
+        return true;
+    };
+    const auto process_within = [&](const ProcessId process,
+                                    const VhdlPortSource& port) {
+        return port.specialization != no_specialization
+            && process < process_specialization.size()
+            && process_specialization[process] != no_specialization
+            && within(process_specialization[process], port.specialization);
     };
     // A SystemVerilog net a VHDL port drives (an instance under a
     // SystemVerilog parent) has the port as a source too, seen through the
@@ -3140,7 +3161,7 @@ void HierarchyBuilder::validate_process_drivers()
             continue;
         }
         const auto view = design_.process_view(writers->second.front());
-        if (!inside(view.name(), ports->second.front().instance)
+        if (!process_within(writers->second.front(), ports->second.front())
             || std::ranges::none_of(view.driver_regions(),
                 [&](const runtime::simir::Process::DriverRegion& region) {
                     return region.signal == signal
@@ -3156,71 +3177,11 @@ void HierarchyBuilder::validate_process_drivers()
         design_.signal_info_[signal].source_domain
             = frontend::ValueDomain::Logic4;
     }
-    for (const auto& [signal, ports] : vhdl_port_sources_) {
-        auto& initial = design_.signals_.at(signal).initial_value;
-        if (!port_resolved(design_.signals_[signal].resolution)
-            || std::ranges::none_of(ports, [&](const VhdlPortSource& port) {
-                   return port.initial
-                       && port.initial->width() == initial.width();
-               })) {
-            continue;
-        }
-        // A conversion driver starts at its program's value, which the
-        // runtime resolves with the others.
-        const auto& conversion_drivers
-            = design_.signals_[signal].vhdl_conversion_drivers;
-        bool own_driver { };
-        if (const auto found = driver_processes.find(signal);
-            found != driver_processes.end()) {
-            own_driver = std::ranges::any_of(found->second,
-                [&](const ProcessId process) {
-                    if (std::ranges::any_of(conversion_drivers,
-                            [&](const VhdlConversionDriver& driver) {
-                                return driver.stub == process;
-                            })) {
-                        return false;
-                    }
-                    const auto view = design_.process_view(process);
-                    return std::ranges::none_of(ports,
-                        [&](const VhdlPortSource& port) {
-                            return inside(view.name(), port.instance);
-                        });
-                });
-        }
-        std::optional<PackedLogic4> resolved;
-        if (own_driver) {
-            resolved = initial;
-        }
-        for (const auto& port : ports) {
-            if (!port.initial || port.initial->width() != initial.width()) {
-                continue;
-            }
-            if (!resolved) {
-                resolved = *port.initial;
-                continue;
-            }
-            for (std::size_t bit { }; bit < initial.width(); ++bit) {
-                resolved->set_logic9(bit,
-                    runtime::resolve(resolved->get_logic9(bit),
-                        port.initial->get_logic9(bit)));
-            }
-        }
-        initial = design_.signals_[signal].resolution == ResolutionKind::sv_wire
-            ? runtime::collapse_to_logic4(*resolved)
-            : std::move(*resolved);
-        // A net on a VHDL inout keeps nine values (see
-        // connect_compiled_boundary_port) but holds only mapped four-state
-        // ones.
-        if (design_.signals_[signal].value_kind
-                == runtime::simir::ValueKind::logic9
-            && !initial.is_logic9()) {
-            initial = initial.promoted_to_logic9();
-        }
-    }
     // A port is a source of its actual (IEEE 1076-2008 14.7.3.2): a scalar
     // subelement of an out or inout port that no source inside its instance
     // drives has the port's default as its driving value (6.5.2, NOTE 3 of
     // 14.7.3.2). A constant driver contributes that value.
+    std::unordered_map<ProcessId, const VhdlPortSource*> port_default_drivers;
     for (const auto& [signal, ports] : vhdl_port_sources_) {
         const auto& state = design_.signals_.at(signal);
         if (!port_resolved(state.resolution)
@@ -3243,10 +3204,10 @@ void HierarchyBuilder::validate_process_drivers()
             };
             if (found != driver_processes.end()) {
                 for (const auto process : found->second) {
-                    const auto view = design_.process_view(process);
-                    if (!inside(view.name(), port.instance)) {
+                    if (!process_within(process, port)) {
                         continue;
                     }
+                    const auto view = design_.process_view(process);
                     for (const auto& region : view.driver_regions()) {
                         if (region.signal != signal) {
                             continue;
@@ -3261,7 +3222,11 @@ void HierarchyBuilder::validate_process_drivers()
             }
             // A nested instance's port is a source inside this one.
             if (std::ranges::any_of(ports, [&](const VhdlPortSource& other) {
-                    return inside(other.instance, port.instance);
+                    return &other != &port
+                        && other.specialization != no_specialization
+                        && port.specialization != no_specialization
+                        && other.specialization != port.specialization
+                        && within(other.specialization, port.specialization);
                 })) {
                 cover(0U, width);
             }
@@ -3313,10 +3278,174 @@ void HierarchyBuilder::validate_process_drivers()
             }
             driver.operations.emplace_back(Halt { });
             added.push_back(driver.id);
+            port_default_drivers.emplace(driver.id, &port);
             design_.append_process_record(std::move(driver));
         }
         auto& processes = driver_processes[signal];
         processes.insert(processes.end(), added.begin(), added.end());
+    }
+    // Each driver starts at the default of its own signal (IEEE 1076-2019
+    // 14.7.2): a driver inside the instance of a formal port that shares
+    // its actual's storage is a driver of the formal, which starts at the
+    // port's default (6.5.2), the innermost port's where ports nest; the
+    // actual's other drivers start at its default. Only the drivers whose
+    // value differs from the signal's are listed. A resolved signal then
+    // starts at the resolution of its drivers' initial values (14.7.3.2,
+    // 14.7.5.2): elaboration resolves a std_logic one; the runtime runs a
+    // resolution function over the drivers (initialize_vhdl_resolutions).
+    for (const auto& [signal, ports] : vhdl_port_sources_) {
+        auto& state = design_.signals_.at(signal);
+        const auto resolution = state.resolution;
+        if (!port_resolved(resolution)
+            && resolution != ResolutionKind::user_function) {
+            continue;
+        }
+        const auto declared = state.initial_value;
+        const auto width = declared.width();
+        const auto fits = [&](const VhdlPortSource& port) {
+            return port.initial && port.initial->width() == width;
+        };
+        // The port of each instance; two ports of one instance on this
+        // actual leave its drivers undecided (nullptr): they keep the
+        // signal's default.
+        std::unordered_map<SpecializationId, const VhdlPortSource*> port_of;
+        for (const auto& port : ports) {
+            if (port.specialization == no_specialization) {
+                continue;
+            }
+            const auto [entry, inserted]
+                = port_of.try_emplace(port.specialization, &port);
+            if (!inserted) {
+                entry->second = nullptr;
+            }
+        }
+        // The innermost port a driver lies inside (its instance's, or the
+        // port a default driver stands for), or none. Every port on the way
+        // out has a source inside it, so its default is no source of its
+        // own (14.7.3.2).
+        std::unordered_set<const VhdlPortSource*> driven_ports;
+        const auto port_of_driver
+            = [&](const ProcessId process) -> const VhdlPortSource* {
+            const VhdlPortSource* innermost = nullptr;
+            auto at = no_specialization;
+            if (const auto found = port_default_drivers.find(process);
+                found != port_default_drivers.end()) {
+                innermost = found->second;
+                driven_ports.insert(innermost);
+                at = innermost->specialization < vhdl_specialization_parents_.size()
+                    ? vhdl_specialization_parents_[innermost->specialization]
+                    : no_specialization;
+            } else if (process < process_specialization.size()) {
+                at = process_specialization[process];
+            }
+            bool first = innermost == nullptr;
+            while (at != no_specialization) {
+                if (const auto found = port_of.find(at); found != port_of.end()) {
+                    if (first) {
+                        innermost = found->second;
+                        first = false;
+                    }
+                    if (found->second != nullptr) {
+                        driven_ports.insert(found->second);
+                    }
+                }
+                at = at < vhdl_specialization_parents_.size()
+                    ? vhdl_specialization_parents_[at]
+                    : no_specialization;
+            }
+            return innermost;
+        };
+        std::unordered_set<ProcessId> conversion_stubs;
+        for (const auto& driver : state.vhdl_conversion_drivers) {
+            conversion_stubs.insert(driver.stub);
+        }
+        std::vector<PackedLogic4> starts;
+        // The drivers that start at the signal's own default.
+        std::vector<ProcessId> declared_drivers;
+        bool own_driver { };
+        if (const auto found = driver_processes.find(signal);
+            found != driver_processes.end()) {
+            for (const auto process : found->second) {
+                // A conversion driver starts at its program's value, which
+                // the runtime resolves with the others.
+                if (conversion_stubs.contains(process)) {
+                    continue;
+                }
+                const auto* const port = port_of_driver(process);
+                if (port == nullptr || !fits(*port)) {
+                    own_driver = own_driver || port == nullptr;
+                    starts.push_back(declared);
+                    declared_drivers.push_back(process);
+                    continue;
+                }
+                auto value = *port->initial;
+                if (state.value_kind == runtime::simir::ValueKind::logic9
+                    && !value.is_logic9()) {
+                    value = value.promoted_to_logic9();
+                }
+                starts.push_back(value);
+                if (resolution != ResolutionKind::sv_wire && value != declared) {
+                    state.vhdl_driver_initials.push_back(
+                        runtime::simir::VhdlDriverInitialValue { process, value });
+                }
+            }
+        }
+        if (!port_resolved(resolution)) {
+            continue;
+        }
+        // A SystemVerilog net's drivers keep their own starts (the runtime
+        // gives a VHDL writer the net's initial value): the net resolves
+        // its ports' defaults with its own default when a process outside
+        // the ports drives it.
+        if (resolution == ResolutionKind::sv_wire) {
+            starts.clear();
+            if (own_driver) {
+                starts.push_back(declared);
+            }
+            for (const auto& port : ports) {
+                if (fits(port)) {
+                    starts.push_back(*port.initial);
+                }
+            }
+        } else {
+            // A port no process inside drives (and that no default driver
+            // stands for) is still a source at its default.
+            for (const auto& port : ports) {
+                if (fits(port) && !driven_ports.contains(&port)) {
+                    starts.push_back(*port.initial);
+                }
+            }
+        }
+        if (starts.empty()) {
+            continue;
+        }
+        auto resolved = starts.front();
+        for (std::size_t index = 1U; index < starts.size(); ++index) {
+            for (std::size_t bit { }; bit < width; ++bit) {
+                resolved.set_logic9(bit,
+                    runtime::resolve(resolved.get_logic9(bit),
+                        starts[index].get_logic9(bit)));
+            }
+        }
+        // The signal now starts at the resolved value; a driver that starts
+        // at the signal's own default is listed when that differs from it.
+        if (resolution != ResolutionKind::sv_wire && resolved != declared) {
+            for (const auto process : declared_drivers) {
+                state.vhdl_driver_initials.push_back(
+                    runtime::simir::VhdlDriverInitialValue { process, declared });
+            }
+        }
+        auto& initial = state.initial_value;
+        initial = resolution == ResolutionKind::sv_wire
+            ? runtime::collapse_to_logic4(resolved)
+            : std::move(resolved);
+        // A net on a VHDL inout keeps nine values (see
+        // connect_compiled_boundary_port) but holds only mapped four-state
+        // ones.
+        if (state.value_kind == runtime::simir::ValueKind::logic9
+            && !initial.is_logic9()) {
+            initial = initial.promoted_to_logic9();
+        }
     }
     lower_compiled_vhdl_resolvers(driver_processes);
     // The regions each driver of an array of nettype nets drives, in the
@@ -3413,7 +3542,8 @@ void HierarchyBuilder::validate_process_drivers()
                     + "' has multiple sources (IEEE 1076-2008 6.4.2.3)"
                 : "unresolved variable '" + info.name
                     + "' has multiple process drivers",
-            { });
+            // The object with several sources, where it is declared.
+            info.declaration_span);
     }
 }
 

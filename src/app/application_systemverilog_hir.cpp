@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "application_systemverilog_hir_internal.hpp"
 #include "application_internal.hpp"
-#include "fsim/frontend/class_specialization.hpp"
 #include "fsim/frontend/design.hpp"
 #include "fsim/frontend/design_core.hpp"
 #include "fsim/frontend/source.hpp"
@@ -290,13 +289,9 @@ namespace systemverilog_hir_detail {
     }
 
     SystemVerilogHirBuilder::SystemVerilogHirBuilder(
-        semantic::Model& model,
-        sv::Hir& hir,
-        const std::span<const frontend::SystemVerilogClassSpecialization>
-            class_specializations)
+        semantic::Model& model, sv::Hir& hir)
         : model_(model)
         , hir_(hir)
-        , class_specializations_(class_specializations)
     {
     }
 
@@ -308,7 +303,6 @@ namespace systemverilog_hir_detail {
                 add_unit(unit, semantic::UnitId::from_index(static_cast<std::uint32_t>(index)));
             }
         }
-        collect_unit_parameters(parsed);
         for (const auto& unit : parsed.units) {
             if (unit.language == frontend::Language::SystemVerilog2017) {
                 add_classes(unit.systemverilog_classes);
@@ -2007,40 +2001,17 @@ namespace systemverilog_hir_detail {
 
 semantic::sv::Hir build_systemverilog_hir(
     const frontend::ParsedDesign& parsed,
-    semantic::Model& semantics,
-    const std::span<frontend::SystemVerilogClassSpecialization>
-        class_specializations)
+    semantic::Model& semantics)
 {
     semantic::sv::Hir result;
     systemverilog_hir_detail::SystemVerilogHirBuilder builder {
-        semantics, result, class_specializations
+        semantics, result
     };
     builder.add_design(parsed);
     sv::intern_names(result);
-    complete_systemverilog_executable_hir(parsed, semantics, result, builder);
+    complete_systemverilog_executable_hir(
+        parsed, semantics, result, builder);
     sv::intern_names(result);
-    // BD2 E1 R2: the first class of each canonical identity, once.
-    std::unordered_map<std::string_view, std::size_t> class_by_identity;
-    for (std::size_t position = 0; position < result.classes().size();
-        ++position) {
-        class_by_identity.try_emplace(
-            result.classes()[position].canonical_identity, position);
-    }
-    for (auto& specialization : class_specializations) {
-        specialization.constraint_modes.clear();
-        const auto indexed
-            = class_by_identity.find(specialization.declaration_identity);
-        if (indexed == class_by_identity.end())
-            continue;
-        const auto declaration = result.classes().begin()
-            + static_cast<std::ptrdiff_t>(indexed->second);
-        for (const auto& constraint : declaration->composed_constraints) {
-            if (constraint.override_legal) {
-                specialization.constraint_modes.emplace_back(
-                    constraint.selected_identity, constraint.mode_enabled);
-            }
-        }
-    }
     return result;
 }
 

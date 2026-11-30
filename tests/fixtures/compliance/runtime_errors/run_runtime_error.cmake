@@ -76,6 +76,16 @@ if(text_at EQUAL -1)
     "${fixture_name} failed on ${FSIM_ENGINE} without '${expected_text}':\n"
     "${output}\nworkspace: ${workspace}")
 endif()
+# A VHDL language check fails on one channel, FSIM-RUN-CHECK, never as an
+# internal interpreter error, and no diagnostic carries the internal process
+# and instruction (F-K-V174, F-K-V177).
+get_filename_component(fixture_extension "${FSIM_FIXTURE}" EXT)
+if(fixture_extension STREQUAL ".vhd"
+    AND output MATCHES "FSIM-RUN-0001|SimIR process [0-9]+, instruction")
+  message(FATAL_ERROR
+    "${fixture_name} reported an internal error form on ${FSIM_ENGINE}:\n"
+    "${output}\nworkspace: ${workspace}")
+endif()
 if(output MATCHES "(^|\n)PASS(\r?\n|$)")
   message(FATAL_ERROR
     "${fixture_name} reached PASS on ${FSIM_ENGINE} after the error:\n${output}")

@@ -1859,9 +1859,16 @@ bool Interpreter::Impl::update_container_alias_driver_force(
 }
 
 [[nodiscard]] PackedLogic4 Interpreter::Impl::initial_driver_value(
-    const SignalId signal_id) const
+    const SignalId signal_id, const std::optional<ProcessId> process) const
 {
     const auto& signal = get_signal(signal_id);
+    if (process && !vhdl_driver_initials.empty()) {
+        if (const auto own = vhdl_driver_initials.find(
+                vhdl_driver_initial_key(signal_id, *process));
+            own != vhdl_driver_initials.end()) {
+            return coerce_value_kind(own->second, signal.value_kind);
+        }
+    }
     if (signal.resolution == ResolutionKind::user_function) {
         if (const auto declared = vhdl_driver_initial_values.find(signal_id);
             declared != vhdl_driver_initial_values.end()) {
@@ -2838,7 +2845,7 @@ PackedLogic4& Interpreter::Impl::driver_slot(
     }
     const bool inserted = values.insert_if_absent(DriverRecord {
         process,
-        initial_driver_value(signal_id),
+        initial_driver_value(signal_id, process),
         processes.program_view(process).drive_strength()
     });
     if (inserted) {
@@ -3637,7 +3644,7 @@ void Interpreter::Impl::reset_switch_drivers(
         driver_values[signal].for_each_in_process_order(
             [&](DriverRecord& record) {
                 if (switch_process(record.process)) {
-                    record.value = initial_driver_value(signal);
+                    record.value = initial_driver_value(signal, record.process);
                 }
             });
     }
@@ -3667,7 +3674,7 @@ void Interpreter::Impl::register_driver(
     if (signal.resolution == ResolutionKind::none) {
         return;
     }
-    auto initial = initial_driver_value(signal_id);
+    auto initial = initial_driver_value(signal_id, process);
     // A VHDL driver of a SystemVerilog net (a net on a VHDL out or inout
     // port) starts at the port's default (IEEE 1076-2019 14.7.2), which the
     // net holds as its initial value; its SystemVerilog drivers start at z
@@ -4174,7 +4181,7 @@ void Interpreter::Impl::commit_driver_slice(
                     continue;
                 }
 
-                auto driver_value = initial_driver_value(alias.signal);
+                auto driver_value = initial_driver_value(alias.signal, process);
                 if (const auto* record
                     = driver_values.at(alias.signal).find(process)) {
                     driver_value = record->value;

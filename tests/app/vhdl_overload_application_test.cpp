@@ -204,7 +204,9 @@ end architecture;
   assert(!project);
   assert(std::ranges::any_of(
       diagnostics.diagnostics(), [](const auto& diagnostic) {
-          return diagnostic.code == "FSIM-ELAB-VHOVER-002";
+          // The selected function's 3-element actual of its constrained
+          // formal is a length mismatch (4.2.2.1, 14.6).
+          return diagnostic.code == "FSIM-ELAB-VHARRAY-006";
       }));
 }
 

@@ -108,6 +108,9 @@ struct StandardLiterals {
     std::unordered_set<std::uint32_t> character_1987;
     std::unordered_set<std::uint32_t> character_1993;
     std::uint32_t file_open_kind_2019 { };
+    // BOOLEAN's literals in the order 16.3 declares them (FALSE, TRUE):
+    // the symbol of the literal at each position.
+    std::array<std::uint32_t, 2U> boolean_positions { };
 };
 
 [[nodiscard]] StandardLiterals build_standard_literals()
@@ -120,7 +123,12 @@ struct StandardLiterals {
             set.insert(support::vhdl_symbol(literal).index());
         }
     };
-    add_all(SD::boolean, std::array<std::string_view, 2U> { "false", "true" });
+    constexpr std::array<std::string_view, 2U> boolean_literals { "false", "true" };
+    add_all(SD::boolean, boolean_literals);
+    for (std::size_t position { }; position < boolean_literals.size(); ++position) {
+        result.boolean_positions[position]
+            = support::vhdl_symbol(boolean_literals[position]).index();
+    }
     add_all(SD::bit, std::array<std::string_view, 2U> { "'0'", "'1'" });
     add_all(SD::severity_level, detail::severity_level);
     add_all(SD::file_open_kind, detail::file_open_kind);
@@ -185,6 +193,22 @@ struct StandardLiterals {
     return found != tables.by_type.end() && found->second.contains(literal.index());
 }
 
+} // namespace
+
+std::optional<bool> standard_boolean_literal(const support::SymbolId literal)
+{
+    const auto& positions = standard_literals().boolean_positions;
+    if (literal.index() == positions[1]) {
+        return true;
+    }
+    if (literal.index() == positions[0]) {
+        return false;
+    }
+    return std::nullopt;
+}
+
+namespace {
+
 [[nodiscard]] bool object_form(const vhdl::DeclarationForm form) noexcept
 {
     switch (form) {
@@ -245,6 +269,36 @@ struct StandardLiterals {
         return TypeClass::file;
     default:
         return TypeClass::none;
+    }
+}
+
+/// IEEE 1076-2019 6.5.2, 5.8.2-5.8.7: whether `declaration` is an interface
+/// object (a port or formal parameter) written with an unspecified type
+/// indication of the private or a scalar class (`L : type is range <>`):
+/// it implies an anonymous formal generic type of its own (6.4.2.1: each
+/// object of an identifier list is a single declaration). An array,
+/// access or file class (5.8.8-5.8.10) is not modeled here.
+[[nodiscard]] bool anonymous_interface_object(const vhdl::Declaration& declaration) noexcept
+{
+    if (declaration.form != vhdl::DeclarationForm::port || !declaration.subtype) {
+        return false;
+    }
+    const auto& subtype = *declaration.subtype;
+    if (subtype.written_type_mark || !subtype.unspecified_components.empty()
+        || subtype.unspecified_array_index_count != 0U) {
+        return false;
+    }
+    using Class = vhdl::UnspecifiedTypeClass;
+    switch (subtype.unspecified_class) {
+    case Class::private_type:
+    case Class::scalar:
+    case Class::discrete:
+    case Class::integer:
+    case Class::physical:
+    case Class::floating:
+        return true;
+    default:
+        return false;
     }
 }
 
@@ -445,6 +499,16 @@ public:
             // its class (5.8).
             if (vhdl::is_interface_type(declaration.form)) {
                 return Types::declared(*declaration.declared_type);
+            }
+            return { };
+        case vhdl::DeclarationForm::port:
+            // 6.5.2: the anonymous formal generic type an interface object
+            // written with an unspecified type indication implies.
+            if (anonymous_interface_object(declaration)) {
+                Type anonymous;
+                anonymous.kind = Type::Kind::anonymous;
+                anonymous.interface_object = declaration.id;
+                return anonymous;
             }
             return { };
         case vhdl::DeclarationForm::alias:
@@ -665,16 +729,15 @@ constexpr int closely_related_limit = 64;
         && year >= 2019U) {
         // 1076-2019 9.3.6 (record types are closely related only from 2019;
         // 1076-2008 9.3.6 relates abstract numeric and array types): each
-        // element has a matching element (9.2.3: the same simple name) in the
-        // other type, with closely related types.
+        // element has a matching element (9.2.3: the same simple name, by
+        // its lexical identity, 15.4.3) in the other type, with closely
+        // related types.
         const auto matched = [&](const Type& from, const Type& in,
                                  const bool from_target) {
             for (const auto& element :
                 definition_of(types.design(), from.declared).record_elements) {
-                const auto other = types.record_element(
-                    in, support::vhdl_symbol(element.name));
-                const auto mine = types.record_element(
-                    from, support::vhdl_symbol(element.name));
+                const auto other = types.record_element(in, element.symbol);
+                const auto mine = types.of_subtype(element.subtype);
                 if (!other
                     || !(from_target ? related(types, mine, other, year, depth + 1)
                                      : related(types, other, mine, year, depth + 1))) {
@@ -723,6 +786,11 @@ TypeClass Types::class_of(const Type& type) const
         return standard_row(type.standard).type_class;
     case Type::Kind::served:
         return served_class(type.served);
+    case Type::Kind::anonymous: {
+        // 5.8.2-5.8.7: the class of the operations its indication names.
+        const auto* const interface = interface_declaration(type);
+        return interface == nullptr ? TypeClass::none : interface_class(*interface);
+    }
     case Type::Kind::declared:
         break;
     }
@@ -917,15 +985,31 @@ Type Types::index(const Type& array, const std::size_t dimension) const
 
 Type Types::record_element(const Type& record, const support::SymbolId element) const
 {
-    if (record.kind != Type::Kind::declared || class_of(record) != TypeClass::record) {
+    // 8.3: the element whose identifier has the suffix's lexical identity
+    // (RecordElement::symbol, 15.4.3).
+    const auto position = record_element_position(record, element);
+    if (!position) {
         return { };
     }
-    for (const auto& candidate : definition_of(design_, record.declared).record_elements) {
-        if (support::vhdl_symbol(candidate.name) == element) {
-            return of_subtype(candidate.subtype);
+    return of_subtype(definition_of(design_, record.declared).record_elements[*position].subtype);
+}
+
+std::optional<std::uint32_t> Types::record_element_position(
+    const Type& record, const support::SymbolId element) const
+{
+    if (record.kind != Type::Kind::declared || class_of(record) != TypeClass::record
+        || definition_if(design_, record.declared) == nullptr) {
+        return std::nullopt;
+    }
+    auto [entry, inserted] = element_positions_.try_emplace(record.declared.value());
+    if (inserted) {
+        const auto& elements = definition_of(design_, record.declared).record_elements;
+        for (std::uint32_t position { }; position < elements.size(); ++position) {
+            entry->second.try_emplace(elements[position].symbol.index(), position);
         }
     }
-    return { };
+    const auto found = entry->second.find(element.index());
+    return found == entry->second.end() ? std::nullopt : std::optional { found->second };
 }
 
 bool Types::lacks_record_element(const Type& record, const support::SymbolId element) const
@@ -934,10 +1018,7 @@ bool Types::lacks_record_element(const Type& record, const support::SymbolId ele
         || definition_if(design_, record.declared) == nullptr) {
         return false;
     }
-    return std::ranges::none_of(definition_of(design_, record.declared).record_elements,
-        [&](const vhdl::RecordElement& candidate) {
-            return support::vhdl_symbol(candidate.name) == element;
-        });
+    return !record_element_position(record, element);
 }
 
 Type Types::designated(const Type& type) const
@@ -1041,6 +1122,11 @@ std::string Types::describe(const Type& type) const
             return interface->name;
         }
         return definition_of(design_, type.declared).name;
+    case Type::Kind::anonymous:
+        if (const auto* const interface = interface_declaration(type)) {
+            return "the anonymous type of '" + interface->name + "'";
+        }
+        return "(an anonymous type)";
     }
     return { };
 }
@@ -1057,6 +1143,13 @@ const std::vector<vhdl::SubtypeIndication>* Types::interface_parts(const Type& t
 
 const vhdl::Declaration* Types::interface_declaration(const Type& type) const
 {
+    if (type.kind == Type::Kind::anonymous) {
+        // 6.5.2: the interface object whose indication implies the type.
+        const auto view = design_.find_declaration(type.interface_object);
+        return view && view->vhdl != nullptr && anonymous_interface_object(*view->vhdl)
+            ? view->vhdl
+            : nullptr;
+    }
     if (type.kind != Type::Kind::declared || !type.declared.valid()
         || definition_if(design_, type.declared) != nullptr) {
         return nullptr;

@@ -302,15 +302,13 @@ SystemVerilogUvmObjectService::compare_detailed(
                    SystemVerilogUvmMismatchKind::Type);
       return;
     }
-    const auto &right_object = heap_->object(rhs);
     const auto &type = descriptor(lhs);
     for (const auto &field : type.fields) {
       if (!field_enabled(field, policy))
         continue;
       account_field();
       const auto field_path = path + "." + field.property;
-      if (std::ranges::find(right_object.property_names, field.property) ==
-          right_object.property_names.end()) {
+      if (!heap_->property_slot(rhs, field.property)) {
         add_mismatch(field_path, "present", "missing",
                      SystemVerilogUvmMismatchKind::Shape);
         continue;

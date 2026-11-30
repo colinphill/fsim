@@ -10,11 +10,13 @@
 #include <functional>
 #include <limits>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -253,6 +255,46 @@ struct SystemVerilogClassObject {
   std::map<std::string, bool, std::less<>> constraint_modes;
 };
 
+/// A hash of names that finds by std::string_view.
+struct SystemVerilogClassNameHash {
+  using is_transparent = void;
+  [[nodiscard]] std::size_t operator()(
+      const std::string_view name) const noexcept {
+    return std::hash<std::string_view>{}(name);
+  }
+};
+
+/// The properties one allocation gives an object (its descriptor's, in
+/// order) and the handle views it has, indexed once and shared by every
+/// object with the same layout (F-K-SV68: no search per property access).
+/// Properties a randomization appends after them for its duration (its
+/// synthetic variables and the borrowed static ones) are indexed per object
+/// by the heap (SystemVerilogClassHeap::append_property).
+struct SystemVerilogClassPropertyLayout {
+  using Names = std::unordered_map<std::string, std::uint32_t,
+      SystemVerilogClassNameHash, std::equal_to<>>;
+  using Members = std::unordered_map<std::string, std::vector<std::uint32_t>,
+      SystemVerilogClassNameHash, std::equal_to<>>;
+  std::vector<std::string> property_names;
+  std::vector<std::string> assignable_declared_types;
+  // Each property's position (its first, for a name given twice).
+  Names slots;
+  // Each handle view's position among assignable_declared_types.
+  Names views;
+  // The positions of the properties whose name's last `::` segment (the
+  // member name of `Owner::member`) is the key, ascending.
+  Members members;
+
+  /// Adds the property `name` at `slot` to `slots` and `members`.
+  static void index(Names& slots, Members& members, const std::string& name,
+      std::uint32_t slot);
+
+  [[nodiscard]] static std::shared_ptr<const SystemVerilogClassPropertyLayout>
+  build(const SystemVerilogClassObject& object);
+  [[nodiscard]] bool matches(
+      const SystemVerilogClassObject& object) const noexcept;
+};
+
 struct SystemVerilogClassRandcStateUpdate {
   std::size_t property_index{};
   SystemVerilogClassRandomState state;
@@ -386,6 +428,26 @@ class SystemVerilogClassHeap final {
   /// the archive, with the heap unchanged, when the bytes do not decode or the
   /// saved simulation seed differs from this run's.
   void run_state_io(RunStateArchive& archive);
+  /// The layout of the live object `handle` (null for a null or stale one).
+  [[nodiscard]] const SystemVerilogClassPropertyLayout* layout(
+      SystemVerilogClassHandle handle) const noexcept;
+  /// The position of property `name` of the live object `handle`: its
+  /// layout's, else one a randomization appended; none when it has none.
+  [[nodiscard]] std::optional<std::size_t> property_slot(
+      SystemVerilogClassHandle handle, std::string_view name) const;
+  /// The positions of the properties of the live object `handle` whose
+  /// name's last `::` segment is `member`, ascending: its layout's, then
+  /// those a randomization appended.
+  [[nodiscard]] std::vector<std::size_t> member_slots(
+      SystemVerilogClassHandle handle, std::string_view member) const;
+  /// Appends the property `name` to the live object `handle` for the
+  /// duration of a randomization (its synthetic variables and borrowed
+  /// static ones; not accounted); returns its position.
+  std::size_t append_property(SystemVerilogClassHandle handle,
+      std::string name, SystemVerilogClassPropertyValue value);
+  /// Drops the properties of the live object `handle` from position `count`
+  /// on (never its layout's).
+  void truncate_properties(SystemVerilogClassHandle handle, std::size_t count);
 
  private:
   struct Slot {
@@ -403,9 +465,28 @@ class SystemVerilogClassHeap final {
       SystemVerilogClassHandle handle) noexcept;
   [[nodiscard]] const Slot* find(SystemVerilogClassHandle handle) const noexcept;
   [[nodiscard]] Slot* find(SystemVerilogClassHandle handle) noexcept;
+  // The shared layout of `object`: one of the same dynamic type and
+  // specialization with the same names, else a new one.
+  [[nodiscard]] std::shared_ptr<const SystemVerilogClassPropertyLayout>
+  shared_layout(const SystemVerilogClassObject& object);
+  // Each occupied slot's layout, by slot; not part of the run-state image
+  // (rebuilt from the objects when one is loaded).
+  void rebuild_layouts();
 
   SystemVerilogClassHeapLimits limits_;
   std::vector<Slot> slots_;
+  std::vector<std::shared_ptr<const SystemVerilogClassPropertyLayout>>
+      layouts_;
+  // Each slot's appended properties, indexed as a layout's are.
+  struct PropertyTail {
+    SystemVerilogClassPropertyLayout::Names slots;
+    SystemVerilogClassPropertyLayout::Members members;
+  };
+  std::vector<PropertyTail> tails_;
+  std::unordered_map<std::string,
+      std::shared_ptr<const SystemVerilogClassPropertyLayout>,
+      SystemVerilogClassNameHash, std::equal_to<>>
+      layout_cache_;
   std::set<std::uint32_t> free_slots_;
   std::size_t live_objects_{};
   std::size_t storage_bytes_{};

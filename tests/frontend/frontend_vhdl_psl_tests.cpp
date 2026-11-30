@@ -57,7 +57,7 @@ architecture rtl of dut is
   signal clk, request, acknowledge : bit;
   -- psl default clock is clk = '1';
   -- psl boolean active is request = '1';
-  -- psl sequence handshake(limit : natural := 2) is
+  -- psl sequence handshake(const limit) is
   -- psl   {request = '1' ; acknowledge = '1'};
   -- psl property completes is handshake(2);
   -- psl endpoint observed is handshake(2);
@@ -73,7 +73,7 @@ end architecture;
 -- psl vunit monitor (dut(rtl)) {
 -- psl   default clock is clk = '1';
 -- psl   boolean ready_seen is acknowledge = '1';
--- psl   sequence response(delay : natural := 1) is
+-- psl   sequence response(const delay) is
 -- psl     {request = '1' ; acknowledge = '1'};
 -- psl   property response_holds is response(1);
 -- psl   endpoint response_seen is response(1);
@@ -97,8 +97,20 @@ vmode environment_mode (dut) {
     const auto& architecture = parsed.design.units[1];
     require(
         architecture.vhdl_psl_declarations.size() == 6
-            && architecture.vhdl_psl_directives.size() == 5,
-        "architecture PSL declarations and directives retain region ownership");
+            && architecture.vhdl_psl_directives.size() == 5
+            && parsed.design.units[2].vhdl_psl_directives.size() == 1
+            && parsed.design.units[2].vhdl_psl_directives[0].label
+                == "v_assert"
+            && parsed.design.units[3].vhdl_psl_directives.size() == 1
+            && parsed.design.units[3].vhdl_psl_directives[0].label
+                == "direct_cover"
+            && parsed.design.units[4].vhdl_psl_directives.size() == 1
+            && parsed.design.units[4].vhdl_psl_directives[0].label
+                == "direct_restrict",
+        "architecture PSL declarations and directives retain region ownership; "
+        "the directives of the verification units bound to dut(rtl) and dut "
+        "stay with those units, which run in the instances of their targets "
+        "(IEEE 1850-2010 7.2)");
     require(
         architecture.vhdl_psl_declarations[0].kind
                 == VhdlPslDeclarationKind::DefaultClock
@@ -217,13 +229,13 @@ architecture rtl of timed_dut is
   -- psl boolean requested is request = '1';
   -- psl sequence pair is {requested ; acknowledge = '1'};
   -- psl sequence fused is {requested : acknowledge = '1'};
-  -- psl sequence repeated is {requested[*2:4] ; acknowledge = '1'};
-  -- psl sequence formal_repeat(count : natural := 3) is {requested[*count]};
+  -- psl sequence repeated is {requested[*2 to 4] ; acknowledge = '1'};
+  -- psl sequence formal_repeat(const count) is {requested[*count]};
   -- psl sequence nonconsecutive is {requested[=2]};
   -- psl sequence goto_match is {requested[->2]};
   -- psl sequence enclosed is pair within repeated;
   -- psl property response is pair |-> next[2] always acknowledge = '1';
-  -- psl property delayed_response is pair |=> eventually[1:3] acknowledge = '1';
+  -- psl property delayed_response is pair |=> next_e[1 to 3] (acknowledge = '1');
   -- psl property history is prev(requested) until eventually acknowledge = '1';
   -- psl property ordered is requested before acknowledge = '1';
   -- psl endpoint completion is pair;
@@ -281,13 +293,13 @@ end architecture;
     require(formal_repeat.formals.front().expression_class
             == VhdlPslExpressionClass::StaticInteger,
         "the repetition formal is a static integer");
-    require(formal_repeat.formals.front().static_default == 3U,
-        "the repetition formal retains its default");
     require(formal_repetition
                 != formal_repeat.analyzed_expression->temporal_operators.end()
             && formal_repetition->range,
         "the formal repetition retains a static range");
-    require(formal_repetition->range->minimum == 3U
+    // IEEE 1850-2010 6.5.1: a formal has no default; its value is the
+    // actual of each instance.
+    require(!formal_repetition->range->minimum
             && formal_repetition->range->minimum_formal == "count",
         "integer formals remain locally static temporal bounds");
     require(
@@ -304,17 +316,26 @@ end architecture;
             && has_operator(declaration("delayed_response"),
                 VhdlPslTemporalOperatorKind::NonoverlappedSuffixImplication),
         "nonconsecutive/goto repetition and nonoverlapped implication are typed");
-    const auto& delayed_response = declaration("delayed_response");
-    const auto eventually = std::ranges::find(
-        delayed_response.analyzed_expression->temporal_operators,
-        VhdlPslTemporalOperatorKind::Eventually,
-        &VhdlPslTemporalOperator::kind);
-    require(
-        eventually
-                != delayed_response.analyzed_expression->temporal_operators.end()
-            && eventually->range && eventually->range->minimum == 1U
-            && eventually->range->maximum == 3U,
-        "bounded recurrence ranges are statically normalized");
+    // In the VHDL flavor RANGE_SYM is `to` (IEEE 1850-2010 4.3.2.7) and
+    // eventually! takes no range (6.2.1.3.3; the bounded forms are next_e
+    // and next_a): both other-flavor forms are PSL-014.
+    const auto other_flavor = parse_text(
+        "other-flavor-psl.vhd",
+        R"(
+entity other_flavor is
+  port (clk, acknowledge : in std_logic);
+end entity;
+architecture rtl of other_flavor is
+  -- psl default clock is rising_edge(clk);
+  -- psl sequence colon_range is {acknowledge = '1'[*1:3]};
+  -- psl property ranged_eventually is eventually[1 to 3] acknowledge = '1';
+begin
+end architecture;
+)",
+        Language::Vhdl2008);
+    require(!other_flavor.ok()
+            && diagnostic_count(other_flavor, "FSIM-VHDL-PSL-014") == 2,
+        diagnostics_text(other_flavor));
 
     const auto& response = declaration("response");
     require(response.analyzed_expression.has_value(),
@@ -324,8 +345,10 @@ end architecture;
         "property analysis retains its result class");
     require(response.analyzed_expression->clock.has_value(),
         "property analysis infers a clock");
+    // A clock's identity is its expression's tokens, identifiers folded
+    // (gate BD2 F-K-V123): no clock is recognized by its spelling.
     require(response.analyzed_expression->clock->canonical_identity
-                == "rise:clk"
+                == "rising_edge ( clk )"
             && !response.analyzed_expression->clock->explicit_override,
         "property analysis retains its inferred default clock");
     require(response.analyzed_expression->unknown_policy
@@ -356,7 +379,7 @@ end architecture;
                 .analyzed_expression->clock->explicit_override
             && declaration("equivalent_clock")
                     .analyzed_expression->clock->canonical_identity
-                == response.analyzed_expression->clock->canonical_identity
+                != response.analyzed_expression->clock->canonical_identity
             && unit.vhdl_psl_directives.front().analyzed_property
             && unit.vhdl_psl_directives.front().analyzed_property->clock,
         "endpoint typing, explicit clock override, and directive clock "
@@ -376,7 +399,7 @@ architecture rtl of invalid_timed is
   -- psl boolean vector_sample is vector_value;
   -- psl boolean temporal_boolean is always true;
   -- psl sequence dynamic_bound is {true[*limit]};
-  -- psl sequence integer_sample(count : natural) is {count};
+  -- psl sequence integer_sample(const count) is {count};
   -- psl endpoint boolean_endpoint is true;
   -- psl property alternate is always true @ rising_edge(clk2);
   -- psl property crossing is alternate;
@@ -394,13 +417,10 @@ end architecture;
         Language::Vhdl2008);
     require(
         !invalid.ok()
-            && diagnostic_count(invalid, "FSIM-VHDL-PSL-011") == 1
-            && diagnostic_count(invalid, "FSIM-VHDL-PSL-012") >= 1
             && diagnostic_count(invalid, "FSIM-VHDL-PSL-013") == 4
             && diagnostic_count(invalid, "FSIM-VHDL-PSL-014") >= 1
             && diagnostic_count(invalid, "FSIM-VHDL-PSL-015") == 3
             && diagnostic_count(invalid, "FSIM-VHDL-PSL-016") == 1
-            && diagnostic_count(invalid, "FSIM-VHDL-PSL-017") == 1
             && diagnostic_count(invalid, "FSIM-VHDL-PSL-018") == 1
             && diagnostic_count(invalid, "FSIM-VHDL-PSL-019") >= 1,
         diagnostics_text(invalid));

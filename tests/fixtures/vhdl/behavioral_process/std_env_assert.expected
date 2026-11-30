@@ -1,0 +1,9 @@
+start warnings=0 failed=false
+after one warning=1 total=1 failed=true
+after one error=1 total=2
+disabled warnings=1 enabled=false
+cleared total=0 failed=false enabled=true
+NOTE|format valid=true
+note format={r} valid=true
+read severity=failure
+notes=4

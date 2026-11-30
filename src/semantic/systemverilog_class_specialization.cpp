@@ -2,7 +2,9 @@
 #include "fsim/semantic/systemverilog_class_specialization.hpp"
 #include "fsim/semantic/compiled_design_resolver.hpp"
 #include "fsim/semantic/compiled_design_specialization.hpp"
+#include "fsim/semantic/lookup_verify.hpp"
 #include "fsim/semantic/systemverilog_structure_image.hpp"
+#include "fsim/semantic/systemverilog_type_descriptor.hpp"
 #include "fsim/semantic/systemverilog_type_state.hpp"
 #include "fsim/semantic/trace_location.hpp"
 #include "fsim/support/index_distance.hpp"
@@ -300,6 +302,950 @@ public:
 
     ClassSpecializationResult& result() noexcept { return result_; }
 
+    // ---- Constraint name binding (Q-m45-25) ----------------------------
+    // After run(): the names of every class constraint bound in each
+    // specialization deriving the declaring class (IEEE 1800-2023 18.5): a
+    // property visible in the class (8.13, 8.15), a member reached through
+    // a structure or class-handle property (7.2, 18.5.9), a class
+    // parameter's value in the specialization (8.25), a foreach iterator
+    // (18.5.8.1), a method (18.5.12), and else the declaration the name
+    // denotes by scope lookup from the class (23.9, 26.3): a parameter, an
+    // enumeration literal (6.19) or a state variable of the enclosing
+    // design element (18.5).
+    void bind_constraints(const CompiledDesign& design)
+    {
+        constraint_design_ = &design;
+        build_constraint_chains();
+        for (const auto& unit : hir_.units()) {
+            units_by_scope_.emplace(unit.scope.value(), &unit);
+        }
+        const auto& classes = hir_.classes();
+        for (std::size_t position = 0; position < classes.size();
+            ++position) {
+            const auto& declaration = classes[position];
+            if (declaration.forward_declaration
+                || declaration.constraints.empty()) {
+                continue;
+            }
+            ClassConstraintBindings bound;
+            bound.class_position = position;
+            bound.constraints = declaration.constraints;
+            for (auto& constraint : bound.constraints) {
+                for (auto& expression : constraint.expressions) {
+                    bind_constraint_expression(
+                        expression, declaration, std::nullopt);
+                }
+            }
+            result_.constraint_bindings.push_back(std::move(bound));
+        }
+        constraint_design_ = nullptr;
+    }
+
+private:
+    // Each specialization's base chain, itself first (positions in
+    // result_.specializations), and the specializations whose chain holds
+    // each class declaration (by class_declaration_identity).
+    void build_constraint_chains()
+    {
+        const auto& specializations = result_.specializations;
+        constraint_chains_.assign(specializations.size(), { });
+        constraint_property_index_.assign(specializations.size(), { });
+        constraint_method_index_.assign(specializations.size(), { });
+        for (std::size_t position = 0; position < specializations.size();
+            ++position) {
+            auto& chain = constraint_chains_[position];
+            std::optional<std::size_t> current { position };
+            while (current && chain.size() <= specializations.size()) {
+                chain.push_back(*current);
+                const auto& base = specializations[*current].base;
+                if (!base) {
+                    break;
+                }
+                const auto found
+                    = materialized_.find(base->specialization_identity);
+                current = found == materialized_.end()
+                    ? std::nullopt
+                    : std::optional { found->second };
+            }
+            std::unordered_set<std::string_view> joined;
+            for (const auto level : chain) {
+                const auto& identity
+                    = specializations[level].declaration_identity;
+                if (joined.insert(identity).second) {
+                    constraint_deriving_[identity].push_back(position);
+                }
+            }
+            constraint_by_declaration_[specializations[position]
+                    .declaration_identity]
+                .push_back(position);
+        }
+    }
+
+    // The declaration a specialization specializes.
+    const ClassDeclaration* specialization_class(
+        const std::size_t position) const
+    {
+        return class_for(result_.specializations[position].declaration_identity);
+    }
+
+    // The properties a specialization's own class declares, by name.
+    const SpecializedClassProperty* own_property(
+        const std::size_t position, const std::string_view name)
+    {
+        auto& index = constraint_property_index_[position];
+        if (!index) {
+            auto& built = index.emplace();
+            const auto* declaration = specialization_class(position);
+            const auto& properties
+                = result_.specializations[position].properties;
+            for (std::size_t at = 0; declaration != nullptr
+                 && at < properties.size(); ++at) {
+                if (properties[at].owner_identity
+                    == declaration->canonical_identity) {
+                    built.insert_or_assign(
+                        std::string_view { properties[at].name }, at);
+                }
+            }
+        }
+        const auto found = index->find(name);
+        return found == index->end()
+            ? nullptr
+            : &result_.specializations[position].properties[found->second];
+    }
+
+    // The first method of a specialization with the name.
+    const SpecializedClassMethod* specialization_method(
+        const std::size_t position, const std::string_view name)
+    {
+        auto& index = constraint_method_index_[position];
+        if (!index) {
+            auto& built = index.emplace();
+            const auto& methods = result_.specializations[position].methods;
+            for (std::size_t at = 0; at < methods.size(); ++at) {
+                built.try_emplace(std::string_view { methods[at].name }, at);
+            }
+        }
+        const auto found = index->find(name);
+        return found == index->end()
+            ? nullptr
+            : &result_.specializations[position].methods[found->second];
+    }
+
+    const Environment& specialization_environment(const std::size_t position)
+        const
+    {
+        static const Environment empty;
+        const auto found = environments_.find(
+            result_.specializations[position].specialization_identity);
+        return found == environments_.end() ? empty : found->second;
+    }
+
+    // The level of `chain` whose class is `declaration`.
+    std::optional<std::size_t> chain_level(
+        const std::vector<std::size_t>& chain,
+        const ClassDeclaration& declaration) const
+    {
+        const auto identity = class_declaration_identity(declaration);
+        for (std::size_t level = 0; level < chain.size(); ++level) {
+            if (result_.specializations[chain[level]].declaration_identity
+                == identity) {
+                return level;
+            }
+        }
+        return std::nullopt;
+    }
+
+    // The type a binding gives the solver: the declared type with its
+    // typedefs followed (6.18), its width, signedness and state count,
+    // and the nominal type of an enumeration (6.19).
+    TypeReference constraint_binding_type(const TypeReference& declared,
+        const Environment& environment, const std::string_view owner,
+        const SourceSpanId source)
+    {
+        TypeReference output;
+        output.target.source = source;
+        output.target.spelling = declared.target.spelling;
+        output.class_scope = declared.class_scope;
+        const TypeReference* scalar = &declared;
+        const TypeDefinition* nominal = nullptr;
+        std::optional<TypeForm> container = declared.container_form;
+        if (!container && !declared.unpacked_dimensions.empty()) {
+            container = TypeForm::static_array;
+        }
+        const TypeReference* associative = container ? &declared : nullptr;
+        std::set<TypeId> seen;
+        while (scalar->target.target.valid()
+            && seen.insert(scalar->target.target).second) {
+            const auto* definition = record_for(types_, scalar->target.target);
+            if (definition == nullptr) {
+                break;
+            }
+            if (!definition->enumeration_literals.empty()
+                || !definition->members.empty()) {
+                nominal = definition;
+                break;
+            }
+            if (definition->container && !container) {
+                container = definition->container->form;
+            }
+            if (!container && !definition->base.unpacked_dimensions.empty()) {
+                container = TypeForm::static_array;
+            }
+            if (container && associative == nullptr) {
+                associative = &definition->base;
+            }
+            scalar = &definition->base;
+        }
+        const TypeReference& base = nominal != nullptr
+            && nominal->enumeration_literals.empty() ? *scalar
+            : nominal != nullptr ? nominal->base : *scalar;
+        if (!declared.target.target.valid()) {
+            output.builtin = base.builtin;
+            output.net_kind = base.net_kind;
+        }
+        output.signed_value = base.signed_value;
+        output.four_state = base.four_state
+            || support::systemverilog_four_state(base.builtin);
+        if (base.packed_range) {
+            auto range = *base.packed_range;
+            const auto errors = result_.errors.size();
+            if (resolve_range(range, environment, owner, source)) {
+                output.packed_range = range;
+            }
+            discard_errors(errors);
+        }
+        // A container's solver variables are its elements (18.4): the
+        // element's width.
+        TypeReference element = container
+                && !base.container_element_types.empty()
+            ? base.container_element_types.front()
+            : container ? base : declared;
+        if (container) {
+            element.container_form.reset();
+            element.unpacked_dimensions.clear();
+            element.container_element_types.clear();
+            element.queue_maximum.reset();
+        }
+        if (const auto width = storage_width(element)) {
+            output.executable_width = *width;
+        }
+        // A packed structure or union is a vector of its width (7.2.1).
+        if (!output.packed_range && output.executable_width
+            && *output.executable_width != 0U && nominal != nullptr
+            && (nominal->form == TypeForm::packed_structure
+                || nominal->form == TypeForm::packed_union
+                || nominal->form == TypeForm::tagged_union)) {
+            PackedRange range;
+            range.left = static_cast<std::int64_t>(
+                *output.executable_width - 1U);
+            range.right = 0;
+            range.descending = true;
+            output.packed_range = range;
+        }
+        if (!declared.class_identity.empty()
+            || declared.value_form == TypeForm::class_handle) {
+            output.value_form = TypeForm::class_handle;
+            output.class_identity = declared.class_identity;
+            output.class_specialization = declared.class_specialization;
+        } else if (base.value_form == TypeForm::string
+            || base.builtin == support::SystemVerilogBuiltinType::string) {
+            output.value_form = TypeForm::string;
+        } else if (container) {
+            output.container_form = container;
+            if (*container == TypeForm::associative_array
+                && associative != nullptr) {
+                output.associative_index = associative->associative_index;
+                output.associative_index_metadata
+                    = associative->associative_index_metadata;
+            }
+            // The elements of an array of an enumeration are enumerated
+            // values.
+            if (nominal != nullptr && !nominal->enumeration_literals.empty()) {
+                output.value_form = TypeForm::enumeration;
+            }
+        } else if (nominal != nullptr
+            && !nominal->enumeration_literals.empty()) {
+            output.value_form = TypeForm::enumeration;
+            output.target.spelling = nominal->name;
+        } else {
+            output.value_form = TypeForm::packed_integral;
+        }
+        // An unpacked structure is held as its packed image.
+        if (!output.executable_width && !container && nominal != nullptr
+            && nominal->form == TypeForm::unpacked_structure) {
+            if (const auto image
+                = systemverilog_structure_image_width(hir_, declared)) {
+                output.executable_width = *image;
+            }
+        }
+        return output;
+    }
+
+    // The value of a class constant's or parameter's initializer.
+    std::optional<std::int64_t> constraint_constant(const ExpressionId id,
+        const Environment& environment, const std::string_view owner,
+        const SourceSpanId source)
+    {
+        const auto errors = result_.errors.size();
+        const auto folded = value(id, environment, owner, source);
+        discard_errors(errors);
+        if (!folded || !folded->integer) {
+            return std::nullopt;
+        }
+        return *folded->integer;
+    }
+
+    static bool owner_matches(
+        const std::string_view owner, const std::string_view selected) noexcept
+    {
+        return owner == selected
+            || (owner.size() > selected.size() + 2U
+                && owner.ends_with(selected)
+                && owner[owner.size() - selected.size() - 1U] == ':');
+    }
+
+    // A property named in a constraint of `declaration` (8.13, 8.15):
+    // `this.p`, `super.p`, `C::p` or `p`, from the class that declares the
+    // constraint up its base chain, never from a class derived from it.
+    std::optional<ConstraintBinding> constraint_property_binding(
+        const ClassDeclaration& declaration, const std::size_t position,
+        std::string_view spelling, const SourceSpanId source)
+    {
+        const auto& chain = constraint_chains_[position];
+        bool super_object = false;
+        std::string_view owner;
+        if (spelling.starts_with("this.")) {
+            spelling.remove_prefix(5U);
+        } else if (spelling.starts_with("super.")) {
+            spelling.remove_prefix(6U);
+            super_object = true;
+        } else if (const auto separator = spelling.rfind("::");
+            separator != std::string_view::npos) {
+            owner = spelling.substr(0, separator);
+            spelling.remove_prefix(separator + 2U);
+        }
+        if (spelling.find('.') != std::string_view::npos) {
+            return std::nullopt;
+        }
+        const SpecializedClassProperty* found = nullptr;
+        std::size_t found_level { };
+        if (!owner.empty()) {
+            for (std::size_t level = 0; level < chain.size(); ++level) {
+                const auto* level_class = specialization_class(chain[level]);
+                if (level_class != nullptr
+                    && owner_matches(level_class->canonical_identity, owner)) {
+                    found = own_property(chain[level], spelling);
+                    if (found != nullptr) {
+                        found_level = level;
+                        break;
+                    }
+                }
+            }
+        } else if (const auto start = chain_level(chain, declaration)) {
+            for (auto level = *start + (super_object ? 1U : 0U);
+                level < chain.size(); ++level) {
+                found = own_property(chain[level], spelling);
+                if (found != nullptr) {
+                    found_level = level;
+                    break;
+                }
+            }
+        }
+        if (found == nullptr) {
+            return std::nullopt;
+        }
+        const auto& level_environment
+            = specialization_environment(chain[found_level]);
+        const auto& level_identity
+            = result_.specializations[chain[found_level]].declaration_identity;
+        ConstraintBinding binding;
+        binding.kind = ConstraintReferenceKind::property;
+        binding.specialization_identity = std::string {
+            generated_specialization_source(
+                result_.specializations[position].specialization_identity) };
+        binding.canonical_identity = found->owner_identity + "::" + found->name;
+        binding.type = constraint_binding_type(
+            found->type, level_environment, level_identity, source);
+        // A class constant, such as a class enum literal, is a constant of
+        // the constraint (IEEE 1800-2023 18.5).
+        if (found->static_storage && found->constant && found->initializer) {
+            if (const auto value = constraint_constant(*found->initializer,
+                    level_environment, level_identity, source)) {
+                binding.constant_value = std::to_string(*value);
+            }
+        }
+        return binding;
+    }
+
+    // `h.m` through a class-handle property names property m of the object
+    // h refers to (IEEE 1800-2023 18.5.9); `s.m.n` through a structure
+    // property names its member variable (7.2, 18.4).
+    std::optional<ConstraintBinding> constraint_dotted_binding(
+        const std::size_t position, std::string_view spelling,
+        const SourceSpanId source)
+    {
+        if (spelling.starts_with("this.")) {
+            spelling.remove_prefix(5U);
+        }
+        if (spelling.find('.') == std::string_view::npos
+            || spelling.find("::") != std::string_view::npos) {
+            return std::nullopt;
+        }
+        std::size_t current = position;
+        std::string identity;
+        const auto finish = [&](const TypeReference& type,
+                                const Environment& environment,
+                                const std::string_view owner) {
+            ConstraintBinding binding;
+            binding.kind = ConstraintReferenceKind::property;
+            binding.specialization_identity = std::string {
+                generated_specialization_source(
+                    result_.specializations[position].specialization_identity) };
+            binding.canonical_identity = std::move(identity);
+            binding.type
+                = constraint_binding_type(type, environment, owner, source);
+            return binding;
+        };
+        while (true) {
+            const auto dot = spelling.find('.');
+            const auto segment = spelling.substr(0U, dot);
+            const SpecializedClassProperty* found = nullptr;
+            std::size_t found_level { };
+            const auto& chain = constraint_chains_[current];
+            for (std::size_t level = 0; level < chain.size(); ++level) {
+                found = own_property(chain[level], segment);
+                if (found != nullptr) {
+                    found_level = level;
+                    break;
+                }
+            }
+            if (found == nullptr || found->static_storage) {
+                return std::nullopt;
+            }
+            if (!identity.empty()) {
+                identity += '.';
+            }
+            identity += found->owner_identity + "::" + found->name;
+            const auto& environment
+                = specialization_environment(chain[found_level]);
+            const auto& owner
+                = result_.specializations[chain[found_level]].declaration_identity;
+            if (dot == std::string_view::npos) {
+                return finish(found->type, environment, owner);
+            }
+            const auto& type = found->type;
+            if (const auto* structure
+                = systemverilog_structure_definition(hir_, type);
+                structure != nullptr && !type.container_form
+                && type.unpacked_dimensions.empty()) {
+                const auto* aggregate = structure;
+                auto rest = spelling.substr(dot + 1U);
+                while (true) {
+                    const auto next = rest.find('.');
+                    const auto member_name = rest.substr(0U, next);
+                    const auto member = std::ranges::find(
+                        aggregate->members, member_name, &PackedMember::name);
+                    if (member == aggregate->members.end()) {
+                        return std::nullopt;
+                    }
+                    identity += '.';
+                    identity += member_name;
+                    if (next == std::string_view::npos) {
+                        return finish(member->type, environment, owner);
+                    }
+                    aggregate = member->type.container_form
+                            || !member->type.unpacked_dimensions.empty()
+                        ? nullptr
+                        : systemverilog_structure_definition(
+                              hir_, member->type);
+                    if (aggregate == nullptr) {
+                        return std::nullopt;
+                    }
+                    rest.remove_prefix(next + 1U);
+                }
+            }
+            if (type.class_identity.empty() || type.container_form
+                || !type.unpacked_dimensions.empty()) {
+                return std::nullopt;
+            }
+            std::optional<std::size_t> next;
+            if (!type.class_specialization.empty()) {
+                if (const auto found_specialization
+                    = materialized_.find(type.class_specialization);
+                    found_specialization != materialized_.end()) {
+                    next = found_specialization->second;
+                }
+            } else if (const auto declared
+                = constraint_by_declaration_.find(type.class_identity);
+                declared != constraint_by_declaration_.end()
+                && declared->second.size() == 1U) {
+                next = declared->second.front();
+            }
+            if (!next) {
+                return std::nullopt;
+            }
+            current = *next;
+            spelling.remove_prefix(dot + 1U);
+        }
+    }
+
+    // A parameter of the class declaring the constraint, its value in the
+    // specialization (IEEE 1800-2023 8.25).
+    std::optional<ConstraintBinding> constraint_parameter_binding(
+        const ClassDeclaration& declaration, const std::size_t position,
+        const std::string_view spelling, const SourceSpanId source)
+    {
+        const auto formal = std::ranges::find(
+            declaration.parameters, spelling, &ClassParameter::name);
+        if (formal == declaration.parameters.end() || formal->type_parameter) {
+            return std::nullopt;
+        }
+        const auto& chain = constraint_chains_[position];
+        const auto level = chain_level(chain, declaration);
+        if (!level) {
+            return std::nullopt;
+        }
+        const auto& specialization = result_.specializations[chain[*level]];
+        const auto parameter = std::ranges::find(specialization.parameters,
+            spelling, &SpecializedClassParameter::name);
+        if (parameter == specialization.parameters.end()) {
+            return std::nullopt;
+        }
+        // The specialization's canonical value (`value{integer:N}`).
+        constexpr std::string_view prefix { "value{integer:" };
+        const std::string_view canonical { parameter->canonical_identity };
+        if (!canonical.starts_with(prefix) || !canonical.ends_with('}')) {
+            return std::nullopt;
+        }
+        const auto digits = canonical.substr(
+            prefix.size(), canonical.size() - prefix.size() - 1U);
+        std::int64_t number { };
+        const auto parsed = std::from_chars(
+            digits.data(), digits.data() + digits.size(), number, 10);
+        if (parsed.ec != std::errc { }
+            || parsed.ptr != digits.data() + digits.size()) {
+            return std::nullopt;
+        }
+        ConstraintBinding binding;
+        binding.kind = ConstraintReferenceKind::parameter;
+        binding.specialization_identity = std::string {
+            generated_specialization_source(
+                result_.specializations[position].specialization_identity) };
+        binding.canonical_identity
+            = declaration.canonical_identity + "::" + std::string { spelling };
+        const auto& declared = parameter->type ? *parameter->type
+            : formal->type ? *formal->type : TypeReference { };
+        binding.type = constraint_binding_type(declared,
+            specialization_environment(chain[*level]),
+            specialization.declaration_identity, source);
+        if (!binding.type.executable_width) {
+            binding.type.executable_width = 32U;
+            binding.type.signed_value = true;
+        }
+        binding.constant_value = std::to_string(number);
+        return binding;
+    }
+
+    // The unit whose scope encloses `scope`.
+    const Unit* enclosing_unit(ScopeId scope) const
+    {
+        const auto& scopes = semantics_.scopes();
+        for (std::size_t depth { };
+            scope.valid() && depth <= scopes.size(); ++depth) {
+            if (const auto found = units_by_scope_.find(scope.value());
+                found != units_by_scope_.end()) {
+                return found->second;
+            }
+            if (scope.value() >= scopes.size()
+                || !scopes[scope.value()].parent) {
+                break;
+            }
+            scope = *scopes[scope.value()].parent;
+        }
+        return nullptr;
+    }
+
+    // A simple name the class does not declare: the declaration scope
+    // lookup from the class finds (IEEE 1800-2023 23.9, 26.3) - a
+    // parameter, an enumeration literal (6.19) or a variable of the
+    // enclosing design element, a state variable of the solve (18.5).
+    std::optional<ConstraintBinding> constraint_scope_binding(
+        const ClassDeclaration& declaration, const std::size_t position,
+        const std::string_view spelling, const SourceSpanId source)
+    {
+        if (constraint_design_ == nullptr || spelling.empty()
+            || spelling.find_first_of(".:$") != std::string_view::npos) {
+            return std::nullopt;
+        }
+        const auto* unit = enclosing_unit(declaration.scope);
+        if (unit == nullptr) {
+            return std::nullopt;
+        }
+        const CompiledDesignResolver resolver { *constraint_design_, unit->id };
+        const auto selected
+            = resolver.resolve_systemverilog(spelling, declaration.scope)
+                  .unique();
+        if (!selected) {
+            return std::nullopt;
+        }
+        const auto* found = record_for(declarations_, *selected);
+        if (found == nullptr) {
+            return std::nullopt;
+        }
+        const auto& environment = specialization_environment(position);
+        const auto& owner
+            = result_.specializations[position].declaration_identity;
+        ConstraintBinding binding;
+        binding.specialization_identity = std::string {
+            generated_specialization_source(
+                result_.specializations[position].specialization_identity) };
+        if (found->form == DeclarationForm::enumeration_literal) {
+            const auto* enumeration = found->type
+                ? record_for(types_, found->type->target.target)
+                : nullptr;
+            if (enumeration == nullptr) {
+                return std::nullopt;
+            }
+            const auto literal = std::ranges::find(
+                enumeration->enumeration_literals, *selected,
+                &EnumerationLiteral::declaration);
+            const auto values
+                = systemverilog_enumeration_values(hir_, *enumeration);
+            const auto index = static_cast<std::size_t>(
+                literal - enumeration->enumeration_literals.begin());
+            if (index >= values.size()) {
+                return std::nullopt;
+            }
+            binding.kind = ConstraintReferenceKind::parameter;
+            binding.specialization_identity
+                = result_.specializations[position].specialization_identity;
+            binding.canonical_identity = declaration.canonical_identity
+                + "::" + std::string { spelling };
+            binding.type = constraint_binding_type(
+                *found->type, environment, owner, source);
+            binding.constant_value = std::to_string(values[index]);
+            return binding;
+        }
+        const auto* declaring_unit = units_by_scope_.find(found->scope.value())
+                != units_by_scope_.end()
+            ? units_by_scope_.at(found->scope.value())
+            : nullptr;
+        if (declaring_unit == nullptr || !found->type) {
+            return std::nullopt;
+        }
+        if (found->form == DeclarationForm::parameter
+            || found->form == DeclarationForm::local_parameter) {
+            binding.kind = ConstraintReferenceKind::parameter;
+            binding.canonical_identity
+                = declaring_unit->name + "::" + std::string { spelling };
+            binding.type = constraint_binding_type(
+                *found->type, environment, owner, source);
+            if (!binding.type.executable_width) {
+                binding.type.executable_width = 32U;
+                binding.type.signed_value = true;
+            }
+            // A parameter of a package or compilation unit has one value; a
+            // design element's parameter has its instance's (IEEE 1800-2023
+            // 23.10), which the solve reads at the call.
+            if (found->initializer
+                && (declaring_unit->kind == UnitKind::package
+                    || declaring_unit->kind == UnitKind::compilation_unit)) {
+                if (const auto value = constraint_constant(
+                        *found->initializer, environment, owner, source)) {
+                    binding.constant_value = std::to_string(*value);
+                }
+            }
+            return binding;
+        }
+        if ((found->form == DeclarationForm::variable
+                || found->form == DeclarationForm::net)
+            && found->declared_value) {
+            binding.kind = ConstraintReferenceKind::state;
+            binding.canonical_identity = "$state::" + declaring_unit->name
+                + "::" + std::string { spelling };
+            binding.type = *found->type;
+            binding.declaration = found->id;
+            return binding;
+        }
+        return std::nullopt;
+    }
+
+    std::optional<ConstraintBinding> constraint_method_binding(
+        const std::size_t position, std::string_view spelling,
+        const SourceSpanId source)
+    {
+        if (spelling.starts_with('.')) {
+            spelling.remove_prefix(1U);
+        }
+        if (const auto separator = spelling.rfind("::");
+            separator != std::string_view::npos) {
+            spelling.remove_prefix(separator + 2U);
+        }
+        const auto* found = specialization_method(position, spelling);
+        if (found == nullptr) {
+            return std::nullopt;
+        }
+        ConstraintBinding binding;
+        binding.kind = ConstraintReferenceKind::method;
+        binding.specialization_identity = std::string {
+            generated_specialization_source(
+                result_.specializations[position].specialization_identity) };
+        binding.canonical_identity = found->canonical_identity;
+        if (found->return_type) {
+            binding.type = constraint_binding_type(*found->return_type,
+                specialization_environment(position),
+                result_.specializations[position].declaration_identity,
+                source);
+        }
+        return binding;
+    }
+
+    // The resolved definition a property type names, through typedefs.
+    const TypeDefinition* constraint_nominal_definition(
+        const TypeReference& type) const
+    {
+        const TypeReference* current = &type;
+        std::set<TypeId> seen;
+        while (current->target.target.valid()
+            && seen.insert(current->target.target).second) {
+            const auto* definition = record_for(types_, current->target.target);
+            if (definition == nullptr) {
+                return nullptr;
+            }
+            if (!definition->members.empty()
+                || !definition->enumeration_literals.empty()) {
+                return definition;
+            }
+            current = &definition->base;
+        }
+        return nullptr;
+    }
+
+    // The bits a member of a union or unpacked structure takes in its
+    // aggregate's image.
+    std::optional<std::uint64_t> constraint_member_width(
+        const TypeReference& type)
+    {
+        if (const auto* nested = constraint_nominal_definition(type);
+            nested != nullptr && nested->form == TypeForm::unpacked_structure) {
+            const auto image = systemverilog_structure_image_width(hir_, type);
+            return image ? std::optional<std::uint64_t> { *image }
+                         : std::nullopt;
+        }
+        const auto width = storage_width(type);
+        return width ? std::optional<std::uint64_t> { *width } : std::nullopt;
+    }
+
+    void bind_constraint_expression(ConstraintExpression& expression,
+        const ClassDeclaration& declaration,
+        const std::optional<std::string_view> enclosing_foreach)
+    {
+        static const std::vector<std::size_t> no_specializations;
+        const auto deriving_found = constraint_deriving_.find(
+            class_declaration_identity(declaration));
+        const auto& deriving = deriving_found == constraint_deriving_.end()
+            ? no_specializations
+            : deriving_found->second;
+        // The visible property a simple name of the class denotes, in the
+        // first deriving specialization that has it.
+        const auto visible_property = [&](const std::string_view name)
+            -> const SpecializedClassProperty* {
+            for (const auto position : deriving) {
+                const auto& chain = constraint_chains_[position];
+                const auto start = chain_level(chain, declaration);
+                for (auto level = start.value_or(chain.size());
+                    level < chain.size(); ++level) {
+                    if (const auto* found = own_property(chain[level], name)) {
+                        return found;
+                    }
+                }
+            }
+            return nullptr;
+        };
+        // `a.size` without parentheses calls the size method of array `a`
+        // (IEEE 1800-2023 7.5.1, 7.10.2.1); the parser resolved the member
+        // against the built-in method lists.
+        if (expression.kind == ConstraintExpressionKind::name
+            && expression.builtin_method == support::BuiltinMethod::size
+            && expression.text.size() > 5U) {
+            const auto array = std::string_view { expression.text }.substr(
+                0, expression.text.size() - 5U);
+            const auto* property = visible_property(array);
+            if (property != nullptr) {
+                const auto type = constraint_binding_type(property->type,
+                    Environment { }, declaration.canonical_identity,
+                    expression.source);
+                if (type.container_form) {
+                    ConstraintExpression receiver;
+                    receiver.kind = ConstraintExpressionKind::name;
+                    receiver.text = std::string { array };
+                    receiver.source = expression.source;
+                    expression.kind = ConstraintExpressionKind::call;
+                    expression.text = ".size";
+                    expression.builtin_method = support::BuiltinMethod::size;
+                    expression.operands = { std::move(receiver) };
+                }
+            }
+        }
+        // A member of a packed or tagged union property (`u.a`) is a
+        // constant part-select of the property's bits (IEEE 1800-2023
+        // 7.3.1, 7.3.2, 18.3). A structure's members are variables of
+        // their own (constraint_dotted_binding).
+        if (expression.kind == ConstraintExpressionKind::name
+            && expression.text.find('.') != std::string::npos) {
+            std::string_view path { expression.text };
+            if (path.starts_with("this.")) {
+                path.remove_prefix(5U);
+            }
+            const auto dot = path.find('.');
+            const auto root = path.substr(0U, dot);
+            const auto* property = dot == std::string_view::npos
+                ? nullptr
+                : visible_property(root);
+            const auto* root_definition = property == nullptr
+                    || property->type.container_form
+                    || !property->type.unpacked_dimensions.empty()
+                ? nullptr
+                : constraint_nominal_definition(property->type);
+            if (root_definition != nullptr
+                && !root_definition->members.empty()
+                && (root_definition->form == TypeForm::packed_union
+                    || root_definition->form == TypeForm::tagged_union)) {
+                const TypeDefinition* current = root_definition;
+                std::uint64_t offset { };
+                std::optional<std::uint64_t> width;
+                auto remaining = path.substr(dot + 1U);
+                while (current != nullptr && !remaining.empty()) {
+                    const auto next = remaining.find('.');
+                    const auto segment = remaining.substr(0U, next);
+                    const auto member = std::ranges::find(
+                        current->members, segment, &PackedMember::name);
+                    if (member == current->members.end()) {
+                        width.reset();
+                        break;
+                    }
+                    if (current->form == TypeForm::unpacked_structure) {
+                        // The members after this one fill the lower bits.
+                        std::optional<std::uint64_t> below { 0U };
+                        for (auto later = std::next(member);
+                            below && later != current->members.end();
+                            ++later) {
+                            const auto later_width
+                                = constraint_member_width(later->type);
+                            below = later_width
+                                ? std::optional { *below + *later_width }
+                                : std::nullopt;
+                        }
+                        width = constraint_member_width(member->type);
+                        if (!below || !width) {
+                            width.reset();
+                            break;
+                        }
+                        offset += *below;
+                    } else {
+                        width = constraint_member_width(member->type);
+                        if (!width) {
+                            break;
+                        }
+                        offset += member->lsb_offset;
+                    }
+                    remaining = next == std::string_view::npos
+                        ? std::string_view { }
+                        : remaining.substr(next + 1U);
+                    current = remaining.empty()
+                        ? nullptr
+                        : constraint_nominal_definition(member->type);
+                    if (!remaining.empty() && current == nullptr) {
+                        width.reset();
+                        break;
+                    }
+                }
+                if (width && *width != 0U && remaining.empty()) {
+                    const auto literal = [&](const std::uint64_t value) {
+                        ConstraintExpression result;
+                        result.kind = ConstraintExpressionKind::integer_literal;
+                        result.text = std::to_string(value);
+                        result.source = expression.source;
+                        return result;
+                    };
+                    ConstraintExpression receiver;
+                    receiver.kind = ConstraintExpressionKind::name;
+                    receiver.text = std::string { root };
+                    receiver.source = expression.source;
+                    expression.kind = ConstraintExpressionKind::slice;
+                    expression.text = ":";
+                    expression.operands = { std::move(receiver),
+                        literal(offset + *width - 1U), literal(offset) };
+                }
+            }
+        }
+        auto foreach_iterator = enclosing_foreach;
+        if (expression.kind == ConstraintExpressionKind::foreach_constraint
+            && expression.operands.size() == 2U
+            && expression.operands[0].kind == ConstraintExpressionKind::index
+            && expression.operands[0].operands.size() == 2U
+            && expression.operands[0].operands[1].kind
+                == ConstraintExpressionKind::name) {
+            foreach_iterator = expression.operands[0].operands[1].text;
+        }
+        for (auto& operand : expression.operands) {
+            bind_constraint_expression(operand, declaration, foreach_iterator);
+        }
+        expression.bindings.clear();
+        // A generated specialization shares its source's bindings.
+        std::unordered_set<std::string> bound_specializations;
+        for (const auto position : deriving) {
+            const auto& specialization = result_.specializations[position];
+            std::optional<ConstraintBinding> binding;
+            if (expression.kind == ConstraintExpressionKind::name) {
+                if (foreach_iterator && expression.text == *foreach_iterator) {
+                    ConstraintBinding local;
+                    local.kind = ConstraintReferenceKind::local_variable;
+                    local.specialization_identity
+                        = specialization.specialization_identity;
+                    local.canonical_identity = declaration.canonical_identity
+                        + "::$foreach::" + expression.text;
+                    local.type.target = { { }, expression.source, { } };
+                    set_builtin_type(
+                        local.type, support::SystemVerilogBuiltinType::int_type);
+                    local.type.value_form = TypeForm::packed_integral;
+                    local.type.signed_value = true;
+                    local.type.executable_width = 32;
+                    local.type.four_state = true;
+                    binding = std::move(local);
+                } else {
+                    binding = constraint_property_binding(declaration,
+                        position, expression.text, expression.source);
+                    if (!binding) {
+                        binding = constraint_dotted_binding(
+                            position, expression.text, expression.source);
+                    }
+                    if (!binding) {
+                        binding = constraint_parameter_binding(declaration,
+                            position, expression.text, expression.source);
+                    }
+                    if (!binding) {
+                        binding = constraint_scope_binding(declaration,
+                            position, expression.text, expression.source);
+                    }
+                }
+            } else if (expression.kind == ConstraintExpressionKind::call) {
+                binding = constraint_method_binding(
+                    position, expression.text, expression.source);
+            }
+            if (!binding) {
+                continue;
+            }
+            if (!bound_specializations.insert(binding->specialization_identity)
+                     .second) {
+                continue;
+            }
+            expression.bindings.push_back(std::move(*binding));
+        }
+    }
+
+public:
+
     // The specialization a class-handle type names when its actuals are
     // evaluated in specialization `context`'s parameter environment (none:
     // constant actuals only), materialized when new.
@@ -579,8 +1525,69 @@ public:
                 defaults.push_back(declaration);
             }
         }
+        // A parameterized class's default specialization exists where the
+        // design names the class without actuals (IEEE 1800-2023 8.25): a
+        // type (`C`, `C#()`, a typedef of one, an element or actual type),
+        // or a static member selection `C::m` outside the class. Within the
+        // class's own declaration its bare name denotes the specialization
+        // being declared (8.25.1), and `extends C` specializes the base
+        // when the derived class is specialized. A class with no parameters
+        // has its one specialization always.
+        std::unordered_set<std::string> referenced_defaults;
+        const auto note_bare
+            = [&](const auto& self, const TypeReference& type,
+                  const ScopeId scope) -> void {
+            for (const auto& actual : type.interface_parameter_actuals) {
+                if (actual.type) {
+                    self(self, *actual.type, scope);
+                }
+            }
+            for (const auto& element : type.container_element_types) {
+                self(self, element, scope);
+            }
+            if (type.class_identity.empty()
+                || !type.interface_parameter_actuals.empty()
+                || !type.class_specialization.empty()) {
+                return;
+            }
+            const auto found = classes_.find(type.class_identity);
+            if (found == classes_.end() || !parameterized(*found->second)
+                || (scope.valid() && found->second->scope.valid()
+                    && scope_within(
+                        semantics_, scope, found->second->scope))) {
+                return;
+            }
+            if (referenced_defaults.insert(type.class_identity).second
+                && support::trace_enabled(
+                    support::TraceChannel::sv_class_spec)) {
+                support::trace(support::TraceChannel::sv_class_spec,
+                    "default referenced " + type.class_identity);
+            }
+        };
+        for (const auto& declaration : hir_.declarations()) {
+            if (declaration.type) {
+                note_bare(note_bare, *declaration.type, declaration.scope);
+            }
+            if (declaration.default_type) {
+                note_bare(
+                    note_bare, *declaration.default_type, declaration.scope);
+            }
+        }
+        for (const auto& expression : hir_.expressions()) {
+            for (const auto& type : expression.type_operand) {
+                note_bare(note_bare, type, expression.scope);
+            }
+            for (const auto& type : expression.class_owner) {
+                note_bare(note_bare, type, expression.scope);
+            }
+        }
         std::unordered_set<std::string> default_identities;
         for (const auto* declaration : defaults) {
+            if (parameterized(*declaration)
+                && !referenced_defaults.contains(
+                    class_declaration_identity(*declaration))) {
+                continue;
+            }
             if (auto identity
                 = specialize(*declaration, { }, declaration->source)) {
                 default_identities.insert(std::move(*identity));
@@ -593,21 +1600,48 @@ public:
         // 8.25.1). A type whose actuals are not constant here (a parameter
         // of an enclosing specialization) is left to its owner's
         // specialization.
-        const auto specialize_type = [&](const TypeReference& type,
+        const auto specialize_type = [&](const TypeReference& written,
                                          const std::string& context,
                                          const SourceSpanId source)
             -> std::optional<std::string> {
-            if (type.class_identity.empty()
-                || type.interface_parameter_actuals.empty()) {
+            // A class named through a typedef of a class specialization
+            // (`C#(A)::t`, IEEE 1800-2023 6.18, 8.25.1) is the class that
+            // typedef denotes in C#(A).
+            std::optional<TypeBinding> denoted;
+            if (written.class_identity.empty()
+                && !written.qualifier.class_identity.empty()
+                && written.target.target.valid()) {
+                const auto errors = result_.errors.size();
+                denoted = type(written, Environment { }, context, source);
+                if (!denoted
+                    || denoted->type.value_form != TypeForm::class_handle) {
+                    discard_errors(errors);
+                    return std::nullopt;
+                }
+                // type() specialized the class the typedef denotes, in
+                // C#(A)'s environment.
+                support::trace(support::TraceChannel::sv_class_spec,
+                    "class-scope owner '" + written.target.spelling
+                        + "' denotes "
+                        + (denoted->type.class_specialization.empty()
+                                ? std::string { "-" }
+                                : denoted->type.class_specialization));
+                if (!denoted->type.class_specialization.empty()) {
+                    return denoted->type.class_specialization;
+                }
+            }
+            const auto& selected = denoted ? denoted->type : written;
+            if (selected.class_identity.empty()
+                || selected.interface_parameter_actuals.empty()) {
                 return std::nullopt;
             }
-            const auto found = classes_.find(type.class_identity);
+            const auto found = classes_.find(selected.class_identity);
             if (found == classes_.end()
                 || !parameterized(*found->second)) {
                 return std::nullopt;
             }
             std::vector<ResolvedActual> actuals;
-            for (const auto& actual : type.interface_parameter_actuals) {
+            for (const auto& actual : selected.interface_parameter_actuals) {
                 actuals.push_back({ actual.formal, actual.kind,
                     actual.expression, actual.type, std::nullopt,
                     std::nullopt, actual.source });
@@ -641,10 +1675,12 @@ public:
             auto identity = specialize_type(
                 owner, owner.class_identity, expression.source);
             // A class named without actuals denotes its default
-            // specialization.
+            // specialization, where one exists (above).
             if (const auto found = classes_.find(owner.class_identity);
                 !identity && owner.interface_parameter_actuals.empty()
-                && found != classes_.end()) {
+                && found != classes_.end()
+                && (!parameterized(*found->second)
+                    || referenced_defaults.contains(owner.class_identity))) {
                 const auto errors = result_.errors.size();
                 identity = specialize(*found->second, { }, expression.source);
                 if (!identity) {
@@ -714,9 +1750,71 @@ public:
 
 private:
     // Drops the errors of a speculative specialization.
+    // An error of an actual that holds whatever context specializes the
+    // class (an unknown, duplicate, mixed, missing or wrong-kind actual, or
+    // one that reads a data object) is reported even where a speculative
+    // specialization is dropped; an actual that only does not fold here (a
+    // parameter of an enclosing specialization or module instance) is left
+    // to that specialization (IEEE 1800-2023 8.25, 6.20.2, 23.3.2).
+    [[nodiscard]] static bool context_independent(
+        const ClassSpecializationErrorKind kind) noexcept
+    {
+        switch (kind) {
+        case ClassSpecializationErrorKind::unknown_parameter:
+        case ClassSpecializationErrorKind::duplicate_parameter:
+        case ClassSpecializationErrorKind::mixed_parameter_style:
+        case ClassSpecializationErrorKind::missing_parameter:
+        case ClassSpecializationErrorKind::incompatible_actual:
+        case ClassSpecializationErrorKind::nonconstant_actual:
+        case ClassSpecializationErrorKind::nonconstant_default:
+            return true;
+        default:
+            return false;
+        }
+    }
+
     void discard_errors(const std::size_t size)
     {
-        result_.errors.resize(size);
+        const auto first = result_.errors.begin()
+            + static_cast<std::ptrdiff_t>(size);
+        result_.errors.erase(std::remove_if(first, result_.errors.end(),
+                                 [](const ClassSpecializationError& error) {
+                                     return !context_independent(error.kind);
+                                 }),
+            result_.errors.end());
+    }
+
+    // Whether an expression reads a data object (a variable, net or port),
+    // so it is no constant expression in any context (IEEE 1800-2023
+    // 11.2.1, 6.20.2).
+    [[nodiscard]] bool reads_data_object(const ExpressionId root) const
+    {
+        std::vector<ExpressionId> pending { root };
+        std::unordered_set<std::uint32_t> seen;
+        while (!pending.empty()) {
+            const auto id = pending.back();
+            pending.pop_back();
+            if (!seen.insert(id.value()).second) {
+                continue;
+            }
+            const auto* node = record_for(expressions_, id);
+            if (node == nullptr) {
+                continue;
+            }
+            if (node->referenced_name && node->referenced_name->selected) {
+                const auto* named = record_for(
+                    declarations_, *node->referenced_name->selected);
+                if (named != nullptr
+                    && (named->form == DeclarationForm::variable
+                        || named->form == DeclarationForm::net
+                        || named->form == DeclarationForm::port)) {
+                    return true;
+                }
+            }
+            pending.insert(
+                pending.end(), node->operands.begin(), node->operands.end());
+        }
+        return false;
     }
 
     void report(const ClassSpecializationErrorKind kind,
@@ -1892,6 +2990,22 @@ private:
         return binding;
     }
 
+    // The element types of a container `type()` specialized, each in the
+    // same environment (`T q[$]` holds the type T is bound to).
+    bool specialize_container_elements(TypeReference& container,
+        const Environment& environment, const std::string_view owner,
+        const SourceSpanId source)
+    {
+        for (auto& element : container.container_element_types) {
+            auto bound = type(std::move(element), environment, owner, source);
+            if (!bound) {
+                return false;
+            }
+            element = std::move(bound->type);
+        }
+        return true;
+    }
+
     std::optional<TypeBinding> type(TypeReference input,
         const Environment& environment, const std::string_view owner,
         const SourceSpanId source)
@@ -1902,15 +3016,35 @@ private:
             && !input.packed_range && !input.executable_width
             && input.class_identity.empty() && !input.container_form
             && input.unpacked_dimensions.empty()) {
-            const auto* operand = record_for(expressions_, *input.type_of);
-            const auto* named = operand != nullptr
-                    && operand->referenced_name
-                    && operand->referenced_name->selected
-                ? record_for(declarations_,
-                      *operand->referenced_name->selected)
-                : nullptr;
-            if (named != nullptr && named->type && !named->type->type_of) {
-                return type(*named->type, environment, owner, source);
+            // The one exact typer (systemverilog_expression_type), each
+            // declared type specialized in this environment; a chain of
+            // type operators (`var type(a) b; var type(b) c;`) is followed,
+            // a cycle is not.
+            if (!active_type_operators_.insert(input.type_of->value()).second) {
+                return std::nullopt;
+            }
+            SystemVerilogExpressionTypeContext context;
+            context.expression = [&](const ExpressionId id) {
+                return record_for(expressions_, id);
+            };
+            context.declared_type = [&](const DeclarationId id)
+                -> std::optional<TypeReference> {
+                const auto* named = record_for(declarations_, id);
+                if (named == nullptr || !named->type) {
+                    return std::nullopt;
+                }
+                auto declared = type(*named->type, environment, owner, source);
+                return declared ? std::optional<TypeReference> {
+                    std::move(declared->type) } : std::nullopt;
+            };
+            context.effective = [&](const TypeReference& written, ScopeId) {
+                auto bound = type(written, environment, owner, source);
+                return bound ? std::move(bound->type) : written;
+            };
+            auto typed = systemverilog_expression_type(context, *input.type_of);
+            active_type_operators_.erase(input.type_of->value());
+            if (typed) {
+                return type(std::move(*typed), environment, owner, source);
             }
         }
         // `X::T` with X a type parameter names the typedef of the class X
@@ -1969,13 +3103,35 @@ private:
             const auto replacement = environment.types.find(
                 input.target.target);
             if (replacement != environment.types.end()
-                && !input.packed_over_named_type) {
+                && !input.packed_over_named_type && !input.container_form) {
                 return replacement->second;
             }
-            // `U [1:0]` with U bound here: the declared dimensions come
-            // before the bound type's own, which must be a packed type
-            // (IEEE 1800-2023 7.4.1).
-            if (replacement != environment.types.end()) {
+            if (replacement != environment.types.end()
+                && !input.packed_over_named_type) {
+                // `T items[N]`, `T q[$]`: an unpacked array of a type
+                // parameter holds elements of the type the parameter is
+                // bound to here, in the shape the declaration writes (IEEE
+                // 1800-2023 7.4, 8.25), as if that type were written there.
+                auto bound = replacement->second.type;
+                bound.container_form = input.container_form;
+                bound.queue_maximum = input.queue_maximum;
+                bound.associative_index = std::move(input.associative_index);
+                bound.associative_index_metadata
+                    = std::move(input.associative_index_metadata);
+                bound.unpacked_dimensions
+                    = std::move(input.unpacked_dimensions);
+                bound.container_element_types
+                    = std::move(input.container_element_types);
+                bound.source_order = input.source_order;
+                input = std::move(bound);
+                if (!specialize_container_elements(
+                        input, environment, owner, source)) {
+                    return std::nullopt;
+                }
+            } else if (replacement != environment.types.end()) {
+                // `U [1:0]` with U bound here: the declared dimensions come
+                // before the bound type's own, which must be a packed type
+                // (IEEE 1800-2023 7.4.1).
                 for (auto& dimension : input.packed_dimensions) {
                     if (!resolve_range(dimension, environment, owner,
                             source)) {
@@ -1993,6 +3149,11 @@ private:
                         "packed dimensions over '" + input.target.spelling
                             + "', whose actual type is not a packed type "
                               "(IEEE 1800-2023 7.4.1)");
+                    return std::nullopt;
+                }
+                if (input.container_form
+                    && !specialize_container_elements(
+                        input, environment, owner, source)) {
                     return std::nullopt;
                 }
             }
@@ -2029,6 +3190,16 @@ private:
                     return std::nullopt;
                 }
                 return resolved;
+            }
+            // A typedef of a type reference (`typedef type(x) t;`, 6.18,
+            // 6.23) denotes the type of x in this environment.
+            if (definition != nullptr && definition->members.empty()
+                && definition->base.type_of && input.class_identity.empty()
+                && !input.container_form && input.unpacked_dimensions.empty()
+                && !input.packed_range) {
+                auto aliased = definition->base;
+                aliased.target.source = input.target.source;
+                return type(std::move(aliased), environment, owner, source);
             }
             // A typedef of a class type parameter, or of a type selected
             // through one (`typedef X L_t`, `localparam type L_t = X::T`),
@@ -2124,6 +3295,27 @@ private:
         for (auto& dimension : input.unpacked_dimensions) {
             if (!resolve_range(dimension, environment, owner, source)) {
                 return std::nullopt;
+            }
+        }
+        // A built-in packed integral type is its range and state, so its
+        // element width is the resolved range's (or the keyword's), not
+        // whatever width a use site cached: `logic [3:0]` as an explicit
+        // actual and as a parameter default are one type and so one
+        // specialization (IEEE 1800-2023 6.22.1, 8.25).
+        if (input.value_form == TypeForm::packed_integral
+            && !input.target.target.valid() && input.class_identity.empty()
+            && !input.container_form && !input.packed_over_named_type) {
+            if (input.packed_range && input.packed_range->left
+                && input.packed_range->right) {
+                const auto distance = support::index_distance(
+                    *input.packed_range->left, *input.packed_range->right);
+                if (distance < std::numeric_limits<std::uint64_t>::max()) {
+                    input.executable_width = distance + 1U;
+                }
+            } else if (!input.packed_range
+                && support::systemverilog_integral(input.builtin)) {
+                input.executable_width
+                    = support::systemverilog_builtin_width(input.builtin);
             }
         }
         // A named type is 4-state when the type it names is (IEEE 1800-2023
@@ -2338,10 +3530,21 @@ private:
                         result.environment, identity, parameter.source);
                 }
                 if (!resolved) {
-                    report(ClassSpecializationErrorKind::missing_parameter,
+                    // A type actual or default that does not resolve here
+                    // may name a type of the enclosing specialization; one
+                    // that is absent is missing (IEEE 1800-2023 8.25).
+                    const bool given = (actual
+                            && actual->kind != ActualKind::default_value)
+                        || parameter.default_type;
+                    report(given ? ClassSpecializationErrorKind::
+                                       unresolved_constant
+                                 : ClassSpecializationErrorKind::
+                                       missing_parameter,
                         identity, parameter.source,
-                        "type parameter '" + parameter.name
-                            + "' has no resolvable actual or default");
+                        given ? "type actual for class parameter '"
+                                + parameter.name + "' does not resolve here"
+                              : "type parameter '" + parameter.name
+                                + "' has no actual or default");
                     return std::nullopt;
                 }
                 retained.type = resolved->type;
@@ -2374,10 +3577,42 @@ private:
                         result.environment, identity, parameter.source);
                 }
                 if (!resolved) {
-                    report(ClassSpecializationErrorKind::missing_parameter,
-                        identity, parameter.source,
-                        "value parameter '" + parameter.name
-                            + "' has no locally constant actual or default");
+                    // An actual or default that does not fold, or neither
+                    // (IEEE 1800-2023 8.25, 6.20.2).
+                    const bool given
+                        = actual && actual->kind != ActualKind::default_value;
+                    // One that reads a data object is no constant anywhere;
+                    // one that only does not fold here is left to the
+                    // context that specializes it.
+                    if (given) {
+                        const bool data = actual->expression
+                            && reads_data_object(*actual->expression);
+                        report(data ? ClassSpecializationErrorKind::
+                                          nonconstant_actual
+                                    : ClassSpecializationErrorKind::
+                                          unresolved_constant,
+                            identity, actual->source,
+                            "value actual for class parameter '"
+                                + parameter.name
+                                + (data ? "' is not a constant expression"
+                                        : "' does not fold here"));
+                    } else if (parameter.default_value) {
+                        const bool data
+                            = reads_data_object(*parameter.default_value);
+                        report(data ? ClassSpecializationErrorKind::
+                                          nonconstant_default
+                                    : ClassSpecializationErrorKind::
+                                          unresolved_constant,
+                            identity, parameter.source,
+                            "default for class parameter '" + parameter.name
+                                + (data ? "' is not a constant expression"
+                                        : "' does not fold here"));
+                    } else {
+                        report(ClassSpecializationErrorKind::missing_parameter,
+                            identity, parameter.source,
+                            "value parameter '" + parameter.name
+                                + "' has no actual or default");
+                    }
                     return std::nullopt;
                 }
                 // A real value parameter holds its actual converted to real
@@ -2979,6 +4214,75 @@ private:
         return found->second;
     }
 
+    // The foreach plan (12.7.3) of each kept foreach statement of a body,
+    // its collection typed in this environment by the one typer.
+    std::vector<SpecializedForeachPlan> foreach_plans(
+        const std::span<const StatementId> body,
+        const Environment& environment, const std::string_view owner,
+        const SourceSpanId source)
+    {
+        SystemVerilogExpressionTypeContext context;
+        context.expression = [&](const ExpressionId id) {
+            return record_for(expressions_, id);
+        };
+        context.declared_type = [&](const DeclarationId id)
+            -> std::optional<TypeReference> {
+            const auto* named = record_for(declarations_, id);
+            if (named == nullptr || !named->type) {
+                return std::nullopt;
+            }
+            auto declared = type(*named->type, environment, owner, source);
+            return declared ? std::optional<TypeReference> {
+                std::move(declared->type) } : std::nullopt;
+        };
+        context.effective = [&](const TypeReference& written, ScopeId) {
+            auto bound = type(written, environment, owner, source);
+            return bound ? std::move(bound->type) : written;
+        };
+        const auto synthesized = [&](const DeclarationId id) {
+            const auto* named = record_for(declarations_, id);
+            return named != nullptr && named->synthesized;
+        };
+        std::vector<SpecializedForeachPlan> plans;
+        std::vector<StatementId> pending(body.rbegin(), body.rend());
+        while (!pending.empty()) {
+            const auto id = pending.back();
+            pending.pop_back();
+            const auto* statement = record_for(statements_, id);
+            if (statement == nullptr) {
+                continue;
+            }
+            const auto* condition = statement->kind == StatementKind::loop
+                    && statement->condition
+                ? record_for(expressions_, *statement->condition)
+                : nullptr;
+            if (condition != nullptr
+                && condition->marker == support::ExpressionMarker::sv_foreach) {
+                if (auto plan = systemverilog_foreach_plan(
+                        context, *condition, synthesized)) {
+                    plans.push_back({ id, std::move(plan->positions) });
+                }
+            }
+            const auto push = [&](const std::vector<StatementId>& children) {
+                pending.insert(pending.end(), children.rbegin(), children.rend());
+            };
+            for (auto alternative = statement->case_alternatives.rbegin();
+                 alternative != statement->case_alternatives.rend();
+                 ++alternative) {
+                push(alternative->statements);
+            }
+            push(statement->else_statements);
+            push(statement->statements);
+            push(statement->loop_updates);
+            push(statement->loop_initializations);
+        }
+        // By statement, for the executor's lookup.
+        std::ranges::sort(plans, { }, [](const SpecializedForeachPlan& row) {
+            return row.statement.value();
+        });
+        return plans;
+    }
+
     std::optional<SpecializedClassMethod> method(
         const ClassDeclaration& owner, const ClassMethod& input,
         const Environment& environment,
@@ -3058,6 +4362,8 @@ private:
                 "class method body contains an unresolved HIR reference");
             return std::nullopt;
         }
+        output.foreach_plans = foreach_plans(
+            output.statements, environment, identity, input.source);
         std::ostringstream callable;
         callable << input.profile_identity << "(";
         for (std::size_t index = 0;
@@ -3112,7 +4418,7 @@ private:
                 continue;
             }
             if (next == std::numeric_limits<std::uint32_t>::max()) {
-                report(ClassSpecializationErrorKind::layout_overflow,
+                report(ClassSpecializationErrorKind::slot_overflow,
                     class_declaration_identity(declaration), method.source,
                     "class virtual-method slot domain is exhausted");
                 continue;
@@ -3430,7 +4736,7 @@ private:
             }
             const auto width = storage_width(layout_type);
             if (!width) {
-                report(ClassSpecializationErrorKind::unresolved_member,
+                report(ClassSpecializationErrorKind::infinite_layout,
                     identity, property.source,
                     "class property '" + property.canonical_identity
                         + "' has no finite specialized layout");
@@ -3442,6 +4748,7 @@ private:
             retained.name = property.name;
             retained.canonical_identity = property.canonical_identity;
             retained.owner_identity = property.owner_identity;
+            retained.owner_specialization = bound->specialization_identity;
             retained.type = specialized_type->type;
             retained.initializer = property.initializer;
             retained.bit_width = *width;
@@ -3451,6 +4758,22 @@ private:
             retained.constant = property.constant;
             retained.parameter = property.parameter;
             retained.enumeration_domain = property.enumeration_domain;
+            // A property of an enumeration type its specialization gives, or
+            // an array of one, takes only the enumeration's values (IEEE
+            // 1800-2023 18.4, 6.19).
+            if (retained.enumeration_domain.empty()) {
+                const auto& element = retained.type.container_element_types
+                                          .empty()
+                    ? retained.type
+                    : retained.type.container_element_types.front();
+                if (const auto* enumeration
+                    = constraint_nominal_definition(element);
+                    enumeration != nullptr
+                    && !enumeration->enumeration_literals.empty()) {
+                    retained.enumeration_domain
+                        = systemverilog_enumeration_values(hir_, *enumeration);
+                }
+            }
             retained.uvm_role = property.uvm_role;
             retained.source = property.source;
             retained.origin = property.origin;
@@ -3612,6 +4935,8 @@ private:
     std::map<UnitId, const Unit*> units_;
     std::map<std::string, std::size_t, std::less<>> materialized_;
     std::set<std::string, std::less<>> active_;
+    // The type operators being typed (a cycle types nothing).
+    std::unordered_set<std::uint32_t> active_type_operators_;
     // Each specialization's parameter environment, for later demands.
     std::map<std::string, Environment, std::less<>> environments_;
     std::size_t specializations_created_ { };
@@ -3639,6 +4964,18 @@ private:
     mutable std::vector<std::uint8_t> statement_path_;
     mutable std::vector<std::uint8_t> declaration_path_;
     ClassSpecializationResult result_;
+    // Constraint name binding (bind_constraints).
+    const CompiledDesign* constraint_design_ { };
+    std::unordered_map<std::uint32_t, const Unit*> units_by_scope_;
+    std::vector<std::vector<std::size_t>> constraint_chains_;
+    std::vector<std::optional<std::unordered_map<std::string_view, std::size_t>>>
+        constraint_property_index_;
+    std::vector<std::optional<std::unordered_map<std::string_view, std::size_t>>>
+        constraint_method_index_;
+    std::unordered_map<std::string_view, std::vector<std::size_t>>
+        constraint_deriving_;
+    std::unordered_map<std::string_view, std::vector<std::size_t>>
+        constraint_by_declaration_;
 };
 
 } // namespace
@@ -3653,6 +4990,7 @@ ClassSpecializationIndex::ClassSpecializationIndex(
 {
     live_->specializer.run({ });
     index_from(0U);
+    verify_built();
 }
 
 ClassSpecializationIndex::ClassSpecializationIndex(
@@ -3660,6 +4998,47 @@ ClassSpecializationIndex::ClassSpecializationIndex(
     : frozen_(std::move(result))
 {
     index_from(0U);
+    verify_built();
+}
+
+void ClassSpecializationIndex::verify_built()
+{
+    if (!lookup_verify_enabled()) {
+        return;
+    }
+    // The lookup maps index_from builds.
+    struct Lookups {
+        std::map<std::string, ClassSpecializationId, std::less<>> by_identity;
+        std::map<std::string, ClassSpecializationId, std::less<>> defaults;
+        std::map<DeclarationId, ClassSpecializationId> declarations;
+        std::map<ExpressionId, ClassSpecializationId> expressions;
+        std::vector<std::optional<ClassSpecializationId>> bases;
+        std::vector<std::vector<ClassSpecializationId>> derived;
+        std::map<std::pair<ClassSpecializationId, DeclarationId>,
+            std::size_t>
+            properties;
+
+        bool operator==(const Lookups&) const = default;
+    };
+    const auto lookups = [this] {
+        return Lookups { by_identity_, defaults_, declarations_, expressions_,
+            bases_, derived_, properties_ };
+    };
+    auto built = lookups();
+    verify_index("ClassSpecializationIndex: class specialization index",
+        "sv-specializations", built,
+        [&] {
+            by_identity_.clear();
+            defaults_.clear();
+            declarations_.clear();
+            expressions_.clear();
+            bases_.clear();
+            derived_.clear();
+            properties_.clear();
+            index_from(0U);
+            return lookups();
+        },
+        [](Lookups& index) { index.by_identity.clear(); });
 }
 
 ClassSpecializationIndex::~ClassSpecializationIndex() = default;
@@ -3680,6 +5059,11 @@ void ClassSpecializationIndex::index_from(const std::size_t first)
         by_identity_.emplace(specialization.specialization_identity, id);
         if (specialization.default_specialization) {
             defaults_.emplace(specialization.declaration_identity, id);
+        }
+        for (std::size_t position { };
+            position < specialization.properties.size(); ++position) {
+            properties_.emplace(std::pair { id,
+                specialization.properties[position].declaration }, position);
         }
     }
     if (first == 0U) {
@@ -4064,6 +5448,71 @@ const SpecializedClassMethod* ClassSpecializationIndex::method(
     return found == methods.end() ? nullptr : &*found;
 }
 
+const SpecializedClassProperty* ClassSpecializationIndex::property(
+    const ClassSpecializationId id, const DeclarationId declaration) const
+{
+    const auto found = properties_.find(std::pair { id, declaration });
+    return found == properties_.end()
+        ? nullptr
+        : &at(id).properties[found->second];
+}
+
+std::optional<AnalysisImpDelivery>
+ClassSpecializationIndex::analysis_imp_delivery(const ClassSpecializationId id)
+{
+    if (id >= size() || at(id).uvm_role != support::UvmRole::analysis_imp) {
+        return std::nullopt;
+    }
+    if (const auto found = analysis_imp_deliveries_.find(id);
+        found != analysis_imp_deliveries_.end()) {
+        return found->second;
+    }
+    const auto resolve = [&]() -> std::optional<AnalysisImpDelivery> {
+        // The library's write and its m_imp, by their recorded roles.
+        const auto& imp = at(id);
+        const auto write = std::ranges::find(imp.methods,
+            support::UvmRole::analysis_imp_write,
+            &SpecializedClassMethod::uvm_role);
+        const auto target = std::ranges::find(imp.properties,
+            support::UvmRole::analysis_imp_target,
+            &SpecializedClassProperty::uvm_role);
+        if (write == imp.methods.end() || target == imp.properties.end()) {
+            return std::nullopt;
+        }
+        AnalysisImpDelivery delivery;
+        delivery.target_property = target->canonical_identity;
+        const auto member = write->name;
+        const auto type = target->type;
+        const auto source = target->source;
+        // `m_imp.write`: the member the identifier selects in the class
+        // IMP is bound to, inherited members included, the most derived
+        // declaration first: a specialization lists its own methods after
+        // those it inherits (IEEE 1800-2023 8.25, 8.13).
+        const auto implementing = specialize(type, id, source);
+        if (!implementing) {
+            return std::nullopt;
+        }
+        const auto& methods = at(*implementing).methods;
+        const auto selected = std::ranges::find_if(
+            methods.rbegin(), methods.rend(),
+            [&](const SpecializedClassMethod& method) {
+                return !method.static_method && method.name == member;
+            });
+        if (selected == methods.rend()) {
+            return std::nullopt;
+        }
+        delivery.declaration = selected->declaration;
+        delivery.method_identity = selected->canonical_identity;
+        delivery.owner_identity = selected->owner_identity;
+        delivery.implementing = *implementing;
+        delivery.virtual_method = selected->virtual_method;
+        return delivery;
+    };
+    auto delivery = resolve();
+    analysis_imp_deliveries_.emplace(id, delivery);
+    return delivery;
+}
+
 std::vector<ClassInstanceActual> class_instance_actuals(
     const SpecializedHirUnit& unit, const TypeReference& type,
     const std::function<std::optional<double>(ExpressionId)>& real_value)
@@ -4155,7 +5604,7 @@ std::vector<ClassInstanceActual> class_instance_actuals(
         // What analysis stored for the dependent name's qualifier (gate BD2
         // K3): the type parameter V the typedef is selected through.
         reference.qualifier = name.qualifier;
-        const auto scoped = resolver.systemverilog_type_parameter_scoped_typedef(
+        const auto scoped = resolver.systemverilog_class_scoped_typedef(
             reference, expression.scope);
         if (!scoped || !scoped->declared_type
             || class_parameter(scoped->formal)) {
@@ -4305,6 +5754,15 @@ ClassSpecializationResult specialize_classes(
 {
     ClassSpecializer specializer { semantics, hir };
     specializer.run(requests);
+    return std::move(specializer.result());
+}
+
+ClassSpecializationResult specialize_classes_binding_constraints(
+    const CompiledDesign& design)
+{
+    ClassSpecializer specializer { design.semantics, design.systemverilog_hir };
+    specializer.run({ });
+    specializer.bind_constraints(design);
     return std::move(specializer.result());
 }
 

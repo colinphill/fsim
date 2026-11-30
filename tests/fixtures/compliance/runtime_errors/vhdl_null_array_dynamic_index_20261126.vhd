@@ -1,5 +1,5 @@
 -- fsim-expect-run: top=vhdl_null_array_dynamic_index_20261126 std=2008
--- fsim-expect-text: VHDL integer subtype range check failed
+-- fsim-expect-text: fatal[FSIM-RUN-CHECK]: VHDL index is outside the index range of its prefix
 -- SPDX-License-Identifier: Apache-2.0
 -- IEEE 1076-2008 5.3.2.2, 8.4, 5.2.1: the index range 5 to 2 of v is a
 -- null range, to which no value belongs, so the index value 3 of v(i) is an

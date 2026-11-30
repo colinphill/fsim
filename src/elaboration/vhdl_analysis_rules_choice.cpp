@@ -99,6 +99,8 @@ public:
 
 private:
     const semantic::SpecializedHirUnit& specialization_;
+    // The elements of record types by lexical identity (15.4.3).
+    hir::RecordElementIndex record_elements_;
     const semantic::vhdl::Unit& entity_;
     semantic::UnitId architecture_id_;
     std::vector<VhdlHirTypeValidationIssue> issues_;
@@ -693,12 +695,10 @@ private:
                 continue;
             }
             for (const auto& name : association_names(association)) {
-                const auto symbol = support::vhdl_symbol(name);
-                const bool found = std::ranges::any_of(
-                    type->vhdl->record_elements,
-                    [&](const hir::RecordElement& element) {
-                        return support::vhdl_symbol(element.name) == symbol;
-                    });
+                // The element whose identifier has the choice's lexical
+                // identity (15.4.3).
+                const bool found = record_elements_.find(*type->vhdl, std::string_view { name })
+                    != nullptr;
                 if (!found) {
                     report("FSIM-ELAB-VHAGG-003",
                         "record aggregate type '" + type->vhdl->name

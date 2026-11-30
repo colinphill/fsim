@@ -41,10 +41,10 @@
 //    (\...\) is keyed by vhdl_symbol(spelling) = the symbol of a reference;
 //  - every other declaration is keyed by vhdl_symbol(name), which folds
 //    case and leaves character literals and operators as they are.
-// A declaration of an extended identifier whose spelling the parser did not
-// record (Declaration::spelling is filled by a token heuristic,
-// record_vhdl_spellings) is keyed by its decoded name and cannot be told
-// from a basic identifier: see the report.
+// Declaration::spelling is the written identifier of the declaration's own
+// name token, which the parser stores on every declaration it constructs
+// (gate BD2 m44, F-K-V152); verify mode checks it against the tokens of the
+// declaration's span (VhdlHirBuilder::verify_written_spelling).
 
 namespace fsim::semantic::vhdl_names {
 
@@ -1117,6 +1117,48 @@ struct Regions::State {
             }
         }
 
+        // IEEE 1850-2010 7.2, 7.2.1, 9.2: a verification unit bound to an
+        // entity (`vunit v (e)`) or an entity and architecture (`vunit v
+        // (e(a))`) of its library references the names visible in that unit:
+        // its region extends the bound unit's region, as an architecture's
+        // extends its entity's. A unit whose bound unit the design has no
+        // HIR of is not analyzed (the analysis order reports it, 13.5).
+        for (const auto& unit : hir_units) {
+            if (unit.kind != vhdl::UnitKind::psl_verification_unit
+                || !unit.psl_verification_unit) {
+                continue;
+            }
+            auto* region = region_of(unit.scope);
+            const auto target = vhdl::psl_binding_target(*unit.psl_verification_unit);
+            if (region == nullptr || !target) {
+                continue;
+            }
+            const auto entity = pick(libraries[unit.id.value()],
+                support::vhdl_symbol(target->entity), unit.standard,
+                [](const vhdl::Unit& candidate) {
+                    return candidate.kind == vhdl::UnitKind::entity;
+                });
+            if (entity.empty()) {
+                missing_primary.insert(unit.id.value());
+                continue;
+            }
+            if (target->architecture.empty()) {
+                region->enclosing = entity.front()->scope;
+                continue;
+            }
+            const auto architecture = architectures.find(
+                (static_cast<std::uint64_t>(entity.front()->id.value()) << 32U)
+                | static_cast<std::uint64_t>(
+                    support::vhdl_symbol(target->architecture).index()));
+            const auto* bound = architecture != architectures.end()
+                ? unit_by_id(architecture->second) : nullptr;
+            if (bound == nullptr) {
+                missing_primary.insert(unit.id.value());
+                continue;
+            }
+            region->enclosing = bound->scope;
+        }
+
         // 12.3: the declarations immediately within each region, in
         // declaration order.
         for (const auto& declaration : source_design.vhdl_hir.declarations()) {
@@ -1510,8 +1552,12 @@ struct Regions::State {
             place_context(unit, unit_scopes, scopes);
         }
 
-        merge_protected_regions(source_design);
+        // A protected type body in a package body that is a declarative
+        // item finds its protected type declaration through the region the
+        // package body extends (12.1 d, 5.6.3): the package body regions
+        // take their package declarations' entries first.
         merge_local_package_regions(source_design);
+        merge_protected_regions(source_design);
     }
 
     // 12.1 d: a package body that is a declarative item (4.8) extends the

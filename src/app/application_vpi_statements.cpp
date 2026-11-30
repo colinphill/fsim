@@ -2,6 +2,7 @@
 #include "application_vpi_statements.hpp"
 
 #include "application_vpi_operator_type.hpp"
+#include "fsim/semantic/systemverilog_type_descriptor.hpp"
 #include "fsim/support/stack_growth.hpp"
 
 #include <algorithm>
@@ -750,11 +751,40 @@ struct FrameRestore {
     ~FrameRestore() { slot = saved; }
 };
 
+// The type a declaration's `type(...)` denotes (6.23), as the design's HIR
+// types its operand: a foreach loop variable's (12.7.3) is int, or the index
+// type of an associative position. Any other type as written.
+[[nodiscard]] sv::TypeReference hir_written_type(
+    const sv::Hir& hir, const sv::TypeReference& type)
+{
+    if (!type.type_of) {
+        return type;
+    }
+    semantic::SystemVerilogExpressionTypeContext context;
+    context.expression = [&hir](const semantic::ExpressionId id) {
+        return hir.find_expression(id);
+    };
+    context.declared_type = [&hir](const semantic::DeclarationId id)
+        -> std::optional<sv::TypeReference> {
+        const auto* const declaration = hir.find_declaration(id);
+        if (declaration == nullptr || !declaration->type
+            || declaration->type->type_of
+            || declaration->form == sv::DeclarationForm::typedef_declaration
+            || declaration->form == sv::DeclarationForm::type_parameter) {
+            return std::nullopt;
+        }
+        return *declaration->type;
+    };
+    return semantic::systemverilog_expression_type(context, *type.type_of)
+        .value_or(type);
+}
+
 } // namespace
 
-PLI_INT32 vpi_hir_variable_type(const sv::TypeReference& type)
+PLI_INT32 vpi_hir_variable_type(
+    const sv::Hir& hir, const sv::TypeReference& type)
 {
-    return variable_type(type);
+    return variable_type(hir_written_type(hir, type));
 }
 
 VpiDpiResult vpi_dpi_result(const sv::DpiDeclaration& declaration)
@@ -1100,8 +1130,7 @@ fsim_vpi_handle_v1 VpiStatementModel::statement_handle(
     }
     if ((record->kind == sv::StatementKind::block
             || record->kind == sv::StatementKind::fork)
-        && record->generated_role == support::GeneratedStatementRole::none
-        && !record->foreach_collection) {
+        && record->generated_role == support::GeneratedStatementRole::none) {
         // A named block, or an unnamed one that declares items, is its
         // scope object, found by the block's HIR scope (37.12 detail 1).
         if (record->nested_scope && hooks_.block_scope) {
@@ -3895,7 +3924,7 @@ PLI_INT32 VpiStatementModel::statement_type(const sv::Statement& record) const
     case selection:
         return vpiCase;
     case loop:
-        // A foreach over a string keeps its loop (12.7.3, 37.51).
+        // A foreach statement is kept as its loop (12.7.3, 37.51).
         if (record.foreach_collection) {
             return vpiForeachStmt;
         }
@@ -3942,9 +3971,6 @@ PLI_INT32 VpiStatementModel::statement_type(const sv::Statement& record) const
     case fork:
         return record.label.empty() ? vpiFork : vpiNamedFork;
     case block:
-        if (record.foreach_collection) {
-            return vpiForeachStmt;
-        }
         return record.label.empty() ? vpiBegin : vpiNamedBegin;
     case wait_fork:
         return vpiWaitFork;
@@ -4279,7 +4305,7 @@ PLI_INT32 VpiStatementModel::type(const std::uint64_t serial) const
         const auto* const declaration
             = hir_.find_declaration(semantic::DeclarationId::from_index(entry.id));
         return declaration != nullptr && declaration->type
-            ? variable_type(*declaration->type)
+            ? variable_type(hir_written_type(hir_, *declaration->type))
             : vpiReg;
     }
     }
@@ -6170,34 +6196,17 @@ std::optional<std::vector<fsim_vpi_handle_v1>> VpiStatementModel::iterate_of(
             }
         } else if (type == vpiVariables && record->foreach_collection) {
             // The loop variables of a foreach statement, of which it is the
-            // scope (12.7.3, 37.12 detail 3): the frontend declares them in
-            // the loops it writes the statement as, above the body.
-            const auto body = foreach_body(*record);
-            const auto collect = [&](const auto& recurse,
-                                     const std::vector<semantic::StatementId>& ids)
-                -> void {
-                for (const auto id : ids) {
-                    if (body && id == *body) {
-                        continue;
-                    }
-                    const auto* const child = statement(id.value());
-                    if (child == nullptr) {
-                        continue;
-                    }
-                    for (const auto declared : child->declarations) {
-                        const auto* const declaration
-                            = hir_.find_declaration(declared);
-                        if (declaration != nullptr
-                            && declaration->form == sv::DeclarationForm::variable) {
-                            found.push_back(node(Kind::local_variable,
-                                declared.value(), entry.id, entry.scope, self));
-                        }
-                    }
-                    recurse(recurse, child->statements);
-                    recurse(recurse, child->else_statements);
+            // scope (12.7.3, 37.12 detail 3); a skipped position's variable
+            // is no object of the source.
+            for (const auto declared : record->declarations) {
+                const auto* const declaration = hir_.find_declaration(declared);
+                if (declaration != nullptr
+                    && declaration->form == sv::DeclarationForm::variable
+                    && !declaration->synthesized) {
+                    found.push_back(node(Kind::local_variable,
+                        declared.value(), entry.id, entry.scope, self));
                 }
-            };
-            collect(collect, record->statements);
+            }
         } else if (type == vpiLoopVars && record->foreach_collection) {
             for (std::size_t index = 0U; index < record->foreach_variables.size();
                  ++index) {

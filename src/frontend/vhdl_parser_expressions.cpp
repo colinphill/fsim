@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "vhdl_parser_internal.hpp"
+#include "fsim/support/vhdl_identifier.hpp"
 
 #include <bit>
 #include <array>
@@ -12,8 +13,8 @@
 namespace fsim::frontend {
 
 void VhdlParser::note_vhdl_access_object(
-    const std::string& name, const Type& type) {
-  vhdl_object_classes_.insert_or_assign(name, "variable");
+    const std::string& name, const std::string& identity, const Type& type) {
+  vhdl_object_classes_.insert_or_assign(identity, "variable");
   auto mark = std::string_view { type.spelling };
   if (const auto dot = mark.find_last_of('.'); dot != std::string_view::npos) {
     mark.remove_prefix(dot + 1U);
@@ -31,8 +32,8 @@ void VhdlParser::note_vhdl_access_object(
   }
   // An object declared with a unit's name hides that unit within its
   // declarative region (IEEE 1076-2008 12.3).
-  if (vhdl_physical_unit_names_.contains(name)) {
-    vhdl_unit_hiding_object_names_.insert(name);
+  if (vhdl_physical_unit_names_.contains(identity)) {
+    vhdl_unit_hiding_object_names_.insert(identity);
   }
 }
 namespace {
@@ -42,7 +43,10 @@ namespace {
 Expression vhdl_selection_node(
     const std::string_view spelling, Expression prefix, const SourceSpan span)
 {
-    auto name = vhdl_name(spelling);
+    // The element suffix keeps its lexical form (15.4.3: a basic identifier
+    // folded, an extended one as written), the identity typing selects the
+    // element by (vhdl::RecordElement::symbol).
+    auto name = support::canonical_vhdl_spelling(spelling);
     std::vector<Expression> operands;
     operands.push_back(std::move(prefix));
     if (name == "all") {
@@ -1038,8 +1042,10 @@ Expression VhdlParser::parse_primary()
             };
         if (at(TokenKind::Identifier) && !binary_operation() && std::ranges::find(physical_literal_terminators, vhdl_name(current().text)) == physical_literal_terminators.end()) {
             const auto unit = advance();
+            // The unit by identity (15.4: `u` and `\u\` are different
+            // units; F-K-V162).
             return marked_expression(support::ExpressionMarker::vhdl_physical,
-                vhdl_name(unit.text), { std::move(literal) },
+                vhdl_identity_key(unit), { std::move(literal) },
                 cover(token.span, unit.span));
         }
         return literal;
@@ -1327,6 +1333,13 @@ Expression VhdlParser::parse_primary()
         const auto name_index = index_;
         const auto name = advance();
         std::string canonical = vhdl_name(name.text);
+        // The parser's classification sets are keyed by identifier
+        // identity (15.4: `f` and `\f\` differ; F-K-V162): the name's own
+        // while `canonical` is still its decoded name.
+        const auto simple_key = [&] {
+            return canonical == vhdl_name(name.text) ? vhdl_identity_key(name)
+                                                     : canonical;
+        };
         // `f generic map (...) (args)` calls an implicit instance of the
         // generic function `f` (IEEE 1076-2019 9.3.4).
         canonical = parse_vhdl_call_generic_map(
@@ -1371,8 +1384,8 @@ Expression VhdlParser::parse_primary()
         attach_selected_spelling(selected);
         // The result of a parameterless function call is the prefix of a
         // selected record element (IEEE 1076-2008 8.3).
-        if (vhdl_parameterless_function_names_.contains(canonical)
-            && !vhdl_object_classes_.contains(canonical)
+        if (vhdl_parameterless_function_names_.contains(simple_key())
+            && !vhdl_object_classes_.contains(simple_key())
             && std::ranges::find(vhdl_enclosing_function_names_, canonical)
                 == vhdl_enclosing_function_names_.end()
             && at(TokenKind::Dot) && at(TokenKind::Identifier, 1)
@@ -1470,8 +1483,11 @@ Expression VhdlParser::parse_primary()
                     { std::move(selected) }, cover(name.span, part.span));
                 saw_dereference = true;
             } else if (saw_dereference || method_result) {
+                // The element suffix in its lexical form (15.4.3).
                 selected = marked_expression(
-                    support::ExpressionMarker::vhdl_member, canonical_part,
+                    support::ExpressionMarker::vhdl_member,
+                    character_part ? part.text
+                                   : support::canonical_vhdl_spelling(part.text),
                     { std::move(selected) }, cover(name.span, part.span));
             } else {
                 selected_spelling += '.';
@@ -1483,13 +1499,17 @@ Expression VhdlParser::parse_primary()
                 attach_selected_spelling(selected);
                 // The result of a parameterless method call on a protected
                 // object prefixes a selected record element (8.3).
+                const auto prefix = canonical.substr(0, canonical.find('.'));
                 if (const auto object = vhdl_object_classes_.find(
-                        canonical.substr(0, canonical.find('.')));
+                        prefix == vhdl_name(name.text)
+                            ? vhdl_identity_key(name)
+                            : prefix);
                     canonical.find('.') == canonical.rfind('.')
                     && object != vhdl_object_classes_.end()
                     && object->second == "variable"
                     && vhdl_parameterless_function_names_.contains(
-                        canonical_part)
+                        character_part ? canonical_part
+                                       : vhdl_identity_key(part))
                     && at(TokenKind::Dot) && at(TokenKind::Identifier, 1)
                     && vhdl_name(current(1).text) != "all") {
                     method_result = true;
@@ -1914,10 +1934,10 @@ Expression VhdlParser::parse_primary()
             }
             return call;
         }
-        if (vhdl_physical_unit_names_.contains(canonical)
-            && !vhdl_unit_hiding_object_names_.contains(canonical)) {
+        if (vhdl_physical_unit_names_.contains(simple_key())
+            && !vhdl_unit_hiding_object_names_.contains(simple_key())) {
             return marked_expression(support::ExpressionMarker::vhdl_physical,
-                canonical,
+                simple_key(),
                 { Expression { ExpressionKind::IntegerLiteral, "1", { },
                     name.span } },
                 name.span);
@@ -1988,7 +2008,11 @@ Expression VhdlParser::parse_primary()
                             "range");
                     }
                     if (choice_expression.kind == ExpressionKind::Identifier) {
-                        choice_expression.text = vhdl_name(choice_expression.text);
+                        // An element-name choice keeps its lexical form
+                        // (15.4.3: a basic identifier folded, an extended
+                        // one as written), which names one element.
+                        choice_expression.text = support::canonical_vhdl_spelling(
+                            choice_expression.text);
                         if (choice_expression.text == "others") {
                             ++others_count;
                             choice_expression.marker
@@ -2012,7 +2036,12 @@ Expression VhdlParser::parse_primary()
                 std::string choice;
                 auto choice_marker = support::ExpressionMarker::vhdl_array_choice;
                 if (choices.size() == 1 && choices.front().kind == ExpressionKind::Identifier) {
-                    choice = choices.front().text;
+                    // An extended element name keeps its written form
+                    // (15.4.3: \F\ names no element f).
+                    choice = !choices.front().vhdl_selected_name_spelling
+                        ? choices.front().text
+                        : support::canonical_vhdl_spelling(
+                            *choices.front().vhdl_selected_name_spelling);
                     choice_marker = others_count != 0
                         ? support::ExpressionMarker::vhdl_others_choice
                         : support::ExpressionMarker::none;

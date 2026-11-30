@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "hierarchy_sv_constant_evaluator.hpp"
 #include "fsim/support/stack_growth.hpp"
+#include "fsim/support/trace.hpp"
 #include "fsim/frontend/systemverilog_standard_package.hpp"
 #include "lowerer_internal.hpp"
 #include "fsim/semantic/systemverilog_structure_image.hpp"
@@ -417,19 +418,28 @@ Lowerer::lower_hir_systemverilog_container_expression(
     const auto span = hir_source_span(call.source);
     // `h.p.exists(k)` of a container property held by an object
     // (a container-method marker on the handle) queries a copy of the
-    // property's container (IEEE 1800-2017 7.9, 7.10, 8.4).
+    // property's container (IEEE 1800-2017 7.9, 7.10, 8.4); `h.p.sum()`
+    // (the sv_container_sum family) reduces it, with-clause and all, as a
+    // reduction of an array named directly (7.12.3, F-K-SV78).
     support::BuiltinMethod method = call.builtin_method;
     std::optional<HirStaticContainerValue> class_source;
+    const auto property_reduction
+        = sv_container_method_call(call.marker, call.marker_argument);
     if ((call.marker == support::ExpressionMarker::sv_container_size
             || call.marker == support::ExpressionMarker::sv_container_method
-            || call.marker == support::ExpressionMarker::sv_container_push_back)
+            || call.marker == support::ExpressionMarker::sv_container_push_back
+            || (property_reduction && property_reduction->reduction))
         && !call.operands.empty()) {
-        // The size query is marked by itself; any other method is marked as
-        // a container method that carries its built-in method.
+        // The size query and each reduction are marked by themselves; any
+        // other method is marked as a container method that carries its
+        // built-in method.
         if (call.marker == support::ExpressionMarker::sv_container_size) {
             method = support::BuiltinMethod::size;
+        } else if (property_reduction && property_reduction->reduction) {
+            method = *property_reduction->reduction;
         }
-        if (method != support::BuiltinMethod::size
+        if (!is_container_reduction(method)
+            && method != support::BuiltinMethod::size
             && method != support::BuiltinMethod::num
             && method != support::BuiltinMethod::exists
             && method != support::BuiltinMethod::first
@@ -439,8 +449,10 @@ Lowerer::lower_hir_systemverilog_container_expression(
             return std::nullopt;
         }
         const std::string_view identity { call.marker_argument };
-        const auto held = hir_class_value_container_type(identity)
-            ? lower_hir_class_value_container(call.operands.front(), identity)
+        const auto held = hir_class_value_container_type(
+                identity, expression_id, call.operands.front())
+            ? lower_hir_class_value_container(
+                  call.operands.front(), identity, expression_id)
             : lower_hir_class_handle_container(
                   call.operands.front(), identity);
         if (!held) {
@@ -499,8 +511,11 @@ Lowerer::lower_hir_systemverilog_container_expression(
                 "FSIM-ELAB-SVREDUCE-002",
                 "container reduction methods require a receiver",
                 span);
+            return invalid_result();
         }
-        return invalid_result();
+        // A query without a receiver stays unlowered and is reported,
+        // never a silent 0 (F-K-SV50).
+        return std::nullopt;
     }
     // A queue selected from another value (`q[i].pop_front()`) is popped
     // through a copy that is written back (IEEE 1800-2017 7.10.2).
@@ -531,12 +546,17 @@ Lowerer::lower_hir_systemverilog_container_expression(
                 "container reduction methods require a direct SystemVerilog "
                 "unpacked-container receiver",
                 span);
+            return invalid_result();
         }
-        return invalid_result();
+        // A query of a receiver that lowers to no container has no value
+        // here: it stays unlowered, and is reported, never a silent 0
+        // (`e.num()` of an enumeration whose type was not resolved,
+        // F-K-SV49).
+        return std::nullopt;
     }
     if (size_query) {
         if (call.operands.size() != 1U) {
-            return invalid_result();
+            return std::nullopt;
         }
         const auto destination = allocate_register(
             32U, frontend::ValueDomain::Bit2);
@@ -622,7 +642,7 @@ Lowerer::lower_hir_systemverilog_container_expression(
             return expected_width != 0U
                     && expected_width != register_width(*reduced)
                 ? std::optional { resize_register(*reduced, expected_width,
-                      hir_expression_signed(transform_id)) }
+                      hir_expression_signed(expression_id)) }
                 : reduced;
         }
         if (transformed) {
@@ -636,7 +656,9 @@ Lowerer::lower_hir_systemverilog_container_expression(
             if (!lowered) {
                 // A transformation beyond the bounded graph runs as an
                 // element loop; its result has the with expression's type
-                // (7.12.3).
+                // (7.12.3), whose signedness the reduction's own rule gives
+                // (the iterator an element; the bare with expression, asked
+                // outside the loop, has no iterator bound: F-K-SV78).
                 const auto graph_diagnostics = std::vector<Diagnostic>(
                     diagnostics_.begin()
                         + static_cast<std::ptrdiff_t>(diagnostic_count),
@@ -649,7 +671,7 @@ Lowerer::lower_hir_systemverilog_container_expression(
                             && expected_width != register_width(*reduced)
                         ? std::optional { resize_register(*reduced,
                               expected_width,
-                              hir_expression_signed(transform_id)) }
+                              hir_expression_signed(expression_id)) }
                         : reduced;
                 }
                 diagnostics_.resize(diagnostic_count);
@@ -690,7 +712,7 @@ Lowerer::lower_hir_systemverilog_container_expression(
     }
     if (pop && pop_element) {
         if (call.operands.size() != 1U) {
-            return invalid_result();
+            return std::nullopt;
         }
         const auto destination = allocate_register(
             pop_path->type.element_width,
@@ -702,7 +724,7 @@ Lowerer::lower_hir_systemverilog_container_expression(
             method == support::BuiltinMethod::pop_front });
         if (!lower_hir_sv_value_path_write(
                 *pop_path, std::nullopt, source->value)) {
-            return invalid_result();
+            return std::nullopt;
         }
         return expected_width != 0U
                 && expected_width != pop_path->type.element_width
@@ -751,7 +773,7 @@ Lowerer::lower_hir_systemverilog_container_expression(
             : std::optional { destination };
     }
     if (call.operands.size() != (size_query ? 1U : 2U)) {
-        return invalid_result();
+        return std::nullopt;
     }
     if (!source->type.associative) {
         report(
@@ -766,7 +788,7 @@ Lowerer::lower_hir_systemverilog_container_expression(
         ? lower_hir_string_expression(index_id)
         : lower_hir_expression(index_id, source->type.index_width);
     if (!index) {
-        return invalid_result();
+        return std::nullopt;
     }
     const auto destination = allocate_register(
         32U, frontend::ValueDomain::Bit2);
@@ -865,11 +887,13 @@ bool Lowerer::lower_hir_container_locator_assignment(
     if (!expression || expression->systemverilog == nullptr
         || expression->systemverilog->kind
             != semantic::sv::ExpressionKind::call
-        || !is_container_locator(semantic::sv::member_builtin_method(*expression->systemverilog))) {
+        || !is_container_locator(semantic::sv::container_call_builtin_method(
+            *expression->systemverilog))) {
         return false;
     }
     const auto& call = *expression->systemverilog;
-    const bool predicate = is_predicate_locator(semantic::sv::member_builtin_method(call));
+    const auto method = semantic::sv::container_call_builtin_method(call);
+    const bool predicate = is_predicate_locator(method);
     const auto span = hir_source_span(call.source);
     const auto target = declared_target != nullptr
         ? std::optional { *declared_target }
@@ -905,8 +929,20 @@ bool Lowerer::lower_hir_container_locator_assignment(
             span);
         return true;
     }
-    const auto source = lower_hir_static_container_value(
-        call.operands.front());
+    // A container property of an object is read through its handle
+    // (`h.q.find(...)`, 8.4); any other receiver is a container value.
+    const auto source = call.marker
+            == support::ExpressionMarker::sv_container_method
+        ? [&]() -> std::optional<HirStaticContainerValue> {
+              if (!hir_class_value_container_type(call.marker_argument,
+                      value_id, call.operands.front())) {
+                  return std::nullopt;
+              }
+              const auto held = lower_hir_class_value_container(
+                  call.operands.front(), call.marker_argument, value_id);
+              return held ? std::optional { held->container } : std::nullopt;
+          }()
+        : lower_hir_static_container_value(call.operands.front());
     if (!source || source->type.associative) {
         report(
             predicate ? "FSIM-ELAB-SVFIND-001"
@@ -930,10 +966,10 @@ bool Lowerer::lower_hir_container_locator_assignment(
         return true;
     }
     const bool index_result
-        = semantic::sv::member_builtin_method(call) == support::BuiltinMethod::unique_index
-        || semantic::sv::member_builtin_method(call) == support::BuiltinMethod::find_index
-        || semantic::sv::member_builtin_method(call) == support::BuiltinMethod::find_first_index
-        || semantic::sv::member_builtin_method(call) == support::BuiltinMethod::find_last_index;
+        = method == support::BuiltinMethod::unique_index
+        || method == support::BuiltinMethod::find_index
+        || method == support::BuiltinMethod::find_first_index
+        || method == support::BuiltinMethod::find_last_index;
     const bool compatible = target->type->queue
         && !target->type->associative && !target->type->fixed
         && (index_result
@@ -996,7 +1032,7 @@ bool Lowerer::lower_hir_container_locator_assignment(
             const auto destination = target->local
                 ? *target->local
                 : allocate_container_register(*target->type);
-            if (lower_hir_container_locator_loop(semantic::sv::member_builtin_method(call), source->value,
+            if (lower_hir_container_locator_loop(method, source->value,
                     source->type, destination, iterator_name,
                     predicate_id)) {
                 if (!target->local) {
@@ -1044,7 +1080,7 @@ bool Lowerer::lower_hir_container_locator_assignment(
                 ? *target->local
                 : allocate_container_register(*target->type);
             if (lower_hir_container_ordered_locator_loop(
-                    semantic::sv::member_builtin_method(call), source->value,
+                    method, source->value,
                     source->type, destination, iterator_name, key_id)) {
                 if (!target->local) {
                     process_.operations.emplace_back(WriteContainerObject {
@@ -1066,23 +1102,23 @@ bool Lowerer::lower_hir_container_locator_assignment(
         }
     }
     auto operation = ContainerLocatorOperator::minimum;
-    if (semantic::sv::member_builtin_method(call) == support::BuiltinMethod::max) {
+    if (method == support::BuiltinMethod::max) {
         operation = ContainerLocatorOperator::maximum;
-    } else if (semantic::sv::member_builtin_method(call) == support::BuiltinMethod::unique) {
+    } else if (method == support::BuiltinMethod::unique) {
         operation = ContainerLocatorOperator::unique;
-    } else if (semantic::sv::member_builtin_method(call) == support::BuiltinMethod::unique_index) {
+    } else if (method == support::BuiltinMethod::unique_index) {
         operation = ContainerLocatorOperator::unique_index;
-    } else if (semantic::sv::member_builtin_method(call) == support::BuiltinMethod::find) {
+    } else if (method == support::BuiltinMethod::find) {
         operation = ContainerLocatorOperator::find;
-    } else if (semantic::sv::member_builtin_method(call) == support::BuiltinMethod::find_index) {
+    } else if (method == support::BuiltinMethod::find_index) {
         operation = ContainerLocatorOperator::find_index;
-    } else if (semantic::sv::member_builtin_method(call) == support::BuiltinMethod::find_first) {
+    } else if (method == support::BuiltinMethod::find_first) {
         operation = ContainerLocatorOperator::find_first;
-    } else if (semantic::sv::member_builtin_method(call) == support::BuiltinMethod::find_first_index) {
+    } else if (method == support::BuiltinMethod::find_first_index) {
         operation = ContainerLocatorOperator::find_first_index;
-    } else if (semantic::sv::member_builtin_method(call) == support::BuiltinMethod::find_last) {
+    } else if (method == support::BuiltinMethod::find_last) {
         operation = ContainerLocatorOperator::find_last;
-    } else if (semantic::sv::member_builtin_method(call) == support::BuiltinMethod::find_last_index) {
+    } else if (method == support::BuiltinMethod::find_last_index) {
         operation = ContainerLocatorOperator::find_last_index;
     }
     const auto destination = target->local
@@ -2043,15 +2079,18 @@ Lowerer::lower_hir_container_locator_value(
     if (!expression || expression->systemverilog == nullptr
         || expression->systemverilog->kind
             != semantic::sv::ExpressionKind::call
-        || !is_container_locator(semantic::sv::member_builtin_method(
+        || !is_container_locator(semantic::sv::container_call_builtin_method(
             *expression->systemverilog))
         || expression->systemverilog->operands.empty()) {
         return std::nullopt;
     }
     const auto& call = *expression->systemverilog;
-    const auto method = semantic::sv::member_builtin_method(call);
-    const auto source_type = hir_static_container_expression_type(
-        call.operands.front());
+    const auto method = semantic::sv::container_call_builtin_method(call);
+    const auto source_type = call.marker
+            == support::ExpressionMarker::sv_container_method
+        ? hir_class_value_container_type(call.marker_argument,
+              expression_id, call.operands.front())
+        : hir_static_container_expression_type(call.operands.front());
     if (!source_type || source_type->associative) {
         return std::nullopt;
     }
@@ -2637,6 +2676,13 @@ Lowerer::hir_systemverilog_enumeration_method(
         return std::nullopt;
     }
     if (!declaration_id) {
+        if (support::trace_enabled(
+                support::TraceChannel::hir_lower_failures)) {
+            support::trace(support::TraceChannel::hir_lower_failures,
+                "sv enumeration method "
+                    + std::to_string(expression_id.value())
+                    + ": receiver names no declaration");
+        }
         return std::nullopt;
     }
     return hir_systemverilog_enumeration_profile(
@@ -2653,6 +2699,13 @@ Lowerer::hir_systemverilog_enumeration_profile(
     if (!declaration || declaration->systemverilog == nullptr
         || !declaration->systemverilog->type
         || declaration->systemverilog->type->container_form) {
+        if (support::trace_enabled(
+                support::TraceChannel::hir_lower_failures)) {
+            support::trace(support::TraceChannel::hir_lower_failures,
+                "sv enumeration declaration "
+                    + std::to_string(declaration_id.value())
+                    + ": no scalar declared type");
+        }
         return std::nullopt;
     }
     result.receiver_declaration = declaration_id;
@@ -2667,11 +2720,32 @@ Lowerer::hir_systemverilog_enumeration_type_profile(
     semantic::sv::TypeReference type,
     const semantic::ScopeId scope, const bool wide) const
 {
+    // Why a type has no enumeration profile (the hir-lower-failures
+    // channel): the type as written and as resolved.
+    const auto written = type;
+    const auto refuse = [&](const std::string_view reason,
+                            const std::optional<int> form = std::nullopt) {
+        if (support::trace_enabled(
+                support::TraceChannel::hir_lower_failures)) {
+            const auto target = [](const semantic::sv::TypeReference& t) {
+                return "'" + t.target.spelling + "' target "
+                    + (t.target.target.valid()
+                            ? std::to_string(t.target.target.value())
+                            : std::string { "none" });
+            };
+            support::trace(support::TraceChannel::hir_lower_failures,
+                "sv enumeration type " + target(written) + " resolved "
+                    + target(type) + ": " + std::string { reason }
+                    + (form ? " (form " + std::to_string(*form) + ")"
+                            : std::string { }));
+        }
+        return std::optional<HirEnumerationMethod> { };
+    };
     // A type parameter names the type its specialization binds (8.25).
     type = hir_resolver().effective_systemverilog_type(type, scope)
                .value_or(type);
     if (!type.target.target.valid()) {
-        return std::nullopt;
+        return refuse("no target type");
     }
     auto definition = specialized_hir_unit_->find_type(type.target.target);
     std::unordered_set<std::uint32_t> aliases;
@@ -2684,11 +2758,14 @@ Lowerer::hir_systemverilog_enumeration_type_profile(
         definition = specialized_hir_unit_->find_type(
             definition->systemverilog->base.target.target);
     }
-    if (!definition || definition->systemverilog == nullptr
-        || definition->systemverilog->form
+    if (!definition || definition->systemverilog == nullptr) {
+        return refuse("no type record");
+    }
+    if (definition->systemverilog->form
             != semantic::sv::TypeForm::enumeration
         || definition->systemverilog->enumeration_literals.empty()) {
-        return std::nullopt;
+        return refuse("not an enumeration with literals",
+            static_cast<int>(definition->systemverilog->form));
     }
     const auto width = hir_systemverilog_type_width(type);
     if (!width || *width == 0U || (*width > 64U && !wide)) {

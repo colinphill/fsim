@@ -15,7 +15,8 @@ namespace fsim::app::application_detail {
         semantic::DeclarationKind::mode_view,
         input.name,
         input.span,
-        parent);
+        parent,
+        input.vhdl_spelling);
     auto& output = declaration(id);
     vh::ModeViewProfile profile;
     if (!input.vhdl_mode_view_converse_of.empty()) {
@@ -81,7 +82,8 @@ namespace fsim::app::application_detail {
                      : semantic::DeclarationKind::type,
         input.name,
         input.span,
-        parent);
+        parent,
+        input.vhdl_spelling);
     auto& output = declaration(id);
     if (input.vhdl_incomplete_span) {
         output.incomplete_source = source(*input.vhdl_incomplete_span);
@@ -193,7 +195,8 @@ void VhdlHirBuilder::add_type_payload(
             semantic::DeclarationKind::enumeration_literal,
             literal.name,
             literal.span,
-            parent);
+            parent,
+            literal.vhdl_spelling);
         auto& literal_declaration = declaration(literal_id);
         auto literal_subtype = output.base;
         literal_subtype.type_mark.target = output.id;
@@ -396,7 +399,12 @@ void VhdlHirBuilder::add_record_payload(
         }
         output.record_elements.push_back({ member.name,
             subtype(member_type, member.span, scope, parent),
-            source(member.span) });
+            source(member.span),
+            // The element identifier's lexical identity (15.4): an extended
+            // identifier as written, a basic one folded.
+            support::vhdl_symbol(member.vhdl_extended_identifier.empty()
+                    ? std::string_view { member.name }
+                    : std::string_view { member.vhdl_extended_identifier }) });
     }
 }
 
@@ -440,7 +448,8 @@ void VhdlHirBuilder::add_indirect_type_payload(
                 semantic::DeclarationKind::constant,
                 unit.name,
                 unit.span,
-                parent);
+                parent,
+                unit.vhdl_spelling);
             const auto& unit_declaration = declaration(unit_id);
             output.physical_units.push_back({ unit_id,
                 unit.name,
@@ -526,6 +535,15 @@ void VhdlHirBuilder::add_protected_payload(
         parent_origin,
         output.protected_members,
         &VhdlHirBuilder::add_group);
+    // Package declarations and bodies of a protected body (IEEE 1076-2019
+    // 5.6.3), each a declaration of the member region with its own nested
+    // region (4.7, 4.8).
+    add_children(
+        input.vhdl_protected->vhdl_local_packages,
+        member_scope,
+        parent_origin,
+        output.protected_members,
+        &VhdlHirBuilder::add_local_package);
     declaration(owner).children = output.protected_members;
 }
 } // namespace fsim::app::application_detail

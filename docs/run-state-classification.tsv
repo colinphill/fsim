@@ -228,6 +228,7 @@ interp.impl	vhdl_created_drivers	P+ids	driver registrations made after start; re
 interp.impl	dormant_driver_regions	D	dormant placeholder driver regions of foreign architectures, from the artifact at registration; the created drivers that activate them replay with vhdl_created_drivers
 interp.impl	vhdl_resolved_values	P	signal values, driver contributions, forces and history
 interp.impl	vhdl_driver_initial_values	Cfg	configuration from the artifact or command line
+interp.impl	vhdl_driver_initials	Cfg	configuration from the artifact or command line
 interp.impl	pending_vhdl_resolutions	S	commit scratch, empty at a save point
 interp.impl	pending_vhdl_resolution_set	S	empty or false at every save point: the save audit refuses with FSIM-SAVE-0011 when it is not
 interp.impl	running_vhdl_resolvers	S	empty or false at every save point: the save audit refuses with FSIM-SAVE-0011 when it is not
@@ -387,6 +388,7 @@ interp.impl	coverage_sample_hook	Cfg	hook or callback installed by the embedder
 interp.impl	coverage_query_hook	Cfg	hook or callback installed by the embedder
 interp.impl	coverage_option_hook	Cfg	hook or callback installed by the embedder
 interp.impl	vhdl_psl_api_hook	Cfg	hook or callback installed by the embedder
+interp.impl	vhdl_psl_sample_hook	Cfg	hook or callback installed by the embedder
 interp.impl	vhdl_assert_counts	P	plain run state
 interp.impl	vhdl_assert_enabled	P	plain run state
 interp.impl	vhdl_assert_formats	P	plain run state
@@ -739,7 +741,7 @@ kernel.impl	slot_conversions_	D	derived from the artifact or rebuilt after resto
 kernel.impl	coverage_table_	D	derived: views of the run's code coverage counters, refreshed before every native run
 kernel.impl	conversion_members_	D	derived from the artifact or rebuilt after restore
 kernel.impl	conversion_queue_	S	scratch: empty at a save point (a non-empty queue refuses the save)
-kernel.impl	vital_memories_	S	VITAL memories (KOp::vital_memory) have no save form: any declared memory refuses the save with FSIM-SAVE-0011
+kernel.impl	vital_memories_	P	VITAL memories (KOp::vital_memory): each member's declared memories (words, sparse words) in declaration order; a member register holds a memory's position
 kernel.impl	sva_check_refs_	S	scratch: the FSIM_KERNEL_SVA_CHECK reference monitors, filled and emptied within one generated tick
 kernel.impl	conversion_queued_	S	empty or false at every save point: the save audit refuses with FSIM-SAVE-0011 when it is not
 kernel.impl	running_conversions_	S	scratch: empty at a save point (a non-empty queue refuses the save)
@@ -1416,6 +1418,7 @@ sim.impl	uvm_run_test	P+ids	saved by the app.uvm section (#188); handles to clas
 sim.impl	uvm_api_request	W	set by each UVM API call that dispatches a component's library function and cleared when the dispatch process finishes it, inside that call; dead at rest
 sim.impl	uvm_api_primed	D	set by the first UVM API phase call of this life of the run; a restored or reset run primes the dispatch process again on its first call
 sim.impl	uvm_tlm_owners	P+ids	saved by the app.uvm section (#188); handles to class objects keep their slot and generation, phase and objection handles are bound to the restoring run's services
+sim.impl	uvm_tlm_port_shapes	P+ids	saved by the app.uvm section (#188); handles to class objects keep their slot and generation, phase and objection handles are bound to the restoring run's services
 sim.impl	uvm_tlm_implementations	P+ids	saved by the app.uvm section (#188); handles to class objects keep their slot and generation, phase and objection handles are bound to the restoring run's services
 sim.impl	uvm_method_roles	D	built on first use from the artifact's compiled class specializations (the UVM roles of each method, by canonical identity); a restored run builds it again
 sim.impl	uvm_object_type_slot	D	set with uvm_method_roles from the artifact's compiled class specializations (the virtual slot of uvm_object's get_object_type); a restored run sets it again
@@ -1472,7 +1475,6 @@ sim.impl	uvm_command_line	P+ids	saved by the app.uvm section (#188); handles to 
 sim.impl	uvm_test_runner	S	filled only through the embedding API; non-empty refuses the save with FSIM-SAVE-0011 (the app.uvm audit) and the reset with FSIM-SAVE-0018 (#188)
 sim.impl	uvm_reports	P+ids	saved by the app.uvm section (#188); handles to class objects keep their slot and generation, phase and objection handles are bound to the restoring run's services
 sim.impl	uvm_report_setting_tasks	P+ids	UVM report settings with a time; event sim.uvm_report_setting rebinds each handle (S2), live state extends uvm_checkpoint (S6)
-sim.impl	numeric_metavalue_reports	P+ids	application run state (S6)
 sim.impl	uvm_roots_by_scope	P+ids	saved by the app.uvm section (#188); handles to class objects keep their slot and generation, phase and objection handles are bound to the restoring run's services
 sim.impl	class_execution	D	unreviewed: derived (S6 reviews)
 sim.impl	class_hir_execution	D	unreviewed: derived (S6 reviews)
@@ -1542,7 +1544,7 @@ sim.impl	last_full_save	Cfg	the base of a following $incsave: the last full file
 sim.impl	last_full_save_file	Cfg	the base of a following $incsave: the last full file saved or restored
 sim.impl	save_failure	S	exact test in the app.control audit (FSIM-SAVE-0011): a $reset or $restart stops the run and is carried out before the next save point; a failed save ends the run
 sim.impl	vhdl_vhpi_registry	D	artifact products and caches
-sim.impl	vhdl_psl	P+ids	application run state (S6)
+sim.impl	vhdl_psl	P+ids	VHDL PSL attempts, sample histories, coverage counts and controls; section app.vhdl_psl (gate BD2 F-K-V123)
 sim.impl	signal_change_hook	Cfg	observers and hooks installed by the embedder
 sim.impl	signal_observers	Cfg	observers and hooks installed by the embedder
 sim.impl	signal_observer_snapshot	Cfg	observers and hooks installed by the embedder

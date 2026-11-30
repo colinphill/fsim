@@ -491,6 +491,11 @@ struct ProcedureDeclaration {
     std::string visibility_owner;
     std::vector<VhdlAttributeDeclaration> vhdl_attributes;
     std::vector<VhdlGroupDeclaration> vhdl_groups;
+    // VHDL: the written identifier of the declaration when it is not its
+    // decoded name `name` (an extended identifier with its backslashes, a
+    // basic identifier in its written case), else empty; the parser sets it
+    // from the declaration's own name token (IEEE 1076-2019 15.4).
+    std::string vhdl_spelling { };
 };
 
 /// Source-ordered private state and methods retained from one VHDL protected
@@ -521,6 +526,10 @@ struct VhdlProtectedInfo {
     // group declarations of a protected body (IEEE 1076-2008 5.6.3).
     std::vector<VhdlAttributeDeclaration> vhdl_attributes;
     std::vector<VhdlGroupDeclaration> vhdl_groups;
+    // Package declarations and bodies of a protected body (IEEE 1076-2019
+    // 5.6.3 protected_type_body_declarative_item), each with its own nested
+    // declarative region (4.7, 4.8).
+    std::vector<DesignUnit> vhdl_local_packages;
     // Source-ordered packed offsets for private variables after resolution.
     // Each member remains independently stored at runtime; this layout is the
     // stable debugger/provenance view and validates the bounded representation.
@@ -718,6 +727,9 @@ struct GenerateChoice {
 
 struct GenerateAlternative {
     std::string scope;
+    // VHDL: the written alternative label of `scope` when it is not its
+    // decoded name, else empty (15.4).
+    std::string vhdl_scope_spelling { };
     // The ordinal of the implicit block name (IEEE 1800-2023 27.6) this
     // branch takes while the unit is parsed, 0 for a labeled branch or one
     // that nests a direct conditional; the parser replaces it by a `genblkN`
@@ -740,12 +752,18 @@ struct GenerateAlternative {
 struct GenerateRegion {
     GenerateKind kind { GenerateKind::Conditional };
     std::string then_scope;
+    // VHDL: the written label of `then_scope` when it is not its decoded
+    // name, else empty (15.4).
+    std::string vhdl_label_spelling { };
     std::string else_scope;
     // The implicit block name ordinals of the two branches; see
     // GenerateAlternative::implicit_scope_ordinal.
     std::size_t then_implicit_scope_ordinal { };
     std::size_t else_implicit_scope_ordinal { };
     std::string variable;
+    // VHDL: the written identifier of the generate parameter `variable` when
+    // it is not its decoded name, else empty (15.4).
+    std::string vhdl_variable_spelling { };
     Expression initial;
     Expression condition;
     Expression iteration;
@@ -1706,7 +1724,6 @@ struct VhdlPslAnalyzedExpression {
     std::vector<Token> expression_tokens;
     std::vector<VhdlPslTemporalOperator> temporal_operators;
     std::vector<VhdlPslReference> references;
-    std::vector<std::string> sampled_names;
     std::optional<VhdlPslClock> clock;
     VhdlPslUnknownPolicy unknown_policy { VhdlPslUnknownPolicy::False };
     SourceSpan span;
@@ -1717,7 +1734,6 @@ struct VhdlPslFormal {
     Token name_token;
     std::vector<Token> profile_tokens;
     VhdlPslExpressionClass expression_class { VhdlPslExpressionClass::Invalid };
-    std::optional<std::uint64_t> static_default;
     SourceSpan span;
 };
 
@@ -1735,14 +1751,37 @@ struct VhdlPslDeclaration {
     SourceSpan span;
 };
 
+/// One token of a directive's executable property (IEEE 1850-2010 4.2,
+/// 6): a PSL operator or delimiter as written (`text`), or a leaf, one
+/// maximal HDL Boolean of the property (5.1.2), which the unit's sampling
+/// process evaluates as a typed VHDL condition (1076-2019 9.2.9): `leaf` is
+/// its position among the leaves of the directive's sampling group.
+struct VhdlPslStructureToken {
+    std::string text;
+    std::optional<std::uint32_t> leaf;
+};
+
 struct VhdlPslDirective {
     VhdlPslDirectiveKind kind { VhdlPslDirectiveKind::Assert };
     std::string label;
     std::optional<Token> label_token;
     std::vector<Token> property_tokens;
+    /// The String of the directive's report clause (IEEE 1850-2010 7.1.1,
+    /// 5.1.5), a VHDL expression of type STRING; empty without the clause.
+    std::vector<Token> report_tokens;
     std::optional<VhdlPslAnalyzedExpression> analyzed_property;
     bool comment_embedded { };
     SourceSpan span;
+    /// The executable form PSL analysis made (gate BD2 F-K-V123): the
+    /// property, PSL declarations inlined, as operators and leaves; the
+    /// sampling group (one per clock of the unit, 1850 5.3) whose process
+    /// evaluates the leaves; and the position of the report String among
+    /// the group's Strings. No group: the directive does not execute (its
+    /// analysis reported an error, or a verification unit's directive,
+    /// which executes as the copy in its bound unit, 1850 7.2).
+    std::vector<VhdlPslStructureToken> structure;
+    std::optional<std::uint32_t> group;
+    std::optional<std::uint32_t> report;
 };
 
 struct VhdlPslVerificationUnit {
@@ -1894,11 +1933,12 @@ struct DesignUnit {
     // is the entity it implements.
     std::string primary_name;
     bool vhdl_extended_primary_name { };
-    // VHDL: the source spelling of each declared identifier of the unit whose
-    // spelling is not its decoded name (extended identifiers keep their
-    // backslashes, basic identifiers their declared letter case), keyed by
-    // the decoded name (IEEE 1076-2019 15.4, 19.4.3).
-    std::vector<std::pair<std::string, std::string>> vhdl_spellings;
+    // VHDL, verify mode only (FSIM_VERIFY_LOOKUP_INDEXES=1): every identifier
+    // token of the unit as (source offset, written text), in source order.
+    // The HIR builder recomputes a declaration's written identifier from the
+    // tokens of its own span and checks the parser's vhdl_spelling against it
+    // (gate BD2 m44, F-K-V152). Empty in production.
+    std::vector<std::pair<std::size_t, std::string>> vhdl_verify_identifiers;
     // Nonempty only for a checksum-pinned compiler-supplied standard package.
     // Intrinsic exports remain explicit without masquerading as ordinary user
     // declarations whose bodies and nominal types would require general source
@@ -1957,6 +1997,9 @@ struct DesignUnit {
     std::optional<VhdlPslVerificationUnit> vhdl_psl_verification_unit;
     std::vector<VhdlPslDeclaration> vhdl_psl_declarations;
     std::vector<VhdlPslDirective> vhdl_psl_directives;
+    // The check-only PSL sampling statements PSL analysis makes for the
+    // declarations no directive uses (VhdlPslSampleControl::check_only).
+    std::vector<Statement> vhdl_psl_checks;
     // Compilation-unit or unit-local SystemVerilog package imports.
     std::vector<SystemVerilogImport> systemverilog_imports;
     // Package export/re-export declarations and interface modport views.

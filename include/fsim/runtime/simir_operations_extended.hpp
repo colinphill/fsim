@@ -179,6 +179,10 @@ struct Call {
     InstructionIndex target { };
     InstructionIndex return_target { };
     CallStack stack;
+    /// The call is a function's returned value, converted into the result
+    /// the function's own call gave it: a failed conversion inside the
+    /// callee is the outer call's statement's (statement_source, F-K-V178).
+    bool result_conversion { };
 };
 
 /// Return to the most recently pushed Call return_target.
@@ -524,11 +528,13 @@ struct Assert {
         const RegisterId assertion_condition,
         InternedString assertion_message,
         const AssertionSeverity assertion_severity,
-        SourceLocation assertion_source)
+        SourceLocation assertion_source,
+        const RunTimeCheck assertion_check = RunTimeCheck::none)
         : source(std::move(assertion_source))
         , message(std::move(assertion_message))
         , condition(assertion_condition)
         , severity(assertion_severity)
+        , check(assertion_check)
     {
     }
 
@@ -536,24 +542,33 @@ struct Assert {
     InternedString message;
     RegisterId condition { };
     AssertionSeverity severity { AssertionSeverity::error };
+    /// A language check (an access dereference) rather than a user
+    /// assertion: its failure is a FSIM-RUN-CHECK error, not a report.
+    RunTimeCheck check { RunTimeCheck::none };
+    /// The length check converts a function's returned value into the
+    /// result the call's context gave it: the calling statement's check
+    /// (statement_source, F-K-V178).
+    bool result_conversion { };
 };
 
 inline auto archive_fields(const Assert& assertion)
 {
     // Every member is listed: one added and not listed fails the build.
-    [[maybe_unused]] auto& [m0, m1, m2, m3] = assertion;
+    [[maybe_unused]] auto& [m0, m1, m2, m3, m4, m5] = assertion;
     return std::tie(
         assertion.condition, assertion.message,
-        assertion.severity, assertion.source);
+        assertion.severity, assertion.source, assertion.check,
+        assertion.result_conversion);
 }
 
 inline auto archive_fields(Assert& assertion)
 {
     // Every member is listed: one added and not listed fails the build.
-    [[maybe_unused]] auto& [m0, m1, m2, m3] = assertion;
+    [[maybe_unused]] auto& [m0, m1, m2, m3, m4, m5] = assertion;
     return std::tie(
         assertion.condition, assertion.message,
-        assertion.severity, assertion.source);
+        assertion.severity, assertion.source, assertion.check,
+        assertion.result_conversion);
 }
 
 /// Emit already-formatted language output synchronously on the simulation
@@ -1111,6 +1126,39 @@ inline auto archive_fields(VhdlPslApi& operation)
     // Every member is listed: one added and not listed fails the build.
     [[maybe_unused]] auto& [m0, m1, m2] = operation;
     return std::tie(operation.kind, operation.destination, operation.enable);
+}
+
+/// The sampling of the PSL directives of one clock of a VHDL unit (gate BD2
+/// F-K-V123; IEEE 1850-2010 5.3, 6.1.1.1): `leaves` hold the group's leaf
+/// truths (1-bit conditions, IEEE 1076-2019 9.2.9), the first at position
+/// `leaf_base` of sampling group `group` of the running process's unit, and
+/// `reports` the group's report Strings (1850 5.1.5). `asynchronous`: the
+/// condition of an async_abort (1850 6.2.1.5.1) sampled when it changes,
+/// not a tick. The application's PSL engine runs the monitors.
+struct VhdlPslSample {
+    std::uint32_t group { };
+    std::uint32_t leaf_base { };
+    bool asynchronous { };
+    std::vector<RegisterId> leaves;
+    std::vector<StringRegisterId> reports;
+
+    friend bool operator==(const VhdlPslSample&, const VhdlPslSample&) = default;
+};
+
+inline auto archive_fields(const VhdlPslSample& operation)
+{
+    // Every member is listed: one added and not listed fails the build.
+    [[maybe_unused]] auto& [m0, m1, m2, m3, m4] = operation;
+    return std::tie(operation.group, operation.leaf_base,
+        operation.asynchronous, operation.leaves, operation.reports);
+}
+
+inline auto archive_fields(VhdlPslSample& operation)
+{
+    // Every member is listed: one added and not listed fails the build.
+    [[maybe_unused]] auto& [m0, m1, m2, m3, m4] = operation;
+    return std::tie(operation.group, operation.leaf_base,
+        operation.asynchronous, operation.leaves, operation.reports);
 }
 
 /// Scheduler-owned VHDL-2019 report/assert control and query service.
@@ -1759,6 +1807,13 @@ struct Report {
     InternedString message;
     AssertionSeverity severity { AssertionSeverity::note };
     SourceLocation source;
+    /// A failed language check the lowerer reports (a length or slice
+    /// check): a FSIM-RUN-CHECK error, not a report statement.
+    RunTimeCheck check { RunTimeCheck::none };
+    /// The length check converts a function's returned value into the
+    /// result the call's context gave it: the calling statement's check
+    /// (statement_source, F-K-V178).
+    bool result_conversion { };
 };
 
 /// Emit a VHDL assertion/report whose message and severity were evaluated at

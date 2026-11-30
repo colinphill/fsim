@@ -13,7 +13,6 @@ RESCOV-010	coverage	tests/app/workspace_application_test.cpp	fsim.application.wo
 RESCOV-011	coverage	tests/app/code_coverage_control_test.cpp	fsim.application.code-coverage-control
 RESCOV-012	coverage	tests/runtime/coverage_line_state_test.cpp	fsim.runtime.coverage_line_state
 RESCOV-013	coverage	tests/elaboration/coverage_instance_identity_test.cpp	fsim.elaboration.coverage_instance_identity
-RESCOV-014	coverage	tests/elaboration/coverage_branches_test.cpp	fsim.elaboration.coverage_branches
 RESCOV-015	coverage	tests/artifact/coverage_report_model_test.cpp	fsim.artifact.coverage-report-model
 RESCOV-016	coverage	tests/artifact/coverage_database_robustness_test.cpp	fsim.artifact.coverage-database-robustness
 RESCOV-017	coverage	tests/artifact/coverage_identity_test.cpp	fsim.artifact.code-coverage-identity

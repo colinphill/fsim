@@ -1417,7 +1417,8 @@ bool Interpreter::Impl::execute_operation(ProcessState& process,
                 check_integer_range(
                     get_register(process, op.source),
                     op.lower,
-                    op.upper);
+                    op.upper,
+                    op.check);
             } catch (const std::invalid_argument& error) {
                 auto message = std::string { error.what() };
                 if (message
@@ -1920,6 +1921,13 @@ bool Interpreter::Impl::execute_operation(ProcessState& process,
                 const auto message = op.message.empty()
                     ? std::string_view { "assertion failed" }
                     : std::string_view { op.message };
+                if (op.check != RunTimeCheck::none) {
+                    // A failed language check, not an assertion statement:
+                    // no report, no 2019 assertion count (F-K-V174).
+                    throw AssertionError(process.id, process.pc,
+                        std::string { message }, AssertionSeverity::failure,
+                        op.source, false, op.check);
+                }
                 if (process.program().language_standard() == "2019") {
                     execute_vhdl_report(
                         process, process.pc, message, op.severity,
@@ -2255,37 +2263,10 @@ bool Interpreter::Impl::execute_operation(ProcessState& process,
             }
             ++process.pc;
         } else if constexpr (std::is_same_v<OperationType, VhdlPslApi>) {
-            const bool query = op.kind == VhdlPslApiKind::assert_failed
-                || op.kind == VhdlPslApiKind::is_covered
-                || op.kind == VhdlPslApiKind::get_cover_assert
-                || op.kind == VhdlPslApiKind::is_assert_covered;
-            const bool set = op.kind == VhdlPslApiKind::set_cover_assert;
-            const bool clear = op.kind == VhdlPslApiKind::clear_state;
-            if ((!query && !set && !clear)
-                || (query && (!op.destination || op.enable))
-                || (set && (op.destination || !op.enable))
-                || (clear && (op.destination || op.enable))) {
-                fail(process, "VHDL PSL API operation is invalid");
-            }
-            if (!vhdl_psl_api_hook) {
-                fail(process, "VHDL PSL API service is unavailable");
-            }
-            std::optional<bool> enable;
-            if (op.enable) {
-                const auto& value = get_register(process, *op.enable);
-                if (value.width() != 1U || value.is_logic9()
-                    || value.low_word().bval != 0U) {
-                    fail(process,
-                        "VHDL PSL API enable value is not BOOLEAN");
-                }
-                enable = (value.low_word().aval & 1U) != 0U;
-            }
-            const auto result = vhdl_psl_api_hook(op.kind, enable);
-            if (op.destination) {
-                get_register(process, *op.destination)
-                    = PackedLogic4::from_aval_bval(
-                        1U, result ? 1U : 0U, 0U);
-            }
+            execute_vhdl_psl_api(process, op);
+            ++process.pc;
+        } else if constexpr (std::is_same_v<OperationType, VhdlPslSample>) {
+            execute_vhdl_psl_sample(process, op);
             ++process.pc;
         } else if constexpr (std::is_same_v<OperationType, VhdlAssertApi>) {
             execute_vhdl_assert_api(process, op);
@@ -2392,6 +2373,13 @@ bool Interpreter::Impl::execute_operation(ProcessState& process,
             execute_scope_randomize(process, instruction, op);
             ++process.pc;
         } else if constexpr (std::is_same_v<OperationType, Report>) {
+            if (op.check != RunTimeCheck::none) {
+                // A failed language check the lowerer reports, not a report
+                // statement (F-K-V174).
+                throw AssertionError(process.id, process.pc,
+                    std::string { op.message.str() },
+                    AssertionSeverity::failure, op.source, false, op.check);
+            }
             if (process.program().language_standard() == "2019") {
                 execute_vhdl_report(
                     process, process.pc, op.message, op.severity,

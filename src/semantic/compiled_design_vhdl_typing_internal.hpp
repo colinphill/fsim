@@ -63,6 +63,11 @@ enum class TypeClass : std::uint8_t {
     universal_real,
 };
 
+/// The literal of STD.STANDARD's BOOLEAN whose designator symbol is
+/// `literal` (5.2.2.1, 16.3: FALSE at position 0, TRUE at 1); no value for
+/// any other symbol.
+[[nodiscard]] std::optional<bool> standard_boolean_literal(support::SymbolId literal);
+
 /// The structure of the types of a design (compiled_design_vhdl_typing_types.cpp).
 /// Declared types are read from vhdl::TypeDefinition (subtypes and aliases
 /// followed to the base type); the types of the compiler-served STD.STANDARD
@@ -115,6 +120,12 @@ public:
     /// (its symbol): false for any other type, or when it has one (whose
     /// type may still be unknown here).
     [[nodiscard]] bool lacks_record_element(const Type& record, support::SymbolId element) const;
+    /// The position of the element of record type `record` whose
+    /// identifier has lexical identity `element` (RecordElement::symbol,
+    /// 15.4), from an index built once per record type; none for any other
+    /// type or symbol.
+    [[nodiscard]] std::optional<std::uint32_t> record_element_position(
+        const Type& record, support::SymbolId element) const;
     /// The designated base type of an access or file type.
     [[nodiscard]] Type designated(const Type& type) const;
     /// The interface type declaration (6.5.3) an unclassified or private
@@ -197,6 +208,10 @@ public:
 private:
     const CompiledDesign& design_;
     std::string target_;
+    // record_element_position: per record type declaration, the element
+    // position of each element symbol.
+    mutable std::unordered_map<std::uint32_t,
+        std::unordered_map<std::uint32_t, std::uint32_t>> element_positions_;
 };
 
 /// The operations of declared type `type` that the implicitly declared

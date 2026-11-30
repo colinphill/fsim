@@ -2069,6 +2069,29 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                 } else if constexpr (std::is_same_v<T, VitalMemoryDeclare>) {
                     // E2 K1: the memory handle (KOp::vital_memory).
                     define(op.destination, 32U);
+                } else if constexpr (std::is_same_v<T, VhdlAssertApi>) {
+                    // KOp::vhdl_assert: the BOOLEAN of IsVhdlAssertFailed,
+                    // GetVhdlAssertEnable and SetVhdlAssertFormat's Valid,
+                    // the INTEGER count of GetVhdlAssertCount and the
+                    // SEVERITY_LEVEL of GetVhdlReadSeverity, as
+                    // run_vhdl_assert_api writes them (IEEE 1076-2019
+                    // 16.5.6).
+                    if (op.destination) {
+                        define(*op.destination,
+                            op.kind == VhdlAssertApiKind::get_count ? 64U
+                                : op.kind == VhdlAssertApiKind::get_read_severity
+                                ? 2U
+                                : 1U);
+                    }
+                    if (op.valid) {
+                        define(*op.valid, 1U);
+                    }
+                } else if constexpr (std::is_same_v<T, VhdlPslApi>) {
+                    // KOp::vhdl_assert: a std.env PSL query's BOOLEAN
+                    // (IEEE 1076-2019 16.5.8), as run_vhdl_psl_api writes it.
+                    if (op.destination) {
+                        define(*op.destination, 1U);
+                    }
                 } else if constexpr (std::is_same_v<T, SvaOperation>) {
                     // The outcome count or outcome code (run_sva); a local
                     // variable's read has the local's width, which the
@@ -4973,6 +4996,15 @@ Interpreter::Impl::StaticKernel::compile_once(const std::uint32_t member_index)
                 dedicated = KOp::vital_check;
             } else if (operation_holds<VitalMemoryDeclare>(operation)) {
                 dedicated = KOp::vital_memory;
+            } else if (operation_holds<VhdlAssertApi>(operation)
+                || operation_holds<VhdlPslApi>(operation)
+                || operation_holds<VhdlPslSample>(operation)) {
+                // The STD.ENV assertion controls and counts (IEEE 1076-2019
+                // 16.5.6), its PSL API (16.5.8) and the PSL sampling (gate
+                // BD2 F-K-V123): KOp::vhdl_assert, the reference's
+                // run_vhdl_assert_api, run_vhdl_psl_api or
+                // run_vhdl_psl_sample on the operation's registers.
+                dedicated = KOp::vhdl_assert;
             } else {
                 visit_operation([&](const auto& op) {
                     using T = std::decay_t<decltype(op)>;

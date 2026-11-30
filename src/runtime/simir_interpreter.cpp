@@ -182,6 +182,11 @@ void Interpreter::set_vhdl_psl_api_hook(VhdlPslApiHook hook)
     impl_->vhdl_psl_api_hook = std::move(hook);
 }
 
+void Interpreter::set_vhdl_psl_sample_hook(VhdlPslSampleHook hook)
+{
+    impl_->vhdl_psl_sample_hook = std::move(hook);
+}
+
 void Interpreter::set_coverage_control_hook(CoverageControlHook hook)
 {
     impl_->coverage_control_hook = std::move(hook);
@@ -466,10 +471,17 @@ SignalId Interpreter::Impl::push_signal_late(Signal signal)
         vhdl_conversion_drivers.emplace(
             id, std::move(signal.vhdl_conversion_drivers));
     }
+    // The drivers that start at another value than the signal's default,
+    // the drivers of a formal port that shares its actual's storage (IEEE
+    // 1076-2019 14.7.2, 6.5.2).
+    for (auto& own : signal.vhdl_driver_initials) {
+        vhdl_driver_initials.insert_or_assign(
+            vhdl_driver_initial_key(id, own.process), std::move(own.value));
+    }
     if (signal.vhdl_resolver) {
         vhdl_stamp_origins = true;
         // Each driver of a resolved VHDL signal starts at the signal's
-        // initial value (IEEE 1076-2008 14.7.2).
+        // initial value (IEEE 1076-2008 14.7.2), unless it is listed above.
         for (const auto source : signal.vhdl_resolver->sources) {
             vhdl_conversion_dependents[source].push_back(id);
         }
@@ -1674,8 +1686,17 @@ ProcessId Interpreter::Impl::add_process_program_impl(
             outputs.data() + begin, end - begin };
         const auto signal_id = outputs[begin].signal;
         const auto& signal = signals.at(signal_id);
-        if (signal.resolution == ResolutionKind::std_logic
-            && signal.value_kind == ValueKind::logic9 && !regions.empty()
+        // A split inout formal (its resolver's driving_mirror): each scalar
+        // subelement's driving value comes from the drivers of that
+        // subelement only (IEEE 1076-2019 14.7.3.2), whatever the formal's
+        // resolution (publish_vhdl_formal_driving_value).
+        const auto split_resolver = vhdl_resolvers.find(signal_id);
+        const bool split_formal = split_resolver != vhdl_resolvers.end()
+            && split_resolver->second.driving_mirror.has_value();
+        if (((signal.resolution == ResolutionKind::std_logic
+                 && signal.value_kind == ValueKind::logic9)
+                || split_formal)
+            && !regions.empty()
             && std::ranges::none_of(regions, &Process::DriverRegion::whole)
             && std::ranges::none_of(regions,
                 [&](const Process::DriverRegion& region) {
@@ -4098,7 +4119,7 @@ void Interpreter::set_initialized_hook(std::function<void()> hook)
 }
 
 void Interpreter::start()
-{
+try {
     if (impl_->validation_only) {
         throw std::logic_error(
             "cannot start a validation-only SimIR interpreter");
@@ -4528,6 +4549,11 @@ void Interpreter::start()
         return;
     }
     queue_time_zero_processes(prearmed_static_waits);
+} catch (InterpreterError& error) {
+    // The calls active in the failing process go with the error
+    // (statement_source, F-K-V178).
+    impl_->attach_call_sites(error);
+    throw;
 }
 
 void Interpreter::start_holding_time_zero()
@@ -4627,7 +4653,7 @@ bool Interpreter::package_static_initialization_active() const noexcept
 }
 
 RunResult Interpreter::run(std::optional<SimulationTick> until)
-{
+try {
     impl_->simulator_status.reset();
     start();
     auto ordinary = impl_->scheduler.run(until);
@@ -4680,10 +4706,15 @@ RunResult Interpreter::run(std::optional<SimulationTick> until)
         ordinary.status = final_result.status;
     }
     return ordinary;
+} catch (InterpreterError& error) {
+    // The calls active in the failing process go with the error
+    // (statement_source, F-K-V178).
+    impl_->attach_call_sites(error);
+    throw;
 }
 
 RunResult Interpreter::run_host_activation()
-{
+try {
     if (!impl_->finals_ran) {
         return impl_->scheduler.run(impl_->scheduler.now());
     }
@@ -4696,10 +4727,15 @@ RunResult Interpreter::run_host_activation()
         impl_->scheduler.request_stop();
     }
     return result;
+} catch (InterpreterError& error) {
+    // The calls active in the failing process go with the error
+    // (statement_source, F-K-V178).
+    impl_->attach_call_sites(error);
+    throw;
 }
 
 RunResult Interpreter::finish()
-{
+try {
     start();
     RunResult result {
         RunStatus::stopped,
@@ -4736,6 +4772,11 @@ RunResult Interpreter::finish()
     result.status = RunStatus::stopped;
     impl_->scheduler.request_stop();
     return result;
+} catch (InterpreterError& error) {
+    // The calls active in the failing process go with the error
+    // (statement_source, F-K-V178).
+    impl_->attach_call_sites(error);
+    throw;
 }
 
 void Interpreter::deposit_signal(SignalId signal, PackedLogic4 value,

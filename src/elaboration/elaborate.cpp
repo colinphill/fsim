@@ -480,6 +480,8 @@ ElaborationResult elaborate_impl(
     auto builder = std::make_unique<HierarchyBuilder>(
         *validated, design, result.diagnostics, bindings,
         systemc_instances, systemc_provider, search_libraries, coverage);
+    // The note and warning reports of elaboration-time evaluations.
+    builder->set_messages(&result.messages);
     {
         std::vector<std::string> top_level_names;
         top_level_names.reserve(resolved_roots.size());

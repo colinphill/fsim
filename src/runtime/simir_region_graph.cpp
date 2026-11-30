@@ -809,6 +809,10 @@ bool visit_known_region_accesses(
             // registers and the interpreter's queue table.
             || std::is_same_v<T, StochasticQueueOperation>
             || std::is_same_v<T, VhdlAssertApi>
+            // The PSL engine's state (gate BD2 F-K-V123): leaf and report
+            // registers in, the std.env PSL results out (16.5.8).
+            || std::is_same_v<T, VhdlPslApi>
+            || std::is_same_v<T, VhdlPslSample>
             || std::is_same_v<T, VhdlReflectionApi>
             || std::is_same_v<T, VhdlEnvironmentTime>
             || std::is_same_v<T, VhdlEnvironmentTimeToString>

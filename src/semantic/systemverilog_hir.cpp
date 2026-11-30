@@ -1642,12 +1642,46 @@ std::pair<const TypeReference*, TypeForm> named_packed_shape(
 
 } // namespace
 
+namespace {
+
+// compose_over_named_shape over `shape`, itself composed first when it is
+// packed dimensions over a named type not composed yet (`typedef e_t [1:0]
+// pair_t; pair_t [2:0] x;` with pair_t's definition reached first through
+// x): its elements are the composed shape's (IEEE 1800-2023 7.4.1,
+// F-K-SV80).
+NamedPackedDimensions compose_over_composed_shape(TypeReference& reference,
+    const TypeReference* shape, TypeForm form,
+    const std::function<const TypeDefinition*(TypeId)>& types,
+    const std::size_t depth = 0U)
+{
+    TypeReference composed_shape;
+    if (shape != nullptr && shape->packed_over_named_type) {
+        if (depth >= 64U) {
+            return NamedPackedDimensions::deferred;
+        }
+        composed_shape = *shape;
+        const auto [inner, inner_form]
+            = named_packed_shape(shape->target.target, types);
+        const auto inner_result = compose_over_composed_shape(
+            composed_shape, inner, inner_form, types, depth + 1U);
+        if (inner_result != NamedPackedDimensions::composed) {
+            return inner_result;
+        }
+        shape = &composed_shape;
+        form = composed_shape.value_form.value_or(TypeForm::packed_integral);
+    }
+    return compose_over_named_shape(reference, shape, form);
+}
+
+} // namespace
+
 NamedPackedDimensions compose_named_packed_dimensions(
     TypeReference& reference, const Hir& hir)
 {
+    const auto types = [&](const TypeId id) { return hir.find_type(id); };
     const auto [shape, form] = named_packed_shape(reference.target.target,
-        [&](const TypeId id) { return hir.find_type(id); });
-    return compose_over_named_shape(reference, shape, form);
+        types);
+    return compose_over_composed_shape(reference, shape, form, types);
 }
 
 NamedPackedDimensions compose_packed_dimensions_over(
@@ -1655,11 +1689,11 @@ NamedPackedDimensions compose_packed_dimensions_over(
     const std::function<const TypeDefinition*(TypeId)>& types)
 {
     if (own_packed_shape(bound)) {
-        return compose_over_named_shape(reference, &bound,
-            bound.value_form.value_or(TypeForm::packed_integral));
+        return compose_over_composed_shape(reference, &bound,
+            bound.value_form.value_or(TypeForm::packed_integral), types);
     }
     const auto [shape, form] = named_packed_shape(bound.target.target, types);
-    return compose_over_named_shape(reference, shape, form);
+    return compose_over_composed_shape(reference, shape, form, types);
 }
 
 namespace {

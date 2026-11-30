@@ -544,6 +544,18 @@ struct Expression {
         : support::BuiltinMethod::none;
 }
 
+/// The built-in method of a container method call: a plain call's, or the
+/// one a container-method marker carries when the container is a property
+/// of an object reached through a handle (`h.q.find(...)`, IEEE 1800-2023
+/// 7.12, 8.4).
+[[nodiscard]] constexpr support::BuiltinMethod container_call_builtin_method(
+    const Expression& expression) noexcept
+{
+    return expression.marker == support::ExpressionMarker::sv_container_method
+        ? expression.builtin_method
+        : member_builtin_method(expression);
+}
+
 /// The text of the name a member was selected on: `ev` for `ev.triggered`,
 /// `index` for the indexed path text `index.triggered`.
 [[nodiscard]] inline std::string_view selected_receiver_text(
@@ -801,9 +813,9 @@ struct Statement {
     // The label that names a labelled immediate assertion (IEEE 1800-2023
     // 16.3, 37.49 vpiName).
     std::string immediate_label;
-    // A foreach statement desugared to nested loops: its collection, loop
-    // variables left to right (none for a skipped one) and where its body's
-    // first token is (IEEE 1800-2023 12.7.3, 37.51).
+    // A foreach statement (a loop whose condition is the sv_foreach node):
+    // its collection, loop variables left to right (none for a skipped one)
+    // and where its body's first token is (IEEE 1800-2023 12.7.3, 37.51).
     std::optional<ExpressionId> foreach_collection;
     std::vector<std::optional<ExpressionId>> foreach_variables;
     std::optional<SourceSpanId> foreach_body_source;
@@ -849,10 +861,6 @@ struct Statement {
     support::GeneratedStatementRole generated_role {
         support::GeneratedStatementRole::none
     };
-    // StatementKind::break_loop: a break in a foreach statement over several
-    // dimensions, which is written as nested loops (12.7.3). It ends the
-    // whole foreach statement, not only the innermost loop (12.8).
-    bool foreach_break { };
     std::optional<ExpectPropertyReference> expect_property;
     // Imports are owned by a block statement and apply only within its
     // nested lexical scope.

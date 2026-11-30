@@ -84,7 +84,8 @@ private:
     // `scope` (IEEE 1076-2019 11.8), in force from `span`'s start.
     [[nodiscard]] semantic::DeclarationId add_generate_parameter(
         const std::string_view name, const frontend::SourceSpan& span,
-        const semantic::ScopeId scope, const semantic::OriginId parent);
+        const semantic::ScopeId scope, const semantic::OriginId parent,
+        std::string_view written_spelling);
 
     [[nodiscard]] vh::Name name(
         const std::string_view spelling,
@@ -214,7 +215,11 @@ private:
         const semantic::DeclarationKind common_kind,
         const std::string_view declaration_name,
         const frontend::SourceSpan& frontend_span,
-        const semantic::OriginId parent);
+        const semantic::OriginId parent,
+        std::string_view written_spelling);
+    void verify_written_spelling(std::string_view declaration_name,
+        const frontend::SourceSpan& frontend_span,
+        std::string_view written_spelling) const;
 
     [[nodiscard]] vh::Declaration& declaration(
         const semantic::DeclarationId id);
@@ -295,8 +300,9 @@ private:
         const vh::Direction direction,
         const std::optional<frontend::Expression>& initializer)
     {
-        const auto id = add_declaration_record(
-            scope, form, declaration_kind, input.name, input.span, parent);
+        const auto id = add_declaration_record(scope, form,
+            declaration_kind, input.name, input.span, parent,
+            input.vhdl_spelling);
         auto& output = declaration(id);
         output.subtype = subtype(input.type, input.span, scope, output.origin);
         output.object_class = object_class;
@@ -580,9 +586,12 @@ private:
         frontend::VhdlStandard::Vhdl2008
     };
 
-    // The source spellings of the unit being projected, keyed by decoded
-    // name (IEEE 1076-2019 15.4).
-    std::unordered_map<std::string, std::string> unit_spellings_;
+    // Verify mode only (FSIM_VERIFY_LOOKUP_INDEXES=1): the identifier tokens
+    // of the unit being projected and its span, against which
+    // add_declaration_record checks each declaration's written identifier
+    // (gate BD2 m44, F-K-V152).
+    std::vector<std::pair<std::size_t, std::string>> verify_identifiers_;
+    frontend::SourceSpan verify_unit_span_;
 
     bool profile_compatible_ { true };
 

@@ -397,15 +397,24 @@ enum class KOp : std::uint8_t {
     /// a Report (its message and severity are the operation's). Helper
     /// `fsim_sk_string_report` (StaticKernel::execute_string_report).
     string_report,
+    /// A STD.ENV assertion control or query (IEEE 1076-2019 16.5.6:
+    /// GetVhdlAssertCount, SetVhdlAssertEnable, SetVhdlAssertFormat, ...;
+    /// VhdlAssertApi): SimIR operation x of the member, registers at base y.
+    /// Helper `fsim_sk_vhdl_assert` (StaticKernel::execute_dedicated), which
+    /// runs the reference's run_vhdl_assert_api on the member's registers.
+    /// Also a STD.ENV PSL API call (16.5.8, VhdlPslApi) and the sampling of
+    /// a PSL group (VhdlPslSample, gate BD2 F-K-V123): run_vhdl_psl_api,
+    /// run_vhdl_psl_sample.
+    vhdl_assert,
 };
 
 /// KOp::string_report sub (E2 K2).
 inline constexpr std::uint8_t string_report_computed = 0U;
 inline constexpr std::uint8_t string_report_constant = 1U;
 
-/// Number of kernel instruction kinds (KOp values 0 .. string_report).
+/// Number of kernel instruction kinds (KOp values 0 .. vhdl_assert).
 inline constexpr std::size_t kernel_op_count
-    = static_cast<std::size_t>(KOp::string_report) + 1U;
+    = static_cast<std::size_t>(KOp::vhdl_assert) + 1U;
 
 // E2 K2
 /// KOp::file operations (KInst::sub), in the order of FileOperationTypes.

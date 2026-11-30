@@ -796,9 +796,11 @@ void validate_container_value(const ContainerValue& value) {
   // Only a two-state or scalar element type rules out unknown bits.
   const bool known_elements = value.type.two_state
       || value.type.element_kind == ContainerElementKind::Scalar;
+  // A container of nine-valued elements keeps every element in the Logic9
+  // encoding; no other container holds a Logic9 element.
   for (const auto& element : value.elements) {
     if (element.width() != value.type.element_width
-        || element.is_logic9()
+        || element.is_logic9() != value.type.logic9_elements
         || (known_elements
             && std::ranges::any_of(element.bval_words(),
                 [](const std::uint64_t word) { return word != 0; }))) {

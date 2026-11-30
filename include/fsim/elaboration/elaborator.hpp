@@ -539,6 +539,14 @@ inline constexpr std::string_view vhdl_foreign_architecture_process_suffix {
     const CoverageHirContext* coverage = nullptr,
     std::span<const UserSystemTask> user_system_tasks = { });
 
+// How an elaboration diagnostic reports: an error, or fatal for an
+// assertion of severity failure run at elaboration, which reports as the
+// same assertion does at run time (IEEE 1076-2019 10.3, 14.4.1).
+enum class DiagnosticSeverity : std::uint8_t {
+    error,
+    fatal,
+};
+
 struct Diagnostic {
     std::string code;
     std::string message;
@@ -546,6 +554,7 @@ struct Diagnostic {
     // The unknown system task or function a lowering failure names, for
     // cbUnresolvedSystf (IEEE 1800-2023 38.36.2).
     std::string system_call {};
+    DiagnosticSeverity severity { DiagnosticSeverity::error };
 };
 
 /// The analysis rules of one VHDL architecture (IEEE 1076-2019 9-11),
@@ -2249,8 +2258,9 @@ public:
     [[nodiscard]] const std::vector<HierarchicalSignalRead>&
     hierarchical_reads() const noexcept;
     /// The kernel's container type of each class property that holds a
-    /// fixed-size array of values, by property identity: an object holds
-    /// its elements from construction (IEEE 1800-2023 7.4, 8.7).
+    /// fixed-size array of values, by `<declaring specialization>::<name>`
+    /// (each specialization gives it its own type, IEEE 1800-2023 8.25): an
+    /// object holds its elements from construction (7.4, 8.7).
     [[nodiscard]] const std::unordered_map<std::string,
         runtime::simir::ContainerType>&
     class_container_types() const noexcept;

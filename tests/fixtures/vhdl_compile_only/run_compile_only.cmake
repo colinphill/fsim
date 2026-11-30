@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 #
-# Compile legal signal-formal actuals, then isolate the known runtime-lowering
-# limitation with an explicit elaboration of the fixture's top architecture.
+# Compile legal signal-formal actuals, then elaborate the fixture's top
+# architecture: a slice of a signal is a signal actual of a signal formal
+# (IEEE 1076-2008 4.2.2.3), accepted by analysis and by the lowering.
 
 include("${CMAKE_CURRENT_LIST_DIR}/../../cmake/FsimTestWorkspace.cmake")
 
@@ -57,16 +58,10 @@ execute_process(
   OUTPUT_VARIABLE elaborate_stdout
   ERROR_VARIABLE elaborate_stderr)
 set(elaborate_output "${elaborate_stdout}\n${elaborate_stderr}")
-if(elaborate_result STREQUAL "0")
+if(NOT elaborate_result STREQUAL "0")
   message(FATAL_ERROR
-    "${fixture_name} unexpectedly elaborated; this control must reach the "
-    "known signal-formal lowering boundary:\n${elaborate_output}\n"
-    "workspace: ${workspace}")
-endif()
-if(NOT elaborate_output MATCHES "FSIM-ELAB-VHFUNC-010")
-  message(FATAL_ERROR
-    "${fixture_name} elaboration failed without the expected VHFUNC-010:\n"
-    "${elaborate_output}\nworkspace: ${workspace}")
+    "${fixture_name} elaboration of a legal signal actual failed "
+    "(${elaborate_result}):\n${elaborate_output}\nworkspace: ${workspace}")
 endif()
 if(elaborate_output MATCHES "FSIM-VHDL-ASSOC-003" OR
    elaborate_output MATCHES "FSIM-VHDL-ASSOC-002")

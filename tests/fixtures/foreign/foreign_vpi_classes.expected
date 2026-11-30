@@ -17,10 +17,6 @@
 #c Base parameter-value LP type=vpiParameter value=3 typespec=vpiIntTypespec
 #c Base typedef word_t type=vpiIntTypespec
 #c Base constraints=0
-#c Base typespec Base type=vpiClassTypespec class-type=3 defn=Base extends=- variables=3 methods=3 parameters=2
-#c Base Base parameter-value W type=vpiParameter value=4 typespec=vpiIntTypespec
-#c Base Base parameter-value LP type=vpiParameter value=3 typespec=vpiIntTypespec
-#c Base Base param-assign W lhs-type=vpiParameter rhs=vpiConstant
 #c Base typespec Base#(8) type=vpiClassTypespec class-type=3 defn=Base extends=- variables=3 methods=3 parameters=2
 #c Base Base#(8) parameter-value W type=vpiParameter value=8 typespec=vpiIntTypespec
 #c Base Base#(8) parameter-value LP type=vpiParameter value=7 typespec=vpiIntTypespec
@@ -37,9 +33,9 @@
 #c Derived typespec Derived#(byte) type=vpiClassTypespec class-type=3 defn=Derived extends=Base#(8) variables=1 methods=1 parameters=1
 #c Derived Derived#(byte) parameter-value T type=vpiTypeParameter value=none typespec=vpiByteTypespec
 #c Derived Derived#(byte) param-assign T lhs-type=vpiTypeParameter rhs=vpiByteTypespec
-#c Derived typespec Derived type=vpiClassTypespec class-type=3 defn=Derived extends=Base#(8) variables=1 methods=1 parameters=1
-#c Derived Derived parameter-value T type=vpiTypeParameter value=none typespec=vpiIntTypespec
-#c Derived Derived param-assign T lhs-type=vpiTypeParameter rhs=vpiIntTypespec
+#c Derived typespec Derived#(int) type=vpiClassTypespec class-type=3 defn=Derived extends=Base#(8) variables=1 methods=1 parameters=1
+#c Derived Derived#(int) parameter-value T type=vpiTypeParameter value=none typespec=vpiIntTypespec
+#c Derived Derived#(int) param-assign T lhs-type=vpiTypeParameter rhs=vpiIntTypespec
 #c top declares Local
 #c Local defn type=vpiClassDefn full=top.Local virtual=0 automatic=1 line=1 scope=top value-format=none
 #c Local extends type=- base=- base-type=-
@@ -49,7 +45,7 @@
 #c Local constraints=0
 #c Local typespec Local type=vpiClassTypespec class-type=3 defn=Local extends=- variables=1 methods=1 parameters=0
 #c by name Base Derived Local -
-#c var d type=vpiClassVar typespec=Derived typespec-type=vpiClassTypespec same=1 defn=Derived class-type=3 obj-id=0 obj=null
+#c var d type=vpiClassVar typespec=Derived#(int) typespec-type=vpiClassTypespec same=1 defn=Derived class-type=3 obj-id=0 obj=null
 #c var e type=vpiClassVar typespec=Derived#(byte) typespec-type=vpiClassTypespec same=1 defn=Derived class-type=3 obj-id=0 obj=null
 #c var l type=vpiClassVar typespec=Local typespec-type=vpiClassTypespec same=1 defn=Local class-type=3 obj-id=0 obj=null
 #c var mb type=vpiClassVar typespec=mailbox typespec-type=vpiClassTypespec same=1 defn=- class-type=1 obj-id=0 obj=null

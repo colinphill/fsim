@@ -557,6 +557,11 @@ struct PackedMember {
     // kept for an element whose nested_types is empty.
     std::string vhdl_written_type_mark;
     SourceSpan vhdl_written_type_mark_span;
+    // A VHDL record element written as an extended identifier (IEEE
+    // 1076-2019 15.4.3): the identifier as written, backslashes included,
+    // which `name` (its decoded spelling) cannot tell from a basic one;
+    // empty for a basic identifier and for every other member.
+    std::string vhdl_extended_identifier { };
 
     [[nodiscard]] std::optional<std::uint64_t> width() const noexcept;
 };
@@ -655,6 +660,11 @@ struct VhdlPhysicalUnit {
     // each secondary unit is expressed exactly in primary-unit ticks.
     std::optional<std::int64_t> scale_factor;
     SourceSpan span;
+    // VHDL: the written identifier of the declaration when it is not its
+    // decoded name `name` (an extended identifier with its backslashes, a
+    // basic identifier in its written case), else empty; the parser sets it
+    // from the declaration's own name token (IEEE 1076-2019 15.4).
+    std::string vhdl_spelling { };
 };
 
 /// Source-level metadata for a VHDL physical type declaration.
@@ -1109,6 +1119,11 @@ struct EnumLiteralDeclaration {
     std::string name;
     Expression value;
     SourceSpan span;
+    // VHDL: the written identifier of the declaration when it is not its
+    // decoded name `name` (an extended identifier with its backslashes, a
+    // basic identifier in its written case), else empty; the parser sets it
+    // from the declaration's own name token (IEEE 1076-2019 15.4).
+    std::string vhdl_spelling { };
 };
 
 enum class TypeDeclarationKind {
@@ -1207,6 +1222,11 @@ struct TypeAliasDeclaration {
     // A VHDL full type declaration completing an incomplete one (5.4.2):
     // the incomplete declaration's span (the type is declared from there).
     std::optional<SourceSpan> vhdl_incomplete_span { };
+    // VHDL: the written identifier of the declaration when it is not its
+    // decoded name `name` (an extended identifier with its backslashes, a
+    // basic identifier in its written case), else empty; the parser sets it
+    // from the declaration's own name token (IEEE 1076-2019 15.4).
+    std::string vhdl_spelling { };
 };
 
 // The signature of a subprogram alias, `[t1, t2 return r]` (IEEE
@@ -1232,6 +1252,11 @@ struct VhdlAttributeDeclaration {
     // The signature of each entity designator (IEEE 1076-2019 7.2), parallel
     // to entity_names; none for a designator written without one.
     std::vector<std::optional<VhdlAliasSignature>> entity_signatures { };
+    // VHDL: the written identifier of the declaration when it is not its
+    // decoded name `name` (an extended identifier with its backslashes, a
+    // basic identifier in its written case), else empty; the parser sets it
+    // from the declaration's own name token (IEEE 1076-2019 15.4).
+    std::string vhdl_spelling { };
 };
 
 struct VhdlGroupDeclaration {
@@ -1240,6 +1265,11 @@ struct VhdlGroupDeclaration {
     std::string template_name;
     std::vector<std::string> entries;
     SourceSpan span;
+    // VHDL: the written identifier of the declaration when it is not its
+    // decoded name `name` (an extended identifier with its backslashes, a
+    // basic identifier in its written case), else empty; the parser sets it
+    // from the declaration's own name token (IEEE 1076-2019 15.4).
+    std::string vhdl_spelling { };
 };
 
 struct SignalDeclaration {
@@ -1301,6 +1331,11 @@ struct SignalDeclaration {
     // A net or variable the frontend generated for an assertion construct
     // (IEEE 1800-2023 16): no declaration of the source, so no VPI object.
     bool synthesized { };
+    // VHDL: the written identifier of the declaration when it is not its
+    // decoded name `name` (an extended identifier with its backslashes, a
+    // basic identifier in its written case), else empty; the parser sets it
+    // from the declaration's own name token (IEEE 1076-2019 15.4).
+    std::string vhdl_spelling { };
 };
 
 struct VariableDeclaration {
@@ -1357,6 +1392,11 @@ struct VariableDeclaration {
     // A variable the frontend generated for an assertion construct (IEEE
     // 1800-2023 16): no declaration of the source, so no VPI object.
     bool synthesized { };
+    // VHDL: the written identifier of the declaration when it is not its
+    // decoded name `name` (an extended identifier with its backslashes, a
+    // basic identifier in its written case), else empty; the parser sets it
+    // from the declaration's own name token (IEEE 1076-2019 15.4).
+    std::string vhdl_spelling { };
 };
 
 struct FunctionArgument {
@@ -1394,6 +1434,11 @@ struct FunctionArgument {
         , vhdl_file(argument_vhdl_file)
     {
     }
+    // VHDL: the written identifier of the declaration when it is not its
+    // decoded name `name` (an extended identifier with its backslashes, a
+    // basic identifier in its written case), else empty; the parser sets it
+    // from the declaration's own name token (IEEE 1076-2019 15.4).
+    std::string vhdl_spelling { };
 };
 
 enum class InterfaceObjectClass {
@@ -1412,6 +1457,11 @@ struct ProcedureArgument {
     std::optional<Expression> default_value;
     // A signal formal of mode view (IEEE 1076-2019 6.5.2).
     std::optional<VhdlModeViewIndication> vhdl_mode_view;
+    // VHDL: the written identifier of the declaration when it is not its
+    // decoded name `name` (an extended identifier with its backslashes, a
+    // basic identifier in its written case), else empty; the parser sets it
+    // from the declaration's own name token (IEEE 1076-2019 15.4).
+    std::string vhdl_spelling { };
 };
 
 // A lexical VHDL block-port alias created during generate expansion. The
@@ -1427,6 +1477,11 @@ struct SignalAliasDeclaration {
     std::optional<Expression> actual_expression;
     // Present for a nonobject alias of a subprogram (6.6.3).
     std::optional<VhdlAliasSignature> signature;
+    // VHDL: the written identifier of the declaration when it is not its
+    // decoded name `name` (an extended identifier with its backslashes, a
+    // basic identifier in its written case), else empty; the parser sets it
+    // from the declaration's own name token (IEEE 1076-2019 15.4).
+    std::string vhdl_spelling { };
 };
 
 // An IEEE 1800 alias statement joins already-declared lvalues. Unlike a VHDL
@@ -1510,6 +1565,11 @@ struct GenericSubprogramInstantiation {
     std::vector<ParameterOverride> generic_map;
     bool generic_map_box { };
     SourceSpan span;
+    // VHDL: the written identifier of the declaration when it is not its
+    // decoded name `name` (an extended identifier with its backslashes, a
+    // basic identifier in its written case), else empty; the parser sets it
+    // from the declaration's own name token (IEEE 1076-2019 15.4).
+    std::string vhdl_spelling { };
 };
 
 struct InterfacePackageProfile {
@@ -1529,6 +1589,11 @@ struct PackageInstantiation {
     std::vector<ParameterOverride> generic_map;
     bool generic_map_box { };
     SourceSpan span;
+    // VHDL: the written identifier of the declaration when it is not its
+    // decoded name `name` (an extended identifier with its backslashes, a
+    // basic identifier in its written case), else empty; the parser sets it
+    // from the declaration's own name token (IEEE 1076-2019 15.4).
+    std::string vhdl_spelling { };
 };
 
 enum class PortActualKind {
@@ -1625,6 +1690,11 @@ struct VhdlComponentPort {
     std::optional<VhdlModeViewIndication> vhdl_mode_view;
     // A port of mode linkage; its direction is inout.
     bool vhdl_linkage { };
+    // VHDL: the written identifier of the declaration when it is not its
+    // decoded name `name` (an extended identifier with its backslashes, a
+    // basic identifier in its written case), else empty; the parser sets it
+    // from the declaration's own name token (IEEE 1076-2019 15.4).
+    std::string vhdl_spelling { };
 };
 
 enum class ParameterKind {
@@ -1722,6 +1792,11 @@ struct ParameterDeclaration {
         , direction(parameter_direction)
     {
     }
+    // VHDL: the written identifier of the declaration when it is not its
+    // decoded name `name` (an extended identifier with its backslashes, a
+    // basic identifier in its written case), else empty; the parser sets it
+    // from the declaration's own name token (IEEE 1076-2019 15.4).
+    std::string vhdl_spelling { };
 };
 
 enum class VhdlComponentDeclarationRegion {
@@ -1754,6 +1829,11 @@ struct VhdlComponentDeclaration {
     std::string owner_name;
     std::size_t declaration_order { };
     SourceSpan span;
+    // VHDL: the written identifier of the declaration when it is not its
+    // decoded name `name` (an extended identifier with its backslashes, a
+    // basic identifier in its written case), else empty; the parser sets it
+    // from the declaration's own name token (IEEE 1076-2019 15.4).
+    std::string vhdl_spelling { };
 };
 
 enum class VerilogUnconnectedDrive {
@@ -1892,6 +1972,9 @@ enum class StatementKind {
     // A point of a concurrent assertion's generated monitor
     // (Statement::sva_marker).
     SvaMarker,
+    // The sampling of the PSL directives of one clock of a VHDL unit
+    // (Statement::vhdl_psl_sample), which PSL analysis makes.
+    PslSample,
 };
 
 enum class ForkJoinKind {
@@ -2047,6 +2130,28 @@ struct SvaMarker {
     std::vector<SvaReplayedAction> actions;
 };
 
+/// StatementKind::PslSample (gate BD2 F-K-V123): the statement of a process
+/// PSL analysis synthesizes for the directives of one clock of a VHDL unit
+/// (IEEE 1850-2010 5.3, 6.1.1.1; 1076-2019 9.2.9). It runs the wait
+/// statement it holds (`wait until clock;`, or the condition of an
+/// asynchronous abort, 1850 6.2.1.5.1) forever; each time the wait
+/// returns it evaluates its `leaf_count` leaves (the directives' maximal HDL
+/// Booleans, 5.1.2, as conditions) and the report Strings (5.1.5) after
+/// them, which are its procedure_arguments, and hands the values to the
+/// directives' monitors. `leaf_base` is the position of the first leaf
+/// among the group's leaves (an asynchronous abort samples one leaf).
+/// A `check_only` statement (DesignUnit::vhdl_psl_checks) is never run:
+/// it holds the PSL Booleans of declarations no directive uses, `leaf_count`
+/// conditions then names, so that analysis checks them in their declaring
+/// region (1076-2019 12, 13; 1850 5.1.2).
+struct VhdlPslSampleControl {
+    std::uint32_t group { };
+    std::uint32_t leaf_base { };
+    std::uint32_t leaf_count { };
+    bool asynchronous { };
+    bool check_only { };
+};
+
 struct Statement {
     StatementKind kind { StatementKind::Null };
     SourceSpan span;
@@ -2089,6 +2194,9 @@ struct Statement {
     // A VHDL sequential for-loop retains its implicit constant name and
     // locally-static discrete range until elaboration unrolls the body.
     std::string loop_variable;
+    // VHDL: `loop_variable` is an extended identifier (15.4.3); its written
+    // form is encode_vhdl_identifier(loop_variable, true).
+    bool vhdl_loop_variable_extended { };
     // SystemVerilog procedural for-loop variable declared in its initializer.
     bool loop_variable_declared { };
     // The declared loop variable is made by the compiler, not the user.
@@ -2244,10 +2352,9 @@ struct Statement {
     // The label of a labelled immediate assertion (`a: assert (c);`), which
     // names it (IEEE 1800-2023 16.3, 37.49 vpiName).
     std::string immediate_label;
-    // A foreach statement desugared to nested loops (IEEE 1800-2023 12.7.3)
-    // keeps its collection, its loop variables left to right (an invalid
-    // expression for a skipped one) and the span of its body's first token
-    // on the block that holds the loops (37.51).
+    // A foreach statement (IEEE 1800-2023 12.7.3) keeps its collection, its
+    // loop variables left to right (an invalid expression for a skipped one)
+    // and the span of its body's first token (37.51).
     Expression foreach_collection;
     std::vector<Expression> foreach_variables;
     SourceSpan foreach_body_span;
@@ -2294,15 +2401,13 @@ struct Statement {
     GeneratedTextKind output_generated_text { GeneratedTextKind::none };
     // StatementKind::SvaMarker.
     support::RareOptional<SvaMarker> sva_marker;
+    // StatementKind::PslSample.
+    support::RareOptional<VhdlPslSampleControl> vhdl_psl_sample;
     // A statement generated for an assertion construct (IEEE 1800-2023
     // 37.60, 37.73).
     support::GeneratedStatementRole generated_role {
         support::GeneratedStatementRole::none
     };
-    // StatementKind::Break: a break in a foreach statement over several
-    // dimensions, which is written as nested loops (12.7.3). It ends the
-    // whole foreach statement, not only the innermost loop (12.8).
-    bool foreach_break { };
     // GeneratedStatementRole::expect: the index of the inline property
     // declaration, among the assertion declarations of the scope that holds
     // the statement's procedure or task, that is the expect statement's
@@ -2339,6 +2444,10 @@ struct Statement {
     support::RareVector<VariableDeclaration> declarations;
     support::RareVector<VhdlAttributeDeclaration> vhdl_attributes;
     support::RareVector<VhdlGroupDeclaration> vhdl_groups;
+    // Package declarations and bodies of a VHDL-2019 sequential block
+    // (10.15: its declarative part is that of a process, 11.3), each with
+    // its own nested declarative region (4.7, 4.8).
+    support::RareVector<DesignUnit> vhdl_local_packages;
     // Package imports declared in this statement's block scope. Import
     // visibility is lexical and must survive syntax disposal in compiled HIR.
     support::RareVector<SystemVerilogImport> systemverilog_imports;
@@ -2488,6 +2597,11 @@ struct FunctionDeclaration {
     std::string visibility_owner;
     std::vector<VhdlAttributeDeclaration> vhdl_attributes;
     std::vector<VhdlGroupDeclaration> vhdl_groups;
+    // VHDL: the written identifier of the declaration when it is not its
+    // decoded name `name` (an extended identifier with its backslashes, a
+    // basic identifier in its written case), else empty; the parser sets it
+    // from the declaration's own name token (IEEE 1076-2019 15.4).
+    std::string vhdl_spelling { };
 };
 
 struct TaskArgument {

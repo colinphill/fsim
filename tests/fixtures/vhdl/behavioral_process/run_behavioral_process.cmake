@@ -10,9 +10,11 @@
 # kernel_paths.vhd covers kernel paths once taken wrongly: a delayed write
 # through sliced formal outputs, a 65-bit element store at a variable index,
 # real operands of math_real calls and a postponed process's delayed write.
+# std_env_assert.vhd (VHDL-2019) calls the STD.ENV assertion controls and
+# queries (16.5.6) from a thread (KOp::vhdl_assert).
 #
-# Profile check on waits.vhd, delays.vhd, images.vhd, members.vhd and
-# kernel_paths.vhd (string operations
+# Profile check on waits.vhd, delays.vhd, images.vhd, members.vhd,
+# kernel_paths.vhd and std_env_assert.vhd (string operations
 # through the generic bridge): every process is a compiled
 # kernel member (FSIM_PROFILE_KERNEL's compiled_members=N/N) and none runs on
 # the operation tier (no tier:not_compiled row under FSIM_PROFILE_PHASES).
@@ -116,9 +118,15 @@ function(check_injected_mismatch NAME)
   endif()
 endfunction()
 
+# check_fixture(NAME [STANDARD]): STANDARD is the VHDL edition (2008 when
+# omitted).
 function(check_fixture NAME)
+  set(standard 2008)
+  if(ARGC GREATER 1)
+    set(standard "${ARGV1}")
+  endif()
   file(COPY_FILE "${FSIM_FIXTURE_DIR}/${NAME}.vhd" "${case_dir}/${NAME}.vhd")
-  run_fsim_step(compile compile -q --standard 2008 ${NAME}.vhd)
+  run_fsim_step(compile compile -q --standard ${standard} ${NAME}.vhd)
   run_fsim_step(elaborate elaborate -q work.${NAME} --no-aot)
   run_fsim_step(interpreter simulate --engine interpreter)
   set(ENV{FSIM_PROFILE_PHASES} 1)
@@ -146,7 +154,8 @@ function(check_fixture NAME)
 
   if("${NAME}" STREQUAL "waits" OR "${NAME}" STREQUAL "delays"
       OR "${NAME}" STREQUAL "images" OR "${NAME}" STREQUAL "members"
-      OR "${NAME}" STREQUAL "kernel_paths")
+      OR "${NAME}" STREQUAL "kernel_paths"
+      OR "${NAME}" STREQUAL "std_env_assert")
     check_verified_threads(${NAME})
     check_injected_mismatch(${NAME})
     if("${NAME}" STREQUAL "members")
@@ -178,6 +187,7 @@ check_fixture(delays)
 check_fixture(images)
 check_fixture(members)
 check_fixture(kernel_paths)
+check_fixture(std_env_assert 2019)
 
 # SystemVerilog threads: threads.sv (delays, an event control, nonblocking
 # writes), classes.sv (one thread per class of effect the reference replay

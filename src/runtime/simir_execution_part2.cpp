@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <exception>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -320,6 +321,70 @@ void Interpreter::Impl::report_vhdl(
                 : formatted,
             severity, source, true);
     }
+}
+
+void Interpreter::Impl::run_vhdl_psl_api(
+    VhdlApiStorage& storage, const VhdlPslApi& operation)
+{
+    // PslAssertFailed, PslIsCovered, SetPslCoverAssert, GetPslCoverAssert,
+    // PslIsAssertCovered and ClearPslState (IEEE 1076-2019 16.5.8), the
+    // application's PSL engine.
+    const bool query = operation.kind == VhdlPslApiKind::assert_failed
+        || operation.kind == VhdlPslApiKind::is_covered
+        || operation.kind == VhdlPslApiKind::get_cover_assert
+        || operation.kind == VhdlPslApiKind::is_assert_covered;
+    const bool set = operation.kind == VhdlPslApiKind::set_cover_assert;
+    const bool clear = operation.kind == VhdlPslApiKind::clear_state;
+    if ((!query && !set && !clear)
+        || (query && (!operation.destination || operation.enable))
+        || (set && (operation.destination || !operation.enable))
+        || (clear && (operation.destination || operation.enable))) {
+        storage.fail("VHDL PSL API operation is invalid");
+    }
+    if (!vhdl_psl_api_hook) {
+        storage.fail("VHDL PSL API service is unavailable");
+    }
+    std::optional<bool> enable;
+    if (operation.enable) {
+        const auto value = storage.packed(*operation.enable, 1U);
+        if (value.width() != 1U || value.is_logic9()
+            || value.low_word().bval != 0U) {
+            storage.fail("VHDL PSL API enable value is not BOOLEAN");
+        }
+        enable = (value.low_word().aval & 1U) != 0U;
+    }
+    const auto result = vhdl_psl_api_hook(operation.kind, enable);
+    if (operation.destination) {
+        storage.write_packed(*operation.destination,
+            PackedLogic4::from_aval_bval(1U, result ? 1U : 0U, 0U));
+    }
+}
+
+void Interpreter::Impl::run_vhdl_psl_sample(VhdlApiStorage& storage,
+    const ProcessId process, const VhdlPslSample& operation)
+{
+    // A leaf is a condition (IEEE 1076-2019 9.2.9): TRUE only for a known
+    // 1, as a branch on it decides (UnknownBranchPolicy::when_false).
+    if (!vhdl_psl_sample_hook) {
+        storage.fail("VHDL PSL sampling service is unavailable");
+    }
+    // std::vector<bool> is no contiguous range of bool.
+    const auto count = operation.leaves.size();
+    const auto leaves = std::make_unique<bool[]>(count);
+    for (std::size_t index { }; index < count; ++index) {
+        const auto value = storage.packed(operation.leaves[index], 1U);
+        if (value.width() != 1U) {
+            storage.fail("a VHDL PSL leaf is not a condition");
+        }
+        leaves[index] = value.get(0U) == Logic4::one;
+    }
+    std::vector<std::string> reports;
+    reports.reserve(operation.reports.size());
+    for (const auto report : operation.reports) {
+        reports.push_back(storage.text(report));
+    }
+    vhdl_psl_sample_hook(process, operation,
+        std::span<const bool> { leaves.get(), count }, reports);
 }
 
 void Interpreter::Impl::run_vhdl_assert_api(

@@ -201,15 +201,13 @@ void VhdlParser::add_vhdl_component_declaration(
     VhdlComponentDeclaration declaration,
     const Token& start) {
   vhdl_component_names_.insert(declaration.name);
-  const auto duplicate = std::ranges::find_if(
-      declarations,
-      [&](const auto& existing) {
-        return existing.name == declaration.name
-            && existing.scope_path == declaration.scope_path
-            && same_component_profile(
-                existing, declaration);
+  const auto duplicate = vhdl_named(
+      "vhdl-component-duplicate", declarations, declaration.name,
+      [&](const VhdlComponentDeclaration& existing) {
+        return existing.scope_path == declaration.scope_path
+            && same_component_profile(existing, declaration);
       });
-  if (duplicate != declarations.end()) {
+  if (duplicate != nullptr) {
     error(
         start,
         "FSIM-VHDL-SEM-068",
@@ -224,6 +222,8 @@ void VhdlParser::add_vhdl_component_declaration(
 void VhdlParser::parse_vhdl_component_ports(
     VhdlComponentDeclaration& declaration,
     const Token& start) {
+  const VhdlDeclarationIndexes::Frame component_declarations{
+      declaration_indexes_, declaration};
   expect(
       TokenKind::LeftParen,
       "'(' after component port",
@@ -288,18 +288,13 @@ void VhdlParser::parse_vhdl_component_ports(
     }
     for (const auto& name : names) {
       const auto canonical = vhdl_name(name.text);
-      const auto duplicate =
-          std::ranges::any_of(
-              declaration.ports,
-              [&](const auto& port) {
-                return port.name == canonical;
-              });
-      const auto generic_conflict =
-          std::ranges::any_of(
-              declaration.generics,
-              [&](const auto& generic) {
-                return generic.name == canonical;
-              });
+      // The same identifier (15.4: \s\ and s differ) declared twice.
+      const auto identity = vhdl_identity_key(name);
+      const auto duplicate = vhdl_declares(
+          "vhdl-component-port-duplicate", declaration.ports, identity);
+      const auto generic_conflict = vhdl_declares(
+          "vhdl-component-port-generic-conflict", declaration.generics,
+          identity);
       if (duplicate || generic_conflict) {
         error(
             name,
@@ -311,12 +306,13 @@ void VhdlParser::parse_vhdl_component_ports(
       declaration.ports.push_back(
           VhdlComponentPort{
               canonical,
-              type,
+              vhdl_interface_object_type(type, name),
               direction,
               default_value,
               span_from(name, previous()),
               mode_view});
       declaration.ports.back().vhdl_linkage = linkage;
+      declaration.ports.back().vhdl_spelling = vhdl_written_spelling(name);
     }
     if (!match(TokenKind::Semicolon)
         && !at(TokenKind::RightParen)) {
@@ -346,6 +342,7 @@ VhdlParser::parse_vhdl_component_declaration(
   const auto name =
       expect_identifier("component declaration name");
   result.name = vhdl_name(name.text);
+  result.vhdl_spelling = vhdl_written_spelling(name);
   result.declaration_order = declaration_order;
   (void)match_keyword("is", true);
 
@@ -364,6 +361,8 @@ VhdlParser::parse_vhdl_component_declaration(
       }
       generics_seen = true;
       DesignUnit profile;
+      const VhdlDeclarationIndexes::Frame profile_declarations{
+          declaration_indexes_, profile};
       profile.kind = UnitKind::VhdlEntity;
       profile.language = Language::Vhdl2008;
       parse_vhdl_generics(profile, previous(), true);

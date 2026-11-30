@@ -26,10 +26,6 @@ namespace fsim::frontend {
 
 namespace fsim::frontend::class_resolution_detail {
 
-Type specialize_selected_class_type(Type type,
-    const std::vector<std::pair<std::string, const Expression*>>& values,
-    const std::map<std::string, Type>& types);
-
 // Objects visible in a scope. A copied scope shares its source's layers;
 // its first change adds a layer on top, so copying a scope per class,
 // method, or process no longer copies every enclosing object's type.
@@ -107,6 +103,15 @@ class ScopeObjects {
   std::shared_ptr<const Layer> top_;
 };
 
+// A declarative region's subroutines (a unit, package, generate block or
+// process) and the lexical identity its declarations resolve in.
+struct FunctionRegion {
+  const std::vector<FunctionDeclaration>* functions{};
+  std::string lexical_identity;
+  // The package declaring them; none for a unit's own regions.
+  const DesignUnit* package{};
+};
+
 struct Scope {
   std::string library;
   std::string compilation_unit_identity;
@@ -133,11 +138,17 @@ struct Scope {
   std::vector<const SystemVerilogImport*> imports{};
   // The design unit of a unit-level scope, whose subroutines are visible.
   const DesignUnit* unit{};
+  // The regions whose functions a call names lexically, outermost first
+  // (IEEE 1800-2023 23.9).
+  std::vector<FunctionRegion> function_regions{};
 };
 
 struct PropertyMatch {
   const SystemVerilogClassProperty* property{};
   const SystemVerilogClassDeclaration* owner{};
+  // No class before a base named by a type parameter (`extends T`)
+  // declares the member: only a specialization decides it (8.25).
+  bool dependent{};
 };
 
 struct ClassSelection {
@@ -146,7 +157,20 @@ struct ClassSelection {
   // The selection is written as a specialization (`C#(...)`), also with no
   // actuals (`C#()`, IEEE 1800-2023 8.25.1).
   bool written_specialization{};
+  // A class named through a typedef of a parameterized class's
+  // specialization (`C#(A)::t`, `typedef C#(A) T; T::t`, IEEE 1800-2023
+  // 6.18, 8.25.1): the typedef selection, `C::t` with C's actuals. The
+  // semantic specializer decides the class it denotes (owner Q-m45-25);
+  // a static member selection keeps it as its class owner.
+  std::optional<Type> through_typedef{};
 };
+
+// The class owner a static member selection keeps for `selection`.
+[[nodiscard]] inline const Type& selection_owner_type(
+    const ClassSelection& selection) {
+  return selection.through_typedef ? *selection.through_typedef
+                                   : selection.type;
+}
 
 struct ConstraintMatch {
   const SystemVerilogClassConstraint* constraint{};
@@ -195,13 +219,51 @@ class Resolver final {
       std::set<std::string>& expanded);
   void hydrate_task_bodies();
 
+  // Each declaration visible in `scope` with its declared type; one typed
+  // `type(e)` has the type of `e` where it is declared (IEEE 1800-2023
+  // 6.23), so `var type(this) self; self.k` selects a member.
   template <typename Declaration>
-  static void add_objects(
+  void add_objects(
       Scope& scope, const std::vector<Declaration>& declarations) {
     for (const auto& declaration : declarations) {
+      if (declaration.type.systemverilog_type_of) {
+        if (auto operand = type_operator_type(
+                *declaration.type.systemverilog_type_of, scope)) {
+          scope.objects.assign(declaration.name, std::move(*operand));
+          continue;
+        }
+      }
       scope.objects.assign(declaration.name, declaration.type);
     }
   }
+  // A unit's nets and variables: one typed `type(e)` whose operand is
+  // declared in the other list is typed once both are visible.
+  template <typename Signals, typename Variables>
+  void add_unit_objects(Scope& scope, const std::vector<Signals>& signals,
+      const std::vector<Variables>& variables) {
+    add_objects(scope, signals);
+    add_objects(scope, variables);
+    for (const auto& signal : signals) {
+      if (signal.type.systemverilog_type_of) {
+        if (auto operand = type_operator_type(
+                *signal.type.systemverilog_type_of, scope)) {
+          scope.objects.assign(signal.name, std::move(*operand));
+        }
+      }
+    }
+  }
+  // The type of the operand of a type operator, typed by this resolver
+  // for member selection only; the analysis typer decides and reports the
+  // operator itself (systemverilog_expression_type).
+  // The type of a member access whose member `owner` declares with
+  // `declared` (resolved in `owner`): a type parameter of `owner` is
+  // decided by each specialization (IEEE 1800-2023 8.25), so its name stays
+  // qualified by `owner` (`C::T`, 8.23) and is never looked up where the
+  // member is used.
+  [[nodiscard]] Type class_member_result_type(
+      const Type& declared, const SystemVerilogClassDeclaration& owner) const;
+  [[nodiscard]] std::optional<Type> type_operator_type(
+      const Expression& operand, const Scope& scope);
 
   // `type`, with each std class it names by a bare name that a class of the
   // design hides in `scope` replaced by that class (IEEE 1800-2023 26.7).
@@ -245,16 +307,33 @@ class Resolver final {
       std::string_view from, std::string_view to) const;
   [[nodiscard]] const SystemVerilogClassDeclaration* find_base_class(
       const SystemVerilogClassDeclaration& declaration) const;
-  // The base of `declaration` within an object of type `receiver`.
-  [[nodiscard]] const SystemVerilogClassDeclaration* find_base_class(
-      const SystemVerilogClassDeclaration& declaration,
-      const Type& receiver) const;
   // Reports a local or protected member used where it is not visible
   // (IEEE 1800-2017 8.18); returns whether it is visible.
   bool check_member_visibility(const PropertyMatch& match, const Scope& scope,
       std::string_view member, const SourceSpan& span);
   [[nodiscard]] bool has_specialization_dependent_base(
       std::string_view identity) const;
+  // Whether `declaration`'s base is named by one of its own type
+  // parameters (`class C #(type T) extends T`, IEEE 1800-2023 8.25).
+  [[nodiscard]] static bool type_parameter_base(
+      const SystemVerilogClassDeclaration& declaration);
+  // Whether no class of `identity`'s chain before a base named by a type
+  // parameter declares a property or method `name`, and there is such a
+  // base: the member is the one each specialization's base declares
+  // (8.25, 8.13).
+  [[nodiscard]] bool dependent_member(
+      std::string_view identity, std::string_view name) const;
+  // Marks the call `expression` (operands: receiver, then the arguments as
+  // written) as a call of the method `name` only a specialization decides
+  // (support::ExpressionMarker::sv_dependent_method); resolves the
+  // arguments in `scope`.
+  void mark_dependent_method(
+      Expression& expression, std::string_view name, const Scope& scope);
+  // The statement form: `statement` calls the task or function `name` on
+  // `receiver` (`this` in the class's body) with its written arguments, as
+  // the task form of a known method (sv_task) is written.
+  void mark_dependent_task(Statement& statement, std::string name,
+      Expression receiver, const Scope& scope);
   [[nodiscard]] Type resolve_alias_type(
       Type type, std::string lexical_identity) const;
   // The class typedef a package import makes visible by its simple name
@@ -269,6 +348,12 @@ class Resolver final {
   // The member of a structure or union type, by name.
   [[nodiscard]] const PackedMember* structure_member(
       const Type& type, std::string_view member) const;
+  // The type of member `member` of a value of type `type` that is a
+  // structure or union, its named type resolved in `scope` (IEEE 1800-2023
+  // 7.2, 6.18), its own named structure type followed; none when `type`
+  // is no structure this scope decides or has no such member.
+  [[nodiscard]] std::optional<Type> structure_value_member_type(
+      const Type& type, std::string_view member, const Scope& scope) const;
   // The class type of a structure or union member holding a class handle.
   [[nodiscard]] std::optional<Type> structure_member_class_type(
       const Type& type, std::string_view member, const Scope& scope) const;
@@ -316,14 +401,8 @@ class Resolver final {
   [[nodiscard]] std::optional<ClassSelection> resolve_own_class_selection(
       std::string_view spelling, const Scope& scope,
       const Type* parsed) const;
-  [[nodiscard]] Type specialize_selected_type(
-      Type type, const ClassSelection& selection) const;
   [[nodiscard]] Type canonicalize_selected_type(
       Type type, const Scope& scope) const;
-  // The actual of type parameter `named` of `owner` seen through a handle
-  // of `receiver`: the receiver's own actuals, a derived class's
-  // `extends owner #(...)` actuals, or the parameter default
-  // (IEEE 1800-2017 8.25, 8.13).
   // The type parameter of the enclosing class that `name` denotes where it
   // is used, by the innermost declaration of the name (IEEE 1800-2023 6.18,
   // 8.25, 26.3): procedural typedefs and block imports hide the class's
@@ -332,29 +411,28 @@ class Resolver final {
   // name denotes something else.
   [[nodiscard]] const ParameterDeclaration* class_type_parameter_binding(
       std::string_view name, const Scope& scope) const;
-  [[nodiscard]] std::optional<Type> class_type_parameter_actual(
-      const std::string& named, const SystemVerilogClassDeclaration& owner,
-      const Type& receiver, const Scope& scope) const;
   [[nodiscard]] std::optional<Type> resolve_class_scoped_type(
       const Type& type, const Scope& scope) const;
   // `parsed`: the actuals are as the parser read them, so built-in type
   // keywords still need their predefined types.
   void normalize_selection_actuals(ClassSelection& selection,
       const Scope& scope, bool parsed = false) const;
-  // A class typedef as specialization `selection` sees it (8.25.1).
+  // A package typedef's actuals, the package's parameters they name
+  // qualified by the package (`P` -> `pkg::P`, 26.3).
   void anchor_alias_actuals(
       std::vector<SystemVerilogClassTypeActual>& actuals,
       std::string_view declaring) const;
-  [[nodiscard]] Type specialize_class_alias(const Type& type,
-      const Scope& scope, ClassSelection selection,
-      const Type& alias_type) const;
+  [[nodiscard]] std::vector<SystemVerilogClassTypeActual>
+  typedef_specialization_actuals(
+      std::string_view owner_name, const Scope& scope) const;
   // Resolves class-scoped member types of a packed aggregate
   // (`struct packed { C#(1)::t f; }`) and re-lays it out.
   void resolve_class_scoped_members(Type& type, const Scope& scope) const;
-  [[nodiscard]] SystemVerilogClassMethod specialize_selected_method(
+  // The method with its types canonical in `scope`; a parameterized
+  // class's specialization types it in the semantic specializer.
+  [[nodiscard]] SystemVerilogClassMethod canonical_selected_method(
       SystemVerilogClassMethod method,
-      const ClassSelection& selection,
-      const Scope& scope) const;
+      const SystemVerilogClassDeclaration& owner, const Scope& scope) const;
   [[nodiscard]] static std::string selected_uvm_type_identity(
       const ClassSelection& selection);
   [[nodiscard]] static std::string selected_uvm_intrinsic(
@@ -376,12 +454,39 @@ class Resolver final {
   // imports under that bare name is visible in `scope`.
   [[nodiscard]] support::SystemVerilogStandardClass visible_standard_class(
       const Type& type, const Scope& scope) const;
+  // The function a plain call `name(...)` names lexically from `scope`
+  // (IEEE 1800-2023 23.9, 26.3): declared in an enclosing region (innermost
+  // first), else explicitly imported, else declared by exactly one
+  // wildcard-imported package. None when no lexical declaration is (the
+  // upward hierarchical search of 23.8 is elaboration's) or it is
+  // ambiguous.
+  struct VisibleFunction {
+    const FunctionDeclaration* function{};
+    FunctionRegion region;
+  };
+  [[nodiscard]] std::optional<VisibleFunction> visible_function(
+      std::string_view name, const Scope& scope) const;
+  // The result type of `call` when it is a plain call of a function the
+  // caller names lexically, with the scope its declared types resolve in.
+  struct PlainCallResult {
+    Type type;
+    Scope scope;
+  };
+  [[nodiscard]] std::optional<PlainCallResult> plain_call_result(
+      const Expression& call, const Scope& scope) const;
+  // The structure or union type `type` is, by its members or its name
+  // (6.18); null when it is none.
+  [[nodiscard]] const Type* structure_type(
+      const Type& type, const Scope& scope) const;
   // Whether the design declares or imports a subroutine `name` visible in
   // `scope`.
   [[nodiscard]] bool design_subroutine_visible(
       std::string_view name, const Scope& scope) const;
-  // `receiver` is the handle type the lookup starts from: a base named by a
-  // type parameter is that receiver's actual (IEEE 1800-2017 8.25).
+  // With a receiver (a handle the lookup selects through), a base named by
+  // a type parameter ends the lookup: a member it would declare is
+  // dependent (PropertyMatch::dependent), which each specialization binds
+  // (8.25). Without one (a name in the class's own body), the lookup goes
+  // on into the parameter's default.
   [[nodiscard]] PropertyMatch find_property(
       std::string_view identity, std::string_view name,
       const Type* receiver = nullptr) const;
@@ -395,8 +500,7 @@ class Resolver final {
   [[nodiscard]] std::vector<MethodMatch> find_methods(
       std::string_view identity,
       std::string_view name,
-      SystemVerilogClassMethodKind kind,
-      const Type* receiver = nullptr) const;
+      SystemVerilogClassMethodKind kind) const;
   [[nodiscard]] std::optional<Type> resolve_identifier(
       Expression& expression, const Scope& scope);
   [[nodiscard]] std::optional<MethodMatch> select_method(
@@ -404,8 +508,7 @@ class Resolver final {
       std::string_view name,
       SystemVerilogClassMethodKind kind,
       std::size_t actual_count,
-      const SourceSpan& span,
-      const Type* receiver = nullptr);
+      const SourceSpan& span);
   static void retain_call_profile(
       Expression& expression,
       const SystemVerilogClassMethod& method,
@@ -463,6 +566,13 @@ class Resolver final {
   std::map<std::string, SystemVerilogClassDeclaration*, std::less<>> classes_;
   std::map<std::string, const DesignUnit*, std::less<>> class_units_;
   std::map<std::string, const Type*, std::less<>> class_aliases_;
+  // Each package (`library::name`): its name and its value parameters'
+  // names, which a package typedef's actuals may name (26.3).
+  struct PackageParameters {
+    std::string name;
+    std::set<std::string, std::less<>> values;
+  };
+  std::map<std::string, PackageParameters, std::less<>> package_parameters_;
   // The typedefs of the compilation-unit packages by library and name.
   std::map<std::pair<std::string, std::string>, std::vector<const Type*>>
       compilation_unit_aliases_;
@@ -477,6 +587,14 @@ class Resolver final {
   std::map<std::string, SystemVerilogClassMethod*, std::less<>> methods_;
   std::map<std::string, SystemVerilogClassDeclaration*, std::less<>>
       method_owners_;
+  // SystemVerilog packages by (library, name); null when two are.
+  std::map<std::pair<std::string, std::string>, const DesignUnit*, std::less<>>
+      packages_;
+  // Each region's functions by name, indexed on its first lookup; null
+  // when the region declares two definitions of the name.
+  mutable std::map<const std::vector<FunctionDeclaration>*,
+      std::map<std::string, const FunctionDeclaration*, std::less<>>>
+      function_region_index_;
 };
 
 } // namespace fsim::frontend::class_resolution_detail

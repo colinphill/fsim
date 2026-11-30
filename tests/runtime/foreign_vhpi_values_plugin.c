@@ -143,6 +143,55 @@ static void show_bits(const char* label, const char* path)
     printf("#c %s=%s\n", label, buffer);
 }
 
+// The results of the deposits deposit_palettes makes.
+static int palette_put[2];
+static int palette_put_error[2];
+
+// An array of enumeration values read in its native format, and in scalar
+// formats, which cannot represent the value of several elements: an error,
+// and the result is negative (IEEE 1076-2019 22.4, 23.19). A one-element
+// array's value is its element's.
+static void show_palette(void)
+{
+    static const vhpiFormatT scalar_formats[]
+        = { vhpiIntVal, vhpiSmallEnumVal, vhpiEnumVal, vhpiLogicVal };
+    vhpiHandleT palette = vhpi_handle_by_name("top.pal", NULL);
+    vhpiSmallEnumT elements[8];
+    vhpiValueT value;
+    int result;
+    int index;
+    memset(&value, 0, sizeof value);
+    value.format = vhpiSmallEnumVecVal;
+    value.bufSize = sizeof elements;
+    value.value.smallenumvs = elements;
+    result = vhpi_get_value(palette, &value);
+    printf("#c pal native: result=%d error=%d elems=%d values=", result,
+        vhpi_check_error(NULL) != 0, (int)value.numElems);
+    for (index = 0; index < value.numElems && index < 8; ++index) {
+        printf("%s%d", index == 0 ? "" : ",", (int)elements[index]);
+    }
+    printf("\n");
+    for (index = 0; index < 4; ++index) {
+        memset(&value, 0, sizeof value);
+        value.format = scalar_formats[index];
+        value.value.intg = -7;
+        result = vhpi_get_value(palette, &value);
+        printf("#c pal format %d: negative=%d error=%d\n",
+            (int)scalar_formats[index], result < 0,
+            vhpi_check_error(NULL) != 0);
+    }
+    printf("#c pal put format %d: nonzero=%d error=%d\n",
+        (int)vhpiSmallEnumVal, palette_put[0] != 0, palette_put_error[0]);
+    printf("#c pal1 put format %d: nonzero=%d error=%d\n",
+        (int)vhpiSmallEnumVal, palette_put[1] != 0, palette_put_error[1]);
+    memset(&value, 0, sizeof value);
+    value.format = vhpiSmallEnumVal;
+    result = vhpi_get_value(vhpi_handle_by_name("top.pal1", NULL), &value);
+    printf("#c pal1 format %d: result=%d error=%d value=%d\n",
+        (int)vhpiSmallEnumVal, result, vhpi_check_error(NULL) != 0,
+        (int)value.value.smallenumv);
+}
+
 static void end_of_simulation(const vhpiCbDataT* data)
 {
     vhpiHandleT text = vhpi_handle_by_name("top.txt", NULL);
@@ -172,13 +221,33 @@ static void end_of_simulation(const vhpiCbDataT* data)
     value.format = vhpiIntVal;
     (void)vhpi_get_value(number, &value);
     printf(" b=%d\n", (int)value.value.intg);
+    show_palette();
     fflush(stdout);
+}
+
+// Deposits in a scalar format: the value of a one-element array is its
+// element's; the value of several elements cannot be given (IEEE 1076-2019
+// 22.4, 23.28 NOTE).
+static void deposit_palettes(void)
+{
+    static const char* const paths[2] = { "top.pal", "top.pal1" };
+    int index;
+    for (index = 0; index < 2; ++index) {
+        vhpiValueT value;
+        memset(&value, 0, sizeof value);
+        value.format = vhpiSmallEnumVal;
+        value.value.smallenumv = 1;
+        palette_put[index] = vhpi_put_value(
+            vhpi_handle_by_name(paths[index], NULL), &value, vhpiDeposit);
+        palette_put_error[index] = vhpi_check_error(NULL) != 0;
+    }
 }
 
 static void start_of_simulation(const vhpiCbDataT* data)
 {
     vhpiCbDataT change;
     (void)data;
+    deposit_palettes();
     d3 = vhpi_handle_by_name("top.d3", NULL);
     memset(&change, 0, sizeof change);
     change.reason = vhpiCbValueChange;

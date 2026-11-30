@@ -378,7 +378,30 @@ class PairedStatisticsTests(unittest.TestCase):
                          "supported_regression")
         self.assertEqual(decision["control_candidate_improvement_status"],
                          "supported_case_regression")
+        self.assertEqual(decision["case_regression_guard_status"], "pass")
         self.assertTrue(decision["overall_qualified"])
+
+    def test_case_regression_above_five_percent_fails_qualification(self) -> None:
+        # Owner Q-m45-35: a supported regression whose whole interval is
+        # above 1.05 fails; exactly 1.05 (the test above) still qualifies.
+        for mixed_candidate in (10.6, 13.0):
+            summaries = {}
+            for case, control, candidate in (
+                ("original_throughput", 10.0, 10.0),
+                ("mixed_throughput", 10.0, mixed_candidate),
+            ):
+                rows = [timing_pair(case, f"round-{index}", index, control,
+                                    candidate)
+                        for index in range(1, 8)]
+                summaries[case] = pairing.summarize_case_pairs(rows, 7, 23)
+            decision = pairing.assess_campaign(summaries, 7, True, True)
+            self.assertTrue(decision["absolute_performance_targets_passed"])
+            self.assertTrue(decision["anti_slowdown_guard_passed"])
+            self.assertEqual(decision["case_regression_guard_status"], "fail")
+            self.assertEqual(decision["case_regression_failures"],
+                             ["mixed_throughput"])
+            self.assertFalse(decision["overall_qualified"])
+            self.assertEqual(decision["status"], "case_regression_failed")
 
     def test_overlapping_paired_interval_stays_inconclusive(self) -> None:
         ratios = (0.9, 1.1, 0.95, 1.05, 1.0, 0.8, 1.2)

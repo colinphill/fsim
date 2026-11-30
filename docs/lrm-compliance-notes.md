@@ -2496,3 +2496,1746 @@ It compares TIME'LOW with -1 fs because comparing it with 0 fs is F-K-V74 (the c
   with all nine STD_ULOGIC values. It used to keep the signal's own initial
   value until the first delta and follow the port one delta late (F150).
   xsim agrees.
+
+## Folded expanded names, declared TRUE/FALSE, elaboration-time assertions, T'LEFT of BIT/BOOLEAN subtypes (BD2 wave m41 wN)
+
+- A unit that names a member of a package (or package instance) only by an
+  expanded name (`work.i.k`, IEEE 1076-2019 8.3) depends on that package
+  (13.5) even when analysis folds the name into a literal: elaborating the
+  unit elaborates the package (14.2, 14.4.2.5), so a package instance whose
+  actuals put a constant outside its subtype reports FSIM-ELAB-VHRANGE-003,
+  and a package constant that violates its scalar subtype reports
+  FSIM-ELAB-PKG-006. Both used to elaborate and print the out-of-range value,
+  and a recompiled package instance left the unit with the old folded value
+  (F-K-V68). The unit now becomes obsolete when the package is reanalyzed,
+  as a unit with a use clause of it does (13.5), so it is not elaborated
+  with a stale value. xsim agrees.
+- TRUE and FALSE are enumeration literals, not reserved words (5.2.2.1): an
+  enumeration type that declares a literal TRUE or FALSE overloads
+  BOOLEAN's, and a use of it that typing resolves to the declared literal
+  takes that literal's position. `type my_bool is (true, false)` made a
+  signal initialized to `true` start at position 1 and comparisons with the
+  declared literal fail with FSIM-ELAB-HIR-001 (F-K-V102). xsim agrees.
+- A report statement or failed assertion that runs while elaboration
+  evaluates the initial value of a signal or the default of a port (14.4.2.5,
+  6.5.2, 10.3, 10.4) reports as the same statement does at run time: severity
+  note and warning print the HDL report line and elaboration continues;
+  severity error prints the report line (error[FSIM-HDL-REPORT]) and severity
+  failure the run-time assertion diagnostic (FSIM-RUN-ASSERT-0001, as an
+  elaboration error), and both stop elaboration (lead decision 11-27,
+  F-K-V97). Failure used to report FSIM-ELAB-HIR-001 "not a bounded integral
+  value" for a signal and was dropped for a port; the other severities were
+  dropped. xsim prints a failure as an elaboration warning and continues, and
+  prints nothing for the other severities.
+- A signal, port, or record or array element of a range-constrained subtype
+  of BIT or BOOLEAN (`subtype one is bit range '1' to '1'`) starts at the left
+  bound of its range (6.4.2.3: T'LEFT). It used to start at '0' or FALSE.
+  A VHDL out port of another language's instance shows T'LEFT of its subtype
+  to that language until the VHDL side drives it (an INTEGER range 5 to 9 port
+  reads 5, a BIT range '1' to '1' port 1, an X01 port x). xsim agrees.
+- Two signals whose names differ only as a basic and an extended identifier
+  (`s` and `\S\`, 15.4.3) are distinct; the second one used to be rejected as
+  a duplicate declaration (FSIM-ELAB-HIR-001). xsim agrees.
+- FSIM-ELAB-DRV-001 (an unresolved signal with several sources, 6.4.2.3)
+  now names the signal's declaration as its place (it named none). xsim
+  accepts the design.
+## Floating types with constant bounds, 2008 TO_STRING, integer-array generics in generate conditions (BD2 wave m41 wA)
+
+- A type declaration `type t is range lo to hi;` whose bounds are of a
+  floating type is a floating type whatever the bounds are written as
+  (IEEE 1076-2008 5.2.3.1, 5.2.5.1): constants of type REAL declared in
+  another package, a function call or an attribute. Analysis decides the
+  class from the typed bounds; the parser no longer decides it from the
+  spelling `real`. Such a type used to be an integer type, and its real
+  literals were rejected with FSIM-VHDL-TYPE-001 (F-K-V89). xsim agrees.
+- In VHDL-2008, TO_STRING is implicitly declared for a one-dimensional
+  array type only when its element type is a character type that contains
+  only character literals (2008 5.3.2.4: BIT_VECTOR, STD_ULOGIC_VECTOR, an
+  array of ('a', 'b')), and package STANDARD declares no TO_STRING of
+  STRING, BOOLEAN_VECTOR, INTEGER_VECTOR, REAL_VECTOR or TIME_VECTOR (2008
+  16.3; 1076-2019 16.3 adds them). TO_STRING(x"A" & "01") with only
+  STANDARD visible now has the one interpretation BIT_VECTOR ("101001");
+  it used to be ambiguous with STRING (FSIM-VHDL-TYPE-002, F-K-V106). A
+  2008 call TO_STRING of a STRING or of one of those vector types, or of a
+  declared array of CHARACTER, is now FSIM-VHDL-TYPE-001 (no
+  interpretation); it used to be accepted (a declared array of CHARACTER
+  printed its bits). xsim rejects TO_STRING of STRING (VRFC 10-8875) but
+  accepts the declared array of CHARACTER, printing raw bytes.
+  With STD_LOGIC_1164 also visible, TO_STRING of a string or bit string
+  literal stays ambiguous between BIT_VECTOR and STD_ULOGIC_VECTOR (9.3.2:
+  the literal's type is determined from its context, excluding the
+  literal itself); xsim accepts that call.
+- An element of a generic constant of an integer array type whose actual
+  the instantiating region evaluated at elaboration (`i => (-5, 6, 7)`,
+  14.4.2.1) is globally static in the instance: `if i(2) = 6 generate`
+  selects its branch from the actual's value (6.5.6.2, 11.8). It used to
+  be rejected with FSIM-ELAB-GEN-001 (F-K-V108). xsim agrees.
+- An operator applied to operands of one anonymous type of a 2019 interface
+  object (`L, R : type is range <>`, 6.5.3) is that type's implicitly
+  defined operation (5.8.2-5.8.7): analysis records it (gate BD2 E7.2).
+  The lowering no longer takes the predefined operation of an operator's
+  symbol when typing decided none.
+
+## Analysis imp delivery, default specializations, escaped keywords, struct members of type-parameter properties, copy/do_copy (BD2 wave m41 wS)
+
+- An analysis port's write reaches each `uvm_analysis_imp` it is connected
+  to and runs the method `m_imp.write` resolves to in the imp's IMP class
+  (IEEE 1800.2-2020 12.2.10.2.2): with `class sb2 extends sb` overriding a
+  non-virtual `write`, an imp of type `uvm_analysis_imp#(int, sb)` runs
+  sb.write even on an sb2 object (IEEE 1800-2023 8.20); a virtual write runs
+  the object's override. It used to run the most derived class's write by
+  name (sb2.write). xsim agrees (total=7).
+- A `uvm_analysis_imp_decl(SFX)` imp delivers each write to the
+  implementing component's write<SFX> (1800.2-2020 B.5.1). It used to
+  deliver nothing. xsim agrees.
+- A parameterized class's default specialization exists only where the
+  design names the class without actuals (IEEE 1800-2023 8.25, 8.25.1); its
+  bodies are not lowered and it gets no dispatch arm otherwise. A virtual
+  method of `imp_b#(type T = int, type IMP = int)` whose body calls
+  `m_imp.write_b(t)`, used only as imp_b#(int, sb) and imp_b#(int, sb2),
+  now runs (total=3 and 40); it used to fail elaboration (HIR-001) lowering
+  the unused IMP = int default. xsim agrees.
+- A local named by an escaped keyword (`automatic int \super = 40;`, IEEE
+  1800-2023 5.6.1, 5.6.2) no longer captures the keywords `super` and
+  `this` (8.15, 8.11): `super.get()` and `super.set(5)` reach the base
+  class. They used to fail elaboration (HIR-001). xsim agrees (f=3).
+- A member of a structure-typed class property whose type is a class type
+  parameter (`E#(u_t) e; e.v.a`, or `V = s_t` by default) is selected
+  through the handle (8.25, 7.2): it used to fail elaboration. xsim agrees.
+- `$error`/`$fatal` message arguments that are packed members of an
+  unpacked structure member (`u.i.a`) are formatted (20.10, 21.2.1.3); they
+  used to fail elaboration (patch wS-2). xsim agrees.
+- `copy(rhs)` of a uvm_object runs the field operations and then the
+  object's do_copy override with rhs (1800.2-2020 5.3.8.1, 16.6.4.1); it
+  used to stop the run (RUN-0002) executing the library copier
+  (patch wS-3). xsim agrees.
+- Two tests now follow 8.25: the UVM conformance inventory accepts a
+  retained, non-forward class declaration for a governed class the design
+  never names without actuals (uvm_subscriber), which has no default
+  specialization; the class specialization unit test's fixture names
+  `Derived` bare once (a package variable) so Derived's default
+  specialization exists (patch wS-6).
+- Two more tests follow 8.25 (patch wS-6): the UVM phase/TLM test checks
+  the base of the class `uvm_analysis_imp_decl(_fsim_legacy)` declares on
+  its retained declaration, as the class is never named and so has no
+  default specialization; the class specialization rejection test reports
+  a missing parameter value where the fixture names `Base` bare without a
+  default for W, rather than for an unreferenced default specialization.
+- VPI class typespecs follow 8.25 (patch wS-7; the owner approved the
+  expected-output drop 11-27): a parameterized class used only with
+  actuals (`extends Base#(8)`) has no default specialization, so the
+  vpiClassTypespec iteration from its defn returns only the specializations
+  that exist (IEEE 1800-2023 37.32 detail 10); a specialization whose
+  actuals equal the defaults but is written with them (`Derived#(int) d`,
+  `C#(M)` with M = 4) is named as written, `Derived#(int)` and `C#(4)`
+  (37.32 detail 4: a valid, tool-dependent name).
+- A typed constructor call `C#(.t(23))::new(...)` constructs the
+  specialization it names, whatever the target handle's type (IEEE
+  1800-2023 8.8, 8.25; patch wS-8): the constructor sees t = 23 and the
+  object casts to a C#(23) handle. It used to construct the class's
+  default specialization (t = 12). xsim agrees (s=44, a=18).
+## Library catalog source keys, NUMERIC_STD truncation warnings of "/", rem and mod, VITAL memories in saved runs, STD.ENV assertion controls in the kernel (BD2 wave m41 wW)
+
+- A workspace library's catalog (`library.sqlite3`, schema 7) stores each
+  source key relative to that library's own directory, for user and
+  standard libraries alike; a library directory copied elsewhere keeps its
+  units valid (F143). A catalog of schema 6 or older (absolute source keys)
+  is refused with "compiled by an older fsim ...; recompile this library";
+  it is not migrated (owner decision 11-27). A source on another Windows
+  drive or share keeps its absolute key, as an object path does.
+- NUMERIC_STD and NUMERIC_BIT "/", "rem" and "mod" of a vector and an
+  INTEGER or NATURAL no longer warn "TO_SIGNED: vector truncated" or
+  "TO_UNSIGNED: vector truncated" when the integer needs more elements than
+  the vector: their package bodies convert the integer to MAXIMUM of its
+  NUM_BITS and the vector's length, which never truncates it (IEEE
+  1076-2019 16.8.5.3, bodies A.23-A.38; owner decision 11-27). "+", "-",
+  "*" and TO_SIGNED/TO_UNSIGNED keep their warnings.
+- "/" (L: NATURAL; R: UNSIGNED), "/" (L: INTEGER; R: SIGNED) and "mod" (L:
+  SIGNED; R: INTEGER) warn `NUMERIC_STD."/": Quotient Truncated` or
+  `NUMERIC_STD."mod": Modulus Truncated` (NUMERIC_BIT likewise) when the
+  integer needs more elements than the vector and the known result does not
+  fit the vector's length, as their bodies do (A.24, A.26, A.37):
+  `100 / to_unsigned(1, 4)`, `-100 / to_signed(-1, 4)`,
+  `to_signed(5, 4) mod -100`. They printed the TO_SIGNED/TO_UNSIGNED
+  warning instead. The other forms of
+  "/", "rem" and "mod" never lose an element and never warn. The counts are
+  visible through STD.ENV.GetVhdlAssertCount (16.5.6). Not verified on a
+  commercial simulator: Vivado xsim 2025.2.1 issues none of the package
+  bodies' warnings (the results it gives agree where it computes them).
+- A run with VITAL memories (VitalDeclareMemory, IEEE 1076.4-2000) can be
+  saved and restarted on the compiled kernel: the kernel's memories are
+  part of the saved state (F-E2-189). Saving used to fail with
+  FSIM-SAVE-0011 ("the kernel's VITAL memory table is not empty").
+- A process calling the STD.ENV assertion controls and queries
+  (GetVhdlAssertCount, IsVhdlAssertFailed, ClearVhdlAssert,
+  SetVhdlAssertEnable, GetVhdlAssertEnable, SetVhdlAssertFormat,
+  GetVhdlAssertFormat, SetVhdlReadSeverity, GetVhdlReadSeverity; IEEE
+  1076-2019 16.5.6) is compiled kernel code (F-E2-192); it used to run on
+  the kernel's operation tier. No result changes.
+## LINE designated bounds, arrays of STRING constants, function names as prefixes, array-part signal actuals (BD2 wave m41 wL)
+
+- A LINE value (and any access-to-STRING value held as text) designates an
+  object with the index range its allocator gave it (IEEE 1076-2008 9.3.7,
+  9.3.5, 5.3.2.2): `l := new string'(mk(n))` with `mk` returning
+  `string(5 to 7)` makes `l'left` 5, `new string'(s(8 downto 7))` makes it
+  8 descending, `new string(4 downto 1)` 4 descending. The bounds follow the
+  value through assignments, procedure formals (copy-in and copy-out) and
+  function results; `l(i)` and slices index that range. They used to be
+  1 ascending always (F-K-V103). The TEXTIO procedures still leave a LINE
+  they change with the range 1 ascending (16.4 leaves it to the
+  implementation). xsim agrees.
+- An array whose elements are STRING values is a composite of CHARACTER
+  positions (5.3.2.1), never one text, in the analysis's value domains (as a
+  record of STRING elements already was). A process constant of such a type
+  (`constant v : pair_array := ("ab", "cd")`) is accepted and read; it used
+  to be rejected with FSIM-ELAB-HIR-001 (F-K-V92).
+- A string literal's element type is the one typing gave it from its
+  context (9.3.2): `v3(1) := "01"` with `v3(1)` a STRING is two CHARACTER
+  values. It used to be taken as two BIT values from its characters, and the
+  assignment was rejected with FSIM-ELAB-VHARRAY-006 (F-E2-190).
+- The name of a function without actuals is a call (9.3.4): `g'length`,
+  `k'left` are attributes of the value it returns, with that value's index
+  range. They used to be rejected with FSIM-ELAB-VHARRAYATTR-001 (F-K-V104).
+- A slice with a bound known only at run time of a STRING held as text
+  (`u(1 to i)'length`) has the slice's range (16.2.3); it used to be
+  rejected with FSIM-ELAB-HIR-001 (F-K-V105). A non-null slice of such a
+  STRING whose direction differs from the prefix's (`l(i downto 2)` of an
+  ascending LINE) is an error when the name is evaluated (8.5); it used to
+  read the elements (or fail with a length mismatch). xsim reports the same
+  error before the run (VRFC 10-1378).
+- A slice or an array record element of a signal is a signal actual of a
+  signal formal of a function (4.2.2.3), and an unconstrained signal formal
+  of a function or a procedure takes that part's index range (4.2.2.2):
+  `cnt(s(7 downto 4))`, `cnt(r.v)`. The function call used to be rejected
+  with FSIM-ELAB-VHFUNC-010 and the procedure body's `x(i)` with
+  FSIM-ELAB-HIR-001 (F-K-V110). xsim agrees.
+## FLOAT formats other than binary32 (BD2 wave m41 wX)
+
+- Every float_generic_pkg operation (IEEE 1076-2019 G.5) now works on the
+  formats of its operands, as the package body does, and not only on
+  float32 `float(8 downto -23)`. Operands of other formats (float64,
+  float128, `float(5 downto -10)`, ...) get the body's integer algorithms
+  (Classfp, break_number, normalize, add, multiply, divide, remainder,
+  modulo, sqrt, reciprocal, dividebyp2, mac, scalb, logb, nextafter, the
+  relations, resize, to_float, to_integer, to_real), lowered to ordinary
+  kernel operations of the format's widths. A result has the larger
+  exponent and fraction width of its operands (`maximum (l'high, r'high)`,
+  `-mine (l'low, r'low)`). Operators on float64 operands used to go through
+  the generic packed-vector lowering and gave wrong values with no
+  diagnostic: for a = 1.5, `a + a` gave 7FF0000000000000, `- a` gave
+  C008000000000000, `a * a` gave 0 and `a / a` gave 0000000000000001. Named functions
+  used to fail with FSIM-ELAB-VHFLT-002/003. float32 operands keep the
+  existing lowering, bit for bit (F-E2-181). The expected values in
+  e2_audit_float_17 come from the body; xsim agrees.
+- A FLOAT result whose format differs from its target's length is a length
+  mismatch (10.6.2.1, 14.7.3.4) and is reported as FSIM-ELAB-VHARRAY-006 at
+  elaboration. The value is never resized. It used to be FSIM-ELAB-VHFLT-002
+  "requires float(8 downto -23) context".
+- to_float of a REAL into a narrow format follows test_boundary
+  (:2586-2600): `to_float (70000.0, 5, 10)` is 7C46 (all-ones exponent
+  field), not infinity, as the body computes it.
+- TO_X01, TO_X01Z and TO_UX01 of a null UFIXED/SFIXED (and of a null
+  STD_ULOGIC_VECTOR) return a null array (std_logic_1164 body,
+  fixed_generic_pkg-body :3277-3310). An assignment of one to a null target
+  used to be rejected with FSIM-ELAB-HIR-001 (F-E2-185, patch wX-3).
+
+## Declared operators in elaboration index checks, composite generics in generate conditions (BD2 wave m42 wO)
+
+- Index, slice and range checks done before the run fold an operator only as
+  the predefined operation typing chose for it (IEEE 1076-2019 12.3, 12.5,
+  9.2.5, 9.2.6; `semantic::vhdl::applied_operator`). An explicitly declared
+  "+" or "-" (binary or sign) that hides the implicit operation of its type
+  is a function call. That function may be impure, so the check does not
+  fold it. These checks used to add or negate the operands by the
+  operator's spelling: `s(c + 4)`, with a declared impure "+"(MYINT, MYINT)
+  returning 1, was rejected as FSIM-ELAB-VHARRAYSEL-003 because 5 + 4 = 9
+  is outside 0 to 7. It now selects s(1), as xsim does
+  (e7_user_operator_index_fold: s=11 22 33 44). Every other rule of the
+  elaboration validator reads the parser's stored operator
+  (Expression::operator_symbol) in place of its text. Those rules are the
+  operand classes of predefined operators, relational results, logical
+  array results, division by a static zero, the aggregate operand of a
+  relation, and the iterator comparison of a generate range. Their results
+  do not change.
+- A generic of a composite type keeps its actual's value (6.5.6.2) when the
+  instantiating region evaluated that actual at elaboration (14.4.2.1).
+  This covers BIT_VECTOR, STD_LOGIC_VECTOR, BOOLEAN_VECTOR and records of
+  INTEGER, BIT, BOOLEAN and STD_ULOGIC elements, not only arrays of
+  INTEGER. Such a generic's element is globally static, so it can select an
+  if-generate branch and size an array in the instance. These generics
+  used to fail with FSIM-ELAB-GEN-001 "cannot evaluate compiled VHDL
+  conditional-generate condition" (vhdl_generic_elaborated_composite;
+  xsim agrees).
+## Static elements of arrays of STRING constants, T'LEFT of STD.STANDARD enumeration subtypes, run-time OTHERS STRING aggregates, qualified character-array literals (BD2 wave m42 wL)
+
+- A string literal is a bit string only when the element type of the type
+  typing gave it is, by its stored identity, STD.STANDARD's BIT or
+  IEEE.STD_LOGIC_1164's STD_ULOGIC, or a subtype of either (IEEE 1076-2008
+  9.3.2, 15.7, 15.8, 16.3, 16.7); the element's width or value domain does
+  not decide it. The elements of a STRING literal, of a literal of a user
+  array of CHARACTER and of a literal of an array of another enumeration
+  type are the positions of the literals its characters denote. A
+  statically indexed element of a constant whose elements are such values
+  (`b(1)` of `constant b : pair_array := ("01", "10")`, 9.4.2) is that
+  value in every read; it used to be folded as the two-bit number "10"
+  sign-extended to the element's width (bytes FF FE, F-K-V113), and an
+  element of an array of `type abc is ('a', '0', '1')` read "11" for
+  "10". An element of an array of `type rbit is ('1', '0')` compared
+  unequal to the equal variable or constant (`rp(0) = rs` FALSE, the
+  literal folded as bits while '1' is position 0); it is TRUE now. xsim
+  agrees.
+- A variable without an initial value whose subtype is a subtype of a
+  STD.STANDARD enumeration type with a range constraint (`bit range '1' to
+  '1'`, `boolean range true to true`, `severity_level range error to
+  failure`, 16.3) starts at the left bound of that range (6.4.2.3), in
+  processes, functions and procedures and as a record or array element.
+  It used to start at the type's first value ('0', FALSE, NOTE)
+  (F-K-V116a). xsim agrees.
+- An aggregate whose only choice is OTHERS, the initial value of a STRING
+  variable whose index range is known only at run time (`variable r :
+  string(1 to n) := (others => '1')` with a formal n), has as many
+  elements as that range has values (9.3.3.3); it used to be rejected with
+  FSIM-ELAB-HIR-001 (F-K-V114). xsim agrees.
+- A string literal qualified by a user array of CHARACTER (`chars'("ef")`,
+  9.3.2, 9.3.5) is the value of that type; an unconstrained type mark takes
+  the literal's length. It used to be rejected with FSIM-ELAB-VHQUAL-002
+  (F-K-V106). xsim agrees.
+## RESIZE of metavalues, FLOAT TO_STRING, signal VitalTruthTable, conversions to array subtypes (BD2 wave m42 wX)
+
+- RESIZE of a UFIXED/SFIXED (IEEE 1076-2019 G.4) and TO_UFIXED/TO_SFIXED of
+  an UNSIGNED/SIGNED with bounds (which call it) now compute what the
+  package body computes (fixed_generic_pkg-body :3312-3475, :2678-2736).
+  The elements the result keeps are copied as they are: metavalues, 'L'
+  and 'H' included, and an SFIXED's sign element extends as it is. The
+  saturation tests are the body's `or`/`and` reductions. Rounding is
+  round_fixed/round_up (:160-261): the tests are std_ulogic equalities, so
+  'H' does not round. A rounded value that holds a metavalue is all 'X',
+  and for an SFIXED that counts as an overflow, so fixed_saturate saturates
+  it. fsim used to resize with arithmetic, which put 'X' in every element
+  next to a metavalue and treated 'H' as '1'. Examples:
+  `resize (ufixed'("01X1H0"), 5, -4)` gave XXX1X1.1XXX and now gives
+  0001X1.H000. `resize (sfixed'("1W0101"), 5, -4)` gave XXXXXX.XXXX and now
+  gives 111W01.0100. A 'U'-initialized operand now gives 00UUUU.UU00, not
+  all 'X'. `resize (ufixed'("0011H1"), 3, -1)` gave 0100.0 and now gives
+  0011.H. Fixture: e2_audit_fixed_misc_26 (24 cases; xsim agrees).
+- TO_STRING of a FLOAT (and its aliases) is float_generic_pkg's own
+  (:5584-5602): the sign, ':', the exponent, ':', the fraction. It used to
+  print the bare element string through the implicit TO_STRING of the
+  array type, which the package's declaration hides (12.3).
+  `to_string (to_float (-0.75))` was 10111111010000000000000000000000 and
+  is now 1:01111110:10000000000000000000000. TO_HSTRING and TO_OSTRING are
+  unchanged: they have no separators (:5604-5620). Fixture:
+  e2_audit_float_18 (xsim agrees).
+- The signal VitalTruthTable procedures (IEEE 1076.4-2000 13.4, body
+  :24144-24190) are lowered. Each call computes the function
+  VitalTruthTable (TruthTable, DataIn) once and assigns Result <= TempResult.
+  A std_logic Result takes TempResult(0), the rightmost output column,
+  after the WARNING ErrTabResLrg when the table has more than one output
+  column. A vector Result whose length differs from the table's output
+  width gets the WARNING ErrTabResSml/ErrTabResLrg, then the run-time
+  length error of the signal assignment (14.7.3.1). These calls used to
+  fail with FSIM-ELAB-HIR-001 and no message. A Result actual that is not a
+  whole standard-logic signal is FSIM-ELAB-VITAL-004. Fixture:
+  e2_audit_vital_27 (sequential and concurrent calls; xsim agrees).
+- (patch wX-2) A type conversion to an unconstrained array subtype gets
+  its operand's index range, as a conversion to the unconstrained type
+  does (9.3.6). Examples are UFIXED, a subtype of UNRESOLVED_ufixed, and
+  `subtype plain_word is word`. It used to fail with FSIM-ELAB-VHCONV-002
+  "target type is indefinite". The subtype has no type definition of its
+  own, and the conversion profile looked only for one (F-E2-179).
+  Fixture: e2_audit_fixed_misc_27 (xsim agrees).
+## Casts to module-scope parameterized classes, TLM port sizes (BD2 wave m42 wS)
+
+- `$cast` to a parameterized class declared inside a module now targets
+  that instance's specialization of the class (IEEE 1800-2023 6.22, 8.25,
+  8.16): with `class C #(int t = 12)` declared in a module, an object
+  constructed as `C#(.t(23))` (or a plain `new` of a `C` handle) casts to a
+  `C#(23)` (or `C`) handle and not to another specialization. The cast used
+  to fail (c=0), as its target was the declaration's own specialization
+  rather than the per-instance one the object was constructed from. xsim
+  agrees (s=44, a=18, plain a=17).
+- A TLM port's `size()` returns the number of implementation ports its
+  connections resolve to, valid from end_of_elaboration (IEEE 1800.2-2020
+  5.5.2.12; resolution at 5.5.2.15, after connect 5.5.2.14): a port bound
+  through ports and exports to one imp is 1, a port bound to two distinct
+  imps (one twice, through two paths) is 2, an unconnected port 0, an
+  implementation port 1. It used to return 0 for every port. xsim agrees
+  (p1=1 p2=1 p3=1 e1=1 both=2 lone=0).
+## Formal defaults of collapsed ports, resolved formals in the compiled kernel, binding port maps in VHPI, elaboration-time failures (BD2 wave m42 wN)
+
+- A driver starts at the default of its own signal (IEEE 1076-2019 14.7.2):
+  a process inside an instance drives a formal port that shares its actual's
+  storage (6.5.2) with the formal's default, not the actual's. A
+  user-resolved INTEGER actual (`res integer`) of an out or inout port
+  declared `:= 0` used to start every driver at the actual's default
+  (INTEGER'LEFT, -2147483648), so the resolved value at initialization and
+  the values after it were wrong on every engine; it now starts at
+  res(the drivers' initial values) (14.7.3.2, 14.7.5.2), and with nested
+  ports the innermost port's default applies. A STD_LOGIC actual whose port
+  inside drives 'Z' at the first delta now changes from its initialization
+  value to the resolution of 'Z' with the other drivers at that delta (an
+  inout or out port: 'U' at initialization, 'L' after the first delta,
+  then the driven value); the event used to be missing (F-K-V115b,
+  F-K-V116b). xsim agrees.
+- A resolved formal port of a resolved actual on the compiled kernel
+  (`--engine v4`, FSIM_STATIC_KERNEL) took its source from the actual only
+  after the actual's update: the actual started at INTEGER'LEFT and the
+  value written at 1 ns was lost. The kernel now feeds every resolved
+  source at initialization and resolves an actual before it feeds the
+  formals that read it (F-K-V115a). The interpreter and xsim agree.
+- VHPI: the formal of an association element of a component instance
+  bound by a configuration specification is the entity port the binding
+  indication associates with the component local the element names
+  (7.3.2.1, 6.5.7.1); a positional element names the local at its position
+  in the component declaration. A port map that renamed the locals gave no
+  formal (vhpiFormal null), and one that swapped them gave the entity port
+  of the local's own name (F-K-V110b). The default binding still associates
+  the entity port of the same simple name (7.3.3).
+- An assertion of severity failure that runs while elaboration evaluates an
+  initial value or a port default now reports `fatal[FSIM-RUN-ASSERT-0001]`,
+  as the same assertion does at run time (lead decision 11-27, F-K-V122);
+  it used to report `error[FSIM-RUN-ASSERT-0001]`. Elaboration still stops.
+- A top-level unit, or the architecture of a top-level entity, that a
+  compile removed from its library because a unit it depends on was
+  analyzed again (13.5) is now reported as obsolete, naming the unit and the
+  changed dependency (`FSIM-WS-002 library 'work' entity 'tbu' must be
+  recompiled: dependency 'work.i' has changed or was deleted`), for a use
+  clause and for an expanded name alike. It used to be reported missing
+  (`FSIM-WS-001 top-level 'tbu' was not found` or `FSIM-ELAB-004 entity 'tb'
+  has no architecture`), depending on which unit the dependency was in
+  (F-K-V122, lead decision 11-27). The library catalog records the removed
+  units (catalog schema 8); a library of schema 7 asks to be recompiled.
+## Anonymous interface types, hidden TRUE and FALSE, signature-selected subprogram instances (BD2 wave m42 wA)
+
+- Each object of an interface declaration written with an unspecified type
+  indication (VHDL-2019 `type is range <>`, `is private`, and the other
+  5.8 classes) has an anonymous type of its own (6.5.2), and an identifier
+  list declares one object, so one type, per identifier (6.4.2.1). An
+  expression of such a type returned as, assigned to, or associated with a
+  formal of INTEGER or any other type is now FSIM-VHDL-TYPE-001 (6.5.3,
+  12.5); it used to be accepted untyped and took the actual's value
+  (F-K-V118, owner decision 11-27). `Left + Right` of two formals of one
+  identifier list `Left, Right : type is range <>` is TYPE-001 too (two
+  types); conversions such as `integer(Left) + integer(Right)` (9.3.6) are
+  legal. A port `a, b : type is range <>` associated with an INTEGER and a
+  BOOLEAN actual is now legal (two types), as is a call of a function with
+  formals `Left, Right : type is private` given an INTEGER and a BOOLEAN
+  actual (was FSIM-ELAB-VHUNSPEC-001), and two formals of one list infer
+  two type identities. xsim 2025.2.1 rejects the flows into INTEGER
+  (VRFC 10-1471) but takes an identifier list as one type (it accepts
+  `Left + Right` and rejects the INTEGER/BOOLEAN pair); its xelab stops
+  with SIGSEGV on every subprogram with an unspecified-type parameter, so
+  only analysis results were compared.
+- TRUE and FALSE are identifiers (5.2.2.1, 15.4): a declaration of an inner
+  region that is a homograph of BOOLEAN's literal hides it (12.3), and the
+  name then denotes that declaration (a constant, signal, variable,
+  parameterless function or declared enumeration literal named TRUE).
+  A constant named TRUE used to be FSIM-VHDL-TYPE-001, and a signal named
+  TRUE read as BOOLEAN's TRUE (F-K-V121). The condition a loop statement
+  without an iteration scheme (10.10) and a wait statement without a
+  condition clause (10.2) have writes no identifier, so they stay BOOLEAN's
+  TRUE whatever the region declares. A `wait until true;` written with
+  BOOLEAN's TRUE visible is no longer recognized from its spelling as a
+  wait without condition; it is a wait whose condition names no signal, so
+  it suspends forever as before (10.2). xsim agrees.
+- The signature of a subprogram instantiation (4.4) selects, among the
+  uninstantiated subprograms its name denotes, the one whose parameter and
+  result base types are those its type marks denote (4.5.3). Such an
+  instantiation used to be FSIM-VHDL-NAME-002 ("denotes more than one
+  uninstantiated subprogram") whenever the template name was overloaded;
+  a signature matching none is FSIM-VHDL-NAME-001 (F-E2-194, nvc
+  issue810). The template body in the package body is paired with its
+  declaration by that profile too (4.10: overloaded templates of one
+  designator and generic clause differ only there), so the instance gets
+  the body that conforms. xsim analyzes the same sources (it rejects a signature that
+  matches none, VRFC 10-8605) but does not simulate generic subprograms.
+- VHDL HIR schema 33: a library object (.fsimobj) compiled by an earlier
+  binary is rejected as stale instead of being read into the new layout
+  (Expression::boolean_value, RecordElement::symbol,
+  Name::element_positions, and m41's Expression::folded_from and
+  TypeIdentity::interface_object, which had no schema bump).
+## TLM connection counts, UVM_EXIT in the native run (BD2 wave m43 wS)
+
+- Just before end_of_elaboration each TLM port, export and imp resolves its
+  connections and checks the count of implementations it reaches against
+  the minimum and maximum it was constructed with (IEEE 1800.2-2020
+  5.5.2.1, 5.5.2.15): below the minimum it reports UVM_ERROR
+  `[Connection Error] connection count of N does not meet required minimum
+  of M`, above a bounded maximum `connection count of N exceeds maximum of
+  M`, from the port's component, whose name is the port's full name
+  (5.5.2.2, 5.5.2.3). The objects resolve in the order the library's
+  uvm_component::do_resolve_bindings visits them (children by name, each
+  child's subtree first, a port's component among its parent's children;
+  providers first, by full name). Any error by then stops the run with the
+  UVM_FATAL `[BUILDERR] stopping due to build errors` the library's
+  uvm_root::phase_started reports. Neither was reported before (F-K-SV34);
+  xsim prints the same lines. A port's component takes its instance number
+  when the port is constructed (5.3.4.3), as the library makes it in
+  uvm_port_base::new, so instance numbers of objects made after a port are
+  those xsim reports.
+- A report whose action holds UVM_EXIT (a UVM_FATAL by default, or the
+  quit count reached) now ends the native `run_test` as uvm_root::die does
+  (F.2.2.2, F.7.3.2): no further phase method runs, the run phase ends,
+  the report summary prints and the run finishes with `$finish`. It used to
+  be ignored, and the run went on through every phase. Not done: die's
+  pre_abort calls (F.7.3.2 b, c), and UVM_EXIT outside a native
+  `run_test`; the statements after the report in the method that issued it
+  still run until that method returns or waits, where xsim stops at once.
+
+## Record elements written as basic and extended identifiers (BD2 wave m43 wA)
+
+- An extended identifier is distinct from every basic identifier (IEEE
+  1076-2019 15.4.3), so a record type may declare the elements f, \f\ and
+  \F\ side by side (5.3.3), and a mode view may name each of them (6.5.2).
+  Both used to be a false duplicate declaration (FSIM-VHDL-SEM-035,
+  FSIM-VHDL-SEM-107) for f and \f\, because the parser compared decoded
+  identifiers; f and F stay one identifier (15.4.2, FSIM-VHDL-SEM-035).
+- A suffix of a selected name (8.3), an element-name choice of a record
+  aggregate (9.3.3.2), a step of a record constraint (5.3.3) and a mode
+  view element name select the element whose identifier has their lexical
+  identity: r.\F\ selects \F\ and r.f selects f. r.\F\ used to be
+  FSIM-VHDL-NAME-009 (F-K-V111e); a record whose only element is \f\ used
+  to accept r.f, which now is FSIM-VHDL-NAME-009.
+  The front end stores record-constraint steps, mode view
+  element names, element-name choices and the suffix of a selected element
+  of a call result or dereference in their lexical form (a basic
+  identifier folded, an extended one as written) instead of decoded; VHDL
+  HIR schema 34 rejects older library objects, whose strings meant the
+  decoded identifier. xsim agrees on every source (the fixtures'
+  values: o.g=2, o.\F\=8, v.g=8; the view gives f mode out and \F\ mode in).
+- The formal part `p.\F\` of an individual association (6.5.7.1) names
+  the element by its lexical identity in every port map: analysis stores
+  the element's position (AggregateAssociation::record_element) for the
+  groups of block headers, entity and component instantiations and the
+  binding indications of configuration specifications and component
+  configurations, nested groups by the element's record type. In a
+  subprogram call (`proc(r.\F\ => x)`) the parser keeps the choice in its
+  lexical form, and overload resolution matches it by symbol.
+- The collision suite (tests/fixtures/compliance/
+  vhdl_record_element_collision_*_20261128.vhd, VHPI test
+  vhpi-record-element-collision) gives f and \F\ different types and
+  widths (integer and a 5-element std_logic_vector), one assertion per
+  form; xsim passes every source it accepts. It rejects the partial
+  association of a component port in a binding indication (VRFC 10-1223),
+  so the binding fixture's values come from the LRM.
+
+## Values of null-target assignments and null actuals, run-time-sized UNSIGNED/SIGNED locals (BD2 wave m43 wL)
+
+- The value of an assignment is evaluated even when its target is a null
+  array (IEEE 1076-2008 10.5.2.1, 10.6.2.1), and so is a null actual of a
+  procedure call (9.3.4): every function the value calls runs, with its
+  reports and side effects, through TO_01, RESIZE and the reductions of a
+  null operand too. `n := to_01(f)`, `nv := f(1)`, `s <= f(2)` with null
+  targets and `p(f(3))` with a null result used to skip the calls entirely
+  (F-K-V125). An aggregate's named element expressions are evaluated once
+  per element they associate (9.3.3.3), so none of a null aggregate's is.
+  A value of the wrong length for a null target is evaluated before the
+  length check fails. xsim agrees.
+- The same holds wherever a result is decided by a null length without the
+  value: a parameterless call written as a name (`nv := f`), the null
+  operand of a concatenation (`f & '1'`, 9.2.5), the operands of a relation
+  with a null operand or of arrays of different lengths (9.2.3), the value
+  of TO_STRING or 'IMAGE of a null array (5.7), the prefix of an array
+  attribute (`f(x)'length`, 16.2.3), and the actuals of the standard
+  functions whose null-argument result is a constant: TO_01, TO_X01,
+  TO_X01Z, TO_UX01, RESIZE, the reductions, FIND_LEFTMOST and
+  FIND_RIGHTMOST, STD_MATCH, RESOLVED and TO_INTEGER, and the fixed_pkg
+  operations on a null operand (F-K-V125). Each used to skip the calls;
+  xsim evaluates them.
+- TO_X01, TO_X01Z and TO_UX01 of a null array assigned to a null target
+  return a null array (std_logic_1164-body, fixed_generic_pkg-body
+  :3277-3310); now that the value is evaluated they no longer reach the
+  FSIM-ELAB-VHLOGIC-002 rejection of a null operand.
+- NUMERIC_STD and NUMERIC_BIT TO_INTEGER of a null UNSIGNED or SIGNED of
+  static length warns "NUMERIC_STD.TO_INTEGER: null detected, returning 0"
+  (NUMERIC_BIT. for numeric_bit) and returns 0 (numeric_std-body :3030,
+  :3056; numeric_bit-body :2177, :2195); it used to be rejected with
+  FSIM-ELAB-VHLOGIC-002. xsim returns 0 without the warning.
+- TO_01 of a null UFIXED or SFIXED warns "<instance name>TO_01(ufixed):
+  null detected, returning NULL" (or sfixed) unless the fixed_generic_pkg
+  instance's no_warning is TRUE (IEEE 1076-2019 G.4, fixed_generic_pkg-body
+  :3242-3247, :3258-3263), as xsim does; it used to print nothing.
+  TO_01 of a null UNSIGNED or SIGNED keeps the NUMERIC_STD body's warning
+  "NUMERIC_STD.TO_01: null detected, returning NAU", for a SIGNED operand
+  "... returning NAS" (numeric_std-body :3760, :3773; the SIGNED text used
+  to say NAU); xsim's own numeric_std prints none.
+- A subprogram's UNSIGNED, SIGNED or STD_LOGIC_VECTOR variable whose index
+  range is known only when the subprogram is called (`variable u :
+  unsigned(s'length - 1 downto 0)`, 14.4.2.5) takes, by whole assignment,
+  a slice of a run-time-sized object and a concatenation with one (`u :=
+  u(u'left - 1 downto 0) & '1'`, 8.5, 9.2.5, 10.6.2.1); it used to be
+  rejected with FSIM-ELAB-HIR-001. NUMERIC_STD and NUMERIC_BIT TO_INTEGER
+  of such an UNSIGNED or SIGNED value reads its elements from the left
+  (16.8.5, the package body's loop): a metavalue warns and gives 0, a null
+  value warns "NUMERIC_STD.TO_INTEGER: null detected, returning 0"
+  ("NUMERIC_BIT." for a BIT vector), and a
+  value outside INTEGER is the same failure as for a value of static
+  length. It used to be FSIM-ELAB-VHLOGIC-002 (F-K-V120). xsim agrees.
+## Null slices, string literals of user enumeration arrays, MINIMUM/MAXIMUM of anonymous interface types, TO_SLV of fixed-point values (BD2 wave m43 wE)
+
+- A slice whose discrete range is a null range is a null slice (IEEE
+  1076-2019 8.5): its bounds need not belong to the prefix's index range.
+  A static null slice (`X(5 to 4)` of an `X(0 to 3)`, `X(2 to 1)`,
+  `D(0 downto 1)`) is now a value with no elements wherever it appears.
+  As the actual of an unconstrained formal it has LENGTH 0, a recursive
+  call on `V(V'LEFT + 1 to V'RIGHT)` ends on it, and it adds nothing to a
+  concatenation (9.2.5). It used to be FSIM-ELAB-068 ("a VHDL slice
+  requires constant in-range bounds") when out of range and "unsupported
+  slice expression" when in range. xsim agrees
+  (tests/fixtures/compliance/vhdl_null_slice_values_20261128.vhd).
+  `get_slice(s1, 3, 0)` in nvc issue467 now elaborates and sums to 0.
+- Each call has its own formals (4.2.2.1). A recursive call whose formal
+  takes its index range from its actual (4.2.2.2) now has that actual's
+  length, not the length of the activation that makes the call:
+  `ones(V(V'LEFT + 1 to V'RIGHT))` counts 2 for "0011". It used to keep
+  the caller's width and give a wrong count. xsim agrees (ones and total
+  in the same fixture).
+- An index of a null array (5.3.2.2: it has no elements) lies outside its
+  prefix's index range (8.4). Evaluating it now reports that run-time error
+  and halts (`V(V'LEFT)` for a null actual); it used to be "unsupported
+  index expression" at elaboration. An index that is never evaluated
+  (under `if V'LENGTH = 0 then return ...`) is no error. xsim reports the
+  same error during static elaboration (VRFC 10-9239).
+- A string literal is a value of the one-dimensional array type its
+  context gives, one element per character (9.3.2), so its width is its
+  length times the element width. `constant SA : ABC_VECTOR(1 to 2) :=
+  "10";`, where ABC is an enumeration of three character literals, used to
+  be FSIM-ELAB-VHINIT-002 (the literal was sized one bit per character).
+  Its elements now read '1' and '0' in every read form: index, slice,
+  'POS, comparison, and element of an array of such arrays. xsim agrees
+  (tests/fixtures/compliance/vhdl_enumeration_string_literal_width_20261128.vhd).
+- The implicit MINIMUM (L, R: T) and MAXIMUM (L, R: T) return T (5.2.6),
+  also for the anonymous type of an interface object written with an
+  unspecified type indication (6.5.2). `integer(minimum(V, V - 1))` used
+  to be FSIM-ELAB-VHCONV-003 because the call had no value domain; it now
+  converts the operands' value. The value is the LRM's: xsim does not
+  elaborate subprograms with unspecified-type parameters (see m42 wA).
+- TO_SLV, TO_SULV, TO_STDLOGICVECTOR and TO_STDULOGICVECTOR of a UFIXED
+  or SFIXED value (G.4, the fixed_generic_pkg body) return a
+  STD_ULOGIC_VECTOR (ARG'LENGTH-1 downto 0) holding the argument's
+  elements unchanged ('X' and 'H' included). They used to be
+  FSIM-ELAB-VHOVER-001. The result can be indexed (`TO_SLV(U)(4)`). xsim
+  agrees (tests/fixtures/compliance/vhdl_fixed_to_slv_20261128.vhd).
+- The lowerer's record element readers select elements by the positions
+  analysis and typing stored (Name::element_positions, the aggregate
+  element-choice positions, AggregateAssociation::record_element). They
+  match elements of two record types by RecordElement::symbol, and find
+  element constraints by the element's lexical identifier (15.4.3). They
+  used to compare spellings case-insensitively (F-K-V111e). A record
+  aggregate association whose HIR carries a choice spelling but no choice
+  expression and no stored element is an inconsistent payload, reported as
+  FSIM-ELAB-VHAGG-002; no source produces one.
+
+## Metavalue composite generic actuals, record elements by stored position in elaboration and VHPI, top-unit index (BD2 wave m43 wN)
+
+- A composite generic actual (or a composite generic default that calls a
+  function) that elaboration evaluates (IEEE 1076-2019 6.5.6.2, 14.4.2.1)
+  takes the value the evaluation gives, whatever values of the formal's
+  subtype its elements have: a STD_LOGIC_VECTOR actual `f(1)` returning
+  "0HX0" used to be FSIM-ELAB-GENERIC-004 ("not a locally static packed
+  value") because a value with a digit other than '0' or '1' was taken for an
+  incomplete evaluation (F-K-V126, hierarchy part). An evaluation that does
+  not complete gives no value, as before.
+- Elaboration and VHPI select a record element (5.3.3, 8.3, 9.3.3.2) by the
+  position typing stored for it by the element's lexical identity (15.4,
+  Name::element_positions), not by its spelling: the element a port actual
+  `r.f` (and `r.q.y`, each suffix in turn) denotes, the element-name choices
+  of a static record aggregate, the elements of a record aggregate a VHPI
+  constant takes, the members of an elaborated record type VHPI refines
+  its fields from, and the selected names VHPI makes for every element
+  (vhpiSelectedNames) or for a signal parameter's element chain (F-K-V111e).
+  A VHPI name query (vhpi_handle_by_name) still matches the foreign
+  program's text against the element names. Elaboration writes and compares
+  each step of an element constraint's path (5.3.3.1) as the element's
+  lexical form (15.4: basic identifier folded, extended identifier exact),
+  the text of RecordElement::symbol, and finds the element a step names by
+  its symbol. Results are unchanged on every existing test; records with
+  elements f and \F\ need the other owners' conversions too.
+- A record element named by an extended identifier keeps it as written,
+  backslashes included, wherever elaboration and VHPI name the element
+  (15.4.3, 19.4.3): the member of the elaborated record layout (the names
+  of mode-view endpoints and of dumped record members) is the element's
+  lexical form (basic folded, extended as written) instead of the decoded,
+  case-folded name, and a VHPI record field's vhpiNameP / vhpiCaseNameP is
+  `\F\` (a basic identifier's vhpiNameP stays upper case). The elements f
+  and \F\ were both `f` before, so a mode view with `f : out; \F\ : in`
+  gave both endpoints one name (FSIM-ELAB-VHVIEW-007) and VHPI could not
+  tell them apart. Elaboration selects the element-constraint path, the
+  formal parts of a port group (specialization of a record port from its
+  parts) and the VHPI formal part of an individually associated port by
+  the position analysis stored for each choice
+  (AggregateAssociation::record_element), never by its spelling.
+- Top-unit selection (13.2, 15.4) looks a requested top up in one index per
+  library, keyed by the identifier's lexical form (basic identifiers folded,
+  extended identifiers exact), instead of walking the library's units for
+  each requested top; the units chosen are the same.
+
+## PSL report clauses, STRING and BOOLEAN_VECTOR elements in generate conditions (BD2 wave m43 wO)
+
+- A PSL assert or cover directive is `assert Property [ report String ] ;`
+  (`cover Sequence [ report String ] ;`, IEEE 1850-2010 7.1.1, 7.1.4;
+  IEEE 1076-2019 11.5 NOTE 4). The reserved word `report` ends the property.
+  The parser used to keep the report clause inside the property, so
+  `assert always (x = y) report "m";` failed although x = y held (the
+  property became `(x = y) report "m"`, read as FALSE). The property now
+  holds or fails by itself (m43_psl_report_clause). A report clause on an
+  assume or restrict directive, and a severity clause on any PSL directive,
+  are FSIM-VHDL-PSL-006: neither is in the PSL directive grammar. The
+  report String is parsed and checked but not yet shown. Showing it is
+  scheduled for round m44: the String will be the whole message, at
+  severity error.
+- An element of a STRING constant or generic constant is globally static
+  (IEEE 1076-2019 8.4, 9.4.3), so it can select an if-generate branch:
+  `if s(2) = 'y' generate`. The value is the CHARACTER at the index's offset
+  in the object's index range, ascending or descending, and a generic uses
+  its actual's bounds. The same holds for an element of a generic or
+  constant of the compiler-served type BOOLEAN_VECTOR (16.3), whether the
+  generic takes its default, a constant actual or an aggregate actual.
+  Both used to fail with FSIM-ELAB-GEN-001 "cannot evaluate compiled VHDL
+  conditional-generate condition"
+  (m43_generate_string_boolean_vector_elements; Vivado xsim 2025.2.1
+  agrees). A generic of STRING type that takes its default reads the
+  default's characters. Element, attribute and slice forms that elaboration
+  still cannot evaluate stay FSIM-ELAB-GEN-001. They are never given a value:
+  an element or 'LEFT/'LENGTH of an unconstrained STRING constant or of a
+  STRING generic with an unconstrained default, a slice `s(1 to 2)`, and a
+  STRING constant initialized by an aggregate.
+- The FSIM-ELAB-GENERIC-008 scalar subtype check read the packed value of
+  an array generic as a scalar. A BOOLEAN_VECTOR formal's subtype has the
+  domain of its element, BOOLEAN, so an actual (TRUE, FALSE), packed as the
+  integer 2, failed the BOOLEAN range 0..1 and was rejected. A scalar
+  constraint applies only to scalar formals (IEEE 1076-2019 5.3.2, 6.5.6.2).
+  The scalar check now skips every array subtype, which it identifies by the
+  subtype's stored type, so no element type is affected. The length of a
+  composite actual is still checked as before.
+- An element of an array of STD_ULOGIC (STD_LOGIC_VECTOR and any declared
+  one-dimensional array of STD_ULOGIC) is any of the nine STD_ULOGIC
+  literals (IEEE 1076-2019 16.7). A string literal such as "0HX0", or a
+  positional aggregate such as ('0', 'H', 'X', '0'), used as a generic
+  actual or a constant value, keeps each element as written. A generate
+  condition compares two such arrays element by element (9.2.3): 'H' equals
+  only 'H', and 'X' equals 'X'. A generic actual with metavalues, an
+  aggregate in a generate condition, and the elements of such generics used
+  to fail with FSIM-ELAB-GEN-001 (m43_generate_std_ulogic_literal_values).
+  In one case Vivado xsim 2025.2.1 differs. During elaboration it evaluates
+  `if g /= "0110" generate` with g = "0H10" as FALSE, as if 'H' were '1',
+  but its own process reads the same `g /= "0110"` as TRUE. fsim follows
+  16.7: 'H' and '1' are distinct values.
+- A matching case statement (`case?`, IEEE 1076-2019 10.9) selects the
+  alternative whose choice gives "?=" = '1' with the selector. A '-' choice
+  element matches any element, 'H' matches '1', and 'L' matches '0'
+  (16.7). Elaboration's evaluator used to compare the choice with the
+  selector by ordinary equality. That gave no wrong value only while
+  choices containing '-' could not be evaluated. With the change above,
+  `check_case("110")` against `when "1--"` returned FALSE (nvc issue643,
+  vhdl-compliance tb_matching_case). Elaboration now compares by "?=". A
+  scalar selector, and a selector that is held only as an integer, are left
+  to run time (m43_matching_case_elaboration). Vivado xsim 2025.2.1 selects
+  the generate branches the same way, but its process reads
+  check_case("0H1") as FALSE.
+- A record constraint addresses each record element by the element's own
+  identifier (IEEE 1076-2019 5.3.3, 15.4.3). For subtype
+  vrec(f(0 to 1), \F\(0 to 4)), v.\F\'LENGTH is 5 in array bounds and
+  generate conditions (m43_record_element_constraint_lexical_steps; xsim
+  agrees). Elaboration's evaluator now finds an element's constraint by the
+  element's stored lexical identity. The same read inside a process is
+  converted by the lowerer's reader, which is wave m43 wE's change.
+- A generic of a record type takes its actual's elements (IEEE 1076-2019
+  6.5.6.2, 8.3). The elements may include a one-dimensional array of BIT
+  or STD_ULOGIC, such as `f : integer; h : std_logic_vector(0 to 4)`. A
+  selected name gr.f or gr.h then selects the element's value in an array
+  bound or an if-generate condition. Elaboration used to read such an
+  actual only when every element was a scalar. Any other actual failed with
+  FSIM-ELAB-GEN-001, the m42 baseline included
+  (vhdl_record_element_collision_generics_20261128 with distinct element
+  names).
+
+## Subprogram-call formal parts, mixed-record parts, block out and buffer port groups, VHPI scalar formats on arrays (BD2 wave m43b wR1)
+
+- A call that associates a record formal part by part (`func(r.x => 1,
+  r.y => 2)`, `Proc1(P.a => V.b, P.b => V.a)`, `update(r.x => a, r.y => b)`
+  with a signal formal; IEEE 1076-2019 6.5.7.1) names each part by the
+  element of the formal's record type, which the chosen overload decides
+  (4.2.2.1, 12.5). Typing now stores that element's position on each part
+  once it has chosen the callee (AggregateAssociation::record_element and
+  the choice's Name::element_positions), and for a nested part (`r.e.g`)
+  by the record type of element e, as analysis does for the port maps. The
+  readers of these positions found none after wave m43 (which deleted
+  their spelling comparison), so such calls failed with FSIM-ELAB-VHAGG-003
+  or FSIM-ELAB-VHPROC-022 (vests tc133 tc158, nvc func21 signal27 vests47,
+  vhdl_individual_association). Values are those of wave m42.
+- A record element of a record held as STD_ULOGIC values (a record mixing
+  INTEGER and STD_LOGIC_VECTOR elements) is selected as a value of the
+  element's type (5.3.3, 8.3). The interpreter used to take an INTEGER
+  element's bits with their STD_ULOGIC codes, and failed with FSIM-RUN-0001
+  ("VHDL integer operand contains an unknown or high-impedance value") when
+  the element took part in an arithmetic operation, such as `i.f + 1` in the
+  leaf of vhdl_record_element_collision_binding_20261128. The output part
+  of an individually associated port (`o.f => b_f`) is converted the same
+  way. The static kernel gave the right values before and still does.
+- A block statement's port of mode out or buffer may be associated part by
+  part (6.5.7.1, 11.2): `port map (bo.a => ya, bo.v => yv, bo.n.x => yx)`.
+  The port is a signal of its own, read back by a buffer port (6.5.2). Each
+  part drives the whole signal it is associated with and is one source of
+  that signal (14.7.3.1), selected by the position analysis stored for its
+  formal part. fsim used to reject such a port map with
+  FSIM-ELAB-VHBLOCK-002 (m43b_block_output_port_subelement_association,
+  m43b_block_port_subelement_association_logic,
+  vhdl_record_element_collision_ports_20261128; Vivado xsim 2025.2.1
+  agrees). An inout port associated part by part is still rejected with
+  FSIM-ELAB-VHBLOCK-002. Its effective value comes from its actuals, while
+  only its own drivers give its driving value (14.7.3.2-3), and fsim does
+  not yet compute that driving value from drivers of separate elements.
+- vhpi_get_value and vhpi_put_value of a one-dimensional array in a
+  scalar value format (vhpiIntVal, vhpiEnumVal, vhpiSmallEnumVal,
+  vhpiLogicVal) read or deposit the array's element when the array has one
+  element, and fail (-1 or a nonzero result, vhpi_check_error reporting
+  vhpiError) when it has several elements or none. IEEE 1076-2019 23.19
+  makes it an error only when the format "cannot be used to represent the
+  value"; 22.4 lets an implementation read in formats other than the
+  native one; 23.28 (NOTE) says a program does not update with a format
+  that cannot represent all the values of the object's type. One element
+  is represented without loss; whether a scalar format may stand for a
+  one-element array is not specified, and this is the lead's decision on
+  that point (m43b). fsim used to read the leftmost element of any array
+  (`3` for a 5-element enumeration array whose first value has position
+  3) and deposit into it. nvc issue1505 reads and deposits a
+  std_logic_vector(0 downto 0) with vhpiLogicVal.
+- Specialization (elaboration-time evaluation) selects a record element
+  only by the position typing stored for the name (Name::element_positions,
+  AggregateAssociation::record_element, 15.4.3). The transitional comparison
+  of an element's spelling for names typing had not stored is deleted. In
+  verify mode (FSIM_VERIFY_LOOKUP_INDEXES=1) a name without a stored position
+  aborts; the full verify ctest and the vests, nvc and vhdl-compliance corpora
+  meet none. Results are unchanged.
+## Selected names in process sensitivity lists, nine-valued access objects, fixed_generic_pkg null and truncation reports (BD2 wave m43b wR2)
+
+- A process sensitivity list is the sensitivity clause of the equivalent
+  wait statement at the end of the process (IEEE 1076-2019 11.3). A
+  selected name in it, such as `process (r.f)` or `process (p.\F\)` on a
+  mode-view port (6.5.2, 8.3), now denotes the element it names, as it
+  already did in `wait on`. The process resumes when that element changes
+  and not when another element of the record changes. f and \F\ are
+  distinct elements (15.4.3). Such a process used to fail with
+  FSIM-ELAB-HIR-001 (vhdl_sensitivity_selected_names_20261128,
+  vhdl_record_element_collision_mode_view_20261128; Vivado xsim 2025.2.1
+  agrees). `wait on r.f` used to resume on an event on any element of r
+  (a wrong count of resumptions); it now resumes only on an event on r.f
+  (10.2).
+- An inout formal of a record type associated subelement by subelement
+  (`io.p => wp, io.q => wq`) has one driving value per scalar subelement,
+  which only that subelement's drivers give (6.5.7.1, 14.7.3.2). A driver
+  of io.p used to count as a source of io.q, so its 'U' resolved into
+  io.q and the actuals read 'U' on both engines. They now read the
+  resolved values ('0', 'H')
+  (vhdl_inout_subelement_driving_values_20261128; xsim agrees).
+- An access type may designate an object of a nine-valued subtype:
+  std_ulogic, a constrained std_logic_vector, or a record with such
+  elements (9.3.7, 16.7). An allocator without an initial value gives the
+  object its subtype's default value, 'U' for each std_ulogic element
+  (6.4.2.3). Reads and writes through p.all, p.e and p.all(i) keep all nine
+  values. DEALLOCATE followed by a new allocator gives a new object. These
+  types used to fail with FSIM-ELAB-VHACCESS-007, which is retired
+  (vhdl_nine_state_access_objects_20261128,
+  vhdl_record_element_collision_objects_20261128; xsim agrees).
+- fixed_generic_pkg (G.4): a matching relational operator (`?=`, `?/=`,
+  `?<`, ...) with a null UFIXED or SFIXED operand now prints the body's
+  warning `"?=": null detected, returning X` and returns 'X'. It used to
+  return '0' with no warning. IS_X of a null array is FALSE, because no
+  element is a metavalue (16.7). It used to fail with FSIM-ELAB-VHLOGIC-002.
+  TO_UFIXED and TO_SFIXED of a REAL, NATURAL or INTEGER outside the result
+  range now print `TO_UFIXED(REAL): vector truncated` (and the
+  TO_SFIXED(REAL), TO_UFIXED(NATURAL) and TO_SFIXED(INTEGER) forms) when
+  the instance's no_warning is FALSE. A fixed operator's INTEGER or REAL
+  operand, converted the same way, prints the same warning. The values were
+  already right; only the warnings were missing
+  (vhdl_fixed_null_truncation_reports_20261128; xsim prints the same values
+  and warnings).
+
+## Unresolved split inout formals, block inout port groups, dynamic null slice targets, wait sensitivity by stored names (BD2 wave m44 wF)
+
+- An inout formal of a record of unresolved elements (BIT, BIT_VECTOR,
+  INTEGER) can be associated subelement by subelement with parts of one
+  signal, for example `io.p => w.q, io.q => w.p` or
+  `io.p => x(0), io.v => x(1 to 2)`. Its leaf drives each element from a
+  separate process (6.5.7.1, 14.7.2, 14.7.3.2). The static kernel used to
+  take the formal's whole driving value from its first driver, so the
+  actual parts read 'X', and an INTEGER part stopped the run with
+  FSIM-RUN-0001. Now each element takes the value of the driver that drives
+  it, as the interpreter already did
+  (vhdl_inout_subelement_bit_driving_values_20261128; xsim agrees).
+- An inout port of a block statement can be associated subelement by
+  subelement (`io.p => wp, io.q => wq`, 6.5.7.1, 11.2). It is split the
+  way an instance's inout formal is (14.7.3.2-3): its effective value
+  comes from its actuals, and its driving value comes from its own drivers
+  only, one per scalar subelement, which drives each part's actual. Such a
+  port map used to fail with FSIM-ELAB-VHBLOCK-002
+  (m43b_block_port_subelement_association_logic; xsim gives wp = '0',
+  wq = 'H', and the block reads '0' and 'H').
+- A slice whose bounds differ by a constant that makes it null, such as
+  `x(m to m - 1)`, is a null slice whatever the run-time value of m
+  (8.5). Assigning "" to it, by a variable or a signal assignment, changes
+  nothing (10.6.2.1). Both forms used to fail with FSIM-ELAB-HIR-001
+  (vhdl_null_slice_dynamic_target_20261128; xsim agrees).
+- A wait statement's sensitivity list is now bound by the declarations its
+  names denote, never by their spelling (10.2, 6.6.2, 15.4.3).
+  `wait on \S\` resumes only on events on the extended identifier \S\,
+  not on events on s; it used to resume on events on s. `wait on av`, where
+  av is an alias of v(2), resumes only on events on v(2); it used to resume
+  on events on any element of v
+  (vhdl_wait_on_stored_names_20261128; xsim agrees).
+- (patch wF-1) A null string literal "" associated with an unconstrained
+  BIT_VECTOR formal is a positional aggregate with no elements (9.3.2,
+  9.3.3.3): the formal takes the null range 0 to -1 and its 'LENGTH is 0.
+  A run-time call used to fail with FSIM-ELAB-VHARRAYATTR-001
+  (vhdl_null_literal_vector_actual_20261128; xsim agrees).
+- (patch wF-2) TO_UFIXED and TO_SFIXED of a run-time REAL or INTEGER with
+  fixed_wrap now follow the fixed_generic_pkg body (G.4). A value beyond
+  the range is taken modulo 2**(left_index+1); for a negative value the
+  magnitude is taken modulo, then negated in two's complement. A carry
+  from round_fixed is dropped, and the "vector truncated" warning is
+  printed. A fixed operator's run-time INTEGER or REAL operand under an
+  instance whose fixed_overflow_style is fixed_wrap converts the same way.
+  Both used to fail with FSIM-ELAB-VHFIX-001
+  (vhdl_fixed_wrap_runtime_conversion_20261128; xsim agrees).
+## Length mismatches reported as length mismatches, packed dimensions over non-packed types (BD2 wave m44 wY)
+
+- A VHDL subprogram call whose actual has another length than its
+  constrained array formal (`p("101")` for `x : bit_vector(3 downto 0)`)
+  calls the subprogram overload resolution chose: 12.5 does not read
+  lengths, and the actual does not belong to the formal's subtype (4.2.2.1,
+  14.6). It is now FSIM-ELAB-VHARRAY-006 "the actual of a VHDL constrained
+  array formal does not have the formal's length"; it used to be
+  FSIM-ELAB-VHOVER-005 (procedure) or FSIM-ELAB-VHOVER-002 (function) "no
+  matching overload". xsim 2025.2.1: VRFC 10-666 (fixtures
+  vhdl_procedure_actual_length_20261128, vhdl_function_actual_length_20261128).
+- A positional array aggregate without others has as many elements as its
+  associations (9.3.3.3). With another length than its fully constrained
+  context it is a length mismatch: FSIM-ELAB-VHINIT-002 when it is an
+  object's initial value (14.4.2.5), FSIM-ELAB-VHARRAY-006 elsewhere (an
+  actual, an assignment value). It used to be FSIM-ELAB-VHARRAYAGG-005
+  "missing an index" (fewer elements) or FSIM-ELAB-VHARRAYAGG-004 "too many
+  positional values" (more). A named aggregate without others that is an
+  initial value, `(0 => '1', 1 => '0', 2 => '1')` for bit_vector(3 downto
+  0), is FSIM-ELAB-VHINIT-002 too (was FSIM-ELAB-VHARRAYAGG-006); elsewhere a
+  named aggregate keeps FSIM-ELAB-VHARRAYAGG-006. xsim 2025.2.1: VRFC 10-666
+  for each (fixtures vhdl_*_aggregate_*_length_20261128,
+  vhdl_positional_aggregate_long_initializer_20261128).
+- A slice with bounds known only at run time and another length than its
+  target (`w := v(n downto 0)`, n = 5, w 4 elements; 8.5, 10.6.2.1) fails
+  with "VHDL value length does not match the length of its target" when the
+  statement runs; it used to fail with "VHDL integer subtype range check
+  failed". n is no static expression (9.4), so the error stays a run-time
+  one (owner rule V69 option B); xsim 2025.2.1 reports it at elaboration
+  (VRFC 10-666, it propagates the variable's initial value; fixture
+  runtime_errors/vhdl_dynamic_slice_length_20261128).
+- A process whose declaration reported its own error (the initial value
+  length mismatch FSIM-ELAB-VHINIT-002 of `variable v : bit_vector(3 downto
+  0) := "101"`) is no longer followed by two FSIM-ELAB-HIR-001 "could not be
+  lowered" errors for the same process (fixture
+  vhdl_variable_initializer_length_only_20261128). A process lowering that
+  reported an error never adds the process-level FSIM-ELAB-HIR-001.
+- SystemVerilog packed dimensions after an integer type of predefined width,
+  a real type, string, chandle, event or a type reference (IEEE 1800-2023
+  7.4.1, A.2.2.1) are FSIM-SV-SEM-424 in every declaration form: an event
+  declaration (`event [1:0] e;`), a typedef (`typedef int [1:0] t;`,
+  `typedef event [1:0] t;`, `typedef type(x) [1:0] t;`), a structure member
+  (`struct packed { int [1:0] m; }`, `{ real [1:0] m; }`), a class property
+  and a subprogram formal (`int [1:0] a`, `event [1:0] a`), reported once
+  with no error following from it. These used to be FSIM-SV-PARSE-001 with
+  cascaded PARSE/UNSUPPORTED/SEM-411 errors, or FSIM-SV-UNSUPPORTED-028/024.
+  xsim 2025.2.1 xvlog rejects each (VRFC 10-3184 or a syntax error; fixtures
+  elaboration_errors/sv_packed_dimensions_*_20261128).
+## Extended identifiers keep their own identity, range-choice aggregate bounds, recursive slice actuals, local-package protected bodies (BD2 wave m44 wX)
+
+- Each VHDL declaration keeps the identifier its own name token writes
+  (IEEE 1076-2019 15.4.3: \s\ and s are different identifiers). The
+  written form used to be taken per design unit from the first
+  declaration with the same decoded name, so a later basic s took the
+  identity of an earlier \s\. A process variable s beside an architecture
+  \s\ then bound reads of s to a package constant s visible by a use
+  clause (silent wrong value: '1' for '0'), and an inner \s\ beside an
+  outer s, a generic \g\ beside a port g, a parameter \x\ beside a
+  constant x or a block signal \s\ beside an architecture s were rejected
+  (FSIM-VHDL-NAME-001/NAME-004/SEM-014). The parser's duplicate checks
+  (SEM-002/003/013/014/019/020/036/042/044/050/052/071/083/091/093/094/100)
+  compare identities, so `signal s` beside `signal \s\` is accepted. A
+  record aggregate choice `\F\ =>` names the element \F\ (9.3.3.2); it
+  used to be folded to f and rejected with FSIM-ELAB-VHAGG-003 "no
+  element 'f'" (vhdl_extended_identifier_hiding_20261128,
+  vhdl_extended_identifier_regions_20261128; xsim agrees;
+  vhdl_extended_identifier_local_package_20261128, values from the LRM:
+  xsim does not simulate a package in an architecture).
+- An array aggregate with one range choice and no others choice (9.3.3.3)
+  has the bounds of its smallest and largest choice and, without a
+  constrained context, the direction of the index subtype when its
+  expression is of the element type: `constant c : bit_vector := (3 downto
+  0 => '1')` is 0 to 3 (it was 3 downto 0). A qualified expression whose
+  type mark is a constrained subtype is a context: `w4'(0 to 3 => '1')`
+  with w4 = bit_vector(3 downto 0) is 3 downto 0 (it was 0 to 3). An
+  allocator `new bit_vector'(3 downto 0 => '1')` used to fail with
+  FSIM-ELAB-HIR-001; it gives a 0 to 3 object "1111"
+  (vhdl_aggregate_range_choice_bounds_20261128; xsim agrees). Changed
+  result: an allocator of an access type whose designated subtype is
+  bit_vector(3 downto 0) with that operand is now FSIM-ELAB-VHACCESS-023
+  (the 0 to 3 value does not belong to the designated subtype, 9.3.7,
+  5.3.2.2; xsim relabels it). vhdl_access_subtype_satisfied wrote that
+  form as legal; it now qualifies the aggregate with a constrained
+  subtype bv4 (3 downto 0, 9.3.3.3 i)).
+- A recursive function whose recursive actuals are slices with a bound
+  held in a local variable (`bsum(v(v'left to m - 1))`) used to fail with
+  FSIM-ELAB-HIR-001; each call gives its formal the slice's index range
+  (4.2.2.2) (vhdl_recursive_slice_local_bounds_20261128; xsim agrees).
+- A protected type declared in a package declared in an architecture, with
+  its body in that package's body, used to fail with
+  FSIM-ELAB-VHPROTECTED-006 "has no body" (and VHOVER-005 on method calls
+  of an architecture shared variable of that type): the body now finds its
+  declaration through the package region (12.1, 5.6.3)
+  (vhdl_local_package_protected_shared_20261128, values from the LRM:
+  xsim does not simulate a package in an architecture). Objects declared
+  in such a package itself are not yet elaborated (open).
+- A package declared in a protected type body (VHDL-2019 5.6.3) or in a
+  sequential block statement (10.15), and a use clause in a sequential
+  block's declarative part (12.4), used to be rejected with
+  FSIM-VHDL-UNSUPPORTED-055 / FSIM-VHDL-UNSUPPORTED-056: the package's
+  declarations now elaborate, are visible by selection and by a use clause
+  (vhdl_protected_body_local_package_20261128,
+  vhdl_sequential_block_local_package_20261128; values from the LRM: xsim
+  2025.2.1 rejects both forms, XSIM 43-4187 and 43-5639).
+- A static index of a null-range array constant (`string(1 downto 3)`)
+  read during elaboration is FSIM-ELAB-VHARRAYSEL-003 (every index is
+  outside a null range, 8.4); it used to fall through to the run-time
+  index check because the bound test ignored the direction.
+- FSIM-ELAB-VITAL-003 is retired: typing checks every VITAL call's actuals
+  before lowering, so the lowering site reports an internal failure
+  (FSIM-ELAB-HIR-001) guarded by FSIM_VERIFY_LOOKUP_INDEXES.
+## NUMERIC_STD and NUMERIC_BIT on operands of run-time length, zero divisors, concatenation of slices with run-time bounds (BD2 wave m44 wV)
+
+- The functions of IEEE.NUMERIC_STD and IEEE.NUMERIC_BIT (IEEE 1076-2008
+  16.8.5; their bodies, G.2, are normative) now take UNSIGNED and SIGNED
+  operands whose lengths are known only when they are evaluated (locals of
+  a subprogram sized by an argument or by the length of a STRING argument,
+  14.4.2.5), mixed with static vectors, elements and integers: "+", "-",
+  "*", "/", "rem", "mod", "abs", unary "-", "=", "/=", "<", "<=", ">",
+  ">=", STD_MATCH, SHIFT_LEFT, SHIFT_RIGHT, ROTATE_LEFT, ROTATE_RIGHT,
+  "sll", "srl", "rol", "ror", "sla", "sra", RESIZE, and TO_UNSIGNED /
+  TO_SIGNED with a run-time SIZE. Each result has the length, index range
+  (SIZE-1 downto 0, a null array as 0 downto 1) and value the body gives,
+  including its metavalue and null rules and its warnings ("metavalue
+  detected", "null argument detected", "vector truncated", "Quotient
+  Truncated", ...). Such operations used to fail with FSIM-ELAB-HIR-001.
+  The result is never resized: assigned to an object of another length it
+  is the run-time length error of 10.6.2.1
+  (m44_runtime_sized_numeric; Vivado xsim 2025.2.1 agrees except for "/"
+  and "mod" (L: NATURAL; R: UNSIGNED) when L needs more elements than R,
+  where the body computes in UNSIGNED_NUM_BITS(L) elements and gives 2 and
+  1 for 23 / "1011" and 23 mod "1011", and xsim's built-in package gives 0).
+- TO_INTEGER of a type conversion of such an object, such as
+  `to_integer(unsigned(v(w - 1 downto 0)))` with v a STD_LOGIC_VECTOR of
+  run-time length (9.3.6), now gives the value. It used to fail with a
+  wrong FSIM-ELAB-VHOVER-001 ("ambiguously matches visible overloads").
+  The elaboration unit test test_vhdl_dynamic_width_formal_remains_unresolved,
+  which expected the design to be rejected with FSIM-ELAB-HIR-001, now
+  checks the value 6 (xsim agrees).
+- A NATURAL actual outside NATURAL, such as a negative SIZE or COUNT, is
+  the run-time subtype error of the formal (5.2.1, 14.7.3.4). NUMERIC_STD's
+  "rem" (L: NATURAL; R: UNSIGNED) assigns the remainder to a variable of
+  L's length without RESIZE: a null R, or an L that needs more elements
+  than R has, is the body's length error (10.6.2.1).
+- "/", "rem" and "mod" by a zero divisor (CHANGED RESULT): the body's
+  DIVMOD reports "NUMERIC_STD.DIVMOD: DIV, MOD, or REM by zero" (severity
+  error; NUMERIC_BIT likewise). When the divisor is no longer than the
+  dividend, DIVMOD then indexes its quotient out of range, a fatal run-time
+  error. When it is longer, DIVMOD reports "internal error in the division
+  algorithm" once per '1' element of the dividend and returns a quotient
+  of '1' elements and the dividend as the remainder. This holds for
+  operands of static length too: the static lowering used to return an
+  all-'X' result with no report. (m44_numeric_zero_divisor; xsim's
+  built-in package stops at the first report with a severity failure.)
+- A slice whose bounds are known only at run time of an object of static
+  length, as an operand of a concatenation, such as
+  `x(n to 3) & x(0 to n - 1)` (8.5, 9.2.5, F-K-V142): each bound is
+  checked against the prefix's index range when the slice is evaluated, a
+  null slice contributes no element, and the concatenation has the length
+  of its operands. It used to fail with FSIM-ELAB-HIR-001
+  (m44_dynamic_concatenation; xsim agrees).
+## Typed PSL Booleans, built-in functions, report Strings, verification-unit binding (BD2 wave m44 wP)
+
+- Each maximal HDL Boolean of a PSL property (IEEE 1850-2010 5.1.2) is now
+  a VHDL condition of its unit (IEEE 1076-2019 9.2.9), parsed with the VHDL
+  expression parser and typed like any other expression. Overload
+  resolution picks the visible "=" (a user "=" of a user type too). The
+  predefined STD_ULOGIC "=" is the enumeration equality, so 'X' = 'X' is
+  TRUE and 'H' = '1' is FALSE. Integers, vectors, records and function calls
+  have their VHDL values. These Booleans used to be sampled by name as
+  scalar truths: a user "=" was ignored, 'X' = 'X' read FALSE and 'H' read
+  as '1'. Integer and vector operands were rejected with FSIM-VHDL-PSL-012,
+  and function calls read as unknown, so FALSE
+  (m44_psl_scalar_conditions, m44_psl_typed_leaves; the leaf values were
+  checked on Vivado xsim 2025.2.1 with the equivalent clocked VHDL
+  assertions).
+- The clock of a directive is a condition too, so any condition is
+  accepted, including `clk'event` on a NATURAL signal. A clock used to be
+  FSIM-VHDL-PSL-011 unless it sampled a scalar Boolean, bit or logic
+  name. `clk'event and clk = '1'` and `rising_edge(clk)` are different
+  clocks: they differ on 'X' -> '1'.
+- The built-in functions (1850 5.2.3) are evaluated in the compiled
+  kernel. prev(e [, n]) is the value of e at the n-th previous tick of the
+  directive's clock. Before that tick it is the initial value (5.2.3.1).
+  stable(e) is prev(e) = e, rose(e) is prev(e) = '0' and e = '1', and
+  fell(e) is prev(e) = '1' and e = '0' (5.2.3.3-5.2.3.5); each uses the
+  visible "=". countones() counts the bits that are '1'; a bit with an
+  unknown value is ignored (1850 3.1: any value other than 0 or 1, so 'H'
+  too). onehot() and onehot0() count the same way, and isunknown() is TRUE
+  when a bit is neither '0' nor '1' (5.2.3.7, 5.2.3.8, 5.2.3.11). These
+  functions used to give FALSE or 0. A prev() Number that is not a
+  positive static integer is FSIM-VHDL-PSL-014.
+- A directive's report String (1850 7.1.1, 5.1.5) is a VHDL expression of
+  type STRING, evaluated at the tick of the failure. When the directive
+  fails, the String is the whole message at severity error
+  (`error[FSIM-HDL-REPORT]: limit n=2`). Without a report clause the
+  message is unchanged.
+- A verification unit bound to an entity (`vunit v (e)`) applies to every
+  architecture of e in its design file, and one bound to `e(a)` applies
+  to architecture a (1850 7.2, 7.2.1). Its names denote the declarations
+  visible in each architecture it is copied into. Such a unit used to
+  compile, but its directives never fired, because their names were
+  looked up by spelling across the design. A directive of an entity's
+  statement part applies to every instance of the entity
+  (m44_psl_vunit_binding; xsim agrees on the equivalent assertions).
+- A PSL declaration is a declarative item (1076-2019 3.2, 3.3.2, 6.1). It
+  is checked where it is declared even when no directive uses it. Its
+  Booleans are typed as conditions in its region. In a parameterized
+  declaration (1850 6.3.1), the names that are not formals are checked.
+  FSIM-VHDL-PSL-011, -012 and -017 are retired; typing's own codes report
+  these errors: a clock that is no condition (formerly -011) and a Boolean
+  that is none (formerly -012) are FSIM-VHDL-TYPE-001, and a name with no
+  visible declaration (formerly -017) is FSIM-VHDL-NAME-001. A declaration
+  that no directive used was not checked before, so an undeclared name in
+  it used to compile (analysis_errors/m44_psl_declaration_*).
+- A Bit type, BIT or STD_ULOGIC and its subtypes, is a PSL Boolean in
+  every VHDL edition (1850 5.1.1, 5.1.2). Its True is '1', and 'H' for
+  STD_ULOGIC (1850 clause 3), the same mapping as 2008's condition
+  operator. The baseline sampled such a leaf by name. The typed leaves of
+  this wave first applied only the 2008 condition operator, so a
+  STD_ULOGIC leaf of a VHDL-93 unit (`assert always x or y`) became
+  FSIM-VHDL-TYPE-001. That is fixed before the merge
+  (m44_psl_bit_type_booleans_93, nvc psl1, psl2, psl5 and psl6; the values
+  were checked on Vivado xsim 2025.2.1).
+- S'DELAYED(T) is an implicit signal (1076-2008 16.2.3). A wait on it, and
+  a wait until a condition that names it (`S'DELAYED(0 ns)'EVENT`), has
+  the implicit signal in its sensitivity set, not S (10.2, 11.3). Such a
+  wait used to resume on S's events, one delta before the implicit signal
+  is updated. A wait until S'DELAYED(0 ns)'EVENT therefore never resumed,
+  and a wait on S'DELAYED(0 ns) read the old value
+  (m44_delayed_event_sensitivity, nvc psl3; checked on xsim).
+- A sequence instance is a sequence (1850 6.1.1, 6.2.1.1): a directive
+  whose property is a sequence, written or through a sequence
+  declaration (`assert {req[*2]}`), holds where the sequence matches and
+  fails where no match remains possible. A written `{b[*2]}` used to fail
+  at the first tick the second b could not yet be sampled at.
+- Save and restart (1076-2019 20.7-20.9) keep the PSL attempts in progress,
+  the sample history they read, the coverage counts and the directive
+  controls (run-state section app.vhdl_psl); the sampling processes keep
+  their prev() registers. A restart used to drop the attempts active at the
+  save, and their failures were never reported (run_state application
+  test, both engines).
+- Unsupported constructs are FSIM-VHDL-PSL-020: ended(), nondet() and
+  nondet_vector(); the union expression; the clock argument of prev(),
+  stable(), rose() and fell(); a built-in function in a clock or an
+  async_abort condition; the clock of a subproperty; and a verification
+  unit bound to a design unit of another design file. Before, such a vunit
+  was rejected with FSIM-VHDL-PSL-011. Binding across files is scheduled
+  for round m45 (F-K-V153). A verification unit with no binding is still
+  FSIM-VHDL-PSL-001. 1850 7.2 leaves the use model of unbound units to the
+  tool (lead decision).
+## Class typedefs through a written specialization, specialization-bound override arms, class member updates (BD2 wave m44 wU)
+
+- A typedef in a parameterized class whose type depends on the class's
+  parameters now names the type of the specialization written in the
+  selection (IEEE 1800-2023 6.18, 8.25.1). Example: `D #(bit)::type_id`,
+  with `typedef D #(P) this_type; typedef R #(this_type) type_id`.
+  `D #(bit)::type_id::create()` now calls the static method of
+  R #(D #(bit)). It used to name R's default specialization, and the
+  elaboration stopped with FSIM-ELAB-HIR-001. This holds for a typedef of
+  the class's own type used as an actual too
+  (sv_class_typedef_through_specialization; xsim agrees).
+- An override of a virtual method is a dispatch arm of a call only when a
+  specialization of its class derives from the call's specialization
+  (8.20, 8.25). Every specialization is materialized at elaboration.
+  Example: `S #(T) extends P #(string, T)`, whose `get` indexes with a
+  string, is no arm of a call through a `P #(int, int)` handle. That call
+  now lowers; it used to stop the elaboration with FSIM-ELAB-HIR-001
+  (sv_class_override_specialization_arms; xsim agrees).
+- Three class forms now lower as generated code. They used to stop the
+  elaboration with FSIM-ELAB-HIR-001 (sv_class_member_update_forms; xsim
+  agrees):
+  - an increment or decrement of a static class property inside an
+    expression (`id = g_id++`, IEEE 1800-2017 11.4.2, 8.9);
+  - a property initializer `C #(T) h = new(...)` of a parameterized class
+    type, which now constructs the property's specialization (8.8, 8.25);
+  - `delete`, `push_front`, `insert` and `pop_back` of a queue or
+    associative array of class handles held by an object (`q.delete()` in
+    a method, 7.10.2, 7.9.1).
+
+## Drivers of the longest static prefix of a run-time indexed target (BD2 round m45)
+
+- A signal assignment statement drives the longest static prefix of its
+  target name (IEEE 1076-2008 14.7.2, 8.1). For `s(3 downto 0)(i)`, with
+  `i` known only at run time, that prefix is `s(3 downto 0)`. The process
+  now has drivers for s(3 downto 0) only, as for a static slice. It used to
+  drive all of `s` (F-K-V32):
+  - when another process drives `s(7 downto 4)` of a `bit_vector`, the
+    elaboration no longer stops with FSIM-ELAB-DRV-001 (6.4.2.3). The value
+    is 10100001 for i = 0 and "1010" from the other process.
+  - for a `std_logic_vector`, each element now resolves from the processes
+    that drive it (14.7.3.2). The 'U' defaults of the indexed process no
+    longer reach s(7 downto 4). The value is 1010UUU1; it used to be
+    UUUUUUU1.
+  - The same holds for an ascending prefix and for a slice of an array of
+    vectors indexed at run time: `m(1 to 2)(k)` drives m(1) and m(2) only.
+  Fixture m45_dynamic_index_static_prefix; Vivado xsim 2025.2.1 agrees.
+- An index outside the slice's range (`i = 5` for s(3 downto 0)) is still
+  an error when the target is evaluated (8.4, 8.5), a run-time failure
+  (runtime_errors/m45_dynamic_index_static_prefix_range).
+  - Vivado xsim 2025.2.1 reports "Index 5 out of bound 3 downto 0" when `s`
+    has no other driver.
+  - With a driver of s(7 downto 4), xsim skips the check and continues.
+    fsim keeps the 8.4 error.
+
+## PSL strong operators and VHDL-flavor bounds (BD2 round m45)
+
+- The strong forms `eventually!`, `next!`, `next_a!`, `next_e!`,
+  `next_event!`, `until!` and `before!`, and the strong SERE `{...}!`, are
+  analyzed and evaluated (IEEE 1850-2010 4.2.1, 6.1.2, 6.2.1.3, 6.2.1.6).
+  - The `!` written directly after the reserved word, or after the SERE's
+    closing brace, belongs to the operator. VHDL text reads `!` as the
+    replacement of `|` (IEEE 1076-2008 15.10).
+  - Since m44 every strong form stopped the analysis with
+    FSIM-VHDL-PARSE-035 and FSIM-VHDL-PSL-006.
+  - Before that, `eventually! b` and `next! b` evaluated `! b` and always
+    failed (F-K-V166).
+- A temporal or repetition bound written with the VHDL-flavor RANGE_SYM
+  `to` (`next_e[1 to 3]`, 4.3.2.7) now has both its bounds. It used to be
+  read as the bound 1, so `req -> next_e[1 to 3] ack` failed when ack
+  followed two cycles later.
+- An attempt of a strong operator whose obligation is still open when the
+  run ends fails (4.4.6.1).
+- Fixture m45_psl_strong_operators. Its sampled values were checked on
+  Vivado xsim 2025.2.1 with the equivalent clocked VHDL; xsim has no VHDL
+  PSL.
+
+## Index ranges of a constrained port formal (BD2 round m45)
+
+- A port formal of a constrained subtype has its own index ranges, also
+  when it shares its actual's signal (IEEE 1076-2008 6.5.6.3, 6.5.7.1).
+  Example: `p : out bit_vector(11 downto 8)` associated with
+  `s(3 downto 0)`.
+  - `p(9)` is the element of s matched to it by position, s(1).
+  - Writes and reads through such a formal of any mode, with a constant or
+    a run-time index, used to check the index against the actual's range
+    (3 downto 0) and stop the run with FSIM-RUN-0001 (F-K-V25).
+  - An alias of such a formal with other ranges selects the same elements
+    (6.6.2).
+- Fixture m45_port_formal_own_index_range; Vivado xsim 2025.2.1 agrees.
+- The inout block port associated element by element
+  (`v(0) => io(0), v(1) => io(1)`, F-K-V24) has been fixed since m44. It is
+  now pinned by m45_block_port_inout_indexed_parts (xsim agrees).
+
+## Run-time check failures, PSL directive attempts, function result checks, run-time numeric sizes (BD2 round m45)
+
+- A failed VHDL language check now ends the run with one diagnostic,
+  `file:line:col: fatal[FSIM-RUN-CHECK]: <message>; process '<name>'`
+  (F-K-V174, F-K-V177; owner-approved form). This covers value ranges,
+  index ranges, lengths, null access and division by zero (IEEE 1076-2008
+  5.2.1, 5.3.2.2, 8.4, 8.5, 9.2, 10.6.2.1).
+  - The location is the statement that executes the check. It used to be
+    an internal process and instruction.
+  - The same failure is no longer also printed as a report line.
+  - Index checks say "VHDL index is outside the index range of its prefix".
+  - Fixtures runtime_errors/m45_run_check_*: Vivado xsim 2025.2.1 reports
+    the range and length failures at run time. For the index, null-access,
+    slice and division fixtures, xsim reaches PASS; fsim keeps the LRM error.
+- PSL directives (IEEE 1850-2010 7.1.1, 7.1.3, 4.4.5, 6.2.1.6; F-K-V176):
+  - A `cover` directive starts one attempt at every tick.
+  - An `assert` or `assume` whose property is a top-level `always` or
+    `never` checks its operand at every tick.
+  - Any other directive, `restrict` included, starts one attempt at the
+    first tick of its clock.
+  - Before, every directive started an attempt at every tick, so one
+    failing cycle was reported by every attempt still running.
+  - fsim.application.vhdl_psl expects the measured counts: 61 attempts,
+    30 reports, `always request = '1'` failing only at the cycle where
+    request is 0, and restrict_response one passing attempt
+    (owner-approved). It also checks plain directives on both engines.
+  - Fixture m45_psl_directive_attempts.
+- The length or subtype check of a function's returned value is the
+  check of the assignment that uses the call (10.6.2.1; F-K-V178,
+  owner-approved).
+  - A function whose return type is unconstrained returns its value
+    converted to the result the call's context gives it. The lowerer marks
+    that conversion's length check (VhdlShapedOperation::to_result and
+    slice_result, Report and Assert result_conversion;
+    Call::result_conversion for a returned call; runtime schema 143).
+    Only a slice_result's length check is the call's; its index checks are
+    the `return`'s. The marks add no operation and change no code the
+    engines run.
+  - A predefined operation whose result has an operand's length lowers
+    that operand into the result itself, so the operand's conversion is
+    marked too. These are the array logical operators (9.2.2), not, the
+    shifts' left operand (9.2.4) and a 2019 conditional expression's
+    values (9.2.10). Typing's applied operation decides; an operator
+    overloaded by a declared function is a call.
+  - A failed run-time check carries the process's active calls. The
+    reporter climbs from a marked check to the caller's Call, and on
+    through returned calls, so FSIM-RUN-CHECK names the statement that
+    makes the call, not the `return`.
+  - This holds for a whole object, a slice of a static or a run-time
+    length object, a call (`return f(x);`), a concatenation, an aggregate,
+    a type conversion, not, a logical operator, a shift and a conditional
+    expression.
+  - A check inside the returned value (an index or slice bound) still
+    names the `return`.
+  - So does the conversion to a constrained return type: 10.13 makes it
+    an error "at the place of the return statement". Vivado xsim 2025.2.1
+    makes no check there and prints PASS; fsim follows the LRM.
+  - Fixtures runtime_errors/m45_run_check_function_length, _slice_length,
+    _shaped_slice_length, _nested_length, _concat_length,
+    _aggregate_length, _conversion_length, _not_length, _not_call_length,
+    _and_length, _shift_length, _conditional_length and
+    _constrained_length. xsim reports "Array sizes do not match" for all
+    but the last.
+- A type conversion to a STD.STANDARD array type (BIT_VECTOR, STRING,
+  ...) of an object whose length is known only at run time is a
+  conversion (9.3.6; F-K-V180, owner-approved for m45).
+  - Analysis stores such a type mark as its STANDARD row, with no
+    declaration. fsim read `bit_vector(u)` inside a subprogram as a call
+    naming no visible function (FSIM-ELAB-VHNAME-001).
+  - The conversion now takes its target subtype from typing.
+  - STRING and another one-dimensional array of CHARACTER convert both
+    ways, statically or at run-time lengths. fsim rejected STRING(c) of such
+    an array in every context (an assignment, a return, a report, "="), and
+    a CHARACTER-array conversion of a run-time STRING.
+    - STRING(c) has c's characters and bounds; a constrained STRING subtype
+      gives its own bounds (9.3.6 b), and a run-time length that does not
+      match fails the conversion where it is evaluated.
+    - A declared array of STANDARD's CHARACTER takes CHARACTER's element
+      identity, as STRING does: its run-time-length values image as their
+      characters (5.7) and convert to and from STRING.
+    - Vivado xsim 2025.2.1 gives str4(c) the operand's bounds; fsim follows
+      9.3.6 b).
+  - A declared one-dimensional array converts to a constrained subtype of a
+    STANDARD array type (BIT_VECTOR, INTEGER_VECTOR, BOOLEAN_VECTOR, ...)
+    whose element type is its own, and back (9.3.6). fsim reported it "not
+    closely related" (FSIM-ELAB-VHCONV-003): the STANDARD type has no array
+    declaration to compare. A static length mismatch stays VHCONV-003; a
+    run-time one fails where the conversion is evaluated.
+  - Fixtures m45_standard_array_conversion_shaped (BIT_VECTOR and STRING
+    targets, run-time lengths), m45_string_character_array_conversion
+    (static), m45_standard_array_subtype_conversion, and
+    runtime_errors/m45_run_check_string_subtype_conversion_length and
+    _standard_subtype_conversion_length.
+- An attribute name whose prefix is a type conversion
+  (`BIT_VECTOR(u)'LENGTH`) is an error at analysis, FSIM-VHDL-TYPE-007
+  (8.1: prefix ::= name | function_call; F-K-V181, owner-approved for m45).
+  - fsim rejected it before only at elaboration (FSIM-ELAB-HIR-001).
+  - Vivado xsim 2025.2.1 accepts it, which is an extension.
+  - A qualified expression as a prefix (`T'(x)'LENGTH`) was already a
+    syntax error (FSIM-VHDL-PARSE-120); xsim rejects it as well.
+  - Fixture analysis_errors/m45_conversion_attribute_prefix.
+- RESIZE's NEW_SIZE and TO_UNSIGNED's and TO_SIGNED's SIZE may be any
+  NATURAL expression (16.8.5.3; F-K-V179).
+  - A size known only at run time gives the result NEW_SIZE-1 downto 0
+    then. The target's length is checked when the assignment executes.
+  - The attribute of such a call (`resize(a, n)'length`) reads the result.
+  - fsim used to stop elaboration with FSIM-ELAB-VHNUM-002.
+  - Fixtures m45_numeric_dynamic_size and
+    runtime_errors/m45_run_check_numeric_dynamic_size; xsim agrees.
+
+## Containers held by class objects, class enumeration typedefs (BD2 round m45)
+
+- The array locator methods of a queue held by an object
+  (`st.q.find_index with (...)`, IEEE 1800-2023 7.12.1) are lowered from
+  the held container (F-K-SV47).
+- `num()` and the other query methods of a held container
+  (`$sformatf("%0d", obj.aa.num())`) have their int width (7.9.1).
+- A string element of a container held by an object
+  (`st.names[7] = "seven"`, 7.4, 7.8) is written as a string (F-K-SV48).
+- An enumeration typedef selected from a class (`C::t`, `p::C::t`,
+  `C#(8)::t`; 8.23, 8.25.1) keeps its name and the specialization's actuals
+  (F-K-SV49). Its values keep their literals and methods (6.19.5), in the
+  same file and in a library compiled apart.
+  - The loop variable of `foreach (obj.aa[k])` over an associative
+    property indexed by such a typedef has that typedef's type (12.7.3).
+    This holds in a module that does not import the class's package.
+- A container query whose receiver lowers to no container is reported, no
+  longer a silent 0 (F-K-SV50).
+- Fixtures m45_sv_class_held_containers_scoped_enum and
+  m45_sv_param_class_scoped_enum, plus the workspace case
+  sv-library-class-scoped-typedef-from-another-file. Vivado xsim 2025.2.1
+  agrees.
+
+## VHDL aggregates, extended identifiers, local packages, port and generic actuals, generate targets (BD2 round m45)
+
+- A string literal in a range choice of an aggregate of scalar elements is
+  a slice (`(3 downto 0 => "1010")`, IEEE 1076-2008 9.3.3.3, 9.3.2). This
+  now holds for a user array type of BIT too (F-K-V151); it used to fail
+  with VHARRAYAGG-009. Fixture m45_aggregate_string_slice_named_array;
+  xsim agrees.
+- An extended identifier and a basic identifier of the same letters are
+  different identifiers (15.4.3; F-K-V155, F-K-V162).
+  - Example: `\al\` beside `al`. Each object now has its own hierarchy
+    path, and 'PATH_NAME prints `:t:\al\` (16.2.5).
+  - Functions, deferred constants and physical units now keep the two
+    names apart.
+  - Before: an alias `\al\` beside a signal `al` failed in DesignIR; two
+    signals shared one path; `f.x` beside a signal `\f\` gave TYPE-001;
+    a unit `\u\` beside `u` gave a wrong value.
+  - Fixtures m45_extended_identifier_*; xsim agrees except for its own
+    'PATH_NAME printing.
+- Objects declared in a package declared in an architecture, block or
+  generate region have storage in each instance of that region (4.7,
+  14.4.2.1; F-K-V156). They used to fail with HIR-001. Fixture
+  m45_architecture_local_package_objects.
+- The driving value of a split formal is 'Z' for the elements its driver
+  does not drive (VHPI vhpiDrivers, IEEE 1076-2019 14.7.3; F-K-V159). It
+  used to be X.
+- NUMERIC_STD.TO_INTEGER's metavalue warning has the package body's text
+  ("NUMERIC_STD.TO_INTEGER: metavalue detected, returning 0") and is
+  given at every call, as the body asserts (F-K-V163). Fixture
+  m45_numeric_to_integer_metavalue_each_call.
+- A port or generic actual expression of a length other than its formal's
+  is an elaboration error (6.5.6.3, 14.3.3.2; F-K-V172).
+  - Ports give VHARRAY-006 and generics GENERIC-008.
+  - This covers literals, aggregates, qualified expressions,
+    concatenations and constants.
+  - fsim used to read `"101"` for a bit_vector(3 downto 0) port as 1101.
+  - Fixtures elaboration_errors/m45_port_*_actual_length and
+    m45_generic_*_actual_length; xsim rejects each (VRFC 10-9565).
+- In a generate statement, a signal assignment target whose static index
+  or slice bound lies outside its prefix's range is an elaboration error
+  (VHARRAYSEL-003; 14.5.5, 14.7.2, 8.4, 8.5; F-K-V175). This covers every
+  dimension. It used to give a false DRV-001 "multiple sources". Fixtures
+  elaboration_errors/m45_generate_*; xsim rejects each.
+
+## Reports of elaboration-time evaluations (BD2 round m45)
+
+- A report statement or failed assertion in a function that computes a
+  constant's value or an index bound now reports at elaboration, as it
+  would at run time (IEEE 1076-2008 14.4.2.1, 14.4.2.5, 10.3, 10.4;
+  F-K-V183).
+  - fsim used to drop these reports. An error-severity assertion in an
+    unread constant's initializer never fired.
+  - Severity note and warning print and elaboration continues. Severity
+    error, or a failure, stops elaboration, as for a signal's initializer.
+  - The function runs once per elaboration of the declaration. A scalar
+    constant whose call reports is read from that value; fsim used to run
+    the call again for reads (in a signal initializer and at run time).
+  - Fixture m45_vhdl_constant_initializer_reports.
+- Two instances that evaluate the same initializer each print its reports
+  (F-K-V174P). fsim keeps the reports with the reused value. Fixture
+  m45_vhdl_elaboration_memo_reports.
+- Vivado xsim 2025.2.1 gives the same values in both fixtures but prints
+  none of the initializers' reports.
+
+## PSL syntax and verification units (BD2 round m45)
+
+- A PSL verification unit is a library unit (IEEE 1076-2008 13.1; IEEE
+  1850-2010 7.2, 7.2.1; F-K-V153).
+  - `vunit v (e)` resolves its names in entity e's region and runs in
+    every instance of e.
+  - `vunit v (e(a))` resolves them in architecture a's region and runs in
+    instances of a.
+  - Both forms work across files and separate compiles. They used to give
+    PSL-020.
+  - An m44 fixture whose entity-bound unit named architecture-local
+    objects was not LRM source and was corrected.
+- Formal parameter lists have the 1850 form (6.5, Syntax 6-57):
+  `const n; sequence s` separated by `;`, each `Param_Spec id {, id}`
+  (F-K-V168).
+  - The old name-first form with `,` separators and `:=` defaults is
+    rejected.
+  - A const formal may appear in any expression (6.5.1; F-K-V169).
+  - The name of a declaration's body followed by a parenthesized formal is
+    checked at analysis (F-K-V167).
+- The VHDL-flavor DEF_SYM is `is` (4.3.2.9, Syntax 4-10). `=` and `:=` are
+  rejected (F-K-V170).
+- The VHDL-flavor range is `to` (4.3.2.7), and `eventually!` takes no range
+  (6.2.1.3.3). The Verilog-flavor `:` is rejected (F-K-V173). Fixtures
+  analysis_errors/m45_psl_*.
+- A PSL assertion failure is reported at its directive's file, line and
+  column (F-K-V171). It used to be a synthetic location.
+
+## SystemVerilog foreach over selected collections, type-parameter calls, type operators, library classes (BD2 round m45)
+
+- `foreach (h.m[k])` iterates a collection selected through another object
+  by its type (IEEE 1800-2023 12.7.3; F-K-SV35, F-K-SV41).
+  - An associative level is iterated with first/next, and its loop
+    variable has the index type.
+  - This includes a key that is a class handle, a typedef'd container and
+    a library collection (F-K-SV44).
+  - These forms used to be iterated by bounds and fail with SVQUERY-003.
+  - The loop variable over a library collection takes its index type from
+    the compiled HIR when analysis builds the source HIR (owner Q-m45-17).
+    The parsed declaration only refers to it, so no source record is
+    rebuilt from a library type.
+- A static method called through a type parameter (`T::make()`,
+  `Tcreator::create_by_type(...)`) runs in the class the specialization
+  binds T to (8.25.1, 8.23; F-K-SV36, F-K-SV42). It used to be
+  unsupported, or to run in the default specialization.
+- `typedef type(e) t;` declares the type of e (6.18, 6.23; F-K-SV38).
+  It used to give UNSUPPORTED-024.
+- A class scope name whose qualifier is a source typedef of a library class
+  (`other_id::create()`, `mine::type_id::create()`) resolves when the
+  package is compiled apart (8.23, 3.12.1; F-K-SV40).
+- A container property of a library class written through a handle in a
+  separately compiled unit (`st.fixed[1] = 6`, `st.by_name["a"] = 3`) is
+  written to the property (7.4, 7.8; F-K-SV45). It used to read back 0 or
+  fail with HIR-001.
+- A string variable of an enclosing block is a string argument of
+  `$sformatf` in a nested block (21.3.3; F-K-SV46).
+- Fixtures m45_sv_selected_foreach_collections, m45_sv_dependent_static_call,
+  m45_sv_typedef_type_operator, m45_sv_package_assoc_foreach_index_types,
+  m45_sv_nested_block_sformatf_string, plus the workspace cases for
+  separately compiled libraries. Vivado xsim 2025.2.1 agrees.
+
+## Class constraint names bound by the semantic class specializations (BD2 round m45, owner Q-m45-25)
+
+- The frontend class specializer is retired. Each name of a class constraint
+  is bound in every specialization deriving the declaring class by the
+  semantic class specializer, at compile and at every object load (IEEE
+  1800-2023 18.5, 8.13, 8.15, 8.25). Each class property type and parameter
+  value the solver reads is the exact one of that specialization, and the
+  specialization identity is the semantic one the run-time object carries.
+- A name that is no class member is resolved by scope lookup from the class
+  (23.9, 26.3): a parameter, an enumeration literal (6.19) or a variable of
+  the enclosing design element (a state variable of the solve). The old
+  binder also looked the spelling up in a design-wide table of parameters
+  and in the enumerations of any property type; a name only those found is
+  no longer bound (strict LRM).
+- A parameter of a package or compilation unit is a constant of the solve;
+  a parameter of a module, interface or program has its instance's value
+  (23.10), never the declared default.
+- A random property whose type is an enumeration through a type parameter,
+  or an array of an enumeration, takes only the enumeration's values from
+  the specialized type (18.4).
+- The class parameter and layout errors are reported at compile from the
+  semantic specializer under the codes the frontend used
+  (FSIM-SV-CLASS-SPEC-001..012), for parameterized classes too. Fixtures
+  analysis_errors/m45_sv_class_spec_*. Vivado xsim 2025.2.1 agrees for
+  SPEC-001, 003, 004 and 006. It accepts a repeated named actual and a mix of
+  named and positional actuals, both of which 23.3.2 and the A.4.1.1 grammar
+  exclude; a layout too large for the host (SPEC-010) is an fsim limit; and
+  fsim keeps one specialization per inherited interface class (SPEC-012).
+- Trace channel `sv-constraint-binding` records each bound name.
+- A built-in packed integral type actual is identified by its range and
+  state, so `C #()` with a default `logic [3:0]` and `C #(logic [3:0])` (or
+  `C #(reg [3:0])`) are one specialization with one set of static
+  properties (6.22.1, 8.25; F-K-SV60). The frontend specializer's unit
+  tests of correct behavior are kept as the run fixture
+  m45_sv_class_specialization_identities (matching actuals, `#()` default,
+  string defaults, method-local typedefs, automatic class methods; Vivado
+  xsim 2025.2.1 agrees) and the semantic specializer test (override slots).
+
+## type(this), `this` contexts, solve-before variables, definitive class actual errors (BD2 round m45)
+
+- `type(this)` in a non-static method is the class handle type of the
+  enclosing class's current specialization (6.23, 8.11, 8.25; F-K-SV58,
+  owner Q-m45-24): it is built as `C #(.P1(P1), ...)` with each parameter
+  bound to its own formal. Fixture m45_sv_type_this (Vivado xsim 2025.2.1
+  stops with SIGSEGV on type(this); the values are the LRM's).
+- An object typed `type(h)` with h a class handle is a handle of h's class
+  and selects its members (6.23; F-K-SV64, previously "unsupported name
+  expression" at elaboration), in a method and at module level. Fixture
+  m45_sv_type_operator_handle (xsim PASS for the module's object; SIGSEGV
+  on the method-local one).
+- Typedefs selected through a class scope are typed by the semantic
+  specializer only (owner Q-m45-25 R3b: the frontend substitution of
+  `C #(...)::t`, src/frontend/class_selected_type.cpp, is deleted). A
+  typedef of a specialization as the scope (`typedef C #(8) c8_t;
+  c8_t::t`) selects the typedef of C #(8) (6.18, 8.25.1; F-K-SV65,
+  previously C's defaults: 2 bits for 8); a typedef a specialized base
+  declares (`D::t`, D extends B #(8); `E #(6)::t`, E #(N) extends B #(N))
+  is the base specialization's (8.13); a static call through a class
+  typedef of a specialization (`D #(bit)::type_id::create()`) runs in the
+  class that typedef denotes in D #(bit). A package typedef's actuals
+  that name the package's parameters mean them wherever the typedef is
+  used (26.3; `pkg::cp_t::t`, cp_t = PC #(PW)). Fixture
+  m45_sv_class_scope_through_typedef_base (xsim PASS).
+- `this` outside a non-static method, constraint, inline constraint or class
+  covergroup is FSIM-SV-SEM-483 (8.11, owner Q-m45-26 strict): in a static
+  method (F-K-SV61, previously accepted; xsim VRFC 10-865) and in a property
+  declaration, the UVM-style `static var type(this) m_inst;` included (xsim
+  SIGSEGV). Fixtures m45_sv_this_static_method,
+  m45_sv_type_this_static_property.
+- A solve-before ordering names random variables only (18.5.10): a
+  non-random variable is FSIM-SV-SEM-484 (F-K-SV62, previously accepted;
+  xsim VRFC 10-9234 once the class is randomized); a `randc` one stays
+  FSIM-SV-CLASS-030. Fixture m45_sv_solve_before_nonrandom. The
+  class HIR unit test's source had such an ordering and an unimplemented
+  pure constraint in a concrete class (18.5.2); it is corrected.
+- A class type's actual errors that hold in every context (an unknown or
+  missing parameter, a wrong-kind actual, an actual that reads a variable,
+  net or port) are reported at compile even where the class type is only
+  specialized speculatively, such as a module variable's type (8.25, 6.20.2;
+  F-K-SV63). An actual that only does not fold at compile (a module or
+  enclosing-class parameter) is specialized where its value is known.
+  Duplicate and mixed actuals are rejected first by the parameter value
+  assignment rules (FSIM-SV-SEM-018, FSIM-SV-SEM-019).
+
+## One foreach statement, typed loop variables, one foreach plan (BD2 round m45, owner Q-m45-19/20)
+
+- A procedural foreach statement is kept as one statement over all its
+  positions, and its body is written once (IEEE 1800-2023 12.7.3).
+  - Before, the parser rewrote an array foreach into nested loops, spelling
+    each loop variable's type and bounds from parser tables.
+  - The parser tables, the generated loops, the foreach break marker and
+    the compiled foreach index types are deleted.
+- Each loop variable is automatic and typed by the collection.
+  - An associative position takes the index type.
+  - Any other position takes int.
+  - The type comes from the specialization the statement runs in.
+- One semantic helper (the foreach plan) decides how each position is
+  iterated, per specialization, from the typed collection:
+  - by the bounds of the element it selects (20.7);
+  - by dimension number when every dimension is fixed, or when an omitted
+    position comes before it;
+  - by first/next for an associative array (7.9.4, 7.9.5);
+  - over a string's characters (6.16).
+  - The lowerer, the constant evaluator (its tree walk, and its compiled
+    programs for the bounded forms) and the class-body executor all iterate
+    from it. The class-body executor reads the plan analysis recorded for
+    each specialization of the method (`SpecializedClassMethod::foreach_plans`,
+    FSIMSVCS 9).
+  - VPI (37.12, 37.51): every loop variable of a foreach statement is a
+    variable of its scope, a string foreach's too (`foreach (str[k])` now
+    lists `k`), with its type: vpiIntVar for a position that is not
+    associative, the index type's variable kind for an associative one.
+- An omitted loop variable iterates no dimension (12.7.3: "Loop variables
+  may be omitted to indicate no iteration over that dimension").
+- "foreach-loop variables are read-only" (12.7.3): an assignment to any
+  loop variable is FSIM-ELAB-SVFOREACH-004. It used to apply to a string
+  foreach only.
+- "It shall be an error for any loop variable to have the same identifier
+  as the array" (12.7.3): FSIM-ELAB-SVFOREACH-003.
+- An associative or string position after an omitted one iterates an
+  element no loop variable selects. The LRM gives it no meaning, so it is
+  FSIM-ELAB-SVFOREACH-001 (lead decision).
+- More loop variables than the array's dimensions is FSIM-SV-SEM-420
+  (12.7.3).
+  - The dimensions are unpacked, then packed, and a string element counts
+    as one dimension.
+  - It is reported at analysis, called or not (owner K5: a moved rule
+    keeps its analysis code), for every collection whose dimensions do not
+    depend on a type parameter, a property through a class handle
+    (`h.m[i, j, k]`) included. A collection whose dimensions a type
+    parameter decides has them only in a specialization: it is checked by
+    that specialization's plan where it is elaborated, so code of a
+    specialization never elaborated is not checked. The parser used to
+    check only types it could spell.
+  - An integer atom element has one [n-1:0] dimension (7.4.1, 20.7):
+    `int m[2]; foreach (m[i, j, k])` is SEM-420 (it was accepted; xsim
+    VRFC 10-9240). An enumeration or packed structure element is not counted
+    yet (owner question Q-m45-28).
+  - A string has one dimension, so `foreach (text[i, j])` over a string is
+    SEM-420. It used to be SVFOREACH-001.
+- A loop variable's `type(...)` is no type operator written in the source,
+  so FSIM-SV-SEM-482 (6.23) does not apply to it.
+- VPI: a declaration typed by `type(e)` gets the typespec of e's type
+  (37.33). The foreach statement's vpiVariables are its written loop
+  variables (37.51).
+
+## Members of function and method results, dependent selections in class bodies (BD2 round m45, owner Q-m45-29)
+
+- A member selected from a call's result (`f().a`, `f().in.x`, `k.get().a`,
+  IEEE 1800-2023 7.2, 13.4.1) evaluates the call once and selects from its
+  result. Packed results extract the member's bits. Unpacked results are
+  captured and read through the value path. The member has its declared
+  width and signedness (11.8.1), so a `byte` member extends by its context
+  (11.8.2).
+- A class property declared with a structure that has a packed image is
+  stored as that image. A `return` of it, or passing it as an argument,
+  converts the image to the unpacked value, as an assignment does
+  (F-K-SV72).
+- Compile reports a misspelled member of a plain function call's result
+  (`fu().nosuch`) as FSIM-SV-SEM-485 when the call names its function
+  lexically (23.9, 26.3). The lookup order is:
+  - the enclosing regions, innermost first (a generate block's function
+    hides the module's);
+  - else an explicit import of the name;
+  - else exactly one wildcard-imported package that declares it.
+
+  The result type resolves where the function is declared, so a package
+  structure the caller does not import is still known. A class method's
+  result resolves in the declaring class, never in the caller's scope
+  (8.4, 8.25).
+- The deliberate limits (lead decision, owner Q-m45-29) are reported at
+  elaboration as FSIM-ELAB-SVSELECT-002, with the reason:
+  - a function found only by the upward hierarchical search (23.8), which
+    depends on where the module is instantiated;
+  - a result whose type a specialization decides (a class type parameter,
+    8.25).
+
+  A module that is never elaborated does not report these.
+- A selection in a parameterized class's body (`t.id` with `T t`) binds in
+  the class scope of each specialization being lowered (8.25). A unit that
+  shares the body among specializations does not bind it.
+- A class whose base is its own type parameter (`class C #(type T = B)
+  extends T`, 8.25, 8.13) inherits the members of the class each
+  specialization binds T to (F-K-SV77, R3c). Analysis types no member that
+  only that base would declare. The member is bound in each specialized
+  unit: a property selection, a method call, a function called without
+  parentheses, and a task or function call written as a statement. This
+  holds through a handle (`c.b`, `c.get()`, `c.t(x);`), in the class's body
+  (bare and through `this`), and for static methods (8.10). A
+  specialization whose base declares no such member reports
+  FSIM-ELAB-SVSELECT-002 ("method 'get' cannot be called: ..."), as xsim
+  rejects it at xelab (VRFC 10-2991). The built-in pre_randomize and
+  post_randomize called explicitly do nothing when no class of the chain
+  declares them (18.6.2). randomize, srandom, get_randstate and
+  set_randstate are always the built-in methods (18.6.1, 18.13).
+- An array reduction (`sum`, `product`, `and`, `or`, `xor`, 7.12.3) of an
+  object's container property (`p.q.sum()`) has the element type's
+  signedness, as one of an array named directly does (F-K-SV69). A `byte`
+  queue's sum is therefore a signed byte in a self-determined context and
+  in a comparison. Vivado xsim 2025.2.1 prints 0 for
+  `(q.sum() with (item)) < 0` over a negative sum; fsim gives the with
+  expression's type (the element's), as 7.12.3 states.
+- A reduction's with clause on an object's container property
+  (`p.q.sum() with (int'(item))`, `with (item > 50)`, in a class method
+  too) takes any integral expression, as one on an array named directly
+  does: both lower through one reduction lowering (F-K-SV78). The result
+  has the with expression's width and signedness ("the width of the
+  reduction method result shall be the same as the width of the expression
+  in the with clause", 7.12.3), so over a `byte` queue {100, 31}
+  `sum() with (item - 8'sd1)` is 8'h81, which an `int` reads as -127;
+  fsim read 129 before m45, for an array named directly too. Vivado xsim
+  2025.2.1 prints 129 (the context's width) and 0 for
+  `p.q.sum() with (int'(item))`; fsim follows 7.12.3.
+- Class property access at run time indexes each class layout once
+  (property name, handle view, member name) instead of searching the
+  object's property list (F-K-SV68); behavior is unchanged.
+- A foreach loop variable over an associative-array property of a class
+  from a separately compiled package (`foreach (st.by_enum[k])`) has the
+  array's index type (12.7.3, 7.8), as in a single compile. An m45 build
+  typed it `int` (FSIM-ELAB-SVTYPE-004, SVCONTAINER-017) because the
+  compiled-class binder never bound the operand of a type operator
+  (F-K-SV79). The m44 behavior is restored.
+- A foreach loop variable may select the one dimension of a packed
+  structure or union element (`ps_t m[2]; foreach (m[i, j])`), as of an
+  enumeration or integer atom element: each is integral (6.11.1), and the
+  array query functions describe a dimension of an integral type (20.7;
+  owner Q-m45-33). One loop variable more is FSIM-SV-SEM-420 (12.7.3); before
+  m45 neither was checked. `$dimensions`, `$size` and the other query
+  functions are unchanged. Vivado xsim 2025.2.1 rejects a loop variable over
+  a packed structure element (VRFC 10-9240).
+- Packed dimensions over a typedef that is itself packed dimensions over a
+  named type (`typedef e_t [1:0] pair_t; pair_t [2:0] x;`) hold the whole
+  inner element (7.4.1): `$bits(x)` is 192 for a 32-bit enumeration. An m45
+  build composed it from the typedef before the typedef was composed and
+  lost the enumeration's width (6 bits, F-K-SV80). Vivado xsim 2025.2.1
+  rejects packed dimensions over an enumeration (VRFC 10-3184), which 7.4.1
+  allows.
+- A plain `new` assigned to a property or variable constructs the target's
+  class (8.7). It does not construct a type of the same spelling visible
+  in the caller.

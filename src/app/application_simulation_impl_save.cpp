@@ -245,6 +245,7 @@ void Simulation::Impl::uvm_run_state_io(runtime::RunStateArchive& archive)
     archive.io(uvm_phase_objects);
     archive.io(uvm_run_test);
     archive.io(uvm_tlm_owners);
+    archive.io(uvm_tlm_port_shapes);
     archive.io(uvm_tlm_implementations);
     archive.io(uvm_analysis_connections);
     archive.io(uvm_sequence_sequencers);
@@ -262,6 +263,7 @@ void Simulation::Impl::reset_uvm_state()
     uvm_phase_objects.clear();
     uvm_run_test = { };
     uvm_tlm_owners.clear();
+    uvm_tlm_port_shapes.clear();
     uvm_tlm_implementations.clear();
     uvm_analysis_connections.clear();
     uvm_sequence_sequencers.clear();
@@ -577,7 +579,7 @@ Simulation::StateFileResult Simulation::Impl::read_state_file(
     // UVM state; the registry's clear returns the services to time zero.
     if (image.find("app.uvm") != nullptr) {
         std::vector<std::string> uvm_errors;
-        if (!runtime::load_section(image, "app.uvm", 1U,
+        if (!runtime::load_section(image, "app.uvm", 3U,
                 [this](runtime::RunStateArchive& archive) {
                     uvm_run_state_io(archive);
                 },
@@ -654,12 +656,11 @@ void Simulation::Impl::register_save_sections()
         archive.io(reset_value);
         archive.io(coverage_execution_state);
         archive.io(stopped_covergroups);
-        archive.io(numeric_metavalue_reports);
         archive.io(foreign_structure);
     };
     section_registry.add({
         .name = "app.control",
-        .version = 2U,
+        .version = 3U,
         .save = control_io,
         .restore = control_io,
         // The class S members of the application (docs/run-state-
@@ -790,7 +791,7 @@ void Simulation::Impl::register_save_sections()
     // the audit refuses the save while one holds state.
     section_registry.add({
         .name = "app.uvm",
-        .version = 1U,
+        .version = 3U,
         .save = [this](RunStateArchive& archive) { uvm_run_state_io(archive); },
         .present = [this] { return uvm_state_present(); },
         .clear = [this] {
@@ -959,6 +960,21 @@ void Simulation::Impl::register_save_sections()
         }
         interpreter->refresh_sva_actions();
     };
+    // The VHDL PSL directives (gate BD2 F-K-V123): the attempts, their
+    // sample histories, the coverage counts and the controls. The sampling
+    // processes, with their prev() registers, are the engine's processes.
+    section_registry.add({
+        .name = "app.vhdl_psl",
+        .version = 1U,
+        .save = [this](RunStateArchive& archive) { vhdl_psl->run_state_io(archive); },
+        .restore = [this](RunStateArchive& archive) { vhdl_psl->run_state_io(archive); },
+        .present = [this] { return vhdl_psl && vhdl_psl->active(); },
+        .clear = [this] {
+            if (vhdl_psl) {
+                vhdl_psl->clear_run_state();
+            }
+        },
+    });
     section_registry.add({
         .name = "app.assertions",
         .version = 3U,

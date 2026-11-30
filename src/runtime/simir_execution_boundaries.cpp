@@ -867,6 +867,20 @@ void Interpreter::Impl::execute_stochastic_queue(
     run_stochastic_queue(storage, operation, scheduler.now());
 }
 
+void Interpreter::Impl::execute_vhdl_psl_api(
+    ProcessState& process, const VhdlPslApi& operation)
+{
+    ProcessVhdlApiStorage storage { *this, process, std::nullopt };
+    run_vhdl_psl_api(storage, operation);
+}
+
+void Interpreter::Impl::execute_vhdl_psl_sample(
+    ProcessState& process, const VhdlPslSample& operation)
+{
+    ProcessVhdlApiStorage storage { *this, process, std::nullopt };
+    run_vhdl_psl_sample(storage, process.id, operation);
+}
+
 void Interpreter::Impl::execute_vhdl_assert_api(
     ProcessState& process, const VhdlAssertApi& operation)
 {
@@ -1995,44 +2009,14 @@ void Interpreter::Impl::handle_boundary(
     }
     if (const auto* api
         = fsim::runtime::simir::operation_get_if<VhdlPslApi>(&operation)) {
-        const bool query = api->kind == VhdlPslApiKind::assert_failed
-            || api->kind == VhdlPslApiKind::is_covered
-            || api->kind == VhdlPslApiKind::get_cover_assert
-            || api->kind == VhdlPslApiKind::is_assert_covered;
-        const bool set = api->kind == VhdlPslApiKind::set_cover_assert;
-        const bool clear = api->kind == VhdlPslApiKind::clear_state;
-        if ((!query && !set && !clear)
-            || (query && (!api->destination || api->enable))
-            || (set && (api->destination || !api->enable))
-            || (clear && (api->destination || api->enable))) {
-            process.pc = instruction;
-            fail(process, "VHDL PSL API operation is invalid");
-        }
-        if (!vhdl_psl_api_hook) {
-            process.pc = instruction;
-            fail(process, "VHDL PSL API service is unavailable");
-        }
-        if (!process.executor) {
-            process.pc = instruction;
-            fail(process, "VHDL PSL API boundary requires an executor");
-        }
-        std::optional<bool> enable;
-        if (api->enable) {
-            const auto value = process.executor->read_register(*api->enable, 1U);
-            if (value.width() != 1U || value.is_logic9()
-                || value.low_word().bval != 0U) {
-                process.pc = instruction;
-                fail(process, "VHDL PSL API enable value is not BOOLEAN");
-            }
-            enable = (value.low_word().aval & 1U) != 0U;
-        }
-        const auto result = vhdl_psl_api_hook(api->kind, enable);
-        if (api->destination) {
-            process.executor->write_register(
-                *api->destination,
-                PackedLogic4::from_aval_bval(
-                    1U, result ? 1U : 0U, 0U));
-        }
+        ProcessVhdlApiStorage storage { *this, process, instruction };
+        run_vhdl_psl_api(storage, *api);
+        return;
+    }
+    if (const auto* sample
+        = fsim::runtime::simir::operation_get_if<VhdlPslSample>(&operation)) {
+        ProcessVhdlApiStorage storage { *this, process, instruction };
+        run_vhdl_psl_sample(storage, process.id, *sample);
         return;
     }
     if (const auto* api

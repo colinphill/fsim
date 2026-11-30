@@ -115,12 +115,6 @@ set(FSIM_VHDL_COVERAGE_POINTS_IMPLEMENTATION
   "${FSIM_SOURCE_DIR}/src/frontend/vhdl_coverage_points.cpp")
 set(FSIM_VHDL_COVERAGE_POINTS_TEST
   "${FSIM_SOURCE_DIR}/tests/elaboration/vhdl_coverage_points_test.cpp")
-set(FSIM_COVERAGE_BRANCHES
-  "${FSIM_SOURCE_DIR}/include/fsim/elaboration/coverage_branches.hpp")
-set(FSIM_COVERAGE_BRANCHES_IMPLEMENTATION
-  "${FSIM_SOURCE_DIR}/src/frontend/coverage_branches.cpp")
-set(FSIM_COVERAGE_BRANCHES_TEST
-  "${FSIM_SOURCE_DIR}/tests/elaboration/coverage_branches_test.cpp")
 set(FSIM_COVERAGE_LINE_STATE
   "${FSIM_SOURCE_DIR}/include/fsim/runtime/coverage_line_state.hpp")
 set(FSIM_COVERAGE_LINE_STATE_IMPLEMENTATION
@@ -1262,9 +1256,6 @@ foreach(FSIM_INPUT IN ITEMS
     "${FSIM_VHDL_COVERAGE_POINTS}"
     "${FSIM_VHDL_COVERAGE_POINTS_IMPLEMENTATION}"
     "${FSIM_VHDL_COVERAGE_POINTS_TEST}"
-    "${FSIM_COVERAGE_BRANCHES}"
-    "${FSIM_COVERAGE_BRANCHES_IMPLEMENTATION}"
-    "${FSIM_COVERAGE_BRANCHES_TEST}"
     "${FSIM_COVERAGE_LINE_STATE}"
     "${FSIM_COVERAGE_LINE_STATE_IMPLEMENTATION}"
     "${FSIM_COVERAGE_LINE_STATE_TEST}"
@@ -2811,12 +2802,6 @@ file(READ "${FSIM_VHDL_COVERAGE_POINTS_IMPLEMENTATION}"
   FSIM_VHDL_COVERAGE_POINTS_IMPLEMENTATION_CONTENTS)
 file(READ "${FSIM_VHDL_COVERAGE_POINTS_TEST}"
   FSIM_VHDL_COVERAGE_POINTS_TEST_CONTENTS)
-file(READ "${FSIM_COVERAGE_BRANCHES}"
-  FSIM_COVERAGE_BRANCHES_CONTENTS)
-file(READ "${FSIM_COVERAGE_BRANCHES_IMPLEMENTATION}"
-  FSIM_COVERAGE_BRANCHES_IMPLEMENTATION_CONTENTS)
-file(READ "${FSIM_COVERAGE_BRANCHES_TEST}"
-  FSIM_COVERAGE_BRANCHES_TEST_CONTENTS)
 file(READ "${FSIM_COVERAGE_LINE_STATE}"
   FSIM_COVERAGE_LINE_STATE_CONTENTS)
 file(READ "${FSIM_COVERAGE_LINE_STATE_IMPLEMENTATION}"
@@ -4573,7 +4558,7 @@ foreach(FSIM_VHDL_2019_SEQUENTIAL_BLOCK_POLICY IN ITEMS
     "input.kind == frontend::StatementKind::Block"
     "add_statement_regions"
     "missing VHDL sequential block scope"
-    "const auto lower_block = [&](const std::string_view label,"
+    "const auto lower_block = [&](const std::string_view label)"
     "const auto restore_scope = [&]"
     "hir_process_scope_ = nested_scope.value_or(hir_process_scope_)"
     "const bool scope_level = !label.empty() || nested_scope.has_value()"
@@ -5829,25 +5814,6 @@ foreach(FSIM_VHDL_COVERAGE_POINT_POLICY IN ITEMS
   if(FSIM_INDEX EQUAL -1)
     message(FATAL_ERROR
       "VHDL coverage statement discovery lost resource policy: ${FSIM_VHDL_COVERAGE_POINT_POLICY}")
-  endif()
-endforeach()
-
-foreach(FSIM_COVERAGE_BRANCH_POLICY IN ITEMS
-    "maximum_sources { 1U << 16U }"
-    "maximum_statements { 1U << 20U }"
-    "maximum_arms { 1U << 20U }"
-    "result.points.size() >= limits.maximum_arms"
-    "current.depth > limits.maximum_nesting"
-    "if, case, and conditional loop arms must be individually discovered"
-    "duplicate arm identities must not publish partial output"
-    "branch discovery nesting must be bounded")
-  string(FIND
-    "${FSIM_COVERAGE_BRANCHES_CONTENTS}${FSIM_COVERAGE_BRANCHES_IMPLEMENTATION_CONTENTS}${FSIM_COVERAGE_BRANCHES_TEST_CONTENTS}"
-    "${FSIM_COVERAGE_BRANCH_POLICY}"
-    FSIM_INDEX)
-  if(FSIM_INDEX EQUAL -1)
-    message(FATAL_ERROR
-      "coverage branch discovery lost resource policy: ${FSIM_COVERAGE_BRANCH_POLICY}")
   endif()
 endforeach()
 

@@ -20,6 +20,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <unordered_map>
 #include <optional>
 #include <set>
 #include <span>
@@ -726,6 +727,36 @@ class AnalysisOrderValidator {
           }
         }
         break;
+      case frontend::UnitKind::VhdlPslVerificationUnit:
+        // A verification unit bound to an entity, or an entity and
+        // architecture, of its library depends on that unit (IEEE 1850-2010
+        // 7.2; IEEE 1076-2019 13.5): it is analyzed before.
+        if (unit.vhdl_psl_verification_unit) {
+          const auto& target = unit.vhdl_psl_verification_unit->target_tokens;
+          if (target.size() == 1U || target.size() == 4U) {
+            const auto entity = context_lookup_name(target.front().text);
+            if (!validate_dependency(entities_,
+                    primary_key(library, entity), "entity", unit, unit.span)) {
+              report("FSIM-FE-VHORDER-007",
+                  "VHDL entity '" + library + "." + target.front().text
+                      + "' must be analyzed before PSL verification unit '"
+                      + unit.name + "' bound to it",
+                  target.front().span);
+            } else if (target.size() == 4U
+                && !validate_dependency(architectures_,
+                    architecture_key(library, entity,
+                        context_lookup_name(target[2].text)),
+                    "architecture", unit, unit.span)) {
+              report("FSIM-FE-VHORDER-006",
+                  "VHDL architecture '" + library + "." + target.front().text
+                      + "(" + target[2].text
+                      + ")' must be analyzed before PSL verification unit '"
+                      + unit.name + "' bound to it",
+                  target[2].span);
+            }
+          }
+        }
+        break;
       default:
         break;
     }
@@ -1066,25 +1097,51 @@ void validate_vhdl_port_association_modes(
   }
 }
 
+// The identity of a declared identifier (IEEE 1076-2019 15.4): an extended
+// identifier's written text, a basic one's decoded name.
+std::string vhdl_declared_identity(const frontend::ParameterDeclaration& declaration)
+{
+  return support::is_extended_vhdl_identifier(declaration.vhdl_spelling)
+      ? declaration.vhdl_spelling
+      : declaration.name;
+}
+
 void validate_vhdl_package_declarations(
     const std::span<const frontend::DesignUnit> units,
     diagnostic::Engine& diagnostics,
     const bool allow_missing_package_bodies) {
+  // The package bodies by (library, package name), the first in unit order
+  // (gate BD2 m45, F-K-V162: no scan per package).
+  std::map<std::pair<std::string, std::string>, const frontend::DesignUnit*>
+      bodies;
+  for (const auto& candidate : units) {
+    if (candidate.kind == frontend::UnitKind::VhdlPackage
+        && !candidate.primary_name.empty()
+        && candidate.primary_name == candidate.name) {
+      bodies.try_emplace({ library_of(candidate), candidate.name }, &candidate);
+    }
+  }
   for (const auto& package : units) {
     if (package.kind != frontend::UnitKind::VhdlPackage
         || !package.primary_name.empty()) {
       continue;
     }
-    const auto package_library = library_of(package);
-    const auto body = std::ranges::find_if(
-        units, [&](const frontend::DesignUnit& candidate) {
-          return candidate.kind == frontend::UnitKind::VhdlPackage
-              && candidate.primary_name == package.name
-              && candidate.name == package.name
-              && library_of(candidate) == package_library;
-        });
+    const auto found_body = bodies.find({ library_of(package), package.name });
+    const auto body = found_body == bodies.end() ? units.end()
+        : units.begin()
+            + (found_body->second - units.data());
     if (body == units.end() && allow_missing_package_bodies) {
       continue;
+    }
+    std::optional<std::unordered_map<std::string,
+        const frontend::ParameterDeclaration*>> body_constants;
+    if (body != units.end()) {
+      auto& constants = body_constants.emplace();
+      for (const auto& candidate : body->parameters) {
+        if (candidate.kind == frontend::ParameterKind::Value) {
+          constants.try_emplace(vhdl_declared_identity(candidate), &candidate);
+        }
+      }
     }
     // A design-unit package instance (4.9) declares nothing at this level:
     // its copies of the template's deferred constants are completed by the
@@ -1093,15 +1150,14 @@ void validate_vhdl_package_declarations(
       if (declaration.kind != frontend::ParameterKind::Value) {
         continue;
       }
+      // The body's constant of the same identifier (15.4: `c` and `\c\`
+      // differ), the first in body order.
       const frontend::ParameterDeclaration* completion = nullptr;
-      if (body != units.end()) {
-        const auto found = std::ranges::find_if(
-            body->parameters, [&](const auto& candidate) {
-              return candidate.kind == frontend::ParameterKind::Value
-                  && candidate.name == declaration.name;
-            });
-        if (found != body->parameters.end()) {
-          completion = &*found;
+      if (body_constants) {
+        if (const auto found = body_constants->find(
+                vhdl_declared_identity(declaration));
+            found != body_constants->end()) {
+          completion = found->second;
         }
       }
       if (declaration.vhdl_deferred) {

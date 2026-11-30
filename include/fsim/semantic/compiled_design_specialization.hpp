@@ -956,6 +956,17 @@ public:
     vhdl_instances() const noexcept;
 
 private:
+    // The record the dependent member selection `record`
+    // (sv_dependent_select) denotes in this unit, bound once and kept in
+    // the resolution memo (IEEE 1800-2023 8.25); null when it binds
+    // nothing here.
+    [[nodiscard]] const sv::Expression* bound_dependent_select(
+        const sv::Expression& record) const;
+    // The task call the dependent method call statement `record`
+    // (task_marker sv_dependent_method) denotes in this unit, bound once
+    // and kept in the resolution memo; null when it binds nothing here.
+    [[nodiscard]] const sv::Statement* bound_dependent_task(
+        const sv::Statement& record) const;
     // This unit with another overlay and the same replacement records.
     [[nodiscard]] SpecializedHirUnit with_overlay(
         SpecializedHirOverlay overlay) const;

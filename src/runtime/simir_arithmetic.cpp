@@ -692,7 +692,8 @@ namespace fsim::runtime::simir {
   if ((width != 32 && width != 64)
       || value < integer_minimum(width)
       || value > integer_maximum(width)) {
-    throw std::invalid_argument("VHDL integer arithmetic overflow");
+    throw RunTimeCheckError(
+        RunTimeCheck::arithmetic, "VHDL integer arithmetic overflow");
   }
   return PackedLogic4::from_aval_bval(
       width, static_cast<std::uint64_t>(value), 0);
@@ -704,7 +705,8 @@ namespace fsim::runtime::simir {
   const auto value =
       checked_integer_operand(source);
   if (value == integer_minimum(source.width())) {
-    throw std::invalid_argument("VHDL integer arithmetic overflow");
+    throw RunTimeCheckError(
+        RunTimeCheck::arithmetic, "VHDL integer arithmetic overflow");
   }
   switch (operation) {
   case IntegerUnaryOperator::negate:
@@ -731,22 +733,25 @@ namespace fsim::runtime::simir {
   switch (operation) {
   case IntegerBinaryOperator::add:
     if (!checked_add_integer(lhs, rhs, minimum, maximum, result)) {
-      throw std::invalid_argument("VHDL integer arithmetic overflow");
+      throw RunTimeCheckError(
+        RunTimeCheck::arithmetic, "VHDL integer arithmetic overflow");
     }
     return packed_integer(result, width);
   case IntegerBinaryOperator::subtract:
     if (!checked_subtract_integer(lhs, rhs, minimum, maximum, result)) {
-      throw std::invalid_argument("VHDL integer arithmetic overflow");
+      throw RunTimeCheckError(
+        RunTimeCheck::arithmetic, "VHDL integer arithmetic overflow");
     }
     return packed_integer(result, width);
   case IntegerBinaryOperator::multiply:
     if (!checked_multiply_integer(lhs, rhs, minimum, maximum, result)) {
-      throw std::invalid_argument("VHDL integer arithmetic overflow");
+      throw RunTimeCheckError(
+        RunTimeCheck::arithmetic, "VHDL integer arithmetic overflow");
     }
     return packed_integer(result, width);
   case IntegerBinaryOperator::power: {
     if (rhs < 0) {
-      throw std::invalid_argument(
+      throw RunTimeCheckError(RunTimeCheck::arithmetic,
           "VHDL integer exponent must be nonnegative");
     }
     result = 1;
@@ -756,14 +761,16 @@ namespace fsim::runtime::simir {
       if ((exponent & 1U) != 0) {
         if (!checked_multiply_integer(
                 result, factor, minimum, maximum, result)) {
-          throw std::invalid_argument("VHDL integer arithmetic overflow");
+          throw RunTimeCheckError(
+        RunTimeCheck::arithmetic, "VHDL integer arithmetic overflow");
         }
       }
       exponent >>= 1U;
       if (exponent != 0) {
         if (!checked_multiply_integer(
                 factor, factor, minimum, maximum, factor)) {
-          throw std::invalid_argument("VHDL integer arithmetic overflow");
+          throw RunTimeCheckError(
+        RunTimeCheck::arithmetic, "VHDL integer arithmetic overflow");
         }
       }
     }
@@ -773,10 +780,12 @@ namespace fsim::runtime::simir {
   case IntegerBinaryOperator::remainder:
   case IntegerBinaryOperator::modulo:
     if (rhs == 0) {
-      throw std::invalid_argument("VHDL integer division by zero");
+      throw RunTimeCheckError(
+          RunTimeCheck::arithmetic, "VHDL integer division by zero");
     }
     if (lhs == minimum && rhs == -1) {
-      throw std::invalid_argument("VHDL integer arithmetic overflow");
+      throw RunTimeCheckError(
+        RunTimeCheck::arithmetic, "VHDL integer arithmetic overflow");
     }
     if (operation == IntegerBinaryOperator::divide) {
       return packed_integer(lhs / rhs, width);
@@ -796,7 +805,8 @@ namespace fsim::runtime::simir {
 void check_integer_range(
     const PackedLogic4& source,
     const std::int64_t lower,
-    const std::int64_t upper) {
+    const std::int64_t upper,
+    const RunTimeCheck check) {
   if (source.width() == 0U || source.width() > 64U) {
     throw std::invalid_argument(
         "VHDL integer range check requires an operand no wider than 64 bits");
@@ -819,8 +829,12 @@ void check_integer_range(
         "high-impedance value");
   }
   if (*value < lower || *value > upper) {
-    throw std::invalid_argument(
-        "VHDL integer subtype range check failed");
+    throw RunTimeCheckError(check,
+        check == RunTimeCheck::index_range
+            ? "VHDL index is outside the index range of its prefix"
+        : check == RunTimeCheck::length
+            ? "VHDL value length does not match the length of its target"
+            : "VHDL integer subtype range check failed");
   }
 }
 

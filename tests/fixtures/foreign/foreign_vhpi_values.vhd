@@ -38,6 +38,14 @@ architecture a of top is
   signal txt : string(1 to 5);
   signal p : pair;
   signal d1, d2, d3 : std_logic := '0';
+  -- A one-dimensional array of an enumeration type: its native format is
+  -- vhpiSmallEnumVecVal; a scalar format cannot represent the value of
+  -- several elements (IEEE 1076-2019 22.4, 23.19), only that of one.
+  type color is (red, green, blue, cyan, black);
+  type colors is array (0 to 4) of color;
+  signal pal : colors := (cyan, red, green, blue, black);
+  type colors1 is array (0 to 0) of color;
+  signal pal1 : colors1 := (0 => blue);
 begin
   main : process
     type int_ptr is access integer;

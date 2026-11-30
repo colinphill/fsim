@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "vhdl_parser_internal.hpp"
+#include "fsim/semantic/lookup_verify.hpp"
 #include "fsim/support/vhdl_identifier.hpp"
 #include "fsim/support/vhdl_standard_enumeration.hpp"
 
@@ -75,14 +76,12 @@ void move_vhdl_generic_subprogram_headers(std::vector<Token>& tokens)
     }
 }
 
-// Records the source spelling of the identifiers a unit declares (IEEE
-// 1076-2019 15.4, 19.4.3): those that follow an object, type, alias,
-// component, attribute, subprogram or loop keyword, and those listed before
-// the colon of an object, interface, record element or label declaration.
-// An identifier is declared before it is used (12.3), so its first such
-// occurrence in the unit is its declaration; a later spelling of the same
-// name does not replace it.
-void record_vhdl_spellings(
+// Verify mode (FSIM_VERIFY_LOOKUP_INDEXES=1) only: every identifier token of
+// the unit, (source offset, written text) in source order, for the HIR
+// builder's check of each declaration's vhdl_spelling against the tokens of
+// its own span (gate BD2 m44, F-K-V152). The parser sets vhdl_spelling from
+// the declaration's own name token; nothing reads this list in production.
+void record_vhdl_verify_identifiers(
     DesignUnit& unit, const std::vector<Token>& tokens)
 {
     if (unit.span.empty()) {
@@ -91,50 +90,18 @@ void record_vhdl_spellings(
     const auto offset_of = [](const Token& token) {
         return token.span.begin.offset;
     };
-    auto index = static_cast<std::size_t>(std::ranges::lower_bound(tokens,
-                                              unit.span.begin.offset, { },
-                                              offset_of)
-        - tokens.begin());
-    std::unordered_set<std::string> seen;
-    for (; index < tokens.size()
-         && tokens[index].span.begin.offset < unit.span.end.offset;
-         ++index) {
-        const auto& token = tokens[index];
-        if (token.kind != TokenKind::Identifier) {
-            continue;
-        }
-        bool declared = index > 0U
-            && tokens[index - 1U].kind == TokenKind::Identifier
-            && (vhdl_token_is(tokens[index - 1U], "signal")
-                || vhdl_token_is(tokens[index - 1U], "constant")
-                || vhdl_token_is(tokens[index - 1U], "variable")
-                || vhdl_token_is(tokens[index - 1U], "file")
-                || vhdl_token_is(tokens[index - 1U], "type")
-                || vhdl_token_is(tokens[index - 1U], "subtype")
-                || vhdl_token_is(tokens[index - 1U], "alias")
-                || vhdl_token_is(tokens[index - 1U], "component")
-                || vhdl_token_is(tokens[index - 1U], "attribute")
-                || vhdl_token_is(tokens[index - 1U], "function")
-                || vhdl_token_is(tokens[index - 1U], "procedure")
-                || vhdl_token_is(tokens[index - 1U], "for"));
-        if (!declared) {
-            auto next = index + 1U;
-            while (next + 1U < tokens.size()
-                && tokens[next].kind == TokenKind::Comma
-                && tokens[next + 1U].kind == TokenKind::Identifier) {
-                next += 2U;
-            }
-            declared = next < tokens.size()
-                && tokens[next].kind == TokenKind::Colon;
-        }
-        if (!declared) {
-            continue;
-        }
-        const auto decoded = detail::vhdl_name(token.text);
-        if (seen.insert(decoded).second && token.text != decoded) {
-            unit.vhdl_spellings.emplace_back(decoded, token.text);
+    for (auto token = std::ranges::lower_bound(
+             tokens, unit.span.begin.offset, { }, offset_of);
+         token != tokens.end()
+         && token->span.begin.offset < unit.span.end.offset;
+         ++token) {
+        if (token->kind == TokenKind::Identifier
+            && token->span.source_name == unit.span.source_name) {
+            unit.vhdl_verify_identifiers.emplace_back(
+                token->span.begin.offset, token->text);
         }
     }
+    std::ranges::sort(unit.vhdl_verify_identifiers);
 }
 
 }  // namespace
@@ -244,8 +211,10 @@ ParseResult VhdlParser::run()
             rewrite_vhdl_formal_conversions(unit, &design.units);
         }
     }
-    for (auto& unit : design.units) {
-        record_vhdl_spellings(unit, tokens_);
+    if (semantic::lookup_verify_enabled()) {
+        for (auto& unit : design.units) {
+            record_vhdl_verify_identifiers(unit, tokens_);
+        }
     }
     if (!pending_context.empty()) {
         error(Token { TokenKind::EndOfFile, { }, pending_context.front().span, { } },
@@ -403,16 +372,14 @@ std::optional<VhdlContextItem> VhdlParser::parse_context_item()
     if (!match(TokenKind::Semicolon)) {
         malformed = true;
     }
-    std::vector<std::string> unique_names;
+    std::unordered_set<std::string_view> unique_names;
     for (const auto& name : item.selected_names) {
         const auto part_count = selected_name_part_count(name);
         const bool valid_shape = context_kind == VhdlContextItemKind::LibraryClause ? part_count == 1
             : context_kind == VhdlContextItemKind::UseClause                        ? part_count >= 2
                                                                                     : part_count == 2;
-        if (!valid_shape || std::ranges::find(unique_names, name) != unique_names.end()) {
+        if (!valid_shape || !unique_names.insert(name).second) {
             malformed = true;
-        } else {
-            unique_names.push_back(name);
         }
     }
     if (malformed) {
@@ -475,6 +442,8 @@ bool VhdlParser::require_vhdl_standard(const Token& token,
 DesignUnit VhdlParser::parse_context_declaration(const Token& start)
 {
     DesignUnit unit;
+    const VhdlDeclarationIndexes::Frame unit_declarations{
+        declaration_indexes_, unit};
     unit.kind = UnitKind::VhdlContext;
     unit.language = Language::Vhdl2008;
     const auto name = expect_identifier("context name");
@@ -543,6 +512,8 @@ DesignUnit VhdlParser::parse_package(const Token& start, const bool body)
     vhdl_named_types_.clear();
     vhdl_named_type_kinds_.clear();
     DesignUnit unit;
+    const VhdlDeclarationIndexes::Frame unit_declarations{
+        declaration_indexes_, unit};
     unit.kind = UnitKind::VhdlPackage;
     unit.language = Language::Vhdl2008;
     const auto name = expect_identifier("package name");
@@ -720,8 +691,15 @@ void VhdlParser::parse_package_constant(DesignUnit& unit, const Token& start,
             pending != vhdl_pending_deferred_constants_.end()) {
             const auto references = [&](const auto& self, const Expression& node)
                 -> const Expression* {
+                // By identity (15.4): an extended name keeps its written
+                // spelling on the node (F-K-V162).
                 if (node.kind == ExpressionKind::Identifier
-                    && pending->second.contains(vhdl_name(node.text))) {
+                    && pending->second.contains(
+                        node.vhdl_selected_name_spelling
+                                && support::is_extended_vhdl_identifier(
+                                    *node.vhdl_selected_name_spelling)
+                            ? *node.vhdl_selected_name_spelling
+                            : vhdl_name(node.text))) {
                     return &node;
                 }
                 for (const auto& operand : node.operands) {
@@ -737,21 +715,19 @@ void VhdlParser::parse_package_constant(DesignUnit& unit, const Token& start,
                         + "' is named before its full declaration");
             }
             for (const auto& constant_name : names) {
-                pending->second.erase(vhdl_name(constant_name.text));
+                pending->second.erase(vhdl_identity_key(constant_name));
             }
         }
     } else if (deferred) {
         for (const auto& constant_name : names) {
             vhdl_pending_deferred_constants_[unit.name].insert(
-                vhdl_name(constant_name.text));
+                vhdl_identity_key(constant_name));
         }
     }
     for (const auto& constant_name : names) {
         const auto canonical = vhdl_name(constant_name.text);
-        if (std::any_of(unit.parameters.begin(), unit.parameters.end(),
-                [&](const ParameterDeclaration& existing) {
-                    return existing.name == canonical;
-                })) {
+        const auto identity = vhdl_identity_key(constant_name);
+        if (vhdl_declares("vhdl-package-constant-duplicate", unit.parameters, identity)) {
             error(constant_name, "FSIM-VHDL-SEM-020",
                 "duplicate package constant declaration '" + canonical + "'");
             continue;
@@ -762,6 +738,7 @@ void VhdlParser::parse_package_constant(DesignUnit& unit, const Token& start,
         };
         declaration.vhdl_deferred = deferred;
         declaration.vhdl_subtype_lexemes = type_lexemes;
+        declaration.vhdl_spelling = vhdl_written_spelling(constant_name);
         unit.parameters.push_back(std::move(declaration));
     }
 }
@@ -771,6 +748,8 @@ DesignUnit VhdlParser::parse_entity(const Token& start)
     vhdl_named_types_.clear();
     vhdl_named_type_kinds_.clear();
     DesignUnit unit;
+    const VhdlDeclarationIndexes::Frame unit_declarations{
+        declaration_indexes_, unit};
     unit.kind = UnitKind::VhdlEntity;
     unit.language = Language::Vhdl2008;
     const auto name = expect_identifier("entity name");
@@ -828,6 +807,8 @@ DesignUnit VhdlParser::parse_entity(const Token& start)
             // Entity declarative constants (IEEE 1076-2008 3.2.3), retained
             // as local values after the generics.
             GenerateBody declarations;
+            const VhdlDeclarationIndexes::Frame declarations_declarations{
+                declaration_indexes_, declarations};
             declarations.constants = std::move(unit.parameters);
             parse_vhdl_generate_constant(declarations, previous());
             unit.parameters = std::move(declarations.constants);
@@ -936,17 +917,20 @@ void VhdlParser::add_vhdl_generic(DesignUnit& unit,
     const Token& name)
 {
     const auto canonical = generic.name;
-    const auto type_conflict = generic.kind == ParameterKind::Type && (vhdl_named_types_.contains(canonical) || std::ranges::any_of(unit.type_aliases, [&](const auto& declaration) {
-        return declaration.name == canonical;
-    }));
-    const auto object_conflict = std::any_of(unit.ports.begin(), unit.ports.end(),
-                                     [&](const SignalDeclaration& declaration) {
-                                         return declaration.name == canonical;
-                                     })
-        || std::any_of(unit.signals.begin(), unit.signals.end(),
-            [&](const SignalDeclaration& declaration) {
-                return declaration.name == canonical;
-            });
+    // An interface subprogram or package generic arrives with the spelling
+    // its own parse took from its name token.
+    if (generic.vhdl_spelling.empty() && name.kind == TokenKind::Identifier) {
+        generic.vhdl_spelling = vhdl_written_spelling(name);
+    }
+    // The same identifier (15.4: \g\ and g differ) declared twice.
+    const auto identity = vhdl_declared_identity_key(generic);
+    const auto type_conflict = generic.kind == ParameterKind::Type
+        && (vhdl_named_types_.contains(canonical)
+            || vhdl_declares("vhdl-generic-type-conflict", unit.type_aliases, identity));
+    const auto object_conflict
+        = vhdl_declares("vhdl-generic-port-conflict", unit.ports,
+              identity)
+        || vhdl_declares("vhdl-generic-signal-conflict", unit.signals, identity);
     if (type_conflict) {
         error(name, "FSIM-VHDL-SEM-036",
             "interface type generic '" + canonical + "' conflicts with a bounded type declaration");
@@ -957,10 +941,8 @@ void VhdlParser::add_vhdl_generic(DesignUnit& unit,
             "generic '" + canonical + "' conflicts with an object declaration");
         return;
     }
-    if (std::any_of(unit.parameters.begin(), unit.parameters.end(),
-            [&](const ParameterDeclaration& existing) {
-                return existing.name == canonical;
-            })) {
+    if (vhdl_declares("vhdl-generic-duplicate", unit.parameters,
+            identity)) {
         error(name, "FSIM-VHDL-SEM-013",
             "duplicate generic declaration '" + canonical + "'");
         return;
@@ -1180,22 +1162,18 @@ void VhdlParser::parse_vhdl_ports(DesignUnit& unit)
         }
         for (const auto& name : names) {
             const auto canonical = vhdl_name(name.text);
-            const auto duplicate = std::find_if(unit.ports.begin(), unit.ports.end(),
-                [&](const SignalDeclaration& port) {
-                    return port.name == canonical;
-                });
-            if (duplicate != unit.ports.end()) {
+            // The same identifier (15.4: \p\ and p differ) declared twice.
+            const auto identity = vhdl_identity_key(name);
+            if (vhdl_declares("vhdl-port-duplicate", unit.ports,
+                    identity)) {
                 error(name, "FSIM-VHDL-SEM-002",
                     "duplicate port declaration '" + canonical + "'");
-            } else if (std::any_of(unit.parameters.begin(), unit.parameters.end(),
-                           [&](const ParameterDeclaration& generic) {
-                               return generic.name == canonical;
-                           })) {
+            } else if (vhdl_declares("vhdl-port-generic-conflict", unit.parameters, identity)) {
                 error(name, "FSIM-VHDL-SEM-014",
                     "port '" + canonical + "' conflicts with a generic declaration");
             } else {
                 unit.ports.push_back(SignalDeclaration { canonical,
-                    type,
+                    vhdl_interface_object_type(type, name),
                     direction,
                     true,
                     span_from(name, previous()),
@@ -1207,6 +1185,7 @@ void VhdlParser::parse_vhdl_ports(DesignUnit& unit)
                 unit.ports.back().vhdl_linkage = linkage;
                 unit.ports.back().vhdl_guarded_kind = guarded_kind;
                 unit.ports.back().vhdl_variable_port = variable_port;
+                unit.ports.back().vhdl_spelling = vhdl_written_spelling(name);
             }
         }
 
@@ -1794,7 +1773,10 @@ void VhdlParser::parse_vhdl_record_constraint(
     // The opening parenthesis has been consumed.
     do {
         auto element_path = path;
-        element_path.push_back(vhdl_name(
+        // A step keeps the element identifier's lexical form (IEEE
+        // 1076-2019 15.4.3: a basic identifier folded, an extended one as
+        // written), which names one element (vhdl::step_names_element).
+        element_path.push_back(support::canonical_vhdl_spelling(
             expect_identifier("record element name").text));
         if (!at(TokenKind::LeftParen)) {
             error(current(), "FSIM-VHDL-PARSE-009",
@@ -1957,6 +1939,8 @@ DesignUnit VhdlParser::parse_architecture(const Token& start)
     vhdl_named_types_.clear();
     vhdl_named_type_kinds_.clear();
     DesignUnit unit;
+    const VhdlDeclarationIndexes::Frame unit_declarations{
+        declaration_indexes_, unit};
     unit.kind = UnitKind::VhdlArchitecture;
     unit.language = Language::Vhdl2008;
     const auto name = expect_identifier("architecture name");
@@ -1993,6 +1977,8 @@ DesignUnit VhdlParser::parse_architecture(const Token& start)
                 unit.type_aliases, unit.signal_aliases, previous());
         } else if (match_keyword("constant", true)) {
             GenerateBody declarations;
+            const VhdlDeclarationIndexes::Frame declarations_declarations{
+                declaration_indexes_, declarations};
             declarations.constants = std::move(unit.parameters);
             parse_vhdl_generate_constant(declarations, previous());
             unit.parameters = std::move(declarations.constants);
@@ -2083,11 +2069,15 @@ DesignUnit VhdlParser::parse_architecture(const Token& start)
                                       const std::vector<SignalDeclaration>&
                                           visible) -> void {
             const auto apply_body = [&](GenerateBody& body) {
+                const VhdlDeclarationIndexes::Frame body_declarations {
+                    declaration_indexes_, body
+                };
                 std::vector<SignalDeclaration> remaining;
                 for (const auto& signal : visible) {
-                    if (std::ranges::find(body.signals, signal.name,
-                            &SignalDeclaration::name)
-                        == body.signals.end()) {
+                    if (vhdl_named("vhdl-generate-visible-signal",
+                            body.signals, signal.name,
+                            [](const SignalDeclaration&) { return true; })
+                        == nullptr) {
                         remaining.push_back(signal);
                     }
                 }

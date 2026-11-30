@@ -59,6 +59,8 @@ void SystemVerilogClassHeap::run_state_io(RunStateArchive& archive)
     storage_bytes_ = storage_bytes;
     next_object_ordinals_ = std::move(ordinals);
     next_object_seed_ = next_seed;
+    // The layouts are not part of the image: built again from the objects.
+    rebuild_layouts();
 }
 
 void SystemVerilogClassStaticStore::run_state_io(RunStateArchive& archive)

@@ -1,5 +1,5 @@
 -- fsim-expect-run: top=e5_package_local_instance_body_index std=2008
--- fsim-expect-text: VHDL integer subtype range check failed
+-- fsim-expect-text: fatal[FSIM-RUN-CHECK]: VHDL index is outside the index range of its prefix
 -- SPDX-License-Identifier: Apache-2.0
 -- IEEE 1076-2008 4.9, 14.2, 14.4.1, 8.4: a package instantiation declared in
 -- a package declaration (a local instance, 4.7) is elaborated with the

@@ -2,7 +2,6 @@
 
 #include "fsim/frontend/class_inheritance.hpp"
 #include "fsim/frontend/class_resolution.hpp"
-#include "fsim/frontend/class_specialization.hpp"
 #include "fsim/frontend/design_core.hpp"
 #include "fsim/frontend/diagnostic.hpp"
 #include "fsim/frontend/parser.hpp"
@@ -319,32 +318,6 @@ endclass
           canonical_interface_specializations.design,
           canonical_interface_inheritance),
       "equivalent interface-class specializations form one diamond");
-  const auto canonical_specializations =
-      specialize_systemverilog_classes(
-          canonical_interface_specializations.design);
-  require(
-      canonical_specializations.ok(),
-      "equivalent integral type actuals must share specialization identity");
-  const auto find_specialization =
-      [&](const std::string_view suffix) {
-        return std::ranges::find_if(
-            canonical_specializations.specializations,
-            [&](const SystemVerilogClassSpecialization& specialization) {
-              return specialization.declaration_identity.ends_with(suffix);
-            });
-      };
-  const auto logic_branch = find_specialization("::LogicBranch");
-  const auto reg_branch = find_specialization("::RegBranch");
-  const auto diamond = find_specialization("::CanonicalDiamond");
-  require(
-      logic_branch != canonical_specializations.specializations.end()
-          && reg_branch != canonical_specializations.specializations.end()
-          && diamond != canonical_specializations.specializations.end()
-          && logic_branch->base_specialization_identity
-              == reg_branch->base_specialization_identity
-          && !diamond->base_specialization_identity.empty()
-          && diamond->interface_specialization_identities.size() == 1,
-      "canonical interface specializations and direct relations are explicit");
   const auto& type_identity_properties =
       canonical_interface_specializations.design
           .systemverilog_classes.back().properties;
@@ -380,17 +353,6 @@ endclass
           conflicting_interface_specializations.design,
           conflicting_interface_resolution),
       "distinct parameterized interface-class relations must resolve");
-  const auto conflicting_specializations =
-      specialize_systemverilog_classes(
-          conflicting_interface_specializations.design);
-  require(
-      !conflicting_specializations.ok()
-          && std::ranges::any_of(
-              conflicting_specializations.diagnostics,
-              [](const Diagnostic& diagnostic) {
-                return diagnostic.code == "FSIM-SV-CLASS-SPEC-012";
-              }),
-      "distinct specializations of one inherited interface must reject");
 
   auto class_callable_lifetimes = parse_verilog(
       SourceText{"class-callable-lifetimes-2023.sv", R"(
@@ -434,21 +396,6 @@ endclass
           class_callable_lifetimes.design,
           class_callable_inheritance),
       "single first-statement base construction must be legal");
-  const auto class_callable_specializations =
-      specialize_systemverilog_classes(class_callable_lifetimes.design);
-  require(
-      class_callable_specializations.ok()
-          && std::ranges::all_of(
-              class_callable_specializations.specializations,
-              [](const SystemVerilogClassSpecialization& specialization) {
-                return std::ranges::all_of(
-                    specialization.methods,
-                    [](const SystemVerilogClassMethodProfile& method) {
-                      return method.lifetime
-                          == SystemVerilogClassLifetime::Automatic;
-                    });
-              }),
-      "instance and static class methods must materialize automatic frames");
 
   auto invalid_class_callables = parse_verilog(
       SourceText{"invalid-class-callables-2023.sv", R"(

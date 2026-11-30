@@ -793,8 +793,16 @@ ExerciseResult exercise(fsim::app::BuiltProject project,
   const auto &legacy_reg = find_class(project, "::fsim_uvm_legacy_reg");
   const auto &legacy_callback =
       find_class(project, "::fsim_uvm_legacy_callback");
-  const auto &legacy_analysis_imp =
-      find_class(project, "::uvm_analysis_imp_fsim_legacy");
+  // The imp class the macro declares is never named without actuals, so it
+  // has no default specialization (IEEE 1800-2023 8.25): its retained
+  // declaration carries the base.
+  const auto legacy_analysis_imp = std::ranges::find_if(
+      project.systemverilog_hir.classes(), [](const auto &declaration) {
+        return !declaration.forward_declaration &&
+               declaration.canonical_identity.ends_with(
+                   "::uvm_analysis_imp_fsim_legacy");
+      });
+  assert(legacy_analysis_imp != project.systemverilog_hir.classes().end());
   const auto method = [](const auto &specialization,
                          const std::string_view name) {
     const auto found = std::ranges::find(
@@ -820,7 +828,7 @@ ExerciseResult exercise(fsim::app::BuiltProject project,
          !method(legacy_component, "report_probe")->statements.empty() &&
          method(legacy_reg, "get_type") != nullptr &&
          method(legacy_callback, "get_type") != nullptr &&
-         legacy_analysis_imp.base);
+         legacy_analysis_imp->base.has_value());
   const std::array legacy_factory_identities{
       legacy_item.specialization_identity,
       legacy_sequence.specialization_identity,

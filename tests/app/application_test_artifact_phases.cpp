@@ -39,14 +39,14 @@ void ApplicationTestFixture::test_artifact_phase_semantics()
 {
     install_governed_process_address_space_ceiling();
     const ScopedCurrentDirectory source_root { directory / "work" };
-    static_assert(app::kRuntimeStateSchema == 138);
+    static_assert(app::kRuntimeStateSchema == 144);
     static_assert(app::kSemanticStateSchema == 9);
     static_assert(app::kDesignIrStateSchema == 23);
     static_assert(app::kCompiledHirBundleSchema == 15);
-    static_assert(app::kSystemVerilogConstraintHirStateSchema == 50);
+    static_assert(app::kSystemVerilogConstraintHirStateSchema == 51);
     static_assert(app::kSystemVerilogCoverageStateSchema == 10);
     static_assert(app::kSystemVerilogUvmStateSchema == 3);
-    static_assert(app::kVhdlHirStateSchema == 32);
+    static_assert(app::kVhdlHirStateSchema == 36);
     const auto copy_artifact_tree = [](
                                         const std::filesystem::path& source_root,
                                         const std::filesystem::path& destination) {

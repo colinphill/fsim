@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: Apache-2.0
+# IEEE 1850-2010 7.1.1: the report Strings of the failing directives limit
+# (n = 2 at the third tick, 3 at the fourth) and call (n odd).
+error[FSIM-HDL-REPORT]: limit n=2
+error[FSIM-HDL-REPORT]: limit n=3
+error[FSIM-HDL-REPORT]: call n=1
+error[FSIM-HDL-REPORT]: call n=3

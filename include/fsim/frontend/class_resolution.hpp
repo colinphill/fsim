@@ -27,6 +27,14 @@ namespace fsim::frontend {
 [[nodiscard]] std::shared_ptr<const Type> systemverilog_class_scope_owner(
     const Type& selection, std::string declaration_identity);
 
+/// The marker of a built-in method called on an instance container class
+/// property (`obj.q.size()`, IEEE 1800-2023 7.5.1, 7.10.2, 7.12.3): the
+/// marked methods the container method lowering reads, push_back its own
+/// marker, and any other method the generic container method marker. Shared
+/// by the source resolver and the binder of compiled library classes.
+[[nodiscard]] support::ExpressionMarker systemverilog_container_method_marker(
+    support::BuiltinMethod method);
+
 namespace generate_class_detail {
 
 [[nodiscard]] inline std::string join_scope(

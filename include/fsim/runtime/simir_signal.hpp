@@ -133,6 +133,21 @@ struct VhdlConversionDriver {
       const VhdlConversionDriver&, const VhdlConversionDriver&) = default;
 };
 
+/// A driver whose initial value is not its signal's default (IEEE 1076-2019
+/// 14.7.2: a driver starts at the default value of its own signal). A driver
+/// inside the instance of a formal port that shares its actual's storage is a
+/// driver of the formal, so it starts at the port's default (6.5.2), the
+/// innermost such port's where ports nest. Elaboration lists only the drivers
+/// whose initial value differs from the signal's; the others start at the
+/// signal's default.
+struct VhdlDriverInitialValue {
+  ProcessId process{};
+  PackedLogic4 value;
+
+  friend bool operator==(
+      const VhdlDriverInitialValue&, const VhdlDriverInitialValue&) = default;
+};
+
 /// The expression a `$sampled` of a class object's property samples (IEEE
 /// 1800-2023 16.5.1): at the start of each time slot after 0 the runtime
 /// reads the handle in `receiver` (or, without one, the static property
@@ -172,6 +187,9 @@ struct Signal {
   std::vector<VhdlConversionDriver> vhdl_conversion_drivers;
   // A generated signal that samples an object's property (16.5.1).
   std::optional<SampledPropertyChain> sampled_property;
+  // The drivers that start at another value than the signal's default
+  // (VhdlDriverInitialValue), in process order; empty for most signals.
+  std::vector<VhdlDriverInitialValue> vhdl_driver_initials;
 
   Signal() = default;
   Signal(

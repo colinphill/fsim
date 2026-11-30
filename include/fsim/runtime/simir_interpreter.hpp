@@ -71,6 +71,12 @@ public:
         const CoverageOption&, PackedLogic4& value, std::string& text)>;
     using VhdlPslApiHook = std::function<bool(
         VhdlPslApiKind, std::optional<bool>)>;
+    /// Runs the PSL monitors of a VhdlPslSample of `process` (gate BD2
+    /// F-K-V123): `leaves` the truths of its leaf registers in order,
+    /// `reports` its report Strings.
+    using VhdlPslSampleHook = std::function<void(ProcessId,
+        const VhdlPslSample&, std::span<const bool> leaves,
+        std::span<const std::string> reports)>;
     using CoverageControlHook
         = std::function<std::int32_t(const CoverageControlEvent&)>;
     using CoverageAccessHook
@@ -1048,6 +1054,7 @@ public:
     void set_coverage_query_hook(CoverageQueryHook hook);
     void set_coverage_option_hook(CoverageOptionHook hook);
     void set_vhdl_psl_api_hook(VhdlPslApiHook hook);
+    void set_vhdl_psl_sample_hook(VhdlPslSampleHook hook);
     void set_coverage_control_hook(CoverageControlHook hook);
     void set_coverage_access_hook(CoverageAccessHook hook);
     /// Install or restore the dense simulation-owned code counters before

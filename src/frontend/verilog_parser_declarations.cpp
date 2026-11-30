@@ -1334,26 +1334,38 @@ PortDirection VerilogParser::parse_direction() {
   return PortDirection::Unknown;
 }
 
-void VerilogParser::reject_packed_dimensions_over(const Type& type) {
+bool VerilogParser::reject_packed_dimensions_over(
+    const Type& type, const bool type_reference) {
   // data_type takes packed dimensions only after an integer vector type, a
   // packed aggregate, an enumeration or a type name (A.2.2.1); an integer
   // type of predefined width shall not have them (7.4.1).
   using Builtin = support::SystemVerilogBuiltinType;
   const auto builtin = type.systemverilog_builtin;
+  const bool reference = type_reference || type.systemverilog_type_of;
   if (!at(TokenKind::LeftBracket)
-      || !(type.systemverilog_type_of
+      || !(reference
           || support::systemverilog_integer_atom(builtin)
           || support::systemverilog_real_family(builtin)
           || builtin == Builtin::string || builtin == Builtin::chandle
           || builtin == Builtin::event)) {
-    return;
+    return false;
   }
   error(current(), "FSIM-SV-SEM-424",
       "packed dimensions over '"
-          + std::string{type.systemverilog_type_of
+          + std::string{reference
                   ? std::string_view{"type(...)"}
                   : std::string_view{type.spelling}}
           + "', which is not a packed type (IEEE 1800-2023 7.4.1)");
+  return true;
+}
+
+void VerilogParser::skip_packed_dimensions_over(const Type& type) {
+  if (!reject_packed_dimensions_over(type)) {
+    return;
+  }
+  while (at(TokenKind::LeftBracket)) {
+    skip_balanced(TokenKind::LeftBracket, TokenKind::RightBracket);
+  }
 }
 
 Type VerilogParser::default_verilog_type() {
@@ -1800,6 +1812,7 @@ void VerilogParser::parse_event_declaration(
   Type type = default_verilog_type();
   set_systemverilog_builtin_type(type, support::SystemVerilogBuiltinType::event);
   type.domain = ValueDomain::Logic4;
+  skip_packed_dimensions_over(type);
   for (;;) {
     const auto name = expect_identifier("named event");
     auto declaration_type = type;
@@ -1895,8 +1908,10 @@ void VerilogParser::parse_declaration(DesignUnit& unit) {
   }
   VerilogTypeSpec spec;
   spec.type = default_verilog_type();
+  bool declared_var = false;
   if (language_ == Language::SystemVerilog2017 && !is_direction_keyword()
       && match_keyword("var")) {
+    declared_var = true;
     // `var` declares a variable; with an implicit data type it is logic
     // (IEEE 1800-2017 6.8).
     if (!is_net_type_keyword() && !keyword("string")
@@ -1973,8 +1988,13 @@ void VerilogParser::parse_declaration(DesignUnit& unit) {
   } else if (keyword("string") || keyword("chandle")
              || keyword("struct") || keyword("union") || keyword("enum")) {
     spec.type = parse_parameter_type();
-  } else if (auto operator_type = parse_type_operator_type()) {
+  } else if (const auto type_start = current();
+             auto operator_type = parse_type_operator_type()) {
     // `type(...)` as the data type of a declaration (IEEE 1800-2017 6.23).
+    // A type reference declaring a variable is preceded by `var` (6.23).
+    if (!declared_var) {
+      report_type_reference_without_var(type_start);
+    }
     spec.type = std::move(*operator_type);
   } else if (auto expanded = parse_named_packed_array_type()) {
     spec.type = std::move(*expanded);
@@ -2132,10 +2152,6 @@ void VerilogParser::parse_declaration(DesignUnit& unit) {
     }
     if (declaration_type.systemverilog_container) {
       unit_container_names_.insert(name.text);
-      if (declaration_type.systemverilog_container->associative_index_type) {
-        unit_associative_index_types_.insert_or_assign(name.text,
-            *declaration_type.systemverilog_container->associative_index_type);
-      }
     }
     std::optional<Expression> initializer;
     if (match(TokenKind::Assign)) {
@@ -2589,6 +2605,14 @@ void VerilogParser::parse_procedural_declaration(Statement& block) {
   } else if (keyword("string") || keyword("chandle") || keyword("event")
       || keyword("struct") || keyword("union") || keyword("enum")) {
     type = parse_parameter_type();
+  } else if (const auto type_start = current();
+             auto operator_type = parse_type_operator_type()) {
+    // `type(...)` as the data type of a block item declaration (IEEE
+    // 1800-2023 A.2.8, 6.23), as at module level, preceded by `var`.
+    if (!explicit_variable) {
+      report_type_reference_without_var(type_start);
+    }
+    type = std::move(*operator_type);
   } else if (auto expanded = parse_named_packed_array_type()) {
     type = std::move(*expanded);
   } else if (is_named_type_reference_start()) {
@@ -3854,3 +3878,18 @@ Process VerilogParser::parse_always() {
   return process;
 }
 }  // namespace fsim::frontend
+
+namespace fsim::frontend {
+
+void VerilogParser::report_type_reference_without_var(const Token& at_token)
+{
+  // "When a type reference is used in a net declaration, it shall be
+  // preceded by a net type keyword; and when it is used in a variable
+  // declaration, it shall be preceded by the var keyword" (IEEE 1800-2023
+  // 6.23).
+  error(at_token, "FSIM-SV-SEM-481",
+      "a type reference declaring a variable must be preceded by the 'var' "
+      "keyword (IEEE 1800-2023 6.23: var type(...) name;)");
+}
+
+} // namespace fsim::frontend

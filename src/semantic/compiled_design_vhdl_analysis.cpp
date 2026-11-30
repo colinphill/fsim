@@ -275,9 +275,10 @@ public:
         // types analysis and typing decided (the views are composed after
         // analysis, compose_vhdl_mode_views).
         resolve_mode_view_designators(analyzed);
-        // 6.5.7.1: the record elements the formal parts of block port
-        // groups select, on the record types analysis decided.
-        resolve_block_formal_subelements(analyzed);
+        // 6.5.7.1: the record elements the formal parts of port groups
+        // select (blocks, instances, binding indications), on the record
+        // types analysis decided.
+        resolve_formal_subelements(analyzed);
         // 14.4.1: no signal is read by an expression of a declarative item
         // elaborated with the design hierarchy, on the typed expressions.
         check_elaboration_signal_reads(analyzed);
@@ -706,7 +707,10 @@ public:
             if (!node) {
                 return std::nullopt;
             }
-            if (node->kind == vhdl::ExpressionKind::unary && node->text == "-"
+            // A negative literal: the sign "-" the parser stored (gate BD2
+            // E7, Expression::operator_symbol) applied to an integer literal.
+            if (node->kind == vhdl::ExpressionKind::unary
+                && node->operator_symbol == support::VhdlOperator::minus
                 && node->operands.size() == 1U) {
                 const auto magnitude = node_of(node->operands.front());
                 if (!magnitude || magnitude->kind != vhdl::ExpressionKind::integer_literal) {
@@ -1730,8 +1734,8 @@ public:
         if (inserted) {
             entry->second.reserve(record->record_elements.size());
             for (std::uint32_t index { }; index < record->record_elements.size(); ++index) {
-                entry->second.emplace(
-                    support::vhdl_symbol(record->record_elements[index].name).index(), index);
+                // By the element's lexical identity (15.4.3).
+                entry->second.emplace(record->record_elements[index].symbol.index(), index);
             }
         }
         const auto found = entry->second.find(element.index());
@@ -2893,25 +2897,122 @@ private:
                 return other != candidate && body_of(*candidate, *other);
             });
         });
+        // The signature selects among overloaded templates (4.4): the one
+        // whose profile it matches (4.5.3: the base type each type mark
+        // denotes is that of the corresponding parameter, then of the
+        // result). A type mark of the signature cannot denote a generic
+        // type of a template (it is declared in the template's generic
+        // list, not visible where the instantiation is written, 12.1), so
+        // a parameter of such a type matches no type mark.
+        if (found.size() > 1U && instance.alias_signature) {
+            const Types types { design_ };
+            const auto& signature = *instance.alias_signature;
+            std::vector<vhdl::TypeIdentity> signature_profile;
+            for (const auto& parameter : signature.parameters) {
+                signature_profile.push_back(types.of_subtype(parameter));
+            }
+            if (signature.result) {
+                signature_profile.push_back(types.of_subtype(*signature.result));
+            }
+            if (std::ranges::all_of(signature_profile, [](const vhdl::TypeIdentity& type) { return static_cast<bool>(type); })) {
+                std::erase_if(found, [&](const vhdl::Declaration* candidate) {
+                    // The subprogram the template declares: the last child
+                    // of its region, after the generic declarations.
+                    const auto* const subprogram = candidate->children.empty()
+                        ? nullptr
+                        : design_.vhdl_hir.find_declaration(candidate->children.back());
+                    if (subprogram == nullptr || !subprogram->callable) {
+                        return true;
+                    }
+                    const auto& callable = *subprogram->callable;
+                    if (callable.formals.size() != signature.parameters.size()
+                        || callable.return_type.has_value() != signature.result.has_value()) {
+                        return true;
+                    }
+                    std::vector<vhdl::TypeIdentity> profile;
+                    for (const auto formal : callable.formals) {
+                        const auto* const record = design_.vhdl_hir.find_declaration(formal);
+                        profile.push_back(record == nullptr ? vhdl::TypeIdentity { }
+                                                            : types.of_object(*record));
+                    }
+                    if (callable.return_type) {
+                        profile.push_back(types.of_subtype(*callable.return_type));
+                    }
+                    return profile != signature_profile;
+                });
+            }
+        }
         if (found.size() == 1U) {
             return found.front();
         }
+        const std::string what = instance.alias_signature
+            ? (found.empty() ? "' denotes no uninstantiated subprogram the signature matches (4.4, 4.5.3)"
+                             : "' denotes more than one uninstantiated subprogram the signature matches (4.4, 4.5.3)")
+            : (found.empty() ? "' does not denote an uninstantiated subprogram (4.4)"
+                             : "' denotes more than one uninstantiated subprogram (4.4)");
         error(found.empty() ? "FSIM-VHDL-NAME-001" : "FSIM-VHDL-NAME-002",
-            "'" + std::string { name.text() }
-                + (found.empty() ? "' does not denote an uninstantiated subprogram (4.4)"
-                                 : "' denotes more than one uninstantiated subprogram (4.4)"),
-            name.source);
+            "'" + std::string { name.text() } + what, name.source);
         return nullptr;
+    }
+
+    /// The parameter and result type profile of the subprogram template
+    /// `template_declaration` declares (4.5.1, 4.10): for each formal, then
+    /// for the result, its base type, or the position in the template's
+    /// generic list of the generic type it denotes (each of a declaration
+    /// and its body declares its own generic types, which conform by
+    /// position). Empty when the template declares no subprogram.
+    [[nodiscard]] std::vector<std::pair<std::size_t, vhdl::TypeIdentity>> template_profile(
+        const vhdl::Declaration& template_declaration, const Types& types) const
+    {
+        std::vector<std::pair<std::size_t, vhdl::TypeIdentity>> profile;
+        const auto* const subprogram = template_declaration.children.empty()
+            ? nullptr
+            : design_.vhdl_hir.find_declaration(template_declaration.children.back());
+        if (subprogram == nullptr || !subprogram->callable) {
+            return profile;
+        }
+        const auto key = [&](const vhdl::TypeIdentity& type) {
+            // The anonymous type of a formal written with an unspecified
+            // type indication (6.5.2) is that formal's own: a declaration
+            // and its body conform there by position.
+            if (type.kind == vhdl::TypeIdentity::Kind::anonymous) {
+                return std::pair { std::numeric_limits<std::size_t>::max() - 1U,
+                    vhdl::TypeIdentity { } };
+            }
+            // A generic type (6.5.3) has no type definition: the interface
+            // declaration denotes it.
+            if (const auto* const interface = types.interface_declaration(type)) {
+                const auto& generics = template_declaration.children;
+                for (std::size_t index { }; index + 1U < generics.size(); ++index) {
+                    if (generics[index] == interface->id) {
+                        return std::pair { index, vhdl::TypeIdentity { } };
+                    }
+                }
+            }
+            return std::pair { std::numeric_limits<std::size_t>::max(), type };
+        };
+        for (const auto formal : subprogram->callable->formals) {
+            const auto* const record = design_.vhdl_hir.find_declaration(formal);
+            profile.push_back(key(record == nullptr ? vhdl::TypeIdentity { }
+                                                    : types.of_object(*record)));
+        }
+        if (subprogram->callable->return_type) {
+            profile.push_back(key(types.of_subtype(*subprogram->callable->return_type)));
+        }
+        return profile;
     }
 
     /// The template body in package body `body_unit` of the template
     /// declaration `declaration` (4.10): the generic subprogram of the same
     /// kind and designator declared in the package body's region whose
     /// generic clause has formals of the same kinds in order and whose
-    /// subprogram has as many formals; nullptr for none or several.
+    /// subprogram has the same parameter and result type profile (overloaded
+    /// templates differ there, 4.5.1); nullptr for none or several.
     [[nodiscard]] const vhdl::Declaration* template_body(const vhdl::Declaration& declaration,
         const UnitId body_unit) const
     {
+        const Types types { design_ };
+        const auto wanted_profile = template_profile(declaration, types);
         const auto body_scope = regions_.unit_scope(body_unit);
         const auto* const items = design_.vhdl_unit_items(body_unit);
         if (!body_scope || items == nullptr || declaration.children.empty()) {
@@ -2940,7 +3041,8 @@ private:
             if (candidate.scope != *body_scope || candidate.form != declaration.form
                 || !candidate.nested_scope
                 || support::vhdl_symbol(candidate.name) != support::vhdl_symbol(declaration.name)
-                || shape(candidate) != wanted) {
+                || shape(candidate) != wanted
+                || template_profile(candidate, types) != wanted_profile) {
                 continue;
             }
             if (found != nullptr) {
@@ -3224,8 +3326,10 @@ private:
         const std::vector<DeclarationId>& bodies, const BodyRegion& in_body_region)
     {
         const Types types { design_ };
+        // A body has its specification's designator (4.10), by identity
+        // (15.4).
         const auto symbol_of = [](const vhdl::Declaration& declaration) {
-            return support::vhdl_symbol(declaration.name);
+            return vhdl::declared_identifier_symbol(declaration);
         };
         const auto profile = [&](const vhdl::Declaration& declaration) {
             std::vector<vhdl::TypeIdentity> result;
@@ -4172,14 +4276,8 @@ private:
             return;
         }
         const auto& declarations = design_.vhdl_hir.declarations();
-        const auto symbol_of = [](const vhdl::Declaration& d) -> support::SymbolId {
-            if (d.name.empty()) {
-                return { };
-            }
-            if (!d.spelling.empty() && support::is_extended_vhdl_identifier(d.spelling)) {
-                return support::vhdl_symbol(d.spelling);
-            }
-            return support::vhdl_symbol(d.name);
+        const auto symbol_of = [](const vhdl::Declaration& d) {
+            return vhdl::declared_identifier_symbol(d);
         };
         const auto protected_body = [&](const vhdl::Declaration& d) {
             if (d.form != vhdl::DeclarationForm::type || !d.declared_type) {
@@ -6466,6 +6564,9 @@ private:
         };
         bind(instance.generic_map, false);
         bind(instance.port_map, true);
+        // Its port groups' element choices are resolved after typing, on
+        // the record types analysis decided (resolve_formal_subelements).
+        port_group_instances_.push_back(instance.id);
         // The generic clause in declaration order (positional association,
         // 6.5.7.1), kept when it declares a formal generic subprogram or
         // type.
@@ -7032,9 +7133,9 @@ private:
                 if (inserted) {
                     entry->second.reserve(record->record_elements.size());
                     for (std::uint32_t index { }; index < record->record_elements.size(); ++index) {
+                        // By the element's lexical identity (15.4.3).
                         entry->second.emplace(
-                            support::vhdl_symbol(record->record_elements[index].name).index(),
-                            index);
+                            record->record_elements[index].symbol.index(), index);
                     }
                 }
                 const auto* const by_identifier = &entry->second;
@@ -7197,14 +7298,20 @@ private:
     /// position is stored (AggregateAssociation::record_element, gate BD2
     /// K3), and the choices of a nested group (`f.e.g => a`) by the record
     /// type of element e. Elaboration routes the parts by these positions.
-    void resolve_block_formal_subelements(const std::vector<UnitId>& units)
+    /// The same holds for the port maps of the component and entity
+    /// instantiations (11.7.1; formals bound by resolve_formals) and of the
+    /// binding indications of configuration specifications and component
+    /// configurations (7.3.2, 3.4.3; formals bound by
+    /// resolve_binding_formals): every group whose formal resolved.
+    void resolve_formal_subelements(const std::vector<UnitId>& units)
     {
         std::unordered_map<std::uint32_t, std::unordered_map<std::uint32_t, std::uint32_t>>
             record_positions;
-        for (auto* const region : block_regions(units)) {
-            for (const auto& association : region->port_map) {
+        const auto port_map = [&](const std::vector<vhdl::Association>& map) {
+            for (const auto& association : map) {
                 if (!association.formal || !association.formal->analyzed
                     || !association.formal->selected || !association.expression
+                    || association.formal_conversion
                     || selected_parts(*association.formal).size() != 1U) {
                     continue;
                 }
@@ -7216,6 +7323,57 @@ private:
                     store_subelement_positions(*association.expression, *record,
                         record_positions);
                 }
+            }
+        };
+        for (auto* const region : block_regions(units)) {
+            port_map(region->port_map);
+        }
+        for (const auto id : port_group_instances_) {
+            if (const auto* const instance = design_.vhdl_hir.find_instance(id)) {
+                port_map(instance->port_map);
+            }
+        }
+        port_group_instances_.clear();
+        for (const auto unit_id : units) {
+            const auto view = design_.find_unit(unit_id);
+            if (!view || view->vhdl == nullptr) {
+                continue;
+            }
+            vhdl::for_each_component_configuration(*view->vhdl,
+                [&](const std::uint32_t, const vhdl::ComponentConfiguration& item) {
+                    port_map(item.binding.port_map);
+                    drop_conversion_candidates(item.binding.port_map);
+                });
+        }
+    }
+
+    /// IEEE 1076-2019 6.5.7.1: the front end makes the same group of a
+    /// formal part `f.e =>`, `f(i) =>` and of a formal conversion
+    /// `f(s) =>` in a binding indication, with a candidate call `f(s)` per
+    /// group element (Association::formal_conversion_calls). When analysis
+    /// bound f to a formal of the entity (resolve_binding_formals) the
+    /// association converts nothing and the candidate calls are part of no
+    /// expression: their names denote nothing (analyzed, no declaration),
+    /// so no later reader of the unit takes them for unresolved names.
+    void drop_conversion_candidates(const std::vector<vhdl::Association>& map)
+    {
+        auto& hir = design_.vhdl_hir;
+        for (const auto& association : map) {
+            if (association.formal_conversion || !association.formal
+                || !association.formal->analyzed || !association.formal->selected) {
+                continue;
+            }
+            for (const auto id : association.formal_conversion_calls) {
+                const auto view = design_.find_expression(id);
+                if (!view || view->vhdl == nullptr || !view->vhdl->referenced_name) {
+                    continue;
+                }
+                const auto position
+                    = static_cast<std::size_t>(view->vhdl - hir.expressions().data());
+                auto& name = *hir.mutable_expressions()[position].referenced_name;
+                name.selected.reset();
+                name.overloads.clear();
+                name.analyzed = true;
             }
         }
     }
@@ -7238,8 +7396,8 @@ private:
         if (inserted) {
             entry->second.reserve(record.record_elements.size());
             for (std::uint32_t index { }; index < record.record_elements.size(); ++index) {
-                entry->second.emplace(
-                    support::vhdl_symbol(record.record_elements[index].name).index(), index);
+                // By the element's lexical identity (15.4.3).
+                entry->second.emplace(record.record_elements[index].symbol.index(), index);
             }
         }
         const auto* const by_identifier = &entry->second;
@@ -7707,6 +7865,9 @@ private:
     /// instantiation of the analyzed units names, when it declares a formal
     /// generic subprogram (bound after typing, C4b).
     std::vector<std::pair<InstanceId, std::vector<DeclarationId>>> instance_generics_;
+    /// The instances whose formals resolve_formals bound, for
+    /// resolve_formal_subelements.
+    std::vector<InstanceId> port_group_instances_;
     CompiledDesign& design_;
     diagnostic::Engine& diagnostics_;
     Regions regions_;

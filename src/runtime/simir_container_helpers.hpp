@@ -161,6 +161,18 @@ template <typename Container>
     };
 }
 
+// A failed language check of a container operation (RunTimeCheck).
+[[noreturn]] inline void check_error(
+    const ProcessId process,
+    const InstructionIndex instruction,
+    const RunTimeCheck check,
+    const std::string_view message)
+{
+    throw InterpreterError {
+        process, instruction, std::string { message }, check
+    };
+}
+
 [[nodiscard]] inline std::size_t known_index(
     const ProcessId process,
     const InstructionIndex instruction,

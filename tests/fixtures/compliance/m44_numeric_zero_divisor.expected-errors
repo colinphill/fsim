@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: Apache-2.0
+# The reports of the NUMERIC_STD body's DIVMOD (IEEE 1076-2008 G.2) for a
+# zero divisor longer than the dividend: one "by zero" report and one
+# "internal error" report per '1' element of the dividend, for each of the
+# four divisions (exact lines, each listed as many times as it is printed:
+# the dividend 0101 has two '1' elements; run_compliance.cmake counts them).
+40:12: error[FSIM-HDL-REPORT]: NUMERIC_STD.DIVMOD: DIV, MOD, or REM by zero
+40:12: error[FSIM-HDL-REPORT]: NUMERIC_STD.DIVMOD: internal error in the division algorithm
+40:12: error[FSIM-HDL-REPORT]: NUMERIC_STD.DIVMOD: internal error in the division algorithm
+42:12: error[FSIM-HDL-REPORT]: NUMERIC_STD.DIVMOD: DIV, MOD, or REM by zero
+42:12: error[FSIM-HDL-REPORT]: NUMERIC_STD.DIVMOD: internal error in the division algorithm
+42:12: error[FSIM-HDL-REPORT]: NUMERIC_STD.DIVMOD: internal error in the division algorithm
+52:11: error[FSIM-HDL-REPORT]: NUMERIC_STD.DIVMOD: DIV, MOD, or REM by zero
+52:11: error[FSIM-HDL-REPORT]: NUMERIC_STD.DIVMOD: internal error in the division algorithm
+52:11: error[FSIM-HDL-REPORT]: NUMERIC_STD.DIVMOD: internal error in the division algorithm
+54:11: error[FSIM-HDL-REPORT]: NUMERIC_STD.DIVMOD: DIV, MOD, or REM by zero
+54:11: error[FSIM-HDL-REPORT]: NUMERIC_STD.DIVMOD: internal error in the division algorithm
+54:11: error[FSIM-HDL-REPORT]: NUMERIC_STD.DIVMOD: internal error in the division algorithm

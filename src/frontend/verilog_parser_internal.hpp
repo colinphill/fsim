@@ -1024,6 +1024,9 @@ class VerilogParser final : private detail::ParserBase {
   // `type(data_type)` or `type(expression)` as a data type (6.23).
   [[nodiscard]] bool type_operator_data_type_start() const;
   std::optional<Type> parse_type_operator_type();
+  // FSIM-SV-SEM-481: a type reference declaring a variable without `var`
+  // (IEEE 1800-2023 6.23).
+  void report_type_reference_without_var(const Token& at_token);
   Type parse_type_parameter_actual();
 
   void add_parameter(
@@ -1480,8 +1483,13 @@ class VerilogParser final : private detail::ParserBase {
       member_enumerations_;
   // Reports packed dimensions about to be read over a data type that takes
   // none: an integer type of predefined width, a real, a string, a chandle,
-  // an event or a type reference (IEEE 1800-2023 7.4.1, A.2.2.1).
-  void reject_packed_dimensions_over(const Type& type);
+  // an event or a type reference (IEEE 1800-2023 7.4.1, A.2.2.1). True when
+  // it reported them. `type_reference` marks a type written `type(...)`.
+  bool reject_packed_dimensions_over(
+      const Type& type, bool type_reference = false);
+  // Reports those packed dimensions and reads past them, so the declarator
+  // that follows parses without further diagnostics.
+  void skip_packed_dimensions_over(const Type& type);
   // Parses the packed dimensions after `element` and flattens them, with
   // the element's own range innermost.
   [[nodiscard]] Type packed_array_of_type(
@@ -1536,13 +1544,9 @@ class VerilogParser final : private detail::ParserBase {
   std::unordered_set<std::string> unit_string_names_;
   // Port names of the unit being parsed.
   std::unordered_set<std::string> unit_port_names_;
-  // Index types of the unit's associative arrays, for foreach.
-  std::unordered_map<std::string, Type> unit_associative_index_types_;
-  // Associative-array properties of the class being parsed.
-  std::unordered_map<std::string, Type> class_associative_index_types_;
-  // Container properties of the class being parsed, for foreach levels.
-  std::unordered_map<std::string, Type> class_foreach_types_;
-  // Types of unit-level variables used to validate foreach array rank.
+  // Types of unit-level variables: a name that names one is a value (not a
+  // type or scope), and a method of a container element may omit its
+  // parentheses (IEEE 1800-2017 13.4.5).
   std::unordered_map<std::string, Type> unit_foreach_types_;
   // Nonzero while parsing a constraint block or a delay value, where `->`
   // is not the logical implication operator.
@@ -1570,9 +1574,6 @@ class VerilogParser final : private detail::ParserBase {
   std::unordered_map<std::string, std::size_t>
       current_loop_names_;
   std::size_t current_loop_depth_{};
-  // The loop depth of each desugared multi-dimensional foreach body: a break
-  // there leaves the whole foreach statement (12.8).
-  std::vector<std::size_t> foreach_break_targets_;
   // A hoisted nested unit's enclosing unit, by the nested unit's name, and
   // the names each enclosing unit declares.
   std::unordered_map<std::string, std::string> nested_unit_parents_;

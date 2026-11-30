@@ -236,9 +236,7 @@ RE_PRED = re.compile(r"\b(?:{})\s*\(".format("|".join(PREDICATE_NAMES)))
 # comparison forms (lowerer_hir_callable/capability/expression/file rose by
 # them). The remaining sites fall as they are converted (re-run --update
 # after each conversion).
-CEILINGS: dict[str, int] = {
-    "src/elaboration/lowerer_hir_callable.cpp": 1,
-}
+CEILINGS: dict[str, int] = {}
 
 
 def strip_comments(text: str) -> list[str]:

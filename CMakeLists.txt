@@ -707,7 +707,6 @@ set(
   "${PROJECT_SOURCE_DIR}/src/frontend/class_resolution.cpp"
   "${PROJECT_SOURCE_DIR}/src/frontend/class_inheritance.cpp"
   "${PROJECT_SOURCE_DIR}/src/frontend/uvm_roles.cpp"
-  "${PROJECT_SOURCE_DIR}/src/frontend/class_specialization.cpp"
   "${PROJECT_SOURCE_DIR}/src/frontend/coverage_cross_inventory.cpp"
   "${PROJECT_SOURCE_DIR}/src/frontend/coverage_database_systemverilog.cpp"
   "${PROJECT_SOURCE_DIR}/src/frontend/coverage_execution.cpp"
@@ -1000,7 +999,6 @@ endif()
   add_library(
     fsim_elaboration
     ${FSIM_SUBSYSTEM_LIBRARY_TYPE}
-      src/frontend/coverage_branches.cpp
       src/elaboration/coverage_exclusion_persistence.cpp
       src/elaboration/coverage_external_exclusions.cpp
       src/elaboration/coverage_instance_identity.cpp

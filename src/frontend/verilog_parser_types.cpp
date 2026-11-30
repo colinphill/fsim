@@ -104,6 +104,16 @@ Type VerilogParser::parse_systemverilog_aggregate_type(bool* const complete)
             member_type = parse_parameter_type();
         } else if (is_named_type_reference_start()) {
             member_type = parse_named_type();
+        } else if (at(TokenKind::LeftBracket, 1)
+            && (keyword("shortreal") || keyword("real")
+                || keyword("realtime") || keyword("string")
+                || keyword("chandle") || keyword("event"))) {
+            // `real [1:0] m`: packed dimensions over a type that takes none
+            // are the member's first error (IEEE 1800-2023 7.4.1); the
+            // member is not declared.
+            (void)parse_parameter_type();
+            skip_to_semicolon();
+            continue;
         } else {
             error(
                 current(),
@@ -775,6 +785,28 @@ void VerilogParser::parse_typedef(
         type = parse_virtual_interface_type(virtual_start);
     } else if (auto imported = import_interface_type(unit)) {
         type = std::move(*imported);
+    } else if (language_ == Language::SystemVerilog2017 && keyword("type")
+        && at(TokenKind::LeftParen, 1)) {
+        // `typedef type(x) t;` names the type of x (IEEE 1800-2023 6.18,
+        // 6.23: data_type includes type_reference). A type reference takes
+        // no packed dimensions (7.4.1): `typedef type(x) [1:0] t;` is
+        // SEM-424, reported by reject_packed_dimensions_over.
+        const auto type_start = current();
+        auto operator_type = parse_type_operator_type();
+        if (!operator_type) {
+            error(
+                type_start,
+                "FSIM-SV-UNSUPPORTED-024",
+                "bounded typedef declarations require an integral built-in "
+                "or previously declared user type");
+            skip_to_semicolon();
+            return;
+        }
+        if (reject_packed_dimensions_over(*operator_type, true)) {
+            skip_to_semicolon();
+            return;
+        }
+        type = std::move(*operator_type);
     } else {
         error(
             current(),
@@ -1395,8 +1427,10 @@ bool VerilogParser::parse_optional_container_dimension(Type& type)
         return true;
     }
     // IEEE 1364-2005 4.9: net arrays are legal Verilog-2005 declarations.
+    // A type reference (`var type(e) v [2];`, 6.23) is the element type.
     if ((type.domain == ValueDomain::Unknown
             && type.named_type.empty()
+            && !type.systemverilog_type_of
             && type.systemverilog_scalar
                 == SystemVerilogScalarKind::None)) {
         error(

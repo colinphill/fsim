@@ -56,6 +56,19 @@ struct ResolutionMemo {
         effective_subtypes;
     std::size_t effective_subtype_count { };
 
+    /// The dependent member selections (sv_dependent_select, IEEE
+    /// 1800-2023 8.25) this unit bound (SpecializedHirUnit::
+    /// find_expression), by expression: the bound record, or null when the
+    /// selection binds nothing here. A record stays put while the memo
+    /// lives.
+    std::unordered_map<std::uint32_t, std::unique_ptr<const sv::Expression>>
+        dependent_selects;
+    /// The dependent method call statements (task_marker
+    /// sv_dependent_method) this unit bound (SpecializedHirUnit::
+    /// find_statement), by statement, as dependent_selects keeps them.
+    std::unordered_map<std::uint32_t, std::unique_ptr<const sv::Statement>>
+        dependent_tasks;
+
     /// Values of expressions evaluated without bindings
     /// (SpecializedHirUnit::evaluate_integral_expression), by expression;
     /// empty for an expression found not to be constant.

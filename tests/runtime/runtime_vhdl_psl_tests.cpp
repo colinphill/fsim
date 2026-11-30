@@ -5,6 +5,7 @@
 
 #include <stdexcept>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace fsim::tests::runtime {
@@ -17,14 +18,14 @@ namespace {
         }
     }
 
+    // The leaves of the test's sampling group (IEEE 1850-2010 5.1.2).
+    enum Leaf : std::size_t { request, acknowledge, reset };
+
     [[nodiscard]] fsim::runtime::VhdlPslTruth value(
-        const fsim::runtime::VhdlPslSampleValues& values,
-        const std::string_view name)
+        const fsim::runtime::VhdlPslSampleValues& values, const Leaf leaf)
     {
-        const auto found = values.find(name);
-        return found == values.end()
-            ? fsim::runtime::VhdlPslTruth::unknown
-            : found->second;
+        return leaf < values.size() ? values[leaf]
+                                    : fsim::runtime::VhdlPslTruth::unknown;
     }
 
     [[nodiscard]] fsim::runtime::VhdlPslMonitorPlan delayed_monitor(
@@ -33,21 +34,21 @@ namespace {
         using namespace fsim::runtime;
         VhdlPslMonitorPlan plan;
         plan.identity = std::move(identity);
-        plan.clock_identity = "rise:clk";
+        plan.clock_identity = "clk";
         plan.evaluate = [](const VhdlPslEvaluationContext& context) {
-            if (value(context.current_values, "reset")
+            if (value(context.current_values, reset)
                 == VhdlPslTruth::true_value) {
                 return VhdlPslAttemptOutcome::aborted;
             }
             const auto& first = *context.samples[context.start_sample].values;
-            if (value(first, "request") != VhdlPslTruth::true_value) {
+            if (value(first, request) != VhdlPslTruth::true_value) {
                 return VhdlPslAttemptOutcome::vacuous;
             }
             if (context.samples.size() <= context.start_sample + 1U) {
                 return VhdlPslAttemptOutcome::pending;
             }
             return value(*context.samples[context.start_sample + 1U].values,
-                       "acknowledge")
+                       acknowledge)
                     == VhdlPslTruth::true_value
                 ? VhdlPslAttemptOutcome::pass
                 : VhdlPslAttemptOutcome::failure;
@@ -55,17 +56,33 @@ namespace {
         return plan;
     }
 
-    void observe(fsim::runtime::VhdlPslAttemptEngine& engine,
+    // The previous clock value of each engine a test drives.
+    using Clocks = std::unordered_map<const fsim::runtime::VhdlPslAttemptEngine*,
+        fsim::runtime::VhdlPslTruth>;
+
+    // What the sampling process of group "clk" does (gate BD2 F-K-V123):
+    // `wait until clk` returning on a rising edge is a tick; any other change
+    // is a sample the asynchronous abort process takes (IEEE 1850-2010 5.3,
+    // 6.2.1.5.1).
+    void observe(Clocks& clocks, fsim::runtime::VhdlPslAttemptEngine& engine,
         const fsim::runtime::VhdlPslTruth clock,
-        const fsim::runtime::VhdlPslTruth request,
-        const fsim::runtime::VhdlPslTruth acknowledge,
-        const fsim::runtime::VhdlPslTruth reset, const std::uint64_t time)
+        const fsim::runtime::VhdlPslTruth request_value,
+        const fsim::runtime::VhdlPslTruth acknowledge_value,
+        const fsim::runtime::VhdlPslTruth reset_value, const std::uint64_t time)
     {
         using namespace fsim::runtime;
-        engine.observe({ { "rise:clk", clock } },
-            { { "request", request }, { "acknowledge", acknowledge },
-                { "reset", reset } },
-            time, 0U);
+        auto& previous = clocks.try_emplace(&engine, VhdlPslTruth::unknown)
+                             .first->second;
+        const bool edge = previous == VhdlPslTruth::false_value
+            && clock == VhdlPslTruth::true_value;
+        previous = clock;
+        VhdlPslSampleValues values { request_value, acknowledge_value,
+            reset_value };
+        if (edge) {
+            engine.tick("clk", std::move(values), time, 0U);
+        } else {
+            engine.sample_asynchronous("clk", values, time, 0U);
+        }
     }
 
 } // namespace
@@ -73,21 +90,22 @@ namespace {
 void test_vhdl_psl_attempt_engine()
 {
     using namespace fsim::runtime;
+    Clocks clocks;
     VhdlPslAttemptEngine engine;
     engine.add_monitor(delayed_monitor("response"));
 
-    observe(engine, VhdlPslTruth::false_value,
+    observe(clocks, engine, VhdlPslTruth::false_value,
         VhdlPslTruth::false_value, VhdlPslTruth::false_value,
         VhdlPslTruth::false_value, 0U);
-    observe(engine, VhdlPslTruth::true_value, VhdlPslTruth::true_value,
+    observe(clocks, engine, VhdlPslTruth::true_value, VhdlPslTruth::true_value,
         VhdlPslTruth::false_value, VhdlPslTruth::false_value, 1U);
-    observe(engine, VhdlPslTruth::false_value, VhdlPslTruth::true_value,
+    observe(clocks, engine, VhdlPslTruth::false_value, VhdlPslTruth::true_value,
         VhdlPslTruth::false_value, VhdlPslTruth::false_value, 2U);
-    observe(engine, VhdlPslTruth::true_value, VhdlPslTruth::true_value,
+    observe(clocks, engine, VhdlPslTruth::true_value, VhdlPslTruth::true_value,
         VhdlPslTruth::true_value, VhdlPslTruth::false_value, 3U);
-    observe(engine, VhdlPslTruth::false_value, VhdlPslTruth::false_value,
+    observe(clocks, engine, VhdlPslTruth::false_value, VhdlPslTruth::false_value,
         VhdlPslTruth::false_value, VhdlPslTruth::false_value, 4U);
-    observe(engine, VhdlPslTruth::true_value, VhdlPslTruth::false_value,
+    observe(clocks, engine, VhdlPslTruth::true_value, VhdlPslTruth::false_value,
         VhdlPslTruth::false_value, VhdlPslTruth::false_value, 5U);
 
     require(engine.attempts().size() == 3U,
@@ -106,13 +124,13 @@ void test_vhdl_psl_attempt_engine()
 
     VhdlPslAttemptEngine asynchronous;
     asynchronous.add_monitor(delayed_monitor("async_abort"));
-    observe(asynchronous, VhdlPslTruth::false_value,
+    observe(clocks, asynchronous, VhdlPslTruth::false_value,
         VhdlPslTruth::false_value, VhdlPslTruth::false_value,
         VhdlPslTruth::false_value, 10U);
-    observe(asynchronous, VhdlPslTruth::true_value,
+    observe(clocks, asynchronous, VhdlPslTruth::true_value,
         VhdlPslTruth::true_value, VhdlPslTruth::false_value,
         VhdlPslTruth::false_value, 11U);
-    observe(asynchronous, VhdlPslTruth::true_value,
+    observe(clocks, asynchronous, VhdlPslTruth::true_value,
         VhdlPslTruth::true_value, VhdlPslTruth::false_value,
         VhdlPslTruth::true_value, 12U);
     require(asynchronous.attempts().front().outcome
@@ -126,10 +144,10 @@ void test_vhdl_psl_attempt_engine()
     weak.strong = false;
     completion.add_monitor(std::move(strong));
     completion.add_monitor(std::move(weak));
-    observe(completion, VhdlPslTruth::false_value,
+    observe(clocks, completion, VhdlPslTruth::false_value,
         VhdlPslTruth::false_value, VhdlPslTruth::false_value,
         VhdlPslTruth::false_value, 20U);
-    observe(completion, VhdlPslTruth::true_value,
+    observe(clocks, completion, VhdlPslTruth::true_value,
         VhdlPslTruth::true_value, VhdlPslTruth::false_value,
         VhdlPslTruth::false_value, 21U);
     require(completion.attempts().size() == 2U
@@ -145,10 +163,10 @@ void test_vhdl_psl_attempt_engine()
 
     VhdlPslAttemptEngine disabled;
     disabled.add_monitor(delayed_monitor("disabled"));
-    observe(disabled, VhdlPslTruth::false_value,
+    observe(clocks, disabled, VhdlPslTruth::false_value,
         VhdlPslTruth::false_value, VhdlPslTruth::false_value,
         VhdlPslTruth::false_value, 30U);
-    observe(disabled, VhdlPslTruth::true_value,
+    observe(clocks, disabled, VhdlPslTruth::true_value,
         VhdlPslTruth::true_value, VhdlPslTruth::false_value,
         VhdlPslTruth::false_value, 31U);
     disabled.set_enabled("disabled", false);
@@ -161,87 +179,47 @@ void test_vhdl_psl_attempt_engine()
             && disabled.active_attempt_count() == 0U,
         "reset releases histories, outcomes, and active attempts");
 
-    VhdlPslAttemptEngine unknown_clock;
-    auto immediate = delayed_monitor("unknown-clock");
-    immediate.evaluate = [](const VhdlPslEvaluationContext&) {
-        return VhdlPslAttemptOutcome::pass;
-    };
-    unknown_clock.add_monitor(std::move(immediate));
-    observe(unknown_clock, VhdlPslTruth::false_value,
-        VhdlPslTruth::false_value, VhdlPslTruth::false_value,
-        VhdlPslTruth::false_value, 40U);
-    observe(unknown_clock, VhdlPslTruth::unknown,
-        VhdlPslTruth::false_value, VhdlPslTruth::false_value,
-        VhdlPslTruth::false_value, 41U);
-    observe(unknown_clock, VhdlPslTruth::true_value,
-        VhdlPslTruth::false_value, VhdlPslTruth::false_value,
-        VhdlPslTruth::false_value, 42U);
-    require(unknown_clock.attempts().empty(),
-        "an unknown clock value cannot manufacture an edge");
-
+    // Monitors of one sampling group share one immutable value snapshot and
+    // one ordered history.
     const VhdlPslSampleValues* left_values { };
     const VhdlPslSampleValues* right_values { };
-    VhdlPslAttemptEngine shared_observation;
-    auto left = delayed_monitor("left-root");
-    left.clock_identity = "rise:left";
-    left.evaluate = [&](const VhdlPslEvaluationContext& context) {
-        left_values = context.samples.back().values.get();
-        return VhdlPslAttemptOutcome::pass;
-    };
-    auto right = delayed_monitor("right-root");
-    right.clock_identity = "rise:right";
-    right.evaluate = [&](const VhdlPslEvaluationContext& context) {
-        right_values = context.samples.back().values.get();
-        return VhdlPslAttemptOutcome::pass;
-    };
-    shared_observation.add_monitor(std::move(left));
-    shared_observation.add_monitor(std::move(right));
-    shared_observation.observe(
-        { { "rise:left", VhdlPslTruth::false_value },
-            { "rise:right", VhdlPslTruth::false_value } },
-        { { "left::sample", VhdlPslTruth::true_value },
-            { "right::sample", VhdlPslTruth::false_value } },
-        50U, 0U);
-    shared_observation.observe(
-        { { "rise:left", VhdlPslTruth::true_value },
-            { "rise:right", VhdlPslTruth::true_value } },
-        { { "left::sample", VhdlPslTruth::true_value },
-            { "right::sample", VhdlPslTruth::false_value } },
-        51U, 0U);
-    require(left_values != nullptr && left_values == right_values,
-        "simultaneous root clocks share one immutable value snapshot");
-
     std::vector<std::size_t> shared_history_sizes;
     VhdlPslAttemptEngine shared_binding;
-    auto rising = delayed_monitor("shared-binding-rising");
-    rising.evaluate = [&](const VhdlPslEvaluationContext& context) {
+    auto left = delayed_monitor("shared-left");
+    left.evaluate = [&](const VhdlPslEvaluationContext& context) {
+        left_values = context.samples.back().values.get();
         shared_history_sizes.push_back(context.samples.size());
         return VhdlPslAttemptOutcome::pass;
     };
-    auto falling = delayed_monitor("shared-binding-falling");
-    falling.edge = VhdlPslClockEdge::falling;
-    falling.evaluate = [&](const VhdlPslEvaluationContext& context) {
+    auto right = delayed_monitor("shared-right");
+    right.evaluate = [&](const VhdlPslEvaluationContext& context) {
+        right_values = context.samples.back().values.get();
         shared_history_sizes.push_back(context.samples.size());
         return VhdlPslAttemptOutcome::pass;
     };
-    shared_binding.add_monitor(std::move(rising));
-    shared_binding.add_monitor(std::move(falling));
-    observe(shared_binding, VhdlPslTruth::false_value,
+    shared_binding.add_monitor(std::move(left));
+    shared_binding.add_monitor(std::move(right));
+    observe(clocks, shared_binding, VhdlPslTruth::false_value,
         VhdlPslTruth::false_value, VhdlPslTruth::false_value,
         VhdlPslTruth::false_value, 60U);
-    observe(shared_binding, VhdlPslTruth::true_value,
+    observe(clocks, shared_binding, VhdlPslTruth::true_value,
         VhdlPslTruth::false_value, VhdlPslTruth::false_value,
         VhdlPslTruth::false_value, 61U);
-    observe(shared_binding, VhdlPslTruth::false_value,
+    require(left_values != nullptr && left_values == right_values,
+        "monitors of one sampling group share one immutable value snapshot");
+    observe(clocks, shared_binding, VhdlPslTruth::false_value,
         VhdlPslTruth::false_value, VhdlPslTruth::false_value,
         VhdlPslTruth::false_value, 62U);
-    require(shared_binding.attempts().size() == 2U
-            && shared_binding.attempts()[0].clock_identity == "rise:clk"
-            && shared_binding.attempts()[1].clock_identity == "rise:clk"
+    observe(clocks, shared_binding, VhdlPslTruth::true_value,
+        VhdlPslTruth::false_value, VhdlPslTruth::false_value,
+        VhdlPslTruth::false_value, 63U);
+    require(shared_binding.attempts().size() == 4U
+            && shared_binding.attempts()[0].clock_identity == "clk"
+            && shared_binding.attempts()[3].clock_identity == "clk"
             && shared_binding.attempts()[0].start_sample == 0U
-            && shared_binding.attempts()[1].start_sample == 1U
-            && shared_history_sizes == std::vector<std::size_t> { 1U, 2U },
-        "monitors bound to one stable clock identity share ordered history");
+            && shared_binding.attempts()[2].start_sample == 1U
+            && shared_history_sizes == std::vector<std::size_t> { 1U, 1U, 2U, 2U },
+        "monitors bound to one sampling group share ordered history");
 
     VhdlPslAttemptEngine disabled_binding;
     auto disabled_monitor = delayed_monitor("disabled-binding");
@@ -249,23 +227,23 @@ void test_vhdl_psl_attempt_engine()
         return VhdlPslAttemptOutcome::pass;
     };
     disabled_binding.add_monitor(std::move(disabled_monitor));
-    observe(disabled_binding, VhdlPslTruth::false_value,
+    observe(clocks, disabled_binding, VhdlPslTruth::false_value,
         VhdlPslTruth::false_value, VhdlPslTruth::false_value,
         VhdlPslTruth::false_value, 70U);
     disabled_binding.set_enabled("disabled-binding", false);
-    observe(disabled_binding, VhdlPslTruth::true_value,
+    observe(clocks, disabled_binding, VhdlPslTruth::true_value,
         VhdlPslTruth::false_value, VhdlPslTruth::false_value,
         VhdlPslTruth::false_value, 71U);
     disabled_binding.set_enabled("disabled-binding", true);
-    observe(disabled_binding, VhdlPslTruth::true_value,
+    observe(clocks, disabled_binding, VhdlPslTruth::true_value,
         VhdlPslTruth::false_value, VhdlPslTruth::false_value,
         VhdlPslTruth::false_value, 72U);
     require(disabled_binding.attempts().empty(),
         "disabled observations advance the bound clock without creating work");
-    observe(disabled_binding, VhdlPslTruth::false_value,
+    observe(clocks, disabled_binding, VhdlPslTruth::false_value,
         VhdlPslTruth::false_value, VhdlPslTruth::false_value,
         VhdlPslTruth::false_value, 73U);
-    observe(disabled_binding, VhdlPslTruth::true_value,
+    observe(clocks, disabled_binding, VhdlPslTruth::true_value,
         VhdlPslTruth::false_value, VhdlPslTruth::false_value,
         VhdlPslTruth::false_value, 74U);
     require(disabled_binding.attempts().size() == 1U
@@ -276,6 +254,7 @@ void test_vhdl_psl_attempt_engine()
 void test_vhdl_psl_attempt_limits()
 {
     using namespace fsim::runtime;
+    Clocks clocks;
     VhdlPslExecutionLimits limits;
     limits.maximum_monitors = 1U;
     VhdlPslAttemptEngine monitor_limited(limits);
@@ -292,17 +271,17 @@ void test_vhdl_psl_attempt_limits()
     limits.maximum_active_attempts = 1U;
     VhdlPslAttemptEngine active_limited(limits);
     active_limited.add_monitor(delayed_monitor("active"));
-    observe(active_limited, VhdlPslTruth::false_value,
+    observe(clocks, active_limited, VhdlPslTruth::false_value,
         VhdlPslTruth::false_value, VhdlPslTruth::false_value,
         VhdlPslTruth::false_value, 0U);
-    observe(active_limited, VhdlPslTruth::true_value,
+    observe(clocks, active_limited, VhdlPslTruth::true_value,
         VhdlPslTruth::true_value, VhdlPslTruth::false_value,
         VhdlPslTruth::false_value, 1U);
-    observe(active_limited, VhdlPslTruth::false_value,
+    observe(clocks, active_limited, VhdlPslTruth::false_value,
         VhdlPslTruth::true_value, VhdlPslTruth::false_value,
         VhdlPslTruth::false_value, 2U);
     try {
-        observe(active_limited, VhdlPslTruth::true_value,
+        observe(clocks, active_limited, VhdlPslTruth::true_value,
             VhdlPslTruth::true_value, VhdlPslTruth::true_value,
             VhdlPslTruth::false_value, 3U);
         require(false,
@@ -320,17 +299,17 @@ void test_vhdl_psl_attempt_limits()
         return VhdlPslAttemptOutcome::pass;
     };
     history_limited.add_monitor(std::move(immediate));
-    observe(history_limited, VhdlPslTruth::false_value,
+    observe(clocks, history_limited, VhdlPslTruth::false_value,
         VhdlPslTruth::false_value, VhdlPslTruth::false_value,
         VhdlPslTruth::false_value, 0U);
-    observe(history_limited, VhdlPslTruth::true_value,
+    observe(clocks, history_limited, VhdlPslTruth::true_value,
         VhdlPslTruth::false_value, VhdlPslTruth::false_value,
         VhdlPslTruth::false_value, 1U);
-    observe(history_limited, VhdlPslTruth::false_value,
+    observe(clocks, history_limited, VhdlPslTruth::false_value,
         VhdlPslTruth::false_value, VhdlPslTruth::false_value,
         VhdlPslTruth::false_value, 2U);
     try {
-        observe(history_limited, VhdlPslTruth::true_value,
+        observe(clocks, history_limited, VhdlPslTruth::true_value,
             VhdlPslTruth::false_value, VhdlPslTruth::false_value,
             VhdlPslTruth::false_value, 3U);
         require(false, "the sampled-history ceiling must be enforced");
@@ -347,17 +326,17 @@ void test_vhdl_psl_attempt_limits()
         return VhdlPslAttemptOutcome::pass;
     };
     lifetime_limited.add_monitor(std::move(immediate));
-    observe(lifetime_limited, VhdlPslTruth::false_value,
+    observe(clocks, lifetime_limited, VhdlPslTruth::false_value,
         VhdlPslTruth::false_value, VhdlPslTruth::false_value,
         VhdlPslTruth::false_value, 0U);
-    observe(lifetime_limited, VhdlPslTruth::true_value,
+    observe(clocks, lifetime_limited, VhdlPslTruth::true_value,
         VhdlPslTruth::false_value, VhdlPslTruth::false_value,
         VhdlPslTruth::false_value, 1U);
-    observe(lifetime_limited, VhdlPslTruth::false_value,
+    observe(clocks, lifetime_limited, VhdlPslTruth::false_value,
         VhdlPslTruth::false_value, VhdlPslTruth::false_value,
         VhdlPslTruth::false_value, 2U);
     try {
-        observe(lifetime_limited, VhdlPslTruth::true_value,
+        observe(clocks, lifetime_limited, VhdlPslTruth::true_value,
             VhdlPslTruth::false_value, VhdlPslTruth::false_value,
             VhdlPslTruth::false_value, 3U);
         require(false, "the lifetime-attempt ceiling must be enforced");
@@ -373,11 +352,11 @@ void test_vhdl_psl_attempt_limits()
     evaluation_limited.add_monitor(delayed_monitor("evaluation-a"));
     auto second_clock = delayed_monitor("evaluation-b");
     evaluation_limited.add_monitor(std::move(second_clock));
-    observe(evaluation_limited, VhdlPslTruth::false_value,
+    observe(clocks, evaluation_limited, VhdlPslTruth::false_value,
         VhdlPslTruth::false_value, VhdlPslTruth::false_value,
         VhdlPslTruth::false_value, 0U);
     try {
-        observe(evaluation_limited, VhdlPslTruth::true_value,
+        observe(clocks, evaluation_limited, VhdlPslTruth::true_value,
             VhdlPslTruth::true_value, VhdlPslTruth::false_value,
             VhdlPslTruth::false_value, 1U);
         require(false, "the per-observation work ceiling must be enforced");
@@ -397,10 +376,10 @@ void test_vhdl_psl_attempt_limits()
         return VhdlPslAttemptOutcome::pass;
     };
     temporal_limited.add_monitor(std::move(immediate));
-    observe(temporal_limited, VhdlPslTruth::false_value,
+    observe(clocks, temporal_limited, VhdlPslTruth::false_value,
         VhdlPslTruth::false_value, VhdlPslTruth::false_value,
         VhdlPslTruth::false_value, 0U);
-    observe(temporal_limited, VhdlPslTruth::true_value,
+    observe(clocks, temporal_limited, VhdlPslTruth::true_value,
         VhdlPslTruth::false_value, VhdlPslTruth::false_value,
         VhdlPslTruth::false_value, 1U);
     require(observed_temporal_limit,

@@ -19,12 +19,28 @@ fails the check (exit 1); a file under its ceiling passes (lower the ceiling
 with --update).  `--sites` lists every hit, `--uncounted` the operator
 spellings the patterns cannot see.
 
-The symbols VHDL shares with SystemVerilog (+ - * / < <= > >= & =) are
-counted in shared helpers too: such a helper keeps its count until it is
-split by language (the SystemVerilog arm moves with E7-SV).  Files that only
-handle SystemVerilog are not scanned (EXEMPT_GLOBS).
+Three kinds of line are not VHDL operator decisions and are not counted
+(gate BD2 E7, wave m42 classification of every site):
 
-Usage: check_vhdl_operator_spellings.py [--root DIR] [--update] [--sites] [--uncounted]
+- Files that only handle SystemVerilog (EXEMPT_GLOBS; each glob says why it
+  is SystemVerilog-only): their operators are IEEE 1800's, converted with
+  E7-SV, not VHDL's.
+- The SystemVerilog arm of a helper shared by both languages
+  (SV_ARM_SITES): the exact trimmed line and how many such lines the file
+  holds.  The VHDL arm of the same helper reads the stored identities; a
+  further identical line (a copy pasted into a VHDL arm) is counted.
+- Lead-approved exemptions (EXEMPT_SITES: file | exact trimmed line |
+  count | class | reason), class (a) LRM-lexical token: a word-operator
+  list (15.10), an implicit-operation designator table (5.x), a PSL token
+  (IEEE 1850), or a string that is not an operator symbol at all (the
+  wildcard sensitivity sentinel, the SDF INSTANCE wildcard); class (b)
+  foreign name API; class (c) output text only.
+
+An SV_ARM_SITES or EXEMPT_SITES entry that matches no line is reported
+(stale) so the table is trimmed when the code moves.
+
+Usage: check_vhdl_operator_spellings.py [--root DIR] [--update] [--sites]
+       [--all-sites] [--uncounted]
 """
 
 from __future__ import annotations
@@ -38,15 +54,222 @@ from pathlib import Path
 SCAN_DIRS = ("src/elaboration", "src/semantic", "src/app")
 SCAN_SUFFIXES = (".cpp", ".hpp")
 
-# SystemVerilog-only files (IEEE 1800 operators, not VHDL's; E7-SV) and
-# Tcl/UI text.
+# Files whose operator strings are not VHDL operators (E7-SV converts the
+# SystemVerilog ones); each glob with why it holds no VHDL operator decision.
 EXEMPT_GLOBS = (
+    # SystemVerilog constant evaluation and specify blocks (IEEE 1800 11.x, 30).
     "src/elaboration/hierarchy_sv_*.cpp",
     "src/elaboration/hierarchy_specify*.cpp",
+    # SystemVerilog semantic passes (class specialization, type descriptors).
     "src/semantic/systemverilog_*.cpp",
     "src/app/application_systemverilog*.cpp",
+    # The SystemVerilog compiled environment (package import/export *::*).
+    "src/app/application_compiled_environment_sv*.cpp",
+    # SystemVerilog class methods executed on the class HIR (IEEE 1800 8).
+    "src/app/application_class_hir_execution.cpp",
+    # randomize() constraints (IEEE 1800 18): SystemVerilog only.
+    "src/app/application_constraint_lowering.cpp",
+    # DPI-C argument types (IEEE 1800 35): a SystemVerilog interface.
+    "src/elaboration/dpi_c_type.cpp",
+    # VPI / PLI (IEEE 1800 36-38): SystemVerilog objects and statements; the
+    # VHDL foreign interface is VHPI (application_vhpi_*).
+    "src/app/application_vpi*.cpp",
+    # The interactive debugger: its strings are command-path syntax ("*",
+    # "/"), not operators of either language.
+    "src/app/application_debugger.cpp",
+    # Tcl/UI text.
     "src/app/tcl*.cpp",
 )
+
+SV_ARM_SITES: dict[str, tuple[tuple[str, int], ...]] = {
+    # sv::Expression defaults/enum literals; 11076/11086 SV export *::*
+    "src/elaboration/hierarchy_packages.cpp": (
+        ('&& (record.text == "/" || record.text == "%")', 1),
+        ('if (exported.package.spelling == "*" && exported.member) {', 1),
+        ('= exported.package.spelling == "*"', 1),
+        ('&& value_view->systemverilog->text == "+"', 1),
+        ('&& (source.text == "-" || source.text == "+"', 1),
+        ('&& (value.text == "+" || value.text == "-"))', 1),
+        ('&& (value.text == "+" || value.text == "-"', 1),
+        ('|| value.text == "*" || value.text == "/"', 1),
+        ('|| value.text == "**")) {', 1),
+    ),
+    # SV DPI formal dimension token [*]
+    "src/elaboration/lowerer_hir_callable.cpp": (
+        ('return token.text == "$" || token.text == "*";', 1),
+    ),
+    # systemverilog_reduction_operator/systemverilog_integer_fold/supported_binary_operator (SV arm); sv::Expression scalar kind/width
+    "src/elaboration/lowerer_hir_capability.cpp": (
+        ('return operation == "&" || operation == "|"', 1),
+        ('return operation.empty() || operation == "+" ? IntegerFold::identity', 1),
+        (': operation == "-" ? IntegerFold::negate', 1),
+        ('return operation == "+" ? IntegerFold::add', 1),
+        (': operation == "-" ? IntegerFold::subtract', 1),
+        (': operation == "*" ? IntegerFold::multiply', 1),
+        (': operation == "**" ? IntegerFold::power', 1),
+        (': operation == "/" || operation == "div" ? IntegerFold::divide', 1),
+        (': operation == "<" ? IntegerFold::less', 1),
+        (': operation == "<=" ? IntegerFold::less_equal', 1),
+        (': operation == ">" ? IntegerFold::greater', 1),
+        (': operation == ">=" ? IntegerFold::greater_equal', 1),
+        (': operation == "&" ? IntegerFold::bitwise_and', 1),
+        ('return operation == "+" || operation == "-" || operation == "*"', 1),
+        ('|| operation == "/" || operation == "%"', 1),
+        ('|| operation == "<" || operation == "<="', 2),
+        ('|| operation == ">" || operation == ">="', 2),
+        ('|| operation == "&" || operation == "|" || operation == "^"', 1),
+        ('|| operation == "**";', 1),
+        ('if (source.text == "+" || source.text == "-" || source.text == "*"', 1),
+        ('|| source.text == "/" || source.text == "**") {', 1),
+        ('|| source.text == "<" || source.text == "<="', 2),
+        ('|| source.text == ">" || source.text == ">="', 2),
+        ('|| source.text == "**") {', 1),
+    ),
+    # SV container predicate (sv::ExpressionKind)
+    "src/elaboration/lowerer_hir_container.cpp": (
+        ('|| source.text == "<" || source.text == "<="', 1),
+        ('|| source.text == ">" || source.text == ">=";', 1),
+        ('} else if (source.text == "<") {', 1),
+        ('} else if (source.text == "<=") {', 1),
+        ('} else if (source.text == ">") {', 1),
+        ('} else if (source.text == ">=") {', 1),
+    ),
+    # sv_text arms of two-armed helpers; sv::Expression context ops; SV packed update
+    "src/elaboration/lowerer_hir_expression.cpp": (
+        ('return operation == "&" || operation == "|"', 1),
+        ('|| operation == "<" || operation == "<="', 1),
+        ('|| operation == ">" || operation == ">=";', 1),
+        ('&& (source.text == "+" || source.text == "-"', 2),
+        ('&& (folded.text == "+" || folded.text == "-"', 1),
+        ('|| folded.text == "*" || folded.text == "/"', 1),
+        ('|| folded.text == "%" || folded.text == "&"', 1),
+        ('|| folded.text == ">>>" || folded.text == "**")', 1),
+        ('&& folded.text != "+" && folded.text != "-"', 1),
+        ('&& (expression->systemverilog->text == "<"', 1),
+        ('|| expression->systemverilog->text == "<="', 1),
+        ('|| expression->systemverilog->text == ">"', 1),
+        ('|| expression->systemverilog->text == ">=")', 1),
+        ('text == "<"    ? BinaryOperator::less_signed', 1),
+        (': text == "<=" ? BinaryOperator::less_equal_signed', 1),
+        (': text == ">"  ? BinaryOperator::greater_signed', 1),
+        ('if (operation == "+") {', 2),
+        ('} else if (operation == "-") {', 2),
+        ('} else if (operation == "*") {', 2),
+        ('} else if (operation == "/") {', 2),
+        ('} else if (operation == "&") {', 1),
+    ),
+    # sv::Expression arithmetic / SV container key predicate
+    "src/elaboration/lowerer_hir_statement.cpp": (
+        ('&& (text == "+" || text == "-" || text == "*"', 1),
+        ('|| text == "**" || text == "<<"', 1),
+        ('&& (text == "-" || text == "~"))) {', 1),
+        ('|| key_expression.text == "<"', 1),
+        ('|| key_expression.text == "<="', 1),
+        ('|| key_expression.text == ">"', 1),
+        ('|| key_expression.text == ">=";', 1),
+        ('} else if (key_expression.text == "<") {', 1),
+        ('} else if (key_expression.text == "<=") {', 1),
+        ('} else if (key_expression.text == ">") {', 1),
+        ('} else if (key_expression.text == ">=") {', 1),
+    ),
+    # SV fold_unary/fold_integers (VHDL folds by fold_vhdl_* on stored operation)
+    "src/semantic/compiled_design_normalization.cpp": (
+        ('if (operation == "+") {', 2),
+        ('if (operation == "-") {', 1),
+        ('} else if (operation == "-") {', 1),
+        ('} else if (operation == "*") {', 1),
+        ('} else if (operation == "/") {', 1),
+        ('} else if (operation == "<") {', 1),
+        ('} else if (operation == "<=") {', 1),
+        ('} else if (operation == ">") {', 1),
+        ('} else if (operation == ">=") {', 1),
+    ),
+    # SV package export *::*
+    "src/semantic/compiled_design_resolver.cpp": (
+        ('if ((exported.package.spelling == "*" && exported.member)', 1),
+        ('if ((exported.package.spelling != "*"', 1),
+    ),
+    # SV evaluate_unary/evaluate_binary/sv::Expression width/sign; 19136 SV .* port
+    "src/semantic/compiled_design_specialization.cpp": (
+        ('|| view->systemverilog->text != "*"', 1),
+        ('if (operation.empty() || operation == "+") {', 1),
+        ('if (operation == "-") {', 2),
+        ('if (operation == "+") {', 1),
+        ('if (operation == "*") {', 1),
+        ('if (operation == "/") {', 1),
+        ('if (operation == "<") {', 1),
+        ('if (operation == "<=") {', 1),
+        ('if (operation == ">") {', 1),
+        ('if (operation == ">=") {', 1),
+        ('if (operation == "&") {', 1),
+        ('if (operation == "**") {', 1),
+        ('if (operation != "==" && operation != "!=" && operation != "<"', 1),
+        ('&& operation != "<=" && operation != ">" && operation != ">=") {', 1),
+        ('&& (record.text == "-" || record.text == "+")) {', 2),
+        ('|| unary->systemverilog->text != "-"', 1),
+        ('&& *actual.formal == "*";', 1),
+    ),
+}
+
+EXEMPT_SITES: dict[str, tuple[tuple[str, int, str, str], ...]] = {
+    "src/elaboration/lowerer_hir_process.cpp": (
+        ('if (sensitivity.signal == "*") {', 2, "a", "not an operator symbol (sentinel/wildcard)"),
+    ),
+    "src/elaboration/lowerer_hir_statement.cpp": (
+        ('&& sensitivities.front().signal == "*") {', 1, "a", "not an operator symbol (sentinel/wildcard)"),
+    ),
+    "src/semantic/compiled_design_vhdl_analysis.cpp": (
+        ('static constexpr std::string_view words[] { "and", "or", "nand", "nor", "xor",', 1, "a", "word operator list (15.10 reserved words)"),
+        ('"xnor", "not", "abs", "mod", "rem", "sll", "srl", "sla", "sra", "rol", "ror" };', 1, "a", "word operator list (15.10 reserved words)"),
+    ),
+    "src/semantic/compiled_design_vhdl_analysis_regions.cpp": (
+        ('add({ "=", "/=", "deallocate" });', 1, "a", "implicit-operation designator (5.x implicit declarations)"),
+        ('add({ "=", "/=" });', 2, "a", "implicit-operation designator (5.x implicit declarations)"),
+        ('add({ "=", "/=", "<", "<=", ">", ">=", "+", "-", "*", "/", "abs",', 1, "a", "implicit-operation designator (5.x implicit declarations)"),
+        ('"**", "mod", "rem" });', 1, "a", "implicit-operation designator (5.x implicit declarations)"),
+        ('add({ "=", "/=", "<", "<=", ">", ">=", "+", "-", "*", "/", "abs" });', 1, "a", "implicit-operation designator (5.x implicit declarations)"),
+        ('add({ "mod", "rem" });', 1, "a", "implicit-operation designator (5.x implicit declarations)"),
+        ('add({ "=", "/=", "<", "<=", ">", ">=" });', 1, "a", "implicit-operation designator (5.x implicit declarations)"),
+        ('add({ "?=", "?/=", "?<", "?<=", "?>", "?>=" });', 1, "a", "implicit-operation designator (5.x implicit declarations)"),
+        ('add({ "<", "<=", ">", ">=", "&" });', 1, "a", "implicit-operation designator (5.x implicit declarations)"),
+        ('add({ "and", "or", "nand", "nor", "xor", "not" });', 1, "a", "implicit-operation designator (5.x implicit declarations)"),
+        ('add({ "xnor", "sll", "srl", "sla", "sra", "rol", "ror" });', 1, "a", "implicit-operation designator (5.x implicit declarations)"),
+        ('add({ "?=", "?/=" });', 1, "a", "implicit-operation designator (5.x implicit declarations)"),
+        ('for (const std::string_view designator : { "=", "/=", "&", "<", "<=", ">",', 1, "a", "implicit-operation designator (5.x implicit declarations)"),
+    ),
+    "src/semantic/vhdl_hir.cpp": (
+        ('"and", "or", "nand", "nor", "xor", "xnor", "not", "abs", "mod",', 1, "a", "word operator list (15.10 reserved words)"),
+        ('"rem", "sll", "srl", "sla", "sra", "rol", "ror",', 1, "a", "word operator list (15.10 reserved words)"),
+    ),
+    "src/app/application_sdf_control.cpp": (
+        ('&& (revision.root == input.root || input.root == "*" || nested)', 1, "a", "not an operator symbol (sentinel/wildcard)"),
+    ),
+    "src/app/application_sdf_session.cpp": (
+        ('if (input.root != "*" && instance != input.root', 1, "a", "not an operator symbol (sentinel/wildcard)"),
+        ('const auto relative = input.root != "*"', 1, "a", "not an operator symbol (sentinel/wildcard)"),
+        ('scope_request.selection = input.root == "*"', 1, "a", "not an operator symbol (sentinel/wildcard)"),
+    ),
+    "src/app/application_sdf_vital_generics.cpp": (
+        ('if (input.root != "*" && instance != input.root', 1, "a", "not an operator symbol (sentinel/wildcard)"),
+        ('const auto relative = input.root != "*"', 1, "a", "not an operator symbol (sentinel/wildcard)"),
+        ('scope_request.selection = input.root == "*"', 1, "a", "not an operator symbol (sentinel/wildcard)"),
+    ),
+    "src/app/application_vhdl_executable_hir.cpp": (
+        ('if (!output.expression && !input.signal.empty() && input.signal != "*"', 1, "a", "not an operator symbol (sentinel/wildcard)"),
+    ),
+    "src/app/application_vhdl_psl.cpp": (
+        ('&& tokens[index + 1U] == "-"', 1, "a", "PSL token (IEEE 1850 VHDL flavor)"),
+        ('&& tokens[index + 2U] == ">") {', 2, "a", "PSL token (IEEE 1850 VHDL flavor)"),
+        ('|| tokens[index - 1U] == "<") {', 1, "a", "PSL token (IEEE 1850 VHDL flavor)"),
+        ('if (index + 1U < tokens.size() && tokens[index] == "-"', 1, "a", "PSL token (IEEE 1850 VHDL flavor)"),
+        ('&& tokens[index + 1U] == ">") {', 1, "a", "PSL token (IEEE 1850 VHDL flavor)"),
+        ('if (tokens[index + 1U] == "*") {', 1, "a", "PSL token (IEEE 1850 VHDL flavor)"),
+        ('if (tokens[index + 1U] == "=") {', 1, "a", "PSL token (IEEE 1850 VHDL flavor)"),
+        ('if (index + 3U < right && tokens[index + 1U] == "-"', 1, "a", "PSL token (IEEE 1850 VHDL flavor)"),
+        ('if (tokens.front() == "not") {', 1, "a", "PSL token (IEEE 1850 VHDL flavor)"),
+    ),
+}
+
 
 # The operator symbols of IEEE 1076-2019 9.2 (support::vhdl_operator_texts).
 OPERATORS = (
@@ -84,37 +307,7 @@ NOT_COUNTED = (
 
 # Today's counts (generated with --update); the remaining sites fall as they
 # are converted to the stored identities (re-run --update after each).
-CEILINGS: dict[str, int] = {
-    "src/app/application_class_hir_execution.cpp": 33,
-    "src/app/application_compiled_environment_sv.cpp": 1,
-    "src/app/application_constraint_lowering.cpp": 26,
-    "src/app/application_debugger.cpp": 7,
-    "src/app/application_sdf_control.cpp": 1,
-    "src/app/application_sdf_session.cpp": 3,
-    "src/app/application_sdf_vital_generics.cpp": 3,
-    "src/app/application_vhdl_executable_hir.cpp": 1,
-    "src/app/application_vhdl_hir_projection.cpp": 3,
-    "src/app/application_vhdl_psl.cpp": 13,
-    "src/app/application_vpi.cpp": 1,
-    "src/app/application_vpi_foreign.cpp": 1,
-    "src/app/application_vpi_statements.cpp": 2,
-    "src/elaboration/dpi_c_type.cpp": 16,
-    "src/elaboration/elaboration_vhdl_configuration_hir.cpp": 5,
-    "src/elaboration/hierarchy_packages.cpp": 13,
-    "src/elaboration/lowerer_hir_callable.cpp": 1,
-    "src/elaboration/lowerer_hir_capability.cpp": 41,
-    "src/elaboration/lowerer_hir_container.cpp": 8,
-    "src/elaboration/lowerer_hir_expression.cpp": 36,
-    "src/elaboration/lowerer_hir_process.cpp": 2,
-    "src/elaboration/lowerer_hir_statement.cpp": 14,
-    "src/elaboration/vhdl_hir_type_validation.cpp": 82,
-    "src/semantic/compiled_design_normalization.cpp": 10,
-    "src/semantic/compiled_design_resolver.cpp": 2,
-    "src/semantic/compiled_design_specialization.cpp": 23,
-    "src/semantic/compiled_design_vhdl_analysis.cpp": 17,
-    "src/semantic/compiled_design_vhdl_analysis_regions.cpp": 71,
-    "src/semantic/vhdl_hir.cpp": 16,
-}
+CEILINGS: dict[str, int] = {}
 
 
 def strip_comments(text: str) -> list[str]:
@@ -168,18 +361,42 @@ def count_line(line: str) -> int:
     return count
 
 
-def scan_file(path: Path) -> list[tuple[int, str]]:
+def scan_file(path: Path) -> list[tuple[int, str, int]]:
+    """Every line with a hit: (line number, trimmed text, hits on it)."""
     try:
         text = path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return []
-    hits: list[tuple[int, str]] = []
+    hits: list[tuple[int, str, int]] = []
     for n, line in enumerate(strip_comments(text), 1):
         count = count_line(line)
         if count:
-            hits.append((n, line.strip()))
-            hits.extend([(n, "")] * (count - 1))
+            hits.append((n, line.strip(), count))
     return hits
+
+
+def classify(rel: str, hits: list[tuple[int, str, int]],
+             stale: list[str]) -> list[tuple[int, str, int, str]]:
+    """Each hit line with its exemption ("" when counted): "sv" for an
+    SV_ARM_SITES line, "(<class>) <reason>" for an EXEMPT_SITES line, up to
+    each entry's count of lines."""
+    budget: dict[str, list] = {}
+    for text, count in SV_ARM_SITES.get(rel, ()):
+        budget[text] = [count, "sv"]
+    for text, count, cls, reason in EXEMPT_SITES.get(rel, ()):
+        budget[text] = [count, f"({cls}) {reason}"]
+    out = []
+    for n, text, count in hits:
+        entry = budget.get(text)
+        if entry and entry[0] > 0:
+            entry[0] -= 1
+            out.append((n, text, count, entry[1]))
+        else:
+            out.append((n, text, count, ""))
+    for text, (left, _) in budget.items():
+        if left > 0:
+            stale.append(f"{rel}: {left} unmatched table line(s): {text}")
+    return out
 
 
 def candidate_files(root: Path) -> list[Path]:
@@ -201,7 +418,9 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--root", default=str(Path(__file__).resolve().parent.parent))
     ap.add_argument("--update", action="store_true", help="print the current ceiling table")
-    ap.add_argument("--sites", action="store_true", help="list every hit")
+    ap.add_argument("--sites", action="store_true", help="list every counted hit")
+    ap.add_argument("--all-sites", action="store_true",
+                    help="list every hit, with its exemption")
     ap.add_argument("--uncounted", action="store_true",
                     help="print the operator spellings this check cannot count")
     args = ap.parse_args()
@@ -212,15 +431,23 @@ def main() -> int:
     root = Path(args.root)
 
     counts: dict[str, int] = {}
+    stale: list[str] = []
+    scanned: set[str] = set()
     for path in candidate_files(root):
-        hits = scan_file(path)
         rel = path.relative_to(root).as_posix()
-        if hits:
-            counts[rel] = len(hits)
-        if args.sites:
-            for n, text in hits:
-                if text:
-                    print(f"{rel}:{n}: {text[:160]}")
+        scanned.add(rel)
+        lines = classify(rel, scan_file(path), stale)
+        counted = sum(count for _, _, count, exempt in lines if not exempt)
+        if counted:
+            counts[rel] = counted
+        for n, text, _, exempt in lines:
+            if args.all_sites:
+                print(f"{rel}:{n}: [{exempt or 'counted'}] {text[:160]}")
+            elif args.sites and not exempt:
+                print(f"{rel}:{n}: {text[:160]}")
+    for rel in sorted(set(SV_ARM_SITES) | set(EXEMPT_SITES)):
+        if rel not in scanned:
+            stale.append(f"{rel}: table entry for a file that is not scanned")
 
     if args.update:
         print("CEILINGS: dict[str, int] = {")
@@ -228,9 +455,11 @@ def main() -> int:
             print(f'    "{rel}": {counts[rel]},')
         print("}")
         return 0
-    if args.sites:
+    if args.sites or args.all_sites:
         return 0
 
+    for line in stale:
+        print(f"check_vhdl_operator_spellings: stale: {line}", file=sys.stderr)
     failures = []
     for rel in sorted(counts):
         ceiling = CEILINGS.get(rel, 0)

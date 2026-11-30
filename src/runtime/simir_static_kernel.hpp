@@ -855,7 +855,9 @@ inline void static_kernel_container_operands(
                 break;
             case VhdlShapedOperation::query:
             case VhdlShapedOperation::to_packed:
+            case VhdlShapedOperation::to_result:
             case VhdlShapedOperation::slice_read:
+            case VhdlShapedOperation::slice_result:
             case VhdlShapedOperation::equal_packed:
                 visit(op.source);
                 break;
@@ -867,6 +869,31 @@ inline void static_kernel_container_operands(
                 visit(op.target);
                 visit(op.source);
                 break;
+            case VhdlShapedOperation::numeric:
+            case VhdlShapedOperation::numeric_relation: {
+                using Operands = VhdlShapedNumericOperands;
+                if (op.operation == VhdlShapedOperation::numeric) {
+                    visit(op.target);
+                }
+                switch (op.numeric_operands) {
+                case Operands::vectors:
+                    visit(op.source);
+                    visit(op.right);
+                    break;
+                case Operands::vector_integer:
+                case Operands::vector_element:
+                case Operands::vector:
+                    visit(op.source);
+                    break;
+                case Operands::integer_vector:
+                case Operands::element_vector:
+                    visit(op.right);
+                    break;
+                case Operands::integer:
+                    break;
+                }
+                break;
+            }
             }
         } else if constexpr (std::is_same_v<T, ContainerSize>
             || std::is_same_v<T, ContainerReduction>
@@ -1446,12 +1473,15 @@ template <typename OperationAt, typename Types, typename NineValued = std::nullp
             (void)value;
             return true;
         } else if constexpr (std::is_same_v<T, VhdlAssertApi>
+            || std::is_same_v<T, VhdlPslApi>
+            || std::is_same_v<T, VhdlPslSample>
             || std::is_same_v<T, VhdlEnvironmentTime>
             || std::is_same_v<T, VhdlEnvironmentTimeToString>
             || std::is_same_v<T, VhdlEnvironmentGetenv>) {
             // std.env's assertion controls, date/time functions and GETENV
-            // (16.5.5, 16.5.6), the reference's run_vhdl_* on the member's
-            // registers.
+            // (16.5.5, 16.5.6), its PSL API (16.5.8) and the PSL sampling
+            // (gate BD2 F-K-V123), the reference's run_vhdl_* on the
+            // member's registers.
             (void)value;
             return true;
         } else if constexpr (std::is_same_v<T, ContainerWrite>) {

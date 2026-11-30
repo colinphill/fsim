@@ -50,8 +50,10 @@ namespace {
     {
         std::vector<ElementConstraint> result;
         for (const auto& constraint : owner) {
+            // Steps by lexical identity (IEEE 1076-2019 15.4.3, 5.3.3).
             if (constraint.path.empty()
-                || !same_hir_identifier(constraint.path.front(), step, true)) {
+                || !semantic::vhdl::same_element_step(
+                    constraint.path.front(), step)) {
                 continue;
             }
             ElementConstraint below = constraint;
@@ -280,7 +282,9 @@ std::optional<Lowerer::HirVhdlShape> Lowerer::hir_vhdl_subtype_shape(
     } else if (chain.definition != nullptr
         && chain.definition->form == semantic::vhdl::TypeForm::record) {
         for (const auto& element : chain.definition->record_elements) {
-            append_element(element.name, element.subtype);
+            append_element(std::string {
+                               semantic::vhdl::record_element_identifier(element) },
+                element.subtype);
         }
     }
     for (auto& constraint : declared_below) {
@@ -1018,11 +1022,70 @@ std::optional<Lowerer::HirVhdlShape> Lowerer::compute_hir_vhdl_shape(
                         // the shape to the object's facts.
                         member = facts;
                     }
+                    // The element each suffix selects: the position typing
+                    // stored (Name::element_positions, F-K-V111e; the
+                    // reserved word `all` has none), found among the
+                    // element constraints by the element's lexical
+                    // identifier (15.4.3), never by the suffix's spelling.
+                    const auto is_all = [](const std::string_view step) {
+                        return support::equal_ignoring_ascii_case(step, "all");
+                    };
+                    std::size_t suffixes { };
+                    for (auto step = std::next(root); step != segments.end();
+                         ++step) {
+                        suffixes += is_all(*step) ? 0U : 1U;
+                    }
+                    // Only an object of a record type has element suffixes
+                    // (8.3); the suffix of another object (a method of a
+                    // mirror object, 16.2.3, `v.image`) selects no element.
+                    const auto* const root_type
+                        = declared->vhdl->subtype->type_mark.target.valid()
+                        ? semantic::vhdl_base_type_definition(
+                              *specialized_hir_unit_,
+                              declared->vhdl->subtype->type_mark.target)
+                        : nullptr;
+                    const bool record_root = root_type != nullptr
+                        && root_type->form == semantic::vhdl::TypeForm::record;
+                    static const std::vector<std::uint32_t> no_positions;
+                    const auto& positions = source.referenced_name
+                            && record_root
+                        ? semantic::vhdl::stored_element_positions(
+                              *source.referenced_name, suffixes,
+                              "lowerer_hir_vhdl_shape.cpp: hir_vhdl_shape "
+                              "record member walk")
+                        : no_positions;
+                    auto next_position = positions.size() >= suffixes
+                        ? positions.size() - suffixes
+                        : positions.size();
+                    const semantic::vhdl::SubtypeIndication* level
+                        = &*declared->vhdl->subtype;
                     for (auto step = std::next(root);
                         member && step != segments.end(); ++step) {
+                        const semantic::vhdl::RecordElement* selected { };
+                        if (!is_all(*step) && level != nullptr
+                            && next_position < positions.size()) {
+                            const auto* const record
+                                = level->type_mark.target.valid()
+                                ? semantic::vhdl_base_type_definition(
+                                      *specialized_hir_unit_,
+                                      level->type_mark.target)
+                                : nullptr;
+                            const auto position = positions[next_position++];
+                            if (record != nullptr
+                                && position < record->record_elements.size()) {
+                                selected = &record->record_elements[position];
+                            }
+                        }
+                        level = selected != nullptr ? &selected->subtype
+                                                    : nullptr;
                         HirVhdlShape element;
-                        for (const auto& constraint : constraints_below(
-                                 member->element_constraints, *step)) {
+                        for (const auto& constraint : selected == nullptr
+                                 ? std::vector<ElementConstraint> { }
+                                 : constraints_below(
+                                       member->element_constraints,
+                                       semantic::vhdl::
+                                           record_element_identifier(
+                                               *selected))) {
                             if (constraint.path.empty()) {
                                 for (const auto& range :
                                     constraint.constraints) {
@@ -1728,17 +1791,18 @@ std::optional<Lowerer::HirVhdlShape> Lowerer::hir_vhdl_record_value_shape(
                     != semantic::vhdl::ExpressionKind::name) {
                 return std::nullopt;
             }
-            const auto found = std::ranges::find_if(
+            // The element the choice names: in a group of individual
+            // associations of a record formal (6.5.7.1) the one analysis
+            // stored for the association, else the choice's stored
+            // position (9.3.3.2).
+            const auto found = hir_vhdl_association_element(
+                *specialized_hir_unit_, association,
                 definition->record_elements,
-                [&](const semantic::vhdl::RecordElement& element) {
-                    return equal_ignoring_ascii_case(
-                        element.name, choice->vhdl->text);
-                });
-            if (found == definition->record_elements.end()) {
+                "lowerer_hir_vhdl_shape.cpp: hir_vhdl_record_value_shape");
+            if (!found) {
                 return std::nullopt;
             }
-            index = static_cast<std::size_t>(std::distance(
-                definition->record_elements.begin(), found));
+            index = *found;
         }
         if (index >= definition->record_elements.size()) {
             return std::nullopt;
@@ -1746,7 +1810,7 @@ std::optional<Lowerer::HirVhdlShape> Lowerer::hir_vhdl_record_value_shape(
         const auto& element = definition->record_elements[index];
         const auto element_subtype
             = semantic::vhdl::constrained_element_subtype(
-                effective, element.name, element.subtype);
+                effective, element);
         const auto element_effective = hir_effective_vhdl_subtype(
             element_subtype).value_or(element_subtype);
         // A level the type declares keeps its constraint.
@@ -1765,7 +1829,8 @@ std::optional<Lowerer::HirVhdlShape> Lowerer::hir_vhdl_record_value_shape(
         if (!child) {
             return std::nullopt;
         }
-        append_constraints(result.element_constraints, { element.name },
+        append_constraints(result.element_constraints,
+            { std::string { semantic::vhdl::record_element_identifier(element) } },
             *child);
     }
     return result;

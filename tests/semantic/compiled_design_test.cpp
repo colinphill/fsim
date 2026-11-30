@@ -4477,14 +4477,16 @@ void test_compiled_vhdl_resolver_retained_time_layout()
     vhdl::SubtypeIndication delay;
     delay.type_mark.target = delay_type;
     delay.type_mark.spelling = "vitaldelaytype";
+    // Each element carries its lexical identity (15.4.3), as the HIR
+    // builder stores it.
     period_definition.record_elements = {
         { "last", scalar("std_logic", vhdl::ValueDomain::logic9),
-            builder.source },
-        { "rise", delay, builder.source },
-        { "fall", delay, builder.source },
+            builder.source, fsim::support::vhdl_symbol("last") },
+        { "rise", delay, builder.source, fsim::support::vhdl_symbol("rise") },
+        { "fall", delay, builder.source, fsim::support::vhdl_symbol("fall") },
         { "notfirstflag",
             scalar("boolean", vhdl::ValueDomain::boolean),
-            builder.source },
+            builder.source, fsim::support::vhdl_symbol("notfirstflag") },
     };
 
     auto design = builder.finish();
@@ -5336,6 +5338,13 @@ void test_compiled_vhdl_resolver_enumeration_array_bounds()
     const auto boolean_true = add_expression(
         vhdl::ExpressionKind::boolean_literal, "true",
         boolean_literal_declarations.back());
+    // The value typing stores on a literal of BOOLEAN (5.2.2.1): readers
+    // take it from boolean_value, never from the spelling.
+    for (auto& expression : builder.vhdl_hir.mutable_expressions()) {
+        if (expression.id == boolean_false || expression.id == boolean_true) {
+            expression.boolean_value = expression.id == boolean_true;
+        }
+    }
 
     const auto add_typed_object = [&](const std::string& name,
                                       const DeclarationKind kind,
@@ -10852,8 +10861,10 @@ void test_compiled_design_normalization()
         { ExpressionId::from_index(0), ExpressionId::from_index(1) }));
     vhdl.push_back(vhdl_expression(
         design, 7, vhdl::ExpressionKind::boolean_literal, "TRUE"));
+    vhdl.back().boolean_value = true; // as typing stores it (5.2.2.1)
     vhdl.push_back(vhdl_expression(
         design, 8, vhdl::ExpressionKind::boolean_literal, "false"));
+    vhdl.back().boolean_value = false;
     vhdl.push_back(vhdl_expression(
         design, 9, vhdl::ExpressionKind::binary, "OR",
         { ExpressionId::from_index(7), ExpressionId::from_index(8) }));

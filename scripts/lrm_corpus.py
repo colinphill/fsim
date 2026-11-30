@@ -571,7 +571,11 @@ ICARUS_EXTENSION_SYNTAX = re.compile(
 # semantics and options.
 _ICARUS_RACE = "depends on Icarus's process order within a time step"
 ICARUS_NONSTANDARD = {
-    "sv_unit1c": "expects z from a buf gate whose input is an undriven "
+    # Its own comment notes the form is not Verilog (IEEE 1364-2005 6.2.1:
+    # no declaration assignment in a task); in SystemVerilog it needs the
+    # explicit lifetime 6.21 requires (FSIM-SV-SEM-480).
+    "task_init_assign": SV_TESTS_STATIC_INITIALIZER,
+    "sv_unit1c":"expects z from a buf gate whose input is an undriven "
         "implicit wire; a buf outputs x for a z input (IEEE 1800-2023 28.5, "
         "Table 28-4)",
     "br_gh377": "expects Icarus's command-line diagnostic for an empty -P "
@@ -2651,7 +2655,7 @@ NVC_SKIP_FLAGS = {
 # record-element subtype check during aggregate evaluation, so this one NVC
 # regression case is expected to report the runtime constraint failure.
 NVC_EXPECTED_RUNTIME_ERRORS = {
-    "issue502": ("FSIM-RUN-0001", "VHDL integer subtype range check failed", 1),
+    "issue502": ("FSIM-RUN-CHECK", "VHDL integer subtype range check failed", 1),
 }
 
 

@@ -7,7 +7,8 @@ module top;
     rand int unsigned value;
     string label;
     Item next;
-    int w;
+    // A solve-before ordering names random variables only (18.5.10).
+    rand int w;
     int arr[4];
     int grid[2][3];
     rec_t recs[2];

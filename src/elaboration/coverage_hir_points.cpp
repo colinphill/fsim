@@ -72,6 +72,8 @@ namespace {
         switch (kind) {
         case Kind::block:
         case Kind::null_statement:
+        // The sampling statement of a PSL directive's synthesized process.
+        case Kind::psl_sample:
             return false;
         case Kind::signal_assignment:
         case Kind::variable_assignment:
@@ -756,6 +758,10 @@ CoverageHirPointResult discover_hir_module_coverage_points(
             // Concurrent assertion monitor processes are synthesized from
             // source actions and are not module procedural source processes.
             if (!vhdl && process->systemverilog->concurrent_assertion) {
+                continue;
+            }
+            // So are the sampling processes of PSL directives.
+            if (vhdl && process->vhdl->synthesized) {
                 continue;
             }
             const auto owner_origin = vhdl ? process->vhdl->origin

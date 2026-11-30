@@ -141,7 +141,7 @@ bool VerilogParser::parse_class_property(
     virtual_interface = true;
     saw_qualifier = true;
   }
-  (void)match_keyword("var");
+  const bool declared_var = match_keyword("var");
   if (is_rand && is_randc) {
     error(
         start,
@@ -158,7 +158,11 @@ bool VerilogParser::parse_class_property(
       || keyword("int") || keyword("logic") || keyword("reg")
       || keyword("bit") || keyword("signed") || keyword("unsigned")
       || at(TokenKind::LeftBracket);
-  if (!virtual_interface
+  // `var type(e) p;`: a property declared through a type reference (IEEE
+  // 1800-2023 6.23, 8.3).
+  const bool type_reference = language_ == Language::SystemVerilog2017
+      && keyword("type") && at(TokenKind::LeftParen, 1);
+  if (!virtual_interface && !type_reference
       && !built_in && !is_named_type_reference_start()) {
     if (saw_qualifier) {
       error(
@@ -169,9 +173,18 @@ bool VerilogParser::parse_class_property(
     return false;
   }
 
-  Type common_type = virtual_interface
-      ? parse_virtual_interface_type(start)
-      : parse_parameter_type();
+  Type common_type;
+  if (type_reference) {
+    const auto type_start = current();
+    common_type = *parse_type_operator_type();
+    if (!declared_var) {
+      report_type_reference_without_var(type_start);
+    }
+  } else {
+    common_type = virtual_interface
+        ? parse_virtual_interface_type(start)
+        : parse_parameter_type();
+  }
   // An anonymous enumeration's literals are class constants (8.23).
   if (common_type.named_type.empty()
       && common_type.enumeration_literals.size()
@@ -217,12 +230,6 @@ bool VerilogParser::parse_class_property(
       // 1800-2017 13.4.5).
       if (type.systemverilog_container) {
         unit_container_names_.insert(name.text);
-        class_foreach_types_.insert_or_assign(name.text, type);
-      }
-      if (type.systemverilog_container
-          && type.systemverilog_container->associative_index_type) {
-        class_associative_index_types_.insert_or_assign(name.text,
-            *type.systemverilog_container->associative_index_type);
       }
       SystemVerilogClassProperty property;
       property.declaration = VariableDeclaration{
@@ -775,18 +782,6 @@ SystemVerilogClassDeclaration VerilogParser::parse_class(
     ~ImplicitNetScope() { references.resize(count); }
   } implicit_net_scope { implicit_net_references_,
       implicit_net_references_.size() };
-  // Associative-array properties of this class, for `foreach` in its
-  // methods (IEEE 1800-2017 12.7.3); a nested class keeps its own.
-  struct ClassAssociativeScope {
-    std::unordered_map<std::string, Type>& types;
-    std::unordered_map<std::string, Type> saved;
-    explicit ClassAssociativeScope(std::unordered_map<std::string, Type>& target)
-        : types(target), saved(std::move(target)) { types.clear(); }
-    ClassAssociativeScope(const ClassAssociativeScope&) = delete;
-    ClassAssociativeScope& operator=(const ClassAssociativeScope&) = delete;
-    ~ClassAssociativeScope() { types = std::move(saved); }
-  } class_associative_scope { class_associative_index_types_ },
-      class_foreach_scope { class_foreach_types_ };
   declaration.standard_revision = standard_revision_;
   declaration.verilog_compatibility_profile = compatibility_profile_;
   declaration.enclosing_scope = std::move(enclosing_scope);

@@ -631,6 +631,7 @@ void Interpreter::Impl::StaticKernel::track_unknowns(CompiledBody& body,
             case KOp::vital_check:
             case KOp::vital_memory:
             case KOp::host_attribute:
+            case KOp::vhdl_assert:
                 source = true;
                 break;
             // E2 F7: the nine-valued reduction gives 'U' for an element of
@@ -727,6 +728,7 @@ void Interpreter::Impl::StaticKernel::track_unknowns(CompiledBody& body,
         case KOp::vital_check:
         case KOp::vital_memory:
         case KOp::host_attribute:
+        case KOp::vhdl_assert:
         // E2 K2: the helper reads and writes registers with their masks, as
         // a generic instruction does.
         case KOp::file:
@@ -3260,6 +3262,10 @@ void Interpreter::Impl::StaticKernel::report_mt_plan() const
                 return "vital";
             case KOp::host_attribute:
                 return "host_attribute";
+            // The host's assertion counts and controls (IEEE 1076-2019
+            // 16.5.6), shared by every process.
+            case KOp::vhdl_assert:
+                return "vhdl_assert";
             case KOp::step:
                 return "step";
             case KOp::suspend:

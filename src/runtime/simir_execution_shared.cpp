@@ -129,6 +129,7 @@ namespace fsim::runtime::simir {
         || operation_holds<CoverageQuery>(operation)
         || operation_holds<CoverageOption>(operation)
         || operation_holds<VhdlPslApi>(operation)
+        || operation_holds<VhdlPslSample>(operation)
         || operation_holds<VhdlAssertApi>(operation)
         || operation_holds<VhdlReflectionApi>(operation)
         || operation_holds<CoverageControl>(operation)

@@ -1068,8 +1068,15 @@ std::optional<runtime::SystemVerilogVpiTypespec> systemverilog_vpi_typespec(
                            const semantic::sv::TypeReference& input,
                            const semantic::ScopeId use_scope,
                            const unsigned depth) -> std::optional<Typespec> {
+        // `type(expression)` (6.23), a foreach loop variable's type among
+        // them (12.7.3): the typespec of the type it denotes here.
         if (input.type_of) {
-            return std::nullopt;
+            const auto denoted
+                = resolver.named_systemverilog_type(input, use_scope);
+            if (!denoted || denoted->type_of) {
+                return std::nullopt;
+            }
+            return self(self, *denoted, use_scope, depth + 1U);
         }
         // A virtual interface's typespec is an interface typespec, named by
         // the typedef it was declared through (IEEE 1800-2023 37.29, 37.30);

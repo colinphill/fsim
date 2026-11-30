@@ -9,4 +9,4 @@
 #c block b1 instances=u2 blocks= internal=u2
 #c instance u2 ports=x=s
 #c package pk decls=c,color deps=std.standard
-#c std standard decls=346 deps=
+#c std standard decls=341 deps=

@@ -1739,7 +1739,8 @@ begin
   Value <= (Prefix, "01010");
 end architecture;
 )",
-      "FSIM-ELAB-VHARRAYAGG-003");
+      // 4 + 5 positional elements: 9, not the target's 8 (9.3.3.3).
+      "FSIM-ELAB-VHARRAY-006");
 }
 
 }  // namespace fsim::tests::elaboration

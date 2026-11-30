@@ -642,6 +642,9 @@ void Interpreter::Impl::StaticKernel::build_parallel_plan()
             case KOp::vital_check:
             case KOp::vital_memory:
             case KOp::host_attribute:
+            // The host's assertion counts and controls (IEEE 1076-2019
+            // 16.5.6) belong to the leader.
+            case KOp::vhdl_assert:
                 touch_operation(current, inst.x);
                 ok = false;
                 break;

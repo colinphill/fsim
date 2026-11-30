@@ -1,5 +1,5 @@
 -- fsim-expect-run: top=e5_eval_guarded_executed_index std=2008
--- fsim-expect-text: VHDL integer subtype range check failed
+-- fsim-expect-text: fatal[FSIM-RUN-CHECK]: VHDL index is outside the index range of its prefix
 -- SPDX-License-Identifier: Apache-2.0
 -- IEEE 1076-2008 8.4, 10.8, 14.7.5.2: with N => 1 the index 3 of a(3) does
 -- not belong to the index range 1 downto 0 of a. The indexed name is in an

@@ -390,6 +390,17 @@ namespace {
                                     architecture_form)))) {
                         select_record(index);
                     }
+                    // A verification unit bound to the entity, or to an
+                    // architecture of it, runs in the entity's instances
+                    // (IEEE 1850-2010 7.2).
+                    if (unit.language == "vhdl"
+                        && unit.kind == "psl-verification-unit"
+                        && entity_form != library::VhdlIdentifierForm::unknown
+                        && unit.primary_name_form == entity_form
+                        && vhdl_identifier_matches(unit.primary_name,
+                            unit.primary_name_form, entity, entity_form)) {
+                        select_record(index);
+                    }
                 }
             }
         }

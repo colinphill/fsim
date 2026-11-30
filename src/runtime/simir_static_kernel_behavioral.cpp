@@ -2335,6 +2335,12 @@ void Interpreter::Impl::StaticKernel::check_assert(const std::uint32_t member_in
     const auto message = op.message.empty()
         ? std::string_view { "assertion failed" }
         : std::string_view { op.message };
+    if (op.check != RunTimeCheck::none) {
+        // A failed language check, not an assertion statement (F-K-V174).
+        throw AssertionError(member.process, member.original_instruction(pc),
+            std::string { message }, AssertionSeverity::failure, op.source,
+            false, op.check);
+    }
     if (member.vhdl_2019) {
         report_vhdl(member_index, pc, message, op.severity, op.source, false);
         return;
@@ -3250,6 +3256,25 @@ struct Interpreter::Impl::StaticKernel::MemberVhdlApiStorage final
     std::uint32_t pc;
 };
 
+void Interpreter::Impl::StaticKernel::run_vhdl_assert(
+    const std::uint32_t member_index, const std::uint32_t pc)
+{
+    // The std.env assertion controls and counts (IEEE 1076-2019 16.5.6):
+    // the reference's run_vhdl_assert_api on the member's reference-format
+    // registers (KOp::vhdl_assert loads and stores them, execute_dedicated).
+    // The PSL API (16.5.8) and the PSL sampling (gate BD2 F-K-V123) run on
+    // the same registers.
+    MemberVhdlApiStorage storage { *this, member_index, pc };
+    const auto& operation = members_[member_index].operations()[pc];
+    if (const auto* psl = operation_get_if<VhdlPslApi>(&operation)) {
+        impl_.run_vhdl_psl_api(storage, *psl);
+    } else if (const auto* sample = operation_get_if<VhdlPslSample>(&operation)) {
+        impl_.run_vhdl_psl_sample(storage, running_process(member_index), *sample);
+    } else {
+        impl_.run_vhdl_assert_api(storage, operation_get<VhdlAssertApi>(operation));
+    }
+}
+
 struct Interpreter::Impl::StaticKernel::MemberRandomizeStorage final
     : RandomizeStorage {
     MemberRandomizeStorage(StaticKernel& kernel_value,
@@ -3378,6 +3403,9 @@ struct Interpreter::Impl::StaticKernel::MemberContainerAccess final
     {
         kernel.warn(member, message);
     }
+    // The running thread's stack (run_thread swaps it into the member), or
+    // the compiled body's while the member runs compiled code (its live
+    // entries are exported to the member's only at a deopt).
     StaticKernel& kernel;
     std::uint32_t member;
     std::uint32_t pc;
@@ -4363,11 +4391,15 @@ bool Interpreter::Impl::StaticKernel::behavioral_operation(
                 fail(member_index, pc, error);
             }
             access.give_back();
-        } else if constexpr (std::is_same_v<T, VhdlAssertApi>) {
+        } else if constexpr (std::is_same_v<T, VhdlAssertApi>
+            || std::is_same_v<T, VhdlPslApi>
+            || std::is_same_v<T, VhdlPslSample>) {
             // The std.env assertion controls and counts (IEEE 1076-2019
-            // 16.5.6), as the reference runs them.
-            MemberVhdlApiStorage storage { *this, member_index, pc };
-            impl_.run_vhdl_assert_api(storage, op);
+            // 16.5.6), its PSL API (16.5.8) and the PSL sampling (gate BD2
+            // F-K-V123), as the compiled body's KOp::vhdl_assert runs them
+            // (in the verify replay, the compiled run's recorded results).
+            static_cast<void>(op);
+            run_dedicated_reference(member_index, pc);
         } else if constexpr (std::is_same_v<T, VhdlEnvironmentTime>) {
             // The std.env date and time functions (16.5.5).
             MemberVhdlApiStorage storage { *this, member_index, pc };
@@ -5584,6 +5616,44 @@ std::optional<ProcessId> Interpreter::Impl::StaticKernel::debug_owner(
         return process;
     }
     return std::nullopt;
+}
+
+std::optional<std::vector<InstructionIndex>>
+Interpreter::Impl::StaticKernel::call_sites(const ProcessId process)
+{
+    if (member_of_process_.empty()) {
+        member_of_process_.reserve(members_.size());
+        for (std::uint32_t member = 0U; member < members_.size(); ++member) {
+            member_of_process_.emplace_back(members_[member].process, member);
+        }
+        std::ranges::sort(member_of_process_);
+    }
+    const auto found = std::ranges::lower_bound(member_of_process_,
+        std::pair { process, std::uint32_t { 0U } });
+    if (found == member_of_process_.end() || found->first != process) {
+        return std::nullopt;
+    }
+    const auto& state = members_[found->second];
+    std::vector<InstructionIndex> sites;
+    const auto add = [&](const InstructionIndex return_target) {
+        if (return_target != 0U) {
+            sites.push_back(return_target - 1U);
+        }
+    };
+    if (!state.call_stack.empty()) {
+        for (const auto entry : state.call_stack) {
+            add(entry);
+        }
+    } else if (state.compiled && state.compiled->call_stack_base != 0U) {
+        // A compiled body keeps its call stack in its own entries.
+        const auto& body = *state.compiled;
+        const auto depth = body.registers[body.call_stack_base].a;
+        for (std::size_t entry = 0U;
+             entry < depth && entry < body.call_entries.capacity; ++entry) {
+            add(static_cast<InstructionIndex>(body.call_entries.entries[entry]));
+        }
+    }
+    return sites;
 }
 
 ContainerValue Interpreter::Impl::StaticKernel::debug_container_register(
@@ -8802,6 +8872,12 @@ void Interpreter::Impl::StaticKernel::emit_report(const std::uint32_t member_ind
     // IEEE 1076-2019 10.9: the message goes through the assertion hook (in
     // 2019 mode, report_vhdl), as the reference evaluator emits it.
     const auto& member = members_[member_index];
+    if (op.check != RunTimeCheck::none) {
+        // A failed language check the lowerer reports (F-K-V174).
+        throw AssertionError(member.process, instruction,
+            std::string { op.message.str() }, AssertionSeverity::failure,
+            op.source, false, op.check);
+    }
     if (member.vhdl_2019) {
         report_vhdl(member_index, pc, op.message.str(), op.severity, op.source, true);
         return;

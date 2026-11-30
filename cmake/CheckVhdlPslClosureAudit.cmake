@@ -154,7 +154,7 @@ foreach(FSIM_GATE IN ITEMS
 endforeach()
 foreach(FSIM_TOKEN IN ITEMS
     "33 rows split 29 supported, 0 unresolved, 4 deferred"
-    "diagnostic catalog covers 2801 production codes"
+    "diagnostic catalog covers 2804 production codes"
     "Translation-unit structure checked: 0 forbidden .tpp files"
     "authored license inventory:")
   string(FIND "${FSIM_COMPOSED_OUTPUT}" "${FSIM_TOKEN}" FSIM_TOKEN_INDEX)
@@ -169,9 +169,9 @@ string(REGEX MATCHALL "FSIM-VHDL-PSL-[0-9]+" FSIM_PSL_CODES
   "${FSIM_DIAGNOSTIC_CONTENTS}")
 list(REMOVE_DUPLICATES FSIM_PSL_CODES)
 list(LENGTH FSIM_PSL_CODES FSIM_PSL_CODE_COUNT)
-if(NOT FSIM_PSL_CODE_COUNT EQUAL 19)
+if(NOT FSIM_PSL_CODE_COUNT EQUAL 17)
   message(FATAL_ERROR
-    "VHDL/PSL diagnostic inventory changed: expected 19, got ${FSIM_PSL_CODE_COUNT}")
+    "VHDL/PSL diagnostic inventory changed: expected 17, got ${FSIM_PSL_CODE_COUNT}")
 endif()
 
 file(READ "${FSIM_APPLICATION}" FSIM_APPLICATION_CONTENTS)

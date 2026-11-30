@@ -252,6 +252,30 @@ Interpreter::Impl::get_process(ProcessId id)
     return processes.promote_state(id);
 }
 
+void Interpreter::Impl::attach_call_sites(InterpreterError& error)
+{
+    if (!error.call_sites().empty()) {
+        return;
+    }
+    if (static_kernel) {
+        if (auto sites = static_kernel->call_sites(error.process())) {
+            error.set_call_sites(std::move(*sites));
+            return;
+        }
+    }
+    if (error.process() >= processes.size()) {
+        return;
+    }
+    // Each entry is a Call's return target (Call::return_target).
+    std::vector<InstructionIndex> sites;
+    for (const auto entry : get_process(error.process()).cold().dynamic_call_stack) {
+        if (entry != 0U) {
+            sites.push_back(entry - 1U);
+        }
+    }
+    error.set_call_sites(std::move(sites));
+}
+
 void Interpreter::Impl::ProcessTable::reserve_initial(
     const std::size_t capacity)
 {

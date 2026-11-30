@@ -525,8 +525,9 @@ int main(const int argc, const char* const* const argv)
     }
 
     // No absolute path may reach the objects: they are installed. (The
-    // catalogs' source keys are the managed-library form's canonical source
-    // identities, used only to replace a recompiled source's units.)
+    // catalogs store their source keys relative to each library's own
+    // directory, catalog schema 7, used only to replace a recompiled
+    // source's units.)
     std::error_code code;
     for (auto entry = fsim::support::native_fs::recursive_directory_iterator(
              output / ".fsim", code);

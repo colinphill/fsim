@@ -98,14 +98,13 @@ VhdlParser::parse_vhdl_component_configuration(
     result.selection =
         VhdlInstantiationSelectionKind::Others;
   } else {
+    std::unordered_set<std::string> listed_labels;
     do {
       const auto label =
           expect_identifier(
               "component instance label in configuration");
       const auto canonical = vhdl_name(label.text);
-      if (std::ranges::find(
-              result.labels, canonical)
-          != result.labels.end()) {
+      if (!listed_labels.insert(canonical).second) {
         error(
             label,
             "FSIM-VHDL-SEM-065",
@@ -282,6 +281,8 @@ VhdlParser::parse_vhdl_block_configuration(
 DesignUnit VhdlParser::parse_vhdl_configuration(
     const Token& start) {
   DesignUnit unit;
+  const VhdlDeclarationIndexes::Frame unit_declarations{
+      declaration_indexes_, unit};
   unit.kind = UnitKind::VhdlConfiguration;
   unit.language = Language::Vhdl2008;
   const auto name =

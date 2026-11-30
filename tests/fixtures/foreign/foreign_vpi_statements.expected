@@ -303,6 +303,7 @@
 #c     var: vpiIntVar name=i full=(null)
 #c inner: vpiTask line=86 name=each_str full=top.each_str
 #c   inner: vpiForeachStmt line=88 name=(null) full=(null)
+#c     var: vpiIntVar name=k full=(null)
 #c inner: vpiTask line=108 name=ops full=top.ops
 #c inner: vpiTask line=126 name=shown full=top.shown
 #c inner: vpiTask line=134 name=shown_file full=top.shown_file

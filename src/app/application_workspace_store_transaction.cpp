@@ -67,13 +67,27 @@ bool merge_records(LibraryCatalog& catalog,
         return unit_identity(primary);
     };
     std::set<std::string> emptied;
+    // The library unit whose re-analysis removes each removed unit: a unit
+    // analyzed again is its own cause; an obsolete unit takes the cause of
+    // the unit it depends on, so the record names the unit that changed.
+    using Cause = std::pair<std::string, library::UnitIndexEntry>;
+    std::map<std::string, Cause> causes;
+    std::map<std::string, Cause> primary_causes;
+    std::vector<ObsoleteUnit> obsolete_units;
+    std::set<std::string> provided;
     for (const auto& record : replacements) {
         for (const auto& owned : record.units) {
+            provided.insert(unit_identity(owned.unit));
             if (owned.unit.language != "vhdl")
                 continue;
             gone.insert(unit_identity(owned.unit));
-            if (!secondary(owned.unit))
+            causes.try_emplace(unit_identity(owned.unit),
+                Cause { catalog.location.name, owned.unit });
+            if (!secondary(owned.unit)) {
                 replaced_primaries.insert(primary_identity(owned.unit));
+                primary_causes.try_emplace(primary_identity(owned.unit),
+                    Cause { catalog.location.name, owned.unit });
+            }
         }
     }
     if (!gone.empty()) {
@@ -81,10 +95,19 @@ bool merge_records(LibraryCatalog& catalog,
             if (record.kind != ArtifactKind::Hdl)
                 continue;
             const auto removed = std::erase_if(record.units, [&](const auto& owned) {
-                return owned.unit.language == "vhdl"
-                    && (gone.contains(unit_identity(owned.unit))
-                        || (secondary(owned.unit)
-                            && replaced_primaries.contains(primary_identity(owned.unit))));
+                if (owned.unit.language != "vhdl")
+                    return false;
+                if (gone.contains(unit_identity(owned.unit)))
+                    return true;
+                if (!secondary(owned.unit))
+                    return false;
+                // A secondary unit of a primary unit analyzed again.
+                const auto cause = primary_causes.find(primary_identity(owned.unit));
+                if (cause == primary_causes.end())
+                    return false;
+                obsolete_units.push_back(
+                    { owned.unit, cause->second.first, cause->second.second });
+                return true;
             });
             if (removed != 0U && record.units.empty())
                 emptied.insert(record.id);
@@ -94,15 +117,21 @@ bool merge_records(LibraryCatalog& catalog,
             for (auto& record : catalog.artifacts) {
                 if (record.kind != ArtifactKind::Hdl || record.units.empty())
                     continue;
-                const bool obsolete = std::ranges::any_of(
+                const auto obsolete = std::ranges::find_if(
                     record.dependencies, [&](const auto& dependency) {
                         return dependency.library == catalog.location.name
                             && gone.contains(unit_identity(dependency.unit));
                     });
-                if (!obsolete)
+                if (obsolete == record.dependencies.end())
                     continue;
-                for (const auto& owned : record.units)
+                const auto found = causes.find(unit_identity(obsolete->unit));
+                const Cause cause = found != causes.end() ? found->second
+                    : Cause { obsolete->library, obsolete->unit };
+                for (const auto& owned : record.units) {
                     gone.insert(unit_identity(owned.unit));
+                    causes.try_emplace(unit_identity(owned.unit), cause);
+                    obsolete_units.push_back({ owned.unit, cause.first, cause.second });
+                }
                 record.units.clear();
                 emptied.insert(record.id);
                 changed = true;
@@ -114,6 +143,19 @@ bool merge_records(LibraryCatalog& catalog,
             return native_changed || plugin_changed;
         return record.sources.empty() || emptied.contains(record.id);
     });
+    // A unit analyzed again is no longer obsolete; one removed again takes
+    // its new cause.
+    std::set<std::string> recorded;
+    for (const auto& unit : obsolete_units)
+        recorded.insert(unit_identity(unit.unit));
+    std::erase_if(catalog.obsolete, [&](const ObsoleteUnit& unit) {
+        const auto identity = unit_identity(unit.unit);
+        return provided.contains(identity) || recorded.contains(identity);
+    });
+    for (auto& unit : obsolete_units) {
+        if (recorded.erase(unit_identity(unit.unit)) != 0U)
+            catalog.obsolete.push_back(std::move(unit));
+    }
     // One owner per unit, except copies of one unit (the same nonzero
     // content digest: a package in a header several sources include).
     std::map<std::string, std::uint64_t> owners;
@@ -401,6 +443,7 @@ bool Store::delete_library(const std::string_view name, std::string& error) cons
     // Publishing the empty catalog first keeps readers from observing stale
     // references while physical deletion and mapping removal are completed.
     catalog->artifacts.clear();
+    catalog->obsolete.clear();
     if (!detail::save_catalog(*catalog, error))
         return false;
     if (location->mapped) {

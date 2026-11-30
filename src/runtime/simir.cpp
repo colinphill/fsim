@@ -1079,7 +1079,8 @@ bool operation_list_detail::ShareAccess::share_impl(
                 } else if constexpr (std::is_same_v<Type, IntegerCheck>) {
                     compatible = left.source == right->source
                         && left.lower == right->lower
-                        && left.upper == right->upper;
+                        && left.upper == right->upper
+                        && left.check == right->check;
                 } else if constexpr (std::is_same_v<Type, DynamicInsert>
                     || std::is_same_v<Type, DynamicPartInsert>) {
                     compatible = left.destination == right->destination
@@ -1151,7 +1152,8 @@ bool operation_list_detail::ShareAccess::share_impl(
                     compatible = left.program_exit == right->program_exit;
                 } else if constexpr (std::is_same_v<Type, Assert>) {
                     compatible = left.condition == right->condition
-                        && left.severity == right->severity;
+                        && left.severity == right->severity
+                        && left.check == right->check;
                     if (left.message != right->message
                         || left.source != right->source) {
                         operation_overrides.push_back(
@@ -1159,7 +1161,8 @@ bool operation_list_detail::ShareAccess::share_impl(
                                 Operation { *right } });
                     }
                 } else if constexpr (std::is_same_v<Type, Report>) {
-                    compatible = left.severity == right->severity;
+                    compatible = left.severity == right->severity
+                        && left.check == right->check;
                     if (left.message != right->message
                         || left.source != right->source) {
                         operation_overrides.push_back(
@@ -1444,21 +1447,127 @@ std::optional<SimulationTick> transition_delay(
   return delays.rise;
 }
 
+namespace {
+
+// The check of the exception being handled (InterpreterError): a helper's
+// RunTimeCheckError, or an InterpreterError rewrapped by an operation.
+[[nodiscard]] RunTimeCheck handled_run_time_check() noexcept
+{
+    const auto handled = std::current_exception();
+    if (!handled) {
+        return RunTimeCheck::none;
+    }
+    try {
+        std::rethrow_exception(handled);
+    } catch (const RunTimeCheckError& error) {
+        return error.check();
+    } catch (const InterpreterError& error) {
+        return error.check();
+    } catch (...) {
+    }
+    return RunTimeCheck::none;
+}
+
+} // namespace
+
+bool result_conversion(const Process& program,
+    const InstructionIndex instruction, const RunTimeCheck check)
+{
+    const auto& operations = program.operations;
+    if (instruction >= operations.size()) {
+        return false;
+    }
+    const auto& operation = operations[instruction];
+    if (const auto* shaped = operation_get_if<VhdlShaped>(&operation)) {
+        return shaped->operation == VhdlShapedOperation::to_result
+            || (shaped->operation == VhdlShapedOperation::slice_result
+                && check == RunTimeCheck::length);
+    }
+    if (const auto* report = operation_get_if<Report>(&operation)) {
+        return report->result_conversion;
+    }
+    if (const auto* assertion = operation_get_if<Assert>(&operation)) {
+        return assertion->result_conversion;
+    }
+    if (const auto* call = operation_get_if<Call>(&operation)) {
+        return call->result_conversion;
+    }
+    return false;
+}
+
+std::optional<SourceLocation> statement_source(
+    const Process& program, const InstructionIndex instruction,
+    const std::span<const InstructionIndex> call_sites,
+    const RunTimeCheck check)
+{
+    const auto& operations = program.operations;
+    if (operations.size() == 0U) {
+        return std::nullopt;
+    }
+    // A function result's conversion into the result its call's context
+    // gave it is the calling statement's check (IEEE 1076-2008 10.6.2.1):
+    // climb to the caller's Call, and on while that call is itself the
+    // returned value of the function that makes it (F-K-V178).
+    auto at = instruction;
+    auto callers = call_sites.size();
+    while (callers != 0U && result_conversion(program, at, check)) {
+        at = call_sites[--callers];
+    }
+    const auto start = std::min<std::size_t>(at, operations.size() - 1U);
+    // At a Call the source is the statement that makes the call, not the
+    // call or another call of that statement.
+    const bool call_site = operation_get_if<Call>(&operations[start]) != nullptr;
+    for (auto index = start + 1U; index-- > 0U;) {
+        const auto* const point = operation_get_if<DebugPoint>(&operations[index]);
+        if (point == nullptr) {
+            continue;
+        }
+        switch (point->kind) {
+        case DebugPointKind::call:
+        case DebugPointKind::call_return:
+            if (call_site) {
+                break;
+            }
+            [[fallthrough]];
+        case DebugPointKind::statement:
+        case DebugPointKind::wait:
+        case DebugPointKind::assertion:
+            if (const auto& source = operations.debug_point(index, *point).source;
+                !source.path.empty()) {
+                return source;
+            }
+            break;
+        default:
+            break;
+        }
+    }
+    return std::nullopt;
+}
+
 InterpreterError::InterpreterError(ProcessId process,
                                    InstructionIndex instruction,
                                    std::string message)
+    : InterpreterError(process, instruction, std::move(message),
+          handled_run_time_check()) {}
+
+InterpreterError::InterpreterError(ProcessId process,
+                                   InstructionIndex instruction,
+                                   std::string message,
+                                   const RunTimeCheck check)
     : std::runtime_error(error_text(process, instruction, message)),
-      process_(process), instruction_(instruction) {}
+      process_(process), instruction_(instruction), check_(check),
+      message_(std::move(message)) {}
 
 AssertionError::AssertionError(ProcessId process,
                                InstructionIndex instruction,
                                std::string message,
                                AssertionSeverity severity,
                                SourceLocation source,
-                               const bool reported)
+                               const bool reported,
+                               const RunTimeCheck check)
     : InterpreterError(
           process, instruction,
-          message.empty() ? "assertion failed" : std::move(message)),
+          message.empty() ? "assertion failed" : std::move(message), check),
       severity_(severity), source_(std::move(source)),
       reported_(reported) {}
 

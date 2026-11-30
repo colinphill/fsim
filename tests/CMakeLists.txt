@@ -463,17 +463,6 @@ fsim_register_simple_test(
 )
 
 fsim_add_single_source_test_target(
-  fsim_coverage_branches_tests
-  elaboration/coverage_branches_test.cpp
-  fsim_elaboration
-)
-fsim_register_simple_test(
-  fsim.elaboration.coverage_branches
-  fsim_coverage_branches_tests
-  "fast;elaboration;coverage;branch;verilog;systemverilog;vhdl;identity;relocation;positive;negative;resource"
-)
-
-fsim_add_single_source_test_target(
   fsim_coverage_points_tests
   elaboration/coverage_points_test.cpp
   fsim_elaboration
@@ -7076,11 +7065,12 @@ if(TARGET fsim)
   endforeach()
 endif()
 
-# Invalid VHDL units that analysis (`fsim compile`) must reject, each with the
+# Invalid VHDL and SystemVerilog units that analysis (`fsim compile`) must reject, each with the
 # diagnostic code named in its header.
 if(TARGET fsim)
   file(GLOB analysis_error_fixtures CONFIGURE_DEPENDS
-    "${PROJECT_SOURCE_DIR}/tests/fixtures/compliance/analysis_errors/*.vhd")
+    "${PROJECT_SOURCE_DIR}/tests/fixtures/compliance/analysis_errors/*.vhd"
+    "${PROJECT_SOURCE_DIR}/tests/fixtures/compliance/analysis_errors/*.sv")
   foreach(analysis_error_fixture IN LISTS analysis_error_fixtures)
     get_filename_component(analysis_error_name "${analysis_error_fixture}" NAME_WE)
     add_test(

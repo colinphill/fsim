@@ -99,6 +99,9 @@ class SystemVerilogClassStaticStore final {
   struct Entry {
     SystemVerilogClassStaticDescriptor descriptor;
     std::vector<std::string> property_names;
+    // Each property's position among property_names, built with them
+    // (F-K-SV68: no search per access).
+    SystemVerilogClassPropertyLayout::Names slots;
     std::vector<SystemVerilogClassPropertyValue> values;
     std::size_t accounted_bytes{};
     bool initialized{};

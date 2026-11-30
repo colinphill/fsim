@@ -1472,6 +1472,9 @@ namespace {
                 return sv::StatementKind::wait_order;
             case frontend::StatementKind::SvaMarker:
                 return sv::StatementKind::sva_marker;
+            // VHDL PSL sampling only (gate BD2 F-K-V123).
+            case frontend::StatementKind::PslSample:
+                return sv::StatementKind::null_statement;
             }
             return sv::StatementKind::null_statement;
         }
@@ -1873,8 +1876,97 @@ namespace {
             // `type(expression)` as a data type (IEEE 1800-2017 6.23).
             if (input.systemverilog_type_of) {
                 output.type_of = expression(*input.systemverilog_type_of, scope, parent);
+                // `type(this)` is the enclosing class's current
+                // specialization; its operand stays in the HIR for the 8.11
+                // context check (SEM-483).
+                if (auto self = enclosing_class_type(
+                        *input.systemverilog_type_of, scope, parent)) {
+                    self->source_order = output.source_order;
+                    return std::move(*self);
+                }
             }
             return output;
+        }
+
+        // `type(this)` in class C (IEEE 1800-2023 6.23, 8.11, 8.25): the
+        // class-handle type C #(.P1(P1), ...), each parameter of C its own
+        // actual, so that in each specialization of C it names that
+        // specialization. A value parameter's actual is bound to the formal's
+        // declaration and a type parameter's to its type, not looked up by
+        // name, so a method-local name cannot hide it. `this` is a keyword
+        // (5.6.2): its spelling is lexical.
+        // The operand of `type(this)`: the keyword alone (5.6.2).
+        [[nodiscard]] static bool type_operand_is_this(
+            const frontend::Expression& operand) noexcept
+        {
+            return operand.kind == frontend::ExpressionKind::Identifier
+                && operand.text == "this" && operand.operands.empty()
+                && operand.name_components.size() <= 1U;
+        }
+
+        [[nodiscard]] std::optional<sv::TypeReference> enclosing_class_type(
+            const frontend::Expression& operand,
+            const semantic::ScopeId scope,
+            const semantic::OriginId parent)
+        {
+            if (!type_operand_is_this(operand)) {
+                return std::nullopt;
+            }
+            for (std::optional<semantic::ScopeId> current { scope }; current;
+                 current = parent_scope(*current)) {
+                const auto found = symbols_.hir_class_by_scope(*current);
+                if (found == systemverilog_hir_detail::
+                        SystemVerilogModelSymbols::npos) {
+                    continue;
+                }
+                const auto& owner = hir_.classes()[found];
+                const auto operand_source = source(operand.span);
+                sv::TypeReference self;
+                self.value_form = sv::TypeForm::class_handle;
+                self.class_identity = sv::class_declaration_identity(owner);
+                self.target.source = operand_source;
+                self.target.spelling = owner.name;
+                for (const auto& parameter : owner.parameters) {
+                    sv::ActualAssociation actual;
+                    actual.formal = parameter.name;
+                    actual.source = operand_source;
+                    const auto* formal = hir_.find_declaration(
+                        parameter.declaration);
+                    if (formal == nullptr) {
+                        return std::nullopt;
+                    }
+                    if (parameter.type_parameter) {
+                        if (!formal->declared_type) {
+                            return std::nullopt;
+                        }
+                        actual.kind = sv::ActualKind::type;
+                        sv::TypeReference bound;
+                        bound.target = { *formal->declared_type,
+                            operand_source, parameter.name };
+                        bound.named = true;
+                        actual.type = std::move(bound);
+                    } else {
+                        const auto [id, origin] = expression_identity(
+                            owner.scope, operand_source, parent);
+                        sv::Expression name;
+                        name.id = id;
+                        name.scope = owner.scope;
+                        name.kind = sv::ExpressionKind::name;
+                        name.text = parameter.name;
+                        name.source = operand_source;
+                        name.origin = origin;
+                        name.referenced_name = sv::Name { parameter.name,
+                            operand_source, parameter.declaration,
+                            { parameter.declaration } };
+                        hir_.mutable_expressions().push_back(std::move(name));
+                        actual.expression = id;
+                    }
+                    self.interface_parameter_actuals.push_back(
+                        std::move(actual));
+                }
+                return self;
+            }
+            return std::nullopt;
         }
 
         void fill_type_expressions(
@@ -1993,8 +2085,8 @@ namespace {
             output.source = variable_source;
             output.origin = variable_origin;
             output.synthesized = input.synthesized;
-            output.type = type_reference(
-                input.type, input.span, scope, variable_origin);
+            output.type
+                = type_reference(input.type, input.span, scope, variable_origin);
             output.declared_value = model_.add_value(
                 scope,
                 semantic::ValueKind::variable,
@@ -2146,7 +2238,13 @@ namespace {
                         output.declarations.end(),
                         alias_declarations.begin(), alias_declarations.end());
                 }
-                if (declares_loop_variable) {
+                // A for statement's first loop variable is the statement's
+                // own (12.7.1); further ones are among its declarations. A
+                // foreach statement declares each of its loop variables
+                // among its declarations (12.7.3).
+                const bool foreach_statement = input.foreach_collection.kind
+                    != frontend::ExpressionKind::Invalid;
+                if (declares_loop_variable && !foreach_statement) {
                     frontend::VariableDeclaration loop_variable;
                     loop_variable.name = input.loop_variable;
                     loop_variable.synthesized = input.loop_variable_synthesized;
@@ -2328,7 +2426,6 @@ namespace {
             output.immediate_final = input.immediate_final;
             output.immediate_label = input.immediate_label;
             output.generated_role = input.generated_role;
-            output.foreach_break = input.foreach_break;
             if (input.expect_property && expect_declarations_ != nullptr
                 && *input.expect_property < expect_declarations_->size()) {
                 output.expect_property = sv::ExpectPropertyReference {
@@ -2606,8 +2703,17 @@ namespace {
             }
             const auto id = declaration->id;
             const auto declaration_origin = declaration->origin;
-            fill_type_expressions(
-                input.type, input.span, scope, declaration_origin);
+            // An object typed `type(this)` has the enclosing class's
+            // handle type (6.23, 8.11), which the projection left a type
+            // operator.
+            if (input.type.systemverilog_type_of
+                && type_operand_is_this(*input.type.systemverilog_type_of)) {
+                declaration->type = type_reference(
+                    input.type, input.span, scope, declaration_origin);
+            } else {
+                fill_type_expressions(
+                    input.type, input.span, scope, declaration_origin);
+            }
             if (initializer) {
                 static_cast<void>(expression(
                     *initializer, scope, declaration_origin));

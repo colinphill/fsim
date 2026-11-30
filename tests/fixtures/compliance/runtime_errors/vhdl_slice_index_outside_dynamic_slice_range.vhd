@@ -1,5 +1,5 @@
 -- fsim-expect-run: top=vhdl_slice_index_outside_dynamic_slice_range std=2008
--- fsim-expect-text: VHDL integer subtype range check failed
+-- fsim-expect-text: fatal[FSIM-RUN-CHECK]: VHDL index is outside the index range of its prefix
 -- SPDX-License-Identifier: Apache-2.0
 -- IEEE 1076-2008 8.4, 8.5, 10.6.2.1: the target v(0 to j)(i) indexes the
 -- slice v(0 to j), whose index range is 0 to 1 when the assignment runs

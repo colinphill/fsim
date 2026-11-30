@@ -947,13 +947,14 @@ end entity;
   require(unit.ports[0].type.vhdl_unspecified &&
               unit.ports[1].type.vhdl_unspecified &&
               unit.ports[2].type.vhdl_unspecified &&
-              unit.ports[0].type.vhdl_unspecified->inference_identity ==
+              unit.ports[0].type.vhdl_unspecified->inference_identity !=
                   unit.ports[1].type.vhdl_unspecified->inference_identity &&
               unit.ports[0].type.vhdl_unspecified->inference_identity !=
                   unit.ports[2].type.vhdl_unspecified->inference_identity &&
               unit.ports[2].type.vhdl_unspecified->inference_identity
-                  .ends_with(":value_array"),
-          "names in one interface declaration share one inference identity");
+                  .ends_with(":value_array@values"),
+          "each object of an interface declaration has its own inference "
+          "identity (IEEE 1076-2019 6.4.2.1, 6.5.2)");
 
   const Type integer_actual{
       ValueDomain::Integer, "integer", std::nullopt, true};

@@ -133,6 +133,9 @@ public:
         for (const auto id : owner->concurrent_statements) {
             statement(id);
         }
+        for (const auto id : owner->psl_checks) {
+            statement(id);
+        }
         for (auto& region : owner->generates) {
             generate(region);
         }
@@ -385,6 +388,13 @@ private:
         // marker, and its referenced_name is not a name resolved by
         // visibility: member and unit names are selected by type or by the
         // literal (8.3, 5.2.4), the others choice is a reserved word.
+        // The name a PSL declaration's body applies to a part holding a
+        // formal (`f(a)`, checked as `f`; IEEE 1850-2010 6.3.1) is a name
+        // written in the region, resolved by visibility (12.3).
+        if (node.marker == support::ExpressionMarker::vhdl_psl_name_check) {
+            emit(node.referenced_name, node.scope, NameRole::ordinary);
+            return;
+        }
         if (node.marker != support::ExpressionMarker::none) {
             return;
         }

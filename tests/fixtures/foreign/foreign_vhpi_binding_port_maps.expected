@@ -1,0 +1,21 @@
+#c top.u1 default=1
+#c   formal vhpiportdeclk :top:u1:a actual vhpisigdeclk :top:s1
+#c   formal vhpiportdeclk :top:u1:b actual vhpienumliteralk '0'
+#c   formal vhpiportdeclk :top:u1:y actual vhpisigdeclk :top:o1
+#c top.u2 default=0
+#c   formal vhpiportdeclk :top:u2:a actual vhpisigdeclk :top:s2
+#c   formal vhpiportdeclk :top:u2:b actual vhpienumliteralk '0'
+#c   formal vhpiportdeclk :top:u2:y actual vhpisigdeclk :top:o2
+#c top.u3 default=0
+#c   formal vhpiportdeclk :top:u3:b actual vhpisigdeclk :top:s3
+#c   formal vhpiportdeclk :top:u3:a actual vhpienumliteralk '0'
+#c   formal vhpiportdeclk :top:u3:y actual vhpisigdeclk :top:o3
+#c top.u4 default=0
+#c   formal vhpiportdeclk :top:u4:a actual vhpisigdeclk :top:s4
+#c   formal vhpiportdeclk :top:u4:b actual vhpienumliteralk '0'
+#c   formal vhpiportdeclk :top:u4:y actual vhpisigdeclk :top:o4
+#c top.u5 default=0
+#c   formal vhpiportdeclk :top:u5:b actual vhpisigdeclk :top:s5
+#c   formal vhpiportdeclk :top:u5:a actual vhpienumliteralk '0'
+#c   formal vhpiportdeclk :top:u5:y actual vhpisigdeclk :top:o5
+#c o1=1 o2=1 o3=0 o4=1 o5=0

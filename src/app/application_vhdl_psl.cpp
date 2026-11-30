@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "application_internal.hpp"
 
+#include "../runtime/run_state_archive.hpp"
+
 #include <charconv>
+#include <map>
+#include <tuple>
 #include <unordered_map>
 
 namespace fsim::app::application_detail {
@@ -11,8 +15,6 @@ namespace {
     using runtime::VhdlPslClockedSample;
     using runtime::VhdlPslSampleValues;
     using runtime::VhdlPslTruth;
-    using semantic::vhdl::PslDeclaration;
-    using semantic::vhdl::PslDeclarationKind;
 
     [[nodiscard]] runtime::VhdlPslDirectiveKind directive_kind(
         const semantic::vhdl::PslDirectiveKind kind) noexcept
@@ -68,7 +70,7 @@ namespace {
     }
 
     [[nodiscard]] std::span<const std::string> trim(
-        std::span<const std::string> tokens)
+        std::span<const std::string> tokens, const bool braces = true)
     {
         while (!tokens.empty() && tokens.back() == ";") {
             tokens = tokens.first(tokens.size() - 1U);
@@ -77,7 +79,7 @@ namespace {
         while (changed && tokens.size() >= 2U) {
             changed = false;
             const auto pair = (tokens.front() == "(" && tokens.back() == ")")
-                || (tokens.front() == "{" && tokens.back() == "}");
+                || (braces && tokens.front() == "{" && tokens.back() == "}");
             if (!pair) {
                 break;
             }
@@ -100,6 +102,14 @@ namespace {
             }
         }
         return tokens;
+    }
+
+    // A braced SERE `{r}`, within parentheses or not (IEEE 1850-2010 6.1.1).
+    [[nodiscard]] bool braced_sere(const std::span<const std::string> tokens)
+    {
+        const auto inner = trim(tokens, false);
+        return inner.size() >= 2U && inner.front() == "{" && inner.back() == "}"
+            && trim(inner).size() < inner.size();
     }
 
     [[nodiscard]] std::optional<std::size_t> top_level_word(
@@ -125,60 +135,50 @@ namespace {
         bool pending { };
     };
 
-    struct UnitModel {
-        std::unordered_map<std::string, PslDeclaration> declarations;
-    };
+    // A leaf of a directive's executable property (gate BD2 F-K-V123): a
+    // token no PSL operator spells, the leaf's position in the group.
+    inline constexpr char leaf_mark = '\x01';
 
-    [[nodiscard]] bool weak_property(const UnitModel& unit,
-        std::span<const std::string> tokens,
-        std::vector<std::string> followed = { })
+    [[nodiscard]] std::string leaf_token(const std::uint32_t leaf)
     {
-        tokens = trim(tokens);
-        if (tokens.empty()) {
-            return false;
-        }
-        if (canonical(tokens.front()) == "weak") {
-            return true;
-        }
-        if (tokens.size() == 1U) {
-            const auto name = canonical(tokens.front());
-            const auto found = unit.declarations.find(name);
-            // A property that refers back to itself is not weak.
-            if (std::ranges::find(followed, name) != followed.end()) {
-                return false;
-            }
-            followed.push_back(name);
-            return found != unit.declarations.end()
-                && found->second.kind == PslDeclarationKind::property
-                && weak_property(
-                    unit, found->second.body_tokens, std::move(followed));
-        }
-        return false;
+        return std::string(1U, leaf_mark) + std::to_string(leaf);
+    }
+
+    // A property whose outermost operator is `weak` (IEEE 1850-2010 6.2.3);
+    // the PSL declarations are inlined at analysis.
+    [[nodiscard]] bool weak_property(const std::span<const std::string> tokens)
+    {
+        const auto trimmed = trim(tokens);
+        return !trimmed.empty() && trimmed.front() == "weak";
     }
 
     class Evaluator {
     public:
-        Evaluator(const UnitModel& unit,
-            const std::span<const VhdlPslClockedSample> samples,
+        Evaluator(const std::span<const VhdlPslClockedSample> samples,
             const VhdlPslSampleValues& current, const bool edge,
-            const bool end_of_run, const std::size_t maximum_work_steps,
-            std::string value_prefix = { })
-            : unit_(unit)
-            , samples_(samples)
+            const bool end_of_run, const std::size_t maximum_work_steps)
+            : samples_(samples)
             , current_(current)
             , edge_(edge)
             , end_of_run_(end_of_run)
             , maximum_work_steps_(maximum_work_steps)
-            , value_prefix_(std::move(value_prefix))
         {
         }
 
-        [[nodiscard]] VhdlPslTruth clock(
-            const std::span<const std::string> tokens) const
+        // One cycle of an invariance directive, at `start`: `always p` holds
+        // there iff p does, and `never s` fails iff s matches from there
+        // (IEEE 1850-2010 6.2.1.6.1, 6.2.1.6.2).
+        [[nodiscard]] VhdlPslAttemptOutcome invariance_at(
+            const std::span<const std::string> operand, const bool never,
+            const std::size_t start) const
         {
-            return boolean(tokens, current_, 0U)
-                ? VhdlPslTruth::true_value
-                : VhdlPslTruth::false_value;
+            if (!never) {
+                return property(operand, start, 1U);
+            }
+            const auto result = sequence(operand, start, 1U);
+            return !result.matches.empty() ? VhdlPslAttemptOutcome::failure
+                : result.pending           ? VhdlPslAttemptOutcome::pending
+                                           : VhdlPslAttemptOutcome::pass;
         }
 
         [[nodiscard]] VhdlPslAttemptOutcome property(
@@ -186,6 +186,23 @@ namespace {
             const std::size_t depth = 0U) const
         {
             work(tokens.size() + 1U);
+            // A strong SERE `{...}!` holds when the SERE matches, and its match
+            // must complete (IEEE 1850-2010 6.1.2, 6.2.1.1); an attempt still
+            // pending when the run ends fails (VhdlPslAttemptEngine).
+            if (tokens.size() > 1U && tokens.back() == "!"
+                && braced_sere(tokens.first(tokens.size() - 1U))) {
+                return property(
+                    tokens.first(tokens.size() - 1U), start, depth + 1U);
+            }
+            // A sequence used as a property, as a declaration inlined at
+            // analysis leaves it: it holds when it matches, and fails when
+            // no match remains possible (IEEE 1850-2010 6.2.1.1).
+            if (braced_sere(tokens)) {
+                const auto result = sequence(tokens, start, depth + 1U);
+                return !result.matches.empty() ? VhdlPslAttemptOutcome::pass
+                    : result.pending           ? VhdlPslAttemptOutcome::pending
+                                               : VhdlPslAttemptOutcome::failure;
+            }
             tokens = trim(tokens);
             if (tokens.empty()) {
                 return VhdlPslAttemptOutcome::failure;
@@ -290,8 +307,14 @@ namespace {
             if (first == "strong" || first == "weak") {
                 return property(tokens.subspan(1U), start, depth + 1U);
             }
+            // `next!`, `next_a!`, `next_e!` and `eventually!` are the strong
+            // forms (IEEE 1850-2010 6.2.1.3): the `!` follows the word.
+            const auto operand_position = tokens.size() > 1U && tokens[1] == "!"
+                ? 2U
+                : 1U;
             if (first == "next" || first == "next_a" || first == "next_e") {
-                const auto [delay, operand] = prefix_range(tokens, 1U, depth);
+                const auto [delay, operand]
+                    = prefix_range(tokens, operand_position, depth);
                 if (first == "next_a" || first == "next_e") {
                     const auto available = start < samples_.size()
                         ? samples_.size() - start - 1U
@@ -330,18 +353,14 @@ namespace {
                 }
                 return property(operand, start + delay.first, depth + 1U);
             }
-            if (first == "prev") {
-                return start == 0U
-                    ? VhdlPslAttemptOutcome::failure
-                    : property(tokens.subspan(1U), start - 1U, depth + 1U);
-            }
             if (first == "eventually") {
-                const auto ranged = tokens.size() > 1U && tokens[1] == "[";
+                const auto ranged = tokens.size() > operand_position
+                    && tokens[operand_position] == "[";
                 const auto parsed = ranged
-                    ? prefix_range(tokens, 1U, depth)
+                    ? prefix_range(tokens, operand_position, depth)
                     : std::pair { std::pair { std::size_t { 0U },
                                       std::numeric_limits<std::size_t>::max() },
-                          tokens.subspan(1U) };
+                          tokens.subspan(operand_position) };
                 const auto& range = parsed.first;
                 const auto operand = parsed.second;
                 const auto available = start < samples_.size()
@@ -434,23 +453,6 @@ namespace {
                     : strong        ? VhdlPslAttemptOutcome::failure
                                     : VhdlPslAttemptOutcome::pass;
             }
-            if (const auto specialized = specialized_declaration(tokens)) {
-                if (specialized->declaration->kind
-                    == PslDeclarationKind::property) {
-                    return property(specialized->body, start, depth + 1U);
-                }
-                if (specialized->declaration->kind
-                        == PslDeclarationKind::sequence
-                    || specialized->declaration->kind
-                        == PslDeclarationKind::endpoint) {
-                    const auto result = sequence(
-                        specialized->body, start, depth + 1U);
-                    return !result.matches.empty()
-                        ? VhdlPslAttemptOutcome::pass
-                        : result.pending ? VhdlPslAttemptOutcome::pending
-                                         : VhdlPslAttemptOutcome::failure;
-                }
-            }
             // `b or p` with a property operand holds when either operand
             // does (IEEE 1850-2010 6.2.1.4); the temporal operators above
             // bind more loosely than HDL `or`.
@@ -513,99 +515,6 @@ namespace {
             std::size_t range_begin { };
             Kind kind { Kind::consecutive };
         };
-
-        struct SpecializedDeclaration {
-            const PslDeclaration* declaration { };
-            std::vector<std::string> body;
-        };
-
-        [[nodiscard]] std::optional<SpecializedDeclaration>
-        specialized_declaration(
-            const std::span<const std::string> tokens) const
-        {
-            work(tokens.size() + 1U);
-            if (tokens.empty()) {
-                return std::nullopt;
-            }
-            const auto found = unit_.declarations.find(canonical(tokens.front()));
-            if (found == unit_.declarations.end()) {
-                return std::nullopt;
-            }
-            const auto& declaration = found->second;
-            work(declaration.formals.size() + declaration.body_tokens.size());
-            std::vector<std::vector<std::string>> actuals;
-            if (tokens.size() != 1U) {
-                if (tokens.size() < 3U || tokens[1] != "("
-                    || tokens.back() != ")") {
-                    return std::nullopt;
-                }
-                std::size_t begin = 2U;
-                std::size_t depth { };
-                for (std::size_t index = 2U; index + 1U < tokens.size();
-                    ++index) {
-                    if (opening(tokens[index])) {
-                        ++depth;
-                    } else if (closing(tokens[index]) && depth != 0U) {
-                        --depth;
-                    } else if (tokens[index] == "," && depth == 0U) {
-                        actuals.emplace_back(tokens.begin()
-                                + static_cast<std::ptrdiff_t>(begin),
-                            tokens.begin()
-                                + static_cast<std::ptrdiff_t>(index));
-                        begin = index + 1U;
-                    }
-                }
-                if (begin + 1U < tokens.size()) {
-                    actuals.emplace_back(tokens.begin()
-                            + static_cast<std::ptrdiff_t>(begin),
-                        tokens.end() - 1);
-                }
-            }
-            if (actuals.size() > declaration.formals.size()) {
-                throw std::runtime_error(
-                    "VHDL PSL declaration has too many executable actuals");
-            }
-            std::map<std::string, std::vector<std::string>, std::less<>> values;
-            for (std::size_t index = 0U; index < declaration.formals.size();
-                ++index) {
-                const auto& formal = declaration.formals[index];
-                if (index < actuals.size()) {
-                    values.emplace(formal.name, actuals[index]);
-                    continue;
-                }
-                const auto assignment = std::ranges::find(
-                    formal.profile_tokens, std::string { ":=" });
-                if (assignment != formal.profile_tokens.end()) {
-                    values.emplace(formal.name,
-                        std::vector<std::string> { assignment + 1,
-                            formal.profile_tokens.end() });
-                } else if (formal.static_default) {
-                    values.emplace(formal.name,
-                        std::vector<std::string> {
-                            std::to_string(*formal.static_default) });
-                } else {
-                    throw std::runtime_error("VHDL PSL formal '" + formal.name
-                        + "' requires an executable actual");
-                }
-            }
-            std::vector<std::string> body;
-            for (const auto& token : declaration.body_tokens) {
-                const auto replacement = values.find(canonical(token));
-                if (replacement == values.end()) {
-                    body.push_back(token);
-                    continue;
-                }
-                if (replacement->second.size() > 1U) {
-                    body.push_back("(");
-                }
-                body.insert(body.end(), replacement->second.begin(),
-                    replacement->second.end());
-                if (replacement->second.size() > 1U) {
-                    body.push_back(")");
-                }
-            }
-            return SpecializedDeclaration { &declaration, std::move(body) };
-        }
 
         [[nodiscard]] std::optional<Implication> implication_at(
             const std::span<const std::string> tokens) const
@@ -748,7 +657,11 @@ namespace {
             const std::span<const std::string> tokens,
             const std::size_t depth) const
         {
-            const auto colon = std::ranges::find(tokens, std::string { ":" });
+            // RANGE_SYM is `to` in the VHDL flavor (IEEE 1850-2010 4.3.2.7).
+            const auto colon = std::ranges::find_if(tokens,
+                [&](const std::string& token) {
+                    return token == ":" || canonical(token) == "to";
+                });
             const auto separator = colon == tokens.end()
                 ? tokens.size()
                 : static_cast<std::size_t>(colon - tokens.begin());
@@ -820,14 +733,6 @@ namespace {
                     tokens.subspan(repetition->range_begin,
                         repetition->right - repetition->range_begin),
                     start, depth + 1U, repetition->kind);
-            }
-            if (const auto specialized = specialized_declaration(tokens)) {
-                if (specialized->declaration->kind
-                        == PslDeclarationKind::sequence
-                    || specialized->declaration->kind
-                        == PslDeclarationKind::endpoint) {
-                    return sequence(specialized->body, start, depth + 1U);
-                }
             }
             if (start >= samples_.size()) {
                 return { { }, !end_of_run_ };
@@ -954,6 +859,10 @@ namespace {
                 && boolean(tokens, *samples_[sample].values, depth + 1U);
         }
 
+        // A Boolean over leaves (IEEE 1850-2010 5.1.2): the VHDL logical
+        // operators PSL structure separates leaves by (`b or p`), and a leaf,
+        // the truth its sampling statement gave it as a condition (IEEE
+        // 1076-2019 9.2.9).
         [[nodiscard]] bool boolean(std::span<const std::string> tokens,
             const VhdlPslSampleValues& values, const std::size_t depth) const
         {
@@ -961,10 +870,6 @@ namespace {
             tokens = trim(tokens);
             if (tokens.empty()) {
                 return false;
-            }
-            if (const auto specialized = specialized_declaration(tokens);
-                specialized && specialized->declaration->kind == PslDeclarationKind::boolean) {
-                return boolean(specialized->body, values, depth + 1U);
             }
             if (const auto operation = top_level_word(tokens, "or")) {
                 return boolean(tokens.first(*operation), values, depth + 1U)
@@ -981,104 +886,35 @@ namespace {
                     && boolean(tokens.subspan(*operation + 1U), values,
                         depth + 1U);
             }
-            if (canonical(tokens.front()) == "not") {
+            if (tokens.front() == "not") {
                 return !boolean(tokens.subspan(1U), values, depth + 1U);
             }
-            if (tokens.size() == 3U
-                && (tokens[1] == "=" || tokens[1] == "/=")) {
-                const auto left = truth(tokens[0], values, depth + 1U);
-                const auto right = truth(tokens[2], values, depth + 1U);
-                const auto equal = left != VhdlPslTruth::unknown
-                    && right != VhdlPslTruth::unknown && left == right;
-                return tokens[1] == "=" ? equal : !equal;
-            }
-            return truth(tokens.front(), values, depth + 1U)
-                == VhdlPslTruth::true_value;
+            return tokens.size() == 1U
+                && truth(tokens.front(), values) == VhdlPslTruth::true_value;
         }
 
-        [[nodiscard]] VhdlPslTruth truth(const std::string_view spelling,
-            const VhdlPslSampleValues& values, const std::size_t depth) const
+        [[nodiscard]] static VhdlPslTruth truth(const std::string_view token,
+            const VhdlPslSampleValues& values)
         {
-            work(1U);
-            const auto name = canonical(spelling);
-            if (name == "true" || name == "'1'") {
-                return VhdlPslTruth::true_value;
+            if (token.size() < 2U || token.front() != leaf_mark) {
+                return VhdlPslTruth::unknown;
             }
-            if (name == "false" || name == "'0'") {
-                return VhdlPslTruth::false_value;
+            std::size_t leaf { };
+            const auto parsed = std::from_chars(
+                token.data() + 1U, token.data() + token.size(), leaf);
+            if (parsed.ec != std::errc { } || leaf >= values.size()) {
+                return VhdlPslTruth::unknown;
             }
-            if (const auto found = values.find(name); found != values.end()) {
-                return found->second;
-            }
-            if (!value_prefix_.empty()) {
-                const auto qualified = value_prefix_ + "::" + name;
-                if (const auto found = values.find(qualified);
-                    found != values.end()) {
-                    return found->second;
-                }
-            }
-            if (const auto found = unit_.declarations.find(name);
-                found != unit_.declarations.end()
-                && found->second.kind == PslDeclarationKind::boolean) {
-                return boolean(found->second.body_tokens, values, depth + 1U)
-                    ? VhdlPslTruth::true_value
-                    : VhdlPslTruth::false_value;
-            }
-            return VhdlPslTruth::unknown;
+            return values[leaf];
         }
 
-        const UnitModel& unit_;
         std::span<const VhdlPslClockedSample> samples_;
         const VhdlPslSampleValues& current_;
         bool edge_ { };
         bool end_of_run_ { };
         std::size_t maximum_work_steps_ { };
         mutable std::size_t work_steps_ { };
-        std::string value_prefix_;
     };
-
-    [[nodiscard]] VhdlPslTruth packed_truth(const runtime::PackedLogic4& value)
-    {
-        if (value.empty()) {
-            return VhdlPslTruth::unknown;
-        }
-        const auto bit = value.get(0U);
-        return bit == runtime::Logic4::one
-            ? VhdlPslTruth::true_value
-            : bit == runtime::Logic4::zero ? VhdlPslTruth::false_value
-                                           : VhdlPslTruth::unknown;
-    }
-
-    [[nodiscard]] std::optional<runtime::simir::SignalId> resolve_signal(
-        const elaboration::ElaboratedDesign& design, const std::string_view name,
-        const std::string_view instance = { })
-    {
-        if (!instance.empty()) {
-            if (const auto local = design.find_signal(
-                    std::string { instance } + "." + std::string { name })) {
-                return local;
-            }
-        }
-        if (const auto direct = design.find_signal(name)) {
-            return direct;
-        }
-        std::optional<runtime::simir::SignalId> result;
-        const auto suffix = "." + std::string { name };
-        for (const auto& [path, signal] : design.signal_paths()) {
-            if (!instance.empty()
-                && !(path == instance || path.starts_with(std::string { instance } + "."))) {
-                continue;
-            }
-            if (!path.ends_with(suffix)) {
-                continue;
-            }
-            if (result && *result != signal) {
-                return std::nullopt;
-            }
-            result = signal;
-        }
-        return result;
-    }
 
     std::uint32_t stable_psl_source_identity(
         const semantic::Model& semantics,
@@ -1123,251 +959,255 @@ namespace {
 } // namespace
 
 struct VhdlPslExecution::Impl {
-    struct SignalBinding {
-        std::string name;
-        runtime::simir::SignalId signal { };
+    // The sampling group of one unit in one instance (gate BD2 F-K-V123):
+    // the engine clock its monitors share, its leaf count and the report
+    // Strings of its latest tick.
+    struct Site {
+        std::string clock_identity;
+        std::uint32_t leaf_count { };
+        std::vector<std::string> reports;
     };
-
-    struct ClockBinding {
-        std::string name;
-        std::vector<std::string> expression;
-        std::string direct_signal;
-        std::size_t model { };
-        std::string value_prefix;
+    // A sampling process of a site; `asynchronous`: of an async_abort
+    // condition.
+    struct ProcessSite {
+        std::size_t site { };
+        bool asynchronous { };
+    };
+    // A synthesized sampling process of a unit (its psl_sample statement).
+    struct SamplingProcess {
+        std::size_t unit { };
+        semantic::vhdl::PslSampleControl control;
+        std::size_t arguments { };
     };
 
     Impl(const semantic::vhdl::Hir& hir,
         const semantic::Model& semantics,
-        const elaboration::ElaboratedDesign& design,
-        const semantic::design::DesignIr& design_ir,
-        SignalReader input_reader)
-        : reader(std::move(input_reader))
+        const semantic::design::DesignIr& design_ir)
     {
-        models.reserve(hir.units().size());
-        for (const auto& unit : hir.units()) {
-            UnitModel model;
-            for (const auto& declaration : unit.psl_declarations) {
-                if (!declaration.name.empty()) {
-                    model.declarations.emplace(declaration.name, declaration);
-                }
-            }
-            models.push_back(std::move(model));
-        }
-        // BD2 E1 R2: the VHDL specializations of each unit id, in order, once.
-        std::unordered_map<std::uint32_t, std::vector<std::size_t>>
-            specializations_by_unit;
-        for (std::size_t index = 0U; index < design_ir.specializations().size();
-            ++index) {
-            const auto& specialization = design_ir.specializations()[index];
-            if (specialization.language == semantic::Language::vhdl) {
-                specializations_by_unit[specialization.unit.value()]
-                    .push_back(index);
-            }
-        }
+        std::unordered_map<std::uint32_t, SamplingProcess> sampling;
         for (std::size_t unit_index = 0U; unit_index < hir.units().size();
             ++unit_index) {
-            const auto& unit = hir.units()[unit_index];
-            auto& model = models[unit_index];
-            std::vector<std::string> occurrences;
-            const auto unit_specializations
-                = specializations_by_unit.find(unit.id.value());
-            for (const auto specialization_index :
-                unit_specializations == specializations_by_unit.end()
-                    ? std::vector<std::size_t> { }
-                    : unit_specializations->second) {
-                const auto& specialization
-                    = design_ir.specializations()[specialization_index];
-                const auto path = std::string { design_ir.path(
-                    design_ir.instances()
-                        .at(specialization.instance.value())
-                        .path) };
-                if (std::ranges::find(occurrences, path)
-                    == occurrences.end()) {
-                    occurrences.emplace_back(path);
+            for (const auto id : hir.units()[unit_index].processes) {
+                const auto* process = hir.find_process(id);
+                if (process == nullptr || !process->synthesized
+                    || process->statements.size() != 1U) {
+                    continue;
+                }
+                const auto* statement = hir.find_statement(process->statements.front());
+                if (statement == nullptr || !statement->psl_sample) {
+                    continue;
+                }
+                sampling.emplace(id.value(), SamplingProcess { unit_index,
+                    *statement->psl_sample, statement->procedure_arguments.size() });
+            }
+        }
+        // The instances each unit's sampling processes run in, in design
+        // order, and the sites (instance, unit, group) they sample.
+        struct Occurrence {
+            std::string path;
+            std::size_t unit { };
+            std::uint32_t group { };
+            bool asynchronous { };
+            std::uint32_t leaf_count { };
+            std::size_t reports { };
+            runtime::simir::ProcessId runtime { };
+        };
+        std::vector<Occurrence> occurrences;
+        std::unordered_map<std::size_t, std::vector<std::string>> unit_paths;
+        for (const auto& process : design_ir.processes()) {
+            if (!process.source_process) {
+                continue;
+            }
+            const auto found = sampling.find(process.source_process->value());
+            if (found == sampling.end()) {
+                continue;
+            }
+            std::string path;
+            const auto specialization = process.specialization.value();
+            if (specialization < design_ir.specializations().size()) {
+                const auto instance
+                    = design_ir.specializations()[specialization].instance.value();
+                if (instance < design_ir.instances().size()) {
+                    path = std::string { design_ir.path(
+                        design_ir.instances()[instance].path) };
                 }
             }
-            if (occurrences.empty() && !unit.psl_directives.empty()) {
-                occurrences.emplace_back();
+            const auto& control = found->second.control;
+            auto& paths = unit_paths[found->second.unit];
+            if (std::ranges::find(paths, path) == paths.end()) {
+                paths.push_back(path);
             }
-            for (const auto& occurrence : occurrences) {
-                for (std::size_t index = 0U; index < unit.psl_directives.size();
-                    ++index) {
-                    const auto& directive = unit.psl_directives[index];
-                    if (!directive.analyzed_property
-                        || !directive.analyzed_property->clock) {
-                        continue;
-                    }
-                    const auto& clock = *directive.analyzed_property->clock;
-                    const auto clock_identity = occurrence.empty()
-                        ? clock.canonical_identity
-                        : occurrence + "::" + clock.canonical_identity;
-                    bind_clock(design, clock, unit_index, occurrence);
-                    for (const auto& declaration : unit.psl_declarations) {
-                        if (!declaration.analyzed_expression) {
-                            continue;
-                        }
-                        for (const auto& name :
-                            declaration.analyzed_expression->sampled_names) {
-                            bind_sample(design, name, occurrence);
-                        }
-                    }
-                    for (const auto& name :
-                        directive.analyzed_property->sampled_names) {
-                        bind_sample(design, name, occurrence);
-                    }
-                    runtime::VhdlPslMonitorPlan plan;
-                    plan.identity = unit.library + ":" + unit.name + ":"
-                        + (directive.label.empty()
-                                ? "$psl$" + std::to_string(index + 1U)
-                                : directive.label)
-                        + (occurrences.size() > 1U ? "@" + occurrence
-                                                   : std::string { });
-                    plan.instance_identity = occurrence.empty()
-                        ? unit.library + ":" + unit.name
-                        : occurrence;
-                    const auto source_identity = stable_psl_source_identity(
-                        semantics, directive.source);
-                    plan.source_span = source_identity;
-                    plan.slot = static_cast<std::uint32_t>(index);
-                    plan.directive_kind = directive_kind(directive.kind);
-                    plan.clock_identity = clock_identity;
-                    plan.edge = clock_identity.starts_with("fall:")
-                        ? runtime::VhdlPslClockEdge::falling
-                        : runtime::VhdlPslClockEdge::rising;
-                    plan.strong = !weak_property(model, directive.property_tokens);
-                    const auto property_tokens = directive.property_tokens;
-                    plan.evaluate = [&model, property_tokens, occurrence](
-                                        const runtime::VhdlPslEvaluationContext& context) {
-                        return Evaluator { model, context.samples,
-                            context.current_values, context.clock_edge,
-                            context.end_of_run, context.maximum_temporal_steps,
-                            occurrence }
-                            .property(property_tokens, context.start_sample);
-                    };
-                    const auto coverage_index = coverage.size();
-                    plan.complete = [this, coverage_index](
-                                        const runtime::VhdlPslAttemptSnapshot& attempt) {
-                        auto& item = coverage.at(coverage_index);
-                        ++item.attempts;
-                        switch (attempt.outcome) {
-                        case VhdlPslAttemptOutcome::pass:
-                            ++item.passes;
-                            if (directive_kinds.at(coverage_index)
-                                    == runtime::VhdlPslDirectiveKind::cover
-                                || (directive_kinds.at(coverage_index)
-                                        == runtime::VhdlPslDirectiveKind::assertion
-                                    && cover_assert_enabled)) {
-                                goals_reached.at(coverage_index) = true;
-                            }
-                            break;
-                        case VhdlPslAttemptOutcome::failure:
-                            ++item.failures;
-                            if (directive_kinds.at(coverage_index)
-                                == runtime::VhdlPslDirectiveKind::assertion) {
-                                assert_failed = true;
-                            }
-                            break;
-                        case VhdlPslAttemptOutcome::vacuous:
-                            ++item.vacuous;
-                            break;
-                        case VhdlPslAttemptOutcome::aborted:
-                            ++item.aborted;
-                            break;
-                        case VhdlPslAttemptOutcome::pending:
-                            break;
-                        }
-                        if (completion_hook) {
-                            completion_hook(attempt);
-                        }
-                    };
-                    engine.add_monitor(std::move(plan));
-                    ConcurrentAssertionCoverage item;
-                    item.name = unit.library + ":" + unit.name + ":"
-                        + (directive.label.empty()
-                                ? "$psl$" + std::to_string(index + 1U)
-                                : directive.label)
-                        + (occurrences.size() > 1U ? "@" + occurrence
-                                                   : std::string { });
-                    item.process = occurrence.empty()
-                        ? unit.library + ":" + unit.name
-                        : occurrence;
-                    item.instance_identity = item.process;
-                    item.kind = coverage_kind(directive_kind(directive.kind));
-                    item.slot = static_cast<std::uint32_t>(index);
-                    item.source_span = source_identity;
-                    directive_kinds.push_back(directive_kind(directive.kind));
-                    goals_reached.push_back(false);
-                    coverage.push_back(std::move(item));
-                }
+            occurrences.push_back(Occurrence { path, found->second.unit,
+                control.group, control.asynchronous, control.leaf_count,
+                found->second.arguments - control.leaf_count,
+                static_cast<runtime::simir::ProcessId>(process.runtime_index) });
+        }
+        std::map<std::tuple<std::string, std::size_t, std::uint32_t>, std::size_t>
+            site_index;
+        for (const auto& occurrence : occurrences) {
+            const auto key = std::tuple { occurrence.path, occurrence.unit,
+                occurrence.group };
+            auto found = site_index.find(key);
+            if (found == site_index.end()) {
+                found = site_index.emplace(key, sites.size()).first;
+                Site site;
+                site.clock_identity = occurrence.path + "::"
+                    + std::to_string(occurrence.unit) + "::"
+                    + std::to_string(occurrence.group);
+                sites.push_back(std::move(site));
+                add_monitors(hir.units()[occurrence.unit], semantics,
+                    occurrence.path, unit_paths[occurrence.unit].size() > 1U,
+                    occurrence.group, found->second);
             }
+            if (!occurrence.asynchronous) {
+                sites[found->second].leaf_count = occurrence.leaf_count;
+                sites[found->second].reports.resize(occurrence.reports);
+            }
+            process_sites.emplace(occurrence.runtime,
+                ProcessSite { found->second, occurrence.asynchronous });
         }
     }
 
-    void bind_clock(const elaboration::ElaboratedDesign& design,
-        const semantic::vhdl::PslClock& clock, const std::size_t model,
-        const std::string_view instance)
+    // The monitors of the directives of `unit` that sampling group `group`
+    // serves, in the instance at `path` (IEEE 1850-2010 7.2).
+    void add_monitors(const semantic::vhdl::Unit& unit,
+        const semantic::Model& semantics, const std::string& path,
+        const bool several, const std::uint32_t group, const std::size_t site)
     {
-        std::string direct_signal;
-        if (clock.canonical_identity.starts_with("rise:")
-            || clock.canonical_identity.starts_with("fall:")) {
-            direct_signal = clock.canonical_identity.substr(5U);
-            bind_sample(design, direct_signal, instance);
-            if (!instance.empty()) {
-                direct_signal = std::string { instance } + "::" + direct_signal;
+        for (std::size_t index = 0U; index < unit.psl_directives.size(); ++index) {
+            const auto& directive = unit.psl_directives[index];
+            if (directive.group != group) {
+                continue;
             }
-        } else {
-            bool sampled { };
-            for (const auto& token : clock.expression_tokens) {
-                const auto name = canonical(token);
-                if (resolve_signal(design, name, instance)) {
-                    bind_sample(design, name, instance);
-                    sampled = true;
+            std::vector<std::string> structure;
+            structure.reserve(directive.structure.size());
+            for (const auto& token : directive.structure) {
+                structure.push_back(token.leaf ? leaf_token(*token.leaf) : token.text);
+            }
+            const auto name = unit.library + ":" + unit.name + ":"
+                + (directive.label.empty()
+                        ? "$psl$" + std::to_string(index + 1U)
+                        : directive.label)
+                + (several ? "@" + path : std::string { });
+            const auto instance = path.empty() ? unit.library + ":" + unit.name : path;
+            const auto source_identity = stable_psl_source_identity(
+                semantics, directive.source);
+            directive_sources.emplace(source_identity, directive.source);
+            runtime::VhdlPslMonitorPlan plan;
+            plan.identity = name;
+            plan.instance_identity = instance;
+            plan.source_span = source_identity;
+            plan.slot = static_cast<std::uint32_t>(index);
+            plan.directive_kind = directive_kind(directive.kind);
+            plan.clock_identity = sites[site].clock_identity;
+            // A directive's property is verified from the first tick (IEEE
+            // 1850-2010 4.4.5, 7.1.1-7.1.3): one attempt (F-K-V176: an
+            // attempt of the whole property started at every tick, so a
+            // failure of `always p` was reported by every attempt still
+            // running). An assertion or assumption of `always p` or `never s`
+            // holds iff p holds, or s matches, at every tick or none
+            // (6.2.1.6): an attempt starts at each tick and checks that tick,
+            // reporting each failing cycle once. A cover directive's sequence
+            // may start at any tick (`cover {r}` is `cover {[*];r}`, 7.1.4).
+            std::optional<bool> never;
+            std::vector<std::string> operand;
+            if (plan.directive_kind == runtime::VhdlPslDirectiveKind::assertion
+                || plan.directive_kind == runtime::VhdlPslDirectiveKind::assumption) {
+                const auto trimmed = trim(structure, false);
+                if (trimmed.size() > 1U) {
+                    const auto first = canonical(trimmed.front());
+                    if (first == "always" || first == "never") {
+                        never = first == "never";
+                        operand.assign(trimmed.begin() + 1, trimmed.end());
+                    }
                 }
             }
-            if (!sampled) {
-                throw std::logic_error(
-                    "an executable VHDL PSL clock does not resolve uniquely");
+            plan.attempt_every_tick = never.has_value()
+                || plan.directive_kind == runtime::VhdlPslDirectiveKind::cover;
+            plan.strong = !weak_property(never ? operand : structure);
+            if (never) {
+                plan.evaluate = [operand = std::move(operand), never = *never](
+                                    const runtime::VhdlPslEvaluationContext& context) {
+                    return Evaluator { context.samples, context.current_values,
+                        context.clock_edge, context.end_of_run,
+                        context.maximum_temporal_steps }
+                        .invariance_at(operand, never, context.start_sample);
+                };
+            } else {
+                plan.evaluate = [structure = std::move(structure)](
+                                    const runtime::VhdlPslEvaluationContext& context) {
+                    return Evaluator { context.samples, context.current_values,
+                        context.clock_edge, context.end_of_run,
+                        context.maximum_temporal_steps }
+                        .property(structure, context.start_sample);
+                };
             }
+            if (directive.report) {
+                plan.report = [this, site, report = *directive.report]()
+                    -> std::optional<std::string> {
+                    const auto& reports = sites.at(site).reports;
+                    return report < reports.size()
+                        ? std::optional { reports[report] }
+                        : std::nullopt;
+                };
+            }
+            const auto coverage_index = coverage.size();
+            plan.complete = [this, coverage_index](
+                                const runtime::VhdlPslAttemptSnapshot& attempt) {
+                auto& item = coverage.at(coverage_index);
+                ++item.attempts;
+                switch (attempt.outcome) {
+                case VhdlPslAttemptOutcome::pass:
+                    ++item.passes;
+                    if (directive_kinds.at(coverage_index)
+                            == runtime::VhdlPslDirectiveKind::cover
+                        || (directive_kinds.at(coverage_index)
+                                == runtime::VhdlPslDirectiveKind::assertion
+                            && cover_assert_enabled)) {
+                        goals_reached.at(coverage_index) = true;
+                    }
+                    break;
+                case VhdlPslAttemptOutcome::failure:
+                    ++item.failures;
+                    if (directive_kinds.at(coverage_index)
+                        == runtime::VhdlPslDirectiveKind::assertion) {
+                        assert_failed = true;
+                    }
+                    break;
+                case VhdlPslAttemptOutcome::vacuous:
+                    ++item.vacuous;
+                    break;
+                case VhdlPslAttemptOutcome::aborted:
+                    ++item.aborted;
+                    break;
+                case VhdlPslAttemptOutcome::pending:
+                    break;
+                }
+                if (completion_hook) {
+                    completion_hook(attempt);
+                }
+            };
+            engine.add_monitor(std::move(plan));
+            ConcurrentAssertionCoverage item;
+            item.name = name;
+            item.process = instance;
+            item.instance_identity = instance;
+            item.kind = coverage_kind(directive_kind(directive.kind));
+            item.slot = static_cast<std::uint32_t>(index);
+            item.source_span = source_identity;
+            directive_kinds.push_back(directive_kind(directive.kind));
+            goals_reached.push_back(false);
+            coverage.push_back(std::move(item));
         }
-        const auto identity = instance.empty()
-            ? clock.canonical_identity
-            : std::string { instance } + "::" + clock.canonical_identity;
-        const auto existing = std::ranges::find(
-            clocks, identity, &ClockBinding::name);
-        if (existing == clocks.end()) {
-            clocks.push_back(ClockBinding { identity, clock.expression_tokens,
-                std::move(direct_signal), model, std::string { instance } });
-        } else if (existing->expression != clock.expression_tokens
-            || existing->direct_signal != direct_signal) {
-            throw std::logic_error(
-                "one PSL clock identity maps to two expressions");
-        }
-    }
-
-    void bind_sample(const elaboration::ElaboratedDesign& design,
-        const std::string& name, const std::string_view instance)
-    {
-        const auto identity = instance.empty()
-            ? name
-            : std::string { instance } + "::" + name;
-        if (std::ranges::find(samples, identity, &SignalBinding::name)
-            != samples.end()) {
-            return;
-        }
-        const auto signal = resolve_signal(design, name, instance);
-        if (!signal) {
-            throw std::logic_error("executable VHDL PSL sampled name '"
-                + identity + "' does not resolve uniquely");
-        }
-        samples.push_back(SignalBinding { identity, *signal });
     }
 
     runtime::VhdlPslAttemptEngine engine;
-    SignalReader reader;
-    std::vector<UnitModel> models;
-    std::vector<ClockBinding> clocks;
-    std::vector<SignalBinding> samples;
+    std::vector<Site> sites;
+    std::unordered_map<runtime::simir::ProcessId, ProcessSite> process_sites;
     std::vector<ConcurrentAssertionCoverage> coverage;
+    // The directive each stable source identity names (its semantic source
+    // span), for the location of a failure report.
+    std::unordered_map<std::uint32_t, semantic::SourceSpanId> directive_sources;
     std::vector<runtime::VhdlPslDirectiveKind> directive_kinds;
     std::vector<bool> goals_reached;
     bool assert_failed { };
@@ -1378,34 +1218,91 @@ struct VhdlPslExecution::Impl {
 
 VhdlPslExecution::VhdlPslExecution(const semantic::vhdl::Hir& hir,
     const semantic::Model& semantics,
-    const elaboration::ElaboratedDesign& design,
-    const semantic::design::DesignIr& design_ir, SignalReader reader)
-    : impl_(std::make_unique<Impl>(
-          hir, semantics, design, design_ir, std::move(reader)))
+    const semantic::design::DesignIr& design_ir)
+    : impl_(std::make_unique<Impl>(hir, semantics, design_ir))
 {
 }
 
 VhdlPslExecution::~VhdlPslExecution() = default;
 
-void VhdlPslExecution::observe(
+void VhdlPslExecution::sample(const runtime::simir::ProcessId process,
+    const runtime::simir::VhdlPslSample& operation,
+    const std::span<const bool> leaves,
+    const std::span<const std::string> reports,
     const runtime::SimulationTick time, const std::uint64_t delta)
 {
-    VhdlPslSampleValues values;
-    for (const auto& binding : impl_->samples) {
-        values.emplace(binding.name, packed_truth(impl_->reader(binding.signal)));
+    const auto found = impl_->process_sites.find(process);
+    if (found == impl_->process_sites.end()) {
+        throw std::logic_error(
+            "a VHDL PSL sampling process has no sampling group");
     }
-    std::map<std::string, VhdlPslTruth, std::less<>> clocks;
-    for (const auto& binding : impl_->clocks) {
-        if (!binding.direct_signal.empty()) {
-            clocks.emplace(binding.name, values.at(binding.direct_signal));
-            continue;
+    auto& site = impl_->sites[found->second.site];
+    const auto truth = [](const bool value) {
+        return value ? VhdlPslTruth::true_value : VhdlPslTruth::false_value;
+    };
+    if (!operation.asynchronous) {
+        VhdlPslSampleValues values;
+        values.reserve(leaves.size());
+        for (const auto leaf : leaves) {
+            values.push_back(truth(leaf));
         }
-        clocks.emplace(binding.name,
-            Evaluator { impl_->models.at(binding.model), { }, values, false,
-                false, 4'194'304U, binding.value_prefix }
-                .clock(binding.expression));
+        site.reports.assign(reports.begin(), reports.end());
+        impl_->engine.tick(site.clock_identity, std::move(values), time, delta);
+        return;
     }
-    impl_->engine.observe(clocks, std::move(values), time, delta);
+    VhdlPslSampleValues values(site.leaf_count, VhdlPslTruth::unknown);
+    for (std::size_t index { }; index < leaves.size(); ++index) {
+        if (operation.leaf_base + index < values.size()) {
+            values[operation.leaf_base + index] = truth(leaves[index]);
+        }
+    }
+    impl_->engine.sample_asynchronous(site.clock_identity, values, time, delta);
+}
+
+void VhdlPslExecution::run_state_io(runtime::RunStateArchive& archive)
+{
+    impl_->engine.run_state_io(archive);
+    archive.sized(impl_->sites, [&](Impl::Site& site) { archive.io(site.reports); });
+    archive.sized(impl_->coverage, [&](ConcurrentAssertionCoverage& item) {
+        archive.io(item.attempts);
+        archive.io(item.passes);
+        archive.io(item.failures);
+        archive.io(item.vacuous);
+        archive.io(item.aborted);
+    });
+    const auto goals = archive.count(impl_->goals_reached.size(), false);
+    if (archive.loading() && archive.ok() && goals != impl_->goals_reached.size()) {
+        archive.fail("table size differs from the design");
+        return;
+    }
+    for (std::size_t index { }; index < impl_->goals_reached.size() && archive.ok();
+        ++index) {
+        bool reached = impl_->goals_reached[index];
+        archive.io(reached);
+        impl_->goals_reached[index] = reached;
+    }
+    archive.io(impl_->assert_failed);
+    archive.io(impl_->cover_assert_enabled);
+    archive.io(impl_->cover_assert_ever_enabled);
+}
+
+void VhdlPslExecution::clear_run_state()
+{
+    impl_->engine.reset();
+    for (auto& site : impl_->sites) {
+        std::ranges::fill(site.reports, std::string { });
+    }
+    for (auto& item : impl_->coverage) {
+        item.attempts = 0U;
+        item.passes = 0U;
+        item.failures = 0U;
+        item.vacuous = 0U;
+        item.aborted = 0U;
+    }
+    std::fill(impl_->goals_reached.begin(), impl_->goals_reached.end(), false);
+    impl_->assert_failed = false;
+    impl_->cover_assert_enabled = false;
+    impl_->cover_assert_ever_enabled = false;
 }
 
 bool VhdlPslExecution::active() const noexcept
@@ -1423,6 +1320,15 @@ const std::vector<runtime::VhdlPslAttemptSnapshot>& VhdlPslExecution::attempts()
     const noexcept
 {
     return impl_->engine.attempts();
+}
+
+std::optional<semantic::SourceSpanId> VhdlPslExecution::directive_source(
+    const std::uint32_t source_identity) const
+{
+    const auto found = impl_->directive_sources.find(source_identity);
+    return found == impl_->directive_sources.end()
+        ? std::nullopt
+        : std::optional { found->second };
 }
 
 std::vector<ConcurrentAssertionCoverage> VhdlPslExecution::coverage() const

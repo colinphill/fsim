@@ -2,6 +2,7 @@
 #include "application_internal.hpp"
 #include "application_vhdl_hir_internal.hpp"
 #include "fsim/support/stack_growth.hpp"
+#include "fsim/support/vhdl_identifier.hpp"
 
 #include <cstdint>
 #include <string>
@@ -373,6 +374,8 @@ class VhdlExecutableBuilder final {
         return vh::StatementKind::force;
       case frontend::StatementKind::Release:
         return vh::StatementKind::release;
+      case frontend::StatementKind::PslSample:
+        return vh::StatementKind::psl_sample;
       default:
         return vh::StatementKind::null_statement;
     }
@@ -393,6 +396,7 @@ class VhdlExecutableBuilder final {
 
   [[nodiscard]] semantic::DeclarationId loop_parameter(
       const std::string_view name,
+      const std::string_view written_spelling,
       const frontend::SourceSpan& span,
       const semantic::ScopeId scope,
       const semantic::OriginId parent) {
@@ -410,6 +414,8 @@ class VhdlExecutableBuilder final {
     output.scope = scope;
     output.form = vh::DeclarationForm::constant;
     output.name = name;
+    // The written identifier of the parameter (15.4; gate BD2 m44).
+    output.spelling = written_spelling;
     output.source = parameter_source;
     output.origin = parameter_origin;
     output.object_class = vh::ObjectClass::constant;
@@ -501,6 +507,9 @@ class VhdlExecutableBuilder final {
       output.nested_scope = child_scope;
       output.declarations.push_back(loop_parameter(
           input.loop_variable,
+          input.vhdl_loop_variable_extended
+              ? support::encode_vhdl_identifier(input.loop_variable, true)
+              : std::string{},
           input.span,
           child_scope,
           statement_origin));
@@ -535,8 +544,8 @@ class VhdlExecutableBuilder final {
     const auto indefinite_wait
         = output.kind == vh::StatementKind::wait_statement
         && input.sensitivities.empty() && !input.delay
-        && input.condition.kind == frontend::ExpressionKind::BooleanLiteral
-        && support::canonical_vhdl_spelling(input.condition.text) == "true";
+        && input.condition.marker
+            == support::ExpressionMarker::vhdl_implicit_true;
     if (!indefinite_wait) {
       output.condition = expression(
           input.condition, child_scope, statement_origin);
@@ -581,6 +590,13 @@ class VhdlExecutableBuilder final {
     if (input.vhdl_rejection_limit) {
       output.rejection_limit = delay(
           *input.vhdl_rejection_limit, child_scope, statement_origin);
+    }
+    if (input.vhdl_psl_sample) {
+      output.psl_sample = vh::PslSampleControl {
+          input.vhdl_psl_sample->group, input.vhdl_psl_sample->leaf_base,
+          input.vhdl_psl_sample->leaf_count,
+          input.vhdl_psl_sample->asynchronous,
+          input.vhdl_psl_sample->check_only };
     }
     output.force_driving_value = input.vhdl_force_driving_value;
     output.postponed = input.vhdl_postponed;
@@ -683,6 +699,10 @@ class VhdlExecutableBuilder final {
     if (input.kind == frontend::StatementKind::Block) {
       fill_callable_bodies(input.functions, input.procedures, child_scope);
       fill_protected_types(input.type_aliases, child_scope);
+      fill_local_packages(
+          std::span{input.vhdl_local_packages.data(),
+                    input.vhdl_local_packages.size()},
+          child_scope);
     }
     hir_.mutable_statements().push_back(std::move(output));
     return id;
@@ -849,6 +869,9 @@ class VhdlExecutableBuilder final {
           input.type.vhdl_protected->functions,
           input.type.vhdl_protected->procedures,
           *found->nested_scope);
+      fill_local_packages(
+          input.type.vhdl_protected->vhdl_local_packages,
+          *found->nested_scope);
     }
   }
 
@@ -971,6 +994,12 @@ class VhdlExecutableBuilder final {
     }
     for (const auto& item : input.concurrent_statements) {
       output.concurrent_statements.push_back(statement(
+          item, output.scope, output.origin));
+    }
+    // The check-only PSL sampling statements (gate BD2 F-K-V123): analyzed
+    // and typed in the unit's scope, never lowered.
+    for (const auto& item : input.vhdl_psl_checks) {
+      output.psl_checks.push_back(statement(
           item, output.scope, output.origin));
     }
     fill_callable_bodies(input.functions, input.procedures, output.scope);

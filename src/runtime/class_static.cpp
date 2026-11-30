@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "fsim/runtime/class_static.hpp"
+#include "fsim/semantic/lookup_verify.hpp"
 
 #include <algorithm>
+#include <iterator>
 #include <limits>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <utility>
@@ -123,6 +126,28 @@ namespace {
   return result;
 }
 
+// The position of `name` among an entry's properties, from its slots (the
+// old search in verify mode).
+template <typename Entry>
+[[nodiscard]] std::optional<std::size_t> entry_slot(
+    const Entry& value, const std::string_view name) {
+  return semantic::checked_find("SystemVerilogClassStaticStore::find_property",
+      [&]() -> std::optional<std::size_t> {
+        const auto found = value.slots.find(name);
+        return found != value.slots.end()
+                && found->second < value.property_names.size()
+            ? std::optional<std::size_t>{found->second}
+            : std::nullopt;
+      },
+      [&]() -> std::optional<std::size_t> {
+        const auto found = std::ranges::find(value.property_names, name);
+        return found != value.property_names.end()
+            ? std::optional<std::size_t>{static_cast<std::size_t>(
+                  std::distance(value.property_names.begin(), found))}
+            : std::nullopt;
+      });
+}
+
 }  // namespace
 
 SystemVerilogClassStaticStore::SystemVerilogClassStaticStore(
@@ -201,6 +226,8 @@ void SystemVerilogClassStaticStore::initialize(
     retained.property_names.reserve(retained.descriptor.properties.size());
     retained.values.reserve(retained.descriptor.properties.size());
     for (const auto& property : retained.descriptor.properties) {
+      retained.slots.emplace(property.name,
+          static_cast<std::uint32_t>(retained.property_names.size()));
       retained.property_names.push_back(property.name);
       retained.values.push_back(default_value(property));
     }
@@ -214,6 +241,7 @@ void SystemVerilogClassStaticStore::initialize(
     retained.initializing = false;
   } catch (...) {
     retained.property_names.clear();
+    retained.slots.clear();
     retained.values.clear();
     retained.initializing = false;
     throw;
@@ -224,6 +252,7 @@ void SystemVerilogClassStaticStore::reset_values() {
   for (auto& [identity, retained] : entries_) {
     (void)identity;
     retained.property_names.clear();
+    retained.slots.clear();
     retained.values.clear();
     retained.initialized = false;
     retained.initializing = false;
@@ -317,10 +346,8 @@ SystemVerilogClassPropertyValue*
 SystemVerilogClassStaticStore::find_property(
     Entry& value,
     const std::string_view name) {
-  const auto found = std::ranges::find(value.property_names, name);
-  if (found != value.property_names.end()) {
-    return &value.values[static_cast<std::size_t>(
-        std::distance(value.property_names.begin(), found))];
+  if (const auto slot = entry_slot(value, name)) {
+    return &value.values[*slot];
   }
   if (value.descriptor.base_specialization_identity.empty()) return nullptr;
   auto& base = entry(value.descriptor.base_specialization_identity);
@@ -334,10 +361,8 @@ const SystemVerilogClassPropertyValue*
 SystemVerilogClassStaticStore::find_property(
     const Entry& value,
     const std::string_view name) const {
-  const auto found = std::ranges::find(value.property_names, name);
-  if (found != value.property_names.end()) {
-    return &value.values[static_cast<std::size_t>(
-        std::distance(value.property_names.begin(), found))];
+  if (const auto slot = entry_slot(value, name)) {
+    return &value.values[*slot];
   }
   if (value.descriptor.base_specialization_identity.empty()) return nullptr;
   return find_property(

@@ -2350,14 +2350,23 @@ end architecture;
         parsed.design,
         "vhdl:work.dynamic_width_formal_remains_unresolved(rtl)");
     // The design is legal (TO_UNSIGNED's SIZE need not be static, IEEE
-    // 1076-2019 16.8.5.2); a function-local vector whose bounds come from a
-    // formal is not lowered yet (BD2), reported as an unsupported HIR form.
-    assert(!elaborated.ok());
-    assert(std::ranges::any_of(
-        elaborated.diagnostics,
-        [](const fsim::elaboration::Diagnostic& diagnostic) {
-            return diagnostic.code == "FSIM-ELAB-HIR-001";
-        }));
+    // 1076-2019 16.8.5.2): the function-local vector whose bounds come from
+    // a formal takes TO_UNSIGNED's run-time-sized result (BD2 m44), and
+    // TO_INTEGER of its conversion is 22 mod 16 = 6 (Vivado xsim 2025.2.1
+    // agrees).
+    if (!elaborated.ok()) {
+        for (const auto& diagnostic : elaborated.diagnostics) {
+            std::cerr << diagnostic.code << ": "
+                      << diagnostic.message << '\n';
+        }
+    }
+    assert(elaborated.ok());
+    const auto result = elaborated.design->find_signal("result_value");
+    assert(result);
+    auto interpreter = elaborated.design->create_interpreter();
+    assert(interpreter->run().status
+           == fsim::runtime::RunStatus::completed);
+    assert(interpreter->signal_value(*result).low_word().aval == 6U);
 }
 
 void test_vhdl_dynamic_exponent_formal_remains_unresolved()

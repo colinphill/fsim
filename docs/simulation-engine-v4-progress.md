@@ -6813,3 +6813,45 @@ Written by worker k6w3 (2026-11-25). `FSIM_VERIFY_LOOKUP_INDEXES=1` is the one v
 - **Section guards.** `CompiledDesign::corrupt_lookup_section_for_testing(section)` drops every bucket of one built lookup section and looks it up again. `fsim_semantic_tests --verify-lookup-section-guard <section>` runs it on a SystemVerilog and a VHDL guard design; `fsim.semantic.verify-lookup-section-guard-<section>` (28 tests, with `fsim.semantic.verify-lookup-guard` and `-index-guard`) require the `FSIM_VERIFY_LOOKUP_INDEXES: ` abort in verify mode. Six sections are empty in both guard designs and have no test: `systemverilog_generates`, `vhdl_type_members`, `vhdl_package_members`, `systemverilog_statement_maps`, `vhdl_copy_regions`, `vhdl_edition_types`.
 - **Memo check folded.** `FSIM_HIR_BODY_MEMO_VERIFY` (callable body replay against a fresh lowering) now follows the one flag. Not folded, not index checks: `FSIM_SV_CONST_PROGRAM_VERIFY` (compiled constant program against the interpreter), `FSIM_KERNEL_VERIFY`, `FSIM_KERNEL_VERIFY_BODIES`, `FSIM_KERNEL_VERIFY_INJECT`, `FSIM_STATIC_KERNEL_VERIFY` (generated kernel against the host), `FSIM_VERIFY_ARTIFACT` (artifact checksum).
 - **Validation.** `FSIM_VERIFY_LOOKUP_INDEXES=1 ctest -j12`: 3054/3054 pass.
+
+## Gate BD2: Release gate (2026-11-29)
+
+The gate ran on a fresh CI-Release tree (`build/bd2-gate-release`: clang-22, -O3 -DNDEBUG, -Werror), with the binary frozen as `gate-m45h-frozen`. The control is fc78f879 (Release, frozen `control-fc78f879-frozen`). The tree is unchanged from checkpoint `refs/fsim-checkpoints/k4-m45c-1129` apart from F-K-V183 and the campaign guard below.
+
+**Regressions the gate found and fixed:**
+- **F-K-F143P (V8, compile).** Loading the workspace catalog recomputed the relative key of every stored source path. SV compile was +22.5% instructions; the keys are now cached per load.
+- **F-K-V174P (mixed elaborate 3.65 s -> 8.41 s).** The elaboration memo refused every program with a report or assertion, so 367 interpreter runs replaced 27. The memo now keeps a run's reports and issues them again on a hit.
+- **F-K-V174P2.** A shaped conversion asked whether every unshaped operand was a STRING before testing its target. It now tests the target first, saving 2.1 G instructions.
+- **F-K-V183 (a correctness issue found during the gate).** The reports of constant-initializer and index-bound functions were dropped, and a scalar constant's call ran again for reads. See docs/lrm-compliance-notes.md.
+
+**Paired campaign `gate-m45h-pair`** (7 pairs, CPU 9, `setarch -R`):
+
+| Case | Control median | Candidate median | Paired ratio (95% CI) | Inference |
+|---|---:|---:|---:|---|
+| original_throughput | 5.184 s | 5.230 s | 1.009 (0.999-1.020) | inconclusive |
+| mixed_throughput | 6.668 s | 6.770 s | 1.024 (1.008-1.031) | supported regression |
+
+- The mixed residual is all in elaborate (3.55 s -> 3.70 s), from the m4x shaped numeric_std support. Callgrind shows no hotspot. The owner accepted it (Q-m45-34).
+- The status is `qualified_absolute_targets`: absolute targets, anti-slowdown guard and case regression guard all pass.
+- **Case regression guard (Q-m45-35).** The campaign used to qualify whatever the candidate/control ratio was, so the 1.69x run above was "qualified". `assess_campaign` now fails a case whose paired 95% CI lies wholly above 1.05 (`case_regression_failed`). Smaller supported regressions are left to the owner. Re-assessed, `gate-m45c-pair` fails and `gate-m45g-pair` qualifies.
+
+**V8** (compile instructions, 40 vests + 40 sv-tests ch11 sources, fresh workspaces): VHDL 1.0147, SV 1.0153, no exit-status differences.
+
+**Validation** (Release tree, `FSIM_VERIFY_LOOKUP_INDEXES=1`): ctest 3766/3766, UVM 123/123. werror-debug (Debug -Werror) builds with 0 warnings. The Windows syntax sweep (LLVM-MinGW headers, libc++, -fsyntax-only) checks 1657 TUs with 0 failures. The corpora match the recorded baselines except for known, explained changes:
+
+| Suite | Passed / in scope (baseline) | Passed / in scope (gate) | Excluded |
+|---|---:|---:|---:|
+| vests | 3641 / 3642 | 3642 / 3642 | 6 |
+| nvc | 1250 / 1252 | 1250 / 1252 | 230 |
+| vhdl-compliance | 63 / 64 | 62 / 63 | 9 |
+| ivtest | 2621 / 2621 | 2620 / 2620 | 291 |
+| sv-tests | 1460 / 1460 | 1460 / 1460 | 37 |
+| verilator | not run (not a BD2 gate corpus) | | |
+
+- vests tc669 and nvc issue810 are fixed.
+- nvc issue1366 fails elaboration; the owner excluded it.
+- vhdl-compliance tb_018 is out of scope (`'BASE` as a type mark, 16.2.2).
+- ivtest task_init_assign is out of scope (6.21 static initializer).
+- nvc gensub7 and vhdl-compliance tb_099 fail as in the baselines.
+- The spelling ratchets report 0 sites.
+

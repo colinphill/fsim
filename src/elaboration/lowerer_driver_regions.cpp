@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "lowerer_driver_regions.hpp"
 
+#include <algorithm>
+#include <cstdint>
 #include <limits>
 #include <type_traits>
 
@@ -9,7 +11,8 @@ namespace fsim::elaboration::elaboration_detail {
 std::vector<runtime::simir::Process::DriverRegion>
 collect_driver_regions(
     const runtime::simir::Process& process,
-    const std::span<const std::size_t> register_widths) {
+    const std::span<const std::size_t> register_widths,
+    const std::span<const runtime::simir::Signal> signals) {
   using namespace runtime::simir;
   std::vector<Process::DriverRegion> result;
   const auto whole = [&](const SignalId signal) {
@@ -29,6 +32,45 @@ collect_driver_regions(
         signal,
         offset,
         static_cast<std::uint32_t>(register_widths[source]),
+        false});
+  };
+  // A VHDL signal assignment whose target is selected by a run-time index
+  // drives the longest static prefix of its target name (IEEE 1076-2008
+  // 14.7.2, 8.1): `s(3 downto 0)(i)` drives s(3 downto 0), not all of s.
+  // The strict selection bounds the start of the written bits: offsets
+  // base_offset + [0, |left - right|], each writing `width` bits (an out-of-
+  // range index is a run-time error, never a write). The span is clamped to
+  // the signal; a span covering the signal is its whole driver.
+  const auto projected_dynamic = [&](const SignalId signal,
+                                     const DynamicIndex& selection,
+                                     const RegisterId source) {
+    if (!selection.strict || signal >= signals.size()
+        || source >= register_widths.size()
+        || register_widths[source] == 0U) {
+      whole(signal);
+      return;
+    }
+    const auto signal_width = static_cast<std::uint64_t>(
+        signals[signal].initial_value.width());
+    const auto span = static_cast<std::uint64_t>(
+        selection.left >= selection.right
+            ? selection.left - selection.right
+            : selection.right - selection.left);
+    const auto begin = static_cast<std::uint64_t>(selection.base_offset);
+    const auto end = std::min(
+        signal_width, begin + span + register_widths[source]);
+    if (begin == 0U && end == signal_width) {
+      whole(signal);
+      return;
+    }
+    if (begin >= end) {
+      whole(signal);
+      return;
+    }
+    result.push_back(Process::DriverRegion{
+        signal,
+        static_cast<std::uint32_t>(begin),
+        static_cast<std::uint32_t>(end - begin),
         false});
   };
   for (const auto& operation : process.operations) {
@@ -58,12 +100,19 @@ collect_driver_regions(
               || std::is_same_v<
                   OperationType, WriteInertialDynamicSlice>
               || std::is_same_v<
-                  OperationType, WriteInertialDynamicPartSlice>
-              || std::is_same_v<
-                  OperationType, WriteProjectedDynamicSlice>
-              || std::is_same_v<
-                  OperationType, WriteProjectedWaveformDynamicSlice>) {
+                  OperationType, WriteInertialDynamicPartSlice>) {
               whole(value.signal);
+          } else if constexpr (std::is_same_v<
+                                   OperationType, WriteProjectedDynamicSlice>) {
+              projected_dynamic(value.signal, value.selection, value.source);
+          } else if constexpr (std::is_same_v<OperationType,
+                                   WriteProjectedWaveformDynamicSlice>) {
+              if (value.elements.empty()) {
+                  whole(value.signal);
+              } else {
+                  projected_dynamic(value.signal, value.selection,
+                      value.elements.front().source);
+              }
           } else if constexpr (
               std::is_same_v<OperationType, EventArrayElement>) {
               // A trigger through a run-time index drives each element it

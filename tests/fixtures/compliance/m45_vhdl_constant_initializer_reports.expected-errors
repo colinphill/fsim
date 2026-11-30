@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: Apache-2.0
+# The elaboration-time reports of the two instances' constant initializers
+# and index bound (IEEE 1076-2008 14.4.2.1, 14.4.2.5, 10.3, 10.4): one note
+# per instance for each function, once however often the constant is read,
+# and one warning for the W = 4 instance. Vivado xsim 2025.2.1 prints none
+# of them (see the fixture's header).
+constant reports: make_mask ran
+constant reports: make_mask ran
+constant reports: twice ran
+constant reports: twice ran
+constant reports: last ran
+constant reports: last ran
+constant reports: make_mask n is four

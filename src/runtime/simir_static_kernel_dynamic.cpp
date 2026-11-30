@@ -763,6 +763,11 @@ const char* native_dynamic_type_reason(const ContainerType& type) noexcept
     if (type.element_width == 0U || type.element_width > 64U) {
         return "dynamic_containers:type:element_width";
     }
+    // A kernel container element is one Logic4 word pair; nine-valued
+    // elements (ContainerType::logic9_elements) stay reference-format.
+    if (type.logic9_elements) {
+        return "dynamic_containers:type:logic9_elements";
+    }
     return nullptr;
 }
 

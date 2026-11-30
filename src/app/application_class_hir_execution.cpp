@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+#include "fsim/semantic/systemverilog_type_descriptor.hpp"
 #include "application_class_hir_execution.hpp"
 #include "application_systemverilog_hir_internal.hpp"
 #include "fsim/semantic/sva_plan.hpp"
@@ -6943,7 +6944,7 @@ SystemVerilogClassHirExecution::evaluate_packed(
     }
     if ((value->kind == ExpressionKind::class_allocation
             || value->marker == support::ExpressionMarker::sv_new_constructor)
-        && construct_ && !value->class_identity.empty()) {
+        && construct_) {
         // `C#(4)::new` constructs the specialization it names; a bare `new`
         // the one of the assignment target's class type (IEEE 1800-2023
         // 8.7, 8.25). An allocation among the actuals has a target of its
@@ -6956,13 +6957,19 @@ SystemVerilogClassHirExecution::evaluate_packed(
         }
         if (!constructed.empty()) {
             const auto* selected = specialization(constructed);
+            // An untyped `new` whose class the frontend left to the
+            // specialization (empty) is of the target's class (8.7).
             if (selected == nullptr
-                || selected->declaration_identity != value->class_identity) {
+                || (!value->class_identity.empty()
+                    && selected->declaration_identity
+                        != value->class_identity)) {
                 constructed.clear();
             }
         }
         if (constructed.empty())
             constructed = value->class_identity;
+        if (constructed.empty())
+            return std::nullopt;
         std::vector<runtime::PackedLogic4> actuals;
         std::vector<std::string> string_actuals;
         for (const auto operand : value->operands) {
@@ -10184,13 +10191,6 @@ SystemVerilogClassHirExecution::execute(
             continue;
         }
         if (item->kind == semantic::sv::StatementKind::break_loop) {
-            // A break that ends a foreach statement over several dimensions
-            // (12.8) runs in the kernel.
-            if (item->foreach_break) {
-                throw std::invalid_argument {
-                    "class HIR foreach break is not executable"
-                };
-            }
             ExecutionResult result;
             result.broke = true;
             return result;
@@ -10208,86 +10208,211 @@ SystemVerilogClassHirExecution::execute(
                     == semantic::sv::ExpressionKind::call
                 && loop_condition->marker
                     == support::ExpressionMarker::sv_foreach) {
-                if (loop_condition->operands.size() > 2U) {
-                    throw std::invalid_argument {
-                        "class HIR multidimensional foreach is not executable"
-                    };
-                }
-                if (loop_condition->operands.empty()) {
-                    throw std::invalid_argument {
-                        "class HIR foreach collection is absent"
-                    };
-                }
-                if (const auto* local = local_handle_queue(
-                        loop_condition->operands.front(), environment)) {
-                    // foreach over a local queue of class handles (12.7.3):
-                    // the index runs over the elements present at the
-                    // start.
-                    auto name = item->loop_variable;
-                    if (name.empty() && loop_condition->operands.size() > 1U) {
-                        const auto* index_expression = expression(
-                            loop_condition->operands[1U]);
-                        if (index_expression != nullptr)
-                            name = index_expression->text;
+                // A kept foreach statement (12.7.3): each position as the
+                // foreach plan of the method's specialization decides.
+                using Form = semantic::SystemVerilogForeachForm;
+                using Query = support::ForeachQuery;
+                const auto* frame = active_frame(current_frame_);
+                const semantic::sv::SpecializedForeachPlan* plan { };
+                if (frame != nullptr && frame->method != nullptr) {
+                    const auto& plans = frame->method->foreach_plans;
+                    const auto found = std::ranges::lower_bound(plans,
+                        statement_id.value(), { },
+                        [](const semantic::sv::SpecializedForeachPlan& row) {
+                            return row.statement.value();
+                        });
+                    if (found != plans.end()
+                        && found->statement == statement_id) {
+                        plan = &*found;
                     }
-                    if (name.empty()) {
+                }
+                const auto positions
+                    = semantic::systemverilog_foreach_positions(*loop_condition);
+                if (plan == nullptr || plan->positions.size() != positions
+                    || item->declarations.size() != positions) {
+                    throw std::invalid_argument {
+                        "class HIR foreach statement has no foreach plan"
+                    };
+                }
+                std::vector<std::string> names;
+                for (const auto variable : item->declarations) {
+                    const auto* declared = declaration(variable);
+                    if (declared == nullptr) {
                         throw std::invalid_argument {
-                            "class HIR foreach index variable is absent"
+                            "class HIR foreach loop variable is absent"
                         };
                     }
-                    const ScopedMapEntry guard { environment, name };
-                    const auto count = local->size();
-                    for (std::size_t position = 0U; position < count;
-                        ++position) {
-                        environment.insert_or_assign(name,
-                            runtime::PackedLogic4::from_aval_bval(
-                                32U, static_cast<std::uint32_t>(position), 0U));
+                    names.push_back(declared->name);
+                }
+                std::vector<std::unique_ptr<ScopedMapEntry<PackedEnvironment>>>
+                    guards;
+                for (std::size_t position { }; position < positions; ++position) {
+                    if (plan->positions[position] != Form::skipped) {
+                        guards.push_back(std::make_unique<
+                            ScopedMapEntry<PackedEnvironment>>(
+                            environment, names[position]));
+                    }
+                }
+                const auto query = [&](const std::size_t position,
+                                       const Query kind) {
+                    return semantic::systemverilog_foreach_query(
+                        *loop_condition, position, kind);
+                };
+                // A query's value as an integer (an int, 20.7); none when
+                // it is not executable here or not known.
+                const auto integer = [&](const semantic::ExpressionId id)
+                    -> std::optional<std::int64_t> {
+                    const auto value = evaluate_packed(id, handle, environment);
+                    if (!value || value->width() == 0U || value->width() > 64U
+                        || value->low_word().bval != 0U) {
+                        return std::nullopt;
+                    }
+                    auto bits = value->low_word().aval;
+                    const auto width = value->width();
+                    if (width < 64U && ((bits >> (width - 1U)) & 1U) != 0U) {
+                        bits |= ~((std::uint64_t { 1 } << width) - 1U);
+                    }
+                    return static_cast<std::int64_t>(bits);
+                };
+                const auto truth = [&](const semantic::ExpressionId id) {
+                    const auto value = evaluate_packed(id, handle, environment);
+                    if (!value || value->low_word().bval != 0U) {
+                        throw std::invalid_argument {
+                            "class HIR foreach traversal is not executable"
+                        };
+                    }
+                    return value->low_word().aval != 0U;
+                };
+                struct Bounds {
+                    std::int64_t size { };
+                    std::int64_t left { };
+                    std::int64_t right { };
+                    std::int64_t increment { };
+                };
+                // The bounds of a position's dimension: its queries (20.7);
+                // for the first, the collection's value when the queries are
+                // not executable here (a local queue of handles, an array
+                // actual): the same bounds of the same dimension.
+                const auto bounds = [&](const std::size_t position)
+                    -> std::optional<Bounds> {
+                    const bool numbered
+                        = plan->positions[position] == Form::numbered;
+                    const auto size = integer(query(position,
+                        numbered ? Query::numbered_size : Query::size));
+                    const auto left = integer(query(position,
+                        numbered ? Query::numbered_left : Query::left));
+                    const auto right = integer(query(position,
+                        numbered ? Query::numbered_right : Query::right));
+                    const auto increment = integer(query(position,
+                        numbered ? Query::numbered_increment : Query::increment));
+                    if (size && left && right && increment) {
+                        return Bounds { *size, *left, *right, *increment };
+                    }
+                    if (position != 0U) {
+                        return std::nullopt;
+                    }
+                    if (const auto* local = local_handle_queue(
+                            loop_condition->operands.front(), environment)) {
+                        const auto count = static_cast<std::int64_t>(local->size());
+                        return Bounds { count, 0, count - 1, -1 };
+                    }
+                    auto collection = evaluate_bound_call_value(
+                        loop_condition->operands.front(), handle, environment);
+                    if (!collection
+                        || collection->kind != CallValue::Kind::array) {
+                        return std::nullopt;
+                    }
+                    const auto low = std::min(collection->left, collection->right);
+                    const auto high = std::max(collection->left, collection->right);
+                    return Bounds { static_cast<std::int64_t>(high - low + 1),
+                        static_cast<std::int64_t>(collection->left),
+                        static_cast<std::int64_t>(collection->right),
+                        collection->left <= collection->right ? -1 : 1 };
+                };
+                const auto set_index = [&](const std::size_t position,
+                                           const std::int64_t index) {
+                    environment.insert_or_assign(names[position],
+                        runtime::PackedLogic4::from_aval_bval(32U,
+                            static_cast<std::uint32_t>(index), 0U));
+                };
+                // normal: the position's passes ended; broke: a break ended
+                // the statement (12.8); returned: the body returned.
+                enum class Pass : std::uint8_t { normal, broke, returned };
+                ExecutionResult returned;
+                const auto level = [&](const auto& self,
+                                       const std::size_t position) -> Pass {
+                    if (position == positions) {
                         auto result = execute(item->statements, handle,
                             environment, string_environment, constructor,
                             return_context_width);
-                        if (result.returned)
-                            return result;
-                        if (result.broke)
-                            break;
+                        if (result.returned) {
+                            returned = std::move(result);
+                            return Pass::returned;
+                        }
+                        return result.broke ? Pass::broke : Pass::normal;
                     }
-                    continue;
-                }
-                auto collection = evaluate_bound_call_value(
-                    loop_condition->operands.front(), handle, environment);
-                if (!collection
-                    || collection->kind != CallValue::Kind::array) {
-                    throw std::invalid_argument {
-                        "class HIR foreach collection is not an array actual"
-                    };
-                }
-                auto index_name = item->loop_variable;
-                if (index_name.empty() && loop_condition->operands.size() > 1U) {
-                    const auto* index_expression = expression(
-                        loop_condition->operands[1U]);
-                    if (index_expression != nullptr)
-                        index_name = index_expression->text;
-                }
-                if (index_name.empty()) {
-                    throw std::invalid_argument {
-                        "class HIR foreach index variable is absent"
-                    };
-                }
-                const ScopedMapEntry index_guard { environment, index_name };
-                auto index = collection->left;
-                for (;;) {
-                    environment.insert_or_assign(index_name,
-                        runtime::PackedLogic4::from_aval_bval(
-                            32U, static_cast<std::uint32_t>(index), 0U));
-                    auto result = execute(item->statements, handle,
-                        environment, string_environment, constructor,
-                        return_context_width);
-                    if (result.returned)
-                        return result;
-                    if (result.broke)
-                        break;
-                    if (index == collection->right)
-                        break;
-                    index += collection->left <= collection->right ? 1 : -1;
+                    const auto form = plan->positions[position];
+                    if (form == Form::skipped) {
+                        return self(self, position + 1U);
+                    }
+                    if (form == Form::associative) {
+                        for (bool more = truth(query(position, Query::first));
+                             more; more = truth(query(position, Query::next))) {
+                            if (const auto pass = self(self, position + 1U);
+                                pass != Pass::normal) {
+                                return pass;
+                            }
+                        }
+                        return Pass::normal;
+                    }
+                    if (form == Form::string) {
+                        const auto length = integer(query(position, Query::length));
+                        if (!length) {
+                            throw std::invalid_argument {
+                                "class HIR foreach string is not executable"
+                            };
+                        }
+                        for (std::int64_t index { }; index < *length; ++index) {
+                            set_index(position, index);
+                            if (const auto pass = self(self, position + 1U);
+                                pass != Pass::normal) {
+                                return pass;
+                            }
+                        }
+                        return Pass::normal;
+                    }
+                    auto current = bounds(position);
+                    if (!current) {
+                        throw std::invalid_argument {
+                            "class HIR foreach bounds are not executable"
+                        };
+                    }
+                    if (current->size <= 0) {
+                        return Pass::normal;
+                    }
+                    for (auto index = current->left;;) {
+                        if (!(current->increment == 1 ? index >= current->right
+                                                      : index <= current->right)) {
+                            return Pass::normal;
+                        }
+                        set_index(position, index);
+                        if (const auto pass = self(self, position + 1U);
+                            pass != Pass::normal) {
+                            return pass;
+                        }
+                        index -= current->increment;
+                        // The bounds are read on each pass, as the body may
+                        // change the collection.
+                        current = bounds(position);
+                        if (!current) {
+                            throw std::invalid_argument {
+                                "class HIR foreach bounds are not executable"
+                            };
+                        }
+                    }
+                };
+                if (level(level, 0U) == Pass::returned) {
+                    return returned;
                 }
                 continue;
             }

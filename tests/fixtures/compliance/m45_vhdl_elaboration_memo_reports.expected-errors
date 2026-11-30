@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: Apache-2.0
+# The elaboration-time reports of the four instances' initializers (IEEE
+# 1076-2008 14.4.2.5, 10.3, 10.4): one note per instance and one warning per
+# W = 4 instance. Vivado xsim 2025.2.1 prints none of them (see the
+# fixture's header).
+elaboration memo: init_rom evaluated
+elaboration memo: init_rom evaluated
+elaboration memo: init_rom evaluated
+elaboration memo: init_rom evaluated
+elaboration memo: init_rom W is four
+elaboration memo: init_rom W is four

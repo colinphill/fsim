@@ -2,6 +2,7 @@
 #include "application_simulation_internal.hpp"
 #include "fsim/support/uvm_api_methods.hpp"
 
+#include <algorithm>
 #include <charconv>
 #include <set>
 
@@ -135,6 +136,16 @@ namespace fsim::app {
                 handle, method_name, actuals, string_actuals)) {
             return std::move(*result);
         }
+    }
+    // The number of implementations the port reaches, as the resolution at
+    // the start of end_of_elaboration found them; none before it (IEEE
+    // 1800.2-2020 5.5.2.12).
+    if (method_name == UvmRole::port_size && uvm_tlm_owners.contains(handle)) {
+        const auto found = uvm_tlm_implementations.find(handle);
+        return runtime::PackedLogic4::from_aval_bval(32U,
+            found == uvm_tlm_implementations.end() ? 0U
+                                                   : found->second.size(),
+            0U);
     }
     // `port.connect(provider)` records an analysis connection that the
     // port's write follows (IEEE 1800.2-2020 5.4.2.1, 12.2.10.1).
@@ -301,7 +312,13 @@ namespace fsim::app {
             return runtime::PackedLogic4::from_aval_bval(
                 64, uvm_objects.clone(handle), 0);
         }
-        if (method_name == UvmRole::object_copy && actuals.size() == 1U) {
+        // copy(rhs, copier = null): the default copier's field operations
+        // (IEEE 1800.2-2020 5.3.8.1); the generated code runs do_copy.
+        if (method_name == UvmRole::object_copy
+            && (actuals.size() == 1U
+                || (actuals.size() == 2U
+                    && actuals[1].low_word().aval == 0U
+                    && actuals[1].low_word().bval == 0U))) {
             uvm_objects.copy(handle, actuals.front().low_word().aval);
             return runtime::PackedLogic4::from_aval_bval(1, 0, 0);
         }
@@ -360,6 +377,143 @@ namespace fsim::app {
         "compiled HIR class method '" + std::string { canonical_identity }
         + "' is not executable"
     };
+}
+
+// The resolution of the TLM connections at the start of end_of_elaboration
+// (uvm_root::phase_started, IEEE 1800.2-2020 5.5.2.12): an object whose port
+// type is UVM_IMPLEMENTATION (F.2.3) is its own implementation; any other
+// port or export reaches the implementations of the providers it connects
+// to (5.5.2.14). Each object is resolved once, its providers first, in the
+// order of their full names (the library keys them so); one whose count of
+// implementations is below its minimum, or above a bounded maximum, reports a
+// UVM_ERROR "Connection Error" from its port component (5.5.2.15). The
+// objects are resolved in the order uvm_component::do_resolve_bindings visits
+// their components: the children of a component in name order, each child's
+// subtree first, a port's component among its parent's children; a port
+// whose parent is no component is a child of the root.
+void Simulation::Impl::resolve_uvm_tlm_bindings()
+{
+    using Handle = runtime::SystemVerilogClassHandle;
+    const auto implementation = run_lookup().uvm_port_implementation;
+    std::map<Handle, std::vector<Handle>> resolved;
+    std::set<Handle> active;
+    const auto port_name = [&](const Handle port) {
+        return uvm_objects.contains(port) ? uvm_objects.full_name(port)
+                                          : std::string { };
+    };
+    const auto connection_error = [&](const Handle port, std::string message) {
+        runtime::SystemVerilogUvmReportRequest request;
+        request.report_object = uvm_objects.contains(port)
+            ? port : uvm_root_report_handle();
+        request.severity = runtime::SystemVerilogUvmReportSeverity::Error;
+        request.id = "Connection Error";
+        request.message = std::move(message);
+        request.verbosity = 0;
+        request.timestamp = interpreter->scheduler().now();
+        (void)uvm_reports.report(request);
+    };
+    const auto resolve = [&](const auto& self, const Handle port)
+        -> const std::vector<Handle>& {
+        if (const auto done = resolved.find(port); done != resolved.end()) {
+            return done->second;
+        }
+        std::vector<Handle> list;
+        const auto shape = uvm_tlm_port_shapes.find(port);
+        if (implementation && shape != uvm_tlm_port_shapes.end()
+            && std::get<0>(shape->second)
+                == static_cast<std::int64_t>(*implementation)) {
+            list.push_back(port);
+        } else if (!active.insert(port).second) {
+            // A connection cycle reaches nothing more through itself.
+            static const std::vector<Handle> none;
+            return none;
+        } else {
+            if (const auto connected = uvm_analysis_connections.find(port);
+                connected != uvm_analysis_connections.end()) {
+                std::vector<std::pair<std::string, Handle>> providers;
+                providers.reserve(connected->second.size());
+                for (const auto provider : connected->second) {
+                    providers.emplace_back(port_name(provider), provider);
+                }
+                std::ranges::stable_sort(providers, {},
+                    &std::pair<std::string, Handle>::first);
+                for (const auto& provider : providers) {
+                    const auto& provided = self(self, provider.second);
+                    list.insert(list.end(), provided.begin(), provided.end());
+                }
+            }
+            active.erase(port);
+            std::ranges::sort(list);
+            const auto duplicates = std::ranges::unique(list);
+            list.erase(duplicates.begin(), duplicates.end());
+        }
+        const auto& stored
+            = resolved.insert_or_assign(port, std::move(list)).first->second;
+        if (shape != uvm_tlm_port_shapes.end()) {
+            const auto size = static_cast<std::int64_t>(stored.size());
+            const auto minimum = std::get<1>(shape->second);
+            const auto maximum = std::get<2>(shape->second);
+            if (size < minimum) {
+                connection_error(port, "connection count of "
+                        + std::to_string(size)
+                        + " does not meet required minimum of "
+                        + std::to_string(minimum));
+            }
+            // UVM_UNBOUNDED_CONNECTIONS is -1 (5.5.2.1).
+            if (maximum != -1 && size > maximum) {
+                connection_error(port, "connection count of "
+                        + std::to_string(size) + " exceeds maximum of "
+                        + std::to_string(maximum));
+            }
+        }
+        return stored;
+    };
+    std::map<Handle, std::vector<Handle>> ports_of;
+    std::vector<Handle> top;
+    for (const auto& [port, owner] : uvm_tlm_owners) {
+        if (uvm_components.contains(owner)) {
+            ports_of[owner].push_back(port);
+        } else {
+            top.push_back(port);
+        }
+    }
+    const auto visit = [&](const auto& self, const std::vector<Handle>& nodes)
+        -> void {
+        std::vector<std::pair<std::string, Handle>> named;
+        named.reserve(nodes.size());
+        for (const auto node : nodes) {
+            named.emplace_back(uvm_components.contains(node)
+                    ? uvm_components.snapshot(node).name
+                    : uvm_objects.contains(node)
+                    ? std::string { uvm_objects.name(node) }
+                    : std::string { },
+                node);
+        }
+        std::ranges::stable_sort(named, {},
+            &std::pair<std::string, Handle>::first);
+        for (const auto& [name, node] : named) {
+            if (uvm_tlm_owners.contains(node)) {
+                static_cast<void>(resolve(resolve, node));
+                continue;
+            }
+            auto children = uvm_sorted_children(node);
+            if (const auto ports = ports_of.find(node);
+                ports != ports_of.end()) {
+                children.insert(
+                    children.end(), ports->second.begin(), ports->second.end());
+            }
+            self(self, children);
+        }
+    };
+    const auto tops = uvm_root_top_components();
+    top.insert(top.end(), tops.begin(), tops.end());
+    visit(visit, top);
+    // An object no component of the run holds, in handle order.
+    for (const auto& [port, owner] : uvm_tlm_owners) {
+        static_cast<void>(owner);
+        static_cast<void>(resolve(resolve, port));
+    }
+    uvm_tlm_implementations = std::move(resolved);
 }
 
 // The sequencer a driver's pull port reaches through its connections: the
@@ -676,17 +830,20 @@ Simulation::Impl::invoke_source_static_function(
             items != uvm_sequencer_items.end() && !items->second.empty()
                 ? 1U : 0U, 0U);
     }
-    // The index-th object implementing an analysis imp that a write on the
-    // port reaches through its connections; none past the last.
+    // The index-th imp a write on the port reaches through its connections
+    // (IEEE 1800.2-2020 12.2.10.1, 5.4.2.1): each TLM object at the end of
+    // a connection path, the port itself excluded; none past the last. The
+    // lowered write runs the imp's write for each, by the imp's class.
     if (canonical_identity == "@uvm-analysis-target") {
         if (actuals.size() != 2U) {
             throw std::invalid_argument {
                 "UVM analysis target requires a port and an index"
             };
         }
-        std::vector<runtime::SystemVerilogClassHandle> targets;
-        std::vector<runtime::SystemVerilogClassHandle> pending {
+        const runtime::SystemVerilogClassHandle port {
             actuals[0].low_word().aval };
+        std::vector<runtime::SystemVerilogClassHandle> targets;
+        std::vector<runtime::SystemVerilogClassHandle> pending { port };
         std::set<runtime::SystemVerilogClassHandle> visited;
         while (!pending.empty()) {
             const auto current = pending.back();
@@ -700,15 +857,8 @@ Simulation::Impl::invoke_source_static_function(
                     connected->second.rend());
                 continue;
             }
-            const auto owner = uvm_tlm_owners.find(current);
-            if (owner != uvm_tlm_owners.end()
-                && (uvm_tlm_implementations.contains(current)
-                    || is_systemverilog_uvm_type(
-                        run_lookup().uvm,
-                        class_specialization(
-                            class_heap.object(current).specialization_identity),
-                        support::UvmRole::analysis_imp))) {
-                targets.push_back(owner->second);
+            if (current != port && uvm_tlm_owners.contains(current)) {
+                targets.push_back(current);
             }
         }
         const auto index = actuals[1].low_word().aval;

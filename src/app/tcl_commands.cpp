@@ -1400,10 +1400,14 @@ namespace fsim::app::tcl_detail {
             span.begin.line = source.line;
             span.begin.column = source.column;
             span.end = span.begin;
+            // A failed language check is the run's FSIM-RUN-CHECK error
+            // (F-K-V174), not an assertion statement.
+            const bool check
+                = error.check() != runtime::simir::RunTimeCheck::none;
             context.diagnostics.report(diagnostic::Diagnostic {
                 assertion_diagnostic_severity(error.severity()),
-                "FSIM-TCL-ASSERT-0001",
-                error.what(),
+                check ? "FSIM-RUN-CHECK" : "FSIM-TCL-ASSERT-0001",
+                check ? error.message() : std::string { error.what() },
                 std::move(span),
                 { } });
             std::string process = std::to_string(error.process());

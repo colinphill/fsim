@@ -2914,6 +2914,50 @@ void add_vhdl_selected_package_reference(const VhdlUnitIndex& units,
     }
 }
 
+// A name or call normalization folded into a literal keeps the declaration
+// it denoted (vhdl::Expression::folded_from): the unit still depends on the
+// package declaring it (IEEE 1076-2019 13.5), by its stored identity (the
+// folded node has no name left to read).
+void add_vhdl_folded_package_reference(const CompiledDesign& design,
+    std::vector<CompiledReference>& references, const UnitId owner,
+    const vhdl::Expression& expression)
+{
+    if (!expression.folded_from) {
+        return;
+    }
+    const auto& model = design.semantics;
+    const auto declaration = *expression.folded_from;
+    if (!declaration.valid()
+        || declaration.value() >= model.declarations().size()) {
+        return;
+    }
+    const auto scope = model.declarations()[declaration.value()].scope;
+    if (!scope.valid() || scope.value() >= model.scopes().size()) {
+        return;
+    }
+    const auto unit_id = model.scopes()[scope.value()].unit;
+    if (!unit_id.valid() || unit_id == owner) {
+        return;
+    }
+    const auto view = design.find_unit(unit_id);
+    if (!view || view->vhdl == nullptr) {
+        return;
+    }
+    const auto& unit = *view->vhdl;
+    if (unit.kind != vhdl::UnitKind::package || !unit.primary_name.empty()) {
+        return;
+    }
+    references.push_back(CompiledReference {
+        CompiledReferenceKind::package,
+        owner,
+        std::string { normalized_library(unit.library) },
+        vhdl_reference_name(unit.name, unit.extended_name),
+        {},
+        expression.source,
+        std::nullopt,
+    });
+}
+
 // A type mark that is an expanded name `lib.pkg.t` (IEEE 1076-2008 8.3)
 // depends on package `pkg` even without a use clause naming it. Only a mark
 // the source writes (SubtypeIndication::written_type_mark) names a package:
@@ -4708,6 +4752,8 @@ void refresh_compiled_design_metadata(CompiledDesign& design)
         }
         add_vhdl_selected_package_reference(vhdl_units, references,
             owner->id, owner->library, expression);
+        add_vhdl_folded_package_reference(
+            design, references, owner->id, expression);
     }
     // A procedure call by expanded name (`work.pkg.proc(x)`, IEEE 1076-2008
     // 8.3) depends on its package like a selected function call.

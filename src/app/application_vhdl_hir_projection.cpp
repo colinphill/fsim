@@ -4,12 +4,14 @@
 #include "fsim/frontend/design_core.hpp"
 #include "fsim/frontend/source.hpp"
 #include "fsim/frontend/systemverilog_scalars.hpp"
+#include "fsim/semantic/lookup_verify.hpp"
 #include "fsim/semantic/model.hpp"
 #include "fsim/semantic/vhdl_hir.hpp"
 #include "fsim/support/vhdl_identifier.hpp"
 
 #include <algorithm>
 #include <charconv>
+#include <cstdio>
 #include <string>
 #include <string_view>
 #include <cstddef>
@@ -75,14 +77,17 @@ template <typename Table, typename Accepts>
 std::optional<std::int64_t> VhdlHirBuilder::static_integer(
     const frontend::Expression& expression)
 {
+    // A sign applied to a literal bound, by the operator the parser stored
+    // (frontend::Expression::vhdl_operator, gate BD2 E7).
     if (expression.kind == frontend::ExpressionKind::Unary
         && expression.operands.size() == 1U
-        && (expression.text == "+" || expression.text == "-")) {
+        && support::is_sign(expression.vhdl_operator)) {
         const auto operand = static_integer(expression.operands.front());
         if (!operand) {
             return std::nullopt;
         }
-        return expression.text == "-" ? -*operand : *operand;
+        return expression.vhdl_operator == support::VhdlOperator::minus
+            ? -*operand : *operand;
     }
     if (expression.kind != frontend::ExpressionKind::IntegerLiteral) {
         return std::nullopt;
@@ -1644,14 +1649,77 @@ predefined_subtype_attribute(
     return result;
 }
 
+// Verify mode (FSIM_VERIFY_LOOKUP_INDEXES=1, gate BD2 m44, F-K-V152): the
+// parser sets each declaration's written identifier at its construction
+// site; recompute it from the identifier tokens of the declaration's own span
+// and abort on disagreement. Among the tokens of the span that decode to the
+// declaration's name, an empty spelling needs a basic identifier, a nonempty
+// one a token written exactly so. A span without such a token (an implicit declaration) is not
+// checked.
+void VhdlHirBuilder::verify_written_spelling(
+    const std::string_view declaration_name,
+    const frontend::SourceSpan& frontend_span,
+    const std::string_view written_spelling) const
+{
+    if (declaration_name.empty() || frontend_span.empty()
+        || verify_identifiers_.empty()
+        || !(frontend_span.source_name == verify_unit_span_.source_name)
+        || frontend_span.begin.offset < verify_unit_span_.begin.offset
+        || frontend_span.end.offset > verify_unit_span_.end.offset) {
+        return;
+    }
+    bool candidate = false;
+    bool agrees = false;
+    auto first = std::ranges::lower_bound(verify_identifiers_,
+        frontend_span.begin.offset, { },
+        [](const auto& entry) { return entry.first; });
+    // The span of a labelled statement (a generate or block label, 11.8)
+    // starts after its label: the identifier just before the span is a
+    // candidate too.
+    if (first != verify_identifiers_.begin()) {
+        --first;
+    }
+    for (auto token = first; token != verify_identifiers_.end()
+         && token->first < frontend_span.end.offset;
+         ++token) {
+        if (support::decode_vhdl_identifier(token->second)
+            != declaration_name) {
+            continue;
+        }
+        candidate = true;
+        const bool basic = !support::is_extended_vhdl_identifier(token->second);
+        // (An empty spelling for a basic identifier written in another case
+        // changes no symbol: basic identifiers fold, 15.4.2.)
+        if (written_spelling.empty() ? basic
+                                     : token->second == written_spelling) {
+            agrees = true;
+            break;
+        }
+    }
+    if (candidate && !agrees) {
+        std::fprintf(stderr,
+            "FSIM_VERIFY_LOOKUP_INDEXES: declaration '%.*s' at offset %zu has "
+            "written identifier '%.*s', which no token of its span spells\n",
+            static_cast<int>(declaration_name.size()), declaration_name.data(),
+            static_cast<std::size_t>(frontend_span.begin.offset),
+            static_cast<int>(written_spelling.size()), written_spelling.data());
+        semantic::lookup_mismatch("VhdlHirBuilder::add_declaration_record");
+    }
+}
+
 [[nodiscard]] semantic::DeclarationId VhdlHirBuilder::add_declaration_record(
     const semantic::ScopeId scope,
     const vh::DeclarationForm form,
     const semantic::DeclarationKind common_kind,
     const std::string_view declaration_name,
     const frontend::SourceSpan& frontend_span,
-    const semantic::OriginId parent)
+    const semantic::OriginId parent,
+    const std::string_view written_spelling)
 {
+    if (semantic::lookup_verify_enabled()) {
+        verify_written_spelling(declaration_name, frontend_span,
+            written_spelling);
+    }
     const auto span = source(frontend_span);
     const auto declaration_origin = origin(span, parent, declaration_name);
     const auto id = model_.add_declaration(
@@ -1665,11 +1733,9 @@ predefined_subtype_attribute(
     declaration_record.scope = scope;
     declaration_record.form = form;
     declaration_record.name = declaration_name;
-    if (const auto spelled
-        = unit_spellings_.find(std::string { declaration_name });
-        spelled != unit_spellings_.end()) {
-        declaration_record.spelling = spelled->second;
-    }
+    // The parser's written identifier of this declaration's own name token
+    // (15.4): \s\ and s are different identifiers with one decoded name.
+    declaration_record.spelling = written_spelling;
     declaration_record.source = span;
     declaration_record.origin = declaration_origin;
     hir_.mutable_declarations().push_back(std::move(declaration_record));

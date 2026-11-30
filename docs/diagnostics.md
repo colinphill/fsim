@@ -93,7 +93,7 @@ checkpoint failures through typed `VhdlVhpi*Error` enums and the bounded
 | Code | Severity | Meaning |
 |---|---|---|
 | `FSIM-WS-001` | error | Workspace storage, object ownership, snapshot selection, or top-level name lookup failed. |
-| `FSIM-WS-002` | error | A compiled object depends on a library definition that changed or was deleted; recompile the consumer. |
+| `FSIM-WS-002` | error | A compiled object depends on a library definition that changed or was deleted; recompile the consumer. Also a requested top, or the architecture of a requested entity, that a compile removed from its library as obsolete (IEEE 1076-2019 13.5): the message names the unit and the dependency whose re-analysis made it obsolete. |
 | `FSIM-WS-003` | error, note | A library object was written by an older fsim (format or schema identity differs from this build's). Elaboration reports it as an error; compile leaves the object out of its environment and, only when the compile then fails, adds a note naming the source files to recompile. |
 | `FSIM-WS-004` | error | A compiled object whose units hold a VHDL direct entity instantiation was analyzed under other project bindings (`fsim::bind`) than the elaboration's: the bindings changed since compile, so the box defaults analysis decided for a retargeted instance (IEEE 1076-2019 6.5.6.2) may not be those of its target. Recompile the named sources with the current bindings. |
 | `FSIM-WORKSPACE-004` | error | Catalog object selection does not match validated compiled definitions or selects duplicates. |
@@ -141,7 +141,6 @@ checkpoint failures through typed `VhdlVhpi*Error` enums and the bounded
 | `FSIM-COV-003` | error | A code-coverage point has an invalid source identity, language, construct kind, exact source span, or zero generated identity. |
 | `FSIM-COV-004` | error | Verilog/SystemVerilog statement-point discovery received an unsupported language, invalid or ambiguous authenticated source map, invalid statement span, duplicate point, or excessive source, statement, or nesting count. |
 | `FSIM-COV-005` | error | VHDL statement-point discovery received a non-VHDL language family, unknown VHDL revision, invalid or ambiguous authenticated source map, invalid statement span, duplicate point, or excessive source, statement, or nesting count. |
-| `FSIM-COV-006` | error | Branch-arm discovery received an invalid language, malformed explicit arm, invalid or ambiguous authenticated source map, invalid arm span, duplicate arm identity, or excessive source, statement, arm, or nesting count. |
 | `FSIM-COV-007` | error | Line-state derivation received mismatched or duplicate statement ownership, an invalid physical source line or point state, or excessive source, statement-point, line-number, or derived-line count. |
 | `FSIM-COV-008` | error | Coverage-inventory attachment received incomplete, duplicate, unknown, or mismatched elaborated-instance ownership; invalid source, span, line, point, metric, or counter ownership; noncanonical stored order; or excessive source, instance, or point counts. |
 | `FSIM-COV-009` | error | A SimIR code-coverage hit has an invalid point identity or executable metric, does not match its exact dense instance counter owner, duplicates instrumentation, uses noncanonical ownership, or exceeds the bounded point or operation count. |
@@ -230,9 +229,9 @@ are no longer emitted.
 | `FSIM-ELAB-VHFIX-002` | error | A fixed-point result range is not locally static, descending, and from 1 through 64 bits. |
 | `FSIM-ELAB-VHFIX-003` | error | A fixed-point conversion, scale expansion, or rounded resize is outside the bounded static/default profile. |
 | `FSIM-ELAB-VHFIX-004` | error | Fixed-point conversion or resize bounds differ from the contextual fixed-point range. |
-| `FSIM-ELAB-VHFLT-001` | error | A bounded floating conversion has an unsupported argument or value profile. |
-| `FSIM-ELAB-VHFLT-002` | error | A floating result does not have the reviewed binary32 `float(8 downto -23)` context. |
-| `FSIM-ELAB-VHFLT-003` | error | Floating arithmetic or vector conversion is not locally static in the bounded binary32 profile. |
+| `FSIM-ELAB-VHFLT-001` | error | A floating operation's size, style or guard arguments are not locally static values of their types, or a FLOAT format without an exact REAL value reaches an operation implemented through REAL. |
+| `FSIM-ELAB-VHFLT-002` | error | A floating result of a float_generic_pkg subprogram does not have a FLOAT subtype context. |
+| `FSIM-ELAB-VHFLT-003` | error | A floating operation has operands of a form or FLOAT format (3 to 24 exponent bits, 3 to 4096 fraction bits) the native lowering does not implement. |
 | `FSIM-FE-IO-001` | error | An HDL source file could not be opened. |
 | `FSIM-FE-IO-002` | error | Reading an HDL source file failed after it was opened. |
 | `FSIM-FE-IO-003` | error | HDL language inference failed for the source-file extension. |
@@ -825,21 +824,19 @@ backannotation. See [SDF support](sdf.md) for the format and API contract.
 | `FSIM-VHDL-PSL-002` | error | A PSL default-clock, Boolean, sequence, property, or endpoint declaration has a missing name, separator, body, or terminator. |
 | `FSIM-VHDL-PSL-003` | error | A VHDL declarative region repeats a PSL declaration name. |
 | `FSIM-VHDL-PSL-004` | error | A VHDL declarative region contains more than one PSL default-clock declaration. |
-| `FSIM-VHDL-PSL-005` | error | A PSL formal-parameter list contains an empty, unnamed, duplicate, unbalanced, or unterminated formal. |
-| `FSIM-VHDL-PSL-006` | error | A PSL assert, assume, restrict, or cover directive has no property or terminating semicolon. |
+| `FSIM-VHDL-PSL-005` | error | A PSL formal-parameter list contains an empty, duplicate, unbalanced, or unterminated formal, or a formal that is not a parameter kind (`const`, `mutable`, `hdltype`, `boolean`, `bit`, `bitvector`, `numeric`, `string`, `sequence` or `property`) followed by its identifiers; formals are separated by `;` (IEEE 1850-2010 6.5). |
+| `FSIM-VHDL-PSL-006` | error | A PSL assert, assume, restrict, or cover directive has no property or terminating semicolon, has a report clause without a String or on an assume or restrict directive, or has a severity clause (IEEE 1850-2010 7.1). |
 | `FSIM-VHDL-PSL-007` | error | A VHDL statement region repeats a PSL directive label. |
 | `FSIM-VHDL-PSL-008` | error | A PSL verification unit contains an item outside the retained declaration and directive grammar. |
 | `FSIM-VHDL-PSL-009` | error | A comment-embedded PSL item appears at top level or in a declarative region where that item kind is not legal. |
 | `FSIM-VHDL-PSL-010` | error | A temporal PSL declaration or directive has no inferable default, referenced, or explicit clock. |
-| `FSIM-VHDL-PSL-011` | error | A PSL clock expression does not sample a visible scalar Boolean, bit, or logic signal. |
-| `FSIM-VHDL-PSL-012` | error | A PSL sampled name denotes a nonscalar object outside the Boolean, bit, or logic sampling domain. |
 | `FSIM-VHDL-PSL-013` | error | A PSL declaration contains a temporal operator or declaration/formal reference that is incompatible with its Boolean, sequence, property, endpoint, or static-bound context. |
-| `FSIM-VHDL-PSL-014` | error | A PSL next/repetition/recurrence bound is unbalanced, nonstatic, negative, reversed, or otherwise outside the bounded range grammar. |
+| `FSIM-VHDL-PSL-014` | error | A PSL next/repetition/recurrence bound is unbalanced, nonstatic, negative, reversed, or otherwise outside the bounded range grammar: a VHDL-flavor range is written with `to`, never `:` (IEEE 1850-2010 4.3.2.7), and `eventually!` takes no range (6.2.1.3.3). |
 | `FSIM-VHDL-PSL-015` | error | A PSL declaration references a declaration analyzed under an incompatible clock. |
 | `FSIM-VHDL-PSL-016` | error | A PSL endpoint declaration does not denote a sequence expression. |
-| `FSIM-VHDL-PSL-017` | error | A simple PSL declaration or sampled name cannot be resolved in its VHDL target scope. |
 | `FSIM-VHDL-PSL-018` | error | A PSL explicit clock override has no expression or no clock expression. |
 | `FSIM-VHDL-PSL-019` | error | PSL declarations form a cyclic reference graph. |
+| `FSIM-VHDL-PSL-020` | error | A PSL construct fsim does not support: the built-in functions ended(), nondet() and nondet_vector(), a union expression, the clock argument of prev(), stable(), rose() or fell(), a built-in function in a clock expression or an async_abort condition, a clock of a subproperty, a prev() operand that is not a scalar or one-dimensional array, or a verification unit not bound to an architecture of its design file (IEEE 1850-2010 5.2.3, 5.2.4, 6.1.1.1, 7.2). |
 
 ### VHDL semantics and bounded-subset rejections
 
@@ -873,6 +870,7 @@ backannotation. See [SDF support](sdf.md) for the format and API contract.
 | `FSIM-VHDL-TYPE-004` | error | A VHDL call names an uninstantiated subprogram outside its own body (IEEE 1076-2019 4.2.1). |
 | `FSIM-VHDL-TYPE-005` | error | A range constraint is applied to a VHDL type mark whose base type is an array type (IEEE 1076-2019 5.2.1, 6.3: a range is of a scalar type; an array subtype takes an index constraint, 5.3.2.2). |
 | `FSIM-VHDL-TYPE-006` | error | An index constraint follows a VHDL type mark that takes none: an array type or subtype already index constrained (`subtype b8 is b4(7 downto 0)`), an access type or subtype whose designated subtype is already index constrained (`access BIT_VECTOR(3 downto 0)`, or an access subtype that constrains it; the constraint applies to the designated subtype), or a scalar type (`T(0 to 3)`): an index constraint follows only a type mark of an unconstrained array type or of an access type designating one (IEEE 1076-2019 5.3.2.2, 5.4.1, 6.3; 1076-1993 3.2.1.1, 3.3). |
+| `FSIM-VHDL-TYPE-007` | error | The prefix of a VHDL attribute name is a type conversion (`BIT_VECTOR(u)'LENGTH`), which is neither a name nor a function call (IEEE 1076-2019 8.1, 16.2.1; F-K-V181). |
 | `FSIM-VHDL-ASSOC-001` | error | The actual associated with a formal parameter of class variable in a VHDL subprogram call is not a variable (IEEE 1076-2019 4.2.2.2, 6.5.7.1). |
 | `FSIM-VHDL-ASSOC-002` | error | The actual associated with a formal parameter of class signal in a VHDL subprogram call is not a name denoting a signal (IEEE 1076-2019 4.2.2.2, 6.5.7.1). |
 | `FSIM-VHDL-ASSOC-003` | error | The actual associated with a VHDL formal parameter that is not of a fully constrained array subtype is an array aggregate with an `others` choice (IEEE 1076-2019 9.3.3.3). |
@@ -1617,6 +1615,11 @@ backannotation. See [SDF support](sdf.md) for the format and API contract.
 | `FSIM-SV-SEM-478` | error | A name is declared again in the name space that already holds it (IEEE 1800-2023 3.13): the module name space of a module, interface, program, checker, package or generate block (its functions, tasks, named blocks, instances, parameters, classes, nets, variables and types), or the block name space of a begin-end or fork-join block, function or task (its named blocks, functions, parameters, variables and types); a named block's label is declared in the scope that holds the block (9.3.5). Two nets or variables are reported by the duplicate signal and duplicate local variable diagnostics instead. |
 | `FSIM-SV-SEM-479` | warning | With `option.detect_overlap` set, two bins of a coverpoint have overlapping value lists or transition lists (IEEE 1800-2023 Table 19-1); the warning names both bins. |
 | `FSIM-SV-SEM-480` | error | A variable declared in a static task, function or procedural block (an `initial`, `always`, `always_comb`, `always_ff`, `always_latch` or `final` procedure, or a block, fork or callable whose default lifetime is static) has an initializer but neither the `static` nor the `automatic` keyword (IEEE 1800-2023 6.21: an explicit `static` is required to show that the initialization runs once; SystemVerilog 2009 and later). Class methods, automatic tasks and functions and the blocks of a module, interface, program or package declared `automatic` have automatic locals by default and need no keyword. |
+| `FSIM-SV-SEM-481` | error | A type reference (`type(...)`, IEEE 1800-2023 6.23) is the data type of a variable declaration (a module, interface, program, package or block item declaration) not preceded by the `var` keyword: "when it is used in a variable declaration, it shall be preceded by the var keyword" (6.23). Write `var type(e) name;`. |
+| `FSIM-SV-SEM-482` | error | The expression of a type operator `type(expression)` contains a hierarchical reference (a dotted name whose first segment is not a structure, union or interface data object: an instance, a generate block) or a reference to an element of a dynamic object (a property of a class object reached through a handle, `this` or `super`; an element of a dynamic array, queue or associative array), which IEEE 1800-2023 6.23 excludes. |
+| `FSIM-SV-SEM-483` | error | `this` (or the operand of `type(this)`) is used in a class outside a non-static method, constraint, inline constraint or covergroup, such as in a static method or a property declaration (IEEE 1800-2023 8.11). |
+| `FSIM-SV-SEM-484` | error | A variable of a solve-before ordering is not a random variable (IEEE 1800-2023 18.5.10; a `randc` one is the randc constraint rule's error). |
+| `FSIM-SV-SEM-485` | error | A member selected from a function or method call's result (`f().m`) names no member of the result's structure or union type, which compile knows: the function is declared where the call names it lexically, its result type resolved where it is declared (IEEE 1800-2023 7.2, 13.4.1, 23.9, 26.3). A function found only by the upward hierarchical search (23.8), or a result whose type a specialization decides (8.25), is checked at elaboration (the elaboration member-selection error). |
 | `FSIM-SV-SEM-201` | error | An executable concurrent-property clock is not one direct design-unit object with an optional edge. |
 | `FSIM-SV-SEM-203` | error | A covergroup declaration is used outside SystemVerilog-2017. |
 | `FSIM-SV-SEM-204` | error | A covergroup closing name does not match its declaration name. |
@@ -1745,10 +1748,10 @@ scheduler.
 | `FSIM-SV-CLASS-INHERIT-016` | error | A base-constructor invocation is repeated, outside a constructor, nested, or not the constructor's first executable statement. |
 | `FSIM-SV-CLASS-SPEC-001` | error | A class parameter actual names no formal or exceeds the positional formal count. |
 | `FSIM-SV-CLASS-SPEC-002` | error | A class parameter formal receives more than one actual. |
-| `FSIM-SV-CLASS-SPEC-003` | error | A class type parameter receives a value rather than a data-type actual. |
+| `FSIM-SV-CLASS-SPEC-003` | error | A class parameter actual is of the wrong kind: a value for a type parameter, or a data type for a value parameter. |
 | `FSIM-SV-CLASS-SPEC-004` | error | A class value-parameter actual is not locally constant. |
 | `FSIM-SV-CLASS-SPEC-005` | error | Named and positional class parameter actuals are mixed. |
-| `FSIM-SV-CLASS-SPEC-006` | error | A class type parameter has neither an actual nor a default. |
+| `FSIM-SV-CLASS-SPEC-006` | error | A class parameter of a specialization has neither an actual nor a default. |
 | `FSIM-SV-CLASS-SPEC-007` | error | A class value-parameter default is not locally constant. |
 | `FSIM-SV-CLASS-SPEC-008` | error | Class specialization recursively requires itself. |
 | `FSIM-SV-CLASS-SPEC-009` | error | A specialized class property has no finite materializable layout. |
@@ -2053,10 +2056,10 @@ scheduler.
 | `FSIM-ELAB-SVSYNC-002` | error | A typed mailbox has no finite positive packed element width, or a message of a typeless mailbox is neither a string nor a singular value of a known type. |
 | `FSIM-ELAB-SVSYNC-003` | error | A mailbox operation has an unsupported method or argument profile. |
 | `FSIM-ELAB-SVSYNC-004` | error | A semaphore operation has an unsupported method or key-count argument profile. |
-| `FSIM-ELAB-SVFOREACH-001` | error | An executable `foreach` loop does not have one named index over a supported string collection. |
+| `FSIM-ELAB-SVFOREACH-001` | error | A `foreach` position iterates an associative array or a string that no loop variable selects, because the position before it is omitted (IEEE 1800-2023 12.7.3). |
 | `FSIM-ELAB-SVFOREACH-002` | error | String `foreach` iteration is used outside the exact SystemVerilog-2023 profile. |
-| `FSIM-ELAB-SVFOREACH-003` | error | A `foreach` index is not a fresh name distinct from the collection. |
-| `FSIM-ELAB-SVFOREACH-004` | error | A `foreach` loop body attempts to assign its implicit read-only index. |
+| `FSIM-ELAB-SVFOREACH-003` | error | A `foreach` loop variable has the same identifier as its array (IEEE 1800-2023 12.7.3). |
+| `FSIM-ELAB-SVFOREACH-004` | error | A `foreach` loop body assigns one of its read-only loop variables (IEEE 1800-2023 12.7.3). |
 | `FSIM-ELAB-SVEVENT-001` | error | A packed event expression has no readable signal dependencies. |
 | `FSIM-ELAB-SVEVENT-003` | error | A packed event expression does not have an executable width from 1 through 64 bits. |
 | `FSIM-ELAB-SVEVENT-005` | error | A `wait_order` statement has no valid named-event operands. |
@@ -2239,7 +2242,6 @@ scheduler.
 | `FSIM-ELAB-VHACCESS-003` | error | A bounded VHDL access type designates a protected type. |
 | `FSIM-ELAB-VHACCESS-005` | error | A VHDL access operation lacks one resolved designated subtype. |
 | `FSIM-ELAB-VHACCESS-006` | error | A VHDL allocator's designated subtype lacks a concrete nonempty bounded packed representation. |
-| `FSIM-ELAB-VHACCESS-007` | error | A VHDL allocator designates a nine-state object outside the bounded access-object state subset. |
 | `FSIM-ELAB-VHACCESS-009` | error | A VHDL access context has an inconsistent bounded handle width. |
 | `FSIM-ELAB-VHACCESS-010` | error | A VHDL allocator lacks a resolved access-type context. |
 | `FSIM-ELAB-VHACCESS-012` | error | A qualified VHDL allocator does not supply exactly one initial value. |
@@ -2388,8 +2390,7 @@ scheduler.
 | `FSIM-ELAB-VHREFLECT-001` | error | A VHDL-2019 `reflect` attribute lacks a resolved type/object prefix or a compatible mirror result context. |
 | `FSIM-ELAB-VITAL-001` | error | A compiler-supplied VITAL constant is used without its exact concrete delay or map context. |
 | `FSIM-ELAB-VITAL-002` | error | A scalar VITAL primitive is used in a nonscalar result context. |
-| `FSIM-ELAB-VITAL-003` | error | A VITAL function call has a missing, excessive, duplicate, unknown, or misplaced actual. |
-| `FSIM-ELAB-VITAL-004` | error | A VITAL primitive data, select, or enable actual is not a compatible standard-logic scalar or vector. |
+| `FSIM-ELAB-VITAL-004` | error | A VITAL primitive data, select, or enable actual, or a VitalTruthTable procedure Result actual (not a whole standard-logic signal), is not a compatible standard-logic scalar or vector. |
 | `FSIM-ELAB-VITAL-005` | error | A caller-supplied VITAL result, result-Z, or output map has the wrong type or layout. |
 | `FSIM-ELAB-VITAL-006` | error | A VITAL delay function has an unsupported, unconstrained, or incompatible delay profile or cannot recover its TIME element type. |
 | `FSIM-ELAB-VITAL-007` | error | A VITAL mux or decoder has null, incompatible, non-power-of-two, or select-space-exceeding dimensions, or a VITAL primitive call has an actual whose length differs from its constrained array formal. |
@@ -2596,6 +2597,7 @@ scheduler.
 | `FSIM-ELAB-SVASSIGN-003` | error | A blocking or nonblocking procedural assignment targets a net; its target must be a variable (IEEE 1800-2017 10.4). |
 | `FSIM-ELAB-SVASSIGN-004` | error | A whole unpacked array is assigned a scalar or packed value instead of an unpacked array value (IEEE 1800-2017 7.6). |
 | `FSIM-ELAB-SVSELECT-001` | error | A bit-select or part-select is applied to a scalar (1-bit, rangeless) unpacked array element (IEEE 1800-2017 11.5.1). |
+| `FSIM-ELAB-SVSELECT-002` | error | A member selection whose receiver's type only the specialization decides (a value typed by a class type parameter, a function's or method's result) names no member of that type, or no member visible where it is written, in the specialization being elaborated (IEEE 1800-2023 7.2, 8.4, 8.18, 8.25); also a call of a method a class inherits through a base named by its type parameter (`extends T`) that the specialization's base does not declare, or does not make visible (8.13, 8.18, 8.25). The message gives why. |
 | `FSIM-ELAB-SVASSERT-001` | error | A concurrent assertion incorrectly carries an immediate-assertion deferred qualifier. |
 | `FSIM-ELAB-SVASSERT-002` | error | A deferred immediate assertion action cannot be lowered to its scheduler-region handoff. |
 | `FSIM-ELAB-SVASSERT-003` | error | An automatic or dynamic variable is the actual of a `ref` or `const ref` formal of a deferred assertion action (IEEE 1800-2023 16.4). |
@@ -2720,7 +2722,8 @@ scheduler.
 | `FSIM-TIME-0002` | error | The configured run duration is invalid or not representable at project resolution. |
 | `FSIM-TIME-0003` | error | An HDL delay is invalid or not representable at project resolution. |
 | `FSIM-TIME-0004` | error | A declared SystemVerilog time precision is not representable at project resolution. |
-| `FSIM-RUN-0001` | error | The SimIR interpreter failed during a CLI run. |
+| `FSIM-RUN-0001` | error | The SimIR interpreter failed during a CLI run (an internal error, not a failed VHDL language check). |
+| `FSIM-RUN-CHECK` | fatal | A VHDL run-time check failed ("it is an error": a value outside its scalar subtype, an index outside its index range, a length mismatch, a null access dereference, an integer overflow or division by zero; IEEE 1076-2008 5.2.1, 5.3.2.2, 8.4, 9.2, 10.6.2.1, 14.7.3). One diagnostic at the statement that made the check (or at the call, after a subprogram returns) names the check and the process, and the run stops; also when elaboration evaluates an initial value or a port default (F-K-V174). |
 | `FSIM-RUN-0002` | error | Another exception terminated a CLI run, such as a `$scope` or `$showvars` name that matches no scope or object, or a `$scope` name that is not a module instance, task, function or named block (IEEE 1800-2023 D.11, D.13). |
 | `FSIM-SAVE-0001` | error | A save of the run state was requested where the scheduler is not at a save point (inside a callback of a time slot). The request waits for the end of the time slot or of the simulation cycle (IEEE 1800-2023 D.9, IEEE 1076-2019 20.7). |
 | `FSIM-SAVE-0002` | error | A pending scheduler event is a closure that no registered event kind describes, so it cannot be written. A closure of the current time slot runs before the slot ends and the save waits for it; one at a later time is an internal error. |
@@ -2826,7 +2829,7 @@ scheduler.
 | `FSIM-UVM-VERSION-002` | error | The UVM kit being built into a precompiled library, or a retained governed UVM release, disagrees with the parsed or portable `uvm_pkg` API surface. |
 | `FSIM-UVM-LIBRARY-001` | error | A source-set package named `uvm_pkg` duplicates the package of the mapped precompiled UVM library; list no kit files, or select `uvm_release none`. |
 | `FSIM-UVM-LIBRARY-002` | error | The selected release's precompiled UVM library is missing, has another key, or this build has no UVM sources. |
-| `FSIM-RUN-ASSERT-0001` | assertion severity | A false HDL assertion stopped a CLI simulation; the diagnostic retains its source location and message. |
+| `FSIM-RUN-ASSERT-0001` | assertion severity | A false HDL assertion stopped a CLI simulation; the diagnostic retains its source location and message. A report statement's failure, and a VHDL-2019 assertion's, is the report line alone (F-K-V177). Also an assertion of severity failure that runs while elaboration evaluates an initial value or a port default: reported fatal, as at run time, and elaboration stops. |
 | `FSIM-HDL-REPORT` | report severity | A VHDL report or SystemVerilog severity task was emitted through a command or Tcl output stream. |
 | `FSIM-RUN-DELTA-0001` | error | Simulation exceeded `max_deltas`; the message includes pending processes and recent signals. |
 | `FSIM-RUN-VHDLNULL-001` | error | A source of a resolved VHDL signal, a composite, has null and non-null subelements: a null transaction reached part of a resolved composite signal's driver (IEEE 1076-2019 14.7.3.2). The run stops on every engine. |

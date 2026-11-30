@@ -173,10 +173,6 @@ set(FSIM_STRUCTURAL_AST_OWNERS
   TypeAliasDeclaration
   FunctionDeclaration
   ProcedureDeclaration
-  SystemVerilogClassPropertyLayout
-  SystemVerilogClassMethodProfile
-  SystemVerilogClassSpecialization
-  SystemVerilogClassSpecializationResult
   SystemVerilogCovergroupSampleCall
   SystemVerilogCovergroupSampleSyntax
   SystemVerilogCovergroupInstanceSyntax)
@@ -561,12 +557,6 @@ fsim_require_ast_lifetime_tokens("${FSIM_APPLICATION_INTERNAL}"
 file(READ "${FSIM_APPLICATION_INTERNAL}" FSIM_APPLICATION_INTERNAL_TEXT)
 string(REGEX REPLACE "[ \t\r\n]" "" FSIM_COMPACT_APPLICATION_INTERNAL
   "${FSIM_APPLICATION_INTERNAL_TEXT}")
-if(FSIM_COMPACT_APPLICATION_INTERNAL MATCHES
-    "configure_systemverilog_class_constraints\\([^;]*frontend::SystemVerilogClassSpecialization")
-  message(FATAL_ERROR
-    "AST-lifetime boundary forbids frontend class specialization in the "
-    "runtime constraint interface")
-endif()
 if(FSIM_COMPACT_APPLICATION_INTERNAL MATCHES
     "systemverilog_randomize_callback\\(")
   message(FATAL_ERROR

@@ -1102,6 +1102,29 @@ bool HierarchyBuilder::lower_compiled_vhdl_formal_conversion(
     return true;
 }
 
+void HierarchyBuilder::record_vhdl_port_source(
+    const SignalId actual, VhdlPortSource source)
+{
+    auto& sources = vhdl_port_sources_[actual];
+    vhdl_port_source_log_.emplace_back(actual, sources.size());
+    sources.push_back(std::move(source));
+}
+
+void HierarchyBuilder::tag_vhdl_port_sources(
+    const SpecializationId specialization)
+{
+    // The ports associated since the parent began this instance's port map
+    // are the instance's: their drivers are the processes inside it (IEEE
+    // 1076-2019 14.7.2).
+    for (auto index = vhdl_port_sources_untagged_;
+         index < vhdl_port_source_log_.size(); ++index) {
+        const auto [actual, position] = vhdl_port_source_log_[index];
+        vhdl_port_sources_.at(actual).at(position).specialization
+            = specialization;
+    }
+    vhdl_port_sources_untagged_ = vhdl_port_source_log_.size();
+}
+
 bool HierarchyBuilder::vhdl_conversion_destination_resolved(
     const SignalId destination)
 {

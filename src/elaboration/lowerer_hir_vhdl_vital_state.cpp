@@ -1,14 +1,33 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "lowerer_internal.hpp"
 #include "lowerer_vhdl_vital_names.hpp"
+#include "fsim/semantic/lookup_verify.hpp"
 
+#include <array>
+#include <cstdio>
 #include <cctype>
+#include <string_view>
 
 namespace fsim::elaboration {
 using namespace runtime::simir;
 using namespace vital_detail;
 
 namespace {
+
+// Typing stores the formal of every actual of a VITAL call (4.2.2.1,
+// 6.5.7.1, 12.5) and rejects a missing, excessive, duplicate or unknown
+// one at analysis, so the lowering never meets one (code VITAL-003
+// retired, gate BD2 m44). Verify mode aborts if it does; otherwise the
+// call is an internal lowering failure (FSIM-ELAB-HIR-001).
+void vital_actual_gap(const char* site)
+{
+    if (semantic::lookup_verify_enabled()) {
+        std::fprintf(stderr,
+            "FSIM_VERIFY_LOOKUP_INDEXES: a VITAL call reached the lowering "
+            "with an association typing did not store\n");
+        semantic::lookup_mismatch(site);
+    }
+}
 
 std::optional<char> vital_state_symbol(
     const semantic::vhdl::Expression& expression)
@@ -41,18 +60,195 @@ bool Lowerer::is_hir_vhdl_vital_state_table_call(
             != semantic::vhdl::StatementKind::procedure_call) {
         return false;
     }
+    // The VitalStateTable procedures and the signal VitalTruthTable
+    // procedures (IEEE 1076.4-2000 :24144-24190) of VITAL_Primitives.
     const auto* const native = hir_vhdl_vital_native(statement_id);
     return native != nullptr
         && native->package_id
             == semantic::VhdlNativePackage::ieee_vital_primitives
-        && native->name == semantic::VhdlNativeName::vitalstatetable;
+        && (native->name == semantic::VhdlNativeName::vitalstatetable
+            || native->name == semantic::VhdlNativeName::vitaltruthtable);
 }
+
+namespace {
+
+// The VITAL_Primitives VitalError messages of the table procedures
+// (IEEE 1076.4-2000 :12099-12104), both of severity WARNING (:12087-12088).
+constexpr std::string_view vital_truth_table_result_small {
+    "VitalTruthTable: Result of Truth/State table has too many elements."
+};
+constexpr std::string_view vital_truth_table_result_large {
+    "VitalTruthTable: Result of Truth/State table has too few elements."
+};
+
+} // namespace
 
 bool Lowerer::lower_hir_vhdl_vital_state_table_call(
     const semantic::StatementId statement_id)
 {
     if (!is_hir_vhdl_vital_state_table_call(statement_id)) {
         return false;
+    }
+    if (const auto* const native = hir_vhdl_vital_native(statement_id);
+        native != nullptr
+        && native->name == semantic::VhdlNativeName::vitaltruthtable) {
+        // The signal VitalTruthTable procedures (:24144-24190).
+        const auto truth_table_call = [&]() -> bool {
+            const auto statement = specialized_hir_unit_->find_statement(
+                statement_id);
+            if (!statement || statement->vhdl == nullptr) {
+                return false;
+            }
+            const auto& source = *statement->vhdl;
+            const auto statement_span = hir_source_span(source.source);
+            // Result, TruthTable, DataIn by the formal each actual is associated
+            // with (4.2.2.1, 6.5.7.1): the typing's resolved positions, else the
+            // actual's own position when it is positional.
+            std::array<std::optional<semantic::ExpressionId>, 3U> bound;
+            const bool resolved = source.resolved_formals.size()
+                == source.procedure_arguments.size();
+            for (std::size_t index { }; index < source.procedure_arguments.size();
+                 ++index) {
+                const auto& association = source.procedure_arguments[index];
+                std::optional<std::size_t> position;
+                if (resolved
+                    && source.resolved_formals[index] != semantic::vhdl::no_formal) {
+                    position = source.resolved_formals[index];
+                } else if (!association.formal) {
+                    position = index;
+                }
+                if (!position || *position >= bound.size() || bound[*position]) {
+                    vital_actual_gap("Lowerer::lower_hir_vhdl_vital_state_table_call");
+                    report("FSIM-ELAB-HIR-001",
+                        "VitalTruthTable has an unknown, duplicate, or misplaced "
+                        "actual",
+                        hir_source_span(association.source));
+                    return true;
+                }
+                bound[*position] = association.actual;
+            }
+            if (!bound[0] || !bound[1] || !bound[2]) {
+                vital_actual_gap("Lowerer::lower_hir_vhdl_vital_state_table_call");
+                report("FSIM-ELAB-HIR-001",
+                    "VitalTruthTable is missing its Result, TruthTable, or DataIn "
+                    "actual",
+                    statement_span);
+                return true;
+            }
+            // Result: a whole signal of the overload's type (std_logic or
+            // std_logic_vector), the overload being the callee's declared one.
+            const auto signal_binding = [&](const semantic::ExpressionId actual)
+                -> std::optional<HirRuntimeBinding> {
+                if (const auto direct = hir_direct_signal_binding(actual)) {
+                    return direct;
+                }
+                const auto declaration = hir_target_declaration(actual);
+                return declaration
+                    ? hir_runtime_binding(*declaration, hir_process_scope_, true)
+                    : std::nullopt;
+            };
+            const auto result_binding = signal_binding(*bound[0]);
+            const auto result_expression = specialized_hir_unit_->find_expression(
+                *bound[0]);
+            if (!result_binding || !result_binding->signal
+                || result_binding->domain != frontend::ValueDomain::Logic9
+                || result_binding->width == 0U || !result_expression
+                || result_expression->vhdl == nullptr
+                || result_expression->vhdl->kind
+                    != semantic::vhdl::ExpressionKind::name) {
+                report("FSIM-ELAB-VITAL-004",
+                    "VitalTruthTable Result must be a whole standard-logic signal",
+                    hir_expression_span(*bound[0], statement_span));
+                return true;
+            }
+            std::optional<bool> scalar_result;
+            if (source.resolved_procedure) {
+                const auto procedure = specialized_hir_unit_->find_declaration(
+                    *source.resolved_procedure);
+                const auto formal = procedure && procedure->vhdl != nullptr
+                        && procedure->vhdl->callable
+                        && !procedure->vhdl->callable->formals.empty()
+                    ? specialized_hir_unit_->find_declaration(
+                          procedure->vhdl->callable->formals.front())
+                    : std::nullopt;
+                if (formal && formal->vhdl != nullptr && formal->vhdl->subtype) {
+                    if (const auto* const type = hir_vhdl_vital_stored_type_native(
+                            *formal->vhdl->subtype, formal->vhdl->scope)) {
+                        scalar_result = type->package_id
+                                == semantic::VhdlNativePackage::ieee_std_logic_1164
+                            && type->name == semantic::VhdlNativeName::std_logic;
+                    }
+                }
+            }
+            if (!scalar_result) {
+                report("FSIM-ELAB-VITAL-008",
+                    "VitalTruthTable call does not resolve to its std_logic or "
+                    "std_logic_vector Result overload",
+                    statement_span);
+                return true;
+            }
+            // DataIn is a signal formal: the call reads its value (and a concurrent
+            // call waits on it, 11.4).
+            if (const auto data_binding = signal_binding(*bound[2]);
+                data_binding && data_binding->signal) {
+                record_implicit_signal_dependency(*data_binding->signal);
+            }
+            // TempResult := VitalTruthTable (TruthTable, DataIn), the vector
+            // function of ActResLen elements (:24155, :24178).
+            const auto temporary = lower_hir_vhdl_vital_truth_table_value(
+                bound[1], bound[2], false, 0U, statement_span);
+            if (!temporary) {
+                return true;
+            }
+            const auto actual_length = register_width(*temporary);
+            const auto warn = [&](const std::string_view message) {
+                const auto never = load_constant(unsigned_value(0U, 1U),
+                    frontend::ValueDomain::Boolean);
+                process_.operations.emplace_back(Assert { never,
+                    InternedString { std::string { message } },
+                    AssertionSeverity::warning,
+                    runtime_source_location(statement_span) });
+            };
+            if (*scalar_result) {
+                // IF 1 < ActResLen: ErrTabResLrg; Result <= TempResult(0), the
+                // rightmost output column (:24180-24188).
+                if (actual_length > 1U) {
+                    warn(vital_truth_table_result_large);
+                }
+                auto element = *temporary;
+                if (actual_length > 1U) {
+                    element = allocate_register(1U, frontend::ValueDomain::Logic9);
+                    process_.operations.emplace_back(
+                        Extract { element, *temporary, 0U, 1U });
+                }
+                process_.operations.emplace_back(
+                    WriteUpdate { *result_binding->signal, element });
+                return true;
+            }
+            // ResLeng against ActResLen: ErrTabResSml / ErrTabResLrg, then
+            // Result <= TempResult, whose lengths must match (10.5.2.2, 14.7.3.1:
+            // a run-time error otherwise) (:24157-24165).
+            const auto result_length = result_binding->width;
+            if (result_length > actual_length) {
+                warn(vital_truth_table_result_small);
+            } else if (result_length < actual_length) {
+                warn(vital_truth_table_result_large);
+            }
+            if (result_length != actual_length) {
+                process_.operations.emplace_back(Report {
+                    "VHDL value length does not match the length of its target",
+                    runtime::simir::AssertionSeverity::failure,
+                    runtime_source_location(statement_span),
+                    runtime::simir::RunTimeCheck::length,
+                });
+                process_.operations.emplace_back(Halt { false });
+                return true;
+            }
+            process_.operations.emplace_back(
+                WriteUpdate { *result_binding->signal, *temporary });
+            return true;
+        };
+        return truth_table_call();
     }
     const auto statement = specialized_hir_unit_->find_statement(
         statement_id);

@@ -400,6 +400,115 @@ namespace {
             || unit.kind == "configuration" || unit.kind == "program";
     }
 
+    // The key of a unit name under which the top index files it: a VHDL
+    // identifier by its lexical identity (IEEE 1076-2019 15.4: a basic
+    // identifier case-folded, an extended one exact, the two forms apart),
+    // any other language's name exactly; empty for a VHDL name of no known
+    // form, which names nothing (vhdl_identifier_matches).
+    std::string top_index_key(const std::string_view language,
+        const std::string_view name, const library::VhdlIdentifierForm form)
+    {
+        if (language != "vhdl") {
+            return "x" + std::string { name };
+        }
+        switch (form) {
+        case library::VhdlIdentifierForm::basic:
+            return "b" + support::ascii_lower(name);
+        case library::VhdlIdentifierForm::extended:
+            return "e" + std::string { name };
+        default:
+            return { };
+        }
+    }
+
+    // The units of one library catalog a requested top can name, built
+    // once per top resolution over fixed catalogs: by the key of the
+    // unit's name, and the VHDL architectures by the key of their entity's
+    // name; the same for the units a compile removed as obsolete (13.5).
+    // Each list keeps catalog order (artifact, then unit; obsolete order).
+    struct TopIndex {
+        std::unordered_map<std::string, std::vector<const library::UnitIndexEntry*>>
+            named;
+        std::unordered_map<std::string, std::vector<const library::UnitIndexEntry*>>
+            architectures;
+        std::unordered_map<std::string,
+            std::vector<std::pair<std::size_t, const workspace::ObsoleteUnit*>>>
+            obsolete_named;
+        std::unordered_map<std::string,
+            std::vector<std::pair<std::size_t, const workspace::ObsoleteUnit*>>>
+            obsolete_architectures;
+    };
+
+    TopIndex top_index(const workspace::LibraryCatalog& catalog)
+    {
+        TopIndex result;
+        const auto architecture_key = [](const library::UnitIndexEntry& unit) {
+            return unit.language == "vhdl" && unit.kind == "architecture"
+                ? top_index_key(unit.language, unit.primary_name,
+                      unit.primary_name_form)
+                : std::string { };
+        };
+        for (std::size_t position = 0; position < catalog.obsolete.size();
+             ++position) {
+            const auto& obsolete = catalog.obsolete[position];
+            if (auto key = top_index_key(obsolete.unit.language,
+                    obsolete.unit.name, obsolete.unit.name_form);
+                !key.empty()) {
+                result.obsolete_named[std::move(key)].emplace_back(
+                    position, &obsolete);
+            }
+            if (auto key = architecture_key(obsolete.unit); !key.empty()) {
+                result.obsolete_architectures[std::move(key)].emplace_back(
+                    position, &obsolete);
+            }
+        }
+        for (const auto& artifact : catalog.artifacts) {
+            for (const auto& owned : artifact.units) {
+                const auto& unit = owned.unit;
+                if (auto key = top_index_key(
+                        unit.language, unit.name, unit.name_form);
+                    !key.empty()) {
+                    result.named[std::move(key)].push_back(&unit);
+                }
+                if (auto key = architecture_key(unit); !key.empty()) {
+                    result.architectures[std::move(key)].push_back(&unit);
+                }
+            }
+        }
+        return result;
+    }
+
+    // A VHDL library unit as a message names it.
+    std::string described_vhdl_name(const std::string& name,
+        const library::VhdlIdentifierForm form)
+    {
+        return support::encode_vhdl_identifier(
+            name, form == library::VhdlIdentifierForm::extended);
+    }
+
+    // A requested unit a compile removed as obsolete (IEEE 1076-2019 13.5),
+    // with the unit whose re-analysis made it so, in the words of the
+    // dependency check (FSIM-WS-002).
+    void report_obsolete_unit(diagnostic::Engine& diagnostics,
+        const std::string& library, const workspace::ObsoleteUnit& obsolete)
+    {
+        const auto& unit = obsolete.unit;
+        const auto unit_text = unit.kind == "architecture"
+            ? "architecture '" + described_vhdl_name(unit.name, unit.name_form)
+                + "' of '" + described_vhdl_name(unit.primary_name, unit.primary_name_form)
+                + "'"
+            : unit.kind + " '" + described_vhdl_name(unit.name, unit.name_form) + "'";
+        const auto& dependency = obsolete.dependency;
+        const auto dependency_text = dependency.kind == "architecture"
+            ? described_vhdl_name(dependency.primary_name, dependency.primary_name_form)
+                + "(" + described_vhdl_name(dependency.name, dependency.name_form) + ")"
+            : described_vhdl_name(dependency.name, dependency.name_form);
+        diagnostics.error("FSIM-WS-002",
+            "library '" + library + "' " + unit_text + " must be recompiled: dependency '"
+                + obsolete.dependency_library + "." + dependency_text
+                + "' has changed or was deleted");
+    }
+
 } // namespace
 
 bool workspace_error(diagnostic::Engine& diagnostics, std::string message)
@@ -767,6 +876,11 @@ bool resolve_workspace_tops(project::Config& config,
     if (config.project.tops.empty()) {
         return workspace_error(diagnostics, "elaboration requires at least one top-level name");
     }
+    std::vector<TopIndex> top_indexes;
+    top_indexes.reserve(catalogs.size());
+    for (const auto& catalog : catalogs) {
+        top_indexes.push_back(top_index(catalog));
+    }
     for (auto& top : config.project.tops) {
         const auto parsed = parse_top(top.target);
         if (!parsed) {
@@ -779,22 +893,96 @@ bool resolve_workspace_tops(project::Config& config,
             continue;
         }
         std::vector<std::string> candidates;
-        for (const auto& catalog : catalogs) {
+        // A VHDL unit the requested top names that a compile removed as
+        // obsolete (13.5): the top itself, or an architecture of the entity
+        // it names, when the library holds no other architecture of it.
+        const workspace::ObsoleteUnit* obsolete_top { };
+        const workspace::ObsoleteUnit* obsolete_architecture { };
+        std::string obsolete_top_library;
+        std::string obsolete_architecture_library;
+        const library::UnitIndexEntry* entity { };
+        bool architecture { };
+        const auto names_top = [&](const library::UnitIndexEntry& unit) {
+            return unit.language == "vhdl"
+                ? vhdl_identifier_matches(unit.name, unit.name_form, parsed->name,
+                      parsed->name_form)
+                : workspace_name_equal(parsed->name, unit.name, unit.language);
+        };
+        // An architecture of the entity the top names (the one it selects,
+        // when it selects one).
+        const auto top_architecture = [&](const library::UnitIndexEntry& unit) {
+            return unit.language == "vhdl" && unit.kind == "architecture"
+                && (parsed->language.empty() || parsed->language == "vhdl")
+                && vhdl_identifier_matches(unit.primary_name, unit.primary_name_form,
+                    parsed->name, parsed->name_form)
+                && (parsed->architecture.empty()
+                    || vhdl_identifier_matches(unit.name, unit.name_form,
+                        parsed->architecture, parsed->architecture_form));
+        };
+        // The top's name under the key of each language's identity: the
+        // index gives every unit a walk over the catalogs would match.
+        const auto vhdl_key = top_index_key("vhdl", parsed->name,
+            parsed->name_form);
+        const auto other_key = top_index_key({ }, parsed->name,
+            parsed->name_form);
+        for (std::size_t library = 0; library < catalogs.size(); ++library) {
+            const auto& catalog = catalogs[library];
             if (!parsed->library.empty() && parsed->library != catalog.location.name) {
                 continue;
             }
-            for (const auto& artifact : catalog.artifacts) {
-                for (const auto& owned : artifact.units) {
-                    const auto& unit = owned.unit;
+            const auto& index = top_indexes[library];
+            const auto listed = [](const auto& map, const std::string& key)
+                -> const auto* {
+                using List = typename std::decay_t<decltype(map)>::mapped_type;
+                static const List none;
+                if (key.empty()) {
+                    return &none;
+                }
+                const auto found = map.find(key);
+                return found != map.end() ? &found->second : &none;
+            };
+            // The last obsolete top in catalog order (either language).
+            const workspace::ObsoleteUnit* last_obsolete_top { };
+            std::size_t last_obsolete_position { };
+            for (const auto* const list : { listed(index.obsolete_named, vhdl_key),
+                     listed(index.obsolete_named, other_key) }) {
+                for (const auto& [position, obsolete] : *list) {
+                    if (is_top(obsolete->unit) && names_top(obsolete->unit)
+                        && (parsed->language.empty()
+                            || parsed->language == obsolete->unit.language)
+                        && (last_obsolete_top == nullptr
+                            || position > last_obsolete_position)) {
+                        last_obsolete_top = obsolete;
+                        last_obsolete_position = position;
+                    }
+                }
+            }
+            if (last_obsolete_top != nullptr) {
+                obsolete_top = last_obsolete_top;
+                obsolete_top_library = catalog.location.name;
+            }
+            for (const auto& [position, obsolete] :
+                *listed(index.obsolete_architectures, vhdl_key)) {
+                if (top_architecture(obsolete->unit)) {
+                    obsolete_architecture = obsolete;
+                    obsolete_architecture_library = catalog.location.name;
+                }
+            }
+            for (const auto* const unit : *listed(index.architectures, vhdl_key)) {
+                architecture = architecture || top_architecture(*unit);
+            }
+            for (const auto* const list : { listed(index.named, vhdl_key),
+                     listed(index.named, other_key) }) {
+                for (const auto* const named : *list) {
+                    const auto& unit = *named;
+                    if (unit.language == "vhdl" && unit.kind == "entity"
+                        && names_top(unit)) {
+                        entity = &unit;
+                    }
                     if (!is_top(unit)
                         || (!parsed->language.empty()
                             && parsed->language != unit.language)
-                        || (unit.language == "vhdl"
-                                ? !vhdl_identifier_matches(unit.name,
-                                      unit.name_form, parsed->name,
-                                      parsed->name_form)
-                                : !workspace_name_equal(
-                                      parsed->name, unit.name, unit.language))
+                        || !names_top(unit)
                         || (!parsed->architecture.empty()
                             && unit.language != "vhdl")) {
                         continue;
@@ -822,6 +1010,16 @@ bool resolve_workspace_tops(project::Config& config,
         }
         std::ranges::sort(candidates);
         candidates.erase(std::unique(candidates.begin(), candidates.end()), candidates.end());
+        if (candidates.empty() && obsolete_top != nullptr) {
+            report_obsolete_unit(diagnostics, obsolete_top_library, *obsolete_top);
+            return false;
+        }
+        if (candidates.size() == 1U && entity != nullptr && !architecture
+            && obsolete_architecture != nullptr) {
+            report_obsolete_unit(diagnostics, obsolete_architecture_library,
+                *obsolete_architecture);
+            return false;
+        }
         if (candidates.empty()) {
             return workspace_error(diagnostics, "top-level '" + top.target
                 + "' was not found in the workspace libraries");

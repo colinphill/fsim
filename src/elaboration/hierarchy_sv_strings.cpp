@@ -22,7 +22,13 @@ bool HierarchyBuilder::materialize_compiled_systemverilog_string_declaration(
     const bool procedural_initializer)
 {
     const auto full_name = materialized_path + "." + declaration.name;
-    if (const auto alias = string_objects.find(declaration.name);
+    // A port is another name for the object its association bound
+    // (23.3.3); any other declaration is an object of its own, which hides
+    // one of an enclosing scope (27.3).
+    if (const auto alias
+        = declaration.form == semantic::sv::DeclarationForm::port
+            ? string_objects.find(declaration.name)
+            : string_objects.end();
         alias != string_objects.end()) {
         if (static_cast<std::size_t>(alias->second)
             >= design_.string_objects_.size()) {
@@ -195,8 +201,10 @@ bool HierarchyBuilder::materialize_compiled_systemverilog_string_declaration(
     });
     design_.string_objects_.push_back(
         StringObject { full_name, std::move(initial_value) });
-    string_objects.emplace(declaration.name, id);
-    string_objects.emplace(full_name, id);
+    // The name hides a declaration of an enclosing scope (27.3), as a
+    // signal's does.
+    string_objects.insert_or_assign(declaration.name, id);
+    string_objects.insert_or_assign(full_name, id);
     design_.string_by_name_.emplace(full_name, id);
     if (design_.roots_.size() == 1U
         && materialized_path == active_root_) {

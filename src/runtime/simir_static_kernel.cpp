@@ -27,6 +27,7 @@
 #include "fsim/runtime/simir_shared_body_scan.hpp"
 #include "fsim/runtime/vhdl_resolution_error.hpp"
 #include "fsim/support/parallel_for.hpp"
+#include "fsim/support/trace.hpp"
 #include "fsim/frontend/design_core.hpp"
 
 #include <algorithm>
@@ -890,15 +891,59 @@ void Interpreter::Impl::StaticKernel::build_fresh(StaticKernelRuntimeSpec& spec,
                 arena_.resize(base + 4U * slot.words, 0U);
                 // A nettype's driver starts at the value the host holds for
                 // it.
-                const auto* record = nettype
-                    ? impl_.driver_values.at(signal).find(process)
-                    : nullptr;
+                const auto* host_record
+                    = impl_.driver_values.at(signal).find(process);
+                const auto* record = nettype ? host_record : nullptr;
+                // A driver of a formal that shares the signal's storage
+                // starts at the formal's default (IEEE 1076-2019 14.7.2).
+                const auto own = record == nullptr
+                    ? impl_.vhdl_driver_initials.find(
+                          Impl::vhdl_driver_initial_key(signal, process))
+                    : impl_.vhdl_driver_initials.end();
                 const auto driver_codes = record != nullptr
                     ? Impl::coerce_value_kind(record->value, ValueKind::logic9)
+                    : own != impl_.vhdl_driver_initials.end()
+                    ? Impl::coerce_value_kind(own->second, ValueKind::logic9)
                     : codes;
                 for (std::uint32_t plane = 0U; plane < 4U; ++plane) {
                     copy_bits(arena_.data() + base + plane * slot.words, 0U,
                         driver_codes.logic9_plane_words(plane), slot.width);
+                }
+                // A driver of some scalar subelements of a split formal of
+                // std_logic or unresolved elements is no source of the
+                // others (IEEE 1076-2019 14.7.3.2): code 1111 there, as a
+                // nine-state slot's (resolve_nine_word); a two-plane
+                // formal takes each element from the source that drives
+                // it (resolve_user_slot). A formal with a resolution
+                // function passes its drivers' values to the function's
+                // program (resolve_user_slot), which never reads that code.
+                if (user->driving_mirror && !user->driving_resolver
+                    && host_record != nullptr
+                    && host_record->scalar_regions) {
+                    for (std::uint32_t bit = 0U; bit < slot.width; ++bit) {
+                        if (std::ranges::any_of(*host_record->scalar_regions,
+                                [bit](const Process::DriverRegion& region) {
+                                    return region.whole
+                                        || (bit >= region.offset
+                                            && bit - region.offset
+                                                < region.width);
+                                })) {
+                            continue;
+                        }
+                        for (std::uint32_t plane = 0U; plane < 4U; ++plane) {
+                            arena_[base + plane * slot.words + bit / 64U]
+                                |= std::uint64_t { 1 } << (bit % 64U);
+                        }
+                    }
+                }
+                if (support::trace_enabled(support::TraceChannel::kernel_plan)) {
+                    support::trace(support::TraceChannel::kernel_plan,
+                        "user row signal " + std::to_string(signal) + " driver "
+                            + std::to_string(process) + " starts at "
+                            + (record != nullptr ? "its host driver record"
+                                : own != impl_.vhdl_driver_initials.end()
+                                ? "its formal's default"
+                                : "the drivers' initial value"));
                 }
             }
             const auto block = arena_.size() - slot.offset;
@@ -911,6 +956,22 @@ void Interpreter::Impl::StaticKernel::build_fresh(StaticKernelRuntimeSpec& spec,
             // default, the net's own drivers at z.
             impl_.driver_values.at(signal).for_each_in_process_order(
                 [&](const DriverRecord& record) {
+                    if (support::trace_enabled(support::TraceChannel::kernel_plan)) {
+                        // Whether the host record carries the per-driver
+                        // initial value of a formal's driver (14.7.2).
+                        const auto own = impl_.vhdl_driver_initials.find(
+                            Impl::vhdl_driver_initial_key(signal, record.process));
+                        support::trace(support::TraceChannel::kernel_plan,
+                            "resolved row signal " + std::to_string(signal)
+                                + " driver " + std::to_string(record.process)
+                                + (own == impl_.vhdl_driver_initials.end()
+                                    ? std::string { " starts at its host driver record" }
+                                    : Impl::coerce_value_kind(own->second,
+                                          impl_.get_signal(signal).value_kind)
+                                            == record.value
+                                    ? std::string { " starts at its host driver record, its formal's default" }
+                                    : std::string { " starts at its host driver record, NOT its formal's default" }));
+                    }
                     slot.net_processes.push_back(record.process);
                     const auto base = arena_.size();
                     arena_.resize(base + 4U * slot.words, 0U);
@@ -2391,8 +2452,10 @@ void Interpreter::Impl::StaticKernel::plan_conversions_and_wires(
         // A program that is not pure routing, run by the kernel as a
         // resolver member, is a conversion function or type conversion of
         // the source (IEEE 1076-2019 6.5.7.1): the wire carries its result.
+        // A resolver member that is the kernel's first member is its host:
+        // its program is the host's original, not the scheduler's stub.
         const auto wire = static_kernel_wiring(
-            impl_.processes.program_view(resolver->second.process).operations(),
+            program_view(resolver->second.process).operations(),
             resolver->second.output, [&](const SignalId id) {
                 return static_cast<std::uint64_t>(
                     impl_.get_signal(id).initial_value.width());
@@ -2414,6 +2477,15 @@ void Interpreter::Impl::StaticKernel::plan_conversions_and_wires(
                 + std::to_string(to.planes) + ", width "
                 + std::to_string(wire->width) + "/"
                 + std::to_string(to.width) + ")");
+        }
+        if (support::trace_enabled(support::TraceChannel::kernel_plan)) {
+            support::trace(support::TraceChannel::kernel_plan,
+                "wired formal signal " + std::to_string(signal) + " from "
+                    + std::to_string(source) + " by "
+                    + (convert ? "its conversion member " : "a wire of resolver ")
+                    + std::to_string(resolver->second.process)
+                    + (is_host(resolver->second.process)
+                            ? " (the host: its original program)" : ""));
         }
         if (convert) {
             wires_.push_back({ slot_of_signal_[source], slot_of_signal_[signal],
@@ -3210,6 +3282,14 @@ void Interpreter::Impl::StaticKernel::fail(const std::uint32_t member,
 {
     throw InterpreterError { members_[member].process,
         members_[member].original_instruction(instruction), message };
+}
+
+void Interpreter::Impl::StaticKernel::fail(const std::uint32_t member,
+    const InstructionIndex instruction, const std::string& message,
+    const RunTimeCheck check) const
+{
+    throw InterpreterError { members_[member].process,
+        members_[member].original_instruction(instruction), message, check };
 }
 
 void Interpreter::Impl::StaticKernel::warn(const std::uint32_t member,
@@ -4416,20 +4496,38 @@ void Interpreter::Impl::StaticKernel::resolve_user_slot(const std::uint32_t slot
     // into the mirror, which keeps its value where no source drives an
     // element, a bus's null array giving 'Z' (IEEE 1076-2019 14.7.3.2).
     if (split && !split_programs_.contains(slot_index) && slot.planes != 4U) {
-        // An unresolved formal of two planes has one driver: its value is
-        // the formal's driving value (14.7.3.2).
-        if (!connected.empty()) {
+        // An unresolved formal of two planes has one driver per scalar
+        // subelement: each element's driving value is its own driver's
+        // (IEEE 1076-2019 14.7.2, 14.7.3.2). A driver of some scalar
+        // subelements is no source of the others (code 1111 there, set
+        // where the kernel lays out the formal's sources), so each source
+        // gives the mirror only the elements it drives; an element no
+        // source drives keeps the mirror's value.
+        const auto& mirror = slots_[target_slot];
+        for (const auto source : connected) {
             const auto* planes = arena_.data() + slot.offset
-                + (slot.planes + 4U * connected.front()) * words;
+                + (slot.planes + 4U * source) * words;
             const auto plane = [&](const std::uint32_t index) {
                 return std::span<const std::uint64_t> { planes + index * words, words };
             };
-            store_slot_bits(target_slot,
-                Impl::coerce_value_kind(
-                    PackedLogic4::from_logic9_word_planes(
-                        width, plane(0U), plane(1U), plane(2U), plane(3U)),
-                    ValueKind::logic4),
-                0U);
+            const auto value = Impl::coerce_value_kind(
+                PackedLogic4::from_logic9_word_planes(
+                    width, plane(0U), plane(1U), plane(2U), plane(3U)),
+                ValueKind::logic4);
+            for (std::uint32_t word = 0U; word < words; ++word) {
+                const auto bits = width - 64U * word;
+                const auto driven = ~(planes[word] & planes[words + word]
+                                        & planes[2U * words + word]
+                                        & planes[3U * words + word])
+                    & (bits >= 64U ? ~std::uint64_t { 0 } : kernel_word::mask(bits));
+                for (std::uint32_t index = 0U; index < mirror.planes; ++index) {
+                    const auto source_words = value_plane(value, index);
+                    const auto source_bits
+                        = word < source_words.size() ? source_words[word] : 0U;
+                    auto& held = arena_[mirror.offset + index * mirror.words + word];
+                    held = (held & ~driven) | (source_bits & driven);
+                }
+            }
         }
         return;
     }
@@ -4513,11 +4611,14 @@ PackedLogic4 Interpreter::Impl::StaticKernel::net_source_value(
     const auto* planes
         = arena_.data() + slot.offset + (slot.planes + 4U * source) * words;
     std::vector<std::uint64_t> driven;
-    if (slot.nine()) {
+    {
         // An element the process has no driver for reads 'Z' in the
-        // driver's public value (1111 is no driver, Slot::net_processes),
-        // and so does one a null transaction disconnected (1110 from a bus,
-        // 1101 from a register; set_net_null).
+        // driver's public value (1111 is no driver, Slot::net_processes:
+        // a nine-state slot's, or a split formal's of two planes whose
+        // driver drives some of its scalar subelements, IEEE 1076-2019
+        // 14.7.3.2), and so does one a null transaction disconnected (1110
+        // from a bus, 1101 from a register; set_net_null). Every source
+        // holds Logic9 codes, whose valid values never set both high planes.
         driven.assign(planes, planes + 4U * words);
         for (std::uint32_t word = 0U; word < words; ++word) {
             const auto p0 = driven[word];
@@ -4887,6 +4988,31 @@ void Interpreter::Impl::StaticKernel::settle_splits()
             std::copy_n(arena_.data() + target.offset,
                 std::size_t { target.planes } * target.words,
                 arena_.data() + target.offset + net_block_words(target));
+        }
+    }
+    // The other sources of resolved actuals (a resolved formal's value, an
+    // out formal its entity reads): each conversion driver starts at its
+    // program's value over its source's initial value, and a source may be
+    // another such actual, so the wires repeat until the values settle
+    // (IEEE 1076-2019 14.7.3.2, 14.7.5.2). A mirror's wires were fed above.
+    for (std::size_t pass = 0U; pass <= wires_.size(); ++pass) {
+        bool changed = false;
+        for (const auto& wire : wires_) {
+            if (wire.target_source == none || slots_[wire.source].split_mirror) {
+                continue;
+            }
+            const auto& target = slots_[wire.target];
+            const auto words = std::size_t { target.planes } * target.words;
+            const WordSnapshot before(arena_.data() + target.offset, words);
+            feed_source_wire(wire, true);
+            std::copy_n(arena_.data() + target.offset, words,
+                arena_.data() + target.offset + net_block_words(target));
+            changed = changed
+                || !std::equal(before.begin(), before.end(),
+                    arena_.begin() + target.offset);
+        }
+        if (!changed) {
+            break;
         }
     }
     // The wires that follow a slot's new value, chained.
@@ -6062,11 +6188,15 @@ void Interpreter::Impl::StaticKernel::commit_writes()
             return slots_[slot].level;
         };
         // The sources of the conversion drivers of a resolved actual that
-        // changed feed the actual's rows before it resolves (the mirror of a
-        // split formal feeds them below, after its drivers resolve).
+        // changed feed the actual's rows before it resolves. A source that
+        // is resolved itself (a resolved formal) feeds them below, after it
+        // resolves, and so does the mirror of a split formal, after its
+        // drivers resolve (IEEE 1076-2019 14.7.3.2).
         for (std::size_t at = 0U; at < touched_.size(); ++at) {
             const auto source_slot = touched_[at];
-            if (slots_[source_slot].split_mirror || source_slot >= slot_wires_.size()) {
+            if (slots_[source_slot].split_mirror || source_slot >= slot_wires_.size()
+                || (commit_slots_[source_slot].resolved
+                    && slots_[source_slot].driving_slot == no_slot)) {
                 continue;
             }
             const auto [begin, end] = slot_wires_[source_slot];
@@ -6088,20 +6218,38 @@ void Interpreter::Impl::StaticKernel::commit_writes()
         std::ranges::stable_sort(resolve_work_, std::greater<> { }, level);
         for (std::size_t at = 0U; at < resolve_work_.size(); ++at) {
             const auto slot_index = resolve_work_[at];
-            commit_net_pending(slots_[slot_index]);
-            if (!slots_[slot_index].user) {
-                continue;
-            }
-            const auto mirror = slots_[slot_index].driving_slot;
+            const auto& resolving = slots_[slot_index];
+            const auto mirror = resolving.driving_slot;
+            // The slot whose new value feeds the rows of the actuals it is a
+            // source of: the slot itself once it resolves, or a split
+            // formal's mirror.
+            auto fed = slot_index;
             if (mirror == no_slot) {
-                resolve_user_slot(slot_index);
+                const WordSnapshot before(arena_.data() + resolving.offset,
+                    std::size_t { resolving.planes } * resolving.words);
+                commit_net_pending(resolving);
+                if (resolving.user) {
+                    resolve_user_slot(slot_index);
+                }
+                if (std::equal(before.begin(), before.end(),
+                        arena_.begin() + resolving.offset)) {
+                    continue;
+                }
+            } else {
+                commit_net_pending(resolving);
+                if (!resolving.user) {
+                    continue;
+                }
+                touch(mirror);
+                if (!resolve_split(slot_index)) {
+                    continue;
+                }
+                fed = mirror;
+            }
+            if (fed >= slot_wires_.size()) {
                 continue;
             }
-            touch(mirror);
-            if (!resolve_split(slot_index)) {
-                continue;
-            }
-            const auto [begin, end] = slot_wires_[mirror];
+            const auto [begin, end] = slot_wires_[fed];
             for (auto index = begin; index < end; ++index) {
                 const auto& wire = wires_[index];
                 if (wire.target_source
@@ -9895,7 +10043,8 @@ std::uint32_t Interpreter::Impl::StaticKernel::step_operation(
                 }
             } else if constexpr (std::is_same_v<T, IntegerCheck>) {
                 try {
-                    check_integer_range(reg(op.source, pc), op.lower, op.upper);
+                    check_integer_range(
+                        reg(op.source, pc), op.lower, op.upper, op.check);
                 } catch (const std::invalid_argument& error) {
                     auto message = std::string { error.what() };
                     if (message

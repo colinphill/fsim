@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "lowerer_internal.hpp"
 
+#include "fsim/support/stack_growth.hpp"
+
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -42,13 +44,47 @@ bool float_subtype_of(const semantic::SpecializedHirUnit& unit,
     return float_subtype_name(subtype);
 }
 
+// The format of a FLOAT value: its index range (exponent_width downto
+// -fraction_width) (float_generic_pkg :48-52, G.5). binary32 is the format
+// the host-single lowering below implements; every other format takes the
+// width-generic integer lowering of the package body's algorithms.
+struct FloatFormat {
+    std::int64_t exponent { 8 };
+    std::int64_t fraction { 23 };
+
+    [[nodiscard]] std::size_t width() const noexcept
+    {
+        return static_cast<std::size_t>(1 + exponent + fraction);
+    }
+    [[nodiscard]] std::int64_t bias() const noexcept
+    {
+        return (std::int64_t { 1 } << (exponent - 1)) - 1;
+    }
+    [[nodiscard]] bool binary32() const noexcept
+    {
+        return exponent == 8 && fraction == 23;
+    }
+    friend bool operator==(const FloatFormat&, const FloatFormat&) = default;
+};
+
+// The common format of two operands of add, multiply, eq, ...: the larger
+// exponent and the larger fraction (`exponent_width := maximum (l'high,
+// r'high)`, `fraction_width := -mine (l'low, r'low)`, :713-714).
+FloatFormat common_format(const FloatFormat lhs, const FloatFormat rhs)
+{
+    return FloatFormat { std::max(lhs.exponent, rhs.exponent),
+        std::max(lhs.fraction, rhs.fraction) };
+}
+
 // The native declarations (by identity, never by spelling) whose result is a
-// binary32 FLOAT.
+// FLOAT.
 bool float_result_name(const Name name)
 {
     switch (name) {
     case Name::to_float:
     case Name::to_float32:
+    case Name::to_float64:
+    case Name::to_float128:
     case Name::zerofp:
     case Name::neg_zerofp:
     case Name::nanfp:
@@ -288,9 +324,13 @@ std::int64_t float_guard_limit(const Name name, const support::VhdlOperator op)
 } // namespace
 
 bool Lowerer::hir_vhdl_float_subtype(
-    const semantic::vhdl::SubtypeIndication& subtype)
+    const semantic::vhdl::SubtypeIndication& subtype) const
 {
-    return float_subtype_name(subtype);
+    // The stored native identity of the mark's type through the unit (a
+    // user subtype of FLOAT32 included), not the provided-type stamp alone
+    // (F-E2-195).
+    return specialized_hir_unit_ != nullptr
+        && float_subtype_of(*specialized_hir_unit_, subtype);
 }
 
 const semantic::VhdlNativeIntrinsic* Lowerer::hir_vhdl_template_native(
@@ -396,7 +436,7 @@ std::string Lowerer::hir_vhdl_template_instance_path(
 
 std::optional<std::int64_t> Lowerer::hir_vhdl_template_generic(
     const semantic::ExpressionId expression_id,
-    const std::string_view generic) const
+    const HirVhdlTemplateGeneric generic) const
 {
     auto declaration_id = hir_referenced_declaration(expression_id);
     // The callee's native declaration, through subprogram aliases; its scope
@@ -435,37 +475,24 @@ std::optional<std::int64_t> Lowerer::hir_vhdl_template_generic(
     // generic list, never by a lookup that could return one of several
     // homographs; the callee's native declaration (stamped on the template,
     // carried by the copy field for field) names the template package and
-    // so the list.
-    struct GenericPosition {
-        std::string_view generic;
-        std::size_t position;
-    };
-    static constexpr std::array<GenericPosition, 4U> fixed_generics { {
-        { "fixed_round_style", 0U }, { "fixed_overflow_style", 1U },
-        { "fixed_guard_bits", 2U }, { "no_warning", 3U } } };
-    static constexpr std::array<GenericPosition, 7U> float_generics { {
-        { "float_exponent_width", 0U }, { "float_fraction_width", 1U },
-        { "float_round_style", 2U }, { "float_denormalize", 3U },
-        { "float_check_error", 4U }, { "float_guard_bits", 5U },
-        { "no_warning", 6U } } };
-    const std::span<const GenericPosition> generics = native_package
-            == semantic::VhdlNativePackage::ieee_float_generic_pkg
-        ? std::span<const GenericPosition> { float_generics }
-        : std::span<const GenericPosition> { fixed_generics };
-    const auto entry = std::ranges::find_if(generics,
-        [&](const GenericPosition& candidate) {
-            return candidate.generic == generic;
-        });
-    if (entry == generics.end()) {
+    // so the list; the generic names its template and its position there.
+    const bool float_generic = generic >= HirVhdlTemplateGeneric::float_exponent_width;
+    const bool float_package
+        = native_package == semantic::VhdlNativePackage::ieee_float_generic_pkg;
+    if (float_generic != float_package) {
         return std::nullopt;
     }
+    const auto position = static_cast<std::size_t>(generic)
+        - (float_generic
+                ? static_cast<std::size_t>(HirVhdlTemplateGeneric::float_exponent_width)
+                : std::size_t { 0 });
     const auto declarations = specialized_hir_unit_->design()
         .vhdl_declarations_in_scope(*scope);
-    if (!declarations || entry->position >= declarations->size()) {
+    if (!declarations || position >= declarations->size()) {
         return std::nullopt;
     }
     const auto constant = specialized_hir_unit_->find_declaration(
-        (*declarations)[entry->position]);
+        (*declarations)[position]);
     if (!constant || constant->vhdl == nullptr
         || constant->vhdl->object_class != semantic::vhdl::ObjectClass::constant
         || !constant->vhdl->initializer) {
@@ -482,11 +509,11 @@ Lowerer::hir_vhdl_fixed_instance_style(
     // fixed_float_types: (fixed_round, fixed_truncate) and
     // (fixed_saturate, fixed_wrap), in declaration order (IEEE 1076-2019 G.4).
     const auto round = hir_vhdl_template_generic(
-        expression_id, "fixed_round_style");
+        expression_id, HirVhdlTemplateGeneric::fixed_round_style);
     const auto overflow = hir_vhdl_template_generic(
-        expression_id, "fixed_overflow_style");
+        expression_id, HirVhdlTemplateGeneric::fixed_overflow_style);
     const auto guard = hir_vhdl_template_generic(
-        expression_id, "fixed_guard_bits");
+        expression_id, HirVhdlTemplateGeneric::fixed_guard_bits);
     if (!round || !overflow || !guard) {
         report("FSIM-ELAB-VHFIX-001",
             "the fixed_generic_pkg instance's fixed_round_style, "
@@ -511,78 +538,22 @@ Lowerer::hir_vhdl_fixed_instance_style(
     return style;
 }
 
-bool Lowerer::hir_vhdl_float_instance_supported(
-    const semantic::ExpressionId expression_id,
-    const frontend::SourceSpan& span)
-{
-    // float_generic_pkg generics (IEEE 1076-2019 G.5) of the binary32
-    // profile: exponent 8, fraction 23. float_round_style, float_guard_bits,
-    // float_check_error and float_denormalize take any locally static value
-    // (E2 F2c): the subprograms read them as the defaults of their trailing
-    // arguments (lower_hir_vhdl_float_function).
-    const auto expect = [&](const std::string_view generic,
-                            const std::int64_t value) {
-        return hir_vhdl_template_generic(expression_id, generic)
-            == std::optional<std::int64_t> { value };
-    };
-    if (expect("float_exponent_width", 8)
-        && expect("float_fraction_width", 23)) {
-        return true;
-    }
-    report("FSIM-ELAB-VHFLT-002",
-        "the floating profile implements float_generic_pkg instances with "
-        "float_exponent_width => 8 and float_fraction_width => 23",
-        span);
-    return false;
-}
-
 bool Lowerer::hir_vhdl_float_valued(
     const semantic::ExpressionId expression_id) const
 {
     if (specialized_hir_unit_ == nullptr) {
         return false;
     }
-    const auto expression = specialized_hir_unit_->find_expression(
-        expression_id);
-    if (!expression || expression->vhdl == nullptr) {
+    // TO_UFIXED / TO_SFIXED of a FLOAT have a fixed-point result.
+    if (const auto* const native = hir_vhdl_template_native(expression_id,
+            semantic::VhdlNativePackage::ieee_float_generic_pkg);
+        native != nullptr && fixed_result_name(native->name)) {
         return false;
     }
-    const auto& source = *expression->vhdl;
-    if (source.kind == semantic::vhdl::ExpressionKind::binary) {
-        return float_arithmetic_operator(source.operator_symbol)
-            && is_hir_vhdl_float_operator(expression_id);
-    }
-    if (source.kind == semantic::vhdl::ExpressionKind::unary) {
-        // The unary "-" and "abs" of FLOAT (G.5.3) have a FLOAT result.
-        return float_unary_operator(source.operator_symbol)
-            && source.operands.size() == 1U
-            && hir_vhdl_template_native(expression_id,
-                   semantic::VhdlNativePackage::ieee_float_generic_pkg)
-                != nullptr
-            && hir_vhdl_float_valued(source.operands.front());
-    }
-    if (source.kind == semantic::vhdl::ExpressionKind::call) {
-        const auto* const native = hir_vhdl_template_native(expression_id,
-            semantic::VhdlNativePackage::ieee_float_generic_pkg);
-        if (native != nullptr && float_result_name(native->name)
-            && is_hir_vhdl_float_function(expression_id)) {
-            return true;
-        }
-    }
-    auto subtype = hir_vhdl_expression_subtype(expression_id);
-    // A user subtype of a float type (`subtype t is float32`) is one too.
-    const auto float_subtype = [&](const semantic::vhdl::SubtypeIndication& value) {
-        const auto effective = hir_effective_vhdl_subtype(value);
-        return float_subtype_of(*specialized_hir_unit_, value)
-            || (effective
-                && float_subtype_of(*specialized_hir_unit_, *effective));
-    };
-    if (subtype && !float_subtype(*subtype)) {
-        subtype = hir_effective_vhdl_subtype(*subtype);
-    }
-    return subtype && float_subtype(*subtype)
-        && hir_expression_width(expression_id, hir_process_scope_)
-            == std::optional<std::size_t> { 32U };
+    // A FLOAT value of any format (F-E2-181): the format is that of its
+    // subtype, or the one the package body gives the result of the
+    // float_generic_pkg operation (hir_vhdl_float_to_fixed_bounds).
+    return hir_vhdl_float_to_fixed_bounds(expression_id).has_value();
 }
 
 bool Lowerer::is_hir_vhdl_float_operator(
@@ -626,7 +597,29 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_float_as_real(
 {
     using Kind = frontend::SystemVerilogScalarKind;
     if (hir_vhdl_float_valued(expression_id)) {
-        const auto bits = lower_hir_expression(expression_id, 32U);
+        const auto range = hir_vhdl_float_to_fixed_bounds(expression_id);
+        const auto format = range
+            ? FloatFormat { range->left, -range->right }
+            : FloatFormat { };
+        const auto width = format.width();
+        // A FLOAT whose every value is a REAL (fraction_width <= 52,
+        // exponent_width <= 11) converts exactly; a wider format has no
+        // exact REAL value, and its callers need one.
+        if (!range || format.exponent > 11 || format.fraction > 52) {
+            const auto expression
+                = specialized_hir_unit_->find_expression(expression_id);
+            report("FSIM-ELAB-VHFLT-001",
+                "this operation of a FLOAT of format (" + std::to_string(
+                    format.exponent) + " downto -" + std::to_string(
+                    format.fraction) + ") is implemented for formats with "
+                    "an exact REAL value (exponent_width <= 11, "
+                    "fraction_width <= 52)",
+                expression && expression->vhdl != nullptr
+                    ? hir_source_span(expression->vhdl->source)
+                    : frontend::SourceSpan { });
+            return std::nullopt;
+        }
+        const auto bits = lower_hir_expression(expression_id, width);
         if (!bits) {
             return std::nullopt;
         }
@@ -645,21 +638,97 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_float_as_real(
             BinaryOperator::case_equal, metavalue, parity, unknown_x });
         const auto domain = register_domain(*bits);
         const auto zero = load_constant(
-            PackedLogic4(32U, Logic4::zero), domain);
-        const auto known = allocate_register(32U, domain);
+            PackedLogic4(width, Logic4::zero), domain);
+        const auto known = allocate_register(width, domain);
         process_.operations.emplace_back(ConditionalSelect {
             known, metavalue, zero, *bits });
         const auto payload = allocate_register(
-            32U, frontend::ValueDomain::Bit2);
+            width, frontend::ValueDomain::Bit2);
         process_.operations.emplace_back(CopyRegister { payload, known });
-        const auto real = allocate_register(64U, frontend::ValueDomain::Bit2);
-        process_.operations.emplace_back(SystemVerilogScalarBinary {
-            runtime::SystemVerilogScalarBinaryOperator::Convert, real,
-            payload, payload, Kind::ShortReal, Kind::ShortReal, Kind::Real });
         if (unknown != nullptr) {
             *unknown = metavalue;
         }
-        return real;
+        if (format.binary32()) {
+            const auto real = allocate_register(
+                64U, frontend::ValueDomain::Bit2);
+            process_.operations.emplace_back(SystemVerilogScalarBinary {
+                runtime::SystemVerilogScalarBinaryOperator::Convert, real,
+                payload, payload, Kind::ShortReal, Kind::ShortReal,
+                Kind::Real });
+            return real;
+        }
+        // The fields moved into the binary64 layout: a normal value's
+        // exponent rebiased, a denormal as fraction * 2**(1 - bias - F), an
+        // all-ones exponent (infinity, NaN) as the binary64 one.
+        constexpr auto bit2 = frontend::ValueDomain::Bit2;
+        const auto exponent_width = static_cast<std::size_t>(format.exponent);
+        const auto fraction_width = static_cast<std::size_t>(format.fraction);
+        const auto extract = [&](const std::size_t offset,
+                                 const std::size_t count) {
+            const auto destination = allocate_register(count, bit2);
+            process_.operations.emplace_back(Extract { destination, payload,
+                static_cast<std::uint32_t>(offset),
+                static_cast<std::uint32_t>(count) });
+            return resize_register(destination, 64U, false);
+        };
+        const auto constant = [&](const std::uint64_t value) {
+            return load_constant(unsigned_value(value, 64U), bit2);
+        };
+        const auto binary = [&](const BinaryOperator operation,
+                                const RegisterId lhs, const RegisterId rhs,
+                                const std::size_t result_width) {
+            const auto destination = allocate_register(result_width, bit2);
+            process_.operations.emplace_back(
+                Binary { operation, destination, lhs, rhs });
+            return destination;
+        };
+        const auto select = [&](const RegisterId condition,
+                                const RegisterId when_true,
+                                const RegisterId when_false) {
+            const auto destination = allocate_register(
+                register_width(when_true), bit2);
+            process_.operations.emplace_back(ConditionalSelect {
+                destination, condition, when_true, when_false });
+            return destination;
+        };
+        const auto sign = extract(exponent_width + fraction_width, 1U);
+        const auto field = extract(fraction_width, exponent_width);
+        const auto fraction = extract(0U, fraction_width);
+        const auto bias = static_cast<std::uint64_t>(format.bias());
+        const auto all_ones = (std::uint64_t { 1 } << exponent_width) - 1U;
+        const auto rebiased = binary(BinaryOperator::add_unsigned, field,
+            constant(1023U - bias), 64U);
+        const auto exponent = select(
+            binary(BinaryOperator::equal, field, constant(all_ones), 1U),
+            constant(0x7FFU), rebiased);
+        const auto shift = [&](const RegisterId value,
+                               const std::size_t amount) {
+            const auto destination = allocate_register(64U, bit2);
+            process_.operations.emplace_back(Shift { ShiftOperator::logical_left,
+                destination, value, constant(amount), false });
+            return destination;
+        };
+        auto pattern = binary(BinaryOperator::bit_or,
+            shift(exponent, 52U), shift(fraction, 52U - fraction_width), 64U);
+        const auto denormal_real = allocate_register(64U, bit2);
+        process_.operations.emplace_back(SystemVerilogMath {
+            .function = runtime::SystemVerilogMathFunction::Itor,
+            .destination = denormal_real,
+            .first = fraction,
+            .first_width = 64U,
+            .first_signed = true,
+        });
+        const auto scaled = allocate_register(64U, bit2);
+        process_.operations.emplace_back(SystemVerilogScalarBinary {
+            runtime::SystemVerilogScalarBinaryOperator::Multiply, scaled,
+            denormal_real,
+            constant(std::bit_cast<std::uint64_t>(std::ldexp(1.0,
+                static_cast<int>(1 - format.bias() - format.fraction)))),
+            Kind::Real, Kind::Real, Kind::Real });
+        pattern = select(
+            binary(BinaryOperator::equal, field, constant(0U), 1U), scaled,
+            pattern);
+        return binary(BinaryOperator::bit_or, pattern, shift(sign, 63U), 64U);
     }
     if (hir_vhdl_expression_is_real(expression_id)) {
         return lower_hir_expression(expression_id, 64U, Kind::Real);
@@ -753,21 +822,32 @@ std::optional<Lowerer::HirVhdlFixedRange>
 Lowerer::hir_vhdl_float_to_fixed_bounds(
     const semantic::ExpressionId expression_id) const
 {
+    // Two results by the operation: the (left_index, right_index) of
+    // TO_UFIXED / TO_SFIXED (float_generic_pkg :511-567), or the index range
+    // (exponent_width, -fraction_width) of a FLOAT value (signed_value
+    // false): a FLOAT subtype's constraint, or the range the package body
+    // gives the result of one of its operations.
+    if (specialized_hir_unit_ == nullptr) {
+        return std::nullopt;
+    }
     const auto* const native = hir_vhdl_template_native(
         expression_id, semantic::VhdlNativePackage::ieee_float_generic_pkg);
-    const auto expression = specialized_hir_unit_ != nullptr
-        ? specialized_hir_unit_->find_expression(expression_id)
-        : std::nullopt;
-    if (native == nullptr || !fixed_result_name(native->name) || !expression
-        || expression->vhdl == nullptr) {
+    const auto expression
+        = specialized_hir_unit_->find_expression(expression_id);
+    if (!expression || expression->vhdl == nullptr) {
         return std::nullopt;
     }
     const auto& source = *expression->vhdl;
-    // The actual of formal `position`: by the stored formal positions, or
-    // by position when every association is positional (6.5.7.1).
+    // The actual of formal `position`: by the stored formal positions, by
+    // the callee's formal designators (a call into a package instance's
+    // expansion stores none, lower_hir_vhdl_float_function), or by position
+    // when every association is positional (6.5.7.1).
     const auto actual_at = [&](const std::size_t position)
         -> std::optional<semantic::ExpressionId> {
-        if (source.resolved_formals.size() == source.operands.size()) {
+        if (source.resolved_formals.size() == source.operands.size()
+            && std::ranges::find(source.resolved_formals,
+                   semantic::vhdl::no_formal)
+                == source.resolved_formals.end()) {
             for (std::size_t index { }; index < source.operands.size();
                  ++index) {
                 if (source.resolved_formals[index] == position) {
@@ -776,31 +856,224 @@ Lowerer::hir_vhdl_float_to_fixed_bounds(
             }
             return std::nullopt;
         }
-        if (std::ranges::any_of(source.argument_symbols,
-                [](const support::SymbolId symbol) { return symbol.valid(); })) {
+        const bool named = std::ranges::any_of(source.argument_symbols,
+            [](const support::SymbolId symbol) { return symbol.valid(); });
+        if (!named) {
+            return position < source.operands.size()
+                ? std::optional { source.operands[position] }
+                : std::nullopt;
+        }
+        const auto callee_id = hir_referenced_declaration(expression_id);
+        const auto callee = callee_id
+            ? specialized_hir_unit_->find_declaration(*callee_id)
+            : std::nullopt;
+        if (!callee || callee->vhdl == nullptr || !callee->vhdl->callable
+            || position >= callee->vhdl->callable->formals.size()) {
             return std::nullopt;
         }
-        return position < source.operands.size()
-            ? std::optional { source.operands[position] }
-            : std::nullopt;
+        const auto formal = specialized_hir_unit_->find_declaration(
+            callee->vhdl->callable->formals[position]);
+        if (!formal || formal->vhdl == nullptr) {
+            return std::nullopt;
+        }
+        const auto designator = support::vhdl_symbol(formal->vhdl->name);
+        for (std::size_t index { }; index < source.operands.size(); ++index) {
+            const bool is_named = index < source.argument_symbols.size()
+                && source.argument_symbols[index].valid();
+            if (is_named ? source.argument_symbols[index] == designator
+                         : index == position) {
+                return source.operands[index];
+            }
+        }
+        return std::nullopt;
     };
-    const bool signed_result = native->name == Name::to_sfixed;
-    const auto second = actual_at(1U);
-    if (!second) {
+    if (native != nullptr && fixed_result_name(native->name)) {
+        if (source.kind != semantic::vhdl::ExpressionKind::call) {
+            return std::nullopt;
+        }
+        const bool signed_result = native->name == Name::to_sfixed;
+        const auto second = actual_at(1U);
+        if (!second) {
+            return std::nullopt;
+        }
+        // left_index is an INTEGER; size_res is a fixed value (:550-567).
+        if (const auto size_res = hir_vhdl_fixed_range(*second)) {
+            return HirVhdlFixedRange { size_res->left, size_res->right,
+                signed_result };
+        }
+        const auto third = actual_at(2U);
+        const auto left = hir_constant_integer(*second);
+        const auto right = third ? hir_constant_integer(*third)
+                                 : std::nullopt;
+        if (!left || !right || *left < *right) {
+            return std::nullopt;
+        }
+        return HirVhdlFixedRange { *left, *right, signed_result };
+    }
+
+    // ---- a FLOAT value ----
+    using Range = HirVhdlFixedRange;
+    const auto float_range = [&](const semantic::ExpressionId id)
+        -> std::optional<Range> {
+        if (const auto* const inner = hir_vhdl_template_native(
+                id, semantic::VhdlNativePackage::ieee_float_generic_pkg);
+            inner != nullptr && fixed_result_name(inner->name)) {
+            return std::nullopt;
+        }
+        return support::with_stack(
+            [&] { return hir_vhdl_float_to_fixed_bounds(id); });
+    };
+    const auto widest = [](const std::optional<Range> lhs,
+                            const std::optional<Range> rhs)
+        -> std::optional<Range> {
+        if (lhs && rhs) {
+            return Range { std::max(lhs->left, rhs->left),
+                std::min(lhs->right, rhs->right), false };
+        }
+        return lhs ? lhs : rhs;
+    };
+    const auto actual_range = [&](const std::size_t position)
+        -> std::optional<Range> {
+        const auto actual = actual_at(position);
+        return actual ? float_range(*actual) : std::nullopt;
+    };
+    if (native != nullptr
+        && source.kind == semantic::vhdl::ExpressionKind::binary) {
+        // "+"(l, r) and the other operators of FLOAT: the larger format of
+        // two FLOAT operands (add :713-714), the FLOAT operand's beside a
+        // REAL or INTEGER one (`to_float (r, l'high, -l'low)`, :3734-3760).
+        if (!float_arithmetic_operator(source.operator_symbol)
+            || source.operands.size() != 2U) {
+            return std::nullopt;
+        }
+        return widest(float_range(source.operands[0]),
+            float_range(source.operands[1]));
+    }
+    if (native != nullptr
+        && source.kind == semantic::vhdl::ExpressionKind::unary) {
+        // "-" and "abs" (:673-703): the operand's range.
+        if (!float_unary_operator(source.operator_symbol)
+            || source.operands.size() != 1U) {
+            return std::nullopt;
+        }
+        return float_range(source.operands.front());
+    }
+    if (native != nullptr
+        && source.kind == semantic::vhdl::ExpressionKind::call) {
+        if (!float_result_name(native->name)) {
+            return std::nullopt;
+        }
+        // exponent_width and fraction_width at formals `first` and
+        // `first + 1` (each its default, the instance's
+        // float_exponent_width / float_fraction_width, where the call leaves
+        // it out), or a FLOAT size_res at `first` (:2551-2560, :4916-5022).
+        const auto sizes_at = [&](const std::size_t first)
+            -> std::optional<Range> {
+            const auto lead = actual_at(first);
+            if (lead) {
+                if (const auto size_res = float_range(*lead)) {
+                    return Range { size_res->left, size_res->right, false };
+                }
+            }
+            const auto trail = actual_at(first + 1U);
+            const auto exponent = lead
+                ? hir_constant_integer(*lead)
+                : hir_vhdl_template_generic(
+                      expression_id, HirVhdlTemplateGeneric::float_exponent_width);
+            const auto fraction = trail
+                ? hir_constant_integer(*trail)
+                : hir_vhdl_template_generic(
+                      expression_id, HirVhdlTemplateGeneric::float_fraction_width);
+            if (!exponent || !fraction) {
+                return std::nullopt;
+            }
+            return Range { *exponent, -*fraction, false };
+        };
+        switch (native->name) {
+        case Name::to_float32:
+            return Range { 8, -23, false };
+        case Name::to_float64:
+            return Range { 11, -52, false };
+        case Name::to_float128:
+            return Range { 15, -112, false };
+        case Name::to_float:
+        case Name::resize:
+            return sizes_at(1U);
+        case Name::add:
+        case Name::subtract:
+        case Name::multiply:
+        case Name::divide:
+        case Name::remainder:
+        case Name::modulo:
+        case Name::dividebyp2:
+        case Name::maximum:
+        case Name::minimum:
+            return widest(actual_range(0U), actual_range(1U));
+        case Name::mac:
+            return widest(widest(actual_range(0U), actual_range(1U)),
+                actual_range(2U));
+        case Name::sqrt:
+        case Name::scalb:
+        case Name::nextafter:
+        case Name::reciprocal:
+        case Name::copysign:
+            return actual_range(0U);
+        default:
+            break;
+        }
+        if (float_constant_name(native->name)) {
+            return sizes_at(0U);
+        }
         return std::nullopt;
     }
-    // left_index is an INTEGER; size_res is a fixed value (:550-567).
-    if (const auto size_res = hir_vhdl_fixed_range(*second)) {
-        return HirVhdlFixedRange { size_res->left, size_res->right,
-            signed_result };
-    }
-    const auto third = actual_at(2U);
-    const auto left = hir_constant_integer(*second);
-    const auto right = third ? hir_constant_integer(*third) : std::nullopt;
-    if (!left || !right || *left < *right) {
+    auto subtype = hir_vhdl_expression_subtype(expression_id);
+    if (!subtype) {
         return std::nullopt;
     }
-    return HirVhdlFixedRange { *left, *right, signed_result };
+    const auto effective = hir_effective_vhdl_subtype(*subtype)
+                               .value_or(*subtype);
+    if (!float_subtype_of(*specialized_hir_unit_, *subtype)
+        && !float_subtype_of(*specialized_hir_unit_, effective)) {
+        return std::nullopt;
+    }
+    const auto valid = [](const std::int64_t left, const std::int64_t right) {
+        return left >= 1 && right <= -1;
+    };
+    const auto constraint = std::ranges::find_if(effective.constraints,
+        [](const semantic::vhdl::RangeConstraint& candidate) {
+            return candidate.kind == semantic::vhdl::RangeKind::array_index
+                || candidate.kind == semantic::vhdl::RangeKind::discrete;
+        });
+    if (constraint != effective.constraints.end()) {
+        const auto left = hir_range_left(*constraint);
+        const auto right = hir_range_right(*constraint);
+        if (!constraint->descending || !left || !right
+            || !valid(*left, *right)) {
+            return std::nullopt;
+        }
+        return Range { *left, *right, false };
+    }
+    // An unconstrained FLOAT: a user function's result has the range its
+    // body proves for this call, an object (a formal) the range of the
+    // value it holds.
+    if (source.kind == semantic::vhdl::ExpressionKind::call) {
+        const auto shape = hir_vhdl_function_result_shape(
+            expression_id, hir_process_scope_);
+        if (shape && !shape->record && !shape->null_range
+            && shape->range.descending
+            && valid(shape->range.left, shape->range.right)) {
+            return Range { shape->range.left, shape->range.right, false };
+        }
+        return std::nullopt;
+    }
+    const auto shape = hir_vhdl_shape(expression_id);
+    if (shape && shape->ranges.size() == 1U && shape->ranges.front()
+        && shape->ranges.front()->descending
+        && valid(shape->ranges.front()->left, shape->ranges.front()->right)) {
+        return Range { shape->ranges.front()->left,
+            shape->ranges.front()->right, false };
+    }
+    return std::nullopt;
 }
 
 std::optional<Lowerer::HirVhdlIntrinsicProfile>
@@ -812,27 +1085,38 @@ Lowerer::hir_vhdl_float_function_profile(
     }
     const auto expression = specialized_hir_unit_->find_expression(
         expression_id);
+    // The width of a FLOAT result: its format's (F-E2-181); 32 where the
+    // format is not known here (the lowering then reports why).
+    const auto float_width = [&](const semantic::ExpressionId id) {
+        const auto range = hir_vhdl_float_valued(id)
+            ? hir_vhdl_float_to_fixed_bounds(id)
+            : std::nullopt;
+        return range ? static_cast<std::size_t>(range->left - range->right + 1)
+                     : std::size_t { 32U };
+    };
+    const auto logic9_profile = [&](const std::size_t width) {
+        return HirVhdlIntrinsicProfile {
+            width, frontend::ValueDomain::Logic9, false };
+    };
     if (expression->vhdl->kind == semantic::vhdl::ExpressionKind::binary) {
         return float_relational_operator(expression->vhdl->operator_symbol)
             ? HirVhdlIntrinsicProfile {
                   1U, frontend::ValueDomain::Boolean, false }
-            : HirVhdlIntrinsicProfile {
-                  32U, frontend::ValueDomain::Logic9, false };
+            : logic9_profile(float_width(expression_id));
     }
     if (expression->vhdl->kind == semantic::vhdl::ExpressionKind::unary) {
-        return HirVhdlIntrinsicProfile {
-            32U, frontend::ValueDomain::Logic9, false };
+        return logic9_profile(float_width(expression_id));
     }
     const auto* const native = hir_vhdl_template_native(expression_id,
         semantic::VhdlNativePackage::ieee_float_generic_pkg);
     const auto name = native->name;
+    const auto& operands = expression->vhdl->operands;
     if (name == Name::to_real) {
         return HirVhdlIntrinsicProfile {
             64U, frontend::ValueDomain::Bit2, false };
     }
     if (float_result_name(name)) {
-        return HirVhdlIntrinsicProfile {
-            32U, frontend::ValueDomain::Logic9, false };
+        return logic9_profile(float_width(expression_id));
     }
     if (fixed_result_name(name)) {
         // (arg, left_index, right_index, ...) or (arg, size_res, ...).
@@ -847,8 +1131,10 @@ Lowerer::hir_vhdl_float_function_profile(
             1U, frontend::ValueDomain::Boolean, false };
     }
     if (packed_result_name(name)) {
-        return HirVhdlIntrinsicProfile {
-            32U, frontend::ValueDomain::Logic9, false };
+        // to_slv: the bits of the operand (:372-391).
+        return logic9_profile(operands.empty()
+                ? std::size_t { 32U }
+                : float_width(operands.front()));
     }
     if (enumeration_result_name(name)) {
         // valid_fpstate: positions 0 (nan) .. 10 (isx) in four bits, the
@@ -859,9 +1145,13 @@ Lowerer::hir_vhdl_float_function_profile(
     if (name == Name::logb
         && logb_signed_form(*specialized_hir_unit_,
             hir_referenced_declaration(expression_id))) {
-        // logb (x) return SIGNED (exponent_width-1 downto 0) (:4690-4699).
-        return HirVhdlIntrinsicProfile {
-            8U, frontend::ValueDomain::Logic9, false };
+        // logb (x) return SIGNED (exponent_width-1 downto 0) (:4673-4683).
+        const auto range = operands.empty()
+            ? std::nullopt
+            : hir_vhdl_float_to_fixed_bounds(operands.front());
+        return logic9_profile(range && hir_vhdl_float_valued(operands.front())
+                ? static_cast<std::size_t>(range->left)
+                : std::size_t { 8U });
     }
     return HirVhdlIntrinsicProfile {
         static_cast<std::size_t>(
@@ -886,32 +1176,51 @@ bool Lowerer::validate_hir_vhdl_float_context(
         || native == nullptr || !float_result_name(native->name)) {
         return true;
     }
+    const auto result = hir_vhdl_float_to_fixed_bounds(expression_id);
+    if (!result) {
+        // The lowering reports the size arguments it cannot read.
+        return true;
+    }
     const auto name = hir_vhdl_template_name(expression_id,
         semantic::VhdlNativePackage::ieee_float_generic_pkg);
     const auto effective = hir_effective_vhdl_subtype(context)
         .value_or(context);
-    auto valid = float_subtype_of(*specialized_hir_unit_, effective)
-        || float_subtype_of(*specialized_hir_unit_, context);
-    if (valid && !effective.constraints.empty()) {
+    if (!float_subtype_of(*specialized_hir_unit_, effective)
+        && !float_subtype_of(*specialized_hir_unit_, context)) {
+        report("FSIM-ELAB-VHFLT-002",
+            "the floating result of " + name
+                + " requires a FLOAT subtype context",
+            hir_source_span(expression->vhdl->source));
+        return false;
+    }
+    // A target of another length is a length mismatch (10.6.2.1): an
+    // elaboration error, the value is never resized (owner rule).
+    const auto width = static_cast<std::size_t>(result->left - result->right
+        + 1);
+    std::optional<std::size_t> target;
+    if (!effective.constraints.empty()) {
         const auto& range = effective.constraints.front();
         const auto left = hir_range_left(range);
         const auto right = hir_range_right(range);
-        valid = left == std::optional<std::int64_t> { 8 }
-            && right == std::optional<std::int64_t> { -23 }
-            && range.descending;
+        if (left && right) {
+            const auto length = range.descending ? *left - *right + 1
+                                                 : *right - *left + 1;
+            target = static_cast<std::size_t>(std::max<std::int64_t>(
+                length, 0));
+        }
+    } else if (effective.executable_width) {
+        target = *effective.executable_width;
     }
-    if (valid && (!effective.executable_width
-            || *effective.executable_width == 32U)) {
+    if (!target || *target == width) {
         return true;
     }
-    report(
-        "FSIM-ELAB-VHFLT-002",
-        "the bounded floating profile requires float(8 downto -23) context for "
-            + name,
+    report("FSIM-ELAB-VHARRAY-006",
+        "the FLOAT result of " + name + " has " + std::to_string(width)
+            + " elements and its target " + std::to_string(*target)
+            + " (IEEE 1076-2019 10.6.2.1)",
         hir_source_span(expression->vhdl->source));
     return false;
 }
-
 Lowerer::HirVhdlIntrinsicAttempt Lowerer::lower_hir_vhdl_float_function(
     const semantic::ExpressionId expression_id,
     const std::size_t expected_width)
@@ -934,9 +1243,6 @@ Lowerer::HirVhdlIntrinsicAttempt Lowerer::lower_hir_vhdl_float_function(
     // Only read for a call: operators carry their own text.
     const auto name = native != nullptr ? native->name : Name::add;
     const auto span = hir_source_span(source.source);
-    if (!hir_vhdl_float_instance_supported(expression_id, span)) {
-        return { true, std::nullopt };
-    }
     using ScalarKind = frontend::SystemVerilogScalarKind;
     using ScalarOperator = runtime::SystemVerilogScalarBinaryOperator;
     using Provided = semantic::vhdl::ProvidedType;
@@ -946,14 +1252,55 @@ Lowerer::HirVhdlIntrinsicAttempt Lowerer::lower_hir_vhdl_float_function(
         report(code, message, span);
         return { true, std::nullopt };
     };
-    if (!is_binary && !is_unary && expected_width != 0U
-        && expected_width != 32U && float_result_name(name)) {
-        return fail("FSIM-ELAB-VHFLT-002",
-            "the bounded floating profile requires float(8 downto -23) "
-            "context for "
+    // ---- the format of the result and of every FLOAT operand (F-E2-181):
+    // binary32 throughout takes the host-single lowering below, any other
+    // format the width-generic lowering of the package body's algorithms.
+    // The float_generic_pkg generics of the instance only give defaults
+    // (G.5): every subprogram works on the formats of its operands. ----
+    const auto format_of = [&](const semantic::ExpressionId id)
+        -> std::optional<FloatFormat> {
+        if (!hir_vhdl_float_valued(id)) {
+            return std::nullopt;
+        }
+        const auto range = hir_vhdl_float_to_fixed_bounds(id);
+        if (!range) {
+            return std::nullopt;
+        }
+        return FloatFormat { range->left, -range->right };
+    };
+    const auto result_format = format_of(expression_id);
+    bool width_generic = result_format && !result_format->binary32();
+    for (const auto operand : source.operands) {
+        if (width_generic) {
+            break;
+        }
+        const auto operand_format = format_of(operand);
+        width_generic = operand_format && !operand_format->binary32();
+    }
+    if (result_format && expected_width != 0U
+        && expected_width != result_format->width()) {
+        // A target of another length (10.6.2.1): an elaboration error, the
+        // value is never resized (owner rule).
+        return fail("FSIM-ELAB-VHARRAY-006",
+            "the FLOAT result of "
+                + (is_binary || is_unary ? source.text
+                                         : hir_vhdl_template_name(
+                                               expression_id,
+                                               semantic::VhdlNativePackage::
+                                                   ieee_float_generic_pkg))
+                + " has " + std::to_string(result_format->width())
+                + " elements and its context "
+                + std::to_string(expected_width)
+                + " (IEEE 1076-2019 10.6.2.1)");
+    }
+    if (!result_format && !is_binary && !is_unary
+        && float_result_name(name)) {
+        return fail("FSIM-ELAB-VHFLT-001",
+            "the size arguments of "
                 + hir_vhdl_template_name(expression_id,
                     semantic::VhdlNativePackage::ieee_float_generic_pkg)
-                + " (received width " + std::to_string(expected_width) + ")");
+                + " (exponent_width and fraction_width, or size_res) must "
+                  "be locally static");
     }
 
     // ---- E2 F2c: round_style, guard, check_error and denormalize. A call
@@ -1047,13 +1394,13 @@ Lowerer::HirVhdlIntrinsicAttempt Lowerer::lower_hir_vhdl_float_function(
     FloatStyle style;
     {
         const auto round = hir_vhdl_template_generic(
-            expression_id, "float_round_style");
+            expression_id, HirVhdlTemplateGeneric::float_round_style);
         const auto guard = hir_vhdl_template_generic(
-            expression_id, "float_guard_bits");
+            expression_id, HirVhdlTemplateGeneric::float_guard_bits);
         const auto check = hir_vhdl_template_generic(
-            expression_id, "float_check_error");
+            expression_id, HirVhdlTemplateGeneric::float_check_error);
         const auto denormalize = hir_vhdl_template_generic(
-            expression_id, "float_denormalize");
+            expression_id, HirVhdlTemplateGeneric::float_denormalize);
         if (!round || !guard || !check || !denormalize || *round < 0
             || *round > 3 || *guard < 0) {
             return fail("FSIM-ELAB-VHFLT-001",
@@ -1066,6 +1413,10 @@ Lowerer::HirVhdlIntrinsicAttempt Lowerer::lower_hir_vhdl_float_function(
         style.check_error = *check != 0;
         style.denormalize = *denormalize != 0;
     }
+    // The defaults the body's internal resize calls take (`resize (arg,
+    // exponent_width, fraction_width, denormalize_in, denormalize)` leaves
+    // round_style and check_error to the generics, :766-777).
+    const FloatStyle instance_style = style;
     if (!is_binary && !is_unary) {
         const auto second = actual_at(1U);
         const auto first = actual_at(0U);
@@ -1214,7 +1565,7 @@ Lowerer::HirVhdlIntrinsicAttempt Lowerer::lower_hir_vhdl_float_function(
             ConditionalSelect { result, unknown, all_x, *value });
         return { true, result };
     }
-    {
+    if (!width_generic) {
         const auto limit = is_binary
             ? (float_arithmetic_operator(source.operator_symbol)
                       ? float_guard_limit(Name::add, source.operator_symbol)
@@ -1385,6 +1736,2099 @@ Lowerer::HirVhdlIntrinsicAttempt Lowerer::lower_hir_vhdl_float_function(
             konst(1023U, 64U), 64U);
         return shift_const(ShiftOperator::logical_left, biased, 52U);
     };
+
+    // ===== F-E2-181: the width-generic FLOAT lowering. Every format other
+    // than binary32 (and every call mixing formats) runs the package body's
+    // integer algorithms (Classfp, break_number, normalize, add, multiply,
+    // divide, ...) on two-state registers of the format's widths; every
+    // operation is an ordinary kernel op (no helper call). Exponent
+    // arithmetic is in 32-bit signed registers. =====
+    if (width_generic) {
+        using Rid = RegisterId;
+        constexpr std::size_t xw = 32U;
+        const auto logic9 = frontend::ValueDomain::Logic9;
+        const auto gfail = [&](const std::string& message) {
+            return fail("FSIM-ELAB-VHFLT-003", message);
+        };
+        // The formats the generic lowering takes: Classfp rejects an
+        // exponent or fraction narrower than 3 bits (:574-580); the exponent
+        // arithmetic holds exponents of up to 24 bits.
+        const auto supported = [](const FloatFormat format) {
+            return format.exponent >= 3 && format.exponent <= 24
+                && format.fraction >= 3 && format.fraction <= 4096;
+        };
+        if (result_format && !supported(*result_format)) {
+            return gfail("the floating lowering implements formats with 3 to "
+                         "24 exponent bits and 3 to 4096 fraction bits");
+        }
+        const auto sk = [&](const std::int64_t value) {
+            return load_integer(value, xw, bit2);
+        };
+        const auto zeros = [&](const std::size_t width) {
+            return load_constant(PackedLogic4(width, Logic4::zero), bit2);
+        };
+        const auto ones = [&](const std::size_t count,
+                              const std::size_t width) {
+            PackedLogic4 pattern(width, Logic4::zero);
+            for (std::size_t bit { }; bit < count && bit < width; ++bit) {
+                pattern.set(bit, Logic4::one);
+            }
+            return load_constant(std::move(pattern), bit2);
+        };
+        const auto single = [&](const std::size_t index,
+                                const std::size_t width) {
+            PackedLogic4 pattern(width, Logic4::zero);
+            if (index < width) {
+                pattern.set(index, Logic4::one);
+            }
+            return load_constant(std::move(pattern), bit2);
+        };
+        const auto bop = [&](const BinaryOperator operation, const Rid lhs,
+                             const Rid rhs) {
+            return binop(operation, lhs, rhs, register_width(lhs));
+        };
+        const auto nonzero = [&](const Rid value) {
+            return flag(BinaryOperator::not_equal, value,
+                zeros(register_width(value)));
+        };
+        const auto is_zero = [&](const Rid value) {
+            return flag(BinaryOperator::equal, value,
+                zeros(register_width(value)));
+        };
+        const auto xadd = [&](const Rid lhs, const Rid rhs) {
+            return binop(BinaryOperator::add_unsigned, lhs, rhs, xw);
+        };
+        const auto xsub = [&](const Rid lhs, const Rid rhs) {
+            return binop(BinaryOperator::subtract_unsigned, lhs, rhs, xw);
+        };
+        const auto xcmp = [&](const BinaryOperator operation, const Rid lhs,
+                              const std::int64_t rhs) {
+            return flag(operation, lhs, sk(rhs));
+        };
+        const auto zext = [&](const Rid value, const std::size_t width) {
+            return widen(value, width, false);
+        };
+        // `value` shifted by an unsigned xw amount; an amount of the width
+        // or more (or a negative one) shifts everything out.
+        const auto vshift = [&](const ShiftOperator operation,
+                                const Rid value, const Rid amount) {
+            const auto width = register_width(value);
+            const auto big = flag(BinaryOperator::greater_unsigned, amount,
+                konst(width - 1U, xw));
+            return choose(big, zeros(width),
+                shift_by(operation, value, choose(big, sk(0), amount)));
+        };
+        // 2**count - 1 in `width` bits (all ones from `width` on).
+        const auto low_ones = [&](const Rid count, const std::size_t width) {
+            const auto big = flag(BinaryOperator::greater_unsigned, count,
+                konst(width - 1U, xw));
+            const auto value = bop(BinaryOperator::subtract_unsigned,
+                shift_by(ShiftOperator::logical_left, konst(1U, width),
+                    choose(big, sk(0), count)),
+                konst(1U, width));
+            return choose(big, ones(width, width), value);
+        };
+        // find_leftmost (value, '1'): the index of the highest set bit, -1
+        // for zero, by a binary search over the width.
+        const auto leftmost = [&](const Rid value) {
+            const auto width = register_width(value);
+            std::size_t step = 1U;
+            while (step * 2U < width) {
+                step *= 2U;
+            }
+            auto rest = value;
+            auto index = sk(0);
+            for (;; step /= 2U) {
+                const auto high = shift_const(
+                    ShiftOperator::logical_right, rest, step);
+                const auto set = nonzero(high);
+                rest = choose(set, high, rest);
+                index = choose(set, xadd(index, sk(
+                    static_cast<std::int64_t>(step))), index);
+                if (step == 1U) {
+                    break;
+                }
+            }
+            return choose(is_zero(value), sk(-1), index);
+        };
+        // A W-bit register with sign, all-ones exponent and one fraction
+        // bit as asked (zerofp, qnanfp, pos_inffp, ... :4916-5022).
+        const auto pattern_of = [&](const FloatFormat format,
+                                    const bool negative,
+                                    const bool exponent_ones,
+                                    const std::optional<std::size_t> bit) {
+            const auto width = format.width();
+            const auto fraction = static_cast<std::size_t>(format.fraction);
+            PackedLogic4 pattern(width, Logic4::zero);
+            if (negative) {
+                pattern.set(width - 1U, Logic4::one);
+            }
+            if (exponent_ones) {
+                for (std::size_t index = fraction; index + 1U < width;
+                     ++index) {
+                    pattern.set(index, Logic4::one);
+                }
+            }
+            if (bit) {
+                pattern.set(*bit, Logic4::one);
+            }
+            return load_constant(std::move(pattern), bit2);
+        };
+        const auto qnan_of = [&](const FloatFormat format) {
+            return pattern_of(format, false, true, 0U);
+        };
+        const auto infinity_of = [&](const FloatFormat format) {
+            return pattern_of(format, false, true, std::nullopt);
+        };
+        const auto put_sign = [&](const Rid bits, const Rid sign) {
+            const auto width = register_width(bits);
+            const auto result = allocate_register(width,
+                register_domain(bits));
+            process_.operations.emplace_back(Insert { result, bits, sign,
+                static_cast<std::uint32_t>(width - 1U) });
+            return result;
+        };
+        const auto unknown_of = [&](const std::size_t width) {
+            return load_constant(PackedLogic4(width, Logic4::x), logic9);
+        };
+        const auto gfinish = [&](const Rid bits,
+                                 const std::optional<Rid> metavalue) {
+            const auto value = logic9_copy(bits);
+            return metavalue
+                ? choose(*metavalue, unknown_of(register_width(bits)), value)
+                : value;
+        };
+        const auto ghandled = [&](const Rid value) {
+            return HirVhdlIntrinsicAttempt { true, value };
+        };
+        const auto gassert = [&](const Rid holds, const char* message,
+                                 const runtime::simir::AssertionSeverity
+                                     severity) {
+            process_.operations.emplace_back(Assert { holds,
+                InternedString { hir_vhdl_native_report_prefix_
+                    + std::string { message } },
+                severity, runtime_source_location(span) });
+        };
+        const auto as_boolean = [&](const Rid one_bit) {
+            const auto destination = allocate_register(
+                1U, frontend::ValueDomain::Boolean);
+            process_.operations.emplace_back(
+                CopyRegister { destination, one_bit });
+            return destination;
+        };
+        const auto iw = static_cast<std::size_t>(
+            frontend::vhdl_predefined_integer_storage_width(
+                vhdl_integer_standard()));
+        const auto as_integer = [&](const Rid wide) {
+            const auto narrow = widen(wide, iw, true);
+            const auto destination = allocate_register(
+                iw, frontend::ValueDomain::Integer);
+            process_.operations.emplace_back(
+                CopyRegister { destination, narrow });
+            return destination;
+        };
+
+        // ---- Classfp (:567-629) of a two-state payload ----
+        struct GClass {
+            Rid sign;
+            Rid exponent;  // E bits
+            Rid fraction;  // F bits
+            Rid nan;       // nan or quiet_nan
+            Rid snan;      // nan (fraction bit -1 set)
+            Rid inf;
+            Rid zero;
+            Rid denormal;
+        };
+        const auto classify = [&](const Rid bits, const FloatFormat format,
+                                  const bool check_error) {
+            const auto e = static_cast<std::size_t>(format.exponent);
+            const auto f = static_cast<std::size_t>(format.fraction);
+            GClass c { };
+            c.sign = part(bits, e + f, 1U);
+            c.exponent = part(bits, f, e);
+            c.fraction = part(bits, 0U, f);
+            const auto exponent_ones = flag(BinaryOperator::equal, c.exponent,
+                ones(e, e));
+            const auto exponent_zero = is_zero(c.exponent);
+            const auto fraction_set = nonzero(c.fraction);
+            if (check_error) {
+                c.nan = land(exponent_ones, fraction_set);
+                c.snan = land(c.nan, part(bits, f - 1U, 1U));
+                c.inf = land(exponent_ones, lnot(fraction_set));
+            } else {
+                c.nan = konst(0U, 1U);
+                c.snan = konst(0U, 1U);
+                c.inf = konst(0U, 1U);
+            }
+            c.zero = land(exponent_zero, lnot(fraction_set));
+            c.denormal = land(exponent_zero, fraction_set);
+            return c;
+        };
+        // ---- break_number (:241-284): the significand (F+1 bits, the
+        // hidden bit of a normal number, of a denormal with denormalize
+        // off) and the exponent normalized by -1 ----
+        struct GBroken {
+            Rid significand;
+            Rid exponent;
+        };
+        const auto break_up = [&](const GClass& c, const FloatFormat format,
+                                  const bool denormalize) {
+            const auto f = static_cast<std::size_t>(format.fraction);
+            const auto bias = format.bias();
+            const auto field_zero = is_zero(c.exponent);
+            const auto hidden = denormalize
+                ? lnot(field_zero)
+                : lor(lnot(field_zero), c.denormal);
+            const auto significand = bop(BinaryOperator::bit_or,
+                zext(c.fraction, f + 1U),
+                shift_const(ShiftOperator::logical_left,
+                    zext(hidden, f + 1U), f));
+            const auto zero_exponent = denormalize
+                ? sk(-bias)
+                : choose(c.denormal, sk(-bias - 1), sk(-bias));
+            return GBroken { significand,
+                choose(field_zero, zero_exponent,
+                    xsub(zext(c.exponent, xw), sk(bias + 1))) };
+        };
+        // ---- normalize (:393-478) ----
+        const auto normalize = [&](const Rid fract_in,
+                                   const std::size_t nguard, const Rid expon,
+                                   const Rid sign, const Rid sticky,
+                                   const FloatFormat format,
+                                   const std::int64_t round,
+                                   const bool denormalize) {
+            const auto e = static_cast<std::size_t>(format.exponent);
+            const auto f = static_cast<std::size_t>(format.fraction);
+            const auto bias = format.bias();
+            const auto fw = std::max(register_width(fract_in), f + nguard + 1U);
+            const auto fract = zext(fract_in, fw);
+            const auto zero = is_zero(fract);
+            const auto present = lnot(zero);
+            const auto shiftr0 = xsub(leftmost(fract),
+                sk(static_cast<std::int64_t>(f + nguard)));
+            const auto exp = xadd(expon, shiftr0);
+            const auto under = denormalize
+                ? xcmp(BinaryOperator::less_equal_signed, exp, -bias - 1)
+                : xcmp(BinaryOperator::less_signed, exp, -bias - 1);
+            const auto in_range = xcmp(BinaryOperator::greater_equal_signed,
+                exp, -bias - format.fraction - 1);
+            const auto denormal_path = denormalize
+                ? land(present, land(under, in_range))
+                : konst(0U, 1U);
+            const auto zero_result = denormalize
+                ? lor(zero, land(under, lnot(in_range)))
+                : lor(zero, under);
+            const auto infinity_result = land(present, land(lnot(under),
+                xcmp(BinaryOperator::greater_signed, exp, bias - 1)));
+            const auto shiftr = choose(denormal_path,
+                xsub(sk(0), xadd(expon, sk(bias))), shiftr0);
+            const auto exp_effective = choose(denormal_path, sk(-bias - 1),
+                exp);
+            const auto non_negative = xcmp(
+                BinaryOperator::greater_equal_signed, shiftr, 0);
+            const auto positive = xcmp(BinaryOperator::greater_signed,
+                shiftr, 0);
+            const auto sfract = choose(non_negative,
+                vshift(ShiftOperator::logical_right, fract, shiftr),
+                vshift(ShiftOperator::logical_left, fract,
+                    xsub(sk(0), shiftr)));
+            auto rounds = konst(0U, 1U);
+            if (nguard > 0U && round != 3) {
+                // check_round (:179-223) with stickyx := sticky or
+                // smallfract (fract, shiftr-1) (:463-468).
+                const auto lost = nonzero(bop(BinaryOperator::bit_and, fract,
+                    low_ones(shiftr, fw)));
+                const auto stickyx = choose(positive, lor(sticky, lost),
+                    sticky);
+                if (round == 0) {
+                    const auto round_bit = part(sfract, nguard - 1U, 1U);
+                    const auto lowest = part(sfract, nguard, 1U);
+                    const auto below = nguard > 1U
+                        ? nonzero(bop(BinaryOperator::bit_and, sfract,
+                              ones(nguard - 1U, fw)))
+                        : konst(0U, 1U);
+                    rounds = land(round_bit, lor(lor(below, stickyx), lowest));
+                } else {
+                    const auto any = lor(nonzero(bop(BinaryOperator::bit_and,
+                                             sfract, ones(nguard, fw))),
+                        stickyx);
+                    rounds = land(any, round == 1 ? lnot(sign) : sign);
+                }
+            }
+            // rfract := sfract (F-1+nguard downto nguard); fp_round
+            // (:225-239) carries into the exponent when it is all ones.
+            const auto fraction = bop(BinaryOperator::bit_and,
+                shift_const(ShiftOperator::logical_right, sfract, nguard),
+                ones(f, fw));
+            const auto all_ones = flag(BinaryOperator::equal, fraction,
+                ones(f, fw));
+            const auto carry = land(rounds, all_ones);
+            const auto rexp = choose(carry, xadd(exp_effective, sk(1)),
+                exp_effective);
+            const auto rounded = choose(rounds,
+                choose(all_ones, zeros(fw),
+                    bop(BinaryOperator::add_unsigned, fraction,
+                        konst(1U, fw))),
+                fraction);
+            // rexpon := rexp (E-1 downto 0) with the top bit inverted.
+            const auto field = bop(BinaryOperator::bit_xor,
+                bop(BinaryOperator::bit_and, rexp, ones(e, xw)),
+                single(e - 1U, xw));
+            const auto width = format.width();
+            auto bits = bop(BinaryOperator::bit_or,
+                shift_const(ShiftOperator::logical_left,
+                    zext(part(field, 0U, e), width), f),
+                zext(part(rounded, 0U, f), width));
+            bits = choose(infinity_result, infinity_of(format), bits);
+            bits = choose(zero_result, zeros(width), bits);
+            // result (exponent_width) := sign (:476), zero and infinity too.
+            return put_sign(bits, sign);
+        };
+        // ---- resize (:2367-2471) of a two-state payload ----
+        const auto resize_bits = [&](const Rid bits, const FloatFormat from,
+                                     const FloatFormat to,
+                                     const std::int64_t round,
+                                     const bool check_error,
+                                     const bool denormalize_in,
+                                     const bool denormalize)
+            -> std::optional<Rid> {
+            if (from == to) {
+                return bits;
+            }
+            const bool reduce = from.exponent > to.exponent
+                || from.fraction > to.fraction;
+            const auto from_f = static_cast<std::size_t>(from.fraction);
+            const auto to_f = static_cast<std::size_t>(to.fraction);
+            const auto to_e = static_cast<std::size_t>(to.exponent);
+            const auto from_e = static_cast<std::size_t>(from.exponent);
+            // nguard => in_fraction_width - fraction_width is a NATURAL.
+            if (reduce && to.fraction > from.fraction && !denormalize_in) {
+                return std::nullopt;
+            }
+            const auto c = classify(bits, from, check_error);
+            const auto broken = break_up(c, from, denormalize_in);
+            Rid reduced { };
+            if (to.fraction > from.fraction && denormalize_in) {
+                reduced = normalize(shift_const(ShiftOperator::logical_left,
+                                        zext(broken.significand, to_f + 1U),
+                                        to_f - from_f),
+                    0U, broken.exponent, c.sign, konst(0U, 1U), to, round,
+                    denormalize);
+            } else {
+                reduced = normalize(broken.significand, from_f - to_f,
+                    broken.exponent, c.sign, konst(0U, 1U), to, round,
+                    denormalize);
+            }
+            // zerofp ("hate -0"), the infinities and qnanfp.
+            reduced = choose(c.zero, zeros(to.width()), reduced);
+            reduced = choose(c.inf, put_sign(infinity_of(to), c.sign),
+                reduced);
+            reduced = choose(c.nan, qnan_of(to), reduced);
+            if (reduce) {
+                return reduced;
+            }
+            // Size increase: the exponent re-biased (zero kept, all ones
+            // kept), the fraction padded with zeros, the sign copied.
+            Rid field = c.exponent;
+            if (to_e > from_e) {
+                const auto all = flag(BinaryOperator::equal, c.exponent,
+                    ones(from_e, from_e));
+                const auto moved = bop(BinaryOperator::add_unsigned,
+                    zext(c.exponent, to_e),
+                    konst((std::uint64_t { 1 } << (to_e - 1U))
+                            - (std::uint64_t { 1 } << (from_e - 1U)),
+                        to_e));
+                field = choose(c.zero, zeros(to_e),
+                    choose(all, ones(to_e, to_e), moved));
+            }
+            const auto width = to.width();
+            auto increased = bop(BinaryOperator::bit_or,
+                shift_const(ShiftOperator::logical_left, zext(field, width),
+                    to_f),
+                shift_const(ShiftOperator::logical_left,
+                    zext(c.fraction, width), to_f - from_f));
+            increased = put_sign(increased, c.sign);
+            return denormalize_in ? choose(c.denormal, reduced, increased)
+                                  : increased;
+        };
+        // ---- operands ----
+        struct GNum {
+            Rid bits;  // two-state payload, zero where a metavalue is
+            Rid metavalue;
+            Rid raw;   // the Logic9 value
+            FloatFormat format;
+        };
+        const auto float_value = [&](const semantic::ExpressionId id)
+            -> std::optional<GNum> {
+            const auto format = format_of(id);
+            if (!format || !supported(*format)) {
+                return std::nullopt;
+            }
+            const auto raw = lower_hir_expression(id, format->width());
+            if (!raw) {
+                return std::nullopt;
+            }
+            const auto metavalue = has_metavalue(*raw);
+            return GNum { zero_if(metavalue, *raw), metavalue, *raw,
+                *format };
+        };
+        // A magnitude `m` (unsigned) times 2**q rounded into `format` as
+        // to_float (REAL) :2551-2639 (`real` true: test_boundary's zero,
+        // denormal and infinity bounds) and to_float (INTEGER / SIGNED /
+        // UNSIGNED) :2641-2827 (infinity above expon_base) do it.
+        const auto from_magnitude = [&](const Rid m, const Rid q,
+                                        const Rid sign,
+                                        const FloatFormat format,
+                                        const std::int64_t round,
+                                        const bool denormalize,
+                                        const bool real) {
+            const auto e = static_cast<std::size_t>(format.exponent);
+            const auto f = static_cast<std::size_t>(format.fraction);
+            const auto bias = format.bias();
+            const auto mw = register_width(m);
+            const auto magnitude_zero = is_zero(m);
+            const auto log2 = xadd(leftmost(m), q);
+            const auto exp_min = 1 - bias;
+            Rid tiny = konst(0U, 1U);
+            Rid denormal = konst(0U, 1U);
+            if (real) {
+                if (denormalize) {
+                    tiny = xcmp(BinaryOperator::less_signed, log2,
+                        exp_min - format.fraction);
+                    denormal = land(lnot(tiny),
+                        xcmp(BinaryOperator::less_signed, log2, exp_min));
+                } else {
+                    tiny = xcmp(BinaryOperator::less_signed, log2,
+                        exp_min - 1);
+                }
+            }
+            const auto infinite = xcmp(BinaryOperator::greater_signed, log2,
+                real ? bias + 1 : bias);
+            // fract := floor (value * 2**(F - log2)), or for a denormal
+            // floor (value * 2**(expon_base - 1 + F)): the magnitude moved
+            // left by F and right by `sh`; the bits shifted out round.
+            const auto uw = mw + f + 2U;
+            const auto u = shift_const(ShiftOperator::logical_left,
+                zext(m, uw), f);
+            const auto sh = choose(denormal, xsub(sk(1 - bias), q),
+                leftmost(m));
+            const auto r = vshift(ShiftOperator::logical_right, u, sh);
+            Rid rounds = konst(0U, 1U);
+            if (round == 0) {
+                const auto round_bit = part(vshift(
+                    ShiftOperator::logical_right, u, xsub(sh, sk(1))), 0U, 1U);
+                const auto below = nonzero(bop(BinaryOperator::bit_and, u,
+                    low_ones(xsub(sh, sk(1)), uw)));
+                const auto positive = xcmp(BinaryOperator::greater_signed, sh,
+                    0);
+                rounds = land(positive, land(round_bit,
+                    lor(below, part(r, 0U, 1U))));
+            } else if (round != 3) {
+                const auto rest = nonzero(bop(BinaryOperator::bit_and, u,
+                    low_ones(sh, uw)));
+                rounds = land(rest, round == 1 ? lnot(sign) : sign);
+            }
+            const auto fraction = part(r, 0U, f);
+            const auto all_ones = flag(BinaryOperator::equal, fraction,
+                ones(f, f));
+            const auto field = choose(denormal, zeros(e),
+                part(xadd(log2, sk(bias)), 0U, e));
+            const auto rfield = choose(land(rounds, all_ones),
+                bop(BinaryOperator::add_unsigned, field, konst(1U, e)), field);
+            const auto rfraction = choose(rounds,
+                choose(all_ones, zeros(f),
+                    bop(BinaryOperator::add_unsigned, fraction,
+                        konst(1U, f))),
+                fraction);
+            const auto width = format.width();
+            auto bits = bop(BinaryOperator::bit_or,
+                shift_const(ShiftOperator::logical_left, zext(rfield, width),
+                    f),
+                zext(rfraction, width));
+            bits = choose(infinite, infinity_of(format), bits);
+            bits = choose(lor(tiny, magnitude_zero), zeros(width), bits);
+            // REAL: the sign of a negative argument stays on a zero result
+            // (:2572-2588); an integer zero is zerofp.
+            return put_sign(bits, real ? sign
+                                       : land(sign, lnot(magnitude_zero)));
+        };
+        const auto from_real = [&](const Rid real, const FloatFormat format,
+                                   const std::int64_t round,
+                                   const bool denormalize) {
+            const auto bits = to_two_state(real);
+            const auto field = part(bits, 52U, 11U);
+            const auto field_zero = is_zero(field);
+            const auto significand = bop(BinaryOperator::bit_or,
+                zext(part(bits, 0U, 52U), 53U),
+                shift_const(ShiftOperator::logical_left,
+                    zext(lnot(field_zero), 53U), 52U));
+            const auto q = choose(field_zero, sk(-1074),
+                xsub(zext(field, xw), sk(1075)));
+            // `arg_real < 0.0`: a negative zero is no negative number.
+            const auto negative = land(part(bits, 63U, 1U),
+                nonzero(significand));
+            return from_magnitude(significand, q, negative, format, round,
+                denormalize, true);
+        };
+        const auto from_integer = [&](const Rid value, const bool is_signed,
+                                      const FloatFormat format,
+                                      const std::int64_t round) {
+            const auto width = register_width(value) + 1U;
+            const auto wide = widen(to_two_state(value), width, is_signed);
+            const auto negative = is_signed ? part(wide, width - 1U, 1U)
+                                            : konst(0U, 1U);
+            const auto magnitude = choose(negative,
+                bop(BinaryOperator::subtract_unsigned, zeros(width), wide),
+                wide);
+            return from_magnitude(magnitude, sk(0), negative, format, round,
+                false, false);
+        };
+        // A FLOAT, REAL or INTEGER operand in `format` (the operators of a
+        // FLOAT and a REAL or INTEGER: `to_float (r, l'high, -l'low)`,
+        // :3734-3760, the instance's round_style and denormalize).
+        const auto numeric_value = [&](const semantic::ExpressionId id,
+                                       const FloatFormat format)
+            -> std::optional<GNum> {
+            if (hir_vhdl_float_valued(id)) {
+                return float_value(id);
+            }
+            if (hir_vhdl_expression_is_real(id)) {
+                const auto real = lower_hir_expression(id, 64U,
+                    ScalarKind::Real);
+                if (!real) {
+                    return std::nullopt;
+                }
+                const auto bits = from_real(*real, format, style.round,
+                    style.denormalize);
+                return GNum { bits, konst(0U, 1U), logic9_copy(bits),
+                    format };
+            }
+            if (hir_expression_domain(id, hir_process_scope_)
+                == std::optional { frontend::ValueDomain::Integer }) {
+                const auto width = hir_expression_width(id,
+                    hir_process_scope_).value_or(iw);
+                const auto integer = lower_hir_expression(id, width);
+                if (!integer) {
+                    return std::nullopt;
+                }
+                const auto bits = from_integer(*integer, true, format,
+                    style.round);
+                return GNum { bits, konst(0U, 1U), logic9_copy(bits),
+                    format };
+            }
+            return std::nullopt;
+        };
+        // The bits of a payload in `to` for the body's internal resize
+        // calls (round_style and check_error of the instance).
+        const auto widened = [&](const GNum& value, const FloatFormat to,
+                                 const bool denormalize) {
+            return resize_bits(value.bits, value.format, to,
+                instance_style.round, instance_style.check_error,
+                denormalize, denormalize);
+        };
+        const auto resize_failure = [&]() {
+            return gfail("resize to a format with more fraction and fewer "
+                         "exponent bits requires denormalize_in true "
+                         "(nguard is a NATURAL, :2420-2429)");
+        };
+        // std_ulogic "xor" of the raw sign bits (a metavalue gives 'X').
+        const auto raw_sign_xor = [&](const GNum& lhs, const GNum& rhs) {
+            const auto destination = allocate_register(1U, logic9);
+            process_.operations.emplace_back(Binary { BinaryOperator::bit_xor,
+                destination,
+                part(lhs.raw, lhs.format.width() - 1U, 1U),
+                part(rhs.raw, rhs.format.width() - 1U, 1U) });
+            return destination;
+        };
+        const auto with_logic_sign = [&](const Rid bits, const Rid use_raw,
+                                         const Rid raw_sign) {
+            const auto value = logic9_copy(bits);
+            const auto width = register_width(bits);
+            const auto result = allocate_register(width, logic9);
+            process_.operations.emplace_back(Insert { result, value,
+                choose(use_raw, raw_sign, part(value, width - 1U, 1U)),
+                static_cast<std::uint32_t>(width - 1U) });
+            return result;
+        };
+
+        // ---- add (:705-854) of two payloads without a metavalue ----
+        const auto add_bits = [&](const GNum& l, const GNum& r,
+                                  const FloatFormat out,
+                                  const bool check_error,
+                                  const bool r_negated)
+            -> std::optional<Rid> {
+            const auto g = static_cast<std::size_t>(style.guard);
+            const auto f = static_cast<std::size_t>(out.fraction);
+            const auto lc = classify(l.bits, l.format, check_error);
+            const auto rc = classify(r.bits, r.format, check_error);
+            const auto lres = widened(l, out, style.denormalize);
+            const auto rres = widened(r, out, style.denormalize);
+            if (!lres || !rres) {
+                return std::nullopt;
+            }
+            const auto lsign = part(*lres, out.width() - 1U, 1U);
+            const auto rsign_raw = part(*rres, out.width() - 1U, 1U);
+            const auto rsign = r_negated ? lnot(rsign_raw) : rsign_raw;
+            const auto bl = break_up(classify(*lres, out, false), out,
+                style.denormalize);
+            const auto br = break_up(classify(*rres, out, false), out,
+                style.denormalize);
+            const auto fw = f + 2U + g;
+            const auto high = static_cast<std::int64_t>(fw - 1U);
+            const auto fractl = shift_const(ShiftOperator::logical_left,
+                zext(bl.significand, fw), g);
+            const auto fractr = shift_const(ShiftOperator::logical_left,
+                zext(br.significand, fw), g);
+            const auto shiftx = xsub(bl.exponent, br.exponent);
+            const auto far_right = xcmp(BinaryOperator::less_signed, shiftx,
+                -high);
+            const auto below_zero = xcmp(BinaryOperator::less_signed, shiftx,
+                0);
+            const auto same_exponent = xcmp(BinaryOperator::equal, shiftx, 0);
+            const auto far_left = xcmp(BinaryOperator::greater_signed, shiftx,
+                high);
+            const auto right_first = lor(far_right, below_zero);
+            const auto r_larger = flag(BinaryOperator::greater_unsigned,
+                fractr, fractl);
+            const auto count = xsub(sk(0), shiftx);
+            const auto zero = zeros(fw);
+            const auto fractc = choose(right_first, fractr,
+                choose(same_exponent, choose(r_larger, fractr, fractl),
+                    fractl));
+            const auto rexpon = choose(right_first, br.exponent, bl.exponent);
+            const auto leftright = choose(right_first, konst(0U, 1U),
+                choose(same_exponent, lnot(r_larger), konst(1U, 1U)));
+            const auto fracts_shifted = choose(far_right, zero,
+                choose(below_zero,
+                    vshift(ShiftOperator::logical_right, fractl, count),
+                    choose(same_exponent, choose(r_larger, fractl, fractr),
+                        choose(far_left, zero,
+                            vshift(ShiftOperator::logical_right, fractr,
+                                shiftx)))));
+            const auto sticky_b = nonzero(bop(BinaryOperator::bit_and, fractl,
+                low_ones(xadd(count, sk(1)), fw)));
+            const auto sticky_e = nonzero(bop(BinaryOperator::bit_and, fractr,
+                low_ones(xadd(shiftx, sk(1)), fw)));
+            const auto sticky = choose(far_right, nonzero(fractl),
+                choose(below_zero, sticky_b,
+                    choose(same_exponent, konst(0U, 1U),
+                        choose(far_left, nonzero(fractr), sticky_e))));
+            const auto fracts = bop(BinaryOperator::bit_or, fracts_shifted,
+                zext(sticky, fw));
+            const auto same_sign = flag(BinaryOperator::equal, lsign, rsign);
+            const auto ufract = choose(same_sign,
+                bop(BinaryOperator::add_unsigned, fractc, fracts),
+                bop(BinaryOperator::subtract_unsigned, fractc, fracts));
+            auto sign = choose(same_sign, lsign,
+                choose(leftright, lsign, rsign));
+            sign = choose(is_zero(ufract), konst(0U, 1U), sign);
+            auto result = normalize(ufract, g, rexpon, sign, sticky, out,
+                style.round, style.denormalize);
+            // The special classes in the body's order of precedence.
+            const auto rneg = r_negated ? lnot(rc.sign) : rc.sign;
+            const auto l_pos_inf = land(lc.inf, lnot(lc.sign));
+            const auto l_neg_inf = land(lc.inf, lc.sign);
+            const auto r_pos_inf = land(rc.inf, lnot(rneg));
+            const auto r_neg_inf = land(rc.inf, rneg);
+            result = choose(land(land(lc.zero, lc.sign), land(rc.zero, rneg)),
+                pattern_of(out, true, false, std::nullopt), result);
+            result = choose(lor(l_neg_inf, r_neg_inf),
+                pattern_of(out, true, true, std::nullopt), result);
+            result = choose(lor(l_pos_inf, r_pos_inf), infinity_of(out),
+                result);
+            result = choose(lor(land(l_pos_inf, r_neg_inf),
+                                land(l_neg_inf, r_pos_inf)),
+                qnan_of(out), result);
+            return choose(lor(lc.nan, rc.nan), qnan_of(out), result);
+        };
+        // ---- multiply (:876-982) ----
+        const auto multiply_bits = [&](const GNum& l, const GNum& r,
+                                       const FloatFormat out)
+            -> std::optional<Rid> {
+            const auto g = static_cast<std::size_t>(style.guard);
+            const auto f = static_cast<std::size_t>(out.fraction);
+            const auto lc = classify(l.bits, l.format, style.check_error);
+            const auto rc = classify(r.bits, r.format, style.check_error);
+            const auto lres = widened(l, out, style.denormalize);
+            const auto rres = widened(r, out, style.denormalize);
+            if (!lres || !rres) {
+                return std::nullopt;
+            }
+            const auto lrc = classify(*lres, out, false);
+            const auto rrc = classify(*rres, out, false);
+            const auto bl = break_up(lrc, out, style.denormalize);
+            const auto br = break_up(rrc, out, style.denormalize);
+            const auto pw = 2U * f + 2U;
+            const auto sig_l = zext(bl.significand, pw);
+            const auto sig_r = zext(br.significand, pw);
+            const auto top = sk(static_cast<std::int64_t>(f));
+            const auto shift_l = xsub(top, leftmost(bl.significand));
+            const auto shift_r = xsub(top, leftmost(br.significand));
+            const auto fract_r = choose(rrc.denormal,
+                vshift(ShiftOperator::logical_left, sig_r, shift_r), sig_r);
+            const auto fract_l = choose(rrc.denormal, sig_l,
+                choose(lrc.denormal,
+                    vshift(ShiftOperator::logical_left, sig_l, shift_l),
+                    sig_l));
+            const auto shifty = choose(rrc.denormal, shift_r,
+                choose(lrc.denormal, shift_l, sk(0)));
+            const auto rexpon = xadd(
+                xsub(xadd(bl.exponent, br.exponent), shifty), sk(1));
+            // rfract := fractl * fractr (2F+2 bits); sfract its top F+2+g
+            // bits, the rest the sticky bit.
+            const auto product = bop(BinaryOperator::multiply_unsigned,
+                bop(BinaryOperator::bit_and, fract_l, ones(f + 1U, pw)),
+                bop(BinaryOperator::bit_and, fract_r, ones(f + 1U, pw)));
+            const auto keep = f + 2U + g;
+            Rid sfract { };
+            Rid sticky { };
+            if (keep <= pw) {
+                const auto drop = pw - keep;
+                sfract = shift_const(ShiftOperator::logical_right, product,
+                    drop);
+                sticky = drop == 0U
+                    ? konst(0U, 1U)
+                    : nonzero(bop(BinaryOperator::bit_and, product,
+                          ones(drop, pw)));
+            } else {
+                sfract = shift_const(ShiftOperator::logical_left,
+                    zext(product, keep), keep - pw);
+                sticky = konst(0U, 1U);
+            }
+            const auto sign = flag(BinaryOperator::bit_xor, lc.sign, rc.sign);
+            auto result = normalize(sfract, g, rexpon, sign, sticky, out,
+                style.round, style.denormalize);
+            result = choose(lor(lc.inf, rc.inf),
+                put_sign(infinity_of(out), sign), result);
+            result = choose(lor(land(lc.inf, rc.zero), land(rc.inf, lc.zero)),
+                qnan_of(out), result);
+            return choose(lor(lc.nan, rc.nan), qnan_of(out), result);
+        };
+        // ---- divide (:1111-1258), the general case of two finite
+        // nonzero payloads: short_divide's floor quotient, sticky '1' ----
+        const auto divide_bits = [&](const GNum& l, const GNum& r,
+                                     const FloatFormat out)
+            -> std::optional<Rid> {
+            const auto g = static_cast<std::size_t>(style.guard);
+            const auto f = static_cast<std::size_t>(out.fraction);
+            const auto lres = widened(l, out, style.denormalize);
+            const auto rres = widened(r, out, style.denormalize);
+            if (!lres || !rres) {
+                return std::nullopt;
+            }
+            const auto lrc = classify(*lres, out, false);
+            const auto rrc = classify(*rres, out, false);
+            const auto bl = break_up(lrc, out, style.denormalize);
+            const auto br = break_up(rrc, out, style.denormalize);
+            const auto top = sk(static_cast<std::int64_t>(f));
+            const auto shift_r = xsub(top, leftmost(br.significand));
+            const auto shift_l = xsub(top, leftmost(bl.significand));
+            const auto qw = 2U * (f + g) + 2U;
+            const auto urfract = choose(rrc.denormal,
+                vshift(ShiftOperator::logical_left,
+                    zext(br.significand, qw), shift_r),
+                zext(br.significand, qw));
+            const auto ulfract = choose(lrc.denormal,
+                vshift(ShiftOperator::logical_left,
+                    zext(bl.significand, qw), shift_l),
+                zext(bl.significand, qw));
+            auto rexpon = xsub(xsub(bl.exponent, br.exponent), sk(2));
+            rexpon = choose(rrc.denormal, xadd(rexpon, shift_r), rexpon);
+            rexpon = choose(lrc.denormal, xsub(rexpon, shift_l), rexpon);
+            // fractl: ulfract at the top of 2(F+g)+2 bits; fractr: urfract
+            // above g guard bits.
+            const auto dividend = shift_const(ShiftOperator::logical_left,
+                ulfract, f + 2U * g + 1U);
+            const auto divisor = shift_const(ShiftOperator::logical_left,
+                urfract, g);
+            const auto safe = choose(is_zero(divisor), konst(1U, qw),
+                divisor);
+            const auto quotient = bop(BinaryOperator::divide_unsigned,
+                dividend, safe);
+            const auto sfract = bop(BinaryOperator::bit_and, quotient,
+                ones(f + 2U + g, qw));
+            const auto sign = flag(BinaryOperator::bit_xor,
+                part(l.bits, l.format.width() - 1U, 1U),
+                part(r.bits, r.format.width() - 1U, 1U));
+            return normalize(sfract, g, rexpon, sign, konst(1U, 1U), out,
+                style.round, style.denormalize);
+        };
+        // ---- remainder (:1568-1671) of two payloads, `check_error`
+        // classes ----
+        const auto remainder_bits = [&](const GNum& l, const GNum& r,
+                                        const FloatFormat out,
+                                        const bool check_error)
+            -> std::optional<Rid> {
+            const auto g = static_cast<std::size_t>(style.guard);
+            const auto f = static_cast<std::size_t>(out.fraction);
+            const auto lc = classify(l.bits, l.format, check_error);
+            const auto rc = classify(r.bits, r.format, check_error);
+            const auto lres = widened(l, out, style.denormalize);
+            const auto rres = widened(r, out, style.denormalize);
+            if (!lres || !rres) {
+                return std::nullopt;
+            }
+            const auto bl = break_up(classify(*lres, out, false), out,
+                style.denormalize);
+            const auto br = break_up(classify(*rres, out, false), out,
+                style.denormalize);
+            const auto rw = f + g + 1U;
+            const auto fractl = shift_const(ShiftOperator::logical_left,
+                zext(bl.significand, rw), g);
+            auto fractr = shift_const(ShiftOperator::logical_left,
+                zext(br.significand, rw), g);
+            const auto shifty = xsub(bl.exponent, br.exponent);
+            const auto positive = xcmp(BinaryOperator::greater_signed, shifty,
+                0);
+            fractr = choose(positive,
+                vshift(ShiftOperator::logical_right, fractr, shifty), fractr);
+            const auto rexpon = choose(positive, xadd(br.exponent, shifty),
+                br.exponent);
+            const auto vanished = is_zero(fractr);
+            const auto rfract = bop(BinaryOperator::modulo_unsigned, fractl,
+                choose(vanished, konst(1U, rw), fractr));
+            const auto sign = part(*lres, out.width() - 1U, 1U);
+            auto result = normalize(rfract, g, rexpon, sign, konst(0U, 1U),
+                out, style.round, style.denormalize);
+            result = choose(vanished, zeros(out.width()), result);
+            // abs (l) < abs (r): the magnitudes compare as patterns.
+            const auto magnitude = [&](const Rid bits) {
+                return bop(BinaryOperator::bit_and, bits,
+                    ones(out.width() - 1U, out.width()));
+            };
+            const auto smaller = flag(BinaryOperator::less_unsigned,
+                magnitude(*lres), magnitude(*rres));
+            const auto l_as_out = resize_bits(l.bits, l.format, out,
+                instance_style.round, instance_style.check_error,
+                instance_style.denormalize, instance_style.denormalize);
+            // fpresult := l: the value as given (its own format).
+            result = choose(smaller,
+                l.format == out ? l.bits : (l_as_out ? *l_as_out : *lres),
+                result);
+            result = choose(rc.inf, zeros(out.width()), result);
+            const auto invalid = lor(lor(lc.nan, rc.nan),
+                lor(lc.inf, rc.zero));
+            return choose(invalid, qnan_of(out), result);
+        };
+        // ---- eq / lt / gt (:1816-1987) ----
+        enum class Relation { eq, lt, gt };
+        const auto relation_bits = [&](const GNum& l, const GNum& r,
+                                       const Relation relation,
+                                       const bool check_error)
+            -> std::optional<Rid> {
+            const auto out = common_format(l.format, r.format);
+            const auto lres = widened(l, out, style.denormalize);
+            const auto rres = widened(r, out, style.denormalize);
+            if (!lres || !rres) {
+                return std::nullopt;
+            }
+            const auto lc = classify(l.bits, l.format, check_error);
+            const auto rc = classify(r.bits, r.format, check_error);
+            const auto f = static_cast<std::size_t>(out.fraction);
+            const auto e = static_cast<std::size_t>(out.exponent);
+            Rid result { };
+            if (relation == Relation::eq) {
+                result = lor(land(lc.zero, rc.zero),
+                    flag(BinaryOperator::equal, *lres, *rres));
+            } else {
+                const auto lsign = part(*lres, out.width() - 1U, 1U);
+                const auto rsign = part(*rres, out.width() - 1U, 1U);
+                const auto expl = part(*lres, f, e);
+                const auto expr = part(*rres, f, e);
+                const auto fractl = part(*lres, 0U, f);
+                const auto fractr = part(*rres, 0U, f);
+                const bool less = relation == Relation::lt;
+                const auto smaller = [&](const Rid a, const Rid b) {
+                    return flag(BinaryOperator::less_unsigned, a, b);
+                };
+                const auto positive_order = less
+                    ? choose(flag(BinaryOperator::equal, expl, expr),
+                          smaller(fractl, fractr), smaller(expl, expr))
+                    : choose(flag(BinaryOperator::equal, expl, expr),
+                          smaller(fractr, fractl), smaller(expr, expl));
+                const auto negative_order = less
+                    ? choose(flag(BinaryOperator::equal, expl, expr),
+                          smaller(fractr, fractl), smaller(expr, expl))
+                    : choose(flag(BinaryOperator::equal, expl, expr),
+                          smaller(fractl, fractr), smaller(expl, expr));
+                const auto same_sign = flag(BinaryOperator::equal, lsign,
+                    rsign);
+                // -0 < 0 and 0 > -0 are false; otherwise the sign decides.
+                const auto zero_pair = less
+                    ? land(land(lc.zero, lc.sign), land(rc.zero, lnot(rc.sign)))
+                    : land(land(lc.zero, lnot(lc.sign)), land(rc.zero, rc.sign));
+                const auto by_sign = less ? land(lsign, lnot(rsign))
+                                          : land(lnot(lsign), rsign);
+                result = choose(same_sign,
+                    choose(lsign, negative_order, positive_order),
+                    land(lnot(zero_pair), by_sign));
+            }
+            if (check_error) {
+                // Unordered (:4870-4885): a NaN or a metavalue operand.
+                const auto unordered = lor(lor(lc.nan, rc.nan),
+                    lor(l.metavalue, r.metavalue));
+                result = land(result, lnot(unordered));
+            }
+            return result;
+        };
+
+        const auto operand_count = source.operands.size();
+        const auto float_at = [&](const std::size_t position)
+            -> std::optional<GNum> {
+            const auto actual = actual_at(position);
+            if (!actual || !hir_vhdl_float_valued(*actual)) {
+                return std::nullopt;
+            }
+            return float_value(*actual);
+        };
+        const auto template_name = hir_vhdl_template_name(expression_id,
+            semantic::VhdlNativePackage::ieee_float_generic_pkg);
+
+        // ===== the unary "-" and "abs" (:673-703) =====
+        if (is_unary) {
+            const auto operand = float_value(source.operands.front());
+            if (!operand) {
+                return gfail("the FLOAT operand of '" + source.text
+                    + "' has no supported format");
+            }
+            const auto width = operand->format.width();
+            if (source.operator_symbol == support::VhdlOperator::abs) {
+                auto pattern = PackedLogic4(width, Logic4::x);
+                pattern.set(width - 1U, Logic4::zero);
+                return ghandled(choose(operand->metavalue,
+                    load_constant(pattern.promoted_to_logic9(), logic9),
+                    logic9_copy(put_sign(operand->bits, konst(0U, 1U)))));
+            }
+            return ghandled(gfinish(
+                put_sign(operand->bits, lnot(part(operand->bits, width - 1U,
+                    1U))),
+                operand->metavalue));
+        }
+
+        // ===== the arithmetic operators and their named forms =====
+        enum class Operation {
+            add, subtract, multiply, divide, remainder, modulo,
+            eq, ne, lt, le, gt, ge
+        };
+        std::optional<Operation> operation;
+        if (is_binary) {
+            using Op = support::VhdlOperator;
+            const auto op = source.operator_symbol;
+            operation = op == Op::plus ? Operation::add
+                : op == Op::minus      ? Operation::subtract
+                : op == Op::times      ? Operation::multiply
+                : op == Op::divide     ? Operation::divide
+                : op == Op::rem        ? Operation::remainder
+                : op == Op::mod        ? Operation::modulo
+                : op == Op::eq         ? Operation::eq
+                : op == Op::ne         ? Operation::ne
+                : op == Op::lt         ? Operation::lt
+                : op == Op::le         ? Operation::le
+                : op == Op::gt         ? Operation::gt
+                                       : Operation::ge;
+        } else {
+            switch (name) {
+            case Name::add: operation = Operation::add; break;
+            case Name::subtract: operation = Operation::subtract; break;
+            case Name::multiply: operation = Operation::multiply; break;
+            case Name::divide: operation = Operation::divide; break;
+            case Name::remainder: operation = Operation::remainder; break;
+            case Name::modulo: operation = Operation::modulo; break;
+            case Name::eq: operation = Operation::eq; break;
+            case Name::ne: operation = Operation::ne; break;
+            case Name::lt: operation = Operation::lt; break;
+            case Name::le: operation = Operation::le; break;
+            case Name::gt: operation = Operation::gt; break;
+            case Name::ge: operation = Operation::ge; break;
+            default: break;
+            }
+        }
+        if (operation) {
+            if (operand_count < 2U) {
+                return gfail("floating operator '" + source.text
+                    + "' requires two operands");
+            }
+            const auto first = is_binary ? std::optional { source.operands[0] }
+                                         : actual_at(0U);
+            const auto second = is_binary
+                ? std::optional { source.operands[1] }
+                : actual_at(1U);
+            if (!first || !second) {
+                return gfail("floating operator '" + source.text
+                    + "' requires two operands");
+            }
+            // The FLOAT operand's format converts a REAL or INTEGER one.
+            const auto lformat = format_of(*first);
+            const auto rformat = format_of(*second);
+            const auto own = lformat ? *lformat
+                : rformat              ? *rformat
+                                       : FloatFormat { };
+            const auto l = numeric_value(*first, lformat.value_or(own));
+            const auto r = l ? numeric_value(*second, rformat.value_or(own))
+                             : std::nullopt;
+            if (!l || !r) {
+                return gfail("floating operator '" + source.text
+                    + "' requires FLOAT, REAL or INTEGER operands of a "
+                      "supported format");
+            }
+            const auto out = common_format(l->format, r->format);
+            const auto metavalue = lor(l->metavalue, r->metavalue);
+            const auto relation = [&](const Relation kind,
+                                      const bool check_error,
+                                      const bool invert) {
+                const auto value = relation_bits(*l, *r, kind, check_error);
+                if (!value) {
+                    return resize_failure();
+                }
+                return ghandled(as_boolean(invert ? lnot(*value) : *value));
+            };
+            switch (*operation) {
+            case Operation::eq:
+                return relation(Relation::eq, style.check_error, false);
+            case Operation::ne: {
+                // not (eq (check_error => false) and not Unordered).
+                const auto equal = relation_bits(*l, *r, Relation::eq, false);
+                if (!equal) {
+                    return resize_failure();
+                }
+                const auto lc = classify(l->bits, l->format, true);
+                const auto rc = classify(r->bits, r->format, true);
+                auto holds = *equal;
+                if (style.check_error) {
+                    holds = land(holds, lnot(lor(lor(lc.nan, rc.nan),
+                        metavalue)));
+                }
+                return ghandled(as_boolean(lnot(holds)));
+            }
+            case Operation::lt:
+                return relation(Relation::lt, style.check_error, false);
+            case Operation::gt:
+                return relation(Relation::gt, style.check_error, false);
+            case Operation::le:
+            case Operation::ge: {
+                // not gt/lt (check_error => false) and not Unordered.
+                const auto opposite = relation_bits(*l, *r,
+                    *operation == Operation::le ? Relation::gt : Relation::lt,
+                    false);
+                if (!opposite) {
+                    return resize_failure();
+                }
+                auto holds = lnot(*opposite);
+                if (style.check_error) {
+                    const auto lc = classify(l->bits, l->format, true);
+                    const auto rc = classify(r->bits, r->format, true);
+                    holds = land(holds, lnot(lor(lor(lc.nan, rc.nan),
+                        metavalue)));
+                }
+                return ghandled(as_boolean(holds));
+            }
+            case Operation::add:
+            case Operation::subtract: {
+                const auto value = add_bits(*l, *r, out, style.check_error,
+                    *operation == Operation::subtract);
+                if (!value) {
+                    return resize_failure();
+                }
+                return ghandled(gfinish(*value, metavalue));
+            }
+            case Operation::multiply: {
+                const auto value = multiply_bits(*l, *r, out);
+                if (!value) {
+                    return resize_failure();
+                }
+                return ghandled(gfinish(*value, metavalue));
+            }
+            case Operation::remainder: {
+                const auto value = remainder_bits(*l, *r, out,
+                    style.check_error);
+                if (!value) {
+                    return resize_failure();
+                }
+                return ghandled(gfinish(*value, metavalue));
+            }
+            case Operation::modulo: {
+                // modulo (:1673-1732): remainder (abs l, abs r,
+                // check_error => false), negated for a negative l, then
+                // add (remres, r, check_error => false) when the signs
+                // differ and remres /= 0.
+                const auto lc = classify(l->bits, l->format,
+                    style.check_error);
+                const auto rc = classify(r->bits, r->format,
+                    style.check_error);
+                const auto magnitude = [&](const GNum& value) {
+                    const auto width = value.format.width();
+                    return GNum { bop(BinaryOperator::bit_and, value.bits,
+                                      ones(width - 1U, width)),
+                        value.metavalue, value.raw, value.format };
+                };
+                const auto core = remainder_bits(magnitude(*l), magnitude(*r),
+                    out, false);
+                if (!core) {
+                    return resize_failure();
+                }
+                const auto negative = flag(BinaryOperator::equal,
+                    lc.sign, konst(1U, 1U));
+                const auto signed_core = choose(negative,
+                    put_sign(*core, lnot(part(*core, out.width() - 1U, 1U))),
+                    *core);
+                const auto core_zero = is_zero(bop(BinaryOperator::bit_and,
+                    signed_core, ones(out.width() - 1U, out.width())));
+                const auto same_sign = flag(BinaryOperator::equal, lc.sign,
+                    rc.sign);
+                const auto sum = add_bits(
+                    GNum { signed_core, konst(0U, 1U), signed_core, out }, *r,
+                    out, false, false);
+                if (!sum) {
+                    return resize_failure();
+                }
+                auto result = choose(lor(same_sign, core_zero), signed_core,
+                    *sum);
+                result = choose(rc.inf, zeros(out.width()), result);
+                result = choose(lor(lor(lc.nan, rc.nan),
+                                    lor(lc.inf, rc.zero)),
+                    qnan_of(out), result);
+                return ghandled(gfinish(result, metavalue));
+            }
+            case Operation::divide: {
+                // The class of r decides first (:1135-1172), then the class
+                // of l (:1173-1192); zeros and infinities take the sign
+                // `l(l'high) xor r(r'high)` as written.
+                const auto lc = classify(l->bits, l->format,
+                    style.check_error);
+                const auto rc = classify(r->bits, r->format,
+                    style.check_error);
+                const auto lmeta = l->metavalue;
+                const auto rmeta = r->metavalue;
+                const auto lzero = land(lc.zero, lnot(lmeta));
+                const auto rnormal = lnot(lor(lor(rc.nan, rc.inf),
+                    lor(rc.zero, rmeta)));
+                const auto holds = lnot(land(land(rc.zero, lnot(rmeta)),
+                    lnot(lor(lzero, lc.nan))));
+                gassert(holds, "DIVIDE: Floating Point divide by zero",
+                    runtime::simir::AssertionSeverity::error);
+                const auto general = divide_bits(*l, *r, out);
+                if (!general) {
+                    return resize_failure();
+                }
+                const auto sign = flag(BinaryOperator::bit_xor, lc.sign,
+                    rc.sign);
+                const auto zero_signed = put_sign(zeros(out.width()), sign);
+                const auto infinity_signed = put_sign(infinity_of(out), sign);
+                auto finite_divisor = choose(lc.zero, zero_signed, *general);
+                finite_divisor = choose(lc.inf, infinity_signed,
+                    finite_divisor);
+                finite_divisor = choose(lc.nan, qnan_of(out),
+                    finite_divisor);
+                // lc.zero also holds for a metavalue (its payload reads as
+                // zeros): an unknown l divided by zero is the infinity.
+                const auto zero_divisor = choose(lor(lzero, lc.nan),
+                    qnan_of(out), infinity_signed);
+                const auto inf_divisor = choose(lor(lc.inf, lc.nan),
+                    qnan_of(out), zero_signed);
+                auto bits = choose(rc.zero, zero_divisor,
+                    choose(rc.inf, inf_divisor, finite_divisor));
+                bits = choose(rc.nan, qnan_of(out), bits);
+                const auto raw_sign = land(lmeta, lor(rc.inf, rc.zero));
+                const auto unknown = lor(rmeta, land(rnormal, lmeta));
+                return ghandled(choose(unknown, unknown_of(out.width()),
+                    with_logic_sign(bits, raw_sign,
+                        raw_sign_xor(*l, *r))));
+            }
+            }
+        }
+
+        // ===== constants (:4916-5022): zerofp, nanfp, ... =====
+        if (float_constant_name(name)) {
+            const auto format = *result_format;
+            const auto f = static_cast<std::size_t>(format.fraction);
+            const auto value = name == Name::neg_zerofp
+                ? pattern_of(format, true, false, std::nullopt)
+                : name == Name::nanfp ? pattern_of(format, false, true, f - 1U)
+                : name == Name::qnanfp ? qnan_of(format)
+                : name == Name::pos_inffp ? infinity_of(format)
+                : name == Name::neg_inffp
+                ? pattern_of(format, true, true, std::nullopt)
+                : zeros(format.width());
+            return ghandled(logic9_copy(value));
+        }
+
+        // ===== to_float (:2551-2876) =====
+        if (name == Name::to_float) {
+            const auto format = *result_format;
+            const auto written_argument = actual_at(0U);
+            if (!written_argument) {
+                return gfail("to_float requires its first argument");
+            }
+            const auto argument = *written_argument;
+            auto kind = Provided::none;
+            if (const auto subtype = hir_vhdl_expression_subtype(argument)) {
+                kind = subtype->provided_type;
+                if (kind == Provided::none) {
+                    if (const auto effective
+                        = hir_effective_vhdl_subtype(*subtype)) {
+                        kind = effective->provided_type;
+                    }
+                }
+            }
+            const auto width = hir_expression_width(argument,
+                hir_process_scope_).value_or(0U);
+            if (kind == Provided::std_ulogic_vector
+                || kind == Provided::std_logic_vector) {
+                // The bits reinterpreted (:2844-2858); another length is a
+                // length mismatch (10.6.2.1).
+                if (width != format.width()) {
+                    return fail("FSIM-ELAB-VHARRAY-006",
+                        "to_float of a vector of " + std::to_string(width)
+                            + " elements into a FLOAT of "
+                            + std::to_string(format.width())
+                            + " elements (IEEE 1076-2019 10.6.2.1)");
+                }
+                return { true, lower_hir_expression(argument, width) };
+            }
+            if (kind == Provided::numeric_std_unsigned
+                || kind == Provided::numeric_std_signed) {
+                if (width == 0U) {
+                    return gfail("to_float of a null UNSIGNED/SIGNED");
+                }
+                const auto raw = lower_hir_expression(argument, width);
+                if (!raw) {
+                    return { true, std::nullopt };
+                }
+                const auto metavalue = has_metavalue(*raw);
+                return ghandled(gfinish(from_integer(zero_if(metavalue, *raw),
+                                            kind
+                                                == Provided::numeric_std_signed,
+                                            format, style.round),
+                    metavalue));
+            }
+            if (hir_vhdl_float_valued(argument)) {
+                return gfail("to_float requires an INTEGER, REAL, UNSIGNED, "
+                             "SIGNED or bit vector operand");
+            }
+            const auto converted = numeric_value(argument, format);
+            if (!converted) {
+                return gfail("to_float requires an INTEGER, REAL, UNSIGNED, "
+                             "SIGNED or bit vector operand");
+            }
+            return ghandled(logic9_copy(converted->bits));
+        }
+
+        // ===== resize / to_float32 / to_float64 / to_float128
+        // (:2367-2548) =====
+        if (name == Name::resize || name == Name::to_float32
+            || name == Name::to_float64 || name == Name::to_float128) {
+            const auto operand = float_at(0U);
+            if (!operand) {
+                return gfail(template_name
+                    + " requires a FLOAT operand of a supported format");
+            }
+            const auto to = *result_format;
+            const auto from = operand->format;
+            if (from == to) {
+                // The same size: the bits as given (:2455-2471).
+                return { true, operand->raw };
+            }
+            const bool reduce = from.exponent > to.exponent
+                || from.fraction > to.fraction;
+            // denormalize_in and denormalize: the written arguments (formal
+            // positions 5 and 6 of the sizes form, 4 and 5 of size_res),
+            // else float_denormalize; round_style and check_error as for
+            // every other subprogram.
+            const auto second = actual_at(1U);
+            const bool size_res_form = second
+                && hir_vhdl_float_valued(*second);
+            const bool sizes_form = name == Name::resize && !size_res_form;
+            const std::size_t base = name == Name::resize
+                ? (sizes_form ? 3U : 2U)
+                : 1U;
+            const auto flag_at = [&](const std::size_t position)
+                -> std::optional<bool> {
+                const auto actual = actual_at(position);
+                if (!actual) {
+                    return style.denormalize;
+                }
+                const auto value = hir_constant_integer(*actual);
+                if (!value || *value < 0 || *value > 1) {
+                    return std::nullopt;
+                }
+                return *value != 0;
+            };
+            const auto value_at = [&](const std::size_t position,
+                                      const std::int64_t fallback,
+                                      const std::int64_t high)
+                -> std::optional<std::int64_t> {
+                const auto actual = actual_at(position);
+                if (!actual) {
+                    return fallback;
+                }
+                const auto value = hir_constant_integer(*actual);
+                if (!value || *value < 0 || *value > high) {
+                    return std::nullopt;
+                }
+                return value;
+            };
+            const auto round = value_at(base, instance_style.round, 3);
+            const auto check = value_at(base + 1U,
+                instance_style.check_error ? 1 : 0, 1);
+            const auto denormalize_in = flag_at(base + 2U);
+            const auto denormalize = flag_at(base + 3U);
+            if (!round || !check || !denormalize_in || !denormalize) {
+                return fail("FSIM-ELAB-VHFLT-001",
+                    "the round_style, check_error, denormalize_in and "
+                    "denormalize arguments of " + template_name
+                        + " must be locally static values of their types");
+            }
+            const auto value = resize_bits(operand->bits, from, to, *round,
+                *check != 0, *denormalize_in, *denormalize);
+            if (!value) {
+                return resize_failure();
+            }
+            if (reduce) {
+                return ghandled(gfinish(*value, operand->metavalue));
+            }
+            // A size increase copies the bits as written; a metavalue keeps
+            // them where the exponent is copied unchanged.
+            if (from.exponent == to.exponent) {
+                const auto pad = to.fraction - from.fraction;
+                const auto raw_wide = zext(operand->raw, to.width());
+                const auto moved = allocate_register(to.width(), logic9);
+                process_.operations.emplace_back(Shift {
+                    ShiftOperator::logical_left, moved, raw_wide,
+                    konst(static_cast<std::uint64_t>(pad), xw), false });
+                return ghandled(choose(operand->metavalue, moved,
+                    logic9_copy(*value)));
+            }
+            return ghandled(gfinish(*value, operand->metavalue));
+        }
+
+        // ===== bit conversions (:372-391), copysign (:4560-4565),
+        // Is_Negative (:1807-1814) =====
+        if (packed_result_name(name)) {
+            const auto operand = actual_at(0U);
+            const auto format = operand ? format_of(*operand) : std::nullopt;
+            if (!format || operand_count != 1U) {
+                return gfail("FLOAT vector conversion requires one FLOAT "
+                             "operand");
+            }
+            return { true, lower_hir_expression(*operand, format->width()) };
+        }
+        if (name == Name::copysign) {
+            const auto x = actual_at(0U);
+            const auto y = actual_at(1U);
+            const auto x_format = x ? format_of(*x) : std::nullopt;
+            const auto y_format = y ? format_of(*y) : std::nullopt;
+            if (!x_format || !y_format) {
+                return gfail("copysign requires two FLOAT operands");
+            }
+            const auto x_raw = lower_hir_expression(*x, x_format->width());
+            const auto y_raw = x_raw
+                ? lower_hir_expression(*y, y_format->width())
+                : std::nullopt;
+            if (!x_raw || !y_raw) {
+                return { true, std::nullopt };
+            }
+            return ghandled(put_sign(*x_raw,
+                part(*y_raw, y_format->width() - 1U, 1U)));
+        }
+        if (name == Name::is_negative) {
+            const auto operand = float_at(0U);
+            if (!operand) {
+                return gfail("is_negative requires one FLOAT operand");
+            }
+            const auto sign = part(operand->raw,
+                operand->format.width() - 1U, 1U);
+            const auto domain = register_domain(sign);
+            const auto is_one = flag(BinaryOperator::case_equal, sign,
+                load_constant(PackedLogic4::from_logic9_msb_string("1"),
+                    domain));
+            const auto is_high = flag(BinaryOperator::case_equal, sign,
+                load_constant(PackedLogic4::from_logic9_msb_string("H"),
+                    domain));
+            return ghandled(as_boolean(lor(is_one, is_high)));
+        }
+
+        // ===== Classfp, Finite, Isnan, Unordered (:567-629,
+        // :4870-4913) =====
+        if (name == Name::classfp) {
+            const auto operand = float_at(0U);
+            if (!operand) {
+                return gfail("classfp requires one FLOAT operand");
+            }
+            const auto c = classify(operand->bits, operand->format,
+                style.check_error);
+            const auto position = [&](const unsigned value) {
+                return konst(value, 4U);
+            };
+            const auto pick = [&](const unsigned when_negative,
+                                  const unsigned when_positive) {
+                return choose(c.sign, position(when_negative),
+                    position(when_positive));
+            };
+            auto result = pick(3U, 8U);
+            result = choose(c.denormal, pick(4U, 7U), result);
+            result = choose(c.zero, pick(5U, 6U), result);
+            result = choose(c.inf, pick(2U, 9U), result);
+            result = choose(c.nan,
+                choose(c.snan, position(0U), position(1U)), result);
+            result = choose(operand->metavalue, position(10U), result);
+            return ghandled(result);
+        }
+        if (name == Name::finite || name == Name::isnan) {
+            const auto operand = float_at(0U);
+            if (!operand) {
+                return gfail(template_name + " requires one FLOAT operand");
+            }
+            const auto c = classify(operand->bits, operand->format,
+                style.check_error);
+            const auto value = name == Name::finite ? c.inf : c.nan;
+            return ghandled(as_boolean(land(value,
+                lnot(operand->metavalue))));
+        }
+        if (name == Name::unordered) {
+            const auto x = float_at(0U);
+            const auto y = x ? float_at(1U) : std::nullopt;
+            if (!x || !y) {
+                return gfail("unordered requires two FLOAT operands");
+            }
+            return ghandled(as_boolean(lor(
+                lor(classify(x->bits, x->format, true).nan,
+                    classify(y->bits, y->format, true).nan),
+                lor(x->metavalue, y->metavalue))));
+        }
+
+        // ===== to_integer (:3137-3209) =====
+        if (name == Name::to_integer) {
+            const auto operand = float_at(0U);
+            if (!operand) {
+                return gfail("to_integer requires one FLOAT operand");
+            }
+            const auto format = operand->format;
+            const auto f = static_cast<std::size_t>(format.fraction);
+            const auto c = classify(operand->bits, format,
+                style.check_error);
+            const auto broken = break_up(c, format, false);
+            const auto base = xadd(broken.exponent, sk(1));
+            const auto rw = f + 2U + iw;
+            const auto fract = zext(broken.significand, rw);
+            const auto fhigh = static_cast<std::int64_t>(f);
+            const auto large = vshift(ShiftOperator::logical_left, fract,
+                xsub(base, sk(fhigh)));
+            // result := fract (F downto F-base), then the round bit
+            // fract (F-base-1) with the bits below it.
+            const auto down = xsub(sk(fhigh), base);
+            const auto integral = choose(
+                xcmp(BinaryOperator::equal, base, -1), zeros(rw),
+                vshift(ShiftOperator::logical_right, fract, down));
+            const auto round_position = xsub(down, sk(1));
+            const auto round_bit = part(vshift(ShiftOperator::logical_right,
+                                            fract, round_position),
+                0U, 1U);
+            const auto lowest = part(vshift(ShiftOperator::logical_right,
+                                         fract, down),
+                0U, 1U);
+            const auto below = nonzero(bop(BinaryOperator::bit_and, fract,
+                low_ones(round_position, rw)));
+            const auto round = style.round == 0
+                ? land(round_bit, lor(lowest, below))
+                : style.round == 1 ? land(round_bit, lnot(c.sign))
+                : style.round == 2 ? land(round_bit, c.sign)
+                                   : konst(0U, 1U);
+            const auto small = bop(BinaryOperator::add_unsigned, integral,
+                zext(round, rw));
+            auto magnitude = choose(
+                xcmp(BinaryOperator::greater_equal_signed, base, fhigh),
+                large, small);
+            magnitude = choose(xcmp(BinaryOperator::less_signed, base, -1),
+                zeros(rw), magnitude);
+            const auto special = lor(lor(c.inf, c.nan),
+                lor(c.zero, c.denormal));
+            const auto beyond = xcmp(BinaryOperator::greater_equal_signed,
+                base, static_cast<std::int64_t>(iw) - 1);
+            const auto overflow = land(land(beyond, lnot(special)),
+                lnot(operand->metavalue));
+            const auto value = choose(c.sign,
+                bop(BinaryOperator::subtract_unsigned, zeros(rw), magnitude),
+                magnitude);
+            auto result = as_integer(value);
+            const auto integer_constant = [&](const std::int64_t constant) {
+                return load_integer(constant, iw,
+                    frontend::ValueDomain::Integer);
+            };
+            result = choose(land(c.inf, lnot(c.sign)),
+                integer_constant(iw == 64U
+                        ? std::numeric_limits<std::int64_t>::max()
+                        : std::int64_t { 2147483647 }),
+                result);
+            result = choose(land(c.inf, c.sign),
+                integer_constant(iw == 64U
+                        ? std::numeric_limits<std::int64_t>::min()
+                        : std::int64_t { -2147483647 - 1 }),
+                result);
+            result = choose(lor(lor(c.nan, operand->metavalue),
+                                lor(c.zero, c.denormal)),
+                integer_constant(0), result);
+            const auto raised = allocate_register(
+                64U, frontend::ValueDomain::Integer);
+            process_.operations.emplace_back(CopyRegister { raised,
+                zext(overflow, 64U) });
+            process_.operations.emplace_back(IntegerCheck { raised, 0, 0 });
+            return ghandled(result);
+        }
+
+        // ===== to_real (:3560-3610) =====
+        if (name == Name::to_real) {
+            const auto operand = float_at(0U);
+            if (!operand) {
+                return gfail("to_real requires one FLOAT operand");
+            }
+            const auto format = operand->format;
+            const auto f = static_cast<std::size_t>(format.fraction);
+            const auto c = classify(operand->bits, format,
+                style.check_error);
+            // frac: the sum of 2**(-1-i) over the set fraction bits from the
+            // top, in REAL arithmetic (exact up to 52 bits).
+            Rid frac { };
+            if (f <= 52U) {
+                frac = rarith(ScalarOperator::Multiply,
+                    itor(zext(c.fraction, 64U)),
+                    real_const(std::ldexp(1.0, -static_cast<int>(f))));
+            } else {
+                frac = real_const(0.0);
+                for (std::size_t index { }; index < f; ++index) {
+                    frac = choose(part(c.fraction, f - 1U - index, 1U),
+                        rarith(ScalarOperator::Add, frac,
+                            real_const(std::ldexp(1.0,
+                                -1 - static_cast<int>(index)))),
+                        frac);
+                }
+            }
+            // 2.0 ** exp for an exponent register: the binary64 pattern of
+            // a normal or denormal power, 0.0 below, infinity above.
+            const auto power = [&](const Rid exponent) {
+                const auto biased = xadd(exponent, sk(1023));
+                const auto normal = shift_const(ShiftOperator::logical_left,
+                    zext(biased, 64U), 52U);
+                const auto denormal = vshift(ShiftOperator::logical_left,
+                    konst(1U, 64U), xadd(exponent, sk(1074)));
+                auto result = choose(
+                    xcmp(BinaryOperator::less_signed, exponent, -1022),
+                    denormal, normal);
+                result = choose(
+                    xcmp(BinaryOperator::less_signed, exponent, -1074),
+                    real_const(0.0), result);
+                return choose(
+                    xcmp(BinaryOperator::greater_signed, exponent, 1023),
+                    real_const(std::numeric_limits<double>::infinity()),
+                    result);
+            };
+            const auto bias = format.bias();
+            const bool denormalize = style.denormalize;
+            const auto normal_form = denormalize ? lnot(c.denormal)
+                                                 : konst(1U, 1U);
+            const auto exponent = choose(normal_form,
+                xsub(zext(c.exponent, xw), sk(bias)), sk(1 - bias));
+            // sign * (2.0 ** exp) * (1.0 + frac), or * frac (denormal).
+            const auto signed_power = bop(BinaryOperator::bit_or,
+                power(exponent),
+                shift_const(ShiftOperator::logical_left,
+                    zext(c.sign, 64U), 63U));
+            auto result = rarith(ScalarOperator::Multiply, signed_power,
+                choose(normal_form,
+                    rarith(ScalarOperator::Add, real_const(1.0), frac), frac));
+            result = choose(lor(lor(c.zero, c.nan), operand->metavalue),
+                real_const(0.0), result);
+            result = choose(land(c.inf, lnot(c.sign)),
+                real_const(std::numeric_limits<double>::max()), result);
+            result = choose(land(c.inf, c.sign),
+                real_const(std::numeric_limits<double>::lowest()), result);
+            return ghandled(result);
+        }
+
+        // ===== sqrt (:1734-1805): the body's Newton iteration on ufixed
+        // values fact (2 downto -F'), resb (3 downto -F'), F' = F + guard;
+        // fact/resb is the fixed_generic_pkg divide (fixed_round, 3 guard
+        // bits), each step truncated and wrapped to resb's range =====
+        if (name == Name::sqrt) {
+            const auto operand = float_at(0U);
+            if (!operand) {
+                return gfail("sqrt requires one FLOAT operand");
+            }
+            const auto format = operand->format;
+            const auto g = static_cast<std::size_t>(style.guard);
+            const auto fraction = static_cast<std::size_t>(format.fraction)
+                + g;
+            const auto c = classify(operand->bits, format,
+                style.check_error);
+            const auto broken = break_up(c, format, style.denormalize);
+            const auto exponent = xadd(broken.exponent, sk(1));
+            const auto ww = 2U * fraction + 12U;
+            auto fact = shift_const(ShiftOperator::logical_left,
+                zext(broken.significand, ww), g);
+            fact = choose(part(exponent, 0U, 1U),
+                shift_const(ShiftOperator::logical_left, fact, 1U), fact);
+            const auto half = shift_const(ShiftOperator::arithmetic_right,
+                exponent, 1U);
+            auto resb = shift_const(ShiftOperator::logical_right,
+                bop(BinaryOperator::add_unsigned, fact,
+                    single(fraction, ww)),
+                1U);
+            const auto dividend = shift_const(ShiftOperator::logical_left,
+                fact, fraction + 7U);
+            for (std::size_t step = 0U; step <= fraction / 4U; ++step) {
+                const auto quotient_wide = bop(
+                    BinaryOperator::divide_unsigned, dividend,
+                    choose(is_zero(resb), konst(1U, ww), resb));
+                const auto quotient = shift_const(
+                    ShiftOperator::logical_right, quotient_wide, 3U);
+                const auto round_bit = part(quotient_wide, 2U, 1U);
+                const auto lowest = part(quotient_wide, 3U, 1U);
+                const auto below = nonzero(bop(BinaryOperator::bit_and,
+                    quotient_wide, konst(3U, ww)));
+                const auto rounded = bop(BinaryOperator::add_unsigned,
+                    quotient, zext(land(round_bit, lor(lowest, below)), ww));
+                const auto sum = bop(BinaryOperator::add_unsigned,
+                    shift_const(ShiftOperator::logical_left, resb, 4U),
+                    rounded);
+                resb = bop(BinaryOperator::bit_and,
+                    shift_const(ShiftOperator::logical_right, sum, 5U),
+                    ones(fraction + 4U, ww));
+            }
+            auto result = normalize(part(resb, 0U, fraction + 4U), g,
+                xsub(half, sk(1)), konst(0U, 1U), konst(0U, 1U), format,
+                style.round, style.denormalize);
+            result = choose(c.inf, operand->bits, result);
+            result = choose(c.zero, operand->bits, result);
+            result = choose(land(c.sign, lnot(c.zero)), qnan_of(format),
+                result);
+            result = choose(c.nan, qnan_of(format), result);
+            return ghandled(gfinish(result, operand->metavalue));
+        }
+
+        // ===== Scalb (:4568-4632): the exponent plus N in
+        // SIGNED (exponent_width downto 0), normalize with nguard 0 =====
+        if (name == Name::scalb) {
+            const auto operand = float_at(0U);
+            const auto count = actual_at(1U);
+            if (!operand || !count) {
+                return gfail("scalb requires a FLOAT and an exponent");
+            }
+            const auto format = operand->format;
+            auto count_kind = Provided::none;
+            if (const auto subtype = hir_vhdl_expression_subtype(*count)) {
+                count_kind = subtype->provided_type;
+                if (count_kind == Provided::none) {
+                    if (const auto effective
+                        = hir_effective_vhdl_subtype(*subtype)) {
+                        count_kind = effective->provided_type;
+                    }
+                }
+            }
+            const auto count_width = hir_expression_width(*count,
+                hir_process_scope_).value_or(iw);
+            if (count_width > 64U
+                || (count_kind != Provided::numeric_std_signed
+                    && hir_expression_domain(*count, hir_process_scope_)
+                        != std::optional { frontend::ValueDomain::Integer })) {
+                return gfail("scalb requires an INTEGER or SIGNED exponent "
+                             "of at most 64 bits");
+            }
+            const auto count_raw = lower_hir_expression(*count, count_width);
+            if (!count_raw) {
+                return { true, std::nullopt };
+            }
+            // to_integer (N) of a SIGNED with a metavalue is 0.
+            const auto count_value = count_kind
+                    == Provided::numeric_std_signed
+                ? zero_if(has_metavalue(*count_raw), *count_raw)
+                : to_two_state(*count_raw);
+            const auto c = classify(operand->bits, format,
+                style.check_error);
+            const auto broken = break_up(c, format, style.denormalize);
+            const auto e = static_cast<std::size_t>(format.exponent);
+            const auto sum = binop(BinaryOperator::add_unsigned,
+                widen(broken.exponent, 64U, true),
+                widen(count_value, 64U, true), 64U);
+            const auto wrapped = widen(part(sum, 0U, e + 1U), xw, true);
+            auto result = normalize(broken.significand, 0U, wrapped, c.sign,
+                konst(0U, 1U), format, style.round, style.denormalize);
+            result = choose(c.nan, qnan_of(format), result);
+            return ghandled(gfinish(result, operand->metavalue));
+        }
+
+        // ===== Logb (:4635-4683) =====
+        if (name == Name::logb) {
+            const auto operand = float_at(0U);
+            if (!operand) {
+                return gfail("logb requires one FLOAT operand");
+            }
+            const auto format = operand->format;
+            const auto e = static_cast<std::size_t>(format.exponent);
+            const auto f = static_cast<std::int64_t>(format.fraction);
+            const auto c = classify(operand->bits, format,
+                instance_style.check_error);
+            const auto bias = format.bias();
+            // others: expon with the top bit inverted, plus 1, in
+            // SIGNED (exponent_width-1 downto 0).
+            const auto normal = widen(part(xsub(zext(c.exponent, xw),
+                                               sk(bias)),
+                                          0U, e),
+                64U, true);
+            const auto denormal = widen(xadd(leftmost(c.fraction),
+                                            sk(1 - bias - f)),
+                64U, true);
+            auto result = choose(c.denormal, denormal, normal);
+            result = choose(lor(c.nan, operand->metavalue), zeros(64U),
+                result);
+            if (logb_signed_form(*specialized_hir_unit_,
+                    hir_referenced_declaration(expression_id))) {
+                return ghandled(logic9_copy(part(result, 0U, e)));
+            }
+            return ghandled(as_integer(result));
+        }
+
+        // ===== Nextafter (:4686-4867) =====
+        if (name == Name::nextafter) {
+            const auto x = float_at(0U);
+            const auto y = x ? float_at(1U) : std::nullopt;
+            if (!x || !y) {
+                return gfail("nextafter requires two FLOAT operands");
+            }
+            const auto format = x->format;
+            const auto width = format.width();
+            const auto cx = classify(x->bits, format, style.check_error);
+            const auto cy = classify(y->bits, y->format, style.check_error);
+            const auto greater = relation_bits(*y, *x, Relation::gt, false);
+            const auto same = relation_bits(*x, *y, Relation::eq, false);
+            if (!greater || !same) {
+                return resize_failure();
+            }
+            const auto magnitude = bop(BinaryOperator::bit_and, x->bits,
+                ones(width - 1U, width));
+            const auto away = flag(BinaryOperator::bit_xor, *greater,
+                cx.sign);
+            const auto largest = bop(BinaryOperator::subtract_unsigned,
+                infinity_of(format), konst(1U, width));
+            const auto at_maximum = flag(BinaryOperator::equal, magnitude,
+                largest);
+            const auto outward = choose(at_maximum, infinity_of(format),
+                bop(BinaryOperator::add_unsigned, magnitude,
+                    konst(1U, width)));
+            const auto inward = bop(BinaryOperator::subtract_unsigned,
+                magnitude, konst(1U, width));
+            auto result = put_sign(choose(away, outward, inward), cx.sign);
+            result = choose(land(lnot(away),
+                                flag(BinaryOperator::equal, magnitude,
+                                    konst(1U, width))),
+                zeros(width), result);
+            result = choose(cx.zero,
+                choose(*greater, konst(1U, width),
+                    put_sign(konst(1U, width), konst(1U, 1U))),
+                result);
+            result = choose(*same, x->bits, result);
+            const auto any_nan = lor(cx.nan, cy.nan);
+            result = choose(any_nan, qnan_of(format), result);
+            result = choose(lor(cx.snan, cy.snan),
+                pattern_of(format, false, true,
+                    static_cast<std::size_t>(format.fraction) - 1U),
+                result);
+            auto holds = lnot(land(away, at_maximum));
+            holds = lor(holds, lor(any_nan, *same));
+            gassert(holds, "FP_NEXTAFTER: NextAfter overflow",
+                runtime::simir::AssertionSeverity::warning);
+            return ghandled(gfinish(result,
+                lor(x->metavalue, y->metavalue)));
+        }
+
+        // ===== reciprocal (:1014-1108) =====
+        if (name == Name::reciprocal) {
+            const auto operand = float_at(0U);
+            if (!operand) {
+                return gfail("reciprocal requires one FLOAT operand");
+            }
+            const auto format = operand->format;
+            const auto f = static_cast<std::size_t>(format.fraction);
+            const auto g = static_cast<std::size_t>(style.guard);
+            const auto c = classify(operand->bits, format, style.check_error);
+            const auto known = lnot(operand->metavalue);
+            gassert(lnot(land(c.zero, known)),
+                "RECIPROCAL: Floating Point divide by zero",
+                runtime::simir::AssertionSeverity::error);
+            const auto top1 = part(operand->bits, f - 1U, 1U);
+            const auto top2 = part(operand->bits, f - 2U, 1U);
+            const auto broken = break_up(c, format, style.denormalize);
+            const auto gw = f + g + 1U;
+            const auto normal_fract = shift_const(ShiftOperator::logical_left,
+                zext(broken.significand, gw), g);
+            const auto first_fract = shift_const(ShiftOperator::logical_left,
+                zext(bop(BinaryOperator::bit_and, broken.significand,
+                         ones(f, f + 1U)),
+                    gw),
+                g + 1U);
+            const auto second_fract = shift_const(
+                ShiftOperator::logical_left,
+                zext(bop(BinaryOperator::bit_and, broken.significand,
+                         ones(f - 1U, f + 1U)),
+                    gw),
+                g + 2U);
+            const auto fractg = choose(c.denormal,
+                choose(top1, first_fract, second_fract), normal_fract);
+            const auto offset = choose(c.denormal,
+                choose(top1, sk(1), sk(2)), sk(0));
+            const auto expon = xadd(xsub(xsub(sk(0), broken.exponent), sk(3)),
+                offset);
+            // onedivy: 2**(2(F+g)+1) / fractg, resized to F+g+2 bits.
+            const auto qw = 2U * (f + g) + 2U;
+            const auto quotient = bop(BinaryOperator::divide_unsigned,
+                single(qw - 1U, qw),
+                choose(is_zero(fractg), konst(1U, qw), zext(fractg, qw)));
+            const auto sfract = part(quotient, 0U, f + g + 2U);
+            auto result = normalize(sfract, g, expon, c.sign, konst(1U, 1U),
+                format, style.round, style.denormalize);
+            result = choose(land(c.denormal, lnot(lor(top1, top2))),
+                put_sign(infinity_of(format), c.sign), result);
+            result = choose(c.zero, infinity_of(format), result);
+            result = choose(c.inf, zeros(format.width()), result);
+            result = choose(c.nan, qnan_of(format), result);
+            return ghandled(gfinish(result, operand->metavalue));
+        }
+
+        // ===== dividebyp2 (:1260-1382) =====
+        if (name == Name::dividebyp2) {
+            const auto l = float_at(0U);
+            const auto r = l ? float_at(1U) : std::nullopt;
+            if (!l || !r) {
+                return gfail("dividebyp2 requires two FLOAT operands");
+            }
+            const auto out = common_format(l->format, r->format);
+            const auto f = static_cast<std::size_t>(out.fraction);
+            const auto lc = classify(l->bits, l->format, style.check_error);
+            const auto rc = classify(r->bits, r->format, style.check_error);
+            const auto lmeta = l->metavalue;
+            const auto rmeta = r->metavalue;
+            const auto lres = widened(*l, out, style.denormalize);
+            const auto rres = widened(*r, out, style.denormalize);
+            if (!lres || !rres) {
+                return resize_failure();
+            }
+            const auto bl = break_up(classify(*lres, out, false), out,
+                style.denormalize);
+            const auto br = break_up(classify(*rres, out, false), out,
+                style.denormalize);
+            const auto rknown_zero = land(rc.zero, lnot(rmeta));
+            const auto lknown_zero = land(lc.zero, lnot(lmeta));
+            gassert(lnot(land(rknown_zero, lnot(lknown_zero))),
+                "DIVIDEBYP2: Floating Point divide by zero",
+                runtime::simir::AssertionSeverity::error);
+            const auto rnormal = lnot(lor(lor(rc.nan, rc.inf),
+                lor(rc.zero, rmeta)));
+            const auto lnormal = lnot(lor(lor(lc.nan, lc.inf),
+                lor(lc.zero, lmeta)));
+            const auto power_of_two = is_zero(bop(BinaryOperator::bit_and,
+                br.significand, ones(f, f + 1U)));
+            gassert(lor(lnot(land(rnormal, lnormal)), power_of_two),
+                "DIVIDEBYP2: Dividebyp2 called with a non power of two "
+                "divisor",
+                runtime::simir::AssertionSeverity::error);
+            const auto sign = flag(BinaryOperator::bit_xor, lc.sign, rc.sign);
+            const auto general = normalize(bl.significand, 0U,
+                xsub(xsub(bl.exponent, br.exponent), sk(1)), sign,
+                konst(1U, 1U), out, style.round, style.denormalize);
+            const auto zero_signed = put_sign(zeros(out.width()), sign);
+            const auto infinity_signed = put_sign(infinity_of(out), sign);
+            auto finite_divisor = choose(lc.zero, zero_signed, general);
+            finite_divisor = choose(lc.inf, infinity_signed, finite_divisor);
+            finite_divisor = choose(lc.nan, qnan_of(out), finite_divisor);
+            const auto zero_divisor = choose(lknown_zero, qnan_of(out),
+                infinity_signed);
+            const auto inf_divisor = choose(land(lc.inf, lnot(lmeta)),
+                qnan_of(out), zero_signed);
+            auto bits = choose(rc.zero, zero_divisor,
+                choose(rc.inf, inf_divisor, finite_divisor));
+            bits = choose(rc.nan, qnan_of(out), bits);
+            const auto raw_sign = land(lmeta, lor(rc.inf, rc.zero));
+            const auto unknown = lor(rmeta, land(rnormal, lmeta));
+            return ghandled(choose(unknown, unknown_of(out.width()),
+                with_logic_sign(bits, raw_sign, raw_sign_xor(*l, *r))));
+        }
+
+        // ===== mac (:1385-1565): l * r + c with the full product =====
+        if (name == Name::mac) {
+            const auto l = float_at(0U);
+            const auto r = l ? float_at(1U) : std::nullopt;
+            const auto c = r ? float_at(2U) : std::nullopt;
+            if (!l || !r || !c) {
+                return gfail("mac requires three FLOAT operands");
+            }
+            const auto out = common_format(common_format(l->format,
+                                               r->format),
+                c->format);
+            const auto f = static_cast<std::size_t>(out.fraction);
+            const auto g = static_cast<std::size_t>(style.guard);
+            if (g > f) {
+                return gfail("mac is implemented for at most fraction_width "
+                             "guard bits");
+            }
+            const auto lc = classify(l->bits, l->format, style.check_error);
+            const auto rc = classify(r->bits, r->format, style.check_error);
+            const auto cc = classify(c->bits, c->format, style.check_error);
+            const auto lres = widened(*l, out, style.denormalize);
+            const auto rres = widened(*r, out, style.denormalize);
+            const auto c_out = FloatFormat { out.exponent,
+                out.fraction + static_cast<std::int64_t>(g) };
+            const auto cres = widened(*c, c_out, style.denormalize);
+            if (!lres || !rres || !cres) {
+                return resize_failure();
+            }
+            const auto lrc = classify(*lres, out, false);
+            const auto rrc = classify(*rres, out, false);
+            const auto bl = break_up(lrc, out, style.denormalize);
+            const auto br = break_up(rrc, out, style.denormalize);
+            const auto bc = break_up(classify(*cres, c_out, false), c_out,
+                style.denormalize);
+            const auto top = sk(static_cast<std::int64_t>(f));
+            const auto shift_l = xsub(top, leftmost(bl.significand));
+            const auto shift_r = xsub(top, leftmost(br.significand));
+            const auto fract_r = choose(rrc.denormal,
+                vshift(ShiftOperator::logical_left, br.significand, shift_r),
+                br.significand);
+            const auto fract_l = choose(rrc.denormal, bl.significand,
+                choose(lrc.denormal,
+                    vshift(ShiftOperator::logical_left, bl.significand,
+                        shift_l),
+                    bl.significand));
+            const auto shifty = choose(rrc.denormal, shift_r,
+                choose(lrc.denormal, shift_l, sk(0)));
+            const auto pw = 2U * f + 2U;
+            const auto rfract = bop(BinaryOperator::multiply_unsigned,
+                zext(fract_l, pw), zext(fract_r, pw));
+            const auto rexpon = xadd(
+                xsub(xadd(bl.exponent, br.exponent), shifty), sk(1));
+            const auto shiftx = xsub(rexpon, bc.exponent);
+            const auto sw = f + g + 2U;
+            const auto drop = f - g;
+            // rfract (rfract'high downto rfract'high - fracts'length + 1).
+            const auto top_s = part(rfract, drop, sw);
+            const auto fractx = zext(bc.significand, sw);
+            const auto low_sticky = drop == 0U
+                ? konst(0U, 1U)
+                : nonzero(bop(BinaryOperator::bit_and, rfract,
+                      ones(drop, pw)));
+            const auto f_high = static_cast<std::int64_t>(f);
+            const auto x_high = static_cast<std::int64_t>(f + g);
+            const auto far_right = xcmp(BinaryOperator::less_signed, shiftx,
+                -f_high);
+            const auto below_zero = xcmp(BinaryOperator::less_signed, shiftx,
+                0);
+            const auto same = xcmp(BinaryOperator::equal, shiftx, 0);
+            const auto far_left = xcmp(BinaryOperator::greater_signed, shiftx,
+                x_high);
+            const auto count = xsub(sk(0), shiftx);
+            // shiftx < 0: the bits of rfract up to count + drop - 1.
+            const auto sticky_count = xadd(count, sk(
+                static_cast<std::int64_t>(drop)));
+            const auto sticky_b = nonzero(bop(BinaryOperator::bit_and, rfract,
+                low_ones(choose(xcmp(BinaryOperator::less_signed,
+                                     sticky_count, 0),
+                             sk(0), sticky_count),
+                    pw)));
+            const auto product_larger = flag(BinaryOperator::greater_unsigned,
+                top_s, fractx);
+            const auto sticky_e = lor(
+                nonzero(bop(BinaryOperator::bit_and, fractx,
+                    low_ones(xadd(shiftx, sk(1)), sw))),
+                low_sticky);
+            const auto fractc = choose(lor(far_right, below_zero), fractx,
+                choose(same, choose(product_larger, fractx, top_s), top_s));
+            const auto fracts = choose(far_right, zeros(sw),
+                choose(below_zero,
+                    vshift(ShiftOperator::logical_right, top_s, count),
+                    choose(same, choose(product_larger, top_s, fractx),
+                        choose(far_left, zeros(sw),
+                            vshift(ShiftOperator::logical_right, fractx,
+                                shiftx)))));
+            const auto leftright = choose(lor(far_right, below_zero),
+                konst(0U, 1U),
+                choose(same, lnot(product_larger), konst(1U, 1U)));
+            const auto sticky = choose(far_right, nonzero(rfract),
+                choose(below_zero, sticky_b,
+                    choose(same, low_sticky,
+                        choose(far_left, lor(nonzero(fractx), low_sticky),
+                            sticky_e))));
+            const auto rexpon2 = choose(lor(lor(far_right, below_zero), same),
+                bc.exponent, rexpon);
+            const auto fracts_sticky = bop(BinaryOperator::bit_or, fracts,
+                zext(sticky, sw));
+            const auto product_sign = flag(BinaryOperator::bit_xor, lc.sign,
+                rc.sign);
+            const auto same_sign = flag(BinaryOperator::equal, product_sign,
+                cc.sign);
+            const auto ufract = choose(same_sign,
+                bop(BinaryOperator::add_unsigned, fractc, fracts_sticky),
+                bop(BinaryOperator::subtract_unsigned, fractc,
+                    fracts_sticky));
+            const auto sign = choose(same_sign, product_sign,
+                choose(leftright, product_sign, cc.sign));
+            auto result = normalize(ufract, g, rexpon2, sign, sticky, out,
+                style.round, style.denormalize);
+            result = choose(lor(lor(lc.inf, rc.inf), cc.inf),
+                put_sign(infinity_of(out), product_sign), result);
+            result = choose(lor(land(lc.inf, rc.zero), land(rc.inf, lc.zero)),
+                qnan_of(out), result);
+            result = choose(lor(lor(lc.nan, rc.nan), cc.nan), qnan_of(out),
+                result);
+            return ghandled(gfinish(result,
+                lor(lor(l->metavalue, r->metavalue), c->metavalue)));
+        }
+
+        // ===== maximum / minimum (:2328-2361) =====
+        if (name == Name::maximum || name == Name::minimum) {
+            const auto first = actual_at(0U);
+            const auto second = actual_at(1U);
+            if (!first || !second) {
+                return gfail(template_name + " requires two operands");
+            }
+            const auto lformat = format_of(*first);
+            const auto rformat = format_of(*second);
+            const auto own = lformat ? *lformat
+                : rformat              ? *rformat
+                                       : FloatFormat { };
+            const auto l = numeric_value(*first, lformat.value_or(own));
+            const auto r = l ? numeric_value(*second, rformat.value_or(own))
+                             : std::nullopt;
+            if (!l || !r) {
+                return gfail(template_name
+                    + " requires FLOAT, REAL or INTEGER operands");
+            }
+            const auto out = common_format(l->format, r->format);
+            const auto lres = resize_bits(l->bits, l->format, out,
+                instance_style.round, instance_style.check_error,
+                instance_style.denormalize, instance_style.denormalize);
+            const auto rres = resize_bits(r->bits, r->format, out,
+                instance_style.round, instance_style.check_error,
+                instance_style.denormalize, instance_style.denormalize);
+            const auto greater = relation_bits(*l, *r, Relation::gt,
+                instance_style.check_error);
+            if (!lres || !rres || !greater) {
+                return resize_failure();
+            }
+            const auto lvalue = l->format == out ? l->raw
+                                                 : gfinish(*lres, l->metavalue);
+            const auto rvalue = r->format == out ? r->raw
+                                                 : gfinish(*rres, r->metavalue);
+            const auto pick = land(*greater,
+                lnot(lor(l->metavalue, r->metavalue)));
+            return ghandled(name == Name::maximum
+                    ? choose(pick, lvalue, rvalue)
+                    : choose(pick, rvalue, lvalue));
+        }
+
+        return gfail(template_name.empty()
+                ? std::string { "this floating operation is not implemented "
+                                "for the formats of its operands" }
+                : template_name
+                    + " is not implemented for a FLOAT of a format other "
+                      "than float32 (exponent_width 8, fraction_width 23)");
+    }
 
     // ---- binary32 class of a two-state payload (Classfp :585-647) ----
     struct Class {

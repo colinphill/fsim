@@ -1324,11 +1324,8 @@ bool HierarchyBuilder::materialize_compiled_systemverilog_static_storage(
         auto nested_path = scope_path;
         // A block is a scope of its own when it is named or declares items
         // (IEEE 1800-2023 9.3.5, 37.12 detail 1); an unnamed one is named
-        // by its HIR scope. Its static variables are storage (6.21). The
-        // loops a foreach statement is written as are no scopes (12.7.3).
+        // by its HIR scope. Its static variables are storage (6.21).
         if (statement.nested_scope
-            && statement.generated_role
-                != support::GeneratedStatementRole::foreach_layer
             && (!statement.label.empty() || !scope_path.empty()
                 || !statement.declarations.empty()
                 || statement.foreach_collection)) {
@@ -2492,9 +2489,12 @@ bool HierarchyBuilder::materialize_compiled_systemverilog_declaration(
                               : default_container_value(*type),
             std::nullopt,
         });
-        materialization.container_objects.emplace(
+        // The declaration's name hides a declaration of an enclosing scope
+        // (a generate block's within its module, IEEE 1800-2023 27.3), as a
+        // signal's does: an assignment shadows the parent layer's binding.
+        materialization.container_objects.insert_or_assign(
             declaration.name, id);
-        materialization.container_objects.emplace(full_name, id);
+        materialization.container_objects.insert_or_assign(full_name, id);
         container_declaration_bindings.insert_or_assign(
             declaration_id.value(),
             ContainerDeclarationBinding {

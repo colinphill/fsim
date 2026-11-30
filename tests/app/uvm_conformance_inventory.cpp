@@ -57,6 +57,15 @@ void require_class(const fsim::app::BuiltProject &project,
       });
   if (found != project.compiled_systemverilog_class_specializations.end())
     return;
+  // A parameterized class the design never names without actuals has no
+  // default specialization (IEEE 1800-2023 8.25): its declaration is the
+  // retained class.
+  if (std::ranges::any_of(project.systemverilog_hir.classes(),
+          [&](const auto &declaration) {
+            return !declaration.forward_declaration &&
+                   declaration.canonical_identity.ends_with(suffix);
+          }))
+    return;
   // A governed name may be a typedef of a specialization (uvm_event_pool is
   // uvm_object_string_pool#(uvm_event#(uvm_object)), IEEE 1800.2-2020
   // 10.4.2); the specialization it denotes is then the retained class.

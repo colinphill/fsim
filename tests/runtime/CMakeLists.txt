@@ -2858,6 +2858,19 @@ target_include_directories(
 fsim_add_foreign_conformance_test(
   vhpi-values vhpi foreign_vhpi_values.vhd foreign_vhpi_values.expected ""
   fsim_foreign_vhpi_values_plugin)
+# The selected names of a record object whose elements f and \F\ differ
+# only as basic and extended identifiers (IEEE 1076-2019 19.4.3, 15.4.3).
+add_library(fsim_vhdl_record_element_collision_vhpi_plugin SHARED
+  vhdl_record_element_collision_vhpi_20261128_plugin.c)
+fsim_configure_library(fsim_vhdl_record_element_collision_vhpi_plugin)
+target_link_libraries(fsim_vhdl_record_element_collision_vhpi_plugin PRIVATE fsim_tf)
+target_include_directories(
+  fsim_vhdl_record_element_collision_vhpi_plugin PRIVATE "${PROJECT_SOURCE_DIR}/include")
+fsim_add_foreign_conformance_test(
+  vhpi-record-element-collision vhpi
+  vhdl_record_element_collision_vhpi_20261128.vhd@2008
+  vhdl_record_element_collision_vhpi_20261128.expected ""
+  fsim_vhdl_record_element_collision_vhpi_plugin)
 # VHDL-2019 INTEGER values through vhpiLongIntVal and vhpiLongIntVecVal
 # (IEEE 1076-2019 5.2.3.1, 22.2.3, 22.4).
 add_library(fsim_foreign_vhpi_long_int_plugin SHARED
@@ -3478,6 +3491,22 @@ fsim_add_foreign_conformance_test(
   vhpi-instance-conversions vhpi foreign_vhpi_instance_conversions.vhd
   foreign_vhpi_instance_conversions.expected ""
   fsim_foreign_vhpi_instance_conversions_plugin)
+# The formals of the port maps of component instances bound by the default
+# binding and by configuration specifications that rename or swap the
+# component's locals, named and positional (IEEE 1076-2019 7.3.2.1, 7.3.3,
+# 6.5.7.1, 19.12).
+add_library(fsim_foreign_vhpi_binding_port_maps_plugin SHARED
+  foreign_vhpi_binding_port_maps_plugin.c)
+fsim_configure_library(fsim_foreign_vhpi_binding_port_maps_plugin)
+target_link_libraries(
+  fsim_foreign_vhpi_binding_port_maps_plugin PRIVATE fsim_tf)
+target_include_directories(
+  fsim_foreign_vhpi_binding_port_maps_plugin
+  PRIVATE "${PROJECT_SOURCE_DIR}/include")
+fsim_add_foreign_conformance_test(
+  vhpi-binding-port-maps vhpi foreign_vhpi_binding_port_maps.vhd
+  foreign_vhpi_binding_port_maps.expected ""
+  fsim_foreign_vhpi_binding_port_maps_plugin)
 # The subtypes STD.STANDARD and declared type marks denote in the VHPI
 # model: DELAY_LENGTH, NATURAL, a declared index subtype, REAL bounds that are
 # package constants (IEEE 1076-2019 6.3, 16.3, 4.8, 19.4.3).
@@ -3685,6 +3714,14 @@ foreach(FSIM_ENGINE IN ITEMS v4 interpreter)
     SAVE_ARGS --save-at 20ns --save-file vhdl_history.state
     RESTARTS
       "vhdl_history.state=${FSIM_SAVE_RESTART_FIXTURES}/save_restart_vhdl_history.restart.expected")
+  # VITAL memories (IEEE 1076.4-2000 13.5) declared before the save keep
+  # their table across a restart (IEEE 1076-2019 20.7).
+  fsim_add_save_restart_test(vital-memory ${FSIM_ENGINE}
+    save_restart_vital_memory.vhd save_restart_vital_memory.expected
+    TOP work.top COMPILE_ARGS --standard 2008
+    SAVE_ARGS --save-at 25ns --save-file vital_memory.state
+    RESTARTS
+      "vital_memory.state=${FSIM_SAVE_RESTART_FIXTURES}/save_restart_vital_memory.restart.expected")
 endforeach()
 
 # Foreign libraries across a save and a restart (IEEE 1800-2023 38.9, 38.31,

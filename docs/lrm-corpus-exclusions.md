@@ -12,7 +12,7 @@ Exclusions never count as closures.
 |---|---:|---:|
 | sv-tests | 0 | 39 |
 | verilator | 63 | 300 |
-| ivtest | 7 | 317 |
+| ivtest | 7 | 318 |
 | vests | 6 | 0 |
 | nvc | 230 | 0 |
 | vhdl-compliance | 9 | 0 |
@@ -716,6 +716,7 @@ Exclusions never count as closures.
 | `swrite` | out of scope | Icarus system task extension |
 | `sys_func_as_task` | out of scope | Icarus diagnostic in gold output |
 | `sysargs` | out of scope | Icarus system task extension |
+| `task_init_assign` | out of scope | declares a variable with an initializer in a static task, function or block without an explicit 'static' or 'automatic' keyword, which 6.21 requires (IEEE 1800-2023 6.21) |
 | `tern8` | out of scope | Icarus syntax extension |
 | `time6` | out of scope | Icarus system task extension |
 | `udp_dff` | out of scope | connects UDP terminals by name (udp_instance is positional, IEEE 1800-2017 29.7) |

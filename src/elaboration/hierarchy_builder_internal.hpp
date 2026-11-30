@@ -13,6 +13,7 @@
 #include "fsim/elaboration/elaborator.hpp"
 #include "fsim/project/configuration.hpp"
 #include "fsim/frontend/design_core.hpp"
+#include "fsim/frontend/diagnostic.hpp"
 #include "fsim/frontend/source.hpp"
 #include "fsim/frontend/systemverilog_scalars.hpp"
 #include "fsim/frontend/token.hpp"
@@ -30,6 +31,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -162,6 +164,13 @@ public:
 
     void build(const SystemCInstanceDescription& root);
     void add_root(semantic::CompiledUnitView root, std::string path);
+    // Where the non-failing messages of the elaboration go (the note and
+    // warning reports of an elaboration-time evaluation,
+    // issue_compiled_vhdl_elaboration_reports); dropped when null.
+    void set_messages(std::vector<frontend::Diagnostic>* messages) noexcept
+    {
+        messages_ = messages;
+    }
     // Generic overrides (`--generic NAME=VALUE`) for the next root added.
     void set_root_generic_overrides(
         std::vector<std::pair<std::string, std::string>> overrides)
@@ -843,6 +852,26 @@ private:
         std::string_view standard,
         std::string_view declaring_unit_compatibility_profile,
         const semantic::vhdl::Declaration& declaration);
+    // A report or assertion an elaboration-time evaluation issued (IEEE
+    // 1076-2008 10.3, 10.4): its severity, message and place.
+    struct VhdlElaborationReport {
+        runtime::simir::AssertionSeverity severity {
+            runtime::simir::AssertionSeverity::note
+        };
+        std::string message;
+        runtime::simir::SourceLocation source;
+        // A failed language check (FSIM-RUN-CHECK, F-K-V174), and whether
+        // the report hook already issued the failure (F-K-V177).
+        runtime::simir::RunTimeCheck check { runtime::simir::RunTimeCheck::none };
+        bool reported { };
+    };
+    // The reports of one evaluation in order; `failure` is the assertion
+    // of severity failure that ended it, as the run-time diagnostic
+    // (FSIM-RUN-ASSERT-0001) words it.
+    struct VhdlElaborationReports {
+        std::vector<VhdlElaborationReport> reports;
+        std::optional<VhdlElaborationReport> failure;
+    };
     // The value of `expression` computed by running it at elaboration, as
     // the initial value of `destination`; nullopt when it cannot run.
     // Runs `process`, a one-shot program lowered against the design's
@@ -851,11 +880,14 @@ private:
     // design signal `result`. With `value`, stores there the value the run
     // leaves in `result`, taken from an earlier run of the same program on
     // the same values when there is one, in which case nothing runs.
+    // `reports` holds the reports the interpreter's report hook issues in
+    // this run; a value taken from an earlier run adds that run's reports.
     std::optional<SignalId> run_compiled_vhdl_elaboration_program(
         runtime::simir::Interpreter& interpreter,
         runtime::simir::Process process,
         std::optional<SignalId> result,
-        std::optional<PackedLogic4>* value = nullptr);
+        std::optional<PackedLogic4>* value = nullptr,
+        VhdlElaborationReports* reports = nullptr);
     // A guarded bus's value with no connected driver (IEEE 1076-2019
     // 14.7.3.2): one run of `program`, the signal's resolver program for
     // a null array, whose halt leaves the value in register `output`. The
@@ -869,6 +901,22 @@ private:
     void keep_compiled_vhdl_elaboration_state(
         const runtime::simir::Interpreter& interpreter,
         const std::map<SignalId, SignalId>* images);
+    // Issues the reports of an evaluation as the same assertions at run
+    // time report them (the lead's decision 11-27): note and warning as
+    // messages, error and failure as diagnostics that stop elaboration.
+    // Whether one did.
+    bool issue_compiled_vhdl_elaboration_reports(
+        const VhdlElaborationReports& reports);
+    // The reports of an evaluation whose value a declaration's elaboration
+    // uses (`value_used`) are issued; those of a value not used are not (it
+    // is computed another way, which reports then), unless one stops
+    // elaboration (a failure, or a report of severity error). Whether one
+    // did (F-K-V183).
+    bool issue_compiled_vhdl_value_reports(
+        const VhdlElaborationReports& reports, bool value_used);
+    // With `reports`, the reports the run issued are kept there, and an
+    // assertion of severity failure that ends the run too (the value is
+    // then nullopt); without, they are dropped.
     std::optional<PackedLogic4> evaluate_compiled_vhdl_value(
         const semantic::SpecializedHirUnit& specialization,
         semantic::ExpressionId expression,
@@ -879,7 +927,8 @@ private:
         ReadOnlySignalSet& read_only_signals,
         ContainerMap& container_objects,
         std::optional<runtime::simir::VhdlShapedAttribute> bound
-        = std::nullopt);
+        = std::nullopt,
+        VhdlElaborationReports* reports = nullptr);
     // An INTEGER-valued expression (an index bound) folded, or else run at
     // elaboration in a scratch signal of `width` bits. With `bound`, that
     // bound of the call `expression` whose result has the bounds of the
@@ -894,7 +943,8 @@ private:
         ContainerMap& container_objects,
         frontend::ValueDomain domain = frontend::ValueDomain::Integer,
         std::optional<runtime::simir::VhdlShapedAttribute> bound
-        = std::nullopt);
+        = std::nullopt,
+        VhdlElaborationReports* reports = nullptr);
     // The index range of the value a call of a function whose result
     // subtype is an unconstrained one-dimensional array returns, the call
     // run at elaboration (IEEE 1076-2008 4.2.1, 14.4.2.5); nullopt when it
@@ -939,7 +989,9 @@ private:
     // (not a literal), materialized as a read-only signal found only by its
     // hierarchy path `name` so a foreign interface can read its elaborated
     // value (IEEE 1076-2019 14.4.2.1, 19.4.3); nullopt when the value does
-    // not evaluate.
+    // not evaluate. `reported` is set when the evaluation issued reports
+    // (its call ran once, at elaboration): reads then use this value rather
+    // than folding the initializer again (F-K-V183).
     std::optional<SignalId> add_compiled_vhdl_elaborated_scalar_constant_signal(
         const semantic::SpecializedHirUnit& specialization,
         const semantic::vhdl::Declaration& declaration,
@@ -947,7 +999,8 @@ private:
         const std::string& path,
         SignalMap& signals,
         ReadOnlySignalSet& read_only_signals,
-        ContainerMap& container_objects);
+        ContainerMap& container_objects,
+        bool& reported);
     // A composite constant of an architecture or block whose value does not
     // fold, computed when its declaration is elaborated into a read-only
     // signal whose subtype the value completes (IEEE 1076-2008 14.4.2.1,
@@ -1224,6 +1277,12 @@ private:
         std::size_t& concurrent_order,
         CompiledVhdlDeferredOccurrences* deferred = nullptr,
         const CompiledVhdlDeferredOccurrences* only = nullptr);
+    // The PSL verification units of the design bound to `entity` (`vunit v
+    // (e)`) or to `architecture` of it (`vunit v (e(a))`), in unit order
+    // (IEEE 1850-2010 7.2).
+    [[nodiscard]] const std::vector<const semantic::vhdl::Unit*>&
+    bound_vhdl_verification_units(const semantic::vhdl::Unit& entity,
+        const semantic::vhdl::Unit& architecture);
 
     // A scalar constant whose value folds only at elaboration (`i(n)'length`
     // of a port) is evaluated in `path` and bound into `specialization`.
@@ -2541,6 +2600,7 @@ private:
     // process evaluates.
     std::map<ProcessId, semantic::StatementId> coverage_concurrent_statements_;
     std::vector<Diagnostic>& diagnostics_;
+    std::vector<frontend::Diagnostic>* messages_ { };
     // By folded instance path key (support::binding_path_key): the project
     // bindings of the paths that differ at most in the case of a part, in
     // the order given. A second binding of one exact path is reported when
@@ -2841,6 +2901,9 @@ private:
         // The error of a run that failed (its operation budget exhausted):
         // the same program on the same inputs fails again.
         std::optional<std::string> failure;
+        // The reports the run issued (a kept program whose reports are
+        // collected), issued again by each hit.
+        std::vector<VhdlElaborationReport> reports;
     };
     // By operation count, signal count and register count.
     std::map<std::tuple<std::size_t, std::size_t, std::size_t>,
@@ -2934,12 +2997,37 @@ private:
         ProcessId output { };
     };
     std::vector<VhdlInoutAdapters> vhdl_inout_adapters_;
+    // An out, inout or buffer formal that shares its actual's storage: the
+    // instance path (output text only), the port's default, and the
+    // elaborated instance of the port (its specialization), which decides
+    // the drivers inside it (IEEE 1076-2019 14.7.2).
     struct VhdlPortSource {
         std::string instance;
         std::optional<PackedLogic4> initial;
+        SpecializationId specialization {
+            std::numeric_limits<SpecializationId>::max()
+        };
     };
     std::unordered_map<SignalId, std::vector<VhdlPortSource>>
         vhdl_port_sources_;
+    // The port sources in the order they were recorded (signal, position in
+    // its vector). The instance being elaborated next takes the ones from
+    // `vhdl_port_sources_untagged_` on: they are its ports
+    // (tag_vhdl_port_sources).
+    std::vector<std::pair<SignalId, std::size_t>> vhdl_port_source_log_;
+    std::size_t vhdl_port_sources_untagged_ { };
+    void record_vhdl_port_source(SignalId actual, VhdlPortSource source);
+    void tag_vhdl_port_sources(SpecializationId specialization);
+    // The instance each VHDL instance was elaborated in (its parent), by
+    // specialization; the maximum for a root. The instances being
+    // elaborated, innermost last.
+    std::vector<SpecializationId> vhdl_specialization_parents_;
+    std::vector<SpecializationId> vhdl_instantiation_stack_;
+    // Whether a package declares a generic clause (an uninstantiated
+    // package, IEEE 1076-2019 4.7), by unit, decided once per package
+    // (vhdl_generic_package).
+    std::unordered_map<std::uint32_t, bool> vhdl_generic_packages_;
+    [[nodiscard]] bool vhdl_generic_package(const semantic::vhdl::Unit& package);
     // SystemVerilog nets on a VHDL std_logic inout, kept in nine values so a
     // VHDL 'L', 'H' or 'W' is weak on them (connect_compiled_boundary_port).
     std::vector<SignalId> vhdl_inout_nine_value_nets_;
@@ -3115,6 +3203,10 @@ private:
     static constexpr std::uint32_t no_overlay_class = 0xffffffffU;
     // Shared by the VHDL lowerers this builder creates.
     VhdlLoweringIndex vhdl_lowering_index_;
+    // By bound_vhdl_verification_key: the verification units bound to that
+    // entity or entity and architecture; built on first use.
+    std::optional<std::unordered_map<std::string,
+        std::vector<const semantic::vhdl::Unit*>>> vhdl_verification_units_;
     std::vector<semantic::SpecializedHirOverlay> overlay_classes_;
     // Per class, the constant results its specializations share when their
     // overlay determines them (null otherwise).

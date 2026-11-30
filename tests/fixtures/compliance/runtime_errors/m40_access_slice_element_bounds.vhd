@@ -1,5 +1,5 @@
 -- fsim-expect-run: top=m40_access_slice_element_bounds std=2008
--- fsim-expect-text: VHDL integer subtype range check failed
+-- fsim-expect-text: fatal[FSIM-RUN-CHECK]: VHDL index is outside the index range of its prefix
 -- SPDX-License-Identifier: Apache-2.0
 -- IEEE 1076-2008 8.5: it is an error if a bound of the discrete range of a
 -- slice that is not null does not belong to the index range of its prefix.

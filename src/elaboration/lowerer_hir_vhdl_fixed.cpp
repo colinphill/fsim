@@ -184,6 +184,9 @@ constexpr std::int64_t fixed_work_limit = std::int64_t { 1 } << 24;
 struct FixedRealResult {
     PackedLogic4 value;
     bool negative_argument { };
+    // The value is beyond the range: the body warns "vector truncated"
+    // (:2589-2592, :2638-2641).
+    bool truncated { };
 };
 
 std::optional<FixedRealResult> fixed_real_constant(const double arg,
@@ -236,6 +239,7 @@ std::optional<FixedRealResult> fixed_real_constant(const double arg,
         presult = arg;
         const auto limit = std::ldexp(1.0, static_cast<int>(left + 1));
         if (presult >= limit) {
+            outcome.truncated = true;
             if (saturate || std::isinf(presult)) {
                 outcome.value = saturated(false);
                 return outcome;
@@ -245,6 +249,7 @@ std::optional<FixedRealResult> fixed_real_constant(const double arg,
     } else {
         const auto limit = std::ldexp(1.0, static_cast<int>(left));
         if (arg >= limit || arg < -limit) {
+            outcome.truncated = true;
             if (saturate || std::isinf(arg)) {
                 outcome.value = saturated(arg < 0.0);
                 return outcome;
@@ -287,6 +292,370 @@ std::optional<FixedRealResult> fixed_real_constant(const double arg,
 }
 
 } // namespace
+
+// The register-level toolkit of the family: constants, one-bit conditions and
+// per-bit classification of std_ulogic values.
+struct HirVhdlFixedKit {
+    using Domain = frontend::ValueDomain;
+    using Logic9 = runtime::Logic9;
+    Lowerer& l;
+
+    RegisterId logic(const RegisterId value)
+    {
+        return l.lower_hir_vhdl_fixed_logic(value);
+    }
+    RegisterId filled(const std::size_t width, const Logic9 state)
+    {
+        PackedLogic4 value(width);
+        value.fill(state);
+        return l.load_constant(std::move(value), Domain::Logic9);
+    }
+    // One-element state constants are loaded once per kit (one lowering).
+    std::array<std::optional<RegisterId>, 9U> states_ { };
+    RegisterId state(const Logic9 value)
+    {
+        auto& cached = states_[static_cast<std::size_t>(value)];
+        if (!cached) {
+            cached = filled(1U, value);
+        }
+        return *cached;
+    }
+    // The matching equality of two one-element std_ulogic values as a
+    // std_ulogic: '0' for a known mismatch, 'U', 'X', else '1'; a '-' in
+    // either operand matches (IEEE 1076-2008 9.2.3, std_logic_1164-body
+    // :509-576 table; BinaryOperator::vhdl_match_equal on Logic9).
+    RegisterId match(const RegisterId lhs, const RegisterId rhs,
+        const std::size_t width = 1U)
+    {
+        return bin(BinaryOperator::vhdl_match_equal, lhs, rhs, width,
+            Domain::Logic9);
+    }
+    RegisterId flag() { return l.allocate_register(1U, Domain::Boolean); }
+    RegisterId truth(const bool value)
+    {
+        return l.load_integer(value ? 1 : 0, 1U, Domain::Boolean);
+    }
+    RegisterId bin(const BinaryOperator operation, const RegisterId lhs,
+        const RegisterId rhs, const std::size_t width, const Domain domain)
+    {
+        const auto destination = l.allocate_register(width, domain);
+        l.process_.operations.emplace_back(
+            Binary { operation, destination, lhs, rhs });
+        return destination;
+    }
+    RegisterId flag_op(const BinaryOperator operation, const RegisterId lhs,
+        const RegisterId rhs)
+    {
+        return bin(operation, lhs, rhs, 1U, Domain::Boolean);
+    }
+    RegisterId either(const RegisterId lhs, const RegisterId rhs)
+    {
+        return flag_op(BinaryOperator::bit_or, lhs, rhs);
+    }
+    RegisterId both(const RegisterId lhs, const RegisterId rhs)
+    {
+        return flag_op(BinaryOperator::bit_and, lhs, rhs);
+    }
+    RegisterId negate(const RegisterId value)
+    {
+        const auto destination = flag();
+        l.process_.operations.emplace_back(UnaryNot { destination, value });
+        return destination;
+    }
+    // The one-element value `element` is exactly the state `value`.
+    RegisterId is(const RegisterId element, const Logic9 value)
+    {
+        return flag_op(BinaryOperator::case_equal, element, state(value));
+    }
+    RegisterId pick(const RegisterId condition, const RegisterId when_true,
+        const RegisterId when_false, const std::size_t width,
+        const Domain domain)
+    {
+        const auto destination = l.allocate_register(width, domain);
+        l.process_.operations.emplace_back(ConditionalSelect {
+            destination, condition, when_true, when_false });
+        return destination;
+    }
+    RegisterId pick_state(const RegisterId condition, const Logic9 when_true,
+        const RegisterId when_false)
+    {
+        return pick(condition, state(when_true), when_false, 1U,
+            Domain::Logic9);
+    }
+    RegisterId bit(const RegisterId value, const std::size_t offset)
+    {
+        const auto destination = l.allocate_register(1U, Domain::Logic9);
+        l.process_.operations.emplace_back(Extract { destination, value,
+            static_cast<std::uint32_t>(offset), 1U });
+        return destination;
+    }
+    RegisterId slice(const RegisterId value, const std::size_t offset,
+        const std::size_t width)
+    {
+        return l.lower_hir_vhdl_fixed_bits(value, offset, width);
+    }
+    RegisterId concat(std::vector<RegisterId> parts, const std::size_t width)
+    {
+        if (parts.size() == 1U) {
+            return parts.front();
+        }
+        const auto destination = l.allocate_register(width, Domain::Logic9);
+        l.process_.operations.emplace_back(Concatenate { destination,
+            std::move(parts), static_cast<std::uint32_t>(width) });
+        return destination;
+    }
+    RegisterId repeat(const RegisterId element, const std::size_t count)
+    {
+        return concat(std::vector<RegisterId>(count, element), count);
+    }
+    RegisterId invert(const RegisterId value)
+    {
+        const auto destination = l.allocate_register(
+            l.register_width(value), Domain::Logic9);
+        l.process_.operations.emplace_back(UnaryNot { destination, value });
+        return destination;
+    }
+    // TO_01 of a known vector: 'L' and 'H' become '0' and '1' (the and with
+    // itself keeps every 0 and 1 and maps L and H by the 1164 table).
+    RegisterId normalized(const RegisterId value, const std::size_t width)
+    {
+        return bin(BinaryOperator::bit_and, value, value, width,
+            Domain::Logic9);
+    }
+    // Is_X of a vector (U X Z W -): the value xor itself is all '0' exactly
+    // without such an element.
+    RegisterId metavalue(const RegisterId value, const std::size_t width)
+    {
+        const auto cleared = bin(BinaryOperator::bit_xor, value, value, width,
+            Domain::Logic9);
+        return negate(flag_op(BinaryOperator::case_equal, cleared,
+            filled(width, Logic9::zero)));
+    }
+    RegisterId one_class(const RegisterId element)
+    {
+        return either(is(element, Logic9::one), is(element, Logic9::h));
+    }
+    RegisterId zero_class(const RegisterId element)
+    {
+        return either(is(element, Logic9::zero), is(element, Logic9::l));
+    }
+    // X, Z or W.
+    RegisterId meta_class(const RegisterId element)
+    {
+        return either(either(is(element, Logic9::x), is(element, Logic9::z)),
+            is(element, Logic9::w));
+    }
+    // The value at `width` bits with its binary point at index `right`.
+    RegisterId align(const RegisterId value,
+        const Lowerer::HirVhdlFixedRange& range, const std::int64_t right,
+        const std::size_t width)
+    {
+        return l.lower_hir_vhdl_fixed_shift(ShiftOperator::logical_left,
+            logic(l.resize_register(value, width, range.signed_value)),
+            static_cast<std::size_t>(range.right - right));
+    }
+
+    // A one-element std_ulogic reduction of a vector by the 1164 tables
+    // (nine-valued Reduction, E2 F7).
+    RegisterId reduce(const ReductionOperator operation,
+        const RegisterId value)
+    {
+        const auto destination = l.allocate_register(1U, Domain::Logic9);
+        l.process_.operations.emplace_back(
+            Reduction { operation, destination, logic(value) });
+        return destination;
+    }
+    // or (to_sulv (v)) = '1': an element is '1' or 'H'.
+    RegisterId any_one(const RegisterId value)
+    {
+        return is(reduce(ReductionOperator::bit_or, value), Logic9::one);
+    }
+    // and (to_sulv (v)) = '0': an element is '0' or 'L'.
+    RegisterId any_zero(const RegisterId value)
+    {
+        return is(reduce(ReductionOperator::bit_and, value), Logic9::zero);
+    }
+
+    // RESIZE (arg, left_index, right_index, overflow_style, round_style)
+    // exactly as fixed_generic_pkg-body :3312-3475 computes it: the elements
+    // kept are copied as they are (metavalues, 'L' and 'H' included), the
+    // saturation tests are the body's reductions, and rounding is
+    // round_fixed / round_up (:160-261).
+    RegisterId body_resize(RegisterId value,
+        const Lowerer::HirVhdlFixedRange& from, std::int64_t left,
+        std::int64_t right, const Lowerer::HirVhdlFixedStyle& style);
+    // round_fixed (arg, remainder, overflow_style) (:191-261).
+    RegisterId round_fixed(RegisterId arg, std::size_t width,
+        RegisterId remainder, std::size_t remainder_width, bool signed_value,
+        bool saturate, const Lowerer::HirVhdlFixedRange& range);
+
+    // TO_STRING, TO_HSTRING (group 4) and TO_OSTRING (group 3) of a fixed
+    // value (body :5869-6083).
+    std::optional<StringRegisterId> text(
+        const semantic::ExpressionId operand, const std::int64_t group);
+    // TO_STRING (and its aliases TO_BSTRING, TO_BINARY_STRING) of a FLOAT
+    // value (float_generic_pkg-body :5584-5602): the sign, ':', the exponent,
+    // ':', the fraction.
+    std::optional<StringRegisterId> float_text(
+        semantic::ExpressionId operand);
+};
+
+RegisterId HirVhdlFixedKit::round_fixed(const RegisterId arg,
+    const std::size_t width, const RegisterId remainder,
+    const std::size_t remainder_width, const bool signed_value,
+    const bool saturate, const Lowerer::HirVhdlFixedRange& range)
+{
+    // rounds: remainder'high = '1' and (arg'low = '1' or a '1'/'H' below
+    // it); a one-element remainder: arg'low = '1' and remainder = '1'. The
+    // tests are std_ulogic equalities: 'H' is not '1'.
+    const auto lowest = bit(arg, 0U);
+    const auto top = bit(remainder, remainder_width - 1U);
+    const auto rounds = remainder_width > 1U
+        ? both(is(top, Logic9::one),
+              either(is(lowest, Logic9::one),
+                  any_one(slice(remainder, 0U, remainder_width - 1U))))
+        : both(is(lowest, Logic9::one), is(top, Logic9::one));
+    // round_up: arg (sign-extended for sfixed) + 1 through NUMERIC_STD "+",
+    // whose TO_01 (XMAP 'X') turns any metavalue into an all-'X' sum; 'L'
+    // and 'H' add as '0' and '1'.
+    const auto meta = metavalue(arg, width);
+    const auto clean = normalized(arg, width);
+    const auto arg_top = bit(arg, width - 1U);
+    const auto extended = concat(
+        { signed_value ? bit(clean, width - 1U) : state(Logic9::zero),
+            clean },
+        width + 1U);
+    PackedLogic4 one_bits(width + 1U, Logic4::zero);
+    one_bits.set(0U, Logic4::one);
+    const auto sum = bin(BinaryOperator::add_unsigned, extended,
+        l.load_constant(one_bits.promoted_to_logic9(), Domain::Logic9),
+        width + 1U, Domain::Logic9);
+    const auto rounded = pick(meta, filled(width, Logic9::x),
+        slice(sum, 0U, width), width, Domain::Logic9);
+    const auto result = pick(rounds, rounded, arg, width, Domain::Logic9);
+    if (!saturate) {
+        return result;
+    }
+    // ufixed: overflowx = resuns(high) = '1' (never for an all-'X' sum).
+    // sfixed: overflowx = arg(high) /= ress(high-1) and or (ress) /= '0';
+    // for an all-'X' ress that is arg(high) /= 'X'.
+    RegisterId overflow;
+    if (!signed_value) {
+        overflow = both(negate(meta), is(bit(sum, width), Logic9::one));
+    } else {
+        const auto changed = negate(flag_op(BinaryOperator::case_equal,
+            arg_top, bit(sum, width - 1U)));
+        const auto nonzero = negate(flag_op(BinaryOperator::case_equal, sum,
+            filled(width + 1U, Logic9::zero)));
+        overflow = pick(meta, negate(is(arg_top, Logic9::x)),
+            both(changed, nonzero), 1U, Domain::Boolean);
+    }
+    const auto saturated = signed_value
+        ? pick(is(arg_top, Logic9::zero),
+              l.lower_hir_vhdl_fixed_saturated(range, false),
+              l.lower_hir_vhdl_fixed_saturated(range, true), width,
+              Domain::Logic9)
+        : l.lower_hir_vhdl_fixed_saturated(range, false);
+    return pick(both(rounds, overflow), saturated, result, width,
+        Domain::Logic9);
+}
+
+RegisterId HirVhdlFixedKit::body_resize(const RegisterId raw,
+    const Lowerer::HirVhdlFixedRange& from, const std::int64_t left,
+    const std::int64_t right, const Lowerer::HirVhdlFixedStyle& style)
+{
+    const auto value = logic(raw);
+    const bool signed_value = from.signed_value;
+    const auto high = from.left;
+    const auto low = from.right;
+    const auto width = static_cast<std::size_t>(left - right + 1);
+    const Lowerer::HirVhdlFixedRange range { left, right, signed_value };
+    // invec (top downto bottom).
+    const auto part = [&](const std::int64_t top, const std::int64_t bottom) {
+        return slice(value, static_cast<std::size_t>(bottom - low),
+            static_cast<std::size_t>(top - bottom + 1));
+    };
+    const auto sign = bit(value, static_cast<std::size_t>(high - low));
+    // result (top downto bottom) := invec (top downto bottom); the elements
+    // above it are the sign extension of an sfixed (else '0'), those below
+    // it '0'.
+    const auto place = [&](const std::int64_t top, const std::int64_t bottom) {
+        std::vector<RegisterId> parts;
+        if (left > top) {
+            const auto count = static_cast<std::size_t>(left - top);
+            parts.push_back(signed_value ? repeat(sign, count)
+                                         : filled(count, Logic9::zero));
+        }
+        parts.push_back(part(top, bottom));
+        if (bottom > right) {
+            parts.push_back(filled(
+                static_cast<std::size_t>(bottom - right), Logic9::zero));
+        }
+        return concat(std::move(parts), width);
+    };
+    const auto saturate_positive = [&] {
+        return l.lower_hir_vhdl_fixed_saturated(range, false);
+    };
+    const auto saturate_negative = [&] {
+        return l.lower_hir_vhdl_fixed_saturated(range, true);
+    };
+    RegisterId copied { };
+    bool needs_rounding { };
+    std::optional<RegisterId> overflow;
+    RegisterId saturated { };
+    if (right > high) {
+        // Every element lies below the result: zeros (sfixed: the sign),
+        // rounded when the result's lowest index is arghigh + 1.
+        copied = signed_value ? repeat(sign, width)
+                              : filled(width, Logic9::zero);
+        needs_rounding = style.round && right == high + 1;
+    } else if (left < low) {
+        // Every element lies above the result: 0, or with fixed_saturate
+        // and a '1'/'H' element the saturated value (sfixed: negative
+        // unless invec(arghigh) = '0').
+        const auto zero = filled(width, Logic9::zero);
+        if (!style.saturate) {
+            return zero;
+        }
+        const auto bound = signed_value
+            ? pick(is(sign, Logic9::zero), saturate_positive(),
+                  saturate_negative(), width, Domain::Logic9)
+            : saturate_positive();
+        return pick(any_one(value), bound, zero, width, Domain::Logic9);
+    } else if (high > left) {
+        copied = place(left, std::max(low, right));
+        needs_rounding = style.round && right > low;
+        if (style.saturate) {
+            if (!signed_value) {
+                overflow = any_one(part(high, left + 1));
+                saturated = saturate_positive();
+            } else {
+                // invec(arghigh) = '0': a '1'/'H' in (arghigh-1 downto
+                // left_index) saturates positive; otherwise a '0'/'L' there
+                // saturates negative.
+                const auto positive = is(sign, Logic9::zero);
+                const auto rest = part(high - 1, left);
+                overflow = pick(positive, any_one(rest), any_zero(rest), 1U,
+                    Domain::Boolean);
+                saturated = pick(positive, saturate_positive(),
+                    saturate_negative(), width, Domain::Logic9);
+            }
+        }
+    } else {
+        copied = place(high, std::max(low, right));
+        needs_rounding = style.round && right > low;
+    }
+    auto result = copied;
+    if (needs_rounding) {
+        result = round_fixed(copied, width, part(right - 1, low),
+            static_cast<std::size_t>(right - low), signed_value,
+            style.saturate, range);
+    }
+    if (overflow) {
+        result = pick(*overflow, saturated, result, width, Domain::Logic9);
+    }
+    return result;
+}
 
 std::optional<Lowerer::HirVhdlFixedRange> Lowerer::hir_vhdl_fixed_range(
     const semantic::ExpressionId expression_id,
@@ -672,6 +1041,51 @@ Lowerer::hir_vhdl_fixed_operand_range_for(
             0, partner->signed_value };
     }
     return std::nullopt;
+}
+
+std::optional<Lowerer::HirVhdlFixedRange>
+Lowerer::hir_vhdl_fixed_match_operand_range(
+    const semantic::ExpressionId operand,
+    const semantic::ExpressionId other) const
+{
+    if (auto range = hir_vhdl_fixed_operand_range_for(operand, other, true)) {
+        return range;
+    }
+    auto subtype = hir_vhdl_expression_subtype(operand);
+    if (!subtype) {
+        return std::nullopt;
+    }
+    subtype = hir_effective_vhdl_subtype(*subtype).value_or(*subtype);
+    if (subtype->type_mark.target.valid()) {
+        if (const auto* const entry = semantic::vhdl_native_type_of(
+                *specialized_hir_unit_, subtype->type_mark.target)) {
+            if (const auto provided = semantic::vhdl_native_provided_type(
+                    *entry);
+                provided == semantic::vhdl::ProvidedType::ufixed
+                || provided == semantic::vhdl::ProvidedType::sfixed) {
+                subtype->provided_type = provided;
+            }
+        }
+    }
+    if (!fixed_subtype_name(*subtype)) {
+        return std::nullopt;
+    }
+    const auto constraint = std::ranges::find_if(subtype->constraints,
+        [](const semantic::vhdl::RangeConstraint& candidate) {
+            return candidate.kind == semantic::vhdl::RangeKind::array_index
+                || candidate.kind == semantic::vhdl::RangeKind::discrete;
+        });
+    if (constraint == subtype->constraints.end() || !constraint->descending) {
+        return std::nullopt;
+    }
+    const auto left = hir_range_left(*constraint);
+    const auto right = hir_range_right(*constraint);
+    if (!left || !right || *left >= *right) {
+        return std::nullopt;
+    }
+    // A null array (5.3.2.2): `ufixed(-1 downto 0)`.
+    return HirVhdlFixedRange { *left, *right,
+        signed_fixed_subtype(*subtype) };
 }
 
 std::optional<RegisterId> Lowerer::lower_hir_vhdl_fixed_operand(
@@ -1069,7 +1483,7 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_fixed_operator(
         process_.operations.emplace_back(ConditionalSelect {
             result, both_known, compared_flag, fallback });
         const auto no_warning_generic = hir_vhdl_template_generic(
-            expression_id, "no_warning");
+            expression_id, HirVhdlTemplateGeneric::fixed_no_warning);
         if (!no_warning_generic) {
             report("FSIM-ELAB-VHFIX-001",
                 "the fixed_generic_pkg instance's no_warning must be a "
@@ -1611,7 +2025,7 @@ Lowerer::HirVhdlIntrinsicAttempt Lowerer::lower_hir_vhdl_fixed_function(
                 register_domain(*value)),
             *value });
         const auto no_warning_generic = hir_vhdl_template_generic(
-            expression_id, "no_warning");
+            expression_id, HirVhdlTemplateGeneric::fixed_no_warning);
         if (!no_warning_generic) {
             report("FSIM-ELAB-VHFIX-001",
                 "the fixed_generic_pkg instance's no_warning must be a "
@@ -1895,6 +2309,14 @@ Lowerer::HirVhdlIntrinsicAttempt Lowerer::lower_hir_vhdl_fixed_function(
                                        .promoted_to_logic9(),
                                    frontend::ValueDomain::Logic9) };
             }
+            // An integer beyond the range warns (:2482-2486, :2536-2540).
+            if (overflow && instance->warn) {
+                emit_hir_vhdl_fixed_report(
+                    load_integer(0, 1U, frontend::ValueDomain::Boolean),
+                    signed_result ? "TO_SFIXED(INTEGER): vector truncated"
+                                  : "TO_UFIXED(NATURAL): vector truncated",
+                    AssertionSeverity::warning, span);
+            }
             if (overflow && style->saturate) {
                 return { true, lower_hir_vhdl_fixed_saturated(
                                    HirVhdlFixedRange { *left, *right,
@@ -1938,6 +2360,15 @@ Lowerer::HirVhdlIntrinsicAttempt Lowerer::lower_hir_vhdl_fixed_function(
                                 frontend::ValueDomain::Logic9),
                             "TO_UFIXED: Negative argument passed", span);
                     }
+                    if (converted->truncated && instance->warn) {
+                        emit_hir_vhdl_fixed_report(
+                            load_integer(0, 1U,
+                                frontend::ValueDomain::Boolean),
+                            signed_result
+                                ? "TO_SFIXED(REAL): vector truncated"
+                                : "TO_UFIXED(REAL): vector truncated",
+                            AssertionSeverity::warning, span);
+                    }
                     const auto result = allocate_register(
                         result_width, frontend::ValueDomain::Logic9);
                     process_.operations.emplace_back(
@@ -1954,10 +2385,14 @@ Lowerer::HirVhdlIntrinsicAttempt Lowerer::lower_hir_vhdl_fixed_function(
                 || hir_vhdl_expression_is_real(operand)
                 || hir_expression_domain(operand, hir_process_scope_)
                     == std::optional { frontend::ValueDomain::Integer })) {
-            if (!style->saturate) {
+            const bool integer_operand = !hir_vhdl_float_valued(operand)
+                && !hir_vhdl_expression_is_real(operand);
+            // An INTEGER wrapped to a negative left index keeps no integer
+            // part (TO_UFIXED (NATURAL), :2463-2499): a null array.
+            if (!style->saturate && integer_operand && *left < 0) {
                 report("FSIM-ELAB-VHFIX-001",
-                    name + " of a run-time value is implemented only for "
-                           "fixed_saturate",
+                    name + " of a value to a negative left index with "
+                           "fixed_wrap is not implemented",
                     span);
                 return { true, std::nullopt };
             }
@@ -1965,10 +2400,18 @@ Lowerer::HirVhdlIntrinsicAttempt Lowerer::lower_hir_vhdl_fixed_function(
             if (!real) {
                 return { true, std::nullopt };
             }
+            const std::string_view truncation = !instance->warn
+                ? std::string_view { }
+                : integer_operand
+                ? (signed_result ? "TO_SFIXED(INTEGER): vector truncated"
+                                 : "TO_UFIXED(NATURAL): vector truncated")
+                : (signed_result ? "TO_SFIXED(REAL): vector truncated"
+                                 : "TO_UFIXED(REAL): vector truncated");
             return { true, lower_hir_vhdl_real_to_fixed_guarded(*real,
                                HirVhdlFixedRange { *left, *right,
                                    signed_result },
-                               guard_bits, style->round, span) };
+                               guard_bits, style->round, span, true,
+                               truncation, style->saturate) };
         }
         if (!integer) {
             report(
@@ -2035,9 +2478,11 @@ Lowerer::HirVhdlIntrinsicAttempt Lowerer::lower_hir_vhdl_fixed_function(
     if (!style) {
         return { true, std::nullopt };
     }
+    // RESIZE copies the elements it keeps as they are (body :3312-3475).
+    HirVhdlFixedKit kit { *this };
     return { true,
-        lower_hir_vhdl_fixed_resize(*lowered_source, *source_range, *left,
-            *right, *style) };
+        kit.body_resize(*lowered_source, *source_range, *left, *right,
+            *style) };
 }
 
 
@@ -2075,11 +2520,11 @@ std::optional<Lowerer::HirVhdlFixedInstance> Lowerer::hir_vhdl_fixed_instance(
     // fixed_overflow_style_type (fixed_saturate, fixed_wrap) and
     // fixed_guard_bits of the instance behind the call (G.4).
     const auto round = hir_vhdl_template_generic(
-        expression_id, "fixed_round_style");
+        expression_id, HirVhdlTemplateGeneric::fixed_round_style);
     const auto overflow = hir_vhdl_template_generic(
-        expression_id, "fixed_overflow_style");
+        expression_id, HirVhdlTemplateGeneric::fixed_overflow_style);
     const auto guard = hir_vhdl_template_generic(
-        expression_id, "fixed_guard_bits");
+        expression_id, HirVhdlTemplateGeneric::fixed_guard_bits);
     if (!round || !overflow || !guard || *guard < 0) {
         report("FSIM-ELAB-VHFIX-001",
             "the fixed_generic_pkg instance's fixed_round_style, "
@@ -2088,10 +2533,20 @@ std::optional<Lowerer::HirVhdlFixedInstance> Lowerer::hir_vhdl_fixed_instance(
             span);
         return std::nullopt;
     }
+    const auto no_warning = hir_vhdl_template_generic(
+        expression_id, HirVhdlTemplateGeneric::fixed_no_warning);
+    if (!no_warning) {
+        report("FSIM-ELAB-VHFIX-001",
+            "the fixed_generic_pkg instance's no_warning must be a locally "
+            "static constant",
+            span);
+        return std::nullopt;
+    }
     HirVhdlFixedInstance instance;
     instance.style.round = *round == 0;
     instance.style.saturate = *overflow == 0;
     instance.guard_bits = *guard;
+    instance.warn = *no_warning != 1;
     return instance;
 }
 
@@ -2539,12 +2994,15 @@ std::optional<Lowerer::HirVhdlFixedValue> Lowerer::lower_hir_vhdl_fixed_modulo(
 std::optional<RegisterId> Lowerer::lower_hir_vhdl_real_to_fixed_guarded(
     const RegisterId real, const HirVhdlFixedRange& range,
     const std::int64_t guard_bits, const bool round,
-    const frontend::SourceSpan& span, const bool negative_report)
+    const frontend::SourceSpan& span, const bool negative_report,
+    const std::string_view truncation_report, const bool saturate)
 {
     // TO_UFIXED / TO_SFIXED (REAL) (fixed_generic_pkg-body :2579-2694): the
     // magnitude truncated to `guard_bits` bits below the right index, a
     // negative value negated in two's complement, then round_fixed (ties
-    // to even on the guard bits) and saturation.
+    // to even on the guard bits) and saturation; with fixed_wrap the
+    // magnitude is taken modulo 2**(left+1) instead (:2593-2594,
+    // :2645-2646) and a carry of the rounding is dropped (round_fixed).
     using ScalarKind = frontend::SystemVerilogScalarKind;
     using ScalarOperator = runtime::SystemVerilogScalarBinaryOperator;
     if (range.left < range.right) {
@@ -2617,8 +3075,31 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_real_to_fixed_guarded(
         process_.operations.emplace_back(
             Binary { BinaryOperator::bit_or, over, over_high, *over_low });
     }
+    if (!truncation_report.empty()) {
+        emit_hir_vhdl_fixed_report(lower_hir_vhdl_fixed_is(over, 0U),
+            truncation_report, AssertionSeverity::warning, span);
+    }
+    // fixed_wrap: presult mod 2**(left+1) (the body's REAL "mod", exact
+    // for a power of two); a magnitude within the range keeps its value.
+    const auto modulus = std::ldexp(1.0, static_cast<int>(range.left + 1));
+    const auto wrapped = [&] {
+        const auto quotient = allocate_register(64U, frontend::ValueDomain::Bit2);
+        process_.operations.emplace_back(SystemVerilogMath {
+            .function = runtime::SystemVerilogMathFunction::Floor,
+            .destination = quotient,
+            .first = real_binary(ScalarOperator::Multiply, magnitude,
+                real_constant(std::ldexp(1.0, static_cast<int>(-(range.left + 1)))),
+                false),
+            .first_width = 64U,
+            .first_kind = ScalarKind::Real,
+        });
+        return real_binary(ScalarOperator::Subtract, magnitude,
+            real_binary(ScalarOperator::Multiply, quotient,
+                real_constant(modulus), false),
+            false);
+    };
     const auto scaled = real_binary(ScalarOperator::Multiply,
-        real_select(over, zero, magnitude),
+        saturate ? real_select(over, zero, magnitude) : wrapped(),
         real_constant(std::ldexp(1.0, static_cast<int>(scale_exponent))),
         false);
     const auto floored = allocate_register(64U, frontend::ValueDomain::Bit2);
@@ -2672,6 +3153,13 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_real_to_fixed_guarded(
         arg = lower_hir_vhdl_fixed_binary(BinaryOperator::add_unsigned, arg,
             lower_hir_vhdl_fixed_logic(resize_register(rounds, 64U, false)),
             64U);
+    }
+    // fixed_wrap: the low bits of the rounded value (round_up drops the
+    // carry; the body keeps Xresult (left downto right) of a negated
+    // magnitude, :2672-2684).
+    if (!saturate) {
+        return lower_hir_vhdl_fixed_logic(
+            resize_register(arg, result_width, signed_value));
     }
     // A carry out of the result saturates (round_fixed).
     const auto value_bits = signed_value ? result_width - 1U : result_width;
@@ -2846,7 +3334,8 @@ Lowerer::HirVhdlIntrinsicAttempt Lowerer::lower_hir_vhdl_fixed_conversion(
     if (!style) {
         return { true, std::nullopt };
     }
-    return { true, lower_hir_vhdl_fixed_resize(*value,
+    HirVhdlFixedKit kit { *this };
+    return { true, kit.body_resize(*value,
                        HirVhdlFixedRange { static_cast<std::int64_t>(*width) - 1,
                            0, signed_result },
                        target->left, target->right, *style) };
@@ -3340,173 +3829,6 @@ struct FixedStringBounds {
 
 } // namespace
 
-// The register-level toolkit of the family: constants, one-bit conditions and
-// per-bit classification of std_ulogic values.
-struct HirVhdlFixedKit {
-    using Domain = frontend::ValueDomain;
-    using Logic9 = runtime::Logic9;
-    Lowerer& l;
-
-    RegisterId logic(const RegisterId value)
-    {
-        return l.lower_hir_vhdl_fixed_logic(value);
-    }
-    RegisterId filled(const std::size_t width, const Logic9 state)
-    {
-        PackedLogic4 value(width);
-        value.fill(state);
-        return l.load_constant(std::move(value), Domain::Logic9);
-    }
-    // One-element state constants are loaded once per kit (one lowering).
-    std::array<std::optional<RegisterId>, 9U> states_ { };
-    RegisterId state(const Logic9 value)
-    {
-        auto& cached = states_[static_cast<std::size_t>(value)];
-        if (!cached) {
-            cached = filled(1U, value);
-        }
-        return *cached;
-    }
-    // The matching equality of two one-element std_ulogic values as a
-    // std_ulogic: '0' for a known mismatch, 'U', 'X', else '1'; a '-' in
-    // either operand matches (IEEE 1076-2008 9.2.3, std_logic_1164-body
-    // :509-576 table; BinaryOperator::vhdl_match_equal on Logic9).
-    RegisterId match(const RegisterId lhs, const RegisterId rhs,
-        const std::size_t width = 1U)
-    {
-        return bin(BinaryOperator::vhdl_match_equal, lhs, rhs, width,
-            Domain::Logic9);
-    }
-    RegisterId flag() { return l.allocate_register(1U, Domain::Boolean); }
-    RegisterId truth(const bool value)
-    {
-        return l.load_integer(value ? 1 : 0, 1U, Domain::Boolean);
-    }
-    RegisterId bin(const BinaryOperator operation, const RegisterId lhs,
-        const RegisterId rhs, const std::size_t width, const Domain domain)
-    {
-        const auto destination = l.allocate_register(width, domain);
-        l.process_.operations.emplace_back(
-            Binary { operation, destination, lhs, rhs });
-        return destination;
-    }
-    RegisterId flag_op(const BinaryOperator operation, const RegisterId lhs,
-        const RegisterId rhs)
-    {
-        return bin(operation, lhs, rhs, 1U, Domain::Boolean);
-    }
-    RegisterId either(const RegisterId lhs, const RegisterId rhs)
-    {
-        return flag_op(BinaryOperator::bit_or, lhs, rhs);
-    }
-    RegisterId both(const RegisterId lhs, const RegisterId rhs)
-    {
-        return flag_op(BinaryOperator::bit_and, lhs, rhs);
-    }
-    RegisterId negate(const RegisterId value)
-    {
-        const auto destination = flag();
-        l.process_.operations.emplace_back(UnaryNot { destination, value });
-        return destination;
-    }
-    // The one-element value `element` is exactly the state `value`.
-    RegisterId is(const RegisterId element, const Logic9 value)
-    {
-        return flag_op(BinaryOperator::case_equal, element, state(value));
-    }
-    RegisterId pick(const RegisterId condition, const RegisterId when_true,
-        const RegisterId when_false, const std::size_t width,
-        const Domain domain)
-    {
-        const auto destination = l.allocate_register(width, domain);
-        l.process_.operations.emplace_back(ConditionalSelect {
-            destination, condition, when_true, when_false });
-        return destination;
-    }
-    RegisterId pick_state(const RegisterId condition, const Logic9 when_true,
-        const RegisterId when_false)
-    {
-        return pick(condition, state(when_true), when_false, 1U,
-            Domain::Logic9);
-    }
-    RegisterId bit(const RegisterId value, const std::size_t offset)
-    {
-        const auto destination = l.allocate_register(1U, Domain::Logic9);
-        l.process_.operations.emplace_back(Extract { destination, value,
-            static_cast<std::uint32_t>(offset), 1U });
-        return destination;
-    }
-    RegisterId slice(const RegisterId value, const std::size_t offset,
-        const std::size_t width)
-    {
-        return l.lower_hir_vhdl_fixed_bits(value, offset, width);
-    }
-    RegisterId concat(std::vector<RegisterId> parts, const std::size_t width)
-    {
-        if (parts.size() == 1U) {
-            return parts.front();
-        }
-        const auto destination = l.allocate_register(width, Domain::Logic9);
-        l.process_.operations.emplace_back(Concatenate { destination,
-            std::move(parts), static_cast<std::uint32_t>(width) });
-        return destination;
-    }
-    RegisterId repeat(const RegisterId element, const std::size_t count)
-    {
-        return concat(std::vector<RegisterId>(count, element), count);
-    }
-    RegisterId invert(const RegisterId value)
-    {
-        const auto destination = l.allocate_register(
-            l.register_width(value), Domain::Logic9);
-        l.process_.operations.emplace_back(UnaryNot { destination, value });
-        return destination;
-    }
-    // TO_01 of a known vector: 'L' and 'H' become '0' and '1' (the and with
-    // itself keeps every 0 and 1 and maps L and H by the 1164 table).
-    RegisterId normalized(const RegisterId value, const std::size_t width)
-    {
-        return bin(BinaryOperator::bit_and, value, value, width,
-            Domain::Logic9);
-    }
-    // Is_X of a vector (U X Z W -): the value xor itself is all '0' exactly
-    // without such an element.
-    RegisterId metavalue(const RegisterId value, const std::size_t width)
-    {
-        const auto cleared = bin(BinaryOperator::bit_xor, value, value, width,
-            Domain::Logic9);
-        return negate(flag_op(BinaryOperator::case_equal, cleared,
-            filled(width, Logic9::zero)));
-    }
-    RegisterId one_class(const RegisterId element)
-    {
-        return either(is(element, Logic9::one), is(element, Logic9::h));
-    }
-    RegisterId zero_class(const RegisterId element)
-    {
-        return either(is(element, Logic9::zero), is(element, Logic9::l));
-    }
-    // X, Z or W.
-    RegisterId meta_class(const RegisterId element)
-    {
-        return either(either(is(element, Logic9::x), is(element, Logic9::z)),
-            is(element, Logic9::w));
-    }
-    // The value at `width` bits with its binary point at index `right`.
-    RegisterId align(const RegisterId value,
-        const Lowerer::HirVhdlFixedRange& range, const std::int64_t right,
-        const std::size_t width)
-    {
-        return l.lower_hir_vhdl_fixed_shift(ShiftOperator::logical_left,
-            logic(l.resize_register(value, width, range.signed_value)),
-            static_cast<std::size_t>(range.right - right));
-    }
-
-    // TO_STRING, TO_HSTRING (group 4) and TO_OSTRING (group 3) of a fixed
-    // value (body :5869-6083).
-    std::optional<StringRegisterId> text(
-        const semantic::ExpressionId operand, const std::int64_t group);
-};
 
 std::optional<StringRegisterId> HirVhdlFixedKit::text(
     const semantic::ExpressionId operand, const std::int64_t group)
@@ -3696,10 +4018,10 @@ Lowerer::HirVhdlFixedMisc Lowerer::hir_vhdl_fixed_misc_kind(
         if (operands.size() != 2U) {
             return Kind::none;
         }
-        const auto lhs = hir_vhdl_fixed_operand_range_for(
-            operands[0], operands[1], true);
-        const auto rhs = hir_vhdl_fixed_operand_range_for(
-            operands[1], operands[0], true);
+        const auto lhs = hir_vhdl_fixed_match_operand_range(
+            operands[0], operands[1]);
+        const auto rhs = hir_vhdl_fixed_match_operand_range(
+            operands[1], operands[0]);
         return lhs && rhs && lhs->signed_value == rhs->signed_value
             ? Kind::match
             : Kind::none;
@@ -3725,6 +4047,14 @@ Lowerer::HirVhdlFixedMisc Lowerer::hir_vhdl_fixed_misc_kind(
     case Name::from_hstring:
     case Name::from_ostring:
         return operands.size() <= 3U ? Kind::from_string : Kind::none;
+    case Name::to_slv:
+    case Name::to_sulv:
+    case Name::to_stdlogicvector:
+    case Name::to_stdulogicvector:
+        // TO_SLV and TO_SULV of a fixed value and their aliases
+        // (fixed_generic_pkg-body :3125-3190).
+        return operands.size() == 1U && fixed(0) ? Kind::to_vector
+                                                 : Kind::none;
     default:
         return Kind::none;
     }
@@ -3830,6 +4160,20 @@ Lowerer::hir_vhdl_fixed_misc_profile(
                 frontend::vhdl_predefined_integer_storage_width(
                     vhdl_integer_standard())),
             frontend::ValueDomain::Integer, true };
+    case Kind::to_vector: {
+        // A STD_ULOGIC_VECTOR (ARG'LENGTH-1 downto 0) of the argument's
+        // elements (fixed_generic_pkg-body :3125-3190).
+        const auto expression = specialized_hir_unit_->find_expression(
+            expression_id);
+        const auto range = hir_vhdl_fixed_range(
+            expression->vhdl->operands.front());
+        if (!range || range->left < range->right) {
+            return std::nullopt;
+        }
+        return HirVhdlIntrinsicProfile {
+            static_cast<std::size_t>(range->left - range->right + 1),
+            frontend::ValueDomain::Logic9, false };
+    }
     default:
         return std::nullopt;
     }
@@ -3864,6 +4208,11 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_fixed_operand_in(
     const auto guard_bits = integer_operand
         ? std::max<std::int64_t>(range.right, 0)
         : instance->guard_bits;
+    const std::string_view truncation = integer_operand
+        ? (range.signed_value ? "TO_SFIXED(INTEGER): vector truncated"
+                              : "TO_UFIXED(NATURAL): vector truncated")
+        : (range.signed_value ? "TO_SFIXED(REAL): vector truncated"
+                              : "TO_UFIXED(REAL): vector truncated");
     std::optional<double> constant;
     if (const auto integer = hir_constant_integer(operand)) {
         if (*integer > -(std::int64_t { 1 } << 53)
@@ -3882,14 +4231,21 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_fixed_operand_in(
                     load_integer(0, 1U, frontend::ValueDomain::Boolean),
                     "TO_UFIXED: Negative argument passed", span);
             }
+            // The operator converts the operand with TO_UFIXED or TO_SFIXED
+            // (:4100-5002), which warns of a value beyond the range.
+            if (converted->truncated && instance->warn) {
+                emit_hir_vhdl_fixed_report(
+                    load_integer(0, 1U, frontend::ValueDomain::Boolean),
+                    truncation, AssertionSeverity::warning, span);
+            }
             return load_constant(
                 converted->value, frontend::ValueDomain::Logic9);
         }
     }
-    if (!instance->style.saturate) {
+    if (!instance->style.saturate && integer_operand && range.left < 0) {
         report("FSIM-ELAB-VHFIX-001",
-            "a run-time INTEGER or REAL operand of a fixed-point operator "
-            "is implemented only for fixed_saturate",
+            "a run-time INTEGER operand of a fixed-point operator to a "
+            "negative left index with fixed_wrap is not implemented",
             span);
         return std::nullopt;
     }
@@ -3897,8 +4253,10 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_fixed_operand_in(
     if (!real) {
         return std::nullopt;
     }
-    return lower_hir_vhdl_real_to_fixed_guarded(
-        *real, range, guard_bits, instance->style.round, span);
+    return lower_hir_vhdl_real_to_fixed_guarded(*real, range, guard_bits,
+        instance->style.round, span, true,
+        instance->warn ? truncation : std::string_view { },
+        instance->style.saturate);
 }
 
 Lowerer::HirVhdlIntrinsicAttempt Lowerer::lower_hir_vhdl_fixed_misc(
@@ -3924,7 +4282,7 @@ Lowerer::HirVhdlIntrinsicAttempt Lowerer::lower_hir_vhdl_fixed_misc(
     const auto name = native->name;
     HirVhdlFixedKit kit { *this };
     const auto no_warning_generic = hir_vhdl_template_generic(
-        expression_id, "no_warning");
+        expression_id, HirVhdlTemplateGeneric::fixed_no_warning);
     if (!no_warning_generic) {
         report("FSIM-ELAB-VHFIX-001",
             "the fixed_generic_pkg instance's no_warning must be a locally "
@@ -3952,7 +4310,12 @@ Lowerer::HirVhdlIntrinsicAttempt Lowerer::lower_hir_vhdl_fixed_misc(
             return std::nullopt;
         }
         if (range->left < range->right) {
+            // A null operand is still evaluated: its function calls run
+            // (IEEE 1076-2008 9.3.4, F-K-V125).
             if (null_ok) {
+                if (!lower_hir_vhdl_discarded_value(operands[index])) {
+                    return std::nullopt;
+                }
                 return Operand { load_constant(
                                      PackedLogic4(1U, Logic4::zero)
                                          .promoted_to_logic9(),
@@ -4214,10 +4577,10 @@ Lowerer::HirVhdlIntrinsicAttempt Lowerer::lower_hir_vhdl_fixed_misc(
                 : bitwise(scalar, vector->value, vector->width));
     }
     case Kind::match: {
-        const auto lhs_range = hir_vhdl_fixed_operand_range_for(
-            operands[0], operands[1], true);
-        const auto rhs_range = hir_vhdl_fixed_operand_range_for(
-            operands[1], operands[0], true);
+        const auto lhs_range = hir_vhdl_fixed_match_operand_range(
+            operands[0], operands[1]);
+        const auto rhs_range = hir_vhdl_fixed_match_operand_range(
+            operands[1], operands[0]);
         if (!lhs_range || !rhs_range) {
             return fail();
         }
@@ -4488,6 +4851,15 @@ Lowerer::HirVhdlIntrinsicAttempt Lowerer::lower_hir_vhdl_fixed_misc(
         }
         return finish(kit.concat(std::move(mapped), arg->width));
     }
+    case Kind::to_vector: {
+        // TO_SLV (ARG): the elements of ARG, unchanged, as a
+        // STD_ULOGIC_VECTOR (ARG'LENGTH-1 downto 0) (:3125-3190).
+        const auto arg = fixed_operand(0U);
+        if (!arg) {
+            return fail();
+        }
+        return finish(arg->value);
+    }
     case Kind::from_string: {
         // from_string/from_hstring/from_ostring: READ, HREAD, OREAD into the
         // result; a bad string reports and leaves every element 'U'
@@ -4541,7 +4913,58 @@ std::optional<StringRegisterId> Lowerer::lower_hir_vhdl_fixed_to_string(
     const semantic::ExpressionId operand)
 {
     HirVhdlFixedKit kit { *this };
+    // TO_STRING of a FLOAT is float_generic_pkg's (it hides the implicit
+    // TO_STRING of the array type, IEEE 1076-2019 12.3).
+    if (hir_vhdl_float_valued(operand)) {
+        return kit.float_text(operand);
+    }
     return kit.text(operand, 0);
+}
+
+std::optional<StringRegisterId> HirVhdlFixedKit::float_text(
+    const semantic::ExpressionId operand)
+{
+    const auto range = l.hir_vhdl_float_to_fixed_bounds(operand);
+    if (!range || range->left < 0 || range->right > 0) {
+        return std::nullopt;
+    }
+    const auto exponent_width = static_cast<std::size_t>(range->left);
+    const auto fraction_width = static_cast<std::size_t>(-range->right);
+    const auto width = exponent_width + fraction_width + 1U;
+    const auto raw = l.lower_hir_expression(operand, width);
+    if (!raw) {
+        return std::nullopt;
+    }
+    const auto record = l.specialized_hir_unit_->find_expression(operand);
+    const auto span = record && record->vhdl != nullptr
+        ? l.hir_source_span(record->vhdl->source)
+        : frontend::SourceSpan { };
+    const auto value = logic(*raw);
+    // MVL9_to_char of each element (:5584-5602); a part with no element is
+    // the empty string.
+    const auto image = [&](const std::size_t offset, const std::size_t bits)
+        -> std::optional<StringRegisterId> {
+        if (bits == 0U) {
+            const auto empty = l.allocate_string_register();
+            l.process_.operations.emplace_back(LoadStringConstant { empty, "" });
+            return empty;
+        }
+        return l.lower_hir_vhdl_scalar_image(slice(value, offset, bits), bits,
+            nullptr, true, support::StandardDeclaration::none, false,
+            OutputFormat::binary, false, span);
+    };
+    const auto sign_text = image(width - 1U, 1U);
+    const auto exponent_text = image(fraction_width, exponent_width);
+    const auto fraction_text = image(0U, fraction_width);
+    if (!sign_text || !exponent_text || !fraction_text) {
+        return std::nullopt;
+    }
+    const auto colon = l.allocate_string_register();
+    l.process_.operations.emplace_back(LoadStringConstant { colon, ":" });
+    const auto result = l.allocate_string_register();
+    l.process_.operations.emplace_back(ConcatenateStrings { result,
+        { *sign_text, colon, *exponent_text, colon, *fraction_text } });
+    return result;
 }
 
 } // namespace fsim::elaboration

@@ -1,5 +1,5 @@
 -- fsim-expect-run: top=vhdl_slice_index_outside_slice_range std=2008
--- fsim-expect-text: VHDL integer subtype range check failed
+-- fsim-expect-text: fatal[FSIM-RUN-CHECK]: VHDL index is outside the index range of its prefix
 -- SPDX-License-Identifier: Apache-2.0
 -- IEEE 1076-2008 8.4, 8.5: the prefix of v(3 downto 0)(i) is the slice
 -- v(3 downto 0), whose index range is 3 downto 0; the index value 5 lies in

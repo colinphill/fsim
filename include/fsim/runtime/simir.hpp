@@ -744,7 +744,90 @@ enum class VhdlShapedOperation : std::uint8_t {
     // one-dimensional value, `directions[0]` set for downto, as a value
     // with the slice's own index range (8.5).
     slice,
+    // target := the IEEE.NUMERIC_STD or IEEE.NUMERIC_BIT function `numeric`
+    // of the operands `numeric_operands` names, whose result is an UNSIGNED
+    // or SIGNED value (`signed_vector`), as the package body computes it
+    // (IEEE 1076-2008 16.8.5, G.2); value := its status (the
+    // vhdl_numeric_status_* bits, a 64-bit register).
+    numeric,
+    // value := the status of the relation or STD_MATCH `numeric` of the
+    // operands, bit 0 its BOOLEAN result.
+    numeric_relation,
+    // to_packed of a function's returned value into the result the call's
+    // context gave it (the function's return type is unconstrained): it
+    // runs as to_packed, and its length or subtype check is the
+    // assignment's (IEEE 1076-2008 10.6.2.1), so statement_source names
+    // the calling statement, not the `return` (F-K-V178).
+    to_result,
+    // slice_read of a function's returned slice into the result the call's
+    // context gave it: it runs as slice_read, and its length check (not its
+    // index checks, 8.5) is the calling statement's (F-K-V178).
+    slice_result,
 };
+
+/// The NUMERIC_STD / NUMERIC_BIT function of a numeric shaped operation.
+enum class VhdlShapedNumeric : std::uint8_t {
+    none,
+    add,
+    subtract,
+    multiply,
+    divide,
+    rem,
+    mod,
+    abs,
+    negate,
+    eq,
+    ne,
+    lt,
+    le,
+    gt,
+    ge,
+    std_match,
+    shift_left,
+    shift_right,
+    rotate_left,
+    rotate_right,
+    sll,
+    srl,
+    rol,
+    ror,
+    sla,
+    sra,
+    resize,
+    // TO_UNSIGNED or TO_SIGNED (`signed_vector`).
+    to_vector,
+};
+
+/// How a numeric shaped operation's operands are given: L and R vectors are
+/// the containers `source` and `right`; an INTEGER or NATURAL operand, a
+/// STD_ULOGIC or BIT element, a COUNT, NEW_SIZE or SIZE is a register of
+/// `operands`, in order.
+enum class VhdlShapedNumericOperands : std::uint8_t {
+    vectors,        // L = source, R = right
+    vector_integer, // L = source, R = operands[0]
+    integer_vector, // L = operands[0], R = right
+    vector_element, // L = source, R = operands[0]
+    element_vector, // L = operands[0], R = right
+    vector,         // ARG = source; COUNT, NEW_SIZE or SIZE = operands[0]
+    integer,        // ARG = operands[0], SIZE = operands[1], and
+                    // operands[2] a '0' element of the result's type
+};
+
+/// Status of a numeric shaped operation: the conditions its package body
+/// reports. `true` is a relation's result; `null` and `metavalue` a
+/// relation's or STD_MATCH's null or metavalue argument; `truncated` a
+/// TO_UNSIGNED / TO_SIGNED "vector truncated" or a "Quotient", "Remainder"
+/// or "Modulus Truncated"; `length` STD_MATCH's L'LENGTH /= R'LENGTH. A
+/// numeric_relation of "/", "rem" or "mod" tests instead whether the
+/// operation reaches DIVMOD with a zero divisor (`true`). Bits from
+/// `count_shift` up count DIVMOD's "internal error in the division
+/// algorithm" reports (a zero divisor longer than the dividend).
+inline constexpr std::uint64_t vhdl_numeric_status_true { 1U };
+inline constexpr std::uint64_t vhdl_numeric_status_null { 2U };
+inline constexpr std::uint64_t vhdl_numeric_status_metavalue { 4U };
+inline constexpr std::uint64_t vhdl_numeric_status_truncated { 8U };
+inline constexpr std::uint64_t vhdl_numeric_status_length { 16U };
+inline constexpr unsigned vhdl_numeric_status_count_shift { 8U };
 
 enum class VhdlShapedAttribute : std::uint8_t {
     left,
@@ -767,6 +850,13 @@ struct VhdlShaped {
     VhdlShapedAttribute attribute { VhdlShapedAttribute::length };
     std::uint32_t width { };
     std::vector<VhdlShapeRange> inner;
+    // numeric and numeric_relation only.
+    VhdlShapedNumeric numeric { VhdlShapedNumeric::none };
+    VhdlShapedNumericOperands numeric_operands {
+        VhdlShapedNumericOperands::vectors
+    };
+    bool signed_vector { };
+    ContainerRegisterId right { };
 };
 
 struct ContainerAggregateRead {
@@ -1183,10 +1273,27 @@ struct IntegerBinary {
 /// Require a known value no wider than 64 bits to belong to an elaborated VHDL
 /// scalar subtype before it is stored. Narrow nonnegative ranges represent
 /// enumeration ordinals and are interpreted as unsigned.
+/// The VHDL run-time check an operation makes: an error the language
+/// requires the simulation to detect ("it is an error", IEEE 1076-2008
+/// 5.2.1, 5.3.2.2, 8.4, 9.2, 10.6.2.1, 14.7.3). A failed check ends the run
+/// with one diagnostic, FSIM-RUN-CHECK, at the statement that made it
+/// (F-K-V174); `none` is no such check (a user assertion or report).
+enum class RunTimeCheck : std::uint8_t {
+    none,
+    value_range,
+    index_range,
+    length,
+    null_access,
+    arithmetic,
+};
+
 struct IntegerCheck {
     RegisterId source { };
     std::int64_t lower { };
     std::int64_t upper { };
+    /// A scalar subtype check, or the check of an index against an index
+    /// range (IEEE 1076-2008 8.4, 8.5).
+    RunTimeCheck check { RunTimeCheck::value_range };
 };
 
 /// Select between equal-width values using SystemVerilog conditional
@@ -2556,27 +2663,69 @@ struct NetDelayGraft {
     std::vector<std::pair<ProcessId, Process>> rewritten;
 };
 
+/// A failed language check of a run-time helper (RunTimeCheck): the
+/// InterpreterError made while it is handled takes its kind.
+class RunTimeCheckError final : public std::invalid_argument {
+public:
+    RunTimeCheckError(RunTimeCheck check, const std::string& message)
+        : std::invalid_argument(message), check_(check)
+    {
+    }
+
+    [[nodiscard]] RunTimeCheck check() const noexcept { return check_; }
+
+private:
+    RunTimeCheck check_ { RunTimeCheck::none };
+};
+
 class InterpreterError : public std::runtime_error {
 public:
+    /// The error's check is that of the exception being handled, if that
+    /// is a RunTimeCheckError or an InterpreterError (the operations wrap
+    /// a helper's error in their process and instruction).
     InterpreterError(ProcessId process, InstructionIndex instruction,
         std::string message);
+    InterpreterError(ProcessId process, InstructionIndex instruction,
+        std::string message, RunTimeCheck check);
 
     [[nodiscard]] ProcessId process() const noexcept { return process_; }
     [[nodiscard]] InstructionIndex instruction() const noexcept
     {
         return instruction_;
     }
+    /// The language check that failed, or none for another error.
+    [[nodiscard]] RunTimeCheck check() const noexcept { return check_; }
+    /// The message without the process and instruction (what() has both).
+    [[nodiscard]] const std::string& message() const noexcept
+    {
+        return message_;
+    }
+    /// The Call instructions of the subprogram calls active in the process
+    /// when the error was raised, outermost first; the interpreter attaches
+    /// them as the error leaves a run (statement_source, F-K-V178).
+    [[nodiscard]] std::span<const InstructionIndex> call_sites() const noexcept
+    {
+        return call_sites_;
+    }
+    void set_call_sites(std::vector<InstructionIndex> sites)
+    {
+        call_sites_ = std::move(sites);
+    }
 
 private:
     ProcessId process_ { };
     InstructionIndex instruction_ { };
+    RunTimeCheck check_ { RunTimeCheck::none };
+    std::string message_;
+    std::vector<InstructionIndex> call_sites_;
 };
 
 class AssertionError final : public InterpreterError {
 public:
     AssertionError(ProcessId process, InstructionIndex instruction,
         std::string message, AssertionSeverity severity,
-        SourceLocation source, bool reported = false);
+        SourceLocation source, bool reported = false,
+        RunTimeCheck check = RunTimeCheck::none);
 
     [[nodiscard]] AssertionSeverity severity() const noexcept
     {
@@ -2596,6 +2745,28 @@ private:
     SourceLocation source_;
     bool reported_ { };
 };
+
+/// The source of the statement that executes `instruction` of `program`:
+/// the nearest debug point at or before it where a statement, a call or a
+/// call's return, a wait or an assertion begins (the lowerer emits each
+/// before the operations of what it names), or none. The conversion of a
+/// function's returned value into the result its call's context gave it
+/// (result_conversion) is the calling statement's check (IEEE 1076-2008
+/// 10.6.2.1): while `instruction` is one and `call_sites` (the active
+/// calls, outermost first) has a caller left, the source is that of the
+/// caller's Call, which names the statement that makes the call, not a
+/// call point (F-K-V178). It is read once, when a failed language check
+/// ends the run (FSIM-RUN-CHECK, F-K-V174).
+[[nodiscard]] std::optional<SourceLocation> statement_source(
+    const Process& program, InstructionIndex instruction,
+    std::span<const InstructionIndex> call_sites = { },
+    RunTimeCheck check = RunTimeCheck::none);
+/// Whether a failed `check` of `instruction` of `program` is that of the
+/// conversion of a function's returned value into the result the call's
+/// context gave it: a to_result, the length check of a slice_result, a
+/// length Report or Assert, or a Call the lowerer marked (F-K-V178).
+[[nodiscard]] bool result_conversion(const Process& program,
+    InstructionIndex instruction, RunTimeCheck check);
 
 class Interpreter;
 

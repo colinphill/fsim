@@ -1909,7 +1909,7 @@ Interpreter::Impl::prepare_container_alias_driver_family(
         if (record == nullptr) {
             inserted = replacement.insert_if_absent(DriverRecord {
                 process,
-                initial_driver_value(signal),
+                initial_driver_value(signal, process),
                 program.drive_strength()
             });
             record = replacement.find(process);
@@ -2443,6 +2443,15 @@ void Interpreter::Impl::write_container_object_element_value(
     const InstructionIndex instruction,
     const SignalChangeOrigin origin)
 {
+    // A container of nine-valued elements keeps every element in the Logic9
+    // encoding (ContainerType::logic9_elements).
+    if (get_container_object(id).initial_value.type.logic9_elements
+        && !value.is_logic9()) {
+        write_container_object_element_value(id, index, signed_index,
+            linear_index, value.promoted_to_logic9(), process, instruction,
+            origin);
+        return;
+    }
     if (package_static_initialization_active) {
         // A startup initializer writes direct storage it owns (IEEE
         // 1800-2023 8.9, 6.21): the element write is a write of the object's
@@ -2454,8 +2463,7 @@ void Interpreter::Impl::write_container_object_element_value(
                 process, instruction, origin);
             return;
         }
-        if (value.width() != current.type.element_width || value.is_logic9()
-            || (current.type.two_state && has_unknown(value))) {
+        if (!container_element_admissible(current.type, value)) {
             container_error(
                 process, instruction,
                 "container element write type mismatch");
@@ -2485,9 +2493,7 @@ void Interpreter::Impl::write_container_object_element_value(
     auto& target = object.initial_value;
     if ((target.type.element_kind != ContainerElementKind::Packed
             && target.type.element_kind != ContainerElementKind::Scalar)
-        || value.width() != target.type.element_width
-        || value.is_logic9()
-        || (target.type.two_state && has_unknown(value))) {
+        || !container_element_admissible(target.type, value)) {
         container_error(
             process, instruction,
             "container element write type mismatch");
@@ -2796,6 +2802,13 @@ void Interpreter::Impl::write_container_object_dynamic_part_element_value(
 PackedLogic4 default_container_element(
     const ContainerType& type)
 {
+    // A VHDL nine-valued element: 'U', std_ulogic'LEFT (IEEE 1076-2019
+    // 6.4.2.3, 16.7).
+    if (type.logic9_elements) {
+        PackedLogic4 value { type.element_width, Logic4::x };
+        value.fill(Logic9::u);
+        return value;
+    }
     // The value read from a nonexistent entry (IEEE 1800-2023 Table 7-1):
     // 'x for a 4-state integral element, '0 for a 2-state one (an
     // enumeration's base type decides), 0.0 for a real.
@@ -2803,6 +2816,25 @@ PackedLogic4 default_container_element(
         || type.element_kind == ContainerElementKind::Scalar;
     return PackedLogic4(
         type.element_width, zero ? Logic4::zero : Logic4::x);
+}
+
+bool container_element_admissible(
+    const ContainerType& type, const PackedLogic4& value)
+{
+    return value.width() == type.element_width
+        && (type.logic9_elements || !value.is_logic9())
+        && !(type.two_state && has_unknown(value));
+}
+
+const PackedLogic4& stored_container_element(
+    const ContainerType& type, const PackedLogic4& value,
+    std::optional<PackedLogic4>& promoted)
+{
+    if (!type.logic9_elements || value.is_logic9()) {
+        return value;
+    }
+    promoted = value.promoted_to_logic9();
+    return *promoted;
 }
 
 void resize_container_value(

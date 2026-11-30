@@ -330,6 +330,8 @@ Type VhdlParser::parse_vhdl_resolved_subtype() {
 void VhdlParser::parse_vhdl_generic_associations(
     std::vector<ParameterOverride>& associations,
     const VhdlGenericAssociationText& text) {
+  const VhdlDeclarationIndexes::Frame association_frame{
+      declaration_indexes_, associations};
   bool saw_named = false;
   const auto begins_unambiguous_subtype_indication = [&]() {
     if (!at(TokenKind::Identifier)) {
@@ -378,11 +380,15 @@ void VhdlParser::parse_vhdl_generic_associations(
       const auto name = advance();
       advance();
       actual.name = vhdl_name(name.text);
-      if (std::ranges::any_of(
-              associations,
-              [&](const ParameterOverride& existing) {
-                return existing.name == actual.name;
-              })) {
+      if (declaration_indexes_.find(
+              "vhdl-generic-association-duplicate", associations,
+              VhdlDeclarationIndexes::Key::name, *actual.name,
+              [](const ParameterOverride& existing) {
+                return existing.name.value_or(std::string{});
+              },
+              [](const ParameterOverride& existing) {
+                return existing.name.has_value();
+              }) != nullptr) {
         error(
             name,
             std::string { text.duplicate_code },
@@ -413,13 +419,18 @@ void VhdlParser::parse_vhdl_generic_associations(
     }
   }
   for (const auto& [formal, parts] : individual) {
-    const auto target = std::ranges::find_if(associations,
-        [&](const ParameterOverride& candidate) {
-          return candidate.name == formal
-              && candidate.value.kind == ExpressionKind::Aggregate
-              && candidate.value.operands.empty();
-        });
-    if (target != associations.end()) {
+    auto* const target = (
+        declaration_indexes_.find("vhdl-generic-individual-association",
+            associations, VhdlDeclarationIndexes::Key::name, formal,
+            [](const ParameterOverride& existing) {
+              return existing.name.value_or(std::string{});
+            },
+            [](const ParameterOverride& candidate) {
+              return candidate.name.has_value()
+                  && candidate.value.kind == ExpressionKind::Aggregate
+                  && candidate.value.operands.empty();
+            }));
+    if (target != nullptr) {
       target->value = build_vhdl_individual_aggregate(
           parts, target->value.span);
     }
@@ -480,6 +491,7 @@ ParameterDeclaration VhdlParser::parse_vhdl_interface_package(
 
   ParameterDeclaration result;
   result.name = vhdl_name(name.text);
+  result.vhdl_spelling = vhdl_written_spelling(name);
   result.span = profile.span;
   result.kind = ParameterKind::Package;
   result.package_profile = std::move(profile);
@@ -494,6 +506,7 @@ PackageInstantiation VhdlParser::parse_vhdl_package_instantiation(
     PackageInstantiation result;
     const auto name = expect_identifier("local package instance name");
     result.name = vhdl_name(name.text);
+    result.vhdl_spelling = vhdl_written_spelling(name);
     expect_keyword("is", true, "FSIM-VHDL-PARSE-190");
     expect_keyword("new", true, "FSIM-VHDL-PARSE-191");
     result.template_name = parse_vhdl_selected_name("generic package template name");
@@ -521,6 +534,8 @@ DesignUnit VhdlParser::parse_vhdl_library_package_instance(
   vhdl_named_types_.clear();
   vhdl_named_type_kinds_.clear();
   DesignUnit unit;
+  const VhdlDeclarationIndexes::Frame unit_declarations{
+      declaration_indexes_, unit};
   unit.kind = UnitKind::VhdlPackage;
   unit.language = Language::Vhdl2008;
   const auto name = current();
@@ -540,6 +555,26 @@ std::string VhdlParser::vhdl_declaration_identity(const Token& start,
     identity += name;
   }
   return identity;
+}
+
+Type VhdlParser::vhdl_interface_object_type(const Type& type,
+    const Token& object) const {
+  if (!type.vhdl_unspecified) {
+    return type;
+  }
+  auto info = std::make_shared<VhdlUnspecifiedTypeInfo>(*type.vhdl_unspecified);
+  for (auto& component : info->component_types) {
+    component = vhdl_interface_object_type(component, object);
+  }
+  // The object's identifier as a key only (15.4: a basic identifier case
+  // folded, an extended one exactly as written); never compared as a name.
+  info->inference_identity += "@";
+  info->inference_identity += object.text.starts_with('\\')
+      ? object.text
+      : vhdl_name(object.text);
+  Type result = type;
+  result.vhdl_unspecified = std::move(info);
+  return result;
 }
 
 } // namespace fsim::frontend

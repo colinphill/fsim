@@ -546,11 +546,32 @@ private:
     // The subtype of record element `element` of an object of subtype
     // `owner`, refined by the element constraints that `owner` and the
     // named subtypes it denotes impose (IEEE 1076-2008 5.3.3.1).
+    // The position of the element of `record` an element-name choice of a
+    // record aggregate names (9.3.3.2): the element whose identifier has the
+    // choice's lexical identity as written (15.4.3), as typing selects it;
+    // `spelling` for a choice without a node.
+    std::optional<std::uint32_t> choice_element(const TypeDefinition& record,
+        const semantic::vhdl::Expression* choice, const std::string_view spelling) const
+    {
+        if (choice != nullptr && choice->referenced_name) {
+            const auto& name = *choice->referenced_name;
+            return record_elements_.position(record, support::vhdl_symbol(
+                name.spelling.empty() ? std::string_view { choice->text }
+                                      : std::string_view { name.spelling }));
+        }
+        if (choice != nullptr && !choice->text.empty()) {
+            return record_elements_.position(record, support::vhdl_symbol(choice->text));
+        }
+        return spelling.empty() ? std::nullopt
+                                : record_elements_.position(record, support::vhdl_symbol(spelling));
+    }
+
     SubtypeIndication record_member_subtype(
         const SubtypeIndication& owner,
         const semantic::vhdl::RecordElement& element) const
     {
-        return constrained_element(owner, element.name, element.subtype);
+        return constrained_element(owner,
+            semantic::vhdl::record_element_identifier(element), element.subtype);
     }
 
     // The element subtype `element` of `owner` at `step` ("" for an array
@@ -1004,32 +1025,40 @@ private:
                 ? std::optional { result }
                 : std::nullopt;
         }
+        // An operator folds as the predefined operation typing chose for it
+        // (12.5; vhdl::applied_operator, gate BD2 E7): an explicitly
+        // declared "+" or "-" (a user function, which may be impure) and a
+        // node typing left undecided are not folded.
+        const auto applied = semantic::vhdl::applied_operator(value);
+        const auto predefined = [&](const semantic::vhdl::PredefinedOperation operation) {
+            return applied.application == semantic::vhdl::OperatorApplication::predefined
+                && applied.operation == operation;
+        };
+        using Operation = semantic::vhdl::PredefinedOperation;
         if (value.kind == semantic::vhdl::ExpressionKind::unary
             && value.operands.size() == 1U) {
+            if (!predefined(Operation::negation) && !predefined(Operation::identity)) {
+                guard();
+                return std::nullopt;
+            }
             const auto operand = static_integer(value.operands.front(), active);
             guard();
-            if (!operand || (value.text == "-"
+            if (!operand || (predefined(Operation::negation)
                     && *operand == std::numeric_limits<std::int64_t>::min())) {
                 return std::nullopt;
             }
-            if (value.text == "-") {
-                return -*operand;
-            }
-            if (value.text == "+") {
-                return operand;
-            }
-            return std::nullopt;
+            return predefined(Operation::negation) ? -*operand : *operand;
         }
         if (value.kind == semantic::vhdl::ExpressionKind::binary
             && value.operands.size() == 2U
-            && (value.text == "+" || value.text == "-")) {
+            && (predefined(Operation::add) || predefined(Operation::subtract))) {
             const auto left = static_integer(value.operands[0], active);
             const auto right = static_integer(value.operands[1], active);
             guard();
             if (!left || !right) {
                 return std::nullopt;
             }
-            if (value.text == "+") {
+            if (predefined(Operation::add)) {
                 if ((*right > 0
                         && *left > std::numeric_limits<std::int64_t>::max()
                                 - *right)
@@ -2963,22 +2992,26 @@ private:
         validate_type_bounds(type);
         // IEEE 1076-1993 3.2.2: a name that denotes a record element is not
         // allowed within the record type definition that declares it.
+        // The mark names an earlier element when its identifier has that
+        // element's lexical identity (15.4.3).
         if (type.form == TypeForm::record) {
+            std::unordered_set<std::uint32_t> earlier;
             for (std::size_t index = 0; index < type.record_elements.size(); ++index) {
-                const auto& mark = type.record_elements[index].subtype.type_mark;
-                if (mark.spelling.empty()
-                    || mark.spelling.find('.') != std::string::npos) {
-                    continue;
+                const auto& subtype = type.record_elements[index].subtype;
+                const auto& mark = subtype.type_mark;
+                const std::string_view written = subtype.written_type_mark
+                        && !subtype.written_type_mark->spelling.empty()
+                    ? std::string_view { subtype.written_type_mark->spelling }
+                    : std::string_view { mark.spelling };
+                if (!mark.spelling.empty()
+                    && mark.spelling.find('.') == std::string::npos
+                    && earlier.contains(support::vhdl_symbol(written).index())) {
+                    report("FSIM-ELAB-VHRECORD-003",
+                        "record element name '" + mark.spelling
+                            + "' cannot be used within the record type definition",
+                        mark.source.valid() ? mark.source : type.source);
                 }
-                for (std::size_t earlier = 0; earlier < index; ++earlier) {
-                    if (equal_ignoring_ascii_case(type.record_elements[earlier].name, mark.spelling)) {
-                        report("FSIM-ELAB-VHRECORD-003",
-                            "record element name '" + mark.spelling
-                                + "' cannot be used within the record type definition",
-                            mark.source.valid() ? mark.source : type.source);
-                        break;
-                    }
-                }
+                earlier.insert(type.record_elements[index].symbol.index());
             }
         }
         if (type.form != TypeForm::array) {
@@ -3596,16 +3629,17 @@ private:
         // IEEE 1076-2008 9.2.2: predefined logical array results retain
         // the array operand's type and range (the left array for two arrays).
         // An inapplicable visible overload does not remove that result type.
-        const auto& operation = expression.text;
+        // The written operator (Expression::operator_symbol, gate BD2 E7);
+        // no callable of its designator matched (function_result_subtype).
+        const auto operation = expression.operator_symbol;
         const bool unary_not = expression.kind
                 == semantic::vhdl::ExpressionKind::unary
-            && operation == "not" && expression.operands.size() == 1U;
+            && operation == support::VhdlOperator::not_
+            && expression.operands.size() == 1U;
         const bool binary_logical = expression.kind
                 == semantic::vhdl::ExpressionKind::binary
             && expression.operands.size() == 2U
-            && (operation == "and" || operation == "or"
-                || operation == "nand" || operation == "nor"
-                || operation == "xor" || operation == "xnor");
+            && support::is_logical(operation);
         if (!unary_not && !binary_logical) {
             return std::nullopt;
         }
@@ -3902,19 +3936,22 @@ private:
             return std::nullopt;
         }
 
+        // The element suffixes as written (Name::spelling keeps an extended
+        // identifier's backslashes; the text decodes it), each naming the
+        // element of its lexical identity (8.3, 15.4.3).
+        const auto written = value.referenced_name
+            ? support::split_vhdl_selected_name(value.referenced_name->spelling)
+            : std::vector<std::string_view> { };
         for (std::size_t index = *object_component + 1U;
              index < parts.size(); ++index) {
             const auto* record = root_definition(*subtype);
             if (record == nullptr || record->form != TypeForm::record) {
                 return std::nullopt;
             }
-            const auto member = std::ranges::find_if(
-                record->record_elements,
-                [&](const semantic::vhdl::RecordElement& element) {
-                    return same_identifier(element.name,
-                        parts[index].spelling);
-                });
-            if (member == record->record_elements.end()) {
+            const auto* const member = record_elements_.find(*record,
+                written.size() == parts.size() ? written[index]
+                                               : parts[index].spelling);
+            if (member == nullptr) {
                 return std::nullopt;
             }
             subtype = record_member_subtype(*subtype, *member);
@@ -4016,15 +4053,9 @@ private:
             const auto prefix = expression_subtype(value.operands.front());
             const auto* record = prefix ? root_definition(*prefix) : nullptr;
             if (record != nullptr && record->form == TypeForm::record) {
-                const auto member_name
-                    = std::string_view { value.marker_argument };
-                const auto member = std::ranges::find_if(
-                    record->record_elements,
-                    [&](const semantic::vhdl::RecordElement& element) {
-                        return equal_ignoring_ascii_case(
-                            element.name, member_name);
-                    });
-                if (member != record->record_elements.end()) {
+                // The suffix in its lexical form (15.4.3).
+                if (const auto* const member = record_elements_.find(
+                        *record, std::string_view { value.marker_argument })) {
                     return record_member_subtype(*prefix, *member);
                 }
             }
@@ -4084,7 +4115,13 @@ private:
                     const auto object
                         = semantic::vhdl::is_value_object_form(form)
                         || form == Form::alias;
-                    auto remaining = std::string_view { value.text };
+                    // The text decodes an extended identifier; the
+                    // reference's spelling keeps it as written (15.4.3).
+                    auto remaining = value.referenced_name
+                            && value.referenced_name->spelling.find('\\')
+                                != std::string::npos
+                        ? std::string_view { value.referenced_name->spelling }
+                        : std::string_view { value.text };
                     const auto separator = remaining.find('.');
                     if (!object || separator == std::string_view::npos) {
                         return subtype;
@@ -4099,12 +4136,10 @@ private:
                         const auto member_separator = remaining.find('.');
                         const auto member_name = remaining.substr(
                             0U, member_separator);
-                        const auto member = std::ranges::find_if(
-                            record->record_elements,
-                            [&](const semantic::vhdl::RecordElement& element) {
-                                return equal_ignoring_ascii_case(element.name, member_name);
-                            });
-                        if (member == record->record_elements.end()) {
+                        // By the suffix's lexical identity (15.4.3).
+                        const auto* const member
+                            = record_elements_.find(*record, member_name);
+                        if (member == nullptr) {
                             return std::nullopt;
                         }
                         subtype = record_member_subtype(subtype, *member);
@@ -4658,7 +4693,8 @@ private:
             return { };
         case Kind::unary:
             if (value.operands.size() == 1U
-                && (value.text == "-" || value.text == "+" || value.text == "abs")
+                && (support::is_sign(value.operator_symbol)
+                    || value.operator_symbol == support::VhdlOperator::abs)
                 && predefined_operator(value)) {
                 const auto operand = support::with_stack([&] { return operand_type(value.operands.front(), depth + 1U); });
                 if (operand.kind == OperandClass::integer
@@ -4681,14 +4717,15 @@ private:
                 return { left.kind, left.root.empty() ? right.root : left.root,
                     left.literal || right.literal };
             };
-            const auto& operation = value.text;
-            if (operation == "+" || operation == "-" || operation == "mod"
-                || operation == "rem") {
+            using Op = support::VhdlOperator;
+            const auto operation = value.operator_symbol;
+            if (support::is_sign(operation) || operation == Op::mod
+                || operation == Op::rem) {
                 return numeric_class(left.kind)
                     ? same()
                     : OperandType { };
             }
-            if (operation == "*" || operation == "/") {
+            if (operation == Op::times || operation == Op::divide) {
                 if (integer_or_floating_class(left.kind)
                     && integer_or_floating_class(right.kind)) {
                     return same();
@@ -4697,22 +4734,22 @@ private:
                     && integer_or_floating_class(right.kind)) {
                     return left;
                 }
-                if (operation == "*" && right.kind == OperandClass::physical
+                if (operation == Op::times && right.kind == OperandClass::physical
                     && integer_or_floating_class(left.kind)) {
                     return right;
                 }
-                if (operation == "/" && left.kind == OperandClass::physical
+                if (operation == Op::divide && left.kind == OperandClass::physical
                     && right.kind == OperandClass::physical) {
                     return { OperandClass::integer, { } };
                 }
                 return { };
             }
             // IEEE.MATH_REAL's "**"(INTEGER, REAL) is REAL (IEEE 1076.2).
-            if (operation == "**" && left.kind == OperandClass::integer
+            if (operation == Op::power && left.kind == OperandClass::integer
                 && right.kind == OperandClass::floating) {
                 return right;
             }
-            if (operation == "**" && integer_or_floating_class(left.kind)) {
+            if (operation == Op::power && integer_or_floating_class(left.kind)) {
                 return left;
             }
             return { };
@@ -7219,7 +7256,7 @@ private:
                     // by operator_result_subtype.
                     if (actual.kind == OperandClass::unknown
                         && found->vhdl->kind == semantic::vhdl::ExpressionKind::unary
-                        && found->vhdl->text == "not"
+                        && found->vhdl->operator_symbol == support::VhdlOperator::not_
                         && found->vhdl->operands.size() == 1U
                         && !matching_callable) {
                         const auto operand = operand_type(
@@ -7237,9 +7274,7 @@ private:
                 actual.kind == OperandClass::unknown && found && found->vhdl != nullptr
                 && found->vhdl->kind == semantic::vhdl::ExpressionKind::binary
                 && predefined_operator(*found->vhdl)
-                && (found->vhdl->text == "=" || found->vhdl->text == "/="
-                    || found->vhdl->text == "<" || found->vhdl->text == "<="
-                    || found->vhdl->text == ">" || found->vhdl->text == ">=")) {
+                && support::is_relational(found->vhdl->operator_symbol)) {
                 actual = builtin_operand_type(OperandClass::enumeration,
                     semantic::CompiledVhdlProvidedType::boolean);
             }
@@ -7411,14 +7446,10 @@ private:
                 std::vector<const semantic::vhdl::RecordElement*> named;
                 for (const auto choice : association.choices) {
                     const auto found = specialization_.find_expression(choice);
-                    const auto spelling = found && found->vhdl != nullptr
-                        ? found->vhdl->text
-                        : association.choice_spelling;
-                    for (std::size_t index { }; index < covered.size(); ++index) {
-                        if (equal_ignoring_ascii_case(definition->record_elements[index].name, spelling)) {
-                            covered[index] = true;
-                            named.push_back(&definition->record_elements[index]);
-                        }
+                    if (const auto index = choice_element(*definition,
+                            found ? found->vhdl : nullptr, association.choice_spelling)) {
+                        covered[*index] = true;
+                        named.push_back(&definition->record_elements[*index]);
                     }
                 }
                 if (named.size() == 1U && !compatible(association.value, named.front()->subtype)) {
@@ -7472,13 +7503,13 @@ private:
                     element = &definition->record_elements[position];
                 }
                 ++position;
-            } else if (!is_others(association)) {
-                const auto found = std::ranges::find_if(definition->record_elements,
-                    [&](const semantic::vhdl::RecordElement& candidate) {
-                        return equal_ignoring_ascii_case(candidate.name, association.choice_spelling);
-                    });
-                if (found != definition->record_elements.end()) {
-                    element = &*found;
+            } else if (!is_others(association) && !association.choice_spelling.empty()) {
+                const auto choice = association.choices.size() == 1U
+                    ? specialization_.find_expression(association.choices.front())
+                    : std::nullopt;
+                if (const auto index = choice_element(*definition,
+                        choice ? choice->vhdl : nullptr, association.choice_spelling)) {
+                    element = &definition->record_elements[*index];
                 }
             }
             if (element == nullptr) {
@@ -7830,7 +7861,8 @@ private:
         if (const auto selector = specialization_.find_expression(*statement.condition);
             selector && selector->vhdl != nullptr
             && selector->vhdl->kind == semantic::vhdl::ExpressionKind::binary
-            && selector->vhdl->text == "&" && selector->vhdl->operands.size() == 2U
+            && selector->vhdl->operator_symbol == support::VhdlOperator::concat
+            && selector->vhdl->operands.size() == 2U
             && std::ranges::all_of(selector->vhdl->operands, [&](const semantic::ExpressionId id) {
                    const auto type = operand_type(id);
                    return type.kind == OperandClass::enumeration
@@ -8615,11 +8647,12 @@ private:
     // remainder and exponentiation operators apply only to numeric operands.
     void validate_predefined_operator(const semantic::vhdl::Expression& expression)
     {
-        const auto& operation = expression.text;
-        const bool logical = operation == "and" || operation == "or"
-            || operation == "nand" || operation == "nor"
-            || operation == "xor" || operation == "xnor"
-            || operation == "not";
+        // Only a node typing left unmodeled comes here (no operation was
+        // chosen for it): its written operator (Expression::operator_symbol,
+        // gate BD2 E7) names the predefined operator it is checked as.
+        using Op = support::VhdlOperator;
+        const auto operation = expression.operator_symbol;
+        const bool logical = support::is_logical(operation) || operation == Op::not_;
         bool predefined = predefined_operator(expression);
         if (logical && !predefined) {
             bool matching_callable { };
@@ -8633,7 +8666,8 @@ private:
         }
         const auto reject = [&] {
             report("FSIM-ELAB-VHOPER-001",
-                "the predefined VHDL operator \"" + operation
+                "the predefined VHDL operator \""
+                    + std::string { support::vhdl_operator_text(operation) }
                     + "\" is not defined for these operand types",
                 expression.source);
         };
@@ -8654,7 +8688,7 @@ private:
         }
         if (expression.kind == semantic::vhdl::ExpressionKind::unary
             && expression.operands.size() == 1U) {
-            if (operation != "+" && operation != "-" && operation != "abs") {
+            if (!support::is_sign(operation) && operation != Op::abs) {
                 return;
             }
             const auto operand = operand_type(expression.operands.front());
@@ -8674,8 +8708,7 @@ private:
         }
         // IEEE 1076-2008 9.2.3: relational operands have the same type, and
         // no relational operator is predefined for file or protected types.
-        if (operation == "=" || operation == "/=" || operation == "<"
-            || operation == "<=" || operation == ">" || operation == ">=") {
+        if (support::is_relational(operation)) {
             const auto left = operand_type(expression.operands[0]);
             const auto right = operand_type(expression.operands[1]);
             if (left.kind == OperandClass::other || right.kind == OperandClass::other) {
@@ -8700,8 +8733,7 @@ private:
             }
             // Ordering is defined for scalar and discrete array types only
             // (9.2.3).
-            if ((operation == "<" || operation == "<=" || operation == ">"
-                    || operation == ">=")
+            if (operation != Op::eq && operation != Op::ne
                 && (left.kind == OperandClass::record || right.kind == OperandClass::record
                     || left.kind == OperandClass::access
                     || right.kind == OperandClass::access)) {
@@ -8717,10 +8749,10 @@ private:
             }
             return;
         }
-        const auto adding = operation == "+" || operation == "-";
-        const auto multiplying = operation == "*" || operation == "/";
-        const auto remainder = operation == "mod" || operation == "rem";
-        const auto power = operation == "**";
+        const auto adding = support::is_sign(operation);
+        const auto multiplying = operation == Op::times || operation == Op::divide;
+        const auto remainder = operation == Op::mod || operation == Op::rem;
+        const auto power = operation == Op::power;
         if (!adding && !multiplying && !remainder && !power) {
             return;
         }
@@ -8830,12 +8862,12 @@ private:
             return;
         }
         if (left_physical && right_physical) {
-            if (operation != "/" || !same_type) {
+            if (operation != Op::divide || !same_type) {
                 reject();
             }
             return;
         }
-        if (right_physical && operation == "/") {
+        if (right_physical && operation == Op::divide) {
             reject();
         }
     }
@@ -10107,12 +10139,7 @@ private:
                 const auto named = choice && choice->vhdl != nullptr
                     && choice->vhdl->kind
                         == semantic::vhdl::ExpressionKind::name
-                    && std::ranges::any_of(
-                        record.record_elements,
-                        [&](const auto& element) {
-                            return equal_ignoring_ascii_case(
-                                element.name, choice->vhdl->text);
-                        });
+                    && choice_element(record, choice->vhdl, { }).has_value();
                 if (!named) {
                     report(
                         "FSIM-ELAB-VHAGG-008",
@@ -10312,6 +10339,24 @@ private:
         }
     }
 
+    // An array aggregate whose length differs from its fully constrained
+    // context's: the initial value of an object (14.4.2.5, 6.4.2.x) or
+    // another value of the context's subtype (10.6.2.1, 9.3.5, 14.3.x).
+    void report_aggregate_length(const semantic::vhdl::Expression& aggregate)
+    {
+        if (initial_value_ && aggregate.id == *initial_value_) {
+            report("FSIM-ELAB-VHINIT-002",
+                "the initial value of a VHDL object does not have the "
+                "length of the object's subtype",
+                aggregate.source);
+            return;
+        }
+        report("FSIM-ELAB-VHARRAY-006",
+            "VHDL array aggregate does not have the length of its "
+            "context's subtype",
+            aggregate.source);
+    }
+
     void validate_array_aggregate(
         const semantic::vhdl::Expression& aggregate,
         TypeProfile context,
@@ -10376,6 +10421,53 @@ private:
             }
             return count;
         }();
+        // A positional aggregate has as many elements as its associations
+        // give (9.3.3.3): with another length than its fully constrained
+        // context it does not belong to the context's subtype, a length
+        // mismatch (14.4.2.5 for an initial value, 10.6.2.1, 9.3.5, 14.3.x
+        // elsewhere), not an index left without a value.
+        // Only a count every association proves: a segment of known
+        // length, a row of a multidimensional aggregate, or one value that
+        // is no literal, aggregate or array segment (an element). A string
+        // literal or aggregate whose length is not known here is left to
+        // the checks below.
+        const auto proven_count = [&]() -> std::optional<std::uint64_t> {
+            if (!positional_count) {
+                return std::nullopt;
+            }
+            if (context.dimensions.size() > 1U) {
+                return std::uint64_t { aggregate.associations.size() };
+            }
+            for (const auto& association : aggregate.associations) {
+                const auto value
+                    = specialization_.find_expression(association.value);
+                if (!value || value->vhdl == nullptr) {
+                    return std::nullopt;
+                }
+                if (positional_array_segment_count(association.value,
+                        array_subtype, element, value->vhdl->scope)) {
+                    continue;
+                }
+                if (value->vhdl->kind
+                        == semantic::vhdl::ExpressionKind::string_literal
+                    || value->vhdl->kind
+                        == semantic::vhdl::ExpressionKind::aggregate) {
+                    return std::nullopt;
+                }
+            }
+            return positional_count;
+        }();
+        if (proven_count && dimension.constrained) {
+            const auto contextual = dimension.null
+                ? std::optional<std::uint64_t> { 0U }
+                : dimension.minimum && dimension.maximum
+                ? inclusive_extent(*dimension.minimum, *dimension.maximum)
+                : std::nullopt;
+            if (contextual && *contextual != *proven_count) {
+                report_aggregate_length(aggregate);
+                return;
+            }
+        }
         if (!dimension.constrained) {
             if (!positional_count || !dimension.minimum
                 || *positional_count == 0U) {
@@ -10599,11 +10691,15 @@ private:
                 const auto own = inclusive_extent(
                     natural->first, natural->second);
                 if (contextual && own && *contextual != *own) {
-                    report(
-                        "FSIM-ELAB-VHARRAYAGG-006",
-                        "VHDL named array aggregate length does not match "
-                            "its context",
-                        aggregate.source);
+                    if (initial_value_ && aggregate.id == *initial_value_) {
+                        report_aggregate_length(aggregate);
+                    } else {
+                        report(
+                            "FSIM-ELAB-VHARRAYAGG-006",
+                            "VHDL named array aggregate length does not "
+                                "match its context",
+                            aggregate.source);
+                    }
                 }
                 dimension.minimum = natural->first;
                 dimension.maximum = natural->second;
@@ -11500,15 +11596,17 @@ private:
                 }
                 current = definition->base;
             }
-            constexpr std::array<std::string_view, 3U> range_record {
-                "left", "right", "direction"
+            // The elements by lexical identity (15.4.3), interned once.
+            static const std::array<support::SymbolId, 3U> range_record {
+                support::vhdl_symbol("left"), support::vhdl_symbol("right"),
+                support::vhdl_symbol("direction")
             };
             if (definition != nullptr && definition->form == TypeForm::record
                 && definition->record_elements.size() == range_record.size()
                 && std::ranges::equal(definition->record_elements, range_record,
                     [](const semantic::vhdl::RecordElement& element,
-                        const std::string_view name) {
-                        return equal_ignoring_ascii_case(element.name, name);
+                        const support::SymbolId name) {
+                        return element.symbol == name;
                     })
                 && equal_ignoring_ascii_case(
                     simple_name_of(definition->record_elements.back()
@@ -12327,9 +12425,24 @@ private:
         const auto left = bound(constraint.left, constraint.left_expression);
         const auto right = bound(constraint.right, constraint.right_expression);
         const auto position = bound(std::nullopt, *index);
-        if (left && right && position
-            && (*position < std::min(*left, *right)
-                || *position > std::max(*left, *right))) {
+        // A null index range contains no index (5.2.1: L to R is null when
+        // L > R, L downto R when L < R), whatever the bounds' values. A
+        // range whose direction its bounds give (an attribute's) is null
+        // by no stored direction: only its span is known.
+        const auto outside = [&] {
+            if (constraint.direction_from_bounds) {
+                return *position < std::min(*left, *right)
+                    || *position > std::max(*left, *right);
+            }
+            const bool null_range = constraint.descending
+                ? *left < *right
+                : *left > *right;
+            return null_range
+                || (constraint.descending
+                        ? *position > *left || *position < *right
+                        : *position < *left || *position > *right);
+        };
+        if (left && right && position && outside()) {
             report(
                 "FSIM-ELAB-VHARRAYSEL-003",
                 "VHDL array index is outside its selected source "
@@ -13188,7 +13301,9 @@ private:
                 // 6.4.2: the initial value's type is typing's decision
                 // (FSIM-VHDL-TYPE-001); its aggregate associations are
                 // checked here.
+                initial_value_ = *stored.initializer;
                 validate_aggregate(*stored.initializer, *stored.subtype);
+                initial_value_.reset();
             }
             // 6.7: an attribute is not of an access or file type.
             if (stored.form == Form::attribute_declaration && stored.attribute
@@ -13530,8 +13645,10 @@ private:
                 }
             }
             return value.kind == Kind::binary
-                && (value.text == "+" || value.text == "-" || value.text == "*"
-                    || value.text == "/" || value.text == "**")
+                && (support::is_sign(value.operator_symbol)
+                    || value.operator_symbol == support::VhdlOperator::times
+                    || value.operator_symbol == support::VhdlOperator::divide
+                    || value.operator_symbol == support::VhdlOperator::power)
                 && std::ranges::any_of(value.operands,
                     [&](const semantic::ExpressionId operand) {
                         return support::with_stack([&] { return self(self, operand, depth + 1U); });
@@ -13909,8 +14026,10 @@ private:
                         && condition->vhdl->kind
                             == semantic::vhdl::ExpressionKind::binary
                         && condition->vhdl->operands.size() == 2U
-                        && (condition->vhdl->text == "<="
-                            || condition->vhdl->text == ">=")) {
+                        && (condition->vhdl->operator_symbol
+                                == support::VhdlOperator::le
+                            || condition->vhdl->operator_symbol
+                                == support::VhdlOperator::ge)) {
                         // The parser stores the range's upper bound as the
                         // right operand of the iterator comparison.
                         const auto limit = std::optional {
@@ -14050,7 +14169,7 @@ private:
                 const auto& expression = *effective->vhdl;
                 if (expression.kind
                         != semantic::vhdl::ExpressionKind::unary
-                    || expression.text != "-"
+                    || expression.operator_symbol != support::VhdlOperator::minus
                     || expression.operands.size() != 1U) {
                     continue;
                 }
@@ -14208,9 +14327,7 @@ private:
             };
             if (expression.kind == semantic::vhdl::ExpressionKind::binary
                 && expression.operands.size() == 2U
-                && (expression.text == "=" || expression.text == "/="
-                    || expression.text == "<" || expression.text == "<="
-                    || expression.text == ">" || expression.text == ">=")
+                && support::is_relational(expression.operator_symbol)
                 && is_aggregate_operand(expression.operands[0])
                     != is_aggregate_operand(expression.operands[1])) {
                 const auto aggregate_index = is_aggregate_operand(
@@ -14305,8 +14422,9 @@ private:
             // operation is evaluated.
             if (expression.kind == semantic::vhdl::ExpressionKind::binary
                 && expression.operands.size() == 2U
-                && (expression.text == "/" || expression.text == "mod"
-                    || expression.text == "rem")
+                && (expression.operator_symbol == support::VhdlOperator::divide
+                    || expression.operator_symbol == support::VhdlOperator::mod
+                    || expression.operator_symbol == support::VhdlOperator::rem)
                 && predefined_operator(expression)
                 && evaluated_before_run(expression.id)) {
                 const auto divisor = specialization_.find_expression(expression.operands.back());
@@ -14349,8 +14467,9 @@ private:
             // predefined one exists only for one-dimensional arrays of
             // discrete (VHDL-2019: scalar) elements (FSIM-VHDL-TYPE-001
             // otherwise), and a user-declared one is a function call (12.5).
-            const auto equality = expression.text == "="
-                || expression.text == "/=";
+            const auto equality
+                = expression.operator_symbol == support::VhdlOperator::eq
+                || expression.operator_symbol == support::VhdlOperator::ne;
             // An operator that selected a declared "=" or
             // "/=" (12.5: STD_LOGIC_ARITH "="(UNSIGNED, SIGNED), a user
             // operator) is a function call, not the predefined equality of
@@ -14621,6 +14740,11 @@ private:
     bool analysis_ { };
     // run_package_copies: only the copy regions of package instantiations.
     bool copies_ { };
+    // The initial value expression of the object declaration whose
+    // aggregates are being validated: an aggregate that is the initial
+    // value itself and has another length than the object's subtype is
+    // FSIM-ELAB-VHINIT-002 (14.4.2.5), elsewhere FSIM-ELAB-VHARRAY-006.
+    std::optional<semantic::ExpressionId> initial_value_;
     // Members of interface packages' formal copies (6.5.5).
     // Whether `scope` lies in an interface package's formal copy (6.5.5).
     [[nodiscard]] bool formal_copy(const semantic::ScopeId scope) const
@@ -14639,6 +14763,9 @@ private:
     };
     mutable std::unordered_map<std::size_t, std::vector<SpecializedSubtype>>
         specialized_subtypes_;
+    // The elements of record types by lexical identity (IEEE 1076-2019
+    // 15.4.3), one table per record type.
+    semantic::vhdl::RecordElementIndex record_elements_;
     std::vector<VhdlHirTypeValidationIssue> issues_;
 };
 

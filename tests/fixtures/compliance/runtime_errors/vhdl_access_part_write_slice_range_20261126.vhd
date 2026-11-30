@@ -1,5 +1,5 @@
 -- fsim-expect-run: top=vhdl_access_part_write_slice_range_20261126 std=2008
--- fsim-expect-text: VHDL integer subtype range check failed
+-- fsim-expect-text: fatal[FSIM-RUN-CHECK]: VHDL index is outside the index range of its prefix
 -- SPDX-License-Identifier: Apache-2.0
 -- IEEE 1076-2008 8.5, 10.6.2.1: the bounds of a slice written through an
 -- access value must belong to the index range of the designated object.

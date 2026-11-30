@@ -2,6 +2,7 @@
 #include "fsim/semantic/compiled_design_normalization.hpp"
 #include "fsim/support/stack_growth.hpp"
 #include "fsim/semantic/compiled_design_resolver.hpp"
+#include "fsim/support/symbol.hpp"
 
 #include <stdexcept>
 #include <algorithm>
@@ -418,6 +419,16 @@ std::optional<ConstantValue> constant_value(const Expression& expression)
         return value ? std::optional { ConstantValue {
                            ConstantKind::integer, *value, false } }
                      : std::nullopt;
+    }
+    if constexpr (std::is_same_v<Expression, vhdl::Expression>) {
+        if (expression.kind == Kind::boolean_literal) {
+            // BOOLEAN's literal as typing (or the fold that made the node)
+            // decided it (5.2.2.1), never its spelling.
+            return expression.boolean_value
+                ? std::optional { ConstantValue {
+                      ConstantKind::boolean, 0, *expression.boolean_value } }
+                : std::nullopt;
+        }
     }
     if (expression.kind == Kind::boolean_literal) {
         const auto value = plain_boolean(expression.text);
@@ -971,6 +982,10 @@ void write_literal(Expression& expression, const ConstantValue value)
         }
         expression.resolved_declaration.reset();
         expression.resolved_standard = { };
+        // The folded BOOLEAN value is the literal it stands for (5.2.2.1).
+        expression.boolean_value = value.kind == ConstantKind::boolean
+            ? std::optional { value.boolean }
+            : std::nullopt;
         expression.predefined_operation = vhdl::PredefinedOperation::none;
         expression.predefined_attribute.reset();
         expression.resolved_formals.clear();
@@ -1854,6 +1869,16 @@ bool fold_expression(const CompiledDesign& design,
             && !expression.unfolded_call) {
             expression.unfolded_call
                 = std::make_shared<const vhdl::Expression>(expression);
+        }
+        // The folded node keeps the declaration it denoted, so the unit's
+        // dependency on the unit declaring it survives the fold (13.5).
+        if (!expression.folded_from) {
+            if (expression.referenced_name
+                && expression.referenced_name->selected) {
+                expression.folded_from = expression.referenced_name->selected;
+            } else if (expression.resolved_declaration) {
+                expression.folded_from = expression.resolved_declaration;
+            }
         }
     }
     write_literal(expression, *value);

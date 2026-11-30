@@ -34,6 +34,11 @@ MIN_DECISION_PAIRS = 5
 MIN_QUALIFICATION_PAIRS = 7
 MAX_CANDIDATE_MEDIAN_SECONDS = 15.0
 MAX_ORIGINAL_TO_MIXED_RATIO = 1.05
+# A case whose paired candidate/control ratio is above this with the whole
+# 95% interval (a supported regression of more than 5%) fails qualification
+# (owner Q-m45-35, 11-29); a smaller supported regression is reported for the
+# owner to decide.
+MAX_CASE_REGRESSION_RATIO = 1.05
 BOOTSTRAP_ITERATIONS = 10_000
 
 
@@ -525,6 +530,17 @@ def assess_campaign(summaries: dict[str, dict[str, Any]], pair_count: int,
         anti_slowdown_status = (
             "pass" if original_median <= anti_slowdown_limit else "fail")
     anti_slowdown_passed = anti_slowdown_status == "pass"
+    case_regression_failures = []
+    if not final_pairs_ready:
+        case_regression_status = "insufficient_final_pairs"
+    else:
+        for case_id in CASE_IDS:
+            interval = summaries[case_id].get("candidate_over_control", {}).get(
+                "paired_ratio_95pct_bootstrap_ci")
+            if interval and interval[0] > MAX_CASE_REGRESSION_RATIO:
+                case_regression_failures.append(case_id)
+        case_regression_status = "fail" if case_regression_failures else "pass"
+    case_regression_passed = case_regression_status == "pass"
     case_improvements = {
         case_id: summaries.get(case_id, {}).get("candidate_over_control", {}).get(
             "inference_status", "insufficient_pairs")
@@ -541,6 +557,7 @@ def assess_campaign(summaries: dict[str, dict[str, Any]], pair_count: int,
     overall_qualified = bool(
         preflight_passed and workload_verified and final_pairs_ready
         and absolute_passed and anti_slowdown_passed
+        and case_regression_passed
     )
     if overall_qualified:
         status = "qualified_absolute_targets"
@@ -554,6 +571,8 @@ def assess_campaign(summaries: dict[str, dict[str, Any]], pair_count: int,
         status = "absolute_target_failed"
     elif not anti_slowdown_passed:
         status = "anti_slowdown_guard_failed"
+    elif not case_regression_passed:
+        status = "case_regression_failed"
     else:
         status = "not_qualified"
     return {
@@ -565,6 +584,9 @@ def assess_campaign(summaries: dict[str, dict[str, Any]], pair_count: int,
         "anti_slowdown_guard_status": anti_slowdown_status,
         "anti_slowdown_guard_limit_seconds": anti_slowdown_limit,
         "anti_slowdown_guard_passed": anti_slowdown_passed,
+        "case_regression_guard_status": case_regression_status,
+        "case_regression_guard_limit_ratio": MAX_CASE_REGRESSION_RATIO,
+        "case_regression_failures": case_regression_failures,
         "absolute_targets": {
             "candidate_original_median_max_seconds": MAX_CANDIDATE_MEDIAN_SECONDS,
             "candidate_mixed_median_max_seconds": MAX_CANDIDATE_MEDIAN_SECONDS,

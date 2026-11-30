@@ -731,9 +731,11 @@ std::string run_expected_dynamic_failure(
     if (!unexpected_report.empty()) {
       const auto expected_report = std::string { expected_message };
       const auto unexpected = std::string { unexpected_report };
+      // A failed language check is one FSIM-RUN-CHECK error, not also a
+      // report (F-K-V174), and the statements after it never run.
       assert(
           std::ranges::find(report_messages, expected_report)
-          != report_messages.end());
+          == report_messages.end());
       assert(
           std::ranges::find(report_messages, unexpected)
           == report_messages.end());
@@ -1547,11 +1549,11 @@ end architecture;
     const auto reference = run_expected_dynamic_failure(
         config,
         fsim::app::SimulationEngine::interpreter,
-        "VHDL integer subtype range check failed");
+        "VHDL index is outside the index range of its prefix");
     const auto compiled = run_expected_dynamic_failure(
         config,
         fsim::app::SimulationEngine::compiled,
-        "VHDL integer subtype range check failed");
+        "VHDL index is outside the index range of its prefix");
     // Native checks preserve the process, instruction, and governed reason;
     // the reference interpreter may append operand-specific detail.
     assert(reference.starts_with(compiled));
@@ -1805,11 +1807,11 @@ end architecture;
     const auto reference = run_expected_dynamic_failure(
         config,
         fsim::app::SimulationEngine::interpreter,
-        "VHDL integer subtype range check failed");
+        "VHDL value length does not match the length of its target");
     const auto compiled = run_expected_dynamic_failure(
         config,
         fsim::app::SimulationEngine::compiled,
-        "VHDL integer subtype range check failed");
+        "VHDL value length does not match the length of its target");
     assert(reference.starts_with(compiled));
   }
 
@@ -1868,11 +1870,11 @@ end architecture;
     const auto reference = run_expected_dynamic_failure(
         config,
         fsim::app::SimulationEngine::interpreter,
-        "VHDL integer subtype range check failed");
+        "VHDL index is outside the index range of its prefix");
     const auto compiled = run_expected_dynamic_failure(
         config,
         fsim::app::SimulationEngine::compiled,
-        "VHDL integer subtype range check failed");
+        "VHDL index is outside the index range of its prefix");
     assert(reference.starts_with(compiled));
   }
 
@@ -1923,11 +1925,11 @@ end architecture;
     const auto reference = run_expected_dynamic_failure(
         config,
         fsim::app::SimulationEngine::interpreter,
-        "VHDL integer subtype range check failed");
+        "VHDL index is outside the index range of its prefix");
     const auto compiled = run_expected_dynamic_failure(
         config,
         fsim::app::SimulationEngine::compiled,
-        "VHDL integer subtype range check failed");
+        "VHDL index is outside the index range of its prefix");
     assert(reference.starts_with(compiled));
   }
 
@@ -2087,7 +2089,9 @@ end architecture;
           callable_shape_failure_source,
           "vhdl-callable-shape-failure",
           "vhdl:work.callable_shape_top(rtl)"),
-      "FSIM-ELAB-VHOVER-002");
+      // Copy_Matrix is the function called (12.5): the 2x2 actual of the
+      // 2x3 formal is a length mismatch (4.2.2.1, 14.6).
+      "FSIM-ELAB-VHARRAY-006");
 
   {
     std::ofstream output{overlapping_driver_failure_source};

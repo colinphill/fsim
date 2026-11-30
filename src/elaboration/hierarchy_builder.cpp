@@ -86,6 +86,13 @@ bool same_packed_type_metadata(
         || left.vhdl_access || right.vhdl_access
         || left.vhdl_physical || right.vhdl_physical
         || left.packed_aggregate != right.packed_aggregate
+        // STD_LOGIC by native identity resolves its sources (IEEE
+        // 1076-2008 16.7), and a SystemVerilog packed struct or union is one
+        // packed value (IEEE 1800-2023 7.2.1): both decide how the program
+        // treats the object.
+        || left.vhdl_std_logic_resolved != right.vhdl_std_logic_resolved
+        || left.systemverilog_packed_aggregate
+            != right.systemverilog_packed_aggregate
         // The STD.STANDARD row decides an object's default value (REAL'LEFT,
         // IEEE 1076-2019 6.4.2.3).
         || left.vhdl_standard_row != right.vhdl_standard_row
@@ -103,6 +110,7 @@ bool same_packed_type_metadata(
             || x.spelling != y.spelling
             || !same_optional_range(x.packed_range, y.packed_range)
             || x.is_signed != y.is_signed || x.lsb_offset != y.lsb_offset
+            || x.vhdl_std_logic_resolved != y.vhdl_std_logic_resolved
             || !std::ranges::equal(x.nested_types, y.nested_types,
                 same_packed_type_metadata)) {
             return false;
@@ -155,6 +163,7 @@ bool same_concurrent_signal_layout(
     if (left.width != right.width
         || (!interchangeable && left.type_name != right.type_name)
         || left.vhdl_standard_mark != right.vhdl_standard_mark
+        || left.vhdl_std_logic_resolved != right.vhdl_std_logic_resolved
         || left.nominal_type != right.nominal_type
         || left.builtin_nominal != right.builtin_nominal
         || left.hir_type != right.hir_type

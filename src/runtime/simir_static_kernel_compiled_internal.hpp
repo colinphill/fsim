@@ -527,6 +527,32 @@ inline void operation_registers_of(const T& op, std::vector<RegisterId>& reads,
             // (KOp::vital_check, vital_memory); the load file is a string
             // register.
             write = op.destination;
+        } else if constexpr (std::is_same_v<T, VhdlAssertApi>) {
+            // KOp::vhdl_assert: the level and enable operands, and the
+            // query's result or SetVhdlAssertFormat's Valid (one kind
+            // writes at most one of them; formats are string registers).
+            if (op.level) {
+                reads.push_back(*op.level);
+            }
+            if (op.enable) {
+                reads.push_back(*op.enable);
+            }
+            if (op.destination) {
+                write = *op.destination;
+            } else if (op.valid) {
+                write = *op.valid;
+            }
+        } else if constexpr (std::is_same_v<T, VhdlPslApi>) {
+            // KOp::vhdl_assert: SetPslCoverAssert's enable, a query's
+            // BOOLEAN (IEEE 1076-2019 16.5.8).
+            if (op.enable) {
+                reads.push_back(*op.enable);
+            }
+            write = op.destination;
+        } else if constexpr (std::is_same_v<T, VhdlPslSample>) {
+            // KOp::vhdl_assert: the leaf truths (gate BD2 F-K-V123); the
+            // report Strings are string registers.
+            reads.insert(reads.end(), op.leaves.begin(), op.leaves.end());
         }
     }
 }
@@ -889,7 +915,8 @@ inline void kinst_flow(const KInst& inst, const std::uint32_t at,
     case KOp::vital_delay:
     case KOp::vital_check:
     case KOp::vital_memory:
-    case KOp::host_attribute: {
+    case KOp::host_attribute:
+    case KOp::vhdl_assert: {
         operation_registers(operations[inst.x], reads, write);
         for (const auto reg : reads) {
             use.push_back(named(inst.y + reg));

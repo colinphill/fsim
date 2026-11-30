@@ -753,6 +753,12 @@ public:
     /// ids the reference evaluator would give them, in a debugger plan).
     [[nodiscard]] std::optional<ProcessId> debug_owner(
         ProcessId process) const noexcept;
+    /// The Call instructions of the subprogram calls active in the thread
+    /// member `process` (its return targets less one), outermost first;
+    /// none when no member runs that process (InterpreterError::call_sites,
+    /// F-K-V178).
+    [[nodiscard]] std::optional<std::vector<InstructionIndex>> call_sites(
+        ProcessId process);
     /// Writes a register of a thread member (a debugger local); throws
     /// std::invalid_argument when the width differs from the register's.
     /// The debug interface changed its variable forces or watches
@@ -1219,8 +1225,10 @@ private:
         /// first); the update phase copies the next block over the current
         /// one (commit_writes). A SystemVerilog write lands in the current
         /// block and, while the flag is set, in the next one. In a slot of
-        /// nine states a source's element that its process does not drive
-        /// holds the code 1111 (no driver): the resolution skips it.
+        /// nine states, and in a split formal of two planes, a source's
+        /// element that its process does not drive holds the code 1111 (no
+        /// driver): the resolution skips it, and the driver's public value
+        /// reads 'Z' there (net_source_value).
         std::vector<ProcessId> net_processes;
     };
 
@@ -1820,8 +1828,13 @@ private:
     void vital_host_signals_check(std::uint32_t member, std::uint32_t pc);
     void run_vital_check(std::uint32_t member, std::uint32_t pc);
     void run_vital_memory(std::uint32_t member, std::uint32_t pc);
-    /// The reference executor's VITAL call: run_vital_* with its verify
-    /// record, or in the verify replay the compiled run's recorded results.
+    /// The STD.ENV assertion control or query at `pc` (KOp::vhdl_assert;
+    /// IEEE 1076-2019 16.5.6): the reference's run_vhdl_assert_api on the
+    /// member's reference-format registers.
+    void run_vhdl_assert(std::uint32_t member, std::uint32_t pc);
+    /// The reference executor's VITAL call or STD.ENV assertion control:
+    /// run_vital_* or run_vhdl_assert with its verify record, or in the
+    /// verify replay the compiled run's recorded results.
     void run_dedicated_reference(std::uint32_t member, std::uint32_t pc);
     /// 'EVENT, 'ACTIVE, 'LAST_VALUE, 'LAST_EVENT or 'LAST_ACTIVE of a host
     /// signal at `pc` from the host's history (IEEE 1076-2019 16.2.4).
@@ -2560,6 +2573,9 @@ private:
     void apply_input(Input& input, PackedLogic4 value, bool event = false);
     [[noreturn]] void fail(std::uint32_t member, InstructionIndex instruction,
         const std::string& message) const;
+    /// A failed language check of generated code (RunTimeCheck).
+    [[noreturn]] void fail(std::uint32_t member, InstructionIndex instruction,
+        const std::string& message, RunTimeCheck check) const;
     /// A run-time warning of member `member`'s process; the run continues.
     void warn(std::uint32_t member, std::string_view message) const;
     /// Makes room for a call at `depth` on a compiled body's call stack

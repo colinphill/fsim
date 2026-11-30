@@ -4715,6 +4715,7 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_reflection_string_element(
         "index outside of the index range of a STRING",
         runtime::simir::AssertionSeverity::failure,
         runtime_source_location(hir_source_span(source.source)),
+        runtime::simir::RunTimeCheck::index_range,
     });
     process_.operations.emplace_back(Halt { false });
     process_.operations[branch] = Branch {

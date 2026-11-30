@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: Apache-2.0
+# IEEE 1850-2010 4.4.5, 6.2.1.6, 7.1.1: each failing directive reports
+# once (run_compliance.cmake counts the lines). A1 fails at 35 ns (b is
+# '0' the cycle after a), A2 at 55 ns (c holds), A3 at 25 ns (a without
+# b), A4 at the first cycle (b is '0'); A5 holds at the first cycle, the
+# only one it checks.
+error[FSIM-HDL-REPORT]: A1 failed
+error[FSIM-HDL-REPORT]: A2 failed
+error[FSIM-HDL-REPORT]: A3 failed
+error[FSIM-HDL-REPORT]: A4 failed

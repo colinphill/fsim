@@ -293,8 +293,10 @@ end architecture;
           fsim::project::Optimization::o0),
       diagnostics);
   assert(!invalid_project);
-  // A dynamic to_float operand lowers (no FSIM-ELAB-VHFLT-001).
-  for (const std::string_view code : {"FSIM-ELAB-VHFLT-002"}) {
+  // A dynamic to_float operand lowers (no FSIM-ELAB-VHFLT-001); a
+  // float(8 downto -23) result into a float(5 downto -10) target is a
+  // length mismatch (IEEE 1076-2019 10.6.2.1, 14.7.3.4), never resized.
+  for (const std::string_view code : {"FSIM-ELAB-VHARRAY-006"}) {
     assert(std::ranges::any_of(
         diagnostics.diagnostics(),
         [&](const fsim::diagnostic::Diagnostic& diagnostic) {

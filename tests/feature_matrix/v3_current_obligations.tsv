@@ -82,7 +82,6 @@ RESART-007	cmake/CheckCurrentV2InputRejection.cmake	fsim.v3-v2-input-rejection
 RESCOV-011	tests/app/code_coverage_control_test.cpp	fsim.application.code-coverage-control
 RESCOV-012	tests/runtime/coverage_line_state_test.cpp	fsim.runtime.coverage_line_state
 RESCOV-013	tests/elaboration/coverage_instance_identity_test.cpp	fsim.elaboration.coverage_instance_identity
-RESCOV-014	tests/elaboration/coverage_branches_test.cpp	fsim.elaboration.coverage_branches
 RESCOV-015	tests/artifact/coverage_report_model_test.cpp	fsim.artifact.coverage-report-model
 RESCOV-016	tests/artifact/coverage_database_robustness_test.cpp	fsim.artifact.coverage-database-robustness
 RESABI-011	cmake/CheckLegacyTfInventory.cmake	fsim.legacy-tf-inventory

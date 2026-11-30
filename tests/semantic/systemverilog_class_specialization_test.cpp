@@ -326,6 +326,28 @@ Fixture make_fixture()
     builder.covergroup(derived, "observed");
     builder.hir.mutable_classes().push_back(derived);
 
+    // A package variable of the bare class type names Derived's default
+    // specialization, which exists only where it is referenced (IEEE
+    // 1800-2023 8.25).
+    {
+        const auto scope = builder.model.units()[builder.unit.value()].scope;
+        const auto origin = builder.model.add_origin(OriginKind::parsed,
+            builder.source, builder.unit_origin, "work::pkg::handle");
+        sv::Declaration handle;
+        handle.id = builder.model.add_declaration(scope,
+            DeclarationKind::variable, "handle", builder.source, origin);
+        handle.scope = scope;
+        handle.form = sv::DeclarationForm::variable;
+        handle.name = "handle";
+        handle.source = builder.source;
+        handle.origin = origin;
+        sv::TypeReference handle_type;
+        handle_type.value_form = sv::TypeForm::class_handle;
+        handle_type.class_identity = "work::pkg::Derived";
+        handle.type = handle_type;
+        builder.hir.mutable_declarations().push_back(std::move(handle));
+    }
+
     return { builder.finish(), width, type, run };
 }
 
@@ -379,6 +401,17 @@ void test_defaults_relations_layout_and_members()
         derived.methods, fixture.derived_run,
         &sv::SpecializedClassMethod::declaration);
     assert(run != derived.methods.end() && run->virtual_slot == 0);
+    // The override keeps the slot of the method it overrides in the base
+    // specialization (IEEE 1800-2023 8.20).
+    const auto base_specialization = std::ranges::find(
+        result.specializations, derived.base->specialization_identity,
+        &sv::ClassSpecialization::specialization_identity);
+    assert(base_specialization != result.specializations.end());
+    const auto base_run = std::ranges::find(
+        base_specialization->methods, std::string { "run" },
+        &sv::SpecializedClassMethod::name);
+    assert(base_run != base_specialization->methods.end()
+        && base_run->virtual_slot == run->virtual_slot);
     const auto extra = std::ranges::find(
         derived.methods, std::string { "extra" },
         &sv::SpecializedClassMethod::name);
@@ -460,6 +493,14 @@ void test_rejections()
         assert(member != fixture.design.mutable_systemverilog()
             .mutable_declarations().end());
         member->initializer.reset();
+        // Base's default specialization, without a WIDTH default, exists
+        // only where the bare name is referenced (IEEE 1800-2023 8.25).
+        const auto handle = std::ranges::find(
+            fixture.design.mutable_systemverilog().mutable_declarations(),
+            std::string_view { "handle" }, &sv::Declaration::name);
+        assert(handle != fixture.design.mutable_systemverilog()
+            .mutable_declarations().end());
+        handle->type->class_identity = "work::pkg::Base";
         const auto result = sv::specialize_classes(fixture.design);
         assert(!result.ok());
         assert(std::ranges::any_of(result.errors, [](const auto& error) {

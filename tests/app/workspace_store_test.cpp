@@ -225,7 +225,7 @@ int leave_hot_journal(const fs::path& database_path)
         return 10;
     }
     const int updated = sqlite3_exec(database,
-        "BEGIN IMMEDIATE; UPDATE metadata SET version=99 WHERE version=6",
+        "BEGIN IMMEDIATE; UPDATE metadata SET version=99 WHERE version=8",
         nullptr, nullptr, nullptr);
     if (updated != SQLITE_OK || sqlite3_changes(database) != 1
         || sqlite3_db_cacheflush(database) != SQLITE_OK) {
@@ -326,18 +326,47 @@ std::string read_bytes(const fs::path& path)
         std::istreambuf_iterator<char> { } };
 }
 
+// A source key as compile records it: the canonical identity of a source.
+std::string source_key(const fs::path& root, const std::string_view name)
+{
+    std::string error;
+    auto key = workspace::source_identity(root / name, error);
+    assert(key && error.empty());
+    return std::move(*key);
+}
+
+// The text values one column query of a catalog returns, in order.
+std::vector<std::string> sql_texts(const fs::path& path, const char* sql)
+{
+    sqlite3* database = nullptr;
+    assert(sqlite3_open_v2(fsim::support::path_to_utf8(path).c_str(), &database,
+        SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK);
+    sqlite3_stmt* statement = nullptr;
+    assert(sqlite3_prepare_v2(database, sql, -1, &statement, nullptr) == SQLITE_OK);
+    std::vector<std::string> result;
+    while (sqlite3_step(statement) == SQLITE_ROW) {
+        const auto* text = sqlite3_column_text(statement, 0);
+        result.emplace_back(reinterpret_cast<const char*>(text),
+            static_cast<std::size_t>(sqlite3_column_bytes(statement, 0)));
+    }
+    assert(sqlite3_finalize(statement) == SQLITE_OK);
+    assert(sqlite3_close(database) == SQLITE_OK);
+    return result;
+}
+
 void test_source_replacement_and_group_selection()
 {
     TemporaryWorkspace temporary;
     workspace::Store store { temporary.root };
     std::string error;
+    const auto key = [&](const std::string_view name) { return source_key(temporary.root, name); };
     const auto missing = store.read_library("work", error);
     assert(missing && missing->artifacts.empty());
     assert(!fs::exists(temporary.root / ".fsim"));
     auto transaction = store.begin_library("work", error);
     assert(transaction);
-    auto grouped = artifact(*transaction, { "a.sv", "b.sv" },
-        { { unit("old_a"), "a.sv" }, { unit("keep_b"), "b.sv" } });
+    auto grouped = artifact(*transaction, { key("a.sv"), key("b.sv") },
+        { { unit("old_a"), key("a.sv") }, { unit("keep_b"), key("b.sv") } });
     const auto grouped_id = grouped.id;
     assert(transaction->commit(grouped, error));
     // An object holding several units (a SystemVerilog compilation unit with
@@ -347,8 +376,8 @@ void test_source_replacement_and_group_selection()
     transaction.reset();
 
     transaction = store.begin_library("work", error);
-    auto first = artifact(*transaction, { "a.sv" }, { { unit("new_a"), "a.sv" } });
-    auto second = artifact(*transaction, { "a.sv" }, { { unit("new_a2"), "a.sv" } });
+    auto first = artifact(*transaction, { key("a.sv") }, { { unit("new_a"), key("a.sv") } });
+    auto second = artifact(*transaction, { key("a.sv") }, { { unit("new_a2"), key("a.sv") } });
     first.dependencies.push_back({ "support", unit("package"), "import-fingerprint" });
     assert(transaction->commit({ first, second }, error));
     transaction.reset();
@@ -357,7 +386,7 @@ void test_source_replacement_and_group_selection()
     const auto retained = std::ranges::find(catalog->artifacts, grouped_id,
         &workspace::ArtifactRecord::id);
     assert(retained != catalog->artifacts.end());
-    assert(retained->sources == std::vector<std::string> { "b.sv" });
+    assert(retained->sources == std::vector<std::string> { key("b.sv") });
     assert(retained->units.size() == 1U && retained->units.front().unit.name == "keep_b");
     assert(fs::is_regular_file(grouped_path) && retained->path == "a-unit.fsimobj");
     for (const auto* name : { "new_a.fsimobj", "new_a2.fsimobj" }) {
@@ -375,7 +404,7 @@ void test_source_replacement_and_group_selection()
     assert(imported->dependencies.front().fingerprint == "import-fingerprint");
 
     transaction = store.begin_library("work", error);
-    const std::vector<std::string> removed { "a.sv" };
+    const std::vector<std::string> removed { key("a.sv") };
     assert(transaction->commit({ }, removed, error));
     transaction.reset();
     catalog = store.read_library("work", error);
@@ -387,17 +416,17 @@ void test_source_replacement_and_group_selection()
     // A unit gets its own name; one that differs only in case from a kept
     // name gets a suffix; a recompiled unit replaces its file in place.
     transaction = store.begin_library("work", error);
-    auto lower = artifact(*transaction, { "lower.sv" }, { { unit("keep"), "lower.sv" } });
+    auto lower = artifact(*transaction, { key("lower.sv") }, { { unit("keep"), key("lower.sv") } });
     assert(transaction->commit(lower, error));
     assert(transaction->artifact_path(lower).filename() == "keep.fsimobj");
     transaction.reset();
     transaction = store.begin_library("work", error);
-    auto upper = artifact(*transaction, { "upper.sv" }, { { unit("KEEP"), "upper.sv" } });
+    auto upper = artifact(*transaction, { key("upper.sv") }, { { unit("KEEP"), key("upper.sv") } });
     assert(transaction->commit(upper, error));
     assert(transaction->artifact_path(upper).filename() == "KEEP~2.fsimobj");
     transaction.reset();
     transaction = store.begin_library("work", error);
-    auto again = artifact(*transaction, { "upper.sv" }, { { unit("KEEP"), "upper.sv" } });
+    auto again = artifact(*transaction, { key("upper.sv") }, { { unit("KEEP"), key("upper.sv") } });
     assert(transaction->commit(again, error));
     assert(transaction->artifact_path(again).filename() == "KEEP~2.fsimobj");
     transaction.reset();
@@ -417,7 +446,7 @@ void test_source_replacement_and_group_selection()
     assert((paths() == std::vector<std::string> {
         "a-unit.fsimobj", "keep.fsimobj", "KEEP~2.fsimobj" }));
     transaction = store.begin_library("work", error);
-    auto reanalyzed = artifact(*transaction, { "lower.sv" }, { { unit("keep"), "lower.sv" } });
+    auto reanalyzed = artifact(*transaction, { key("lower.sv") }, { { unit("keep"), key("lower.sv") } });
     assert(transaction->commit(reanalyzed, error));
     transaction.reset();
     assert((paths() == std::vector<std::string> {
@@ -429,6 +458,7 @@ void test_vhdl_identifier_form_round_trip_and_v1_rejection()
     TemporaryWorkspace temporary;
     workspace::Store store { temporary.root };
     std::string error;
+    const auto key = [&](const std::string_view name) { return source_key(temporary.root, name); };
 
     auto basic = unit("ctx");
     basic.language = "vhdl";
@@ -442,8 +472,8 @@ void test_vhdl_identifier_form_round_trip_and_v1_rejection()
 
     auto transaction = store.begin_library("work", error);
     assert(transaction && error.empty());
-    auto pair = artifact(*transaction, { "contexts.vhd" }, { });
-    pair.units = { { basic, "contexts.vhd" }, { extended, "contexts.vhd" } };
+    auto pair = artifact(*transaction, { key("contexts.vhd") }, { });
+    pair.units = { { basic, key("contexts.vhd") }, { extended, key("contexts.vhd") } };
     assert(transaction->commit(std::move(pair), error));
     transaction.reset();
 
@@ -465,11 +495,14 @@ void test_vhdl_identifier_form_round_trip_and_v1_rejection()
 
     TemporaryWorkspace legacy_temporary;
     workspace::Store legacy_store { legacy_temporary.root };
+    const auto legacy_key = [&](const std::string_view name) {
+        return source_key(legacy_temporary.root, name);
+    };
     auto legacy_unit = extended;
     auto legacy_transaction = legacy_store.begin_library("work", error);
     assert(legacy_transaction && error.empty());
-    auto original = artifact(*legacy_transaction, { "legacy.vhd" },
-        { { legacy_unit, "legacy.vhd" } });
+    auto original = artifact(*legacy_transaction, { legacy_key("legacy.vhd") },
+        { { legacy_unit, legacy_key("legacy.vhd") } });
     const auto old_database
         = legacy_transaction->catalog().location.directory / "library.sqlite3";
     const auto old_location = legacy_transaction->catalog().location;
@@ -498,12 +531,13 @@ void test_collision_failure_and_sql_rollback()
     TemporaryWorkspace temporary;
     workspace::Store store { temporary.root };
     std::string error;
+    const auto key = [&](const std::string_view name) { return source_key(temporary.root, name); };
     auto transaction = store.begin_library("work", error);
-    auto original = artifact(*transaction, { "original.sv" }, { { unit("top"), "original.sv" } });
+    auto original = artifact(*transaction, { key("original.sv") }, { { unit("top"), key("original.sv") } });
     assert(transaction->commit(original, error));
     transaction.reset();
     transaction = store.begin_library("work", error);
-    auto collision = artifact(*transaction, { "other.sv" }, { { unit("top"), "other.sv" } });
+    auto collision = artifact(*transaction, { key("other.sv") }, { { unit("top"), key("other.sv") } });
     const auto failed_path = transaction->artifact_path(collision);
     assert(!transaction->commit(std::move(collision), error));
     assert(error.find("collision") != std::string::npos);
@@ -513,7 +547,7 @@ void test_collision_failure_and_sql_rollback()
     assert(catalog && catalog->artifacts.size() == 1U && catalog->artifacts.front().id == original.id);
 
     transaction = store.begin_library("work", error);
-    auto native = artifact(*transaction, { "native.cpp" }, { }, workspace::ArtifactKind::SystemCObject);
+    auto native = artifact(*transaction, { key("native.cpp") }, { }, workspace::ArtifactKind::SystemCObject);
     const auto native_path = transaction->artifact_path(native);
     // Duplicate IDs fail after the first INSERT, proving SQLite rolls back the
     // DELETE and partial replacement rather than publishing a partial catalog.
@@ -529,21 +563,22 @@ void test_native_invalidation_and_delete()
     TemporaryWorkspace temporary;
     workspace::Store store { temporary.root };
     std::string error;
+    const auto key = [&](const std::string_view name) { return source_key(temporary.root, name); };
     auto transaction = store.begin_library("native", error);
-    auto object = artifact(*transaction, { "native.cpp" }, { }, workspace::ArtifactKind::SystemCObject);
+    auto object = artifact(*transaction, { key("native.cpp") }, { }, workspace::ArtifactKind::SystemCObject);
     assert(transaction->commit(object, error));
     transaction.reset();
     transaction = store.begin_library("native", error);
     auto factory = unit("NativeFactory");
     factory.language = "systemc";
-    auto plugin = artifact(*transaction, { "native.cpp" }, { { factory, "" } },
+    auto plugin = artifact(*transaction, { key("native.cpp") }, { { factory, "" } },
         workspace::ArtifactKind::SystemCPlugin);
     assert(transaction->commit(plugin, error));
     transaction.reset();
     auto catalog = store.read_library("native", error);
     assert(catalog && catalog->artifacts.size() == 2U);
     transaction = store.begin_library("native", error);
-    auto replacement = artifact(*transaction, { "native.cpp" }, { }, workspace::ArtifactKind::SystemCObject);
+    auto replacement = artifact(*transaction, { key("native.cpp") }, { }, workspace::ArtifactKind::SystemCObject);
     assert(transaction->commit(replacement, error));
     transaction.reset();
     catalog = store.read_library("native", error);
@@ -567,8 +602,12 @@ void test_mapping_and_corrupt_metadata()
     workspace::Store external { external_root };
     workspace::Store consumer { consumer_root };
     std::string error;
+    const auto external_key = [&](const std::string_view name) {
+        return source_key(external_root, name);
+    };
+    const auto key = [&](const std::string_view name) { return source_key(consumer_root, name); };
     auto transaction = external.begin_library("support", error);
-    auto record = artifact(*transaction, { "package.sv" }, { { unit("package"), "package.sv" } });
+    auto record = artifact(*transaction, { external_key("package.sv") }, { { unit("package"), external_key("package.sv") } });
     const auto location = transaction->catalog().location.directory;
     assert(transaction->commit(record, error));
     transaction.reset();
@@ -588,7 +627,7 @@ void test_mapping_and_corrupt_metadata()
     assert(consumer.library_locations(error)->empty());
 
     transaction = consumer.begin_library("work", error);
-    record = artifact(*transaction, { "top.sv" }, { { unit("top"), "top.sv" } });
+    record = artifact(*transaction, { key("top.sv") }, { { unit("top"), key("top.sv") } });
     const auto database = transaction->catalog().location.directory / "library.sqlite3";
     assert(transaction->commit(record, error));
     transaction.reset();
@@ -596,27 +635,104 @@ void test_mapping_and_corrupt_metadata()
     const auto modified = fs::last_write_time(database);
     assert(!consumer.read_library("work", error));
     assert(fs::last_write_time(database) == modified);
-    execute_sql(database, "UPDATE metadata SET version=6; CREATE TABLE foreign_data(value TEXT)");
+    execute_sql(database, "UPDATE metadata SET version=8; CREATE TABLE foreign_data(value TEXT)");
     assert(!consumer.read_library("work", error));
     assert(error.find("schema") != std::string::npos);
     execute_sql(database, "DROP TABLE foreign_data");
-    execute_sql(database, "UPDATE metadata SET version=6; UPDATE artifacts SET path='../outside'");
+    execute_sql(database, "UPDATE metadata SET version=8; UPDATE artifacts SET path='../outside'");
     assert(!consumer.read_library("work", error));
     assert(error.find("unsafe") != std::string::npos);
     execute_sql(database, "UPDATE artifacts SET path='nested/top.fsimobj'");
     assert(!consumer.read_library("work", error));
     assert(error.find("unsafe") != std::string::npos);
-    // Catalogs without binding digests, unit digests or analysis order, and
-    // of the read-only tree layout, ask for recompilation.
-    for (const auto* older : { "UPDATE metadata SET version=5",
+    // A catalog of absolute source keys asks for the library to be
+    // recompiled (no migration).
+    execute_sql(database, "UPDATE metadata SET version=6");
+    assert(!consumer.read_library("work", error));
+    assert(error.find("older fsim") != std::string::npos
+        && error.find("absolute source keys") != std::string::npos
+        && error.find("recompile this library") != std::string::npos);
+    // Catalogs without obsolete-unit records, binding digests, unit digests
+    // or analysis order, and of the read-only tree layout, ask for
+    // recompilation.
+    for (const auto* older : { "UPDATE metadata SET version=7",
+             "UPDATE metadata SET version=5",
              "UPDATE metadata SET version=4",
              "UPDATE metadata SET version=3",
              "UPDATE metadata SET version=2" }) {
         execute_sql(database, older);
         assert(!consumer.read_library("work", error));
-        assert(error.find("older fsim") != std::string::npos);
+        assert(error.find("older fsim") != std::string::npos
+            && error.find("recompile this library") != std::string::npos);
     }
     assert(!consumer.delete_library("work", error));
+}
+
+void test_relative_source_keys_and_copied_library()
+{
+    TemporaryWorkspace temporary;
+    const auto original_root = temporary.root / "original";
+    fs::create_directories(original_root / "src");
+    workspace::Store store { original_root };
+    std::string error;
+    auto transaction = store.begin_library("lib", error);
+    assert(transaction && error.empty());
+    const auto top = source_key(original_root, "src/top.sv");
+    const auto record = artifact(*transaction, { top }, { { unit("top"), top } });
+    const auto library = transaction->catalog().location.directory;
+    assert(transaction->commit(record, error));
+    transaction.reset();
+    // The catalog stores each source key relative to the library's own
+    // directory (.fsim/libraries/lib), and reads it back as the source's
+    // canonical identity.
+    const auto database = library / "library.sqlite3";
+    const std::vector<std::string> stored { "../../../src/top.sv" };
+    assert(sql_texts(database, "SELECT source FROM sources") == stored);
+    assert(sql_texts(database, "SELECT source FROM units") == stored);
+    auto catalog = store.read_library("lib", error);
+    assert(catalog && catalog->artifacts.size() == 1U);
+    assert(catalog->artifacts.front().sources == std::vector<std::string> { top });
+    assert(catalog->artifacts.front().units.front().source_key == top);
+
+    // A copy of the whole workspace keeps a valid library whose keys name
+    // the copy's sources: recompiling a copied source replaces its object.
+    const auto copy_root = temporary.root / "copy";
+    fs::copy(original_root, copy_root, fs::copy_options::recursive);
+    workspace::Store copy { copy_root };
+    const auto copied_top = source_key(copy_root, "src/top.sv");
+    catalog = copy.read_library("lib", error);
+    assert(catalog && catalog->artifacts.size() == 1U);
+    assert(catalog->artifacts.front().sources == std::vector<std::string> { copied_top });
+    assert(catalog->artifacts.front().units.front().source_key == copied_top);
+    transaction = copy.begin_library("lib", error);
+    assert(transaction && error.empty());
+    const auto replacement = artifact(*transaction, { copied_top },
+        { { unit("top"), copied_top } });
+    assert(transaction->commit(replacement, error));
+    transaction.reset();
+    catalog = copy.read_library("lib", error);
+    assert(catalog && catalog->artifacts.size() == 1U
+        && catalog->artifacts.front().id == replacement.id);
+    catalog = store.read_library("lib", error);
+    assert(catalog && catalog->artifacts.size() == 1U
+        && catalog->artifacts.front().id == record.id);
+
+    // The library directory alone, copied elsewhere and mapped, stays valid;
+    // its keys resolve from its new directory.
+    const auto shelf = temporary.root / "shelf" / "lib";
+    fs::create_directories(shelf.parent_path());
+    fs::copy(library, shelf, fs::copy_options::recursive);
+    const auto consumer_root = temporary.root / "consumer";
+    fs::create_directory(consumer_root);
+    workspace::Store consumer { consumer_root };
+    assert(consumer.map_library("lib", shelf, error));
+    catalog = consumer.read_library("lib", error);
+    assert(catalog && catalog->artifacts.size() == 1U
+        && catalog->artifacts.front().id == record.id);
+    const auto relocated = fsim::support::path_to_utf8(
+        (fsim::support::path_from_utf8(source_key(shelf.parent_path(), "lib"))
+            / "../../../src/top.sv").lexically_normal());
+    assert(catalog->artifacts.front().sources == std::vector<std::string> { relocated });
 }
 
 void test_writer_recovers_hot_journal_without_changing_reader_mode(
@@ -625,9 +741,10 @@ void test_writer_recovers_hot_journal_without_changing_reader_mode(
     TemporaryWorkspace temporary;
     workspace::Store store { temporary.root };
     std::string error;
+    const auto key = [&](const std::string_view name) { return source_key(temporary.root, name); };
     auto transaction = store.begin_library("work", error);
     assert(transaction && error.empty());
-    auto original = artifact(*transaction, { "top.sv" }, { { unit("top"), "top.sv" } });
+    auto original = artifact(*transaction, { key("top.sv") }, { { unit("top"), key("top.sv") } });
     const auto database = transaction->catalog().location.directory / "library.sqlite3";
     assert(transaction->commit(std::move(original), error));
     transaction.reset();
@@ -660,6 +777,7 @@ void test_snapshot_replacement_and_workspace_boundary()
     TemporaryWorkspace temporary;
     workspace::Store store { temporary.root };
     std::string error;
+    const auto key = [&](const std::string_view name) { return source_key(temporary.root, name); };
     // A snapshot is one file; each elaboration publishes a hidden pending
     // file that commit renames over it.
     const auto snapshot_path = temporary.root / ".fsim/snapshots/default.fsimdesign";
@@ -689,7 +807,7 @@ void test_snapshot_replacement_and_workspace_boundary()
     assert(store.read_snapshot("default", error)->path == snapshot_path);
     assert(read_bytes(snapshot_path) == "second");
     auto library = store.begin_library("work", error);
-    auto record = artifact(*library, { "top.sv" }, { { unit("top"), "top.sv" } });
+    auto record = artifact(*library, { key("top.sv") }, { { unit("top"), key("top.sv") } });
     assert(library->commit(std::move(record), error));
     library.reset();
     assert(store.delete_library("work", error));
@@ -756,6 +874,7 @@ int main(int argc, char** argv)
     test_collision_failure_and_sql_rollback();
     test_native_invalidation_and_delete();
     test_mapping_and_corrupt_metadata();
+    test_relative_source_keys_and_copied_library();
     test_writer_recovers_hot_journal_without_changing_reader_mode(
         current_executable(argv[0]));
     test_snapshot_replacement_and_workspace_boundary();

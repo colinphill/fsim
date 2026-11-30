@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+#include "fsim/semantic/systemverilog_type_descriptor.hpp"
 #include "hierarchy_sv_constant_evaluator.hpp"
 #include "fsim/support/stack_growth.hpp"
 #include "fsim/semantic/systemverilog_constant_array.hpp"
@@ -1901,11 +1902,8 @@ private:
         std::optional<Value> result;
     };
 
-    // `foreach_broke`: a break that ends the foreach statement over several
-    // dimensions holding it (12.8), through the loops generated for it.
     enum class Flow : std::uint8_t { normal,
         broke,
-        foreach_broke,
         continued,
         returned,
         failed };
@@ -7718,11 +7716,148 @@ private:
         return true;
     }
 
+    // A kept foreach statement (IEEE 1800-2023 12.7.3): each position as
+    // the foreach plan decides, the body once per index tuple; a break ends
+    // the statement, a continue the innermost position's pass (12.8).
+    [[nodiscard]] Flow execute_foreach(const semantic::sv::Statement& record,
+        const semantic::sv::Expression& condition)
+    {
+        using Form = semantic::SystemVerilogForeachForm;
+        using Query = support::ForeachQuery;
+        const auto positions = semantic::systemverilog_foreach_positions(condition);
+        const auto plan = semantic::systemverilog_foreach_plan(
+            specialization_, condition);
+        if (!plan || positions != record.declarations.size()
+            || (plan->rank && positions > *plan->rank)
+            || plan->unselected_element) {
+            error_ = "constant function foreach statement cannot be iterated";
+            return Flow::failed;
+        }
+        std::uint64_t work { };
+        const auto integer = [&](const semantic::ExpressionId id)
+            -> std::optional<cpp_int> {
+            const auto value = evaluate(id);
+            if (!value || !value->known()) {
+                return std::nullopt;
+            }
+            return numeric_integer(*value);
+        };
+        // An index position's loop variable takes the index converted to its
+        // declared type (int, 12.7.3).
+        const auto set_index = [&](const std::size_t position, const cpp_int& index) {
+            auto value = make_value(packed_integer(index, 32U), true, false,
+                frontend::ValueDomain::Bit2);
+            if (const auto declaration
+                = specialization_.find_declaration(record.declarations[position]);
+                declaration && declaration->systemverilog != nullptr
+                && declaration->systemverilog->type) {
+                if (auto converted = convert_to_object_type(
+                        value, *declaration->systemverilog->type)) {
+                    value = std::move(*converted);
+                }
+            }
+            frames_.back().values.insert_or_assign(
+                record.declarations[position], std::move(value));
+        };
+        // normal: the position's passes ended; broke: a break ended the
+        // statement; returned / failed.
+        const auto level = [&](const auto& self, const std::size_t position) -> Flow {
+            if (position == positions) {
+                if (++work > maximum_constant_work_units) {
+                    error_ = "constant function loop exceeds the work limit";
+                    return Flow::failed;
+                }
+                const auto body = execute_statements(record.statements);
+                return body == Flow::continued ? Flow::normal : body;
+            }
+            const auto form = plan->positions[position];
+            if (form == Form::skipped) {
+                return self(self, position + 1U);
+            }
+            const auto query = [&](const Query kind) {
+                return semantic::systemverilog_foreach_query(condition, position, kind);
+            };
+            const auto pass = [&]() -> std::optional<Flow> {
+                const auto flow = self(self, position + 1U);
+                return flow == Flow::normal ? std::nullopt : std::optional { flow };
+            };
+            if (form == Form::associative) {
+                for (auto step = query(Query::first);; step = query(Query::next)) {
+                    const auto more = evaluate(step);
+                    if (!more || truth(*more) == Truth::unknown) {
+                        error_ = "constant function foreach index is unknown";
+                        return Flow::failed;
+                    }
+                    if (truth(*more) == Truth::false_value) {
+                        return Flow::normal;
+                    }
+                    if (const auto ended = pass()) {
+                        return *ended;
+                    }
+                }
+            }
+            if (form == Form::string) {
+                const auto length = integer(query(Query::length));
+                if (!length) {
+                    return Flow::failed;
+                }
+                for (cpp_int index { 0 }; index < *length; ++index) {
+                    set_index(position, index);
+                    if (const auto ended = pass()) {
+                        return *ended;
+                    }
+                }
+                return Flow::normal;
+            }
+            const bool numbered = form == Form::numbered;
+            const auto bound = [&](const Query element_query, const Query numbered_query) {
+                return integer(query(numbered ? numbered_query : element_query));
+            };
+            const auto size = bound(Query::size, Query::numbered_size);
+            if (!size) {
+                return Flow::failed;
+            }
+            if (*size <= 0) {
+                return Flow::normal;
+            }
+            auto index = bound(Query::left, Query::numbered_left);
+            if (!index) {
+                return Flow::failed;
+            }
+            for (;;) {
+                const auto increment = bound(Query::increment, Query::numbered_increment);
+                const auto right = bound(Query::right, Query::numbered_right);
+                if (!increment || !right) {
+                    return Flow::failed;
+                }
+                if (!(*increment == 1 ? *index >= *right : *index <= *right)) {
+                    return Flow::normal;
+                }
+                set_index(position, *index);
+                if (const auto ended = pass()) {
+                    return *ended;
+                }
+                *index -= *increment;
+            }
+        };
+        const auto flow = level(level, 0U);
+        return flow == Flow::broke ? Flow::normal : flow;
+    }
+
     [[nodiscard]] Flow execute_loop(
         const semantic::sv::Statement& record)
     {
         if (!initialize_declarations(record)) {
             return Flow::failed;
+        }
+        if (const auto condition = record.condition
+                ? specialization_.find_expression(*record.condition)
+                : std::nullopt;
+            condition && condition->systemverilog != nullptr
+            && condition->systemverilog->kind == semantic::sv::ExpressionKind::call
+            && condition->systemverilog->marker
+                == support::ExpressionMarker::sv_foreach) {
+            return execute_foreach(record, *condition->systemverilog);
         }
         if (record.loop_repeat) {
             if (!record.loop_limit) {
@@ -7741,8 +7876,7 @@ private:
             for (std::uint64_t iteration = 0U;
                 iteration < *count; ++iteration) {
                 const auto flow = execute_statements(record.statements);
-                if (flow == Flow::returned || flow == Flow::failed
-                    || flow == Flow::foreach_broke) {
+                if (flow == Flow::returned || flow == Flow::failed) {
                     return flow;
                 }
                 if (flow == Flow::broke) {
@@ -7782,8 +7916,7 @@ private:
                 }
             }
             const auto body = execute_statements(record.statements);
-            if (body == Flow::returned || body == Flow::failed
-                || body == Flow::foreach_broke) {
+            if (body == Flow::returned || body == Flow::failed) {
                 return body;
             }
             if (body == Flow::broke) {
@@ -7929,16 +8062,13 @@ private:
             if (!initialize_declarations(record)) {
                 return Flow::failed;
             }
-            const auto flow = execute_statements(record.statements);
-            return flow == Flow::foreach_broke && record.foreach_collection
-                ? Flow::normal
-                : flow;
+            return execute_statements(record.statements);
         }
         if (record.kind == Kind::loop) {
             return execute_loop(record);
         }
         if (record.kind == Kind::break_loop) {
-            return record.foreach_break ? Flow::foreach_broke : Flow::broke;
+            return Flow::broke;
         }
         if (record.kind == Kind::continue_loop) {
             return Flow::continued;
@@ -8073,9 +8203,6 @@ private:
             std::vector<std::size_t> continues;
         };
         std::vector<Jumps> jumps;
-        // The breaks that end each enclosing foreach statement over several
-        // dimensions (12.8).
-        std::vector<std::vector<std::size_t>> foreach_breaks;
         std::string refusal;
     };
     ProgramCompilation* compilation_ { };
@@ -9301,9 +9428,178 @@ private:
         return true;
     }
 
+    /// execute_foreach: the positions the foreach plan iterates by bounds
+    /// (12.7.3, 20.7); an associative or string position (method calls and
+    /// string values) runs in the tree walk.
+    [[nodiscard]] bool compile_foreach(const semantic::sv::Statement& record,
+        const semantic::sv::Expression& condition)
+    {
+        using Form = semantic::SystemVerilogForeachForm;
+        using Query = support::ForeachQuery;
+        const auto positions = semantic::systemverilog_foreach_positions(condition);
+        const auto plan = semantic::systemverilog_foreach_plan(
+            specialization_, condition);
+        if (!plan || positions != record.declarations.size()
+            || (plan->rank && positions > *plan->rank)
+            || plan->unselected_element) {
+            return refuse_program("foreach plan");
+        }
+        // Each iterated position's loop variable: a slot of its declared
+        // type (int, 12.7.3).
+        std::vector<ProgramSlot*> slots(positions, nullptr);
+        std::vector<ProgramShape> shapes(positions);
+        std::optional<std::size_t> innermost;
+        for (std::size_t position { }; position < positions; ++position) {
+            const auto form = plan->positions[position];
+            if (form == Form::skipped) {
+                continue;
+            }
+            if (form != Form::bounded && form != Form::numbered) {
+                return refuse_program("foreach form");
+            }
+            const auto declaration
+                = specialization_.find_declaration(record.declarations[position]);
+            if (!declaration || declaration->systemverilog == nullptr) {
+                return refuse_program("foreach loop variable");
+            }
+            const auto initial = frame_free([&]() -> std::optional<Value> {
+                return local_default_value(*declaration->systemverilog);
+            });
+            if (!initial || !program_value(*initial) || initial->width != 32U) {
+                return refuse_program("foreach loop variable");
+            }
+            shapes[position] = program_shape(*initial);
+            slots[position] = &declare_program_slot(record.declarations[position]);
+            innermost = position;
+        }
+        if (!innermost) {
+            return refuse_program("foreach statement iterates no position");
+        }
+        const auto constant = [&](const std::uint64_t value) {
+            const auto reg = fresh_register();
+            emit(ProgramCode::constant, reg, 0U, 0U, 0U, 0U, false, value);
+            return reg;
+        };
+        std::vector<std::size_t> breaks;
+        std::vector<std::size_t> continues;
+        const auto level = [&](const auto& self, const std::size_t position) -> bool {
+            if (position == positions) {
+                ProgramCompilation::Jumps body;
+                if (!compile_jump_scope(record.statements, body)) {
+                    return false;
+                }
+                breaks = std::move(body.breaks);
+                continues = std::move(body.continues);
+                return true;
+            }
+            if (plan->positions[position] == Form::skipped) {
+                return self(self, position + 1U);
+            }
+            const bool numbered = plan->positions[position] == Form::numbered;
+            const auto bound = [&](const Query element_query,
+                                   const Query numbered_query)
+                -> std::optional<std::uint32_t> {
+                auto value = compile_expression(
+                    semantic::systemverilog_foreach_query(condition, position,
+                        numbered ? numbered_query : element_query),
+                    std::nullopt);
+                if (!value) {
+                    return std::nullopt;
+                }
+                return operand_register(
+                    program_common_operand(std::move(*value), 32U, true));
+            };
+            auto& slot = *slots[position];
+            std::vector<std::size_t> exits;
+            // `$size(e) > 0`, then k from $left(e) while it has not passed
+            // $right(e), k = k - $increment(e) (20.7), each pass.
+            const auto size = bound(Query::size, Query::numbered_size);
+            if (!size) {
+                return false;
+            }
+            const auto populated = fresh_register();
+            emit(ProgramCode::greater_signed, populated, *size, constant(0U), 32U);
+            exits.push_back(emit(ProgramCode::jump_if_zero, populated));
+            const auto left = bound(Query::left, Query::numbered_left);
+            if (!left
+                || !store_program_slot(
+                    slot, { *left, std::nullopt, shapes[position] })) {
+                return false;
+            }
+            const auto guard = fresh_register();
+            emit(ProgramCode::loop_start, guard);
+            const auto top = program_position();
+            const auto increment = bound(Query::increment, Query::numbered_increment);
+            const auto right = bound(Query::right, Query::numbered_right);
+            if (!increment || !right) {
+                return false;
+            }
+            const auto one = constant(1U);
+            const auto test = [&](const ProgramCode code, const std::uint32_t lhs,
+                                  const std::uint32_t rhs) {
+                const auto reg = fresh_register();
+                emit(code, reg, lhs, rhs, 32U);
+                return reg;
+            };
+            const auto both = [&](const ProgramCode code, const std::uint32_t lhs,
+                                  const std::uint32_t rhs) {
+                const auto reg = fresh_register();
+                emit(code, reg, lhs, rhs, 1U);
+                return reg;
+            };
+            const auto active = both(ProgramCode::bit_or,
+                both(ProgramCode::bit_and,
+                    test(ProgramCode::equal, *increment, one),
+                    test(ProgramCode::greater_equal_signed, slot.reg, *right)),
+                both(ProgramCode::bit_and,
+                    test(ProgramCode::not_equal, *increment, one),
+                    test(ProgramCode::less_equal_signed, slot.reg, *right)));
+            exits.push_back(emit(ProgramCode::jump_if_zero, active));
+            if (!self(self, position + 1U)) {
+                return false;
+            }
+            if (position == *innermost) {
+                for (const auto jump : continues) {
+                    patch_jump(jump, program_position());
+                }
+            }
+            const auto stride = bound(Query::increment, Query::numbered_increment);
+            if (!stride) {
+                return false;
+            }
+            const auto next = fresh_register();
+            emit(ProgramCode::subtract, next, slot.reg, *stride, 32U);
+            if (!store_program_slot(slot, { next, std::nullopt, shapes[position] })) {
+                return false;
+            }
+            emit(ProgramCode::loop_step, guard);
+            emit(ProgramCode::jump, 0U, 0U, 0U, 0U, 0U, false, top);
+            for (const auto jump : exits) {
+                patch_jump(jump, program_position());
+            }
+            return true;
+        };
+        if (!level(level, 0U)) {
+            return false;
+        }
+        // A break ends the whole foreach statement (12.8).
+        for (const auto jump : breaks) {
+            patch_jump(jump, program_position());
+        }
+        return true;
+    }
+
     /// execute_loop.
     [[nodiscard]] bool compile_loop(const semantic::sv::Statement& record)
     {
+        if (const auto condition = record.condition
+                ? specialization_.find_expression(*record.condition)
+                : std::nullopt;
+            condition && condition->systemverilog != nullptr
+            && condition->systemverilog->marker
+                == support::ExpressionMarker::sv_foreach) {
+            return compile_foreach(record, *condition->systemverilog);
+        }
         if (!compile_declarations(record.declarations)) {
             return false;
         }
@@ -9535,32 +9831,12 @@ private:
             patch_jump(to_end, program_position());
             return true;
         }
-        case Kind::block: {
-            if (!record.foreach_collection) {
-                return compile_declarations(record.declarations)
-                    && compile_statements(record.statements);
-            }
-            compilation_->foreach_breaks.emplace_back();
-            const bool compiled = compile_declarations(record.declarations)
+        case Kind::block:
+            return compile_declarations(record.declarations)
                 && compile_statements(record.statements);
-            const auto breaks = std::move(compilation_->foreach_breaks.back());
-            compilation_->foreach_breaks.pop_back();
-            for (const auto jump : breaks) {
-                patch_jump(jump, program_position());
-            }
-            return compiled;
-        }
         case Kind::loop:
             return compile_loop(record);
         case Kind::break_loop:
-            if (record.foreach_break) {
-                if (compilation_->foreach_breaks.empty()) {
-                    return refuse_program("foreach break");
-                }
-                compilation_->foreach_breaks.back().push_back(
-                    emit(ProgramCode::jump));
-                return true;
-            }
             compilation_->jumps.back().breaks.push_back(emit(ProgramCode::jump));
             return true;
         case Kind::continue_loop:

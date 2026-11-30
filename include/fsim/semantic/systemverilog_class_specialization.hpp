@@ -3,6 +3,7 @@
 
 #include "fsim/semantic/compiled_design.hpp"
 #include "fsim/semantic/compiled_design_resolver.hpp"
+#include "fsim/semantic/systemverilog_type_descriptor.hpp"
 
 #include <cstddef>
 #include <functional>
@@ -38,6 +39,14 @@ enum class ClassSpecializationErrorKind : std::uint8_t {
     ambiguous_interface,
     unsupported_parameterized_class_handle,
     layout_overflow,
+    // A value parameter's actual, or its default, does not fold to a
+    // constant (IEEE 1800-2023 8.25, 6.20.2).
+    nonconstant_actual,
+    nonconstant_default,
+    // A property's specialized type has no finite layout.
+    infinite_layout,
+    // The virtual-method slot numbers are exhausted.
+    slot_overflow,
 };
 
 struct ClassSpecializationError {
@@ -94,6 +103,10 @@ struct SpecializedClassProperty {
     std::string name;
     std::string canonical_identity;
     std::string owner_identity;
+    // The specialization of the class that declares the property, which
+    // gives its type (IEEE 1800-2023 8.25); kept by every derived
+    // specialization that inherits it.
+    std::string owner_specialization;
     TypeReference type;
     std::optional<ExpressionId> initializer;
     std::size_t bit_offset { };
@@ -111,6 +124,14 @@ struct SpecializedClassProperty {
     support::UvmRole uvm_role { };
 };
 
+/// How a kept foreach statement of a method body iterates each position in
+/// the specialization (the foreach plan, IEEE 1800-2023 12.7.3): the class
+/// body executor iterates from it.
+struct SpecializedForeachPlan {
+    StatementId statement;
+    std::vector<SystemVerilogForeachForm> positions;
+};
+
 struct SpecializedClassMethod {
     DeclarationId declaration;
     std::string name;
@@ -126,6 +147,8 @@ struct SpecializedClassMethod {
     std::vector<TypeReference> formal_types;
     std::vector<DeclarationId> local_declarations;
     std::vector<StatementId> statements;
+    // The plan of each foreach statement of the body, by statement id.
+    std::vector<SpecializedForeachPlan> foreach_plans;
     bool static_method { };
     bool virtual_method { };
     bool pure { };
@@ -206,6 +229,16 @@ inline constexpr std::string_view class_instance_environment { "$instance" };
 [[nodiscard]] std::string_view generated_specialization_source(
     std::string_view specialization_identity);
 
+/// One class declaration's constraints with every name bound in each
+/// specialization deriving the class (IEEE 1800-2023 18.5, 8.13):
+/// ConstraintExpression::bindings, and the rewrites the bindings decide (an
+/// array's `size` call, a union member's part-select).
+struct ClassConstraintBindings {
+    // The declaration's position in Hir::classes().
+    std::size_t class_position { };
+    std::vector<ClassConstraint> constraints;
+};
+
 struct ClassSpecializationResult {
     std::vector<ClassSpecialization> specializations;
     std::vector<ClassSpecializationError> errors;
@@ -217,6 +250,8 @@ struct ClassSpecializationResult {
     // (`Box#(7)::f()`), by expression.
     std::vector<std::pair<ExpressionId, std::string>>
         expression_specializations;
+    // specialize_classes_binding_constraints: each class with constraints.
+    std::vector<ClassConstraintBindings> constraint_bindings;
 
     [[nodiscard]] bool ok() const noexcept { return errors.empty(); }
     [[nodiscard]] const ClassSpecialization* find(
@@ -290,6 +325,24 @@ struct ClassInstanceActual {
 /// in `hir`'s pool of this process.
 void reintern_class_constants(
     std::span<ClassSpecialization> specializations, const Hir& hir);
+
+/// Where a write on an analysis imp of the governed UVM library goes: its
+/// write calls `m_imp.write(t)` (IEEE 1800.2-2020 12.2.10.2.2), with m_imp
+/// of the imp's IMP type, so the method is the one that member selection
+/// resolves to in the class the specialization binds IMP to (IEEE 1800-2023
+/// 8.25, 8.20: an override in a class derived from IMP's runs only when the
+/// resolved method is virtual).
+struct AnalysisImpDelivery {
+    /// The imp's implementing-object property (`m_imp`).
+    std::string target_property;
+    /// The method `m_imp.write` resolves to, as the IMP class sees it.
+    DeclarationId declaration;
+    std::string method_identity;
+    std::string owner_identity;
+    /// The specialization of the IMP class.
+    ClassSpecializationId implementing { };
+    bool virtual_method { };
+};
 
 /// One design's class specializations, computed once, with the lookups
 /// lowering needs: by identity, by declaration or static selection, the
@@ -402,10 +455,23 @@ public:
     /// entries included.
     [[nodiscard]] const SpecializedClassMethod* method(
         ClassSpecializationId id, DeclarationId declaration) const;
+    /// The property `declaration` as specialization `id` holds it,
+    /// inherited entries included.
+    [[nodiscard]] const SpecializedClassProperty* property(
+        ClassSpecializationId id, DeclarationId declaration) const;
+    /// The method a write on `id`, a specialization of the library's
+    /// analysis imp (support::UvmRole::analysis_imp), delivers to; none for
+    /// another class, or when the IMP actual declares no such method.
+    /// Resolved once per specialization (the IMP class is materialized
+    /// when new).
+    [[nodiscard]] std::optional<AnalysisImpDelivery> analysis_imp_delivery(
+        ClassSpecializationId id);
 
 private:
     struct Live;
     void index_from(std::size_t first);
+    // Verify mode: the lookup maps equal a fresh index_from (gate BD2 K6).
+    void verify_built();
 
     std::unique_ptr<Live> live_;
     ClassSpecializationResult frozen_;
@@ -415,6 +481,11 @@ private:
     std::map<ExpressionId, ClassSpecializationId> expressions_;
     std::vector<std::optional<ClassSpecializationId>> bases_;
     std::vector<std::vector<ClassSpecializationId>> derived_;
+    // The position of each property in its specialization's properties.
+    std::map<std::pair<ClassSpecializationId, DeclarationId>, std::size_t>
+        properties_;
+    std::map<ClassSpecializationId, std::optional<AnalysisImpDelivery>>
+        analysis_imp_deliveries_;
 };
 
 /// Materialize default and explicitly requested SystemVerilog class
@@ -423,6 +494,15 @@ private:
 [[nodiscard]] ClassSpecializationResult specialize_classes(
     const CompiledDesign& design,
     std::span<const ClassSpecializationRequest> requests = { });
+
+/// specialize_classes(design) that also binds the names of every class
+/// constraint in each specialization deriving its class
+/// (ClassSpecializationResult::constraint_bindings): a property, a member
+/// reached through it, a class parameter's value, a foreach iterator, a
+/// method, and else what scope lookup from the class finds (IEEE 1800-2023
+/// 18.5, 8.13, 8.25, 23.9, 26.3).
+[[nodiscard]] ClassSpecializationResult specialize_classes_binding_constraints(
+    const CompiledDesign& design);
 
 /// Non-owning specialization entry point for consumers which already retain
 /// the semantic model and SystemVerilog HIR as separate fields. This has the

@@ -303,9 +303,11 @@ void test_cli_failure_reporting(
     assert(
         report_text.find("failure[FSIM-HDL-REPORT]: terminal")
         != std::string::npos);
+    // The $fatal's report line is its one diagnostic: the run stops without
+    // a second, assertion line (F-K-V177).
     assert(
         result.error.find("FSIM-RUN-ASSERT-0001")
-        != std::string::npos);
+        == std::string::npos);
 }
 
 // The v4 kernel may run several Active rounds in one scheduler callback, so

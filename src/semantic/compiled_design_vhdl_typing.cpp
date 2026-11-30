@@ -15,8 +15,10 @@
 #include "fsim/project/project.hpp"
 #include "fsim/semantic/compiled_design.hpp"
 #include "fsim/semantic/compiled_design_resolver.hpp"
+#include "fsim/semantic/lookup_verify.hpp"
 #include "fsim/semantic/vhdl_hir.hpp"
 #include "fsim/semantic/vhdl_interface_package_map.hpp"
+#include "fsim/semantic/vhdl_native_identity.hpp"
 #include "compiled_design_vhdl_instantiation.hpp"
 #include "fsim/semantic/vhdl_standard_catalog.hpp"
 #include "fsim/semantic/vhdl_standard_declaration.hpp"
@@ -104,6 +106,12 @@ struct Meaning {
     /// implicit_dereferences: bit 0 the prefix, bit i a selected name's
     /// value before part i; 8.1, 8.3).
     std::uint64_t dereferences { };
+    /// A selected name of an object: the element position each suffix
+    /// selects (vhdl::Name::element_positions); empty when not all found.
+    std::vector<std::uint32_t> element_positions;
+    /// The count of those suffixes (verify mode checks that a decided
+    /// reading stores a position for each, store_element_positions).
+    std::size_t element_suffixes { };
 };
 
 struct Interpretations {
@@ -1168,35 +1176,55 @@ private:
         return result;
     }
 
-    /// TRUE and FALSE (5.2.2.1): BOOLEAN's literals, and those of every
-    /// enumeration type declaring a literal of the same designator, which
-    /// overloads them (12.3).
-    [[nodiscard]] std::vector<Meaning> boolean_literal(const Expression& expression)
+    /// TRUE and FALSE are identifiers (5.2.2.1, 15.4) the front end reads
+    /// as BOOLEAN's literals: the node denotes what the identifier denotes
+    /// where it is written (12.3, 12.4). BOOLEAN's literal (a STD.STANDARD
+    /// entry, no declaration) is one interpretation while it is visible;
+    /// a declared enumeration literal or a parameterless function of the
+    /// designator overloads it; an object or other non-overloadable
+    /// declaration of an inner region hides it (12.3: a homograph), and is
+    /// the only interpretation (a constant `true`). A package without
+    /// declarations that may supply the designator leaves it unmodeled.
+    [[nodiscard]] Interpretations boolean_literal(const Expression& expression)
     {
-        std::vector<Meaning> result;
-        const auto resolution = lookup_.visible(support::vhdl_symbol(expression.text),
-            scope_of(expression), regions_.begin(expression.source));
-        for (const auto id : resolution.candidates) {
-            const auto* found = declaration(id);
-            if (found == nullptr || found->form != vhdl::DeclarationForm::enumeration_literal) {
-                continue;
-            }
+        Interpretations result;
+        if (!expression.source.valid()
+            || expression.marker == support::ExpressionMarker::vhdl_implicit_true) {
+            // A node the front end made (no identifier was written: the
+            // condition of a wait or loop statement written without one,
+            // 10.2, 10.10): the literal of BOOLEAN it stands for.
             Meaning meaning;
-            meaning.type = types_.of_literal(*found);
+            meaning.type = standard_type(support::StandardDeclaration::boolean);
             meaning.kind = Interpretation::enumeration_literal;
-            meaning.declaration = id;
-            if (meaning.type && std::ranges::none_of(result,
-                    [&](const Meaning& other) { return other.type == meaning.type; })) {
-                result.push_back(std::move(meaning));
+            meaning.standard = support::StandardDeclaration::boolean;
+            result.list.push_back(std::move(meaning));
+            return result;
+        }
+        const auto symbol = support::vhdl_symbol(expression.text);
+        const auto resolution = lookup_.visible(symbol, scope_of(expression),
+            regions_.begin(expression.source));
+        for (const auto id : resolution.candidates) {
+            if (const auto* const found = declaration(id)) {
+                if (auto meaning = denoted(*found, expression.scope)) {
+                    result.list.push_back(std::move(*meaning));
+                }
             }
         }
-        const auto boolean = standard_type(support::StandardDeclaration::boolean);
-        if (std::ranges::none_of(result,
-                [&](const Meaning& other) { return other.type == boolean; })) {
-            Meaning meaning;
-            meaning.type = boolean;
-            meaning.kind = Interpretation::enumeration_literal;
-            result.push_back(std::move(meaning));
+        // The overloadable meanings, BOOLEAN's literal among them (a
+        // STANDARD entry, Profile::Source::standard).
+        for (const auto& profile : overloads(symbol, scope_of(expression), expression.source,
+                 nullptr)) {
+            auto meaning = apply(profile, { }, { }, 0U);
+            if (meaning && meaning->type
+                && std::ranges::none_of(result.list, [&](const Meaning& other) {
+                       return other.type == meaning->type
+                           && other.declaration == meaning->declaration;
+                   })) {
+                result.list.push_back(std::move(*meaning));
+            }
+        }
+        if (result.list.empty() && resolution.undeclared) {
+            result.unmodeled = true;
         }
         return result;
     }
@@ -1316,12 +1344,23 @@ private:
         }
         if (type_class == TypeClass::record) {
             for (const auto& association : associations) {
-                if (association.positional() || association.choice_spelling.empty()
+                if (association.positional() || association.choices.size() != 1U
                     || association.choice_marker != Marker::none) {
                     continue; // by position or `others`: decided when selected
                 }
-                const auto element = types_.record_element(want,
-                    support::vhdl_symbol(association.choice_spelling));
+                // The choice is the simple name of an element of the
+                // formal's record type (6.5.7.1, 8.3), by its symbol: its
+                // lexical identity (15.4.3), not its decoded text.
+                const auto* const choice = node(association.choices.front());
+                if (choice == nullptr || choice->kind != ExpressionKind::name
+                    || !choice->referenced_name) {
+                    continue;
+                }
+                const auto parts = selected_parts(*choice->referenced_name);
+                if (parts.size() != 1U) {
+                    continue;
+                }
+                const auto element = types_.record_element(want, parts.front());
                 if (element && !operand_cost(association.value, element)) {
                     return false;
                 }
@@ -1570,24 +1609,10 @@ private:
             return nullptr;
         }
         const auto* const parameter = declaration(callable->callable->formals[formal]);
-        if (parameter == nullptr || !parameter->subtype
-            || parameter->subtype->written_type_mark
-            || !parameter->subtype->unspecified_components.empty()
-            || parameter->subtype->unspecified_array_index_count != 0U) {
-            return nullptr;
-        }
-        using Class = vhdl::UnspecifiedTypeClass;
-        switch (parameter->subtype->unspecified_class) {
-        case Class::private_type:
-        case Class::scalar:
-        case Class::discrete:
-        case Class::integer:
-        case Class::physical:
-        case Class::floating:
-            return &*parameter->subtype;
-        default:
-            return nullptr;
-        }
+        return parameter != nullptr
+                && types_.of_type_declaration(*parameter).kind == Type::Kind::anonymous
+            ? &*parameter->subtype
+            : nullptr;
     }
 
     /// The type of the actual `actual` of a formal of the anonymous type of
@@ -1718,9 +1743,10 @@ private:
         meaning.formals.resize(operands.size(), vhdl::no_formal);
         // IEEE 1076-2019 6.5.2, 6.5.3: the anonymous type of a formal
         // written with an unspecified type indication (`L, R : type is range
-        // <>`) is the type of its actual; formals of one inference identity
-        // denote one type. Actuals that infer no one type leave the call
-        // open: elaboration reports it (FSIM-ELAB-VHUNSPEC-001).
+        // <>`) is the type of its actual; each formal has its own (6.4.2.1:
+        // the parser gives each object of an identifier list its own
+        // inference identity). Actuals that infer no one type leave the
+        // call open: elaboration reports it (FSIM-ELAB-VHUNSPEC-001).
         std::map<std::string, Type> inferred;
         for (std::size_t index { }; index < count; ++index) {
             const auto formal = *formal_of[index];
@@ -1914,6 +1940,14 @@ private:
         case Marker::vhdl_new:
         case Marker::vhdl_new_qualified:
             return allocator(e);
+        case Marker::vhdl_implicit_true:
+            return boolean_literal(e);
+        case Marker::vhdl_psl_prev:
+        case Marker::vhdl_psl_countones:
+        case Marker::vhdl_psl_onehot:
+        case Marker::vhdl_psl_onehot0:
+        case Marker::vhdl_psl_isunknown:
+            return psl_builtin(e);
         case Marker::none:
             break;
         default:
@@ -1938,8 +1972,7 @@ private:
             return result;
         }
         case ExpressionKind::boolean_literal:
-            result.list = boolean_literal(e);
-            return result;
+            return boolean_literal(e);
         case ExpressionKind::logic_literal:
             result.list = character_literal(e);
             return result;
@@ -2039,6 +2072,14 @@ private:
             if (const auto parameter = parameter_types_.find(found.id.value());
                 parameter != parameter_types_.end()) {
                 meaning.type = parameter->second;
+            } else if (const auto anonymous = types_.of_type_declaration(found);
+                       anonymous.kind == Type::Kind::anonymous) {
+                // IEEE 1076-2019 6.5.2, 6.4.2.1: an interface object written
+                // with an unspecified type indication has the anonymous
+                // formal generic type it implies, its own, within the
+                // template (a call's or instance's actual is typed against
+                // the profile, which leaves the formal's type open).
+                meaning.type = anonymous;
             } else {
                 meaning.type = types_.of_object(found);
             }
@@ -2177,6 +2218,11 @@ private:
                     // the object (`p.all`), so they still denote it.
                     bool object_itself = true;
                     std::uint64_t dereferences { };
+                    // The element each suffix selects, by the element's
+                    // lexical identity (vhdl::Name::element_positions).
+                    std::vector<std::uint32_t> positions;
+                    bool positioned = true;
+                    std::size_t element_suffixes { };
                     for (std::size_t index = consumed; index < parts.size() && type; ++index) {
                         // 8.3: the suffix `all` denotes the object the
                         // access value designates (`p.all.m` of a protected
@@ -2211,6 +2257,13 @@ private:
                             return result;
                         }
                         object_itself = false;
+                        ++element_suffixes;
+                        const auto position = types_.record_element_position(type, parts[index]);
+                        if (position) {
+                            positions.push_back(*position);
+                        } else {
+                            positioned = false;
+                        }
                         const auto element = types_.record_element(type, parts[index]);
                         // 8.3: a suffix selecting from an object of a record
                         // type is the simple name of an element of that
@@ -2235,6 +2288,10 @@ private:
                     object->kind = consumed == parts.size() ? Interpretation::object
                                                             : Interpretation::member;
                     object->dereferences = dereferences;
+                    if (positioned && !positions.empty()) {
+                        object->element_positions = std::move(positions);
+                    }
+                    object->element_suffixes = element_suffixes;
                     result.list.push_back(std::move(*object));
                     return result;
                 }
@@ -2584,6 +2641,85 @@ private:
             range.source.valid() ? range.source : node(*range.left_expression)->source);
     }
 
+    /// IEEE 1076-2019 5.2.3.1, 5.2.5.1: a range constraint without units
+    /// defines an integer type when its bounds are of an integer type, a
+    /// floating type when they are of a floating type. The front end keeps
+    /// every such declaration as a subtype of INTEGER (the class needs the
+    /// types of the bounds, which may be constants of another package);
+    /// once the bounds are typed, a floating type definition is given the
+    /// representation of a floating type here: its class, and in the type's
+    /// base and the declaration's subtype indication the REAL row, domain,
+    /// width, sign and storage the HIR builder copied from INTEGER, with
+    /// its range a discrete range (no integer scalar_range). Bounds of
+    /// different classes are FSIM-VHDL-RANGE-001 (check_scalar_definition_bounds).
+    void decide_scalar_definition_class(const vhdl::Declaration& d,
+        const vhdl::TypeDefinition& defined)
+    {
+        if (defined.floating_type || !d.subtype) {
+            return;
+        }
+        const auto floating_bound = [&](const std::optional<ExpressionId>& id) {
+            const auto* const bound = id ? node(*id) : nullptr;
+            if (bound == nullptr || !typed_.contains(id->value()) || !bound->type) {
+                return false;
+            }
+            const auto type_class = types_.class_of(bound->type);
+            return type_class == TypeClass::floating || type_class == TypeClass::universal_real;
+        };
+        const auto range = std::ranges::find_if(d.subtype->constraints,
+            [](const vhdl::RangeConstraint& constraint) {
+                return constraint.left_expression && constraint.right_expression;
+            });
+        if (range == d.subtype->constraints.end() || !floating_bound(range->left_expression)
+            || !floating_bound(range->right_expression)) {
+            return;
+        }
+        if (defined.scalar_range && defined.scalar_range->left_expression
+            && defined.scalar_range->right_expression) {
+            // The copy of the bounds the builder made for the integer
+            // type's range: typed like the declaration's own (5.2.5.1)
+            // before the floating representation drops it.
+            type_scalar_bounds(*defined.scalar_range->left_expression,
+                *defined.scalar_range->right_expression);
+        }
+        const auto floating = [](vhdl::SubtypeIndication& subtype) {
+            constexpr auto real = support::StandardDeclaration::real;
+            subtype.domain = vhdl::ValueDomain::bit2;
+            subtype.executable_width = 64U;
+            subtype.signed_value = true;
+            subtype.integer_storage_width = 0U;
+            subtype.type_mark.spelling = std::string { support::name(real) };
+            if (subtype.written_type_mark) {
+                subtype.written_type_mark->standard = real;
+            }
+            if (const auto provided = provided_type_of(real)) {
+                subtype.provided_type = *provided;
+            }
+            for (auto& constraint : subtype.constraints) {
+                if (constraint.kind == vhdl::RangeKind::integer) {
+                    constraint.kind = vhdl::RangeKind::discrete;
+                }
+            }
+        };
+        const auto& types = design_.vhdl_hir.types();
+        const auto& declarations = design_.vhdl_hir.declarations();
+        if (types.empty() || declarations.empty() || &defined < types.data()
+            || &defined >= types.data() + types.size() || &d < declarations.data()
+            || &d >= declarations.data() + declarations.size()) {
+            throw std::logic_error("scalar type definition outside the HIR tables");
+        }
+        const auto type_position = static_cast<std::size_t>(&defined - types.data());
+        const auto declaration_position = static_cast<std::size_t>(&d - declarations.data());
+        auto& type = design_.vhdl_hir.mutable_types()[type_position];
+        type.floating_type = true;
+        type.scalar_range.reset();
+        floating(type.base);
+        auto& declaration = design_.vhdl_hir.mutable_declarations()[declaration_position];
+        if (declaration.subtype) {
+            floating(*declaration.subtype);
+        }
+    }
+
     /// IEEE 1076-1993 7.3.5 (1987-2002): two array types are closely related
     /// only when, for each index position, the index types are the same or
     /// closely related. Types::closely_related decides the index types it
@@ -2751,6 +2887,68 @@ private:
                         + "' is an array aggregate with an others choice, but the formal is not "
                           "of a fully constrained array subtype (IEEE 1076-2019 9.3.3.3)",
                     actual->source);
+            }
+        }
+    }
+
+    /// 4.2.2.1, 6.5.7.1, 8.3: in the group of the individual associations
+    /// `f.e => a` of a record formal f of the subprogram `chosen` declares
+    /// (the parser's aggregate marked vhdl_formal_subelements), each choice
+    /// is the simple name of an element of f's record type -- the type of
+    /// the formal of the callee overload resolution chose (12.5), so it is
+    /// decided here, not at analysis. The element whose identifier has the
+    /// choice's lexical identity (15.4.3) is stored on the association
+    /// (AggregateAssociation::record_element, as analysis stores it for the
+    /// port groups of a port map), and the choices of a nested group
+    /// (`f.e.g => a`) by the record type of element e. A conversion formal
+    /// `F(f) => a` (chosen.inner) associates the whole formal: no group.
+    void store_call_group_elements(const Meaning& chosen, const std::vector<ExpressionId>& actuals)
+    {
+        for (std::size_t index { }; index < actuals.size() && index < chosen.operands.size();
+             ++index) {
+            if (index < chosen.inner.size() && chosen.inner[index].valid()) {
+                continue;
+            }
+            store_group_elements(actuals[index], chosen.operands[index], false);
+        }
+    }
+
+    void store_group_elements(const ExpressionId id, const Type& record, const bool nested)
+    {
+        const auto* const group = node(id);
+        if (group == nullptr || group->kind != ExpressionKind::aggregate
+            || !(group->marker == Marker::vhdl_formal_subelements
+                || (nested && group->marker == Marker::vhdl_formal_subelements_nested))
+            || types_.class_of(record) != TypeClass::record) {
+            return;
+        }
+        const auto count = group->associations.size();
+        for (std::size_t item { }; item < count; ++item) {
+            auto& association = node(id)->associations[item];
+            if (association.choices.size() != 1U) {
+                continue;
+            }
+            const auto* const choice = node(association.choices.front());
+            if (choice == nullptr || choice->kind != ExpressionKind::name
+                || !choice->referenced_name) {
+                continue;
+            }
+            const auto parts = selected_parts(*choice->referenced_name);
+            if (parts.size() != 1U) {
+                continue;
+            }
+            const auto position = types_.record_element_position(record, parts.front());
+            association.record_element = position;
+            // The choice names that element, as a record aggregate's
+            // element choice does (Name::element_positions, 9.3.3.2).
+            auto& choice_name = *node(association.choices.front())->referenced_name;
+            choice_name.element_positions.clear();
+            if (position) {
+                choice_name.element_positions.push_back(*position);
+            }
+            const auto value = association.value;
+            if (position) {
+                store_group_elements(value, types_.record_element(record, parts.front()), true);
             }
         }
     }
@@ -3321,6 +3519,37 @@ private:
         return e.operator_symbol_call && e.referenced_name ? &*e.referenced_name : nullptr;
     }
 
+    /// IEEE 1076-2019 6.5.2, 5.8.2-5.8.7: the operations designated
+    /// `designator` that the anonymous formal generic type of an interface
+    /// object implicitly declares (those of its class, as for a named
+    /// interface type), for each such type an interpretation of an operand
+    /// of `operands` (from `first`) has. The type is declared in the generic
+    /// list of the subprogram or design entity the object belongs to, so
+    /// its operations are visible wherever the object is (12.3); they have
+    /// no declaration a lookup could find.
+    void add_anonymous_operations(std::vector<Profile>& profiles,
+        const std::vector<ExpressionId>& operands, const std::size_t first,
+        const support::SymbolId designator, const ScopeId scope)
+    {
+        std::unordered_set<std::uint32_t> added;
+        for (std::size_t index = first; index < operands.size(); ++index) {
+            std::vector<DeclarationId> objects;
+            for (const auto& meaning : interpret(operands[index]).list) {
+                if (meaning.type.kind == Type::Kind::anonymous && !meaning.type_mark
+                    && added.insert(meaning.type.interface_object.value()).second) {
+                    objects.push_back(meaning.type.interface_object);
+                }
+            }
+            for (const auto object : objects) {
+                if (const auto* const declared = declaration(object)) {
+                    auto implicit = operations_.implicit(*declared, designator, year(scope));
+                    profiles.insert(profiles.end(), std::make_move_iterator(implicit.begin()),
+                        std::make_move_iterator(implicit.end()));
+                }
+            }
+        }
+    }
+
     Interpretations operation(const Expression& e, const support::SymbolId designator,
         const std::size_t first, const vhdl::Name* expanded_name = nullptr)
     {
@@ -3349,8 +3578,12 @@ private:
             result.unmodeled = true;
             return result;
         }
-        for (const auto& profile : overloads(designator, scope_of(e), e.source,
-                 selected ? expanded_name : nullptr)) {
+        auto candidates = overloads(designator, scope_of(e), e.source,
+            selected ? expanded_name : nullptr);
+        if (!selected) {
+            add_anonymous_operations(candidates, e.operands, first, designator, scope_of(e));
+        }
+        for (const auto& profile : candidates) {
             if (profile.parameters.size() != e.operands.size() - first
                 || !function_profile(profile)) {
                 continue;
@@ -3526,6 +3759,10 @@ private:
                     meaning.declaration = prefix->declaration;
                     meaning.signal = prefix->signal;
                     meaning.dereferences = dereferences;
+                    // The elements the suffixes of the call-form name
+                    // `rec.field(a to b)` select (Name::element_positions).
+                    meaning.element_positions = prefix->element_positions;
+                    meaning.element_suffixes = prefix->element_suffixes;
                     meaning.cost = *cost;
                     meaning.operands = { want };
                     meaning.formals.resize(1U, vhdl::no_formal);
@@ -3540,6 +3777,10 @@ private:
                     meaning.declaration = prefix->declaration;
                     meaning.signal = prefix->signal;
                     meaning.dereferences = dereferences;
+                    // The elements the suffixes of the call-form name
+                    // `rec.field(i)` select (Name::element_positions).
+                    meaning.element_positions = prefix->element_positions;
+                    meaning.element_suffixes = prefix->element_suffixes;
                     for (std::size_t dimension { }; dimension < e.operands.size(); ++dimension) {
                         const auto want = index_of(type, dimension);
                         const auto cost = operand_cost(e.operands[dimension], want);
@@ -3574,7 +3815,11 @@ private:
             result.unmodeled = true;
             return result;
         }
-        for (const auto& profile : overloads(parts.back(), scope_of(e), e.source, &name)) {
+        auto candidates = overloads(parts.back(), scope_of(e), e.source, &name);
+        if (parts.size() == 1U) {
+            add_anonymous_operations(candidates, e.operands, 0U, parts.back(), scope_of(e));
+        }
+        for (const auto& profile : candidates) {
             if (!function_profile(profile)) {
                 continue;
             }
@@ -5083,6 +5328,17 @@ private:
             return result;
         }
         const auto& candidate = prefix.list.front();
+        // A prefix is a name or a function call (8.1); a type conversion
+        // (9.3.6) is neither (F-K-V181).
+        if (candidate.kind == Interpretation::conversion) {
+            report_once(e.id.value(), "FSIM-VHDL-TYPE-007",
+                "the prefix of attribute name '" + shown(e)
+                    + "' is a type conversion, which is neither a name nor a "
+                      "function call (IEEE 1076-2019 8.1, 16.2.1)",
+                e.source);
+            result.unmodeled = true;
+            return result;
+        }
         const auto prefix_kind = candidate.type_mark ? AttributePrefix::type_mark
             : candidate.signal                       ? AttributePrefix::signal
             : candidate.kind == Interpretation::object
@@ -5411,6 +5667,13 @@ private:
                     + "; least cost " + std::to_string(best) + ")");
         }
         store(*e, chosen, expected);
+        // The type the chosen interpretation gives the node, the context of
+        // an enclosing construct (an assignment's target types its value):
+        // store() keeps no anonymous type of an interface object (6.5.2) on
+        // the node, but within its template the object has that type.
+        const Type typed = chosen.pseudo == Pseudo::none && chosen.type.kind == Type::Kind::anonymous
+            ? chosen.type
+            : node(id)->type;
         // Operands, top down (an aggregate's operands are its element
         // values, typed by select_aggregate).
         if (chosen.kind == Interpretation::conversion && e->operands.size() == 1U) {
@@ -5418,7 +5681,7 @@ private:
             // related to the target type.
             const auto operand = e->operands.front();
             if (report_no_value(operand, false)) {
-                return node(id)->type;
+                return typed;
             }
             const auto source = select(operand, { });
             if (source && types_.class_of(source) != TypeClass::none
@@ -5432,7 +5695,7 @@ private:
             } else if (source) {
                 check_conversion_index_types(*node(id), chosen.type, source);
             }
-            return node(id)->type;
+            return typed;
         }
         const auto operands = e->kind == ExpressionKind::aggregate
             ? std::vector<ExpressionId> { }
@@ -5477,11 +5740,14 @@ private:
         // After the operands are typed in written order (chosen.operands is
         // parallel to it).
         operator_call(*node(id), chosen);
+        if (chosen.kind == Interpretation::function_call) {
+            store_call_group_elements(chosen, node(id)->operands);
+        }
         if (chosen.kind == Interpretation::function_call
             && chosen.operation == vhdl::PredefinedOperation::none) {
             check_call_actuals(chosen, node(id)->operands, true, node(id)->source);
         }
-        return node(id)->type;
+        return typed;
     }
 
     /// An operand that is the aggregate of a folded conversion formal
@@ -5526,6 +5792,26 @@ private:
         (void)select(id, { });
     }
 
+    /// The element positions of the decided reading `meaning` of a selected
+    /// name (vhdl::Name::element_positions, 8.3, 15.4.3). Verify mode
+    /// (FSIM_VERIFY_LOOKUP_INDEXES=1): every element suffix of a reading
+    /// typing accepts has its stored position; a gap aborts.
+    void store_element_positions(Expression& e, const Meaning& meaning)
+    {
+        if (e.referenced_name && !meaning.element_positions.empty()) {
+            e.referenced_name->element_positions = meaning.element_positions;
+        }
+        if (semantic::lookup_verify_enabled() && meaning.element_suffixes != 0U
+            && (!e.referenced_name
+                || e.referenced_name->element_positions.size() != meaning.element_suffixes)) {
+            std::fprintf(stderr, "FSIM_VERIFY_LOOKUP_INDEXES: '%s' (expression %u): %zu element "
+                "suffixes accepted, %zu positions stored\n",
+                shown(e).c_str(), static_cast<unsigned>(e.id.value()), meaning.element_suffixes,
+                e.referenced_name ? e.referenced_name->element_positions.size() : std::size_t { });
+            semantic::lookup_mismatch("typing: selected-name element positions");
+        }
+    }
+
     /// The elements and choices of aggregate `id` of type `type` (9.3.3);
     /// `dimension` > 0 for the subaggregates of a multidimensional array.
     void select_aggregate(const ExpressionId id, const Type& type, const std::size_t dimension)
@@ -5550,14 +5836,14 @@ private:
             // The elements a named association's choices denote: each choice
             // is an element simple name (9.3.3.2), `A | B =>` names several,
             // selected by the aggregate's type, not by visibility.
+            // An element simple name names the element whose identifier
+            // has its lexical identity (RecordElement::symbol, 15.4.3).
             const auto chosen_elements = [&](const vhdl::AggregateAssociation& association) {
                 std::vector<std::size_t> indexes;
                 const auto add = [&](const std::string_view spelling) {
-                    const auto symbol = support::vhdl_symbol(spelling);
-                    for (std::size_t index { }; index < definition->record_elements.size(); ++index) {
-                        if (support::vhdl_symbol(definition->record_elements[index].name) == symbol) {
-                            indexes.push_back(index);
-                        }
+                    if (const auto index = types_.record_element_position(
+                            type, support::vhdl_symbol(spelling))) {
+                        indexes.push_back(*index);
                     }
                 };
                 if (association.choices.empty()) {
@@ -5573,9 +5859,20 @@ private:
                 }
                 return indexes;
             };
-            const auto element_choice = [](const vhdl::AggregateAssociation& association) {
-                return association.choice_marker == Marker::none
-                    && (!association.choice_spelling.empty() || !association.choices.empty());
+            const auto element_choice = [&](const vhdl::AggregateAssociation& association) {
+                if (association.choice_marker == Marker::none) {
+                    return !association.choice_spelling.empty() || !association.choices.empty();
+                }
+                // `A | B =>`: the parser marks a choice list an array
+                // choice; in a record aggregate each choice is an element
+                // simple name (9.3.3.2).
+                return association.choice_marker == Marker::vhdl_array_choice
+                    && !association.choices.empty()
+                    && std::ranges::all_of(association.choices, [&](const ExpressionId choice) {
+                           const auto* const named = node(choice);
+                           return named != nullptr && named->kind == ExpressionKind::name
+                               && named->referenced_name;
+                       });
             };
             std::vector<bool> named(elements.size());
             std::size_t position { };
@@ -5616,8 +5913,7 @@ private:
                     // one type, that of the element association's value.
                     bool first = true;
                     for (const auto index : chosen_elements(association)) {
-                        const auto chosen = types_.record_element(type,
-                            support::vhdl_symbol(definition->record_elements[index].name));
+                        const auto& chosen = elements[index];
                         if (first) {
                             element = chosen;
                             first = false;
@@ -5633,9 +5929,30 @@ private:
                             choice_node != nullptr && choice_node->kind == ExpressionKind::name) {
                             store_pseudo(choice, Interpretation::member);
                             if (choice_node->referenced_name) {
-                                choice_node->referenced_name->selected.reset();
-                                choice_node->referenced_name->overloads.clear();
-                                choice_node->referenced_name->analyzed = true;
+                                auto& choice_name = *choice_node->referenced_name;
+                                choice_name.selected.reset();
+                                choice_name.overloads.clear();
+                                choice_name.analyzed = true;
+                                // The element the choice names, by its
+                                // lexical identity (Name::element_positions).
+                                const auto element_position = types_.record_element_position(
+                                    type, support::vhdl_symbol(choice_name.spelling));
+                                choice_name.element_positions.clear();
+                                if (element_position) {
+                                    choice_name.element_positions.push_back(*element_position);
+                                }
+                                // A choice that names no element keeps none:
+                                // the aggregate check reports it (9.3.3.2,
+                                // FSIM-ELAB-VHAGG-008).
+                            } else if (semantic::lookup_verify_enabled()) {
+                                // Verify mode: a choice typing takes as an
+                                // element simple name has a name to store
+                                // the element's position on.
+                                std::fprintf(stderr, "FSIM_VERIFY_LOOKUP_INDEXES: element choice "
+                                    "(expression %u) has no name to store its position\n",
+                                    static_cast<unsigned>(choice.value()));
+                                semantic::lookup_mismatch(
+                                    "typing: record aggregate choice position");
                             }
                         }
                     }
@@ -5998,6 +6315,11 @@ private:
         typed_.insert(e.id.value());
         e.interpretation = meaning.kind;
         e.type = meaning.pseudo == Pseudo::none ? meaning.type : expected;
+        if (e.type.kind == Type::Kind::anonymous) {
+            // The anonymous type of an interface object (6.5.2) is the
+            // template's: elaboration types the actual (TypeIdentity::Kind).
+            e.type = { };
+        }
         e.resolved_standard = meaning.standard;
         e.predefined_operation = meaning.operation;
         e.predefined_attribute = meaning.attribute;
@@ -6029,6 +6351,9 @@ private:
             }
         }
         record_on_name(e, meaning);
+        store_element_positions(e, meaning);
+        name_boolean_literal(e, meaning);
+        decide_boolean_value(e, meaning);
         if (meaning.kind == Interpretation::attribute
             && meaning.attribute == vhdl::PredefinedAttribute::base) {
             denote_base_type(e, e.type);
@@ -6048,6 +6373,47 @@ private:
                     mark->selected ? *mark->selected : DeclarationId { });
             }
         }
+    }
+
+    /// A node the front end read as BOOLEAN's literal TRUE or FALSE whose
+    /// interpretation is a declaration (boolean_literal: a declared
+    /// enumeration literal or parameterless function overloading it, an
+    /// object hiding it; 12.3, 12.5) is the name of that declaration, stored
+    /// as any analyzed name is: every reader takes its value from the
+    /// declaration, never BOOLEAN's from the designator.
+    void name_boolean_literal(Expression& e, const Meaning& meaning) const
+    {
+        if (e.kind != ExpressionKind::boolean_literal || !meaning.declaration.valid()) {
+            return;
+        }
+        vhdl::Name name;
+        name.spelling = e.text;
+        name.canonical = support::canonical_vhdl_spelling(name.spelling);
+        name.symbol = support::vhdl_symbol(e.text);
+        name.source = e.source;
+        name.selected = meaning.declaration;
+        if (meaning.kind != Interpretation::object) {
+            name.overloads = { meaning.declaration };
+        }
+        name.analyzed = true;
+        e.referenced_name = std::move(name);
+        e.kind = ExpressionKind::name;
+    }
+
+    /// A boolean_literal node left after name_boolean_literal denotes a
+    /// literal of STD.STANDARD's BOOLEAN (5.2.2.1, 16.3): the one whose
+    /// designator is the identifier written (15.4), TRUE for the condition
+    /// the parser supplies (marker vhdl_implicit_true). A value the pass
+    /// that made a node already stored is kept.
+    static void decide_boolean_value(Expression& e, const Meaning& meaning)
+    {
+        if (e.kind != ExpressionKind::boolean_literal || meaning.declaration.valid()
+            || e.boolean_value) {
+            return;
+        }
+        e.boolean_value = e.marker == support::ExpressionMarker::vhdl_implicit_true
+            ? std::optional { true }
+            : standard_boolean_literal(support::vhdl_symbol(e.text));
     }
 
     /// The name an expression writes records the declaration its
@@ -6338,6 +6704,7 @@ private:
                 }
                 check_scalar_definition_bounds(range, d);
             }
+            decide_scalar_definition_class(d, *defined);
         } else if (d.subtype) {
             // An array type declaration's indication is its type definition:
             // its index constraint constrains the type the declaration
@@ -6732,6 +7099,9 @@ private:
             break;
         case Kind::loop:
             break; // the range: typed first (run)
+        case Kind::psl_sample:
+            type_psl_sample(s);
+            break;
         default:
             break;
         }
@@ -6791,6 +7161,116 @@ private:
                 (void)select(*sensitivity.expression, { });
             }
         }
+    }
+
+    /// A PSL sampling statement (gate BD2 F-K-V123): each leaf is a PSL
+    /// Boolean, a condition (IEEE 1076-2019 9.2.9: the condition operator
+    /// applies implicitly), and each report String has type STRING (IEEE
+    /// 1850-2010 5.1.5). The names after the conditions of a check-only
+    /// statement each denote one object or value (1076-2019 8.1).
+    void type_psl_sample(const vhdl::Statement& s)
+    {
+        if (!s.psl_sample) {
+            return;
+        }
+        for (std::size_t index { }; index < s.procedure_arguments.size(); ++index) {
+            const auto actual = s.procedure_arguments[index].actual;
+            if (index < s.psl_sample->leaf_count) {
+                psl_boolean(actual, s.scope);
+            } else if (s.psl_sample->check_only) {
+                // A name applied to a part holding a formal (`f(a)`) is
+                // resolved by analysis only (12.3; IEEE 1850-2010 6.3.1).
+                const auto* name = node(actual);
+                if (name == nullptr
+                    || name->marker
+                        != support::ExpressionMarker::vhdl_psl_name_check) {
+                    (void)select(actual, { });
+                }
+            } else {
+                (void)select(actual, standard_type(support::StandardDeclaration::string));
+            }
+        }
+    }
+
+    /// A PSL Boolean (IEEE 1850-2010 5.1.2): BOOLEAN, or a Bit type, BIT or
+    /// STD_ULOGIC and its subtypes (5.1.1: "Any Bit type is interpretable as
+    /// a Boolean type"), in every edition. From 2008 the condition operator
+    /// gives a Bit type its truth (1076-2008 9.2.9); before 2008 a BIT or a
+    /// STD_ULOGIC leaf has the same truth, '1' (and 'H'), by 1850's
+    /// definition of True. STD_ULOGIC is identified natively, never by name.
+    void psl_boolean(const ExpressionId id, const ScopeId scope)
+    {
+        if (year(scope) >= 2008U) {
+            condition(id);
+            return;
+        }
+        const auto boolean = standard_type(support::StandardDeclaration::boolean);
+        const auto bit = standard_type(support::StandardDeclaration::bit);
+        const auto readings = interpret(id); // copy: the map may grow
+        std::vector<Type> bit_types;
+        bool has_boolean { };
+        for (const auto& reading : readings.list) {
+            if (reading.type_mark || reading.range || reading.pseudo != Pseudo::none
+                || !reading.type) {
+                continue;
+            }
+            if (reading.type == boolean) {
+                has_boolean = true;
+            } else if ((reading.type == bit
+                           || (reading.type.kind == Type::Kind::declared
+                               && vhdl_native_logic9(types_.design(), reading.type.declared)))
+                && std::ranges::find(bit_types, reading.type) == bit_types.end()) {
+                bit_types.push_back(reading.type);
+            }
+        }
+        if (!has_boolean && bit_types.size() == 1U) {
+            (void)select(id, bit_types.front());
+            return;
+        }
+        condition(id);
+    }
+
+    /// A PSL built-in function call (IEEE 1850-2010 5.2.3): prev(e) has the
+    /// type of its argument, one reading per reading of it (5.2.3.1);
+    /// countones() is a Number, STD.STANDARD.INTEGER, and onehot(),
+    /// onehot0() and isunknown() Booleans, STD.STANDARD.BOOLEAN (5.1.2,
+    /// 5.1.4), of a BitVector argument typed by itself (5.1.3).
+    Interpretations psl_builtin(const Expression& e)
+    {
+        Interpretations result;
+        if (e.operands.size() != 1U) {
+            result.unmodeled = true;
+            return result;
+        }
+        if (e.marker == Marker::vhdl_psl_prev) {
+            const auto readings = interpret(e.operands.front()); // copy: the map may grow
+            if (readings.unmodeled) {
+                result.unmodeled = true;
+                return result;
+            }
+            for (const auto& reading : readings.list) {
+                if (reading.type_mark || reading.range || reading.pseudo != Pseudo::none
+                    || !reading.type) {
+                    continue;
+                }
+                Meaning meaning;
+                meaning.type = reading.type;
+                meaning.kind = Interpretation::psl_builtin;
+                meaning.operands = { reading.type };
+                meaning.cost = reading.cost;
+                meaning.signal = false;
+                result.list.push_back(std::move(meaning));
+            }
+            return result;
+        }
+        Meaning meaning;
+        meaning.type = standard_type(e.marker == Marker::vhdl_psl_countones
+                ? support::StandardDeclaration::integer
+                : support::StandardDeclaration::boolean);
+        meaning.kind = Interpretation::psl_builtin;
+        meaning.operands = { Type { } };
+        result.list.push_back(std::move(meaning));
+        return result;
     }
 
     void type_procedure(const vhdl::Statement& s)
@@ -6923,6 +7403,7 @@ private:
                 (void)select(actuals[index], chosen.operands[index]);
             }
         }
+        store_call_group_elements(chosen, actuals);
         check_variable_formals(chosen, actuals);
         check_call_actuals(chosen, actuals, false, s.source);
     }
@@ -7995,11 +8476,11 @@ private:
                 "again, IEEE 1076-2019 4.4): its operators are counted by that run");
             return;
         }
-        static constexpr std::array<std::string_view, 18> interpretations {
+        static constexpr std::array<std::string_view, 19> interpretations {
             "none", "object", "function_call", "enumeration_literal", "operation",
             "conversion", "qualified", "index", "slice", "member", "dereference",
             "attribute", "literal", "aggregate", "allocator", "null_value",
-            "physical_literal", "type_mark",
+            "physical_literal", "type_mark", "psl_builtin",
         };
         static_assert(interpretations.size()
             == static_cast<std::size_t>(Interpretation::last) + 1U);

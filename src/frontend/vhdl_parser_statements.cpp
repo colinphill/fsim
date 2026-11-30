@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "vhdl_parser_internal.hpp"
+#include "fsim/support/vhdl_identifier.hpp"
 #include "fsim/support/stack_growth.hpp"
 
 namespace fsim::frontend {
@@ -43,14 +44,26 @@ void VhdlParser::parse_sequential_block_declarations(
   std::vector<TypeAliasDeclaration> type_aliases;
   std::vector<SignalAliasDeclaration> signal_aliases;
   std::vector<VariableDeclaration> variables;
+  const VhdlDeclarationIndexes::Frame variable_declarations{
+      declaration_indexes_, variables};
   std::vector<PackageInstantiation> package_instances;
   std::vector<FunctionDeclaration> functions;
   std::vector<ProcedureDeclaration> procedures;
   std::vector<VhdlAttributeDeclaration> attributes;
   std::vector<VhdlGroupDeclaration> groups;
+  std::vector<DesignUnit> local_packages;
   while (!at_end() && !keyword("begin", 0, true)) {
     if (match_keyword("file", true)) {
       parse_vhdl_file_declaration(variables, previous());
+      continue;
+    }
+    if (keyword("use", 0, true)) {
+      // A use clause in a sequential block declarative part (IEEE
+      // 1076-2019 10.15: a process declarative item, 12.4), kept as a
+      // process's is.
+      if (auto item = parse_context_item()) {
+        deferred_context_items_.push_back(std::move(*item));
+      }
       continue;
     }
     if (parse_vhdl_local_nonobject_declaration(
@@ -62,7 +75,8 @@ void VhdlParser::parse_sequential_block_declarations(
             functions,
             procedures,
             attributes,
-            groups)) {
+            groups,
+            &local_packages)) {
       continue;
     }
     if (!match_keyword("variable", true)) {
@@ -102,7 +116,8 @@ void VhdlParser::parse_sequential_block_declarations(
           type,
           initializer,
           span_from(name, previous())});
-      note_vhdl_access_object(vhdl_name(name.text), type);
+      variables.back().vhdl_spelling = vhdl_written_spelling(name);
+      note_vhdl_access_object(vhdl_name(name.text), vhdl_identity_key(name), type);
     }
   }
   validate_vhdl_local_declaration_names(
@@ -122,6 +137,7 @@ void VhdlParser::parse_sequential_block_declarations(
   statement.declarations = std::move(variables);
   statement.vhdl_attributes = std::move(attributes);
   statement.vhdl_groups = std::move(groups);
+  statement.vhdl_local_packages = std::move(local_packages);
 }
 
 std::optional<Statement> VhdlParser::parse_sequential_statement(
@@ -209,6 +225,9 @@ std::optional<Statement> VhdlParser::parse_sequential_statement(
           "true",
           {},
           start.span};
+      // No identifier TRUE was written: the condition is BOOLEAN's TRUE
+      // whatever the region declares (12.3).
+      statement.condition.marker = support::ExpressionMarker::vhdl_implicit_true;
     }
     expect(
         TokenKind::Semicolon,
@@ -389,6 +408,8 @@ std::optional<Statement> VhdlParser::parse_sequential_statement(
     const auto variable =
         expect_identifier("for-loop parameter");
     statement.loop_variable = vhdl_name(variable.text);
+    statement.vhdl_loop_variable_extended =
+        support::is_extended_vhdl_identifier(variable.text);
     expect_keyword("in", true, "FSIM-VHDL-PARSE-100");
     statement.loop_initial = parse_expression();
     std::optional<Expression> range_type_mark;
@@ -514,6 +535,10 @@ std::optional<Statement> VhdlParser::parse_sequential_statement(
         "true",
         {},
         start.span};
+    // A loop without an iteration scheme (10.10): no identifier TRUE was
+    // written, so the condition is BOOLEAN's TRUE whatever the region
+    // declares (12.3).
+    statement.condition.marker = support::ExpressionMarker::vhdl_implicit_true;
     validate_opening_loop_label(
         statement.loop_label,
         opening_label.value_or(start));
@@ -750,11 +775,15 @@ Expression VhdlParser::build_vhdl_individual_aggregate(
           ? group.front()->value
           : self(self, group, depth + 1U, span);
       if (choice.kind == ExpressionKind::Identifier) {
-        choice.text = vhdl_name(choice.text);
+        // The lexical form (15.4.3): `\F\` and `f` name different elements.
+        choice.text = support::canonical_vhdl_spelling(choice.text);
       }
       push_aggregate_choice(aggregate,
-          choice.kind == ExpressionKind::Identifier ? choice.text
-                                                    : std::string { },
+          choice.kind != ExpressionKind::Identifier ? std::string { }
+          : !choice.vhdl_selected_name_spelling
+              ? choice.text
+              : support::canonical_vhdl_spelling(
+                    *choice.vhdl_selected_name_spelling),
           choice.kind == ExpressionKind::Identifier
               ? support::ExpressionMarker::none
               : support::ExpressionMarker::vhdl_array_choice);
@@ -856,14 +885,22 @@ VhdlParser::parse_vhdl_procedure_call() {
         TokenKind::RightParen,
         "')' after procedure call arguments",
         "FSIM-VHDL-PARSE-179");
+    const VhdlDeclarationIndexes::Frame argument_frame{
+        declaration_indexes_, statement.procedure_arguments};
     for (auto& [base, parts] : individual) {
-      auto target = std::ranges::find_if(statement.procedure_arguments,
-          [&](const SubprogramAssociation& candidate) {
-            return candidate.formal == base
-                && candidate.value.kind == ExpressionKind::Aggregate
-                && candidate.value.operands.empty();
-          });
-      if (target != statement.procedure_arguments.end()) {
+      auto* const target = (
+          declaration_indexes_.find("vhdl-procedure-individual-argument",
+              statement.procedure_arguments,
+              VhdlDeclarationIndexes::Key::name, base,
+              [](const SubprogramAssociation& existing) {
+                return existing.formal.value_or(std::string{});
+              },
+              [](const SubprogramAssociation& candidate) {
+                return candidate.formal.has_value()
+                    && candidate.value.kind == ExpressionKind::Aggregate
+                    && candidate.value.operands.empty();
+              }));
+      if (target != nullptr) {
         target->value = build_vhdl_individual_aggregate(
             parts, target->value.span);
         // Not a written aggregate (9.3.3): the subelement associations of
@@ -1090,7 +1127,12 @@ Expression VhdlParser::parse_vhdl_aggregate_target(
             "FSIM-VHDL-PARSE-029");
         if (choices.size() == 1U
             && choices.front().kind == ExpressionKind::Identifier) {
-          choice_spelling = vhdl_name(choices.front().text);
+          // An extended element name keeps its written form (15.4.3).
+          choice_spelling =
+              !choices.front().vhdl_selected_name_spelling
+                  ? vhdl_name(choices.front().text)
+                  : support::canonical_vhdl_spelling(
+                        *choices.front().vhdl_selected_name_spelling);
         } else {
           choice_marker = support::ExpressionMarker::vhdl_array_choice;
         }
@@ -1845,8 +1887,10 @@ Expression VhdlParser::parse_lvalue() {
       selected_spelling += member.text;
       attach_selected_spelling(expression);
     } else {
+      // The element suffix in its lexical form (IEEE 1076-2019 15.4.3).
       expression = marked_expression(
-          support::ExpressionMarker::vhdl_member, canonical_member,
+          support::ExpressionMarker::vhdl_member,
+          support::canonical_vhdl_spelling(member.text),
           {std::move(expression)}, cover(name.span, member.span));
     }
   }
@@ -1910,8 +1954,10 @@ Expression VhdlParser::parse_lvalue() {
           support::ExpressionMarker::vhdl_dereference, {},
           {std::move(expression)}, cover(name.span, member.span));
     } else {
+      // The element suffix in its lexical form (IEEE 1076-2019 15.4.3).
       expression = marked_expression(
-          support::ExpressionMarker::vhdl_member, vhdl_name(member.text),
+          support::ExpressionMarker::vhdl_member,
+          support::canonical_vhdl_spelling(member.text),
           {std::move(expression)}, cover(name.span, member.span));
     }
   }

@@ -2,7 +2,6 @@
 
 #include "fsim/frontend/class_inheritance.hpp"
 #include "fsim/frontend/class_resolution.hpp"
-#include "fsim/frontend/class_specialization.hpp"
 #include "fsim/frontend/design.hpp"
 #include "fsim/frontend/design_core.hpp"
 #include "fsim/frontend/diagnostic.hpp"
@@ -242,98 +241,6 @@ endmodule : class_owner
           && worker.constraints.back().is_pure
           && !worker.constraints.back().defined,
       "constraint bodies, identities, and prototypes must remain source owned");
-  const auto specialized = specialize_systemverilog_classes(parsed.design);
-  if (!specialized.ok()) {
-    throw std::runtime_error(
-        specialized.diagnostics.front().code + ": "
-        + specialized.diagnostics.front().message);
-  }
-  const auto default_worker = std::ranges::find_if(
-      specialized.specializations,
-      [&](const SystemVerilogClassSpecialization& specialization) {
-        return specialization.declaration_identity
-                   == "work::$unit::Worker"
-            && std::ranges::any_of(
-                specialization.parameter_values,
-                [](const auto& value) {
-                  return value.first == "WIDTH" && value.second == "8";
-                });
-      });
-  require(
-      default_worker != specialized.specializations.end()
-          && default_worker->static_property_count == 1
-          && !default_worker->base_specialization_identity.empty()
-          && default_worker->properties[1].bit_width == 8
-          && default_worker->methods.size() == 6,
-      "default class specialization must own layout, base, and method profiles");
-  require(
-      std::ranges::any_of(
-          specialized.specializations,
-          [](const SystemVerilogClassSpecialization& specialization) {
-            return specialization.declaration_identity
-                       == "work::$unit::Worker"
-                && std::ranges::any_of(
-                    specialization.parameter_values,
-                    [](const auto& value) {
-                      return value.first == "WIDTH" && value.second == "4";
-                    });
-          })
-          && std::ranges::any_of(
-              specialized.specializations,
-              [](const SystemVerilogClassSpecialization& specialization) {
-                return specialization.declaration_identity
-                           == "work::$unit::Box"
-                    && std::ranges::any_of(
-                        specialization.parameter_values,
-                        [](const auto& value) {
-                          return value.first == "COUNT"
-                              && value.second == "3";
-                        });
-              }),
-      "explicit value and type class actuals must create distinct specializations");
-  const auto dispatch_base = std::ranges::find_if(
-      specialized.specializations,
-      [](const SystemVerilogClassSpecialization& specialization) {
-        return specialization.declaration_identity
-            == "work::$unit::DispatchBase";
-      });
-  const auto dispatch_derived = std::ranges::find_if(
-      specialized.specializations,
-      [](const SystemVerilogClassSpecialization& specialization) {
-        return specialization.declaration_identity
-            == "work::$unit::DispatchDerived";
-      });
-  require(
-      dispatch_base != specialized.specializations.end()
-          && dispatch_derived != specialized.specializations.end(),
-      "virtual dispatch classes must materialize default specializations");
-  require(
-      dispatch_derived->instance_bit_width
-              == dispatch_base->instance_bit_width
-          && dispatch_derived->properties.size()
-              == dispatch_base->properties.size(),
-      "derived instance layouts must include inherited object properties");
-  const auto base_value = std::ranges::find(
-      dispatch_base->methods,
-      std::string{"value"},
-      &SystemVerilogClassMethodProfile::name);
-  const auto derived_value = std::ranges::find(
-      dispatch_derived->methods,
-      std::string{"value"},
-      &SystemVerilogClassMethodProfile::name);
-  const auto derived_extra = std::ranges::find(
-      dispatch_derived->methods,
-      std::string{"extra"},
-      &SystemVerilogClassMethodProfile::name);
-  require(
-      base_value != dispatch_base->methods.end()
-          && derived_value != dispatch_derived->methods.end()
-          && derived_extra != dispatch_derived->methods.end()
-          && base_value->virtual_slot
-          && derived_value->virtual_slot == base_value->virtual_slot
-          && derived_extra->virtual_slot
-          && derived_extra->virtual_slot != base_value->virtual_slot,
-      "overrides must retain stable virtual slots while new methods append");
   require(
       worker.methods.front().statements.size() == 2
           // `count` is static: `this.count` denotes the class's single
@@ -409,43 +316,6 @@ endclass
           && local_task.variables.front().type.named_type == "item_t",
       "function and task local aliases must remain source-owned in class "
       "method HIR");
-  const auto local_specializations =
-      specialize_systemverilog_classes(local_typedefs.design);
-  const auto explicit_local_specialization = std::ranges::find_if(
-      local_specializations.specializations,
-      [](const SystemVerilogClassSpecialization& specialization) {
-        return specialization.declaration_identity
-                   == "work::$unit::LocalTypedefs"
-            && !specialization.methods.empty()
-            && !specialization.methods.front().variables.empty()
-            && specialization.methods.front().variables.front().type.width()
-                == 4;
-      });
-  require(
-      local_specializations.ok()
-          && explicit_local_specialization
-              != local_specializations.specializations.end()
-          && explicit_local_specialization->methods.size() == 2
-          && explicit_local_specialization->methods.front()
-                 .type_aliases.size() == 1
-          && explicit_local_specialization->methods.front()
-                 .type_aliases.front().type.width() == 4
-          && explicit_local_specialization->methods.front()
-                 .statements.size() == 1
-          && explicit_local_specialization->methods.front()
-                 .statements.front().type_aliases.size() == 1
-          && explicit_local_specialization->methods.front()
-                 .statements.front().type_aliases.front().type.width() == 4
-          && explicit_local_specialization->methods.front()
-                 .statements.front().declarations.size() == 2
-          && std::ranges::all_of(
-              explicit_local_specialization->methods.front()
-                  .statements.front().declarations,
-              [](const VariableDeclaration& declaration) {
-                return declaration.type.width() == 4;
-              }),
-      "explicit class type actuals must specialize method-local aliases, "
-      "variables, and nested statement declarations");
 
   auto deferred_class_types = parse_text(
       "deferred_class_types.sv",
@@ -1035,24 +905,6 @@ endpackage
                   && !uvm_wrapper->properties.empty()
                   && uvm_wrapper->properties.front().is_static)
           + ")");
-  const auto uvm_specialized =
-      specialize_systemverilog_classes(uvm_surface.design);
-  require(
-      uvm_specialized.ok()
-          && std::ranges::any_of(
-              uvm_specialized.specializations,
-              [](const SystemVerilogClassSpecialization& specialization) {
-                return specialization.declaration_identity
-                           == "work::uvm_type_surface::uvm_wrapper"
-                    && std::ranges::any_of(
-                        specialization.parameter_identity_values,
-                        [](const auto& parameter) {
-                          return parameter.first == "FIELD"
-                              && parameter.second.ends_with(
-                                  "=s6:config");
-                        });
-              }),
-      "UVM wrapper string defaults must create deterministic specialization identities");
 
   auto parameterized_static_call = parse_text(
       "uvm_parameterized_static_call.sv",
@@ -1889,64 +1741,6 @@ endclass
           std::string{"FSIM-SV-CLASS-INHERIT-006"},
           &Diagnostic::code) == 1,
       "a derived class-handle return must be covariant while an unrelated return rejects");
-
-  auto invalid_actuals = parse_text(
-      "invalid_class_actuals.sv",
-      R"(
-class Parameterized #(parameter type T, parameter int COUNT = 1);
-endclass
-class UsesParameters;
-  Parameterized #(.T(4), .COUNT(not_constant)) member;
-endclass
-)",
-      Language::SystemVerilog2017);
-  require(invalid_actuals.ok(), "invalid class actuals must parse");
-  std::vector<Diagnostic> invalid_actual_resolution;
-  require(
-      resolve_systemverilog_classes(
-          invalid_actuals.design, invalid_actual_resolution),
-      "invalid class actuals must resolve before specialization");
-  const auto invalid_actual_specialization =
-      specialize_systemverilog_classes(invalid_actuals.design);
-  require(
-      !invalid_actual_specialization.ok()
-          && std::ranges::any_of(
-              invalid_actual_specialization.diagnostics,
-              [](const Diagnostic& diagnostic) {
-                return diagnostic.code == "FSIM-SV-CLASS-SPEC-003";
-              })
-          && std::ranges::any_of(
-              invalid_actual_specialization.diagnostics,
-              [](const Diagnostic& diagnostic) {
-                return diagnostic.code == "FSIM-SV-CLASS-SPEC-004";
-              }),
-      "class type and nonconstant value actuals must reject transactionally");
-
-  auto excessive_layout = parse_text(
-      "excessive_class_layout.sv",
-      R"(
-class ExcessiveLayout;
-  logic [9223372036854775807:0] first;
-  logic [9223372036854775807:0] second;
-endclass
-)",
-      Language::SystemVerilog2017);
-  require(excessive_layout.ok(), "excessive class layouts must parse");
-  std::vector<Diagnostic> excessive_resolution;
-  require(
-      resolve_systemverilog_classes(
-          excessive_layout.design, excessive_resolution),
-      "excessive class layouts must resolve before materialization");
-  const auto excessive_specialization =
-      specialize_systemverilog_classes(excessive_layout.design);
-  require(
-      !excessive_specialization.ok()
-          && std::ranges::any_of(
-              excessive_specialization.diagnostics,
-              [](const Diagnostic& diagnostic) {
-                return diagnostic.code == "FSIM-SV-CLASS-SPEC-010";
-              }),
-      "host-addressable class layout overflow must reject transactionally");
 
   auto allowed_modes = parse_text(
       "allowed_class_modes.sv",

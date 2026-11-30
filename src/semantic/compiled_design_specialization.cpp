@@ -16,6 +16,7 @@
 #include "fsim/support/vhdl_time.hpp"
 #include "fsim/semantic/compiled_design_normalization.hpp"
 #include "fsim/semantic/compiled_design_resolver.hpp"
+#include "fsim/semantic/lookup_verify.hpp"
 #include "fsim/semantic/vhdl_native_identity.hpp"
 #include "fsim/semantic/vhdl_native_intrinsics.hpp"
 #include "fsim/semantic/vhdl_standard_declaration.hpp"
@@ -2547,6 +2548,74 @@ public:
         }
     }
 
+    /// `S(i)` of a constant or generic constant S of STD.STANDARD's STRING
+    /// (IEEE 1076-2019 16.3, 8.4) whose subtype has an index constraint (a
+    /// generic's unconstrained formal takes its elaborated actual's,
+    /// 6.5.6.2): the character at i's offset in that range, as its position
+    /// (a CHARACTER's position is its code, 16.3). None for an S whose bounds
+    /// only its value gives, an index outside the range or a value whose
+    /// length is not the range's.
+    [[nodiscard]] std::optional<std::int64_t> evaluate_vhdl_string_element(
+        const vhdl::Expression& indexed, const DeclarationId declaration)
+    {
+        const auto view = unit_.find_declaration(declaration);
+        if (!view || view->vhdl == nullptr
+            || (view->vhdl->form != vhdl::DeclarationForm::constant
+                && view->vhdl->form
+                    != vhdl::DeclarationForm::generic_constant)) {
+            return std::nullopt;
+        }
+        const auto* const actual
+            = view->vhdl->form == vhdl::DeclarationForm::generic_constant
+            ? unit_.specialization().actual_identities.find(declaration)
+            : nullptr;
+        const auto declared = actual != nullptr
+                && actual->vhdl_elaborated_subtype
+            ? actual->vhdl_elaborated_subtype
+            : vhdl_declaration_subtype(*view->vhdl);
+        const auto effective = declared
+            ? CompiledDesignResolver { unit_ }.effective_vhdl_subtype(
+                  *declared, view->vhdl->scope)
+            : std::nullopt;
+        if (!effective
+            || !vhdl_is_predefined_standard_string(
+                unit_, *effective, view->vhdl->scope)) {
+            return std::nullopt;
+        }
+        const vhdl::RangeConstraint* index_range = nullptr;
+        for (const auto& constraint : effective->constraints) {
+            if (constraint.kind != vhdl::RangeKind::array_index) {
+                continue;
+            }
+            if (index_range != nullptr) {
+                return std::nullopt;
+            }
+            index_range = &constraint;
+        }
+        const auto bounds = index_range != nullptr
+            ? vhdl_evaluated_array_range(*index_range)
+            : std::nullopt;
+        const auto width = bounds ? vhdl_array_range_width(*bounds)
+                                  : std::nullopt;
+        if (!width) {
+            return std::nullopt;
+        }
+        const auto text = evaluate_string(indexed.operands.front());
+        const auto index = evaluate(indexed.operands.back());
+        if (!text || !index || text->size() != *width) {
+            return std::nullopt;
+        }
+        const auto offset = bounds->descending
+            ? checked_subtract(bounds->left, *index)
+            : checked_subtract(*index, bounds->left);
+        if (!offset || *offset < 0
+            || static_cast<std::uint64_t>(*offset) >= *width) {
+            return std::nullopt;
+        }
+        return static_cast<std::int64_t>(static_cast<unsigned char>(
+            (*text)[static_cast<std::size_t>(*offset)]));
+    }
+
     // `C(i)` of a one-dimensional constant array C with an aggregate value
     // and a static index range (IEEE 1076-2008 9.4.2).
     [[nodiscard]] std::optional<std::int64_t>
@@ -2582,6 +2651,10 @@ public:
         }
         if (!constant_id) {
             return std::nullopt;
+        }
+        if (const auto character
+            = evaluate_vhdl_string_element(indexed, *constant_id)) {
+            return character;
         }
         const auto constant = unit_.find_declaration(*constant_id);
         if (!constant || constant->vhdl == nullptr
@@ -2694,27 +2767,30 @@ public:
             return std::nullopt;
         }
         const auto prefix = std::string_view { name.text }.substr(0U, dot);
-        const auto element = std::string_view { name.text }.substr(dot + 1U);
-        auto constant_id = name.referenced_name
-            ? name.referenced_name->selected
-            : std::nullopt;
+        // The one suffix after the parts that denote the constant selects
+        // the element typing found by its lexical identity (15.4, 8.3:
+        // Name::element_positions), never by its spelling: a name typing
+        // stored no result for selects no element (gate BD2 K3).
+        if (!name.referenced_name || !name.referenced_name->analyzed) {
+            unstored_record_element(
+                "specialization::evaluate_vhdl_record_constant_element", name);
+            return std::nullopt;
+        }
+        if (name.referenced_name->element_positions.size() != 1U) {
+            return std::nullopt;
+        }
+        auto constant_id = name.referenced_name->selected;
         // A name analysis resolved to an entity without a declaration (a
         // library unit such as a package instance named as a generic-map
         // actual, 6.5.7.2) denotes no record constant.
-        if (!constant_id && name.referenced_name
+        if (!constant_id
             && name.referenced_name->entity != vhdl::NameEntity::none) {
             return std::nullopt;
         }
         if (!constant_id) {
-            if (name.referenced_name) {
-                note_unstored_name(
-                    "specialization::evaluate_vhdl_record_constant_element",
-                    *name.referenced_name, name.scope);
-            } else {
-                note_unstored_spelling(
-                    "specialization::evaluate_vhdl_record_constant_element",
-                    name.text, name.scope);
-            }
+            note_unstored_name(
+                "specialization::evaluate_vhdl_record_constant_element",
+                *name.referenced_name, name.scope);
             vhdl::Name prefix_name;
             prefix_name.spelling = std::string { prefix };
             constant_id = CompiledDesignResolver { unit_ }
@@ -2727,12 +2803,7 @@ public:
         const auto constant = unit_.find_declaration(*constant_id);
         if (!constant || constant->vhdl == nullptr
             || constant->vhdl->form != vhdl::DeclarationForm::constant
-            || !constant->vhdl->initializer || !constant->vhdl->subtype
-            || !support::equal_ignoring_ascii_case(
-                std::string_view { constant->vhdl->name },
-                prefix.substr(prefix.find_last_of('.') == std::string_view::npos
-                        ? 0U
-                        : prefix.find_last_of('.') + 1U))) {
+            || !constant->vhdl->initializer || !constant->vhdl->subtype) {
             return std::nullopt;
         }
         const vhdl::TypeDefinition* record = nullptr;
@@ -2752,16 +2823,10 @@ public:
         if (record == nullptr) {
             return std::nullopt;
         }
-        const auto position = std::ranges::find_if(record->record_elements,
-            [&](const vhdl::RecordElement& candidate) {
-                return support::equal_ignoring_ascii_case(
-                    std::string_view { candidate.name }, element);
-            });
-        if (position == record->record_elements.end()) {
+        const std::size_t index = name.referenced_name->element_positions.front();
+        if (index >= record->record_elements.size()) {
             return std::nullopt;
         }
-        const auto index = static_cast<std::size_t>(
-            std::distance(record->record_elements.begin(), position));
         const auto aggregate = unit_.find_expression(
             *constant->vhdl->initializer);
         if (!aggregate || aggregate->vhdl == nullptr
@@ -2786,14 +2851,65 @@ public:
                     || chosen->vhdl->marker
                         == support::ExpressionMarker::vhdl_others_choice) {
                     others = association.value;
-                } else if (chosen->vhdl->kind == vhdl::ExpressionKind::name
-                    && support::equal_ignoring_ascii_case(
-                        std::string_view { chosen->vhdl->text }, element)) {
+                } else if (vhdl_choice_element_position(*chosen->vhdl)
+                    == index) {
                     return evaluate(association.value);
                 }
             }
         }
         return others ? evaluate(*others) : std::nullopt;
+    }
+
+    /// The position of the record element an element-name choice of a
+    /// record aggregate names, as typing found it by the element's lexical
+    /// identity (IEEE 1076-2019 9.3.3.2, 15.4: Name::element_positions);
+    /// none for any other choice, and for a choice typing stored no result
+    /// for (gate BD2 K3: never by its spelling).
+    [[nodiscard]] std::optional<std::size_t> vhdl_choice_element_position(
+        const vhdl::Expression& choice) const
+    {
+        if (choice.kind != vhdl::ExpressionKind::name) {
+            return std::nullopt;
+        }
+        if (choice.referenced_name && choice.referenced_name->analyzed) {
+            return choice.referenced_name->element_positions.size() == 1U
+                ? std::optional<std::size_t> {
+                      choice.referenced_name->element_positions.front() }
+                : std::nullopt;
+        }
+        unstored_record_element(
+            "specialization::vhdl_choice_element_position", choice);
+        return std::nullopt;
+    }
+
+    /// The step an element constraint path stores for record element
+    /// `element`: its identifier's lexical form (15.4.3: RecordElement::
+    /// symbol, a basic identifier folded, an extended one as written), so
+    /// f and \F\ address their own constraints (vhdl::
+    /// record_element_identifier once the lexical steps of wave m43 wA
+    /// land). An element with no stored identity keeps its name.
+    [[nodiscard]] static std::string_view vhdl_element_step(
+        const vhdl::RecordElement& element)
+    {
+        return element.symbol.valid()
+            ? support::SymbolTable::global().text(element.symbol)
+            : std::string_view { element.name };
+    }
+
+    /// Gate BD2 K3 (wave m43b R4): typing stores the element every record
+    /// element name or element choice names (Name::element_positions), so
+    /// no reader finds an element by its spelling; a name with no stored
+    /// result selects no element. Verify mode aborts naming the reader.
+    static void unstored_record_element(
+        const char* site, const vhdl::Expression& name)
+    {
+        if (lookup_verify_enabled()) {
+            std::fprintf(stderr,
+                "FSIM_VERIFY_LOOKUP_INDEXES: record element name '%s' has no "
+                "stored element position\n",
+                name.text.c_str());
+            lookup_mismatch(site);
+        }
     }
 
     [[nodiscard]] std::optional<std::int64_t> evaluate(
@@ -3995,6 +4111,20 @@ private:
         }
         const auto& index = array->vhdl->array_dimensions.front()
                                 .index_subtype;
+        // STD.STANDARD's NATURAL and POSITIVE (16.3), compiler-served with
+        // no declaration, by the STANDARD declaration analysis stored for
+        // the index subtype name (IEEE.STD_LOGIC_1164's vectors are
+        // indexed by NATURAL, 16.7): ascending from 0 or 1.
+        if (!index.selected && index.analyzed) {
+            using Standard = support::StandardDeclaration;
+            if (index.standard == Standard::natural
+                || index.standard == Standard::positive) {
+                const std::int64_t low
+                    = index.standard == Standard::natural ? 0 : 1;
+                constexpr auto high = std::numeric_limits<std::int64_t>::max();
+                return VhdlIndexSubtypeRange { low, high, low, high, false };
+            }
+        }
         if (!index.selected) {
             return std::nullopt;
         }
@@ -4117,6 +4247,23 @@ private:
     [[nodiscard]] std::optional<VhdlArrayRange>
     vhdl_array_bounds(const vhdl::SubtypeIndication& subtype)
     {
+        // BOOLEAN_VECTOR is unconstrained (16.3): only an index constraint
+        // gives its bounds.
+        if (vhdl_standard_boolean_vector(subtype)) {
+            const auto range = std::ranges::find_if(subtype.constraints,
+                [](const vhdl::RangeConstraint& constraint) {
+                    return constraint.kind == vhdl::RangeKind::array_index;
+                });
+            return range != subtype.constraints.end()
+                    && std::ranges::count_if(subtype.constraints,
+                           [](const vhdl::RangeConstraint& constraint) {
+                               return constraint.kind
+                                   == vhdl::RangeKind::array_index;
+                           })
+                        == 1
+                ? vhdl_evaluated_array_range(*range)
+                : std::nullopt;
+        }
         const auto array_type = vhdl_array_base_type(subtype);
         const auto type = array_type
             ? unit_.find_type(*array_type)
@@ -4170,10 +4317,39 @@ private:
         return std::nullopt;
     }
 
+    /// Whether `subtype` denotes STANDARD's BOOLEAN_VECTOR (IEEE 1076-2019
+    /// 16.3), possibly index constrained: compiler-served, so its mark has
+    /// no retained type and the stored provided type says it (12.3), as for
+    /// BOOLEAN (vhdl_standard_boolean_type).
+    [[nodiscard]] static bool vhdl_standard_boolean_vector(
+        const vhdl::SubtypeIndication& subtype) noexcept
+    {
+        return !subtype.type_mark.target.valid()
+            && subtype.provided_type == vhdl::ProvidedType::boolean_vector
+            && !subtype.predefined_attribute
+            && !subtype.has_unspecified_parts();
+    }
+
+    /// BOOLEAN_VECTOR's element subtype: BOOLEAN, compiler-served (16.3).
+    [[nodiscard]] static vhdl::SubtypeIndication vhdl_standard_boolean_subtype()
+    {
+        vhdl::SubtypeIndication boolean;
+        boolean.domain = vhdl::ValueDomain::boolean;
+        boolean.provided_type = vhdl::ProvidedType::boolean;
+        return boolean;
+    }
+
     [[nodiscard]] std::optional<VhdlBooleanArraySubtypeInfo>
     vhdl_boolean_array_subtype_info(
         const vhdl::SubtypeIndication& subtype)
     {
+        // An invalid TypeId stands for the compiler-served BOOLEAN_VECTOR
+        // and for its element type BOOLEAN.
+        if (vhdl_standard_boolean_vector(subtype)) {
+            return VhdlBooleanArraySubtypeInfo {
+                TypeId { }, TypeId { }, vhdl_standard_boolean_subtype()
+            };
+        }
         const auto array_type = vhdl_array_base_type(subtype);
         const auto element_subtype = vhdl_array_element_subtype(subtype);
         if (!array_type || !element_subtype) {
@@ -4303,13 +4479,10 @@ private:
         if (integer_element.domain == vhdl::ValueDomain::unknown) {
             integer_element.domain = vhdl::ValueDomain::integer;
         }
+        // The element's type mark denotes STD.STANDARD's INTEGER, NATURAL
+        // or POSITIVE: the stored provided type (12.3, 16.3), with no
+        // declared type as its target (vhdl_integer_array_element_subtype).
         if (!vhdl_integer_array_element_subtype(integer_element)) {
-            return std::nullopt;
-        }
-        const auto named_integer_types
-            = unit_.design().vhdl_type_declarations_named(
-                integer_element.type_mark.spelling);
-        if (!named_integer_types || !named_integer_types->empty()) {
             return std::nullopt;
         }
 
@@ -4369,10 +4542,13 @@ private:
         const vhdl::SubtypeIndication& subtype)
     {
         const auto bounds = vhdl_array_bounds(subtype);
-        const auto array_type = vhdl_array_base_type(subtype);
-        auto element_subtype = vhdl_array_element_subtype(subtype);
         const auto boolean_array
             = vhdl_boolean_array_subtype_info(subtype);
+        // The compiler-served BOOLEAN_VECTOR has no retained array type.
+        const auto array_type = vhdl_standard_boolean_vector(subtype)
+            ? std::optional { TypeId { } }
+            : vhdl_array_base_type(subtype);
+        auto element_subtype = vhdl_array_element_subtype(subtype);
         const auto integer_element_subtype
             = vhdl_effective_integer_array_element_subtype(subtype);
         if (integer_element_subtype) {
@@ -4476,12 +4652,18 @@ private:
 
     /// The range of `width` (> 0) elements starting at the left bound of an
     /// array type's index subtype, as an unconstrained array value takes
-    /// (IEEE 1076-2008 9.2.5).
+    /// (IEEE 1076-2008 9.2.5). An invalid `array_type` is the compiler-served
+    /// BOOLEAN_VECTOR (vhdl_boolean_array_subtype_info), indexed by NATURAL
+    /// (16.3): 0 to width - 1.
     [[nodiscard]] std::optional<VhdlArrayRange>
     vhdl_index_subtype_leading_range(
         const TypeId array_type, const std::size_t width)
     {
-        const auto index_range = vhdl_array_index_subtype_range(array_type);
+        const auto index_range = array_type.valid()
+            ? vhdl_array_index_subtype_range(array_type)
+            : std::optional { VhdlIndexSubtypeRange { 0,
+                  std::numeric_limits<std::int64_t>::max(), 0,
+                  std::numeric_limits<std::int64_t>::max(), false } };
         if (!index_range
             || width - 1U
                 > static_cast<std::size_t>(
@@ -4503,6 +4685,12 @@ private:
     [[nodiscard]] bool vhdl_boolean_array_is_unconstrained(
         const vhdl::SubtypeIndication& subtype)
     {
+        if (vhdl_standard_boolean_vector(subtype)) {
+            return std::ranges::none_of(subtype.constraints,
+                [](const vhdl::RangeConstraint& constraint) {
+                    return constraint.kind == vhdl::RangeKind::array_index;
+                });
+        }
         const auto array_type = vhdl_array_base_type(subtype);
         const auto type = array_type
             ? unit_.find_type(*array_type)
@@ -4727,9 +4915,10 @@ private:
     [[nodiscard]] std::optional<SpecializedHirVhdlBooleanArrayValue>
     vhdl_project_boolean_array(const VhdlConstantValue& value)
     {
+        // An invalid array type is the compiler-served BOOLEAN_VECTOR
+        // (vhdl_boolean_array_subtype_info).
         if (value.kind != VhdlConstantValue::Kind::array
             || !value.boolean_array_element
-            || !value.array_type.valid()
             || value.array_element_subtype == nullptr) {
             return std::nullopt;
         }
@@ -4786,9 +4975,9 @@ private:
         }
         const auto& source = *expression->vhdl;
         if (source.kind == vhdl::ExpressionKind::boolean_literal) {
-            const auto value = parse_integral_identity(source.text);
-            return value && (*value == 0 || *value == 1)
-                ? std::optional { vhdl_integer_value(*value) }
+            // BOOLEAN's literal as typing decided it (5.2.2.1).
+            return source.boolean_value
+                ? std::optional { vhdl_integer_value(*source.boolean_value ? 1 : 0) }
                 : std::nullopt;
         }
         if (source.kind != vhdl::ExpressionKind::name
@@ -4909,18 +5098,14 @@ private:
                     named = true;
                     continue;
                 }
-                const auto element = std::ranges::find_if(elements,
-                    [&](const vhdl::RecordElement& candidate) {
-                        return support::equal_ignoring_ascii_case(
-                            std::string_view { candidate.name },
-                            std::string_view { choice->vhdl->text });
-                    });
-                if (element == elements.end()) {
+                // The element the choice names, by its lexical identity
+                // (9.3.3.2, 15.4).
+                const auto element
+                    = vhdl_choice_element_position(*choice->vhdl);
+                if (!element || *element >= elements.size()) {
                     return std::nullopt;
                 }
-                values[static_cast<std::size_t>(
-                    std::distance(elements.begin(), element))]
-                    = association.value;
+                values[*element] = association.value;
                 named = true;
             }
             if (!named) {
@@ -4946,29 +5131,21 @@ private:
         return result;
     }
 
-    /// The element `name` of a record value (IEEE 1076-2008 8.3).
-    [[nodiscard]] std::optional<VhdlConstantValue> vhdl_record_element(
-        const VhdlConstantValue& value, const std::string_view name) const
+    /// The element at `position` (declaration order, 5.3.3) of a record
+    /// value (IEEE 1076-2008 8.3).
+    [[nodiscard]] std::optional<VhdlConstantValue> vhdl_record_element_at(
+        const VhdlConstantValue& value, const std::size_t position) const
     {
         if (value.kind != VhdlConstantValue::Kind::record) {
             return std::nullopt;
         }
         const auto type = unit_.find_type(value.record_type);
         if (!type || type->vhdl == nullptr
-            || type->vhdl->record_elements.size() != value.elements.size()) {
+            || type->vhdl->record_elements.size() != value.elements.size()
+            || position >= value.elements.size()) {
             return std::nullopt;
         }
-        const auto& elements = type->vhdl->record_elements;
-        const auto element = std::ranges::find_if(elements,
-            [&](const vhdl::RecordElement& candidate) {
-                return support::equal_ignoring_ascii_case(
-                    std::string_view { candidate.name }, name);
-            });
-        if (element == elements.end()) {
-            return std::nullopt;
-        }
-        return value.elements[static_cast<std::size_t>(
-            std::distance(elements.begin(), element))];
+        return value.elements[position];
     }
 
     /// A selected name `c.e.f` of a record-valued object: its prefix's value
@@ -4980,113 +5157,149 @@ private:
             return std::nullopt;
         }
         const std::string_view text { name.text };
-        const CompiledDesignResolver resolver { unit_ };
-        const auto evaluable = [](const CompiledDeclarationView& view) {
-            return view.vhdl != nullptr
-                && vhdl_evaluable_value_form(view.vhdl->form);
-        };
+        // A name typing stored no result for selects no element (gate BD2
+        // K3: never found by its spelling).
+        if (!name.referenced_name || !name.referenced_name->analyzed) {
+            unstored_record_element(
+                "specialization::evaluate_vhdl_selected_value", name);
+            return std::nullopt;
+        }
         // The object a selected name `o.e.f` starts with, as name analysis
         // selected it (8.3, 12.3): the suffixes after the part spelling the
         // object's designator select record elements. Compared as interned
         // symbols (the typing pass does the same).
-        std::optional<DeclarationId> stored_object;
-        std::size_t stored_dot = std::string_view::npos;
-        const bool stored = name.referenced_name
-            && name.referenced_name->analyzed;
-        if (stored && name.referenced_name->selected) {
-            const auto object
-                = unit_.find_declaration(*name.referenced_name->selected);
-            if (object && object->vhdl != nullptr) {
-                const auto designator = support::vhdl_symbol(
-                    !object->vhdl->spelling.empty()
-                            && support::is_extended_vhdl_identifier(
-                                object->vhdl->spelling)
-                        ? std::string_view { object->vhdl->spelling }
-                        : std::string_view { object->vhdl->name });
-                for (std::size_t begin { }; begin < text.size();) {
-                    const auto end = std::min(text.find('.', begin),
-                        text.size());
-                    if (support::vhdl_symbol(text.substr(begin, end - begin))
-                        == designator) {
-                        if (end < text.size()) {
-                            stored_object = *name.referenced_name->selected;
-                            stored_dot = end;
-                        }
-                        break;
+        if (!name.referenced_name->selected) {
+            return std::nullopt;
+        }
+        const auto declaration = *name.referenced_name->selected;
+        const auto object = unit_.find_declaration(declaration);
+        if (!object || object->vhdl == nullptr
+            || !vhdl_evaluable_value_form(object->vhdl->form)) {
+            return std::nullopt;
+        }
+        std::size_t dot = std::string_view::npos;
+        {
+            const auto designator = support::vhdl_symbol(
+                !object->vhdl->spelling.empty()
+                        && support::is_extended_vhdl_identifier(
+                            object->vhdl->spelling)
+                    ? std::string_view { object->vhdl->spelling }
+                    : std::string_view { object->vhdl->name });
+            for (std::size_t begin { }; begin < text.size();) {
+                const auto end = std::min(text.find('.', begin), text.size());
+                if (support::vhdl_symbol(text.substr(begin, end - begin))
+                    == designator) {
+                    if (end < text.size()) {
+                        dot = end;
                     }
-                    begin = end + 1U;
+                    break;
+                }
+                begin = end + 1U;
+            }
+        }
+        if (dot == std::string_view::npos) {
+            return std::nullopt;
+        }
+        auto value = evaluate_vhdl_declaration(declaration);
+        const bool traced = support::trace_enabled(
+            support::TraceChannel::specialization);
+        std::string trace_text;
+        if (traced) {
+            // The prefix object and, for a formal generic, the actual
+            // this specialization associates with it (6.5.6.2).
+            const auto& actuals = unit_.specialization().actual_identities;
+            const auto actual = std::ranges::find(actuals, declaration,
+                &SpecializedHirActualIdentity::declaration);
+            trace_text = "record element read '" + std::string { text }
+                + "' of unit '"
+                + traced_unit_name(unit_.design(), unit_.unit())
+                + "': prefix '"
+                + traced_declaration_name(unit_.design(), declaration)
+                + "' " + (value ? "has a value" : "has no value");
+            if (actual != actuals.end()) {
+                trace_text += ", formal generic with actual "
+                    + traced_identity(actual->identity);
+                if (actual->actual_declaration) {
+                    trace_text += unit_.find_declaration(
+                                      *actual->actual_declaration)
+                        ? " (declaration found)"
+                        : " (declaration missing)";
                 }
             }
         }
-        for (auto dot = stored ? stored_dot : text.find('.');
-             dot != std::string_view::npos;
-             dot = stored ? std::string_view::npos
-                          : text.find('.', dot + 1U)) {
-            std::optional<DeclarationId> declaration;
-            if (stored) {
-                if (stored_object) {
-                    const auto view = unit_.find_declaration(*stored_object);
-                    if (view && evaluable(*view)) {
-                        declaration = stored_object;
-                    }
-                }
-            } else {
-                // A name carrying no stored result (unanalyzed units; the
-                // generic package instances of BD2 V4).
-                vhdl::Name prefix;
-                prefix.spelling = std::string { text.substr(0U, dot) };
-                declaration = resolver.resolve_vhdl(prefix, name.scope, evaluable)
-                                  .unique();
-            }
-            if (!declaration) {
-                continue;
-            }
-            auto value = evaluate_vhdl_declaration(*declaration);
-            const bool traced = support::trace_enabled(
-                support::TraceChannel::specialization);
-            std::string trace_text;
-            if (traced) {
-                // The prefix object and, for a formal generic, the actual
-                // this specialization associates with it (6.5.6.2).
-                const auto& actuals = unit_.specialization().actual_identities;
-                const auto actual = std::ranges::find(actuals, *declaration,
-                    &SpecializedHirActualIdentity::declaration);
-                trace_text = "record element read '" + std::string { text }
-                    + "' of unit '"
-                    + traced_unit_name(unit_.design(), unit_.unit())
-                    + "': prefix '"
-                    + traced_declaration_name(unit_.design(), *declaration)
-                    + "' " + (value ? "has a value" : "has no value");
-                if (actual != actuals.end()) {
-                    trace_text += ", formal generic with actual "
-                        + traced_identity(actual->identity);
-                    if (actual->actual_declaration) {
-                        trace_text += unit_.find_declaration(
-                                          *actual->actual_declaration)
-                            ? " (declaration found)"
-                            : " (declaration missing)";
-                    }
-                }
-            }
-            auto remaining = text.substr(dot + 1U);
-            while (value && !remaining.empty()) {
-                const auto separator = remaining.find('.');
-                value = vhdl_record_element(
-                    *value, remaining.substr(0U, separator));
-                remaining = separator == std::string_view::npos
-                    ? std::string_view { }
-                    : remaining.substr(separator + 1U);
-            }
-            if (traced) {
-                trace_text += value ? ", element projected"
-                                    : ", element not projected";
-                support::trace(support::TraceChannel::specialization,
-                    trace_location(unit_.design().semantics, name.source),
-                    trace_text);
-            }
-            return value;
+        // Each suffix selects the element typing found by its lexical
+        // identity (15.4, 8.3: Name::element_positions).
+        const auto remaining = text.substr(dot + 1U);
+        const auto& positions = name.referenced_name->element_positions;
+        const auto suffixes = static_cast<std::size_t>(
+            std::ranges::count(remaining, '.')) + 1U;
+        if (positions.size() != suffixes) {
+            value.reset();
         }
-        return std::nullopt;
+        for (std::size_t step { }; value && step < positions.size(); ++step) {
+            value = vhdl_record_element_at(*value, positions[step]);
+        }
+        if (traced) {
+            trace_text += value ? ", element projected"
+                                : ", element not projected";
+            support::trace(support::TraceChannel::specialization,
+                trace_location(unit_.design().semantics, name.source),
+                trace_text);
+        }
+        return value;
+    }
+
+    /// The bounds of the array aggregate `(l to r => e)` or
+    /// `(l downto r => e)` of `width` elements in context `subtype` (IEEE
+    /// 1076-2008 9.3.3.3): a context of fully constrained array subtype (a
+    /// qualified expression's type mark, an object's subtype) gives its
+    /// index range; else the bounds are the smallest and largest choices,
+    /// in the direction of the discrete range when `e` has the aggregate's
+    /// type, otherwise in that of the index subtype of the base type. A
+    /// context range of another length is left to the caller's length check
+    /// (the choice's own bounds, as before).
+    [[nodiscard]] std::pair<std::int64_t, std::int64_t>
+    vhdl_single_range_aggregate_bounds(const vhdl::Expression& aggregate,
+        const vhdl::AggregateAssociation& association,
+        const vhdl::SubtypeIndication& subtype, const std::int64_t left,
+        const std::int64_t right, const bool descending,
+        const std::size_t width)
+    {
+        const auto context = std::ranges::find_if(subtype.constraints,
+            [](const vhdl::RangeConstraint& constraint) {
+                return constraint.kind == vhdl::RangeKind::array_index;
+            });
+        if (context != subtype.constraints.end()) {
+            const auto range = vhdl_evaluated_array_range(*context);
+            const auto length = range && !range->null
+                ? vhdl_range_width(range->left, range->right)
+                : std::nullopt;
+            if (length && *length == width) {
+                return { range->left, range->right };
+            }
+            return { left, right };
+        }
+        if (!subtype.unconstrained) {
+            return { left, right };
+        }
+        const auto element = unit_.find_expression(association.value);
+        const bool aggregate_typed = element && element->vhdl != nullptr
+            && element->vhdl->type && element->vhdl->type == aggregate.type;
+        bool result_descending = descending;
+        if (!aggregate_typed) {
+            // NATURAL, the index subtype of the compiler-served vectors
+            // (16.3), ascends; a declared array type's index subtype gives
+            // its own direction.
+            const auto array_type = vhdl_array_base_type(subtype);
+            const auto index_range = array_type
+                ? vhdl_array_index_subtype_range(*array_type)
+                : std::nullopt;
+            result_descending = index_range && index_range->descending;
+        }
+        const auto low = std::min(left, right);
+        const auto high = std::max(left, right);
+        return result_descending ? std::pair { high, low }
+                                 : std::pair { low, high };
     }
 
     [[nodiscard]] std::optional<VhdlConstantValue>
@@ -5131,9 +5344,13 @@ private:
                     && fill->packed.bits.size() == 1U
                     && vhdl_known_bits(fill->packed.bits)
                     && consume_constant_work_unit(*width)) {
+                    const auto [value_left, value_right]
+                        = vhdl_single_range_aggregate_bounds(*expression->vhdl,
+                            association, subtype, *left, *right, descending,
+                            *width);
                     return vhdl_packed_value(
                         std::string(*width, fill->packed.bits.front()),
-                        *left, *right);
+                        value_left, value_right);
                 }
             }
         }
@@ -5480,6 +5697,255 @@ private:
             bits, 0, static_cast<std::int64_t>(bits.size()) - 1);
     }
 
+    /// The value of generic `declaration` whose composite actual the
+    /// instantiating region evaluated at elaboration (IEEE 1076-2008
+    /// 14.4.2.1, 6.5.6.2): decoded by the formal's subtype from the
+    /// actual's stored bits (SpecializedHirActualIdentity::
+    /// vhdl_elaborated_bits), the leftmost element first:
+    ///  - an array of INTEGER elements: each element its subtype's storage
+    ///    width of two's complement bits, most significant first;
+    ///  - a one-dimensional array of BIT or STD_ULOGIC elements (5.3.2):
+    ///    one digit per element, a value of the element type;
+    ///  - an array of BOOLEAN elements: one bit per element (its position);
+    ///  - a record whose elements are INTEGER, BIT, BOOLEAN or STD_ULOGIC
+    ///    scalars (5.3.3): the elements in declaration order, each its
+    ///    storage width (vhdl_elaborated_record).
+    /// None for an actual of any other subtype, or bits that are no value of
+    /// it (the generic is then read from its signal only).
+    [[nodiscard]] std::optional<VhdlConstantValue>
+    vhdl_elaborated_composite(const DeclarationId declaration)
+    {
+        const auto* const actual
+            = unit_.specialization().actual_identities.find(declaration);
+        const auto view = unit_.find_declaration(declaration);
+        if (actual == nullptr || !actual->vhdl_elaborated_bits || !view
+            || view->vhdl == nullptr
+            || view->vhdl->form != vhdl::DeclarationForm::generic_constant) {
+            return std::nullopt;
+        }
+        const auto declared = actual->vhdl_elaborated_subtype
+            ? actual->vhdl_elaborated_subtype
+            : vhdl_declaration_subtype(*view->vhdl);
+        const auto effective = declared
+            ? CompiledDesignResolver { unit_ }.effective_vhdl_subtype(
+                  *declared, view->vhdl->scope)
+            : std::nullopt;
+        if (!effective) {
+            return std::nullopt;
+        }
+        const std::string_view bits { *actual->vhdl_elaborated_bits };
+        if (vhdl_record_definition(*effective) != nullptr) {
+            return vhdl_elaborated_record(*effective, bits);
+        }
+        if (vhdl_effective_integer_array_element_subtype(*effective)) {
+            return vhdl_elaborated_integer_array(*effective, bits);
+        }
+        // An array of composite elements is none of the forms above.
+        if (const auto element = vhdl_array_element_subtype(*effective);
+            element
+            && (vhdl_array_element_subtype(*element)
+                || vhdl_record_definition(*element) != nullptr)) {
+            return std::nullopt;
+        }
+        if (vhdl_boolean_array_subtype_info(*effective)) {
+            auto value = vhdl_array_value(*effective);
+            if (!value || !value->boolean_array_element
+                || bits.size() != value->elements.size()
+                || bits.find_first_not_of("01") != std::string_view::npos) {
+                return std::nullopt;
+            }
+            for (std::size_t index { }; index < bits.size(); ++index) {
+                value->elements[index] = vhdl_integer_value(bits[index] == '1' ? 1 : 0);
+            }
+            return vhdl_coerce_value(std::move(*value), *effective);
+        }
+        // A one-dimensional array of BIT or STD_ULOGIC elements (BIT_VECTOR,
+        // STD_ULOGIC_VECTOR, their subtypes; the subtype's domain is its
+        // element's): the packed value whose digits are the elements, the
+        // formal's one index range (an array_index constraint) its bounds.
+        const auto index_ranges = std::ranges::count_if(effective->constraints,
+            [](const vhdl::RangeConstraint& constraint) {
+                return constraint.kind == vhdl::RangeKind::array_index;
+            });
+        if (index_ranges != 1 || !vhdl_packed_domain(effective->domain)) {
+            return std::nullopt;
+        }
+        const auto index = std::ranges::find_if(effective->constraints,
+            [](const vhdl::RangeConstraint& constraint) {
+                return constraint.kind == vhdl::RangeKind::array_index;
+            });
+        const auto bounds = vhdl_evaluated_array_range(*index);
+        const auto width = bounds ? vhdl_array_range_width(*bounds) : std::nullopt;
+        if (!width || *width == 0U || *width != bits.size()
+            || !std::ranges::all_of(bits, [&](const char digit) {
+                   return vhdl_bit_matches_domain(digit, effective->domain);
+               })) {
+            return std::nullopt;
+        }
+        return vhdl_packed_value(std::string { bits }, bounds->left, bounds->right);
+    }
+
+    /// An elaborated INTEGER array actual (vhdl_elaborated_composite).
+    [[nodiscard]] std::optional<VhdlConstantValue> vhdl_elaborated_integer_array(
+        const vhdl::SubtypeIndication& effective, const std::string_view bits)
+    {
+        auto value = vhdl_array_value(effective);
+        if (!value || value->boolean_array_element || !value->array_element_subtype) {
+            return std::nullopt;
+        }
+        const auto width = value->array_element_subtype->integer_storage_width;
+        if (width == 0U || width > 64U || bits.size() / width != value->elements.size()
+            || bits.size() % width != 0U
+            || bits.find_first_not_of("01") != std::string_view::npos) {
+            return std::nullopt;
+        }
+        for (std::size_t element { }; element < value->elements.size(); ++element) {
+            std::uint64_t word { };
+            for (std::size_t bit { }; bit < width; ++bit) {
+                word = (word << 1U) | (bits[element * width + bit] == '1' ? 1U : 0U);
+            }
+            if (width < 64U && (word >> (width - 1U)) != 0U) {
+                word |= ~std::uint64_t { } << width; // sign extension
+            }
+            value->elements[element] = vhdl_integer_value(std::bit_cast<std::int64_t>(word));
+        }
+        return value;
+    }
+
+    /// An elaborated record actual (vhdl_elaborated_composite): each element
+    /// in declaration order (5.3.3), as the record actuals of scalar
+    /// elements hold it (an integer its value, an enumeration its position,
+    /// 5.2.2.1): an INTEGER element its storage width of two's complement
+    /// bits, a BIT or BOOLEAN element one bit, a STD_ULOGIC element one
+    /// digit of "UX01ZWLH-" (16.7). None for a record with another element.
+    [[nodiscard]] std::optional<VhdlConstantValue> vhdl_elaborated_record(
+        const vhdl::SubtypeIndication& subtype, const std::string_view bits)
+    {
+        const auto* record = vhdl_record_definition(subtype);
+        const auto owner = record != nullptr
+            ? unit_.find_declaration(record->declaration)
+            : std::nullopt;
+        if (record == nullptr || !owner || owner->vhdl == nullptr) {
+            return std::nullopt;
+        }
+        constexpr std::string_view std_ulogic_digits { "UX01ZWLH-" };
+        VhdlConstantValue result;
+        result.kind = VhdlConstantValue::Kind::record;
+        result.record_type = record->id;
+        std::size_t offset { };
+        for (const auto& element : record->record_elements) {
+            const auto effective = CompiledDesignResolver { unit_ }
+                                       .effective_vhdl_subtype(
+                                           element.subtype, owner->vhdl->scope)
+                                       .value_or(element.subtype);
+            if (vhdl_record_definition(effective) != nullptr) {
+                return std::nullopt;
+            }
+            if (vhdl_array_element_subtype(effective)
+                || vhdl_native_logic_vector(effective)
+                || std::ranges::any_of(effective.constraints,
+                    [](const vhdl::RangeConstraint& constraint) {
+                        return constraint.kind
+                            == vhdl::RangeKind::array_index;
+                    })) {
+                // A one-dimensional array of BIT or STD_ULOGIC elements: one
+                // digit per element, leftmost first, a value of the element
+                // type, its bounds the element subtype's index range.
+                auto element_value
+                    = vhdl_elaborated_packed_element(effective, bits, offset);
+                if (!element_value) {
+                    return std::nullopt;
+                }
+                result.elements.push_back(std::move(*element_value));
+                continue;
+            }
+            const auto domain = effective.domain;
+            const std::size_t width = domain == vhdl::ValueDomain::integer
+                ? effective.integer_storage_width
+                : domain == vhdl::ValueDomain::bit2
+                    || domain == vhdl::ValueDomain::boolean
+                    || domain == vhdl::ValueDomain::logic9
+                ? std::size_t { 1U }
+                : std::size_t { 0U };
+            if (width == 0U || width > 64U || offset + width > bits.size()) {
+                return std::nullopt;
+            }
+            const auto digits = bits.substr(offset, width);
+            offset += width;
+            if (domain == vhdl::ValueDomain::logic9) {
+                const auto position = std_ulogic_digits.find(digits.front());
+                if (position == std::string_view::npos) {
+                    return std::nullopt;
+                }
+                result.elements.push_back(
+                    vhdl_integer_value(static_cast<std::int64_t>(position)));
+                continue;
+            }
+            if (digits.find_first_not_of("01") != std::string_view::npos) {
+                return std::nullopt;
+            }
+            std::uint64_t word { };
+            for (const char digit : digits) {
+                word = (word << 1U) | (digit == '1' ? 1U : 0U);
+            }
+            if (domain == vhdl::ValueDomain::integer && effective.signed_value
+                && width < 64U && (word >> (width - 1U)) != 0U) {
+                word |= ~std::uint64_t { } << width; // sign extension
+            }
+            result.elements.push_back(
+                vhdl_integer_value(std::bit_cast<std::int64_t>(word)));
+        }
+        if (offset != bits.size()) {
+            return std::nullopt;
+        }
+        return result;
+    }
+
+    /// A constrained one-dimensional array element of BIT or STD_ULOGIC
+    /// elements of an elaborated record value (vhdl_elaborated_record): its
+    /// digits at `offset` in `bits`, which advances past them.
+    [[nodiscard]] std::optional<VhdlConstantValue>
+    vhdl_elaborated_packed_element(const vhdl::SubtypeIndication& effective,
+        const std::string_view bits, std::size_t& offset)
+    {
+        // The subtype's domain is its element's (BIT_VECTOR,
+        // STD_ULOGIC_VECTOR and their subtypes); an array of composite
+        // elements is no such array.
+        if (const auto element = vhdl_array_element_subtype(effective);
+            (element
+                && (vhdl_array_element_subtype(*element)
+                    || vhdl_record_definition(*element) != nullptr))
+            || !vhdl_packed_domain(effective.domain)) {
+            return std::nullopt;
+        }
+        const auto index_ranges = std::ranges::count_if(effective.constraints,
+            [](const vhdl::RangeConstraint& constraint) {
+                return constraint.kind == vhdl::RangeKind::array_index;
+            });
+        if (index_ranges != 1) {
+            return std::nullopt;
+        }
+        const auto index = std::ranges::find_if(effective.constraints,
+            [](const vhdl::RangeConstraint& constraint) {
+                return constraint.kind == vhdl::RangeKind::array_index;
+            });
+        const auto bounds = vhdl_evaluated_array_range(*index);
+        const auto width
+            = bounds ? vhdl_array_range_width(*bounds) : std::nullopt;
+        if (!width || *width == 0U || offset + *width > bits.size()) {
+            return std::nullopt;
+        }
+        const auto digits = bits.substr(offset, *width);
+        if (!std::ranges::all_of(digits, [&](const char digit) {
+                return vhdl_bit_matches_domain(digit, effective.domain);
+            })) {
+            return std::nullopt;
+        }
+        offset += *width;
+        return vhdl_packed_value(
+            std::string { digits }, bounds->left, bounds->right);
+    }
+
     [[nodiscard]] std::optional<VhdlConstantValue>
     evaluate_vhdl_declaration(const DeclarationId declaration)
     {
@@ -5502,10 +5968,11 @@ private:
             }
         }
         ensure_actual(declaration);
-        // A composite actual evaluated at elaboration is read from its
-        // signal; it does not fold, and the formal's default does not apply.
+        // A composite actual evaluated at elaboration (14.4.2.1): the
+        // generic's value is that actual's (6.5.6.2), its stored bits; the
+        // formal's default does not apply.
         if (elaborated_actuals_.contains(declaration)) {
-            return std::nullopt;
+            return vhdl_elaborated_composite(declaration);
         }
         // A record actual keeps its elements; its integral identity is
         // only a cache key (IEEE 1076-2008 6.5.6.2).
@@ -5525,38 +5992,10 @@ private:
             }
             return value;
         }
-        if (const auto actual = actuals_.find(declaration);
-            actual != actuals_.end() && actual->second) {
-            return vhdl_integer_value(*actual->second);
-        }
-        if (const auto actual = actual_vhdl_packed_values_.find(declaration);
-            actual != actual_vhdl_packed_values_.end()) {
-            const auto view = unit_.find_declaration(declaration);
-            if (!view || view->vhdl == nullptr
-                || view->vhdl->form
-                    != vhdl::DeclarationForm::generic_constant) {
-                return std::nullopt;
-            }
-            const auto declared_subtype
-                = vhdl_declaration_subtype(*view->vhdl);
-            const auto effective_subtype = declared_subtype
-                ? CompiledDesignResolver { unit_ }.effective_vhdl_subtype(
-                      *declared_subtype, view->vhdl->scope)
-                : std::nullopt;
-            if (!effective_subtype) {
-                return std::nullopt;
-            }
-            auto packed = vhdl_packed_value(
-                actual->second.bits,
-                actual->second.left_bound,
-                actual->second.right_bound);
-            auto coerced = vhdl_coerce_callable_return(
-                std::move(packed), *effective_subtype);
-            return coerced
-                && coerced->kind == VhdlConstantValue::Kind::packed
-                ? coerced
-                : std::nullopt;
-        }
+        // A BOOLEAN array actual keeps its elements (6.5.6.2); an integral
+        // identity the instantiating region gave it (an elaborated constant
+        // of a compiler-served BOOLEAN_VECTOR, held as a scalar layout) is
+        // only a cache key, as for a record actual above.
         if (const auto actual
             = actual_vhdl_boolean_array_values_.find(declaration);
             actual != actual_vhdl_boolean_array_values_.end()) {
@@ -5607,6 +6046,38 @@ private:
             }
             return vhdl_coerce_value(
                 std::move(value), *effective_subtype);
+        }
+        if (const auto actual = actuals_.find(declaration);
+            actual != actuals_.end() && actual->second) {
+            return vhdl_integer_value(*actual->second);
+        }
+        if (const auto actual = actual_vhdl_packed_values_.find(declaration);
+            actual != actual_vhdl_packed_values_.end()) {
+            const auto view = unit_.find_declaration(declaration);
+            if (!view || view->vhdl == nullptr
+                || view->vhdl->form
+                    != vhdl::DeclarationForm::generic_constant) {
+                return std::nullopt;
+            }
+            const auto declared_subtype
+                = vhdl_declaration_subtype(*view->vhdl);
+            const auto effective_subtype = declared_subtype
+                ? CompiledDesignResolver { unit_ }.effective_vhdl_subtype(
+                      *declared_subtype, view->vhdl->scope)
+                : std::nullopt;
+            if (!effective_subtype) {
+                return std::nullopt;
+            }
+            auto packed = vhdl_packed_value(
+                actual->second.bits,
+                actual->second.left_bound,
+                actual->second.right_bound);
+            auto coerced = vhdl_coerce_callable_return(
+                std::move(packed), *effective_subtype);
+            return coerced
+                && coerced->kind == VhdlConstantValue::Kind::packed
+                ? coerced
+                : std::nullopt;
         }
         if (const auto actual = actual_declarations_.find(declaration);
             actual != actual_declarations_.end()) {
@@ -5863,6 +6334,115 @@ private:
             && vhdl_real_typed(unit_.design(), record->vhdl->type);
     }
 
+    /// Whether the characters of a VHDL string literal are bits this fold
+    /// holds as an integer (IEEE 1076-2008 9.3.2, 15.7, 15.8): the literal
+    /// is a value of the one-dimensional array type typing gave it, and its
+    /// elements are the enumeration literals its characters denote. They
+    /// are bits only when that element type is, by its stored identity,
+    /// STD.STANDARD's BIT (16.3) or IEEE.STD_LOGIC_1164's STD_ULOGIC (16.7),
+    /// or a subtype of either, whose '0' and '1' are the bits the fold
+    /// reads. A literal of STRING, of another array of CHARACTER or of an
+    /// array of any other enumeration type has elements whose values are
+    /// positions of their own literals ('1' of CHARACTER is position 49,
+    /// '1' of `type rbit is ('1', '0')` is position 0), never a bit value:
+    /// it has no integral value here. A literal typing left untyped keeps
+    /// the bit interpretation.
+    [[nodiscard]] bool vhdl_string_literal_holds_bits(
+        const vhdl::Expression& literal) const
+    {
+        if (literal.type.kind == vhdl::TypeIdentity::Kind::none) {
+            return true;
+        }
+        using Intrinsic = support::VhdlIntrinsicEnumeration;
+        const auto element = vhdl_logic_array_element(literal);
+        return element && (element->element == Intrinsic::bit
+                              || element->element == Intrinsic::std_ulogic);
+    }
+
+    /// The array type and element intrinsic of an expression typing gave a
+    /// one-dimensional array type whose element type is, by its stored
+    /// identity, BIT (16.3) or STD_ULOGIC (16.7), or a subtype of either;
+    /// STD.STANDARD's BIT_VECTOR has no TypeId (an invalid array_type).
+    struct VhdlLogicArrayElement {
+        TypeId array_type;
+        support::VhdlIntrinsicEnumeration element;
+    };
+    [[nodiscard]] std::optional<VhdlLogicArrayElement>
+    vhdl_logic_array_element(const vhdl::Expression& expression) const
+    {
+        using Intrinsic = support::VhdlIntrinsicEnumeration;
+        const auto& type = expression.type;
+        if (type.kind == vhdl::TypeIdentity::Kind::standard) {
+            return type.standard == support::StandardDeclaration::bit_vector
+                ? std::optional { VhdlLogicArrayElement {
+                      TypeId { }, Intrinsic::bit } }
+                : std::nullopt;
+        }
+        if (type.kind != vhdl::TypeIdentity::Kind::declared
+            || !type.declared.valid()) {
+            return std::nullopt;
+        }
+        // The expression's type may be a subtype of the array type (5.3.2).
+        const auto* definition = vhdl_base_type_definition(unit_, type.declared);
+        if (definition == nullptr || definition->form != vhdl::TypeForm::array
+            || !definition->element_subtype
+            || definition->array_dimensions.size() != 1U) {
+            return std::nullopt;
+        }
+        const auto declaration = unit_.find_declaration(definition->declaration);
+        const auto scope = declaration && declaration->vhdl != nullptr
+            ? declaration->vhdl->scope
+            : expression.scope;
+        const auto element
+            = vhdl_subtype_intrinsic(*definition->element_subtype, scope);
+        if (element != Intrinsic::bit && element != Intrinsic::std_ulogic) {
+            return std::nullopt;
+        }
+        return VhdlLogicArrayElement { definition->id, *element };
+    }
+
+    /// Whether every character is a STD_ULOGIC enumeration literal's
+    /// (16.7: 'U', 'X', '0', '1', 'Z', 'W', 'L', 'H', '-'), the form a
+    /// packed value of STD_ULOGIC elements holds them in.
+    [[nodiscard]] static bool vhdl_std_ulogic_characters(
+        const std::string_view bits)
+    {
+        constexpr std::string_view characters { "UX01ZWLH-" };
+        return !bits.empty()
+            && std::ranges::all_of(bits, [&](const char bit) {
+                   return characters.find(bit) != std::string_view::npos;
+               });
+    }
+
+    /// Whether a choice of a matching case statement matches its selector
+    /// (IEEE 1076-2019 10.9, 9.2.3): the predefined "?=" of the two
+    /// arrays of BIT or STD_ULOGIC elements is '1', so every element pair
+    /// is a '-' choice element or two equal values of '0'/'L' or '1'/'H'.
+    /// None when the lengths differ or the selector contains '-' (an error
+    /// 10.9 reports at run time).
+    [[nodiscard]] static std::optional<bool> vhdl_matching_choice(
+        const std::string_view selector, const std::string_view choice)
+    {
+        if (selector.size() != choice.size()
+            || selector.find('-') != std::string_view::npos) {
+            return std::nullopt;
+        }
+        const auto strength = [](const char bit) -> char {
+            return bit == 'H' ? '1' : bit == 'L' ? '0' : bit;
+        };
+        for (std::size_t index { }; index < selector.size(); ++index) {
+            if (choice[index] == '-') {
+                continue;
+            }
+            const auto left = strength(selector[index]);
+            const auto right = strength(choice[index]);
+            if ((left != '0' && left != '1') || left != right) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     [[nodiscard]] bool vhdl_array_typed(const ExpressionId operand) const
     {
         const auto record = unit_.find_expression(operand);
@@ -5953,8 +6533,11 @@ private:
             return std::nullopt;
         }
         if (operation == P::eq || operation == P::ne) {
-            if (!vhdl_known_bits(left->packed.bits)
-                || !vhdl_known_bits(right->packed.bits)) {
+            // The predefined equality of two arrays (9.2.3) compares
+            // elements: of STD_ULOGIC, its nine literals, each held as its
+            // own character, so equal characters are equal values.
+            if (!vhdl_std_ulogic_characters(left->packed.bits)
+                || !vhdl_std_ulogic_characters(right->packed.bits)) {
                 return std::nullopt;
             }
             const bool equal
@@ -6070,6 +6653,65 @@ private:
         }
         return vhdl_packed_value(std::move(bits),
             left->packed.left_bound, left->packed.right_bound);
+    }
+
+    /// A positional aggregate of an array of BIT or STD_ULOGIC elements
+    /// that typing typed (9.3.3.3) as its packed value: each element a
+    /// value of the element type, held as its character. With no index
+    /// constraint from a context, its leftmost bound is the index
+    /// subtype's left and its direction the index subtype's (9.3.3.3); a
+    /// named or OTHERS association is left to the evaluation that knows
+    /// the aggregate's subtype (evaluate_vhdl_aggregate).
+    [[nodiscard]] std::optional<VhdlConstantValue>
+    evaluate_vhdl_logic_aggregate(const vhdl::Expression& aggregate)
+    {
+        const auto element = vhdl_logic_array_element(aggregate);
+        if (!element || aggregate.associations.empty()
+            || aggregate.associations.size()
+                > maximum_systemverilog_constant_work_units
+            || !consume_constant_work_unit(aggregate.associations.size())) {
+            return std::nullopt;
+        }
+        std::string bits;
+        bits.reserve(aggregate.associations.size());
+        for (const auto& association : aggregate.associations) {
+            if (!association.positional()) {
+                return std::nullopt;
+            }
+            // A character literal element is a literal of the element type
+            // the aggregate's type gives it (9.3.3.3, 9.3.2), whether or
+            // not typing typed the element itself: its character.
+            const auto source = unit_.find_expression(association.value);
+            if (source && source->vhdl != nullptr
+                && source->vhdl->kind == vhdl::ExpressionKind::logic_literal) {
+                // Character literals are case sensitive (15.6): the
+                // token exactly as written, three characters.
+                const std::string_view token { source->vhdl->text };
+                if (token.size() != 3U || token.front() != '\''
+                    || token.back() != '\'') {
+                    return std::nullopt;
+                }
+                bits.push_back(token[1U]);
+                continue;
+            }
+            const auto value = evaluate_vhdl_value(association.value);
+            if (!value || value->kind != VhdlConstantValue::Kind::packed
+                || value->packed.bits.size() != 1U) {
+                return std::nullopt;
+            }
+            bits.push_back(value->packed.bits.front());
+        }
+        if (!(element->element == support::VhdlIntrinsicEnumeration::std_ulogic
+                    ? vhdl_std_ulogic_characters(bits)
+                    : vhdl_known_bits(bits))) {
+            return std::nullopt;
+        }
+        const auto range
+            = vhdl_index_subtype_leading_range(element->array_type, bits.size());
+        if (!range) {
+            return std::nullopt;
+        }
+        return vhdl_packed_value(std::move(bits), range->left, range->right);
     }
 
     [[nodiscard]] std::optional<VhdlConstantValue>
@@ -6438,16 +7080,26 @@ private:
                 }
                 bits = bits.substr(first + 1U, last - first - 1U);
             }
+            // The elements of a literal of an array of STD_ULOGIC are any
+            // of its nine literals (9.3.2, 15.7, 16.7), by the literal's
+            // stored type; of any other type only '0' and '1' fold here.
+            const auto element = vhdl_logic_array_element(source);
+            const bool std_ulogic_elements = element
+                && element->element
+                    == support::VhdlIntrinsicEnumeration::std_ulogic;
             if (bits.empty()
                 || bits.size()
                     > maximum_systemverilog_constant_work_units
-                || !std::ranges::all_of(bits, [](const char bit) {
-                       return bit == '0' || bit == '1';
-                   })) {
+                || !(std_ulogic_elements
+                        ? vhdl_std_ulogic_characters(bits)
+                        : vhdl_known_bits(bits))) {
                 return std::nullopt;
             }
             const auto left = static_cast<std::int64_t>(bits.size() - 1U);
             return vhdl_packed_value(std::move(bits), left, 0);
+        }
+        if (source.kind == Kind::aggregate) {
+            return evaluate_vhdl_logic_aggregate(source);
         }
         if (source.kind == Kind::name
             && source.text.find('.') != std::string::npos) {
@@ -8029,23 +8681,20 @@ private:
     [[nodiscard]] bool assign_vhdl_record_element(
         const vhdl::Expression& target, const VhdlConstantValue& value)
     {
+        // A target typing stored no result for selects no element (gate BD2
+        // K3: never found by its spelling).
+        if (!target.referenced_name
+            || (!target.referenced_name->analyzed
+                && !target.referenced_name->selected)) {
+            unstored_record_element(
+                "specialization::assign_vhdl_record_element", target);
+            return false;
+        }
         const std::string_view text { target.text };
         const auto dot = text.find('.');
-        std::optional<DeclarationId> root;
-        if (target.referenced_name && target.referenced_name->selected) {
-            // The object the target starts with, as analysis selected it.
-            root = target.referenced_name->selected;
-        } else {
-            note_unstored_spelling(
-                "specialization::assign_vhdl_record_element", text,
-                target.scope);
-            vhdl::Name root_name;
-            root_name.spelling = std::string { text.substr(0U, dot) };
-            root = CompiledDesignResolver { unit_ }
-                       .resolve_vhdl(root_name, target.scope)
-                       .unique();
-        }
-        if (!root || call_frames_.empty()) {
+        // The object the target starts with, as analysis selected it.
+        const auto root = target.referenced_name->selected;
+        if (!root || call_frames_.empty() || dot == std::string_view::npos) {
             return false;
         }
         const auto found = call_frames_.back().vhdl_values.find(*root);
@@ -8054,33 +8703,26 @@ private:
         }
         auto updated = found->second;
         auto* current = &updated;
-        auto remaining = text.substr(dot + 1U);
-        while (!remaining.empty()) {
-            if (current->kind != VhdlConstantValue::Kind::record) {
-                return false;
-            }
-            const auto separator = remaining.find('.');
-            const auto name = remaining.substr(0U, separator);
-            const auto type = unit_.find_type(current->record_type);
+        const auto remaining = text.substr(dot + 1U);
+        // Each suffix selects the element typing found by its lexical
+        // identity (15.4, 8.3: Name::element_positions).
+        const auto& positions = target.referenced_name->element_positions;
+        if (positions.empty()
+            || positions.size()
+                != static_cast<std::size_t>(std::ranges::count(remaining, '.'))
+                    + 1U) {
+            return false;
+        }
+        for (const auto position : positions) {
+            const auto type = current->kind == VhdlConstantValue::Kind::record
+                ? unit_.find_type(current->record_type)
+                : std::nullopt;
             if (!type || type->vhdl == nullptr
-                || type->vhdl->record_elements.size()
-                    != current->elements.size()) {
+                || type->vhdl->record_elements.size() != current->elements.size()
+                || position >= current->elements.size()) {
                 return false;
             }
-            const auto& elements = type->vhdl->record_elements;
-            const auto element = std::ranges::find_if(elements,
-                [&](const vhdl::RecordElement& candidate) {
-                    return support::equal_ignoring_ascii_case(
-                        std::string_view { candidate.name }, name);
-                });
-            if (element == elements.end()) {
-                return false;
-            }
-            current = &current->elements[static_cast<std::size_t>(
-                std::distance(elements.begin(), element))];
-            remaining = separator == std::string_view::npos
-                ? std::string_view { }
-                : remaining.substr(separator + 1U);
+            current = &current->elements[position];
         }
         *current = value;
         return assign_vhdl_name(*root, std::move(updated));
@@ -8381,6 +9023,12 @@ private:
                     && array_selector->kind == VhdlConstantValue::Kind::packed
                 ? &array_selector->packed
                 : nullptr;
+            // A matching case statement (10.9) selects by the predefined
+            // "?=" of its one-dimensional array of BIT or STD_ULOGIC; a
+            // scalar selector is left to run time.
+            if (statement.matching_case && packed_selector == nullptr) {
+                return fail();
+            }
             const auto selector = packed_selector != nullptr
                 ? std::optional<std::int64_t> { 0 }
                 : vhdl_integer_expression(*statement.condition);
@@ -8394,7 +9042,11 @@ private:
                     if (!value || value->kind != VhdlConstantValue::Kind::packed) {
                         return std::nullopt;
                     }
-                    return value->packed.bits == packed_selector->bits;
+                    return statement.matching_case
+                        ? vhdl_matching_choice(
+                              packed_selector->bits, value->packed.bits)
+                        : std::optional {
+                              value->packed.bits == packed_selector->bits };
                 }
                 const auto value = vhdl_integer_expression(choice);
                 return value ? std::optional { *value == *selector }
@@ -9046,16 +9698,43 @@ public:
                 return frame->string_result;
             }
         }
+        // A STRING generic whose actual was evaluated when the parent
+        // region was elaborated (IEEE 1076-2019 14.4.2.1) has that value,
+        // eight bits per character, most significant first.
+        if (const auto* const actual
+            = unit_.specialization().actual_identities.find(declaration);
+            actual != nullptr && actual->vhdl_elaborated_bits
+            && actual->vhdl_elaborated_subtype
+            && actual->vhdl_elaborated_subtype->domain == vhdl::ValueDomain::string
+            && actual->vhdl_elaborated_bits->size() % 8U == 0U
+            && actual->vhdl_elaborated_bits->find_first_not_of("01")
+                == std::string::npos) {
+            const auto& bits = *actual->vhdl_elaborated_bits;
+            std::string text;
+            text.reserve(bits.size() / 8U);
+            for (std::size_t offset { }; offset < bits.size(); offset += 8U) {
+                unsigned value { };
+                for (std::size_t bit { }; bit < 8U; ++bit) {
+                    value = (value << 1U) | (bits[offset + bit] == '1' ? 1U : 0U);
+                }
+                text.push_back(static_cast<char>(value));
+            }
+            return text;
+        }
         ensure_actual(declaration);
         if (const auto actual = string_actuals_.find(declaration);
             actual != string_actuals_.end()) {
             if (actual->second) {
                 return actual->second;
             }
-            const auto mapped = actual_declarations_.find(declaration);
-            return mapped == actual_declarations_.end()
-                ? std::nullopt
-                : evaluate_string_declaration(mapped->second);
+            // An actual naming a declaration has that declaration's value;
+            // any other actual whose identity holds no string (the
+            // formal's own default appended as a composite identity,
+            // 6.5.6.2) is read through its value expression below.
+            if (const auto mapped = actual_declarations_.find(declaration);
+                mapped != actual_declarations_.end()) {
+                return evaluate_string_declaration(mapped->second);
+            }
         }
         if (call_frames_.empty()
             && string_declarations_.contains(declaration)) {
@@ -9755,7 +10434,7 @@ private:
                 && type.packed_dimensions.empty()
                 && !type.class_scope_unit.resolved()
             ? CompiledDesignResolver { unit_ }
-                  .systemverilog_type_parameter_scoped_typedef(
+                  .systemverilog_class_scoped_typedef(
                       type, unit_.scope())
             : std::nullopt;
         // The typedef is sized in the unit its class's actuals derive
@@ -11717,10 +12396,7 @@ private:
             return StatementFlow::failed;
         }
         case sv::StatementKind::break_loop:
-            // A break that ends a foreach statement over several dimensions
-            // (12.8) is not evaluated here.
-            return statement.foreach_break ? StatementFlow::failed
-                                           : StatementFlow::broke;
+            return StatementFlow::broke;
         case sv::StatementKind::continue_loop:
             return StatementFlow::continued;
         case sv::StatementKind::return_statement:
@@ -12090,7 +12766,9 @@ private:
                         statement.else_statements });
         }
         case vhdl::StatementKind::selection: {
-            if (!statement.condition) {
+            // A matching case statement (10.9) compares by "?=", which
+            // integral values do not show ('H' matches '1', '-' anything).
+            if (!statement.condition || statement.matching_case) {
                 return StatementFlow::failed;
             }
             const auto selector = evaluate(*statement.condition);
@@ -12688,20 +13366,22 @@ private:
                     *owner, "", *composite->element_subtype),
                 scope);
         }
-        const std::string_view name { source->vhdl->marker_argument };
+        // The element the suffix names, by its lexical identity (15.4:
+        // RecordElement::symbol, as typing's member selection compares it).
+        const auto name = source->vhdl->marker_argument.empty()
+            ? support::SymbolId { }
+            : support::vhdl_symbol(source->vhdl->marker_argument);
         const auto member = composite->form == vhdl::TypeForm::record
-            ? std::ranges::find_if(composite->record_elements,
-                  [&](const vhdl::RecordElement& candidate) {
-                      return support::equal_ignoring_ascii_case(
-                          candidate.name, name);
-                  })
+                && name.valid()
+            ? std::ranges::find(composite->record_elements, name,
+                  &vhdl::RecordElement::symbol)
             : composite->record_elements.end();
         if (member == composite->record_elements.end()) {
             return std::nullopt;
         }
         return resolver.effective_vhdl_subtype(
             vhdl::constrained_element_subtype(
-                *owner, member->name, member->subtype),
+                *owner, vhdl_element_step(*member), member->subtype),
             scope);
     }
 
@@ -12824,26 +13504,32 @@ private:
             && !declaration->vhdl->callable
             && prefix->vhdl->kind == vhdl::ExpressionKind::name
             && prefix->vhdl->text.find('.') != std::string::npos) {
-            std::vector<std::string_view> segments;
-            for (std::string_view rest { prefix->vhdl->text };;) {
-                const auto separator = rest.find('.');
-                segments.push_back(rest.substr(0U, separator));
-                if (separator == std::string_view::npos) {
-                    break;
-                }
-                rest.remove_prefix(separator + 1U);
+            // Each suffix after the object selects the element typing found
+            // by its lexical identity (15.4: Name::element_positions); a
+            // name typing stored no result for selects no element (gate BD2
+            // K3: never found by its spelling).
+            if (!prefix->vhdl->referenced_name
+                || !prefix->vhdl->referenced_name->analyzed) {
+                unstored_record_element(
+                    "specialization::evaluate_vhdl_attribute_prefix_object",
+                    *prefix->vhdl);
+                return std::nullopt;
             }
-            const auto root = std::ranges::find_if(segments,
-                [&](const std::string_view segment) {
-                    return support::equal_ignoring_ascii_case(
-                        segment, declaration->vhdl->name);
-                });
-            for (auto step = root == segments.end() ? root : std::next(root);
-                 step != segments.end() && effective_subtype; ++step) {
+            const auto& positions = prefix->vhdl->referenced_name->element_positions;
+            // Leading parts that denote an object followed by suffixes
+            // typing could not position select nothing evaluable; a name
+            // the stored result denotes whole (an expanded name,
+            // selected_parts 0) selects no element.
+            if (positions.empty()
+                && prefix->vhdl->referenced_name->selected_parts != 0U) {
+                return std::nullopt;
+            }
+            for (const auto position : positions) {
                 const vhdl::TypeDefinition* record { };
                 std::set<TypeId> visited;
-                for (auto id = std::optional {
-                         effective_subtype->type_mark.target };
+                for (auto id = effective_subtype
+                         ? std::optional { effective_subtype->type_mark.target }
+                         : std::nullopt;
                      id && id->valid() && visited.insert(*id).second;) {
                     const auto type = unit_.find_type(*id);
                     if (!type || type->vhdl == nullptr) {
@@ -12855,21 +13541,17 @@ private:
                     }
                     id = type->vhdl->base.type_mark.target;
                 }
-                const auto element = record != nullptr
-                    ? std::ranges::find_if(record->record_elements,
-                          [&](const vhdl::RecordElement& candidate) {
-                              return support::equal_ignoring_ascii_case(
-                                  candidate.name, *step);
-                          })
-                    : std::vector<vhdl::RecordElement>::const_iterator { };
                 if (record == nullptr
-                    || element == record->record_elements.end()) {
+                    || position >= record->record_elements.size()) {
                     return std::nullopt;
                 }
+                const auto& element = record->record_elements[position];
                 effective_subtype = CompiledDesignResolver { unit_ }
                     .effective_vhdl_subtype(
-                        vhdl::constrained_element_subtype(*effective_subtype,
-                            element->name, element->subtype),
+                        vhdl::constrained_element_subtype(
+                            *effective_subtype,
+                            vhdl_element_step(element),
+                            element.subtype),
                         expression.scope);
             }
         }
@@ -14017,7 +14699,9 @@ private:
         }
         if constexpr (!systemverilog) {
             if (expression.kind == Kind::string_literal) {
-                return parse_vhdl_bit_string(expression.text);
+                return vhdl_string_literal_holds_bits(expression)
+                    ? parse_vhdl_bit_string(expression.text)
+                    : std::nullopt;
             }
         }
         if (expression.kind == Kind::name
@@ -17585,10 +18269,12 @@ std::string expression_identity(const CompiledDesign& design,
         } else {
             append_expression(*view->systemverilog);
         }
+    } else if (view->vhdl->kind == vhdl::ExpressionKind::boolean_literal
+        && view->vhdl->boolean_value) {
+        // BOOLEAN's literal as typing decided it (5.2.2.1).
+        result = *view->vhdl->boolean_value ? "1" : "0";
     } else if ((view->vhdl->kind
                        == vhdl::ExpressionKind::integer_literal
-                   || view->vhdl->kind
-                       == vhdl::ExpressionKind::boolean_literal
                    || view->vhdl->kind
                        == vhdl::ExpressionKind::logic_literal)
         && parse_integral_identity(view->vhdl->text)) {
@@ -17823,7 +18509,13 @@ std::string vhdl_type_definition_identity(const CompiledDesign& design,
                 parent, active_types));
     }
     for (const auto& element : type.record_elements) {
-        append_identity_component(result, element.name);
+        // The element's lexical identity (15.4: an extended identifier
+        // exact, a basic one case-folded), as typing finds it.
+        append_identity_component(result,
+            element.symbol.valid()
+                ? std::string { support::SymbolTable::global().text(
+                      element.symbol) }
+                : element.name);
         append_identity_component(result,
             vhdl_subtype_identity(design, element.subtype,
                 parent, active_types));
@@ -20832,27 +21524,6 @@ std::optional<std::string>
 SpecializedHirUnit::evaluate_string_declaration(
     const DeclarationId declaration) const
 {
-    // A STRING generic whose actual was evaluated when the parent region
-    // was elaborated (IEEE 1076-2019 14.4.2.1) has that value, MSB first.
-    const auto& actuals = specialization().actual_identities;
-    if (const auto actual = std::ranges::find(actuals, declaration,
-            &SpecializedHirActualIdentity::declaration);
-        actual != actuals.end() && actual->vhdl_elaborated_bits
-        && actual->vhdl_elaborated_subtype
-        && actual->vhdl_elaborated_subtype->domain == vhdl::ValueDomain::string
-        && actual->vhdl_elaborated_bits->size() % 8U == 0U) {
-        const auto& bits = *actual->vhdl_elaborated_bits;
-        std::string text;
-        text.reserve(bits.size() / 8U);
-        for (std::size_t offset { }; offset < bits.size(); offset += 8U) {
-            unsigned value { };
-            for (std::size_t bit { }; bit < 8U; ++bit) {
-                value = (value << 1U) | (bits[offset + bit] == '1' ? 1U : 0U);
-            }
-            text.push_back(static_cast<char>(value));
-        }
-        return text;
-    }
     HirIntegralEvaluator evaluator {
         *this, nullptr, "FSIM-ELAB-SVCONST-002", "constant evaluation",
         nullptr, initializer_memo_context_
@@ -21776,6 +22447,17 @@ SpecializedHirUnit::find_expression(const ExpressionId id) const noexcept
                 systemverilog_expressions_.get(), id)) {
             return CompiledExpressionView { replacement, nullptr };
         }
+        // A dependent member selection or method call denotes what its
+        // receiver's type in this unit selects (IEEE 1800-2023 8.25).
+        const auto original = design_->find_expression(id);
+        if (original && original->systemverilog != nullptr
+            && support::sv_dependent_member(original->systemverilog->marker)) {
+            if (const auto* bound
+                = bound_dependent_select(*original->systemverilog)) {
+                return CompiledExpressionView { bound, nullptr };
+            }
+        }
+        return original;
     } else {
         if (const auto* replacement = find_replacement(
                 vhdl_expressions_.get(), id)) {
@@ -21783,6 +22465,67 @@ SpecializedHirUnit::find_expression(const ExpressionId id) const noexcept
         }
     }
     return design_->find_expression(id);
+}
+
+const sv::Expression* SpecializedHirUnit::bound_dependent_select(
+    const sv::Expression& record) const
+{
+    auto& memo = resolution_memo();
+    {
+        detail::SharedCacheLock lock { memo.mutex };
+        if (const auto found = memo.dependent_selects.find(record.id.value());
+            found != memo.dependent_selects.end()) {
+            return found->second.get();
+        }
+    }
+    // Computed without the lock: binding types the receiver, which may
+    // bind another selection of this unit.
+    std::string reason;
+    auto bound = bind_systemverilog_dependent_select(*this, record, &reason);
+    if (!bound && support::trace_enabled(support::TraceChannel::sv_class_scope)) {
+        support::trace(support::TraceChannel::sv_class_scope,
+            "dependent select " + std::to_string(record.id.value()) + " ."
+                + record.marker_argument + " unbound in unit "
+                + std::to_string(reinterpret_cast<std::uintptr_t>(this))
+                + ": " + reason);
+    }
+    std::unique_ptr<const sv::Expression> held = bound
+        ? std::make_unique<const sv::Expression>(std::move(*bound))
+        : nullptr;
+    detail::SharedCacheLock lock { memo.mutex };
+    const auto [entry, inserted] = memo.dependent_selects.try_emplace(
+        record.id.value(), std::move(held));
+    return entry->second.get();
+}
+
+const sv::Statement* SpecializedHirUnit::bound_dependent_task(
+    const sv::Statement& record) const
+{
+    auto& memo = resolution_memo();
+    {
+        detail::SharedCacheLock lock { memo.mutex };
+        if (const auto found = memo.dependent_tasks.find(record.id.value());
+            found != memo.dependent_tasks.end()) {
+            return found->second.get();
+        }
+    }
+    // Computed without the lock, as bound_dependent_select is.
+    std::string reason;
+    auto bound = bind_systemverilog_dependent_task(*this, record, &reason);
+    if (!bound && support::trace_enabled(support::TraceChannel::sv_class_scope)) {
+        support::trace(support::TraceChannel::sv_class_scope,
+            "dependent task " + std::to_string(record.id.value()) + " ."
+                + record.task_marker_argument + " unbound in unit "
+                + std::to_string(reinterpret_cast<std::uintptr_t>(this))
+                + ": " + reason);
+    }
+    std::unique_ptr<const sv::Statement> held = bound
+        ? std::make_unique<const sv::Statement>(std::move(*bound))
+        : nullptr;
+    detail::SharedCacheLock lock { memo.mutex };
+    const auto [entry, inserted] = memo.dependent_tasks.try_emplace(
+        record.id.value(), std::move(held));
+    return entry->second.get();
 }
 
 std::optional<CompiledStatementView>
@@ -21793,6 +22536,18 @@ SpecializedHirUnit::find_statement(const StatementId id) const noexcept
                 systemverilog_statements_.get(), id)) {
             return CompiledStatementView { replacement, nullptr };
         }
+        // A dependent method call statement denotes what its receiver's
+        // type in this unit selects (IEEE 1800-2023 8.25).
+        const auto original = design_->find_statement(id);
+        if (original && original->systemverilog != nullptr
+            && original->systemverilog->task_marker
+                == support::ExpressionMarker::sv_dependent_method) {
+            if (const auto* bound
+                = bound_dependent_task(*original->systemverilog)) {
+                return CompiledStatementView { bound, nullptr };
+            }
+        }
+        return original;
     } else {
         if (const auto* replacement = find_replacement(
                 vhdl_statements_.get(), id)) {

@@ -1,0 +1,6 @@
+#c s element case=s.f int=7
+#c s element case=s.\F\ bin=10011
+#c s elements=2
+#c c element case=c.f int=12
+#c c element case=c.\F\ bin=01100
+#c c elements=2

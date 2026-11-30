@@ -41,24 +41,21 @@ frontend::ValueDomain packed_member_domain(const frontend::ValueDomain domain)
 
 } // namespace
 
-// Selects element `name` of the record `path` denotes (IEEE 1076-2008 8.3).
+// Selects the element at `position` of the record `path` denotes (IEEE
+// 1076-2008 8.3); the members are the record's elements in order.
 bool Lowerer::select_hir_vhdl_shaped_record_element(
-    HirVhdlShapedRecordPath& path, const std::string_view name)
+    HirVhdlShapedRecordPath& path, const std::optional<std::size_t> position)
 {
-    if (!path.shaped || path.shaped->members.empty()) {
+    if (!path.shaped || path.shaped->members.empty() || !position
+        || *position >= path.shaped->members.size()) {
         return false;
     }
     const auto& members = path.shaped->members;
-    for (std::size_t index { }; index < members.size(); ++index) {
-        if (same_hir_identifier(members[index].name, name, true)) {
-            path.members.push_back(static_cast<std::uint32_t>(index));
-            path.owner = path.shaped;
-            path.member = &members[index];
-            path.shaped = members[index].shaped;
-            return true;
-        }
-    }
-    return false;
+    path.members.push_back(static_cast<std::uint32_t>(*position));
+    path.owner = path.shaped;
+    path.member = &members[*position];
+    path.shaped = members[*position].shaped;
+    return true;
 }
 
 std::optional<Lowerer::HirVhdlShapedProfile>
@@ -89,8 +86,9 @@ Lowerer::hir_vhdl_shaped_record_profile(
     for (const auto& element : definition->record_elements) {
         HirVhdlShapedMember member;
         member.name = element.name;
+        member.step = semantic::vhdl::record_element_identifier(element);
         member.subtype = hir_vhdl_chain_element_subtype(
-            subtype, element.subtype, element.name);
+            subtype, element.subtype, member.step);
         const auto effective = hir_effective_vhdl_subtype(member.subtype);
         const auto width = effective ? vhdl_subtype_width(*effective)
                                      : std::nullopt;
@@ -197,8 +195,32 @@ Lowerer::hir_vhdl_shaped_record_name_path(
     path.access_type = access;
     path.shaped = std::make_shared<const HirVhdlShapedProfile>(
         std::move(*root));
+    const auto expression = specialized_hir_unit_->find_expression(
+        expression_id);
+    if (!expression || expression->vhdl == nullptr) {
+        return std::nullopt;
+    }
     for (auto part = first; part < parts.size(); ++part) {
-        if (!select_hir_vhdl_shaped_record_element(path, parts[part])) {
+        // The element the suffix selects: the position typing stored
+        // (F-K-V111e, 8.3).
+        const auto suffixes = text.substr(
+            static_cast<std::size_t>(parts[part].data() - text.data()));
+        const auto stored = hir_vhdl_stored_suffix_position(
+            *expression->vhdl, suffixes);
+        const auto position = path.shaped && stored
+                && *stored < path.shaped->members.size()
+            ? std::optional<std::size_t> { *stored }
+            : std::nullopt;
+        if (path.shaped) {
+            verify_hir_vhdl_element_position(path.shaped->members,
+                [](const HirVhdlShapedMember& member) -> std::string_view {
+                    return member.name;
+                },
+                parts[part], position,
+                "lowerer_hir_vhdl_shaped_record.cpp: "
+                "hir_vhdl_shaped_record_name_path");
+        }
+        if (!select_hir_vhdl_shaped_record_element(path, position)) {
             return std::nullopt;
         }
     }
@@ -268,9 +290,22 @@ Lowerer::hir_vhdl_shaped_record_path(
     if (!path || !path->shaped) {
         path = designated(source.operands.front());
     }
-    if (!path
-        || !select_hir_vhdl_shaped_record_element(*path,
-            std::string_view { source.marker_argument })) {
+    // The element the node's stored element simple name names, by lexical
+    // identity (15.4.3); the members are the record type's elements in
+    // order (5.3.3).
+    std::optional<std::size_t> position;
+    if (path && path->shaped
+        && path->shaped->subtype.type_mark.target.valid()) {
+        const auto* const definition = semantic::vhdl_base_type_definition(
+            *specialized_hir_unit_, path->shaped->subtype.type_mark.target);
+        if (definition != nullptr
+            && definition->record_elements.size()
+                == path->shaped->members.size()) {
+            position = hir_vhdl_member_element(
+                *definition, source.marker_argument);
+        }
+    }
+    if (!path || !select_hir_vhdl_shaped_record_element(*path, position)) {
         return std::nullopt;
     }
     return path;
@@ -469,7 +504,7 @@ std::optional<ContainerRegisterId> Lowerer::lower_hir_vhdl_shaped_create(
             }
             const auto nested = lower_hir_vhdl_shaped_create(*member.shaped,
                 hir_vhdl_chain_element_subtype(
-                    shape, member.subtype, member.name));
+                    shape, member.subtype, member.step));
             if (!nested) {
                 return std::nullopt;
             }
@@ -579,15 +614,6 @@ Lowerer::hir_vhdl_shaped_record_aggregate_values(
     const auto& members = profile.members;
     Values values(members.size());
     std::size_t position { };
-    const auto member_index = [&](const std::string_view name)
-        -> std::optional<std::size_t> {
-        for (std::size_t index { }; index < members.size(); ++index) {
-            if (same_hir_identifier(members[index].name, name, true)) {
-                return index;
-            }
-        }
-        return std::nullopt;
-    };
     for (const auto& association : aggregate.associations) {
         if (association.positional()) {
             if (position >= values.size()) {
@@ -605,7 +631,9 @@ Lowerer::hir_vhdl_shaped_record_aggregate_values(
             }
             continue;
         }
-        std::vector<std::string> names;
+        // Each element-name choice: the position typing stored (F-K-V111e,
+        // 9.3.3.2); a synthesized choice: the element it stores.
+        std::vector<std::pair<std::string, std::optional<std::size_t>>> chosen;
         for (const auto choice_id : association.choices) {
             const auto choice
                 = specialized_hir_unit_->find_expression(choice_id);
@@ -614,13 +642,30 @@ Lowerer::hir_vhdl_shaped_record_aggregate_values(
                     != semantic::vhdl::ExpressionKind::name) {
                 return std::nullopt;
             }
-            names.push_back(choice->vhdl->text);
+            const auto& stored = choice->vhdl->referenced_name;
+            chosen.emplace_back(choice->vhdl->text,
+                stored && stored->element_positions.size() == 1U
+                    ? std::optional<std::size_t> {
+                          stored->element_positions.front() }
+                    : std::nullopt);
         }
-        if (names.empty()) {
-            names.push_back(association.choice_spelling);
+        if (chosen.empty()) {
+            chosen.emplace_back(association.choice_spelling,
+                association.record_element
+                    ? std::optional<std::size_t> { *association.record_element }
+                    : std::nullopt);
         }
-        for (const auto& name : names) {
-            const auto index = member_index(name);
+        for (auto& [name, index] : chosen) {
+            if (index && *index >= members.size()) {
+                index.reset();
+            }
+            verify_hir_vhdl_element_position(members,
+                [](const HirVhdlShapedMember& member) -> std::string_view {
+                    return member.name;
+                },
+                name, index,
+                "lowerer_hir_vhdl_shaped_record.cpp: "
+                "hir_vhdl_shaped_record_aggregate_values");
             if (!index) {
                 return record_rejected("aggregate choice " + name,
                     std::optional<Values> { });
@@ -1051,7 +1096,7 @@ Lowerer::hir_vhdl_shaped_record_object_profile(
                 continue;
             }
             const auto element = hir_vhdl_chain_element_subtype(
-                shape, member.subtype, member.name);
+                shape, member.subtype, member.step);
             if (!member.shaped->members.empty()) {
                 if (!self(self, *member.shaped, element)) {
                     return false;

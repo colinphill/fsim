@@ -251,12 +251,17 @@ def build():
     enumeration("FILE_OPEN_STATE", since=2019)
     enumeration("FILE_ORIGIN_KIND", since=2019)
     add(1993, "a", "FOREIGN", "STRING")
-    # TO_STRING
+    # TO_STRING. 1076-2008 16.3 lists no TO_STRING of STRING or of the
+    # vector types BOOLEAN_VECTOR .. TIME_VECTOR (their element types are no
+    # character types that contain only character literals, 2008 5.3.2.4);
+    # 1076-2019 16.3 adds them.
     for t in ("BOOLEAN", "BIT", "CHARACTER", "SEVERITY_LEVEL",
               "universal_integer", "universal_real", "INTEGER", "REAL", "TIME",
               "STRING", "BOOLEAN_VECTOR", "INTEGER_VECTOR", "REAL_VECTOR",
               "TIME_VECTOR", "FILE_OPEN_KIND", "FILE_OPEN_STATUS"):
-        add(2008, "f", "TO_STRING", "STRING", [("VALUE", "c", t)])
+        since = 2019 if t in ("STRING", "BOOLEAN_VECTOR", "INTEGER_VECTOR",
+                              "REAL_VECTOR", "TIME_VECTOR") else 2008
+        add(since, "f", "TO_STRING", "STRING", [("VALUE", "c", t)])
     add(2008, "f", "TO_STRING", "STRING",
         [("VALUE", "c", "REAL"), ("DIGITS", "c", "NATURAL")])
     add(2008, "f", "TO_STRING", "STRING",

@@ -2332,6 +2332,14 @@ end architecture;
     semantic::vhdl::Sensitivity sensitivity;
     sensitivity.signal = "a";
     sensitivity.source = process_source;
+    // The simple name as name analysis resolves it (10.2, 11.3): the
+    // lowerer binds the stored declaration, never the spelling.
+    sensitivity.name.emplace();
+    sensitivity.name->spelling = "a";
+    sensitivity.name->canonical = "a";
+    sensitivity.name->source = process_source;
+    sensitivity.name->selected = a;
+    sensitivity.name->analyzed = true;
     process_record.sensitivities.push_back(std::move(sensitivity));
     process_record.statements.push_back(statement);
     vhdl.mutable_processes().push_back(process_record);

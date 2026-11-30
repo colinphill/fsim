@@ -112,12 +112,6 @@ void Kernel::audit_run_state(std::vector<std::string>& messages) const
     // work. The same holds for the capacity buffers.
     FSIM_RS_IDLE("kernel.impl", conversion_queue_);
     busy(!conversion_queue_.empty(), "conversion queue");
-    // The contents of the memories VitalDeclareMemory made (KOp::vital_memory)
-    // have no save form yet: a design holding one refuses the save.
-    FSIM_RS_IDLE("kernel.impl", vital_memories_);
-    busy(std::ranges::any_of(vital_memories_,
-             [](const auto& memories) { return !memories.empty(); }),
-        "VITAL memory table");
     // The FSIM_KERNEL_SVA_CHECK reference monitors live within one generated
     // tick.
     FSIM_RS_IDLE("kernel.impl", sva_check_refs_);
@@ -634,6 +628,10 @@ void Kernel::run_state_io(RunStateArchive& ar)
     FSIM_RS_IO("kernel.impl", late_members_, ar, *this);
     FSIM_RS_IO("kernel.impl", late_start_armed_, ar, *this);
     FSIM_RS_IO("kernel.impl", late_start_due_, ar, *this);
+    // The memories VitalDeclareMemory made (KOp::vital_memory, IEEE 1076.4-2000
+    // 13.5), per member in declaration order: a member's register holds the
+    // position of its memory, which the restored table keeps.
+    FSIM_RS_IO("kernel.impl", vital_memories_, ar, *this);
     static_cast<void>(kernel_version);
 
     if (ar.loading() && ar.ok()) {

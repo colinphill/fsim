@@ -972,8 +972,9 @@ struct VpiDpiResult {
 [[nodiscard]] VpiDpiResult vpi_dpi_result(
     const semantic::sv::DpiDeclaration& declaration);
 
-/// The vpiType of a variable declared with `type` (IEEE 1800-2023 37.17).
+/// The vpiType of a variable declared with `type` (IEEE 1800-2023 37.17),
+/// a `type(...)` as `hir` types its operand (6.23).
 [[nodiscard]] PLI_INT32 vpi_hir_variable_type(
-    const semantic::sv::TypeReference& type);
+    const semantic::sv::Hir& hir, const semantic::sv::TypeReference& type);
 
 } // namespace fsim::app::application_detail

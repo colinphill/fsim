@@ -601,7 +601,7 @@ public:
     /// the class (position) and parameter index of a class parameter
     /// declaration.
     [[nodiscard]] std::span<const std::uint32_t>
-    systemverilog_classes_with_method_named(std::string_view name) const noexcept;
+    systemverilog_classes_with_method_symbol(support::SymbolId name) const noexcept;
     [[nodiscard]] std::span<const std::uint32_t>
     systemverilog_classes_implementing(
         std::string_view interface_identity) const noexcept;
@@ -1090,7 +1090,9 @@ private:
             systemverilog_class_methods_by_identity;
         std::unordered_map<std::uint32_t, std::vector<CompiledSystemVerilogClassMember>>
             systemverilog_member_holders;
-        std::unordered_map<std::string, LookupPositions> systemverilog_classes_by_method_name;
+        // By the interned name of a method the class declares (its
+        // SymbolId's process-local index).
+        std::unordered_map<std::uint32_t, LookupPositions> systemverilog_classes_by_method_symbol;
         std::unordered_map<std::string, LookupPositions> systemverilog_classes_by_implemented;
         std::unordered_map<std::string, LookupPositions> systemverilog_classes_by_extended_interface;
         std::unordered_map<std::uint32_t, std::pair<std::uint32_t, std::uint32_t>>

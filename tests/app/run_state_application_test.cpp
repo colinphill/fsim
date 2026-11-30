@@ -18,6 +18,7 @@
 #include "fsim/runtime/run_state_sections.hpp"
 #include "fsim/runtime/scheduler_events.hpp"
 #include "fsim/runtime/simir_interpreter.hpp"
+#include "fsim/runtime/vhdl_psl.hpp"
 #include "fsim/runtime/vpi_callback.hpp"
 
 #include <algorithm>
@@ -29,9 +30,11 @@
 #include <fstream>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <system_error>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -225,6 +228,143 @@ void round_trip(const fsim::project::Config& config,
   }
   assert(RunStateTestAccess::interpreter(*original).run_state_hash()
       == RunStateTestAccess::interpreter(*restored).run_state_hash());
+}
+
+// VHDL PSL directives across a save and a restart (gate BD2 F-K-V123; IEEE
+// 1076-2019 20.7-20.9, IEEE 1850-2010 5.2.3.1, 6.2.1, 7.1.1). The rising edges
+// of clk are at 5, 15, 25, ... ns; the edges sample req = '1' at 25 and 65 ns
+// and ack = '1' at 45 ns. `handshake` passes for the request sampled at 25 ns
+// (ack two ticks later, at 45 ns) and fails for the one at 65 ns (none at
+// 85 ns); `follow` fails at 35 and 75 ns, where prev(req) is '1' and ack is
+// not. The save at 30 ns holds the handshake attempt begun at 25 ns, in the
+// middle of its next[2], and prev(req) = '1' sampled at 25 ns, which `follow`
+// reads at 35 ns. The completed attempts of the run saved and restarted equal
+// those of the run that is never interrupted, report Strings included.
+void vhdl_psl_round_trip(const std::filesystem::path& directory,
+    const fsim::app::SimulationEngine engine) {
+  const auto source = directory / "run_state_psl.vhd";
+  {
+    std::ofstream output(source, std::ios::binary);
+    output << R"(
+library ieee;
+use ieee.std_logic_1164.all;
+
+entity run_state_psl is
+end entity;
+
+architecture rtl of run_state_psl is
+  signal clk : std_logic := '0';
+  signal req, ack : std_logic := '0';
+  signal count : integer := 0;
+  -- psl default clock is rising_edge(clk);
+begin
+  clk <= not clk after 5 ns;
+  -- psl handshake : assert always (req = '1' -> next[2] (ack = '1'))
+  -- psl   report "no acknowledge at tick " & integer'image(count);
+  -- psl follow : assert always (prev(req) = '1' -> ack = '1')
+  -- psl   report "request not followed at tick " & integer'image(count);
+  stimulus : process (clk)
+  begin
+    if rising_edge(clk) then
+      count <= count + 1;
+      case count is
+        when 1 => req <= '1';
+        when 2 => req <= '0';
+        when 3 => ack <= '1';
+        when 4 => ack <= '0';
+        when 5 => req <= '1';
+        when 6 => req <= '0';
+        when others => null;
+      end case;
+    end if;
+  end process;
+end architecture;
+)";
+  }
+  const auto config = make_config(directory, source,
+      fsim::project::Language::vhdl, "vhdl:work.run_state_psl(rtl)");
+  using Completed = std::tuple<std::string, std::uint64_t,
+      fsim::runtime::VhdlPslAttemptOutcome, fsim::runtime::SimulationTick,
+      fsim::runtime::SimulationTick, std::optional<std::string>>;
+  const auto observe = [](fsim::app::Simulation& simulation,
+                           std::vector<Completed>& completed) {
+    simulation.set_vhdl_psl_attempt_hook(
+        [&completed](const fsim::runtime::VhdlPslAttemptSnapshot& attempt) {
+          completed.emplace_back(attempt.monitor, attempt.attempt,
+              attempt.outcome, attempt.start_time, attempt.end_time,
+              attempt.report);
+        });
+  };
+  constexpr fsim::runtime::SimulationTick save_at = 30'000'000;
+  constexpr fsim::runtime::SimulationTick finish_at = 100'000'000;
+
+  std::vector<Completed> uninterrupted;
+  {
+    auto simulation = make_simulation(config, engine);
+    observe(*simulation, uninterrupted);
+    static_cast<void>(simulation->run(finish_at));
+  }
+  const auto failures = [](const std::vector<Completed>& completed) {
+    std::vector<std::string> result;
+    for (const auto& item : completed) {
+      if (std::get<2>(item) == fsim::runtime::VhdlPslAttemptOutcome::failure) {
+        result.push_back(std::get<5>(item).value_or(""));
+      }
+    }
+    std::ranges::sort(result);
+    result.erase(std::unique(result.begin(), result.end()), result.end());
+    return result;
+  };
+  // The attempts that fail, by report String (each tick begins an attempt
+  // of `always`, so one failing tick ends several). count is read where
+  // the tick samples it: 8 at 85 ns, 3 at 35 ns and 7 at 75 ns.
+  const auto expected_failures = std::vector<std::string> {
+    "no acknowledge at tick 8",
+    "request not followed at tick 3",
+    "request not followed at tick 7",
+  };
+  if (failures(uninterrupted) != expected_failures) {
+    for (const auto& text : failures(uninterrupted)) {
+      std::cerr << "vhdl_psl_round_trip: failure '" << text << "'\n";
+    }
+  }
+  assert(failures(uninterrupted) == expected_failures);
+
+  std::vector<Completed> resumed;
+  const auto state = directory
+      / (engine == fsim::app::SimulationEngine::v4 ? "psl_v4.state"
+                                                   : "psl_interpreter.state");
+  {
+    auto original = make_simulation(config, engine);
+    observe(*original, resumed);
+    static_cast<void>(original->run(save_at));
+    const auto saved = original->save_state(state, false);
+    if (!saved.ok) {
+      std::cerr << saved.error << '\n';
+    }
+    assert(saved.ok);
+  }
+  // The attempt of `handshake` begun at 25 ns is active at the save.
+  assert(std::ranges::none_of(resumed, [](const Completed& item) {
+    return std::get<0>(item) == "work:rtl:handshake"
+        && std::get<3>(item) == 25'000'000;
+  }));
+  {
+    auto restored = make_simulation(config, engine);
+    observe(*restored, resumed);
+    const auto result = restored->restore_state(state);
+    if (!result.ok) {
+      std::cerr << result.error << '\n';
+    }
+    assert(result.ok);
+    static_cast<void>(restored->run(finish_at));
+  }
+  if (resumed != uninterrupted) {
+    std::cerr << "vhdl_psl_round_trip: engine " << static_cast<int>(engine)
+              << ": " << resumed.size() << " completed attempts after the "
+              << "restart, " << uninterrupted.size() << " uninterrupted\n";
+  }
+  assert(resumed == uninterrupted);
 }
 
 // The values a client reads are not run state of the kernel: a run that took
@@ -572,6 +712,10 @@ end architecture;
         17'000'000, 30'000'000, 3);
     restore_with_other_reads(vhdl_config, engine, "run_state_counter.count",
         17'000'000, 30'000'000, 3);
+  }
+  for (const auto engine : { fsim::app::SimulationEngine::interpreter,
+           fsim::app::SimulationEngine::v4 }) {
+    vhdl_psl_round_trip(directory.path, engine);
   }
   // unverified: add_host_driver on process 0 of this design (the process that
   // drives count) and save_state after run(7) at a save point.

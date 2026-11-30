@@ -731,14 +731,15 @@ void execute_container_operation(
     const InstructionIndex instruction)
 {
     auto& target = access.container(operation.target);
-    const auto& source = access.read(operation.source);
-    if (source.width() != target.type.element_width
-        || source.is_logic9()
-        || (target.type.two_state && has_unknown(source))) {
+    const auto& written = access.read(operation.source);
+    if (!container_element_admissible(target.type, written)) {
         container_error(
             process, instruction,
             "container element write type mismatch");
     }
+    std::optional<PackedLogic4> promoted;
+    const auto& source
+        = stored_container_element(target.type, written, promoted);
     if (operation.associative_default) {
         if (!target.type.associative) {
             container_error(process, instruction,
@@ -1720,14 +1721,15 @@ void execute_container_operation(
 {
     auto& target = access.container(operation.target);
     require_queue(process, instruction, target);
-    const auto& source = access.read(operation.source);
-    if (source.width() != target.type.element_width
-        || source.is_logic9()
-        || (target.type.two_state && has_unknown(source))) {
+    const auto& written = access.read(operation.source);
+    if (!container_element_admissible(target.type, written)) {
         container_error(
             process, instruction,
             "queue element write type mismatch");
     }
+    std::optional<PackedLogic4> promoted;
+    const auto& source
+        = stored_container_element(target.type, written, promoted);
     if (operation.index) {
         const auto requested
             = access.read(*operation.index).known_signed_value();

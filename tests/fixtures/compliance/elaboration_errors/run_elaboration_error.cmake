@@ -5,11 +5,15 @@
 # text, named on the fixture's first two lines:
 #
 #   // fsim-expect: <code> top=<module> [stage=compile] [std=<year>]
+#                   [severity=fatal] [only]
 #   // fsim-expect-text: <text the diagnostic must contain>
 #
+# With only, the diagnostic is the one error reported: no second error
+# follows from it.
 # With stage=compile the error belongs to `fsim compile` (a check the
 # compile's own class specialization or analysis makes), which must fail
-# with it instead.
+# with it instead. The diagnostic is an error unless severity=fatal names
+# a fatal one (an assertion of severity failure that elaboration runs).
 
 if(NOT DEFINED FSIM_EXECUTABLE OR NOT EXISTS "${FSIM_EXECUTABLE}")
   message(FATAL_ERROR "FSIM_EXECUTABLE must name the built fsim command")
@@ -28,6 +32,10 @@ set(top "${CMAKE_MATCH_2}")
 set(compile_stage FALSE)
 if(first MATCHES " stage=compile")
   set(compile_stage TRUE)
+endif()
+set(severity error)
+if(first MATCHES " severity=fatal")
+  set(severity fatal)
 endif()
 set(standard_args)
 if(first MATCHES " std=([0-9]+)")
@@ -79,10 +87,19 @@ else()
       "workspace: ${workspace}")
   endif()
 endif()
-if(NOT output MATCHES "error\\[${expected}\\]")
+if(NOT output MATCHES "${severity}\\[${expected}\\]")
   message(FATAL_ERROR
-    "${fixture_name} failed without ${expected}:\n${output}\n"
+    "${fixture_name} failed without ${severity}[${expected}]:\n${output}\n"
     "workspace: ${workspace}")
+endif()
+if(first MATCHES " only( |$)")
+  string(REGEX MATCHALL "(error|fatal)\\[[A-Z0-9-]+\\]" reports "${output}")
+  list(LENGTH reports report_count)
+  if(NOT report_count EQUAL 1)
+    message(FATAL_ERROR
+      "${fixture_name} reported ${report_count} errors, expected only "
+      "${severity}[${expected}]:\n${output}\nworkspace: ${workspace}")
+  endif()
 endif()
 if(NOT expected_text STREQUAL "")
   string(FIND "${output}" "${expected_text}" text_at)

@@ -1101,6 +1101,17 @@ Simulation::Impl::Impl(
                 interpreter->scheduler().delta());
         }
     });
+    // A report whose action holds UVM_EXIT ends the run: uvm_root::die runs
+    // no more phase method, prints the report summary and finishes (IEEE
+    // 1800.2-2020 F.2.2.2, F.7.3.2); the run's process sees it at its next
+    // phase step, and one waiting for the run phase to end wakes now.
+    uvm_reports.server().set_control_sink(
+        [this](const runtime::SystemVerilogUvmReportExecution& execution) {
+            if (execution.exit_requested && !uvm_run_test.aborted) {
+                uvm_run_test.aborted = true;
+                toggle_class_heap_change();
+            }
+        });
     class_hir_execution.set_string_property_services(
         [this](const runtime::SystemVerilogClassHandle handle,
             const std::string_view property) -> std::optional<std::string> {
@@ -2677,10 +2688,7 @@ Simulation::Impl::Impl(
         }
     }
     vhdl_psl = std::make_unique<VhdlPslExecution>(built.vhdl_hir,
-        built.semantics, built.design, built.design_ir,
-        [this](const runtime::simir::SignalId signal) {
-            return interpreter->signal_value_snapshot(signal);
-        });
+        built.semantics, built.design_ir);
     vhdl_psl->set_completion_hook(
         [this](const runtime::VhdlPslAttemptSnapshot& attempt) {
             if (vhdl_psl_attempt_hook) {
@@ -2750,14 +2758,32 @@ Simulation::Impl::Impl(
                 kind = "restrict";
                 severity = runtime::simir::AssertionSeverity::warning;
             }
+            // The report String of the directive's report clause is the
+            // whole message, at severity error (IEEE 1850-2010 7.1.1; owner
+            // V124).
+            if (attempt.report) {
+                severity = runtime::simir::AssertionSeverity::error;
+            }
+            // Reported at the directive (IEEE 1850-2010 7.1.1).
+            runtime::simir::SourceLocation location;
+            const auto& spans = built.semantics.source_spans();
+            if (const auto source = vhdl_psl->directive_source(attempt.source_span);
+                source && source->value() < spans.size()) {
+                const auto& span = spans[source->value()];
+                auto path = span.logical_name;
+                const auto& files = built.semantics.source_files();
+                if (path.empty() && span.file.value() < files.size()) {
+                    path = files[span.file.value()].physical_name;
+                }
+                location = runtime::simir::SourceLocation {
+                    std::move(path), span.begin.line, span.begin.column };
+            }
             try {
                 report_hook(std::numeric_limits<runtime::simir::ProcessId>::max(),
-                    "VHDL PSL " + std::string { kind } + " '"
-                        + attempt.monitor + "' failed",
-                    severity,
-                    runtime::simir::SourceLocation {
-                        "vhdl-span:" + std::to_string(attempt.source_span),
-                        1U, 1U },
+                    attempt.report ? *attempt.report
+                                   : "VHDL PSL " + std::string { kind } + " '"
+                            + attempt.monitor + "' failed",
+                    severity, location,
                     attempt.end_time, attempt.end_delta);
             } catch (...) {
             }
@@ -2766,6 +2792,14 @@ Simulation::Impl::Impl(
         [this](const runtime::simir::VhdlPslApiKind kind,
             const std::optional<bool> enable) {
             return vhdl_psl->apply_api(kind, enable);
+        });
+    interpreter->set_vhdl_psl_sample_hook(
+        [this](const runtime::simir::ProcessId process,
+            const runtime::simir::VhdlPslSample& operation,
+            const std::span<const bool> leaves,
+            const std::span<const std::string> reports) {
+            vhdl_psl->sample(process, operation, leaves, reports,
+                interpreter->current_time(), interpreter->current_delta());
         });
     setup_execution(engine);
     refresh_observation_hooks();
@@ -2869,18 +2903,6 @@ Simulation::Impl::Impl(
                 && suppressed->second) {
                 return;
             }
-        }
-        constexpr std::string_view numeric_metavalue_message
-            = "numeric_std.to_integer detected a metavalue and returned zero";
-        if (severity == runtime::simir::AssertionSeverity::warning
-            && message == numeric_metavalue_message
-            && !numeric_metavalue_reports.emplace(
-                                             process,
-                                             source.path,
-                                             source.line,
-                                             source.column)
-                .second) {
-            return;
         }
         if (report_hook) {
             if (!trusted_text_report_hook) {
@@ -3012,9 +3034,6 @@ Simulation::Impl::Impl(
                 && signal_observer_hook_depth == 0U
                 && scalar_signal_observer_hook_depth == 0U) {
                 refresh_observation_hooks();
-            }
-            if (phase == runtime::SchedulerPhase::update) {
-                vhdl_psl->observe(scheduler.now(), scheduler.delta());
             }
             if (safe_point_hook) {
                 safe_point_hook(scheduler, phase);

@@ -5,6 +5,7 @@
 #include "fsim/frontend/design_core.hpp"
 #include "fsim/frontend/source.hpp"
 #include "fsim/frontend/token.hpp"
+#include "fsim/semantic/lookup_verify.hpp"
 #include "fsim/semantic/model.hpp"
 #include "fsim/semantic/vhdl_hir.hpp"
 #include "fsim/support/vhdl_identifier.hpp"
@@ -85,7 +86,8 @@ void VhdlHirBuilder::add_design(const frontend::ParsedDesign& parsed)
         break;
     }
     const auto id = add_declaration_record(
-        scope, form, kind, input.name, input.span, parent);
+        scope, form, kind, input.name, input.span, parent,
+        input.vhdl_spelling);
     auto& output = declaration(id);
     output.local = input.local;
     output.deferred = input.vhdl_deferred;
@@ -217,7 +219,7 @@ void VhdlHirBuilder::add_interface_type_parts(vh::SubtypeIndication& owner,
         const auto part_id = add_declaration_record(scope,
             vh::DeclarationForm::interface_type_part,
             semantic::DeclarationKind::type, std::string { },
-            written_part.vhdl_unspecified->span, parent);
+            written_part.vhdl_unspecified->span, parent, { });
         const auto part_type = model_.add_type(scope,
             semantic::TypeKind::declaration, std::string { }, part.type_mark,
             declaration(part_id).source, declaration(part_id).origin);
@@ -233,7 +235,8 @@ void VhdlHirBuilder::add_interface_type_parts(vh::SubtypeIndication& owner,
 
 [[nodiscard]] semantic::DeclarationId VhdlHirBuilder::add_generate_parameter(
     const std::string_view name, const frontend::SourceSpan& span,
-    const semantic::ScopeId scope, const semantic::OriginId parent)
+    const semantic::ScopeId scope, const semantic::OriginId parent,
+    const std::string_view written_spelling)
 {
     // Declared by the generate statement's header, before its body.
     auto declared_span = span;
@@ -255,6 +258,7 @@ void VhdlHirBuilder::add_interface_type_parts(vh::SubtypeIndication& owner,
     output.scope = scope;
     output.form = vh::DeclarationForm::generate_parameter;
     output.name = name;
+    output.spelling = written_spelling;
     output.source = parameter_source;
     output.origin = parameter_origin;
     output.object_class = vh::ObjectClass::constant;
@@ -344,7 +348,8 @@ void VhdlHirBuilder::add_interface_type_parts(vh::SubtypeIndication& owner,
         semantic::DeclarationKind::alias,
         input.name,
         input.span,
-        parent);
+        parent,
+        input.vhdl_spelling);
     auto& output = declaration(id);
     if (!input.type.spelling.empty() || !input.type.named_type.empty()) {
         output.subtype
@@ -561,7 +566,8 @@ void VhdlHirBuilder::add_interface_type_parts(vh::SubtypeIndication& owner,
         semantic::DeclarationKind::component,
         input.name,
         input.span,
-        parent);
+        parent,
+        input.vhdl_spelling);
     const auto declaration_span = declaration(id).source;
     const auto declaration_origin = declaration(id).origin;
     const auto component_scope = nested_scope(
@@ -599,7 +605,8 @@ void VhdlHirBuilder::add_interface_type_parts(vh::SubtypeIndication& owner,
         semantic::DeclarationKind::package_instance,
         input.name,
         input.span,
-        parent);
+        parent,
+        input.vhdl_spelling);
     const auto declaration_origin = declaration(id).origin;
     vh::PackageProfile profile;
     profile.template_name = name(input.template_name, input.span, scope);
@@ -626,7 +633,10 @@ void VhdlHirBuilder::add_interface_type_parts(vh::SubtypeIndication& owner,
         semantic::DeclarationKind::package,
         input.name,
         input.span,
-        parent);
+        parent,
+        input.vhdl_extended_name
+            ? support::encode_vhdl_identifier(input.name, true)
+            : std::string { });
     const auto declaration_span = declaration(id).source;
     const auto declaration_origin = declaration(id).origin;
     const auto package_scope = nested_scope(
@@ -652,7 +662,8 @@ void VhdlHirBuilder::add_interface_type_parts(vh::SubtypeIndication& owner,
         semantic::DeclarationKind::attribute,
         input.name,
         input.span,
-        parent);
+        parent,
+        input.vhdl_spelling);
     const auto declaration_origin = declaration(id).origin;
     vh::AttributeProfile profile;
     profile.specification = input.specification;
@@ -693,7 +704,8 @@ void VhdlHirBuilder::add_interface_type_parts(vh::SubtypeIndication& owner,
         semantic::DeclarationKind::group,
         input.name,
         input.span,
-        parent);
+        parent,
+        input.vhdl_spelling);
     vh::GroupProfile profile;
     profile.template_declaration = input.template_declaration;
     if (!input.template_name.empty()) {
@@ -717,7 +729,8 @@ void VhdlHirBuilder::add_interface_type_parts(vh::SubtypeIndication& owner,
         semantic::DeclarationKind::function,
         input.name,
         input.span,
-        parent);
+        parent,
+        input.vhdl_spelling);
     const auto declaration_origin = declaration(id).origin;
     vh::PackageProfile profile;
     profile.template_name = name(input.template_name, input.span, scope);
@@ -754,7 +767,8 @@ void VhdlHirBuilder::add_interface_type_parts(vh::SubtypeIndication& owner,
         semantic::DeclarationKind::function,
         input.function.name,
         input.span,
-        parent);
+        parent,
+        input.function.vhdl_spelling);
     const auto declaration_span = declaration(id).source;
     const auto declaration_origin = declaration(id).origin;
     const auto template_scope = nested_scope(
@@ -785,7 +799,8 @@ void VhdlHirBuilder::add_interface_type_parts(vh::SubtypeIndication& owner,
         semantic::DeclarationKind::procedure,
         input.procedure.name,
         input.span,
-        parent);
+        parent,
+        input.procedure.vhdl_spelling);
     const auto declaration_span = declaration(id).source;
     const auto declaration_origin = declaration(id).origin;
     const auto template_scope = nested_scope(
@@ -1153,6 +1168,7 @@ void VhdlHirBuilder::add_generate_body(
     output.scope = process_scope;
     output.name = process_name;
     output.postponed = input.vhdl_postponed;
+    output.synthesized = input.synthesized;
     output.source = process_source;
     output.origin = process_origin;
     const auto span = [](const auto& values) {
@@ -1195,7 +1211,8 @@ void VhdlHirBuilder::add_generate_body(
         semantic::DeclarationKind::generate,
         label,
         input.span,
-        parent_origin);
+        parent_origin,
+        input.vhdl_label_spelling);
     const auto declaration_source = declaration(declaration_id).source;
     const auto declaration_origin = declaration(declaration_id).origin;
     vh::GenerateRegion output;
@@ -1220,8 +1237,9 @@ void VhdlHirBuilder::add_generate_body(
     output.alternative_label = input.else_scope;
     output.iterator = input.variable;
     if (output.kind == vh::GenerateKind::iterative && !input.variable.empty()) {
-        output.parameter = add_generate_parameter(
-            input.variable, input.span, output.scope, declaration_origin);
+        output.parameter = add_generate_parameter(input.variable,
+            input.span, output.scope, declaration_origin,
+            input.vhdl_variable_spelling);
     }
     output.initial = expression(
         input.initial, output.scope, declaration_origin);
@@ -1276,6 +1294,9 @@ void VhdlHirBuilder::add_generate_body(
         synthetic.then_scope = input.else_scope.empty()
             ? label + ".else"
             : input.else_scope;
+        if (synthetic.then_scope == input.then_scope) {
+            synthetic.vhdl_label_spelling = input.vhdl_label_spelling;
+        }
         synthetic.then_body = input.else_body;
         synthetic.span = input.span;
         auto else_region = add_generate(synthetic, output.scope, declaration_origin);
@@ -1308,6 +1329,7 @@ void VhdlHirBuilder::add_generate_body(
         synthetic.then_scope = alternative.scope.empty()
             ? label + ".alternative"
             : alternative.scope;
+        synthetic.vhdl_label_spelling = alternative.vhdl_scope_spelling;
         synthetic.then_body = alternative.body;
         synthetic.span = alternative.span;
         output.nested.push_back(add_generate(
@@ -1402,7 +1424,6 @@ void VhdlHirBuilder::add_generate_body(
     vh::PslAnalyzedExpression output;
     output.expression_class = psl_expression_class(input.expression_class);
     output.expression_tokens = psl_token_texts(input.expression_tokens);
-    output.sampled_names = input.sampled_names;
     output.source = source(input.span);
     if (input.clock) {
         output.clock = psl_clock(*input.clock);
@@ -1439,9 +1460,10 @@ void VhdlHirBuilder::add_unit(
     const semantic::UnitId unit_id)
 {
     current_vhdl_standard_ = input.vhdl_standard;
-    unit_spellings_.clear();
-    unit_spellings_.insert(
-        input.vhdl_spellings.begin(), input.vhdl_spellings.end());
+    if (semantic::lookup_verify_enabled()) {
+        verify_identifiers_ = input.vhdl_verify_identifiers;
+        verify_unit_span_ = input.span;
+    }
     const auto& common_unit = model_.units()[unit_id.value()];
     vh::Unit output;
     output.id = unit_id;
@@ -1543,7 +1565,6 @@ void VhdlHirBuilder::add_unit(
             vh::PslFormal converted_formal;
             converted_formal.name = formal.name;
             converted_formal.expression_class = psl_expression_class(formal.expression_class);
-            converted_formal.static_default = formal.static_default;
             converted_formal.source = source(formal.span);
             for (const auto& token : formal.profile_tokens) {
                 converted_formal.profile_tokens.push_back(token.text);
@@ -1583,6 +1604,11 @@ void VhdlHirBuilder::add_unit(
         if (directive.analyzed_property) {
             converted.analyzed_property = psl_expression(*directive.analyzed_property);
         }
+        for (const auto& token : directive.structure) {
+            converted.structure.push_back(vh::PslStructureToken { token.text, token.leaf });
+        }
+        converted.group = directive.group;
+        converted.report = directive.report;
         output.psl_directives.push_back(std::move(converted));
     }
     if (input.vhdl_package_instance) {

@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: Apache-2.0
+# Warnings the fixed_generic_pkg body issues (IEEE 1076-2019 G.4); each
+# must be printed (Vivado xsim 2025.2.1 prints the same lines).
+"?=": null detected, returning X
+"?/=": null detected, returning X
+"?<": null detected, returning X
+TO_UFIXED(REAL): vector truncated
+TO_SFIXED(REAL): vector truncated
+TO_UFIXED(NATURAL): vector truncated

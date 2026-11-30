@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
 namespace fsim::support {
@@ -175,6 +176,53 @@ enum class ExpressionMarker : std::uint8_t {
 
     // VHDL, configuration and design-unit forms.
     vhdl_unit_forms_begin_,
+    // The condition TRUE the VHDL parser supplies for a statement written
+    // without one: a wait statement without a condition clause (IEEE
+    // 1076-2019 10.2) and a loop statement without an iteration scheme
+    // (10.10). The node (a boolean literal, text "true" for display) is
+    // STD.STANDARD BOOLEAN's TRUE: no identifier was written, so no
+    // declaration of the region can hide it (12.3).
+    vhdl_implicit_true,
+    // The PSL built-in functions of a PSL Boolean (IEEE 1850-2010 5.2.3),
+    // which PSL analysis marks: a call of the PSL reserved word, whatever
+    // declaration of the name is visible (1076-2019 12.3; 15.10 NOTE). One
+    // operand, the argument. prev(e, n) (5.2.3.1): payload n, the cycle
+    // count; the value of e at the n-th previous tick of the sampling
+    // process that evaluates it.
+    vhdl_psl_prev,
+    vhdl_psl_countones,           // 5.2.3.8: the number of '1' elements
+    vhdl_psl_onehot,              // 5.2.3.11: exactly one '1' element
+    vhdl_psl_onehot0,             // 5.2.3.11: at most one '1' element
+    vhdl_psl_isunknown,           // 5.2.3.7: an element neither '0' nor '1'
+    // The name a PSL declaration's body applies to a part holding a formal
+    // (`f(a)`, a a formal; IEEE 1850-2010 6.3.1), checked where the
+    // declaration is written: it shall denote a declaration visible there
+    // (1076-2019 12.3), which analysis resolves; typing gives it no context
+    // (the part's type is known only where the declaration is instantiated).
+    vhdl_psl_name_check,
+    // The loop-variable type of a foreach position (IEEE 1800-2023 12.7.3):
+    // `type(...)` of it; operand: the element the position iterates. An
+    // associative position's variable has the index type, any other int.
+    sv_foreach_index,
+    // A member selected from a value whose type only a specialization
+    // decides (IEEE 1800-2023 8.25, 7.2, 8.4): a property, static property
+    // or method result typed by a class type parameter (`e.v.a`), or a
+    // variable typed by a type operator (a foreach loop variable, 12.7.3).
+    // marker_argument: the member; operand: the receiver. Each specialized
+    // unit binds it where its receiver is typed (SpecializedHirUnit::
+    // find_expression): to the property a class handle's class names, to
+    // sv_select for a structure, union or interface member.
+    sv_dependent_select,
+    // A call of a method that only a specialization decides: one a class
+    // inherits through a base named by a type parameter (`class C #(type T)
+    // extends T`, IEEE 1800-2023 8.25, 8.13), called through a handle or in
+    // the class's body. marker_argument: the method's name; operands: the
+    // receiver (`this` in the body), then the arguments as written. Each
+    // specialized unit binds it where its receiver is typed
+    // (SpecializedHirUnit::find_expression): to the sv_method or
+    // sv_static_method call of the method the receiver's class chain
+    // declares, nearest first.
+    sv_dependent_method,
 
     // One past the last marker.
     end_,
@@ -182,6 +230,28 @@ enum class ExpressionMarker : std::uint8_t {
 
 // The value of an unbased unsized literal (`'0`, `'1`, `'x`, `'z`; IEEE
 // 1800-2023 5.7.1), which sets every bit of its context's width.
+// The queries a kept foreach statement carries for each loop position
+// (IEEE 1800-2023 12.7.3), in operand order after the collection and the
+// loop variables of its sv_foreach condition: the bounds of the position's
+// element's first dimension (20.7), the collection's bounds by dimension
+// number, the associative traversal (7.9.4, 7.9.5), a string's length
+// (6.16.1) and the element itself.
+enum class ForeachQuery : std::uint8_t {
+    size,
+    left,
+    right,
+    increment,
+    numbered_size,
+    numbered_left,
+    numbered_right,
+    numbered_increment,
+    first,
+    next,
+    length,
+    element,
+};
+inline constexpr std::size_t kForeachPositionQueries = 12U;
+
 enum class UnbasedUnsizedLiteral : std::uint8_t {
     none,
     zero,
@@ -195,6 +265,16 @@ enum class UnbasedUnsizedLiteral : std::uint8_t {
 {
     return static_cast<std::uint8_t>(marker)
         < static_cast<std::uint8_t>(ExpressionMarker::end_);
+}
+
+// A member only a specialization decides (sv_dependent_select,
+// sv_dependent_method; IEEE 1800-2023 8.25), which each specialized unit
+// binds where its receiver is typed.
+[[nodiscard]] constexpr bool sv_dependent_member(
+    const ExpressionMarker marker) noexcept
+{
+    return marker == ExpressionMarker::sv_dependent_select
+        || marker == ExpressionMarker::sv_dependent_method;
 }
 
 [[nodiscard]] constexpr bool sv_container_query(
@@ -228,6 +308,15 @@ enum class UnbasedUnsizedLiteral : std::uint8_t {
 {
     return marker >= ExpressionMarker::sva_action_success
         && marker <= ExpressionMarker::sva_action_sampled_off;
+}
+
+// A PSL built-in function call of a VHDL PSL Boolean (IEEE 1850-2010
+// 5.2.3).
+[[nodiscard]] constexpr bool vhdl_psl_builtin(
+    const ExpressionMarker marker) noexcept
+{
+    return marker >= ExpressionMarker::vhdl_psl_prev
+        && marker <= ExpressionMarker::vhdl_psl_isunknown;
 }
 
 [[nodiscard]] constexpr bool vhdl_case_range(

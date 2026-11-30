@@ -842,7 +842,8 @@ Statement VerilogParser::parse_procedural_foreach_statement(
             cover(selection_start.span, previous().span)
         };
     }
-    statement.target = std::move(collection_expression);
+    // The collection is read, never written: the statement has no target.
+    statement.foreach_collection = std::move(collection_expression);
     const auto collection_end = index_;
     expect(
         TokenKind::LeftBracket,
@@ -877,10 +878,6 @@ Statement VerilogParser::parse_procedural_foreach_statement(
         TokenKind::RightParen,
         "')' after procedural foreach header",
         "FSIM-SV-PARSE-333");
-    indices.insert(indices.begin(), statement.target);
-    statement.condition = marked_expression(
-        support::ExpressionMarker::sv_foreach, { }, std::move(indices),
-        span_from(start, previous()));
     for (const auto& index_name : index_names) {
         ++current_loop_names_[index_name];
     }
@@ -896,390 +893,155 @@ Statement VerilogParser::parse_procedural_foreach_statement(
         }
     }
     statement.span = span_from(start, previous());
-    // An array foreach runs as nested loops over each dimension's bounds
-    // ($left to $right, IEEE 1800-2017 12.7.3 and 20.7); an associative
-    // array iterates with first() and next(). A string collection keeps
-    // the dedicated SystemVerilog-2023 form.
-    const auto collection_type = [&]() -> std::optional<Type> {
-        if (statement.target.kind != ExpressionKind::Identifier) {
-            return std::nullopt;
-        }
-        if (const auto local = current_procedural_types_.find(
-                statement.target.text);
-            local != current_procedural_types_.end()) {
-            return local->second;
-        }
-        return std::nullopt;
-    }();
-    const bool string_collection = collection_type
-        ? !collection_type->systemverilog_container
-            && (collection_type->domain == ValueDomain::String
-                || collection_type->systemverilog_builtin
-                    == support::SystemVerilogBuiltinType::string)
-        : statement.target.kind == ExpressionKind::Identifier
-            && unit_string_names_.contains(statement.target.text);
-    const auto container_type = [&]() -> std::optional<Type> {
-        if (collection_type) {
-            return collection_type;
-        }
-        if (statement.target.kind == ExpressionKind::Identifier) {
-            // A container property of the class being parsed (8.11).
-            if (const auto found = class_foreach_types_.find(
-                    statement.target.text);
-                found != class_foreach_types_.end()) {
-                return found->second;
-            }
-            if (const auto found = unit_foreach_types_.find(
-                    statement.target.text);
-                found != unit_foreach_types_.end()) {
-                return found->second;
-            }
-        }
-        return std::nullopt;
-    }();
-    const auto declared_array_rank = [](const auto& self, const Type& type,
-                                        const std::size_t depth)
-        -> std::optional<std::size_t> {
-        std::size_t rank { };
-        const auto add_dimensions = [&rank](const std::size_t count) {
-            if (count > std::numeric_limits<std::size_t>::max() - rank) {
-                return false;
-            }
-            rank += count;
-            return true;
-        };
-        if (!add_dimensions(type.systemverilog_interface_array_dimensions.size())) {
-            return std::nullopt;
-        }
-        if (type.systemverilog_container) {
-            // The wrapper and its element Type both carry the element's packed
-            // shape. Count it once at the recursive leaf, after unpacked dims.
-            const auto& container = *type.systemverilog_container;
-            if (container.kind == SystemVerilogContainerKind::StaticArray) {
-                if (container.static_range_expressions.empty()
-                    || !add_dimensions(container.static_range_expressions.size())) {
-                    return std::nullopt;
-                }
-            } else if (!add_dimensions(1U)) {
-                return std::nullopt;
-            }
-            if (container.element_types.size() != 1U) {
-                return std::nullopt;
-            }
-            const auto nested_rank = self(
-                self, container.element_types.front(), depth + 1U);
-            if (!nested_rank || !add_dimensions(*nested_rank)) {
-                return std::nullopt;
-            }
-            return rank;
-        }
-        // Enum base/range shapes are not separately normalized here; keep the
-        // rank unknown until the parser preserves that distinction explicitly.
-        if (!type.enumeration_literals.empty()) {
-            return std::nullopt;
-        }
-        if (!type.systemverilog_packed_dimensions.empty()) {
-            if (!add_dimensions(type.systemverilog_packed_dimensions.size())) {
-                return std::nullopt;
-            }
-        } else if (type.packed_range_expression) {
-            if (!add_dimensions(1U)) {
-                return std::nullopt;
-            }
-        }
-        if (rank != 0U) {
-            return rank;
-        }
-        // Scalar bit/logic/reg declarations have no explicit packed range;
-        // unlike integer atoms, the parser's flexible-width descriptors do
-        // not attach a default packed storage range to them.
-        if (support::systemverilog_integer_atom(
-                type.systemverilog_builtin)) {
-            return std::nullopt;
-        }
-        // A user type with no retained range is unresolved here, not a known
-        // zero-dimensional scalar; don't reject loop positions from spelling
-        // or storage width alone.
-        if (!type.named_type.empty() || depth == 0U) {
-            return std::nullopt;
-        }
-        if (type.domain == ValueDomain::String
-            || type.systemverilog_scalar != SystemVerilogScalarKind::None
-            || !type.systemverilog_class_declaration.empty()
-            || type.systemverilog_virtual_interface
-            || !type.systemverilog_interface_type.empty()) {
-            return std::size_t { 0U };
-        }
-        if (type.domain == ValueDomain::Unknown
-            && type.packed_aggregate == PackedAggregateKind::None) {
-            return std::nullopt;
-        }
-        return std::size_t { 0U };
-    };
-    if (container_type && !string_collection) {
-        const auto rank = declared_array_rank(
-            declared_array_rank, *container_type, 0U);
-        if (rank && dimension_names.size() > *rank) {
-            error(start, "FSIM-SV-SEM-420",
-                "a foreach loop has " + std::to_string(dimension_names.size())
-                    + " loop-variable positions, but its array has "
-                    + std::to_string(*rank) + " dimensions");
-            return statement;
-        }
-    }
     // With every loop variable omitted (`foreach (a[])`) no dimension is
-    // iterated, so the body never runs (12.7.3). Empty positions above still
-    // count toward the maximum number of array dimensions.
+    // iterated, so the body never runs (12.7.3).
     if (index_names.empty() && diagnostics_.size() == saved_diagnostics) {
         Statement nothing;
         nothing.kind = StatementKind::Null;
         nothing.span = statement.span;
         return nothing;
     }
-    // A string collection keeps the loop as written, so the statement keeps
-    // the foreach statement's own parts for the VPI model (37.51), as the
-    // block of a desugared foreach does.
-    if (string_collection && diagnostics_.size() == saved_diagnostics) {
-        statement.foreach_collection = statement.target;
-        if (statement.condition.operands.size() > 1U) {
-            statement.foreach_variables.assign(
-                statement.condition.operands.begin() + 1,
-                statement.condition.operands.end());
-        }
-        if (body_end > body_begin) {
-            statement.foreach_body_span = tokens_[body_begin].span;
-        }
-    }
-    // Only a collection known to be a string keeps the SystemVerilog-2023
-    // string form; arrays of any declared shape iterate their dimensions.
-    if (language_ != Language::SystemVerilog2017 || string_collection
-        || dimension_names.empty() || diagnostics_.size() != saved_diagnostics) {
+    if (diagnostics_.size() != saved_diagnostics) {
         return statement;
     }
-    std::optional<Type> associative_index;
-    if (statement.target.kind == ExpressionKind::Identifier) {
-        if (collection_type && collection_type->systemverilog_container
-            && collection_type->systemverilog_container->associative_index_type) {
-            associative_index
-                = *collection_type->systemverilog_container->associative_index_type;
-        } else if (!collection_type) {
-            if (const auto found = class_associative_index_types_.find(
-                    statement.target.text);
-                found != class_associative_index_types_.end()) {
-                associative_index = found->second;
-            } else if (const auto unit_found
-                = unit_associative_index_types_.find(statement.target.text);
-                unit_found != unit_associative_index_types_.end()) {
-                associative_index = unit_found->second;
-            }
-        }
-    }
-    // The loop variable of an associative dimension has its index type
-    // (IEEE 1800-2017 7.8.4, 7.8.5, 12.7.3).
-    const auto index_spelling = [](const Type& index)
-        -> std::optional<std::string> {
-        using Kind = support::SystemVerilogBuiltinType;
-        const auto kind = index.systemverilog_builtin;
-        if (index.domain == ValueDomain::String || kind == Kind::string) {
-            return std::string { "string" };
-        }
-        if (kind == Kind::int_type || kind == Kind::integer
-            || kind == Kind::byte || kind == Kind::shortint
-            || kind == Kind::longint) {
-            return std::string { support::systemverilog_builtin_type_name(kind) };
-        }
-        if (!index.named_type.empty()) {
-            return index.named_type;
-        }
-        if (const auto width = index.width(); width && *width != 0U) {
-            return std::string { index.is_signed ? "bit signed [" : "bit [" }
-                + std::to_string(*width - 1U) + ":0]";
-        }
-        return std::nullopt;
-    };
-    // The index type of each associative loop position, from the declared
-    // container levels; the outermost may come from the unit tables.
-    std::vector<std::optional<std::string>> level_spelling(
-        dimension_names.size());
-    if (associative_index) {
-        level_spelling.front() = index_spelling(*associative_index);
-        if (!level_spelling.front()) {
-            return statement;
-        }
-    }
-    if (container_type) {
-        std::size_t position { };
-        for (const Type* level = &*container_type;
-             level != nullptr && level->systemverilog_container
-             && position < dimension_names.size();) {
-            const auto& container = *level->systemverilog_container;
-            if (container.kind == SystemVerilogContainerKind::StaticArray) {
-                position += std::max<std::size_t>(
-                    container.static_range_expressions.size(), 1U);
-            } else {
-                if (container.kind
-                        == SystemVerilogContainerKind::AssociativeArray
-                    && container.associative_index_type) {
-                    level_spelling[position] = index_spelling(
-                        *container.associative_index_type);
-                    if (!level_spelling[position]) {
-                        return statement;
-                    }
-                }
-                ++position;
-            }
-            level = container.element_types.size() == 1U
-                ? &container.element_types.front() : nullptr;
-        }
-    }
-    const bool associative_level = std::ranges::any_of(level_spelling,
-        [](const auto& spelling) { return spelling.has_value(); });
-    // A collection whose dimensions all have fixed bounds is queried by
-    // dimension number (unpacked dimensions first, then packed); others are
-    // queried through the element selected by the outer indices.
-    const auto fixed_bounds = [](const auto& self, const Type& type) -> bool {
-        if (!type.systemverilog_container) {
-            return true;
-        }
-        const auto& container = *type.systemverilog_container;
-        return container.kind == SystemVerilogContainerKind::StaticArray
-            && std::ranges::all_of(container.element_types,
-                [&](const Type& element) { return self(self, element); });
-    };
-    const bool numbered_dimensions = container_type && !associative_level
-        && fixed_bounds(fixed_bounds, *container_type);
+    // The foreach statement is kept whole (12.7.3): its collection, its loop
+    // variables and its body once. Nothing about the collection's type is
+    // decided here. For each position it carries the queries an executor
+    // may iterate it with, written over the element the position iterates
+    // (`c[i]...`): the bounds ($size, $left, $right, $increment, 20.7) of
+    // that element's first dimension and of the collection's dimension by
+    // number, the associative traversal (first, next: 7.9.4, 7.9.5) and a
+    // string's length (6.16.1). The one decision of the form of each
+    // position (sv foreach plan) is made per specialization from the typed
+    // collection; executors evaluate only the queries it picks.
     const std::vector<Token> collection_tokens(
         tokens_.begin() + static_cast<std::ptrdiff_t>(collection_begin),
         tokens_.begin() + static_cast<std::ptrdiff_t>(collection_end));
-    const std::vector<Token> body_tokens(
-        tokens_.begin() + static_cast<std::ptrdiff_t>(body_begin),
-        tokens_.begin() + static_cast<std::ptrdiff_t>(body_end));
     const auto suffix = std::to_string(generated_statement_counter_++);
-    std::vector<Token> out;
-    const auto emit = [&](const std::string_view text) {
-        auto tokens = synthetic_tokens(text, start.span);
-        out.insert(out.end(), tokens.begin(), tokens.end());
-    };
-    const auto append = [&](const std::vector<Token>& tokens) {
-        out.insert(out.end(), tokens.begin(), tokens.end());
-    };
     std::vector<std::string> names;
-    // Associative positions, innermost last, each closed by a next() loop.
-    std::vector<std::size_t> associative_positions;
-    // A break in the body jumps out of the entire loop, not just out of the
-    // current dimension (IEEE 1800-2017 12.8): it ends the block that holds
-    // the generated loops, which is the foreach statement.
-    const auto loops = static_cast<std::size_t>(std::ranges::count_if(
-        dimension_names, [&](const std::string& name) {
-            return !(name.empty() && numbered_dimensions);
-        }));
-    emit("begin");
-    for (std::size_t dimension = 0; dimension < dimension_names.size();
-         ++dimension) {
-        // An empty index position does not iterate its dimension (IEEE
-        // 1800-2017 12.7.3); fixed bounds are queried by dimension number.
-        if (dimension_names[dimension].empty() && numbered_dimensions) {
-            continue;
+    names.reserve(dimension_names.size());
+    for (std::size_t position { }; position < dimension_names.size();
+         ++position) {
+        // A skipped position has a variable of its own so that the element
+        // an inner position iterates can be selected.
+        names.push_back(dimension_names[position].empty()
+                ? "__fsim_fe" + suffix + "_" + std::to_string(position)
+                : dimension_names[position]);
+    }
+    const auto parse_tokens = [&](std::vector<Token> tokens) {
+        Token end;
+        end.kind = TokenKind::EndOfFile;
+        end.span = start.span;
+        tokens.push_back(std::move(end));
+        auto saved_tokens = std::move(tokens_);
+        const auto saved_index = index_;
+        const auto saved_synthetic_stream = synthetic_token_stream_;
+        tokens_ = std::move(tokens);
+        index_ = 0;
+        synthetic_token_stream_ = true;
+        auto parsed = parse_expression();
+        tokens_ = std::move(saved_tokens);
+        index_ = saved_index;
+        synthetic_token_stream_ = saved_synthetic_stream;
+        return parsed;
+    };
+    // The queries name the loop variables, a skipped position's too: they
+    // are the statement's own names while the queries are read.
+    for (const auto& name : names) {
+        ++current_loop_names_[name];
+    }
+    std::vector<Expression> operands;
+    operands.reserve(
+        1U + names.size() * (1U + support::kForeachPositionQueries));
+    operands.push_back(statement.foreach_collection);
+    for (const auto& name : names) {
+        operands.push_back(Expression {
+            ExpressionKind::Identifier, name, { }, start.span });
+    }
+    for (std::size_t position { }; position < names.size(); ++position) {
+        std::vector<Token> element = collection_tokens;
+        for (std::size_t outer { }; outer < position; ++outer) {
+            auto selection = synthetic_tokens(
+                "[" + names[outer] + "]", start.span);
+            element.insert(element.end(), selection.begin(), selection.end());
         }
-        const auto name = dimension_names[dimension].empty()
-            ? "__fsim_fe" + suffix + "_" + std::to_string(dimension)
-            : dimension_names[dimension];
-        const auto element = [&] {
-            append(collection_tokens);
-            for (const auto& previous_name : names) {
-                emit("[" + previous_name + "]");
-            }
+        const auto text = [&](const std::string_view written) {
+            return synthetic_tokens(written, start.span);
         };
-        if (level_spelling[dimension]) {
-            emit("begin automatic " + *level_spelling[dimension] + " " + name
-                + "; if (");
-            element();
-            emit(".first(" + name + ")) do begin");
-            associative_positions.push_back(names.size());
-            names.push_back(name);
-            continue;
-        }
-        const auto query = [&](const std::string_view function) {
-            emit(std::string { function } + "(");
-            if (numbered_dimensions) {
-                append(collection_tokens);
-                emit(", " + std::to_string(dimension + 1U) + ")");
-                return;
+        const auto joined = [](std::initializer_list<std::vector<Token>> parts) {
+            std::vector<Token> tokens;
+            for (const auto& part : parts) {
+                tokens.insert(tokens.end(), part.begin(), part.end());
             }
-            element();
-            emit(", 1)");
+            return tokens;
         };
-        emit("if (");
-        query("$size");
-        emit(" > 0) for (int " + name + " = ");
-        query("$left");
-        emit("; ((");
-        query("$increment");
-        emit(" == 1) && (" + name + " >= ");
-        query("$right");
-        emit(")) || ((");
-        query("$increment");
-        emit(" != 1) && (" + name + " <= ");
-        query("$right");
-        emit(")); " + name + " = " + name + " - ");
-        query("$increment");
-        emit(")");
-        names.push_back(name);
-    }
-    append(body_tokens);
-    for (auto position = associative_positions.rbegin();
-         position != associative_positions.rend(); ++position) {
-        emit("end while (");
-        append(collection_tokens);
-        for (std::size_t outer { }; outer < *position; ++outer) {
-            emit("[" + names[outer] + "]");
+        const auto dimension = std::to_string(position + 1U);
+        // In support::ForeachQuery order.
+        for (const std::string_view function :
+            { "$size", "$left", "$right", "$increment" }) {
+            operands.push_back(parse_tokens(joined({ text(std::string { function } + "("),
+                element, text(", 1)") })));
         }
-        emit(".next(" + names[*position] + ")); end");
-    }
-    emit("end");
-    if (loops > 1U) {
-        foreach_break_targets_.push_back(current_loop_depth_ + loops);
-    }
-    auto desugared = parse_generated_statement(std::move(out), statement.span);
-    if (loops > 1U) {
-        foreach_break_targets_.pop_back();
-    }
-    if (!desugared) {
-        return statement;
-    }
-    // The generated loops: per iterated dimension an `if` that holds a
-    // `for` loop, or for an associative dimension a block that holds an
-    // `if` and a do-while loop. They are layers, no statements or scopes of
-    // the source; what the innermost loop holds is the body.
-    Statement* level = &*desugared;
-    for (std::size_t count { }; count < loops && level != nullptr; ++count) {
-        auto* layer = level->statements.size() == 1U
-            ? &level->statements.front()
-            : nullptr;
-        while (layer != nullptr && layer->kind != StatementKind::Loop) {
-            layer->generated_role
-                = support::GeneratedStatementRole::foreach_layer;
-            layer = layer->statements.size() == 1U
-                ? &layer->statements.front()
-                : nullptr;
+        for (const std::string_view function :
+            { "$size", "$left", "$right", "$increment" }) {
+            operands.push_back(parse_tokens(joined({ text(std::string { function } + "("),
+                collection_tokens, text(", " + dimension + ")") })));
         }
-        if (layer != nullptr) {
-            layer->generated_role
-                = support::GeneratedStatementRole::foreach_layer;
+        operands.push_back(parse_tokens(joined({ element,
+            text(".first(" + names[position] + ")") })));
+        operands.push_back(parse_tokens(joined({ element,
+            text(".next(" + names[position] + ")") })));
+        operands.push_back(parse_tokens(joined({ element, text(".len()") })));
+        operands.push_back(parse_tokens(element));
+    }
+    for (const auto& name : names) {
+        const auto loop_name = current_loop_names_.find(name);
+        if (loop_name != current_loop_names_.end()
+            && --loop_name->second == 0) {
+            current_loop_names_.erase(loop_name);
         }
-        level = layer;
     }
-    // The block keeps the foreach statement's own parts (37.51).
-    desugared->foreach_collection = statement.target;
-    if (statement.condition.operands.size() > 1U) {
-        desugared->foreach_variables.assign(
-            statement.condition.operands.begin() + 1,
-            statement.condition.operands.end());
+    statement.condition = marked_expression(
+        support::ExpressionMarker::sv_foreach, { }, std::move(operands),
+        span_from(start, previous()));
+    // Each loop variable is automatic (12.7.3) and has the type of its
+    // position, `type(...)` of the position's sv_foreach_index node: the
+    // index type of an associative position, int for any other.
+    statement.loop_variable = names.front();
+    for (std::size_t position { }; position < names.size(); ++position) {
+        VariableDeclaration variable;
+        variable.name = names[position];
+        variable.synthesized = dimension_names[position].empty();
+        variable.systemverilog_automatic = true;
+        variable.type.named_type_span = start.span;
+        // A loop variable with the identifier of its array is an error
+        // (12.7.3, FSIM-ELAB-SVFOREACH-003): the element it would be typed
+        // by names the variable itself, so it keeps the int of a bounded
+        // position and the statement is rejected where it is lowered.
+        const bool names_array
+            = statement.foreach_collection.kind == ExpressionKind::Identifier
+            && statement.foreach_collection.text == names[position];
+        const auto& element = statement.condition.operands[1U + names.size()
+            + position * support::kForeachPositionQueries
+            + static_cast<std::size_t>(support::ForeachQuery::element)];
+        if (names_array) {
+            (void)apply_systemverilog_integral_type(variable.type, "int");
+        } else {
+            variable.type.systemverilog_type_of
+                = std::make_shared<const Expression>(marked_expression(
+                    support::ExpressionMarker::sv_foreach_index, { },
+                    { element }, start.span));
+        }
+        variable.span = indices[position].valid() ? indices[position].span
+                                                  : start.span;
+        statement.declarations.push_back(std::move(variable));
     }
-    if (!body_tokens.empty()) {
-        desugared->foreach_body_span = body_tokens.front().span;
+    // The foreach statement's own parts for the VPI model (37.51).
+    statement.foreach_variables = std::move(indices);
+    if (body_end > body_begin) {
+        statement.foreach_body_span = tokens_[body_begin].span;
     }
-    return std::move(*desugared);
+    return statement;
 }
 
 Statement VerilogParser::parse_repeat_statement(const Token& start)

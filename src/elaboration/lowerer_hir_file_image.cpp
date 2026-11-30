@@ -935,7 +935,7 @@ Lowerer::HirVhdlFileImageResult Lowerer::lower_hir_vhdl_file_image(
         process_.operations.emplace_back(Assert { ok,
             "VHDL file read did not convert the requested element",
             AssertionSeverity::failure,
-            runtime_source_location(span) });
+            runtime_source_location(span), runtime::simir::RunTimeCheck::value_range });
     };
     if (!unconstrained_top) {
         std::vector<RegisterId> parts;

@@ -1996,15 +1996,10 @@ void Simulation::watch_class_container(const runtime::SystemVerilogClassHandle h
                 || !impl->class_heap.contains(object)) {
                 return false;
             }
-            const auto& held = impl->class_heap.object(object);
-            const auto named = std::ranges::find(held.property_names, identity);
-            if (named == held.property_names.end()) {
-                return false;
-            }
-            return impl->class_container_watches.contains(
-                { object,
-                    static_cast<std::size_t>(
-                        named - held.property_names.begin()) });
+            const auto named
+                = impl->class_heap.property_slot(object, identity);
+            return named
+                && impl->class_container_watches.contains({ object, *named });
         });
 }
 

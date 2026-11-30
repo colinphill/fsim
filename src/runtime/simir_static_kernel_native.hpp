@@ -589,6 +589,10 @@ struct StaticKernelNativeHelpers {
         std::uint32_t at) { };
     void (*host_attribute)(StaticKernelNativeFrame*,
         kernel_word::Word* registers, std::uint32_t at) { };
+    /// `fsim_sk_vhdl_assert`: KOp::vhdl_assert (a STD.ENV assertion control
+    /// or query) of instruction `at` against the caller's registers.
+    void (*vhdl_assert)(StaticKernelNativeFrame*, kernel_word::Word* registers,
+        std::uint32_t at) { };
     /// A concurrent assertion's clock tick (`fsim_sk_sva_tick`,
     /// KOp::sva_tick): instruction `at` against the caller's registers.
     void (*sva_tick)(StaticKernelNativeFrame*, kernel_word::Word* registers,

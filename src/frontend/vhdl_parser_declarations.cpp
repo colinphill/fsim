@@ -12,33 +12,12 @@
 
 namespace fsim::frontend {
 
-namespace {
-
-// A range bound containing an abstract real literal or a REAL attribute makes
-// a scalar type declaration a floating type.
-bool vhdl_expression_has_real_literal(const Expression &expression) {
-  if (expression.kind == ExpressionKind::IntegerLiteral &&
-      expression.systemverilog_scalar_kind == SystemVerilogScalarKind::Real) {
-    return true;
-  }
-  if (expression.text.starts_with("real'") ||
-      expression.text.starts_with("std.standard.real'")) {
-    return true;
-  }
-  for (const auto &operand : expression.operands) {
-    if (vhdl_expression_has_real_literal(operand)) {
-      return true;
-    }
-  }
-  return false;
-}
-
-}  // namespace
-
 std::shared_ptr<VhdlProtectedInfo> VhdlParser::parse_vhdl_protected_type(
     const Token &start, const std::string_view canonical_name,
     const bool body) {
   DesignUnit protected_region;
+  const VhdlDeclarationIndexes::Frame protected_region_declarations{
+      declaration_indexes_, protected_region};
   protected_region.language = Language::Vhdl2008;
 
   if (!body && match_keyword("generic", true)) {
@@ -86,6 +65,10 @@ std::shared_ptr<VhdlProtectedInfo> VhdlParser::parse_vhdl_protected_type(
 
   std::vector<VariableDeclaration> variables;
   std::vector<SignalAliasDeclaration> method_aliases;
+  const VhdlDeclarationIndexes::Frame variable_declarations{
+      declaration_indexes_, variables};
+  const VhdlDeclarationIndexes::Frame method_alias_declarations{
+      declaration_indexes_, method_aliases};
   std::vector<ParameterDeclaration> body_constants;
   while (!at_end() &&
          !(keyword("end", 0, true) && keyword("protected", 1, true))) {
@@ -141,9 +124,8 @@ std::shared_ptr<VhdlProtectedInfo> VhdlParser::parse_vhdl_protected_type(
       expect(TokenKind::Semicolon, "';' after protected method alias",
              "FSIM-VHDL-PARSE-277");
       const auto canonical_alias = vhdl_name(alias_name.text);
-      if (std::ranges::any_of(method_aliases, [&](const auto &existing) {
-            return existing.name == canonical_alias;
-          })) {
+      if (vhdl_declares("vhdl-protected-alias-duplicate", method_aliases,
+                        vhdl_identity_key(alias_name))) {
         error(alias_name, "FSIM-VHDL-SEM-094",
               "duplicate protected method alias '" + canonical_alias + "'");
       } else {
@@ -151,6 +133,7 @@ std::shared_ptr<VhdlProtectedInfo> VhdlParser::parse_vhdl_protected_type(
             canonical_alias, std::move(target), {}, PortDirection::Unknown,
             span_from(alias_start, previous()), std::nullopt,
             std::move(signature)});
+        method_aliases.back().vhdl_spelling = vhdl_written_spelling(alias_name);
       }
       continue;
     }
@@ -187,9 +170,8 @@ std::shared_ptr<VhdlProtectedInfo> VhdlParser::parse_vhdl_protected_type(
              "FSIM-VHDL-PARSE-246");
       for (const auto &variable_name : names) {
         const auto canonical_variable = vhdl_name(variable_name.text);
-        if (std::ranges::any_of(variables, [&](const auto &existing) {
-              return existing.name == canonical_variable;
-            })) {
+        if (vhdl_declares("vhdl-protected-variable-duplicate", variables,
+                          vhdl_identity_key(variable_name))) {
           error(variable_name, "FSIM-VHDL-SEM-091",
                 "duplicate protected variable '" + canonical_variable + "'");
           continue;
@@ -198,7 +180,9 @@ std::shared_ptr<VhdlProtectedInfo> VhdlParser::parse_vhdl_protected_type(
             canonical_variable, variable_type, initializer,
             span_from(variable_start, previous()), shared, false, std::nullopt,
             body || explicit_private});
-        note_vhdl_access_object(canonical_variable, variable_type);
+        variables.back().vhdl_spelling = vhdl_written_spelling(variable_name);
+        note_vhdl_access_object(canonical_variable,
+                                vhdl_identity_key(variable_name), variable_type);
       }
       continue;
     }
@@ -227,7 +211,8 @@ std::shared_ptr<VhdlProtectedInfo> VhdlParser::parse_vhdl_protected_type(
             protected_region.signal_aliases, variables,
             protected_region.package_instances, protected_region.functions,
             protected_region.procedures, protected_region.vhdl_attributes,
-            protected_region.vhdl_groups)) {
+            protected_region.vhdl_groups,
+            &protected_region.vhdl_local_packages)) {
       continue;
     }
 
@@ -265,6 +250,8 @@ std::shared_ptr<VhdlProtectedInfo> VhdlParser::parse_vhdl_protected_type(
   protected_info->object_aliases = std::move(protected_region.signal_aliases);
   protected_info->vhdl_attributes = std::move(protected_region.vhdl_attributes);
   protected_info->vhdl_groups = std::move(protected_region.vhdl_groups);
+  protected_info->vhdl_local_packages =
+      std::move(protected_region.vhdl_local_packages);
   protected_info->span = span_from(start, previous());
   return protected_info;
 }
@@ -279,10 +266,10 @@ void VhdlParser::parse_vhdl_mode_view_declaration(
 
   const auto name = expect_identifier("mode view name");
   const auto canonical_name = vhdl_name(name.text);
-  const bool duplicate = std::ranges::any_of(
-      declarations, [&](const TypeAliasDeclaration &declaration) {
-        return declaration.name == canonical_name;
-      });
+  const VhdlWrittenSpellingScope written_spelling(declarations, name);
+  const bool duplicate =
+      vhdl_named("vhdl-mode-view-duplicate", declarations, canonical_name,
+                 [](const TypeAliasDeclaration &) { return true; }) != nullptr;
   if (duplicate) {
     error(name, "FSIM-VHDL-SEM-107",
           "duplicate mode view declaration '" + canonical_name + "'");
@@ -340,7 +327,12 @@ void VhdlParser::parse_vhdl_mode_view_declaration(
            "FSIM-VHDL-PARSE-287");
 
     for (const auto &element_name : names) {
-      const auto canonical_element = vhdl_name(element_name.text);
+      // The element's lexical identity (IEEE 1076-2019 15.4.3): a basic
+      // identifier folded, an extended one exactly as written, so `f` and
+      // `\f\` are different elements (6.5.2) and the HIR name of an
+      // extended one keeps it.
+      const auto canonical_element =
+          support::canonical_vhdl_spelling(element_name.text);
       if (!element_names.insert(canonical_element).second) {
         error(element_name, "FSIM-VHDL-SEM-107",
               "duplicate mode view element '" + canonical_element + "'");
@@ -378,12 +370,16 @@ void VhdlParser::parse_type_declaration(DesignUnit &unit, const Token &start,
                                         const bool nested_scope) {
   const auto name = expect_identifier("type name");
   const auto canonical_name = vhdl_name(name.text);
+  const VhdlWrittenSpellingScope written_spelling(unit.type_aliases, name);
   vhdl_subtype_type_marks_.insert_or_assign(canonical_name, canonical_name);
+  const auto *const prior =
+      vhdl_named("vhdl-type-prior-declaration", unit.type_aliases,
+                 canonical_name, [](const TypeAliasDeclaration &) { return true; });
   auto prior_declaration =
-      std::find_if(unit.type_aliases.begin(), unit.type_aliases.end(),
-                   [&](const TypeAliasDeclaration &declaration) {
-                     return declaration.name == canonical_name;
-                   });
+      prior == nullptr
+          ? unit.type_aliases.end()
+          : unit.type_aliases.begin() +
+                static_cast<std::ptrdiff_t>(prior - unit.type_aliases.data());
   const bool incomplete_declaration = at(TokenKind::Semicolon);
   const bool completing_incomplete =
       !incomplete_declaration && prior_declaration != unit.type_aliases.end() &&
@@ -402,11 +398,10 @@ void VhdlParser::parse_type_declaration(DesignUnit &unit, const Token &start,
        !completing_incomplete && !completing_protected) ||
       (prior_declaration != unit.type_aliases.end() &&
        !completing_incomplete && !completing_protected) ||
-      std::any_of(unit.parameters.begin(), unit.parameters.end(),
-                  [&](const ParameterDeclaration &parameter) {
-                    return parameter.kind == ParameterKind::Type &&
-                           parameter.name == canonical_name;
-                  });
+      vhdl_named("vhdl-type-generic-conflict", unit.parameters, canonical_name,
+                 [](const ParameterDeclaration &parameter) {
+                   return parameter.kind == ParameterKind::Type;
+                 }) != nullptr;
   if (duplicate) {
     error(name, "FSIM-VHDL-SEM-036",
           "duplicate bounded type declaration '" + canonical_name + "'");
@@ -456,7 +451,7 @@ void VhdlParser::parse_type_declaration(DesignUnit &unit, const Token &start,
   } completed_incomplete { unit, canonical_name, std::nullopt };
   if (completing_incomplete) {
     completed_incomplete.span = prior_declaration->span;
-    unit.type_aliases.erase(prior_declaration);
+    declaration_indexes_.erase(unit.type_aliases, prior_declaration);
   }
   expect_keyword("is", true, "FSIM-VHDL-PARSE-127");
   if (match_keyword("file", true)) {
@@ -563,60 +558,15 @@ void VhdlParser::parse_type_declaration(DesignUnit &unit, const Token &start,
         && !parsed_range->direction_from_bounds;
     const auto range_span = cover(range_start.span, previous().span);
     if (!keyword("units", 0, true)) {
-      // IEEE 1076-2008 5.2.3 and 5.2.5: a range constraint without units
-      // declares an integer type, or a floating type when a bound is real.
-      // A bound may also be an attribute of a floating type (`REAL'HIGH`)
-      // or a constant of one (5.2.5.1).
-      const auto floating_type = [&](const std::string_view name) {
-        return name == "real" || name == "std.standard.real"
-            || std::ranges::any_of(unit.type_aliases,
-                   [&](const TypeAliasDeclaration& alias) {
-                     return alias.name == name
-                         && alias.type.systemverilog_scalar
-                             == SystemVerilogScalarKind::Real;
-                   });
-      };
-      const auto floating_name = [&](const std::string_view name) {
-        return floating_type(name)
-            || std::ranges::any_of(unit.parameters,
-                   [&](const ParameterDeclaration& constant) {
-                     return constant.name == name
-                         && (constant.type.systemverilog_scalar
-                                 == SystemVerilogScalarKind::Real
-                             || floating_type(constant.type.named_type)
-                             || floating_type(constant.type.spelling));
-                   });
-      };
-      const auto floating_bound = [&](const auto& self,
-                                      const Expression& bound) -> bool {
-        if (vhdl_expression_has_real_literal(bound)) {
-          return true;
-        }
-        if (bound.kind == ExpressionKind::Identifier) {
-          return floating_name(bound.text);
-        }
-        if (bound.kind == ExpressionKind::Call && bound.text.starts_with('\'')
-            && !bound.operands.empty()
-            && bound.operands.front().kind == ExpressionKind::Identifier) {
-          return floating_name(bound.operands.front().text);
-        }
-        return std::ranges::any_of(bound.operands,
-            [&](const Expression& operand) { return self(self, operand); });
-      };
-      const bool floating = floating_bound(floating_bound, left_expression)
-          || floating_bound(floating_bound, right_expression);
-      Type type;
-      if (floating) {
-        type.domain = ValueDomain::Bit2;
-        type.systemverilog_scalar = SystemVerilogScalarKind::Real;
-        type.is_signed = true;
-        type.packed_range = PackedRange{63, 0, true};
-        type.discrete_range_expression =
-            DiscreteRangeExpression{std::move(left_expression),
-                                    std::move(right_expression), range_span,
-                                    descending};
-      } else {
-        type = vhdl_predefined_integer_type(vhdl_standard_, "integer");
+      // IEEE 1076-2019 5.2.3.1 and 5.2.5.1: a range constraint without
+      // units declares an integer type, or a floating type when its bounds
+      // are of a floating type. Their types are known only once analysis has
+      // typed them (a bound may be a constant of another package): the
+      // declaration is kept here as a subtype of INTEGER with its range, and
+      // analysis gives a floating type its REAL representation
+      // (Typing::decide_scalar_definition_class). No spelling decides it.
+      Type type = vhdl_predefined_integer_type(vhdl_standard_, "integer");
+      {
         type.integer_base_range = type.integer_range;
         type.integer_base_range_expression = type.integer_range_expression;
         const auto left = simple_vhdl_integer_constant(left_expression);
@@ -633,8 +583,9 @@ void VhdlParser::parse_type_declaration(DesignUnit &unit, const Token &start,
                                    parsed_range->direction_from_bounds};
       }
       // The declaration is retained like a subtype of its predefined base
-      // so ranges, attributes, and arithmetic follow INTEGER or REAL.
-      type.spelling = floating ? "real" : "integer";
+      // so ranges, attributes, and arithmetic follow INTEGER (or REAL once
+      // analysis has decided the class).
+      type.spelling = "integer";
       type.vhdl_type_declaration = vhdl_declaration_identity(start, canonical_name);
       type.builtin_declaration = false;
       expect(TokenKind::Semicolon, "';' after scalar type declaration",
@@ -679,7 +630,8 @@ void VhdlParser::parse_type_declaration(DesignUnit &unit, const Token &start,
       }
       const auto unit_name = expect_identifier("physical unit name");
       const auto canonical_unit = vhdl_name(unit_name.text);
-      if (!unit_names.insert(canonical_unit).second) {
+      // Units are distinct identifiers (15.4: `u` and `\u\` differ).
+      if (!unit_names.insert(vhdl_identity_key(unit_name)).second) {
         error(unit_name, "FSIM-VHDL-SEM-088",
               "duplicate physical unit '" + canonical_unit + "'");
       }
@@ -692,10 +644,12 @@ void VhdlParser::parse_type_declaration(DesignUnit &unit, const Token &start,
       }
       expect(TokenKind::Semicolon, "';' after physical unit declaration",
              "FSIM-VHDL-PARSE-241");
-      vhdl_physical_unit_names_.insert(canonical_unit);
+      vhdl_physical_unit_names_.insert(vhdl_identity_key(unit_name));
       physical.units.push_back(
-          VhdlPhysicalUnit{canonical_unit, std::move(scale), std::nullopt,
+          VhdlPhysicalUnit{vhdl_identity_key(unit_name), std::move(scale),
+                           std::nullopt,
                            span_from(unit_start, previous())});
+      physical.units.back().vhdl_spelling = vhdl_written_spelling(unit_name);
     }
     if (physical.units.empty()) {
       error(current(), "FSIM-VHDL-SEM-089",
@@ -968,7 +922,14 @@ void VhdlParser::parse_type_declaration(DesignUnit &unit, const Token &start,
         const auto literal_name = literal.kind == TokenKind::Identifier
                                       ? vhdl_name(literal.text)
                                       : literal.text;
-        if (!literal_names.insert(literal_name).second) {
+        // An extended literal is a different identifier from the basic one
+        // with its decoded name (15.4.3).
+        const bool extended_literal =
+            literal.kind == TokenKind::Identifier &&
+            support::is_extended_vhdl_identifier(literal.text);
+        if (!literal_names
+                 .insert(extended_literal ? literal.text : literal_name)
+                 .second) {
           error(literal, "FSIM-VHDL-SEM-040",
                 "duplicate enumeration literal '" + literal_name + "'");
         } else {
@@ -980,6 +941,9 @@ void VhdlParser::parse_type_declaration(DesignUnit &unit, const Token &start,
                                                 {},
                                                 literal.span},
                                      literal.span});
+          if (literal.kind == TokenKind::Identifier) {
+            literals.back().vhdl_spelling = vhdl_written_spelling(literal);
+          }
         }
       }
       if (at(TokenKind::RightParen)) {
@@ -1080,7 +1044,12 @@ void VhdlParser::parse_type_declaration(DesignUnit &unit, const Token &start,
            "FSIM-VHDL-PARSE-129");
     for (const auto &member_name : names) {
       const auto canonical_member = vhdl_name(member_name.text);
-      if (!member_names.insert(canonical_member).second) {
+      // Two element declarations declare the same element when their
+      // identifiers have one lexical identity (IEEE 1076-2019 15.4.3,
+      // 5.3.3): `f` and `F` do, `f` and `\f\` do not.
+      if (!member_names
+               .insert(support::canonical_vhdl_spelling(member_name.text))
+               .second) {
         error(member_name, "FSIM-VHDL-SEM-035",
               "duplicate record element '" + canonical_member + "'");
         continue;
@@ -1112,6 +1081,9 @@ void VhdlParser::parse_type_declaration(DesignUnit &unit, const Token &start,
           std::nullopt, false, support::SystemVerilogBuiltinType::none,
           member_type.vhdl_written_type_mark,
           member_type.vhdl_written_type_mark_span});
+      if (member_name.text.starts_with('\\')) {
+        type.packed_members.back().vhdl_extended_identifier = member_name.text;
+      }
       if (member_type.domain == ValueDomain::Logic9) {
         type.domain = ValueDomain::Logic9;
       } else if (member_type.domain == ValueDomain::Logic4 &&
@@ -1207,16 +1179,12 @@ void VhdlParser::parse_vhdl_shared_variable(DesignUnit &unit,
          "FSIM-VHDL-PARSE-253");
   for (const auto &name : names) {
     const auto canonical = vhdl_name(name.text);
+    // The same identifier (15.4: \s\ and s differ) declared twice.
+    const auto identity = vhdl_identity_key(name);
     const bool duplicate =
-        std::ranges::any_of(
-            unit.variables,
-            [&](const auto &variable) { return variable.name == canonical; }) ||
-        std::ranges::any_of(
-            unit.signals,
-            [&](const auto &signal) { return signal.name == canonical; }) ||
-        std::ranges::any_of(unit.parameters, [&](const auto &parameter) {
-          return parameter.name == canonical;
-        });
+        vhdl_declares("vhdl-shared-variable-duplicate", unit.variables, identity) ||
+        vhdl_declares("vhdl-shared-variable-signal-conflict", unit.signals, identity) ||
+        vhdl_declares("vhdl-shared-variable-generic-conflict", unit.parameters, identity);
     if (duplicate) {
       error(name, "FSIM-VHDL-SEM-093",
             "duplicate shared variable declaration '" + canonical + "'");
@@ -1224,7 +1192,8 @@ void VhdlParser::parse_vhdl_shared_variable(DesignUnit &unit,
     }
     unit.variables.push_back(VariableDeclaration{
         canonical, type, initializer, span_from(start, previous()), shared});
-    note_vhdl_access_object(canonical, type);
+    unit.variables.back().vhdl_spelling = vhdl_written_spelling(name);
+    note_vhdl_access_object(canonical, vhdl_identity_key(name), type);
   }
 }
 
@@ -1283,9 +1252,8 @@ void VhdlParser::parse_vhdl_file_declaration(
 
   for (const auto &name : names) {
     const auto canonical = vhdl_name(name.text);
-    if (std::ranges::any_of(files, [&](const auto &existing) {
-          return existing.name == canonical;
-        })) {
+    const auto identity = vhdl_identity_key(name);
+    if (vhdl_declares("vhdl-file-object-duplicate", files, identity)) {
       error(name, "FSIM-VHDL-SEM-094",
             "duplicate file object declaration '" + canonical + "'");
       continue;
@@ -1294,6 +1262,7 @@ void VhdlParser::parse_vhdl_file_declaration(
                              span_from(start, previous())};
     file.vhdl_file = true;
     file.vhdl_file_open_kind = open_kind;
+    file.vhdl_spelling = vhdl_written_spelling(name);
     files.push_back(std::move(file));
   }
 }
@@ -1302,6 +1271,8 @@ void VhdlParser::parse_vhdl_attribute_declaration(DesignUnit &unit,
                                                   const Token &start) {
   const auto name_token = expect_identifier("attribute name");
   const auto name = vhdl_name(name_token.text);
+  const VhdlWrittenSpellingScope written_spelling(unit.vhdl_attributes,
+                                                  name_token);
   if (match(TokenKind::Colon)) {
     auto type = parse_vhdl_type(true, true);
     expect(TokenKind::Semicolon, "';' after attribute declaration",
@@ -1411,6 +1382,8 @@ void VhdlParser::parse_vhdl_group_declaration(DesignUnit &unit,
         "select VHDL-1993 or remove the group template or instance");
     const auto name_token = expect_identifier("group name");
     const auto name = vhdl_name(name_token.text);
+    const VhdlWrittenSpellingScope written_spelling(unit.vhdl_groups,
+                                                    name_token);
     const bool template_declaration = match_keyword("is", true);
     std::string template_name;
     if (!template_declaration) {
@@ -1461,9 +1434,8 @@ void VhdlParser::parse_vhdl_group_declaration(DesignUnit &unit,
          "FSIM-VHDL-PARSE-269");
   expect(TokenKind::Semicolon, "';' after VHDL group declaration",
          "FSIM-VHDL-PARSE-268");
-  if (std::ranges::any_of(unit.vhdl_groups, [&](const auto &group) {
-        return group.name == name;
-      })) {
+  if (vhdl_declares("vhdl-group-duplicate", unit.vhdl_groups,
+                    vhdl_identity_key(name_token))) {
     error(name_token, "FSIM-VHDL-SEM-100",
           "duplicate VHDL group declaration '" + name + "'");
     return;
@@ -1474,9 +1446,9 @@ void VhdlParser::parse_vhdl_group_declaration(DesignUnit &unit,
     vhdl_group_templates_.insert(name);
   }
   if (!template_declaration &&
-      !std::ranges::any_of(unit.vhdl_groups, [&](const auto &group) {
-        return group.template_declaration && group.name == template_name;
-      }) &&
+      vhdl_named("vhdl-group-template", unit.vhdl_groups, template_name,
+                 [](const auto &group) { return group.template_declaration; }) ==
+          nullptr &&
       !vhdl_group_templates_.contains(template_name)) {
     error(name_token, "FSIM-VHDL-SEM-101",
           "VHDL group instance references undeclared template '" +
@@ -1498,11 +1470,11 @@ void VhdlParser::parse_vhdl_disconnection_specification(
   } else {
     const auto first = expect_identifier("guarded signal name");
     specification.signals.push_back(vhdl_name(first.text));
+    std::unordered_set<std::string> listed{specification.signals.back()};
     while (match(TokenKind::Comma)) {
       const auto name = expect_identifier("guarded signal name");
       const auto canonical = vhdl_name(name.text);
-      if (std::ranges::find(specification.signals, canonical)
-          != specification.signals.end()) {
+      if (!listed.insert(canonical).second) {
         error(
             name,
             "FSIM-VHDL-SEM-106",
@@ -1808,17 +1780,15 @@ void VhdlParser::parse_subtype_declaration(DesignUnit &unit, const Token &start,
   }
   const auto name = expect_identifier("subtype name");
   const auto canonical_name = vhdl_name(name.text);
+  const VhdlWrittenSpellingScope written_spelling(unit.type_aliases, name);
   const bool duplicate =
       (!nested_scope && vhdl_named_types_.contains(canonical_name)) ||
-      std::any_of(unit.type_aliases.begin(), unit.type_aliases.end(),
-                  [&](const TypeAliasDeclaration &declaration) {
-                    return declaration.name == canonical_name;
-                  }) ||
-      std::any_of(unit.parameters.begin(), unit.parameters.end(),
-                  [&](const ParameterDeclaration &parameter) {
-                    return parameter.kind == ParameterKind::Type &&
-                           parameter.name == canonical_name;
-                  });
+      vhdl_named("vhdl-subtype-duplicate", unit.type_aliases, canonical_name,
+                 [](const TypeAliasDeclaration &) { return true; }) != nullptr ||
+      vhdl_named("vhdl-type-generic-conflict", unit.parameters, canonical_name,
+                 [](const ParameterDeclaration &parameter) {
+                   return parameter.kind == ParameterKind::Type;
+                 }) != nullptr;
   if (duplicate) {
     error(name, "FSIM-VHDL-SEM-036",
           "duplicate bounded type declaration '" + canonical_name + "'");
@@ -1886,21 +1856,19 @@ void VhdlParser::parse_signal_declaration(
          "FSIM-VHDL-PARSE-018");
   for (const auto &name : names) {
     const auto canonical = vhdl_name(name.text);
-    const auto duplicate = std::find_if(signals.begin(), signals.end(),
-                                        [&](const SignalDeclaration &signal) {
-                                          return signal.name == canonical;
-                                        });
+    // The same identifier (15.4: \s\ and s differ) declared twice.
+    const auto identity = vhdl_identity_key(name);
+    const bool duplicate =
+        vhdl_declares("vhdl-signal-duplicate", signals, identity);
     const bool constant_conflict =
         constants != nullptr &&
-        std::any_of(constants->begin(), constants->end(),
-                    [&](const ParameterDeclaration &constant) {
-                      return constant.name == canonical;
-                    });
+        vhdl_declares("vhdl-signal-constant-conflict", *constants,
+                      identity);
     if (constant_conflict) {
       error(name, "FSIM-VHDL-SEM-019",
             "generated object '" + canonical +
                 "' is declared as both a signal and a constant");
-    } else if (duplicate != signals.end()) {
+    } else if (duplicate) {
       error(name, "FSIM-VHDL-SEM-003",
             "duplicate signal declaration '" + canonical + "'");
     } else {
@@ -1909,7 +1877,8 @@ void VhdlParser::parse_signal_declaration(
           span_from(start, previous())};
       declaration.default_value = default_value;
       declaration.vhdl_guarded_kind = guarded_kind;
-      vhdl_object_classes_.insert_or_assign(canonical, "signal");
+      declaration.vhdl_spelling = vhdl_written_spelling(name);
+      vhdl_object_classes_.insert_or_assign(identity, "signal");
       if (guarded_kind != 0U) {
         vhdl_guarded_signal_names_.insert(canonical);
       } else {
@@ -2016,6 +1985,7 @@ void VhdlParser::parse_vhdl_object_alias(
     return;
   }
   const auto name = expect_identifier("alias name");
+  const VhdlWrittenSpellingScope written_spelling(aliases, name);
   // An identifier-designated alias of an operator symbol (`alias plus is
   // "+" [integer, integer return integer];`, IEEE 1076-2019 6.6.3): a
   // nonobject alias whose signature selects the operation, as the one
@@ -2119,6 +2089,7 @@ void VhdlParser::parse_vhdl_object_alias(
     type.builtin_declaration = false;
     TypeAliasDeclaration alias;
     alias.name = canonical;
+    alias.vhdl_spelling = vhdl_written_spelling(name);
     alias.type = std::move(type);
     alias.span = span_from(start, previous());
     alias.declaration_kind = TypeDeclarationKind::VhdlSubtype;
@@ -2159,6 +2130,7 @@ void VhdlParser::parse_vhdl_object_alias(
     }
     TypeAliasDeclaration alias;
     alias.name = canonical;
+    alias.vhdl_spelling = vhdl_written_spelling(name);
     alias.span = span_from(start, previous());
     alias.declaration_kind = TypeDeclarationKind::VhdlModeView;
     alias.vhdl_mode_view_converse_of = target;
@@ -2243,10 +2215,10 @@ void VhdlParser::parse_vhdl_object_alias(
          "FSIM-VHDL-PARSE-236");
   const auto canonical = vhdl_name(name.text);
   // Subprogram aliases overload one another (IEEE 1076-2008 4.5.3).
-  if (std::ranges::any_of(aliases, [&](const auto &alias) {
-        return alias.name == canonical
-            && !(signature && alias.signature);
-      })) {
+  if (vhdl_declared("vhdl-alias-duplicate", aliases, vhdl_identity_key(name),
+          [&](const SignalAliasDeclaration &alias) {
+            return !(signature && alias.signature);
+          }) != nullptr) {
     error(name, "FSIM-VHDL-SEM-083",
           "duplicate bounded object alias '" + canonical + "'");
     return;
@@ -2255,6 +2227,10 @@ void VhdlParser::parse_vhdl_object_alias(
       canonical, std::move(actual), std::move(type),
       PortDirection::Unknown, span_from(start, previous()),
       std::move(actual_expression), std::move(signature) });
+  // An extended identifier is distinct from every basic identifier (IEEE
+  // 1076-2008 15.4.3): `\al\` is not `al`, so the alias keeps its written
+  // identifier as every other declaration does.
+  aliases.back().vhdl_spelling = vhdl_written_spelling(name);
 }
 
 bool VhdlParser::parse_vhdl_local_nonobject_declaration(
@@ -2270,6 +2246,8 @@ bool VhdlParser::parse_vhdl_local_nonobject_declaration(
     std::vector<DesignUnit> *local_packages) {
   if (match_keyword("constant", true)) {
     GenerateBody declarations;
+    const VhdlDeclarationIndexes::Frame declarations_declarations{
+        declaration_indexes_, declarations};
     declarations.constants = std::move(constants);
     declarations.type_aliases = std::move(type_aliases);
     declarations.signals.reserve(variables.size());
@@ -2277,6 +2255,7 @@ bool VhdlParser::parse_vhdl_local_nonobject_declaration(
       declarations.signals.push_back(
           SignalDeclaration{variable.name, variable.type,
                             PortDirection::Unknown, false, variable.span});
+      declarations.signals.back().vhdl_spelling = variable.vhdl_spelling;
     }
     parse_vhdl_generate_constant(declarations, previous());
     constants = std::move(declarations.constants);
@@ -2331,6 +2310,8 @@ bool VhdlParser::parse_vhdl_local_nonobject_declaration(
   }
   if (match_keyword("attribute", true)) {
     DesignUnit declarations;
+    const VhdlDeclarationIndexes::Frame declarations_declarations{
+        declaration_indexes_, declarations};
     declarations.vhdl_attributes = std::move(attributes);
     declarations.vhdl_groups = std::move(groups);
     parse_vhdl_attribute_declaration(declarations, previous());
@@ -2340,6 +2321,8 @@ bool VhdlParser::parse_vhdl_local_nonobject_declaration(
   }
   if (match_keyword("group", true)) {
     DesignUnit declarations;
+    const VhdlDeclarationIndexes::Frame declarations_declarations{
+        declaration_indexes_, declarations};
     declarations.vhdl_attributes = std::move(attributes);
     declarations.vhdl_groups = std::move(groups);
     parse_vhdl_group_declaration(declarations, previous());
@@ -2357,6 +2340,8 @@ bool VhdlParser::parse_vhdl_local_nonobject_declaration(
   const auto declaration = previous();
   const auto subtype = vhdl_name(declaration.text) == "subtype";
   DesignUnit declarations;
+  const VhdlDeclarationIndexes::Frame declarations_declarations{
+      declaration_indexes_, declarations};
   declarations.type_aliases = std::move(type_aliases);
   if (subtype) {
     parse_subtype_declaration(declarations, declaration, true);
@@ -2508,10 +2493,10 @@ void VhdlParser::parse_concurrent_statement(DesignUnit &unit) {
   // 1076-2008 11.7.1); otherwise it is a concurrent procedure call.
   const bool component_without_maps = label_token && at(TokenKind::Identifier)
       && at(TokenKind::Semicolon, 1)
-      && (std::ranges::any_of(unit.vhdl_component_declarations,
-              [&](const VhdlComponentDeclaration& component) {
-                return component.name == vhdl_name(current().text);
-              })
+      && (vhdl_named("vhdl-component-without-maps",
+              unit.vhdl_component_declarations, vhdl_name(current().text),
+              [](const VhdlComponentDeclaration&) { return true; })
+              != nullptr
           // A component declared in a package analyzed earlier.
           || vhdl_component_names_.contains(vhdl_name(current().text)));
   if (label_token &&

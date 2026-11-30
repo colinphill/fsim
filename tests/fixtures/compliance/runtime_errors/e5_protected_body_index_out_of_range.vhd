@@ -1,5 +1,5 @@
 -- fsim-expect-run: top=e5_protected_body_index_out_of_range_tb std=2008
--- fsim-expect-text: VHDL integer subtype range check failed
+-- fsim-expect-text: fatal[FSIM-RUN-CHECK]: VHDL index is outside the index range of its prefix
 -- SPDX-License-Identifier: Apache-2.0
 -- IEEE 1076-2008 8.4: an index value belongs to the index range; the index 7
 -- of a : BIT_VECTOR(3 downto 0) in a method of a protected type body is an

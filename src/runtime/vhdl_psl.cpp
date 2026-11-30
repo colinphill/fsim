@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "fsim/runtime/vhdl_psl.hpp"
 
+#include "run_state_archive.hpp"
+
 #include <algorithm>
 #include <limits>
 #include <utility>
@@ -50,21 +52,32 @@ struct VhdlPslAttemptEngine::Monitor {
     bool enabled { true };
 };
 
+namespace {
+
+// Whether a tick starts an attempt of `monitor` (VhdlPslMonitorPlan::
+// attempt_every_tick): a monitor of one attempt starts it at the first tick
+// of its sampling group, the first sample of the history (cleared only by
+// reset, so a restored run state keeps it).
+template<typename Monitor>
+[[nodiscard]] bool spawns(const Monitor& monitor, const bool first_tick) noexcept
+{
+    return monitor.enabled && (monitor.plan.attempt_every_tick || first_tick);
+}
+
+} // namespace
+
 struct VhdlPslAttemptEngine::ActiveAttempt {
     std::size_t monitor { };
     std::size_t snapshot { };
     bool active { true };
 };
 
+// A sampling group (gate BD2 F-K-V123): its monitors and the samples of
+// its ticks.
 struct VhdlPslAttemptEngine::ClockBinding {
     std::string identity;
     std::vector<VhdlPslClockedSample> samples;
-    VhdlPslTruth previous { VhdlPslTruth::unknown };
-    VhdlPslTruth current { VhdlPslTruth::unknown };
-    bool current_present { };
-    bool rising_edge { };
-    bool falling_edge { };
-    bool append_sample { };
+    std::vector<std::size_t> monitors;
 };
 
 VhdlPslAttemptEngine::~VhdlPslAttemptEngine() = default;
@@ -108,12 +121,9 @@ std::size_t VhdlPslAttemptEngine::add_monitor(VhdlPslMonitorPlan plan)
         })) {
         throw std::invalid_argument("duplicate VHDL PSL monitor identity");
     }
-    const auto clock = std::ranges::find(clock_bindings_, plan.clock_identity,
-        &ClockBinding::identity);
-    const auto new_clock = clock == clock_bindings_.end();
-    const auto clock_binding = new_clock
-        ? clock_bindings_.size()
-        : static_cast<std::size_t>(clock - clock_bindings_.begin());
+    const auto clock = clock_binding_index_.find(plan.clock_identity);
+    const auto new_clock = clock == clock_binding_index_.end();
+    const auto clock_binding = new_clock ? clock_bindings_.size() : clock->second;
     const auto clock_storage = new_clock
         ? 2U * (sizeof(ClockBinding) + plan.clock_identity.size())
         : 0U;
@@ -132,8 +142,10 @@ std::size_t VhdlPslAttemptEngine::add_monitor(VhdlPslMonitorPlan plan)
         reserve_append(clock_bindings_);
         ClockBinding binding;
         binding.identity = plan.clock_identity;
+        clock_binding_index_.emplace(binding.identity, clock_bindings_.size());
         clock_bindings_.push_back(std::move(binding));
     }
+    clock_bindings_[clock_binding].monitors.push_back(monitors_.size());
     monitors_.push_back(Monitor { std::move(plan), clock_binding, 0U, true });
     ++enabled_monitor_count_;
     monitor_storage_bytes_ += additional;
@@ -170,16 +182,6 @@ void VhdlPslAttemptEngine::set_enabled(
     }
 }
 
-bool VhdlPslAttemptEngine::clock_edge(const Monitor& monitor) const noexcept
-{
-    const auto& binding = clock_bindings_[monitor.clock_binding];
-    return monitor.plan.edge == VhdlPslClockEdge::rising
-        ? binding.rising_edge
-        : monitor.plan.edge == VhdlPslClockEdge::falling
-        ? binding.falling_edge
-        : binding.rising_edge || binding.falling_edge;
-}
-
 void VhdlPslAttemptEngine::complete(ActiveAttempt& active,
     const VhdlPslAttemptOutcome outcome, const SimulationTick time,
     const std::uint64_t delta)
@@ -192,6 +194,9 @@ void VhdlPslAttemptEngine::complete(ActiveAttempt& active,
     const auto& history = clock_bindings_[monitor.clock_binding].samples;
     snapshot.end_sample = history.empty() ? snapshot.start_sample
                                           : history.size() - 1U;
+    if (monitor.plan.report) {
+        snapshot.report = monitor.plan.report();
+    }
     active.active = false;
     --active_count_;
     --monitor.active_attempts;
@@ -235,53 +240,41 @@ void VhdlPslAttemptEngine::evaluate_active(const std::size_t monitor_index,
     }
 }
 
-void VhdlPslAttemptEngine::observe(
-    const std::map<std::string, VhdlPslTruth, std::less<>>& clocks,
+void VhdlPslAttemptEngine::tick(const std::string_view clock_identity,
     VhdlPslSampleValues values, const SimulationTick time,
     const std::uint64_t delta)
 {
-    for (auto& binding : clock_bindings_) {
-        binding.current_present = false;
-        binding.rising_edge = false;
-        binding.falling_edge = false;
-        binding.append_sample = false;
-        if (const auto current = clocks.find(binding.identity);
-            current != clocks.end()) {
-            binding.current = current->second;
-            binding.current_present = true;
-            if (binding.previous != VhdlPslTruth::unknown
-                && binding.current != VhdlPslTruth::unknown) {
-                binding.rising_edge = binding.previous
-                        == VhdlPslTruth::false_value
-                    && binding.current == VhdlPslTruth::true_value;
-                binding.falling_edge = binding.previous
-                        == VhdlPslTruth::true_value
-                    && binding.current == VhdlPslTruth::false_value;
-            }
-        }
+    const auto found = clock_binding_index_.find(std::string { clock_identity });
+    if (found == clock_binding_index_.end()) {
+        return;
     }
+    auto& binding = clock_bindings_[found->second];
     std::size_t spawning { };
-    if (enabled_monitor_count_ != 0U) {
-        for (auto& monitor : monitors_) {
-            if (!monitor.enabled || !clock_edge(monitor)) {
-                continue;
-            }
-            ++spawning;
-            clock_bindings_[monitor.clock_binding].append_sample = true;
-        }
-    }
-    std::size_t sampled_clocks { };
-    for (const auto& binding : clock_bindings_) {
-        if (!binding.append_sample) {
+    std::size_t additional_storage { };
+    for (const auto index : binding.monitors) {
+        if (!spawns(monitors_[index], binding.samples.empty())) {
             continue;
         }
-        ++sampled_clocks;
-        if (binding.samples.size() == limits_.maximum_history_samples) {
-            throw VhdlPslResourceError {
-                VhdlPslResourceKind::history_samples,
-                limits_.maximum_history_samples
-            };
+        ++spawning;
+        const auto& plan = monitors_[index].plan;
+        const auto attempt_bytes = 2U * sizeof(ActiveAttempt)
+            + 2U * sizeof(VhdlPslAttemptSnapshot)
+            + 2U * (plan.identity.size() + plan.instance_identity.size() + plan.clock_identity.size());
+        if (attempt_bytes
+            > std::numeric_limits<std::size_t>::max() - additional_storage) {
+            throw VhdlPslResourceError { VhdlPslResourceKind::storage_bytes,
+                limits_.maximum_storage_bytes };
         }
+        additional_storage += attempt_bytes;
+    }
+    // A group none of whose monitors is enabled keeps no sample (the
+    // attempts of a disabled monitor were aborted).
+    if (spawning == 0U) {
+        return;
+    }
+    if (binding.samples.size() == limits_.maximum_history_samples) {
+        throw VhdlPslResourceError { VhdlPslResourceKind::history_samples,
+            limits_.maximum_history_samples };
     }
     if (spawning > limits_.maximum_active_attempts - active_count_) {
         throw VhdlPslResourceError { VhdlPslResourceKind::active_attempts,
@@ -296,44 +289,15 @@ void VhdlPslAttemptEngine::observe(
         throw VhdlPslResourceError { VhdlPslResourceKind::evaluations,
             limits_.maximum_evaluations_per_observation };
     }
-    std::size_t additional_storage { };
-    if (sampled_clocks != 0U) {
-        if (2U * sizeof(VhdlPslClockedSample)
-            > std::numeric_limits<std::size_t>::max() / sampled_clocks) {
-            throw VhdlPslResourceError { VhdlPslResourceKind::storage_bytes,
-                limits_.maximum_storage_bytes };
-        }
-        additional_storage += 2U * sizeof(VhdlPslClockedSample)
-            * sampled_clocks;
-        std::size_t value_bytes = sizeof(VhdlPslSampleValues)
-            + 2U * sizeof(void*);
-        for (const auto& [name, unused] : values) {
-            (void)unused;
-            value_bytes += sizeof(VhdlPslSampleValues::value_type)
-                + 3U * sizeof(void*) + 2U * name.size();
-        }
-        if (value_bytes
-            > std::numeric_limits<std::size_t>::max() - additional_storage) {
-            throw VhdlPslResourceError { VhdlPslResourceKind::storage_bytes,
-                limits_.maximum_storage_bytes };
-        }
-        additional_storage += value_bytes;
+    const auto value_bytes = 2U * sizeof(VhdlPslClockedSample)
+        + sizeof(VhdlPslSampleValues) + 2U * sizeof(void*)
+        + values.size() * sizeof(VhdlPslTruth);
+    if (value_bytes
+        > std::numeric_limits<std::size_t>::max() - additional_storage) {
+        throw VhdlPslResourceError { VhdlPslResourceKind::storage_bytes,
+            limits_.maximum_storage_bytes };
     }
-    for (std::size_t index = 0U; index < monitors_.size(); ++index) {
-        if (!monitors_[index].enabled || !clock_edge(monitors_[index])) {
-            continue;
-        }
-        const auto& plan = monitors_[index].plan;
-        const auto attempt_bytes = 2U * sizeof(ActiveAttempt)
-            + 2U * sizeof(VhdlPslAttemptSnapshot)
-            + 2U * (plan.identity.size() + plan.instance_identity.size() + plan.clock_identity.size());
-        if (attempt_bytes
-            > std::numeric_limits<std::size_t>::max() - additional_storage) {
-            throw VhdlPslResourceError { VhdlPslResourceKind::storage_bytes,
-                limits_.maximum_storage_bytes };
-        }
-        additional_storage += attempt_bytes;
-    }
+    additional_storage += value_bytes;
     if (additional_storage > limits_.maximum_storage_bytes - storage_bytes_) {
         throw VhdlPslResourceError { VhdlPslResourceKind::storage_bytes,
             limits_.maximum_storage_bytes };
@@ -341,42 +305,17 @@ void VhdlPslAttemptEngine::observe(
     storage_bytes_ += additional_storage;
     last_time_ = time;
     last_delta_ = delta;
-    for (auto& binding : clock_bindings_) {
-        if (binding.current_present) {
-            binding.previous = binding.current;
-        }
-    }
-    if (spawning == 0U && active_count_ == 0U) {
-        return;
-    }
-    auto retained_values = sampled_clocks == 0U
-        ? std::shared_ptr<const VhdlPslSampleValues> { }
-        : std::make_shared<const VhdlPslSampleValues>(std::move(values));
-    const auto& current_values = retained_values ? *retained_values : values;
-    for (auto& binding : clock_bindings_) {
-        if (!binding.append_sample) {
-            continue;
-        }
-        binding.samples.push_back(
-            VhdlPslClockedSample { time, delta, retained_values });
-    }
+    binding.samples.push_back(VhdlPslClockedSample { time, delta,
+        std::make_shared<const VhdlPslSampleValues>(std::move(values)) });
 
     std::size_t evaluation_count { };
-    for (std::size_t index = 0U; index < monitors_.size(); ++index) {
+    const auto group = found->second;
+    for (const auto index : clock_bindings_[group].monitors) {
         auto& monitor = monitors_[index];
-        if (!monitor.enabled) {
+        if (!spawns(monitor, clock_bindings_[group].samples.size() == 1U)) {
             continue;
         }
-        const auto edge = clock_edge(monitor);
-        if (!edge && monitor.active_attempts == 0U) {
-            continue;
-        }
-        if (!edge) {
-            evaluate_active(index, false, current_values, time, delta, false,
-                evaluation_count);
-            continue;
-        }
-        auto& history = clock_bindings_[monitor.clock_binding].samples;
+        auto& history = clock_bindings_[group].samples;
         VhdlPslAttemptSnapshot snapshot;
         snapshot.attempt = next_attempt_++;
         snapshot.monitor = monitor.plan.identity;
@@ -395,8 +334,29 @@ void VhdlPslAttemptEngine::observe(
             ActiveAttempt { index, attempts_.size() - 1U, true });
         ++active_count_;
         ++monitor.active_attempts;
-        evaluate_active(index, true, *history.back().values, time, delta,
-            false, evaluation_count);
+        const auto current = history.back().values;
+        evaluate_active(index, true, *current, time, delta, false,
+            evaluation_count);
+    }
+}
+
+void VhdlPslAttemptEngine::sample_asynchronous(
+    const std::string_view clock_identity, const VhdlPslSampleValues& values,
+    const SimulationTick time, const std::uint64_t delta)
+{
+    const auto found = clock_binding_index_.find(std::string { clock_identity });
+    if (found == clock_binding_index_.end() || active_count_ == 0U) {
+        return;
+    }
+    last_time_ = time;
+    last_delta_ = delta;
+    std::size_t evaluation_count { };
+    for (const auto index : clock_bindings_[found->second].monitors) {
+        if (!monitors_[index].enabled || monitors_[index].active_attempts == 0U) {
+            continue;
+        }
+        evaluate_active(index, false, values, time, delta, false,
+            evaluation_count);
     }
 }
 
@@ -419,12 +379,6 @@ void VhdlPslAttemptEngine::reset() noexcept
     active_.clear();
     attempts_.clear();
     for (auto& binding : clock_bindings_) {
-        binding.previous = VhdlPslTruth::unknown;
-        binding.current = VhdlPslTruth::unknown;
-        binding.current_present = false;
-        binding.rising_edge = false;
-        binding.falling_edge = false;
-        binding.append_sample = false;
         binding.samples.clear();
     }
     for (auto& monitor : monitors_) {
@@ -435,6 +389,59 @@ void VhdlPslAttemptEngine::reset() noexcept
     storage_bytes_ = monitor_storage_bytes_;
     last_time_ = 0U;
     last_delta_ = 0U;
+}
+
+void VhdlPslAttemptEngine::run_state_io(RunStateArchive& archive)
+{
+    archive.sized(monitors_, [&](Monitor& monitor) {
+        archive.io(monitor.active_attempts);
+        archive.io(monitor.enabled);
+    });
+    archive.sized(clock_bindings_, [&](ClockBinding& binding) {
+        auto size = static_cast<std::uint64_t>(binding.samples.size());
+        size = archive.count(size);
+        if (archive.loading()) {
+            if (!archive.ok() || size > limits_.maximum_history_samples) {
+                archive.fail("VHDL PSL sample history exceeds its limit");
+                return;
+            }
+            binding.samples.clear();
+            binding.samples.resize(static_cast<std::size_t>(size));
+        }
+        for (auto& sample : binding.samples) {
+            if (!archive.ok()) {
+                return;
+            }
+            archive.io(sample.time);
+            archive.io(sample.delta);
+            VhdlPslSampleValues values;
+            if (archive.saving() && sample.values) {
+                values = *sample.values;
+            }
+            archive.io(values);
+            if (archive.loading()) {
+                sample.values = std::make_shared<const VhdlPslSampleValues>(
+                    std::move(values));
+            }
+        }
+    });
+    archive.io(active_);
+    archive.io(attempts_);
+    archive.io(next_attempt_);
+    archive.io(active_count_);
+    archive.io(enabled_monitor_count_);
+    archive.io(storage_bytes_);
+    archive.io(last_time_);
+    archive.io(last_delta_);
+    if (archive.loading() && archive.ok()) {
+        for (const auto& active : active_) {
+            if (active.monitor >= monitors_.size()
+                || active.snapshot >= attempts_.size()) {
+                archive.fail("a VHDL PSL attempt names no monitor of the design");
+                return;
+            }
+        }
+    }
 }
 
 const std::vector<VhdlPslAttemptSnapshot>& VhdlPslAttemptEngine::attempts() const

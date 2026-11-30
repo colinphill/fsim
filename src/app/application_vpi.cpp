@@ -1984,9 +1984,8 @@ std::optional<runtime::SystemVerilogVpiObjectKind> vpi_statement_scope_kind(
 }
 
 // Publishes the scopes the statements make, each beneath the scope that
-// holds it (IEEE 1800-2023 9.3.5, 37.12). The loops and blocks a foreach
-// statement is written as are no scopes (12.7.3): the scopes of its body
-// are the foreach scope's.
+// holds it (IEEE 1800-2023 9.3.5, 37.12); the scopes of a foreach
+// statement's body are the foreach scope's (12.7.3).
 void publish_vpi_statement_scopes(const VpiStatementLookup& find,
     const std::vector<semantic::StatementId>& statements,
     const std::string& path, const fsim_vpi_handle_v1 owner,
@@ -2013,28 +2012,6 @@ void publish_vpi_statement_scopes(const VpiStatementLookup& find,
                     statement->nested_scope })) {
                 nested_owner = *handle;
             }
-        }
-        if (statement->foreach_collection) {
-            const auto body = [&](const auto& self,
-                                  const std::vector<semantic::StatementId>& ids)
-                -> void {
-                for (const auto child_id : ids) {
-                    const auto* const child = find(child_id);
-                    if (child == nullptr) {
-                        continue;
-                    }
-                    if (child->generated_role
-                        == support::GeneratedStatementRole::foreach_layer) {
-                        self(self, child->statements);
-                        self(self, child->else_statements);
-                        continue;
-                    }
-                    publish_vpi_statement_scopes(find, { child_id },
-                        nested_path, nested_owner, publish);
-                }
-            };
-            body(body, statement->statements);
-            continue;
         }
         publish_vpi_statement_scopes(
             find, statement->statements, nested_path, nested_owner, publish);

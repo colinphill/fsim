@@ -63,7 +63,7 @@ namespace {
             const auto* candidate = declaration(design, id);
             if (candidate != nullptr && candidate->form == vh::DeclarationForm::constant
                 && (!region || candidate->scope == *region)) {
-                result.try_emplace(support::vhdl_symbol(candidate->name).index(), candidate);
+                result.try_emplace(vh::declared_identifier_symbol(*candidate).index(), candidate);
             }
         }
         return result;
@@ -72,7 +72,7 @@ namespace {
     [[nodiscard]] const vh::Declaration* body_constant(
         const BodyConstants& constants, const vh::Declaration& specification)
     {
-        const auto found = constants.find(support::vhdl_symbol(specification.name).index());
+        const auto found = constants.find(vh::declared_identifier_symbol(specification).index());
         return found != constants.end() ? found->second : nullptr;
     }
 
@@ -181,7 +181,7 @@ namespace {
             if (item != nullptr
                 && (item->form == vh::DeclarationForm::generic_function_template
                     || item->form == vh::DeclarationForm::generic_procedure_template)) {
-                result[support::vhdl_symbol(item->name).index()].push_back(item);
+                result[vh::declared_identifier_symbol(*item).index()].push_back(item);
             }
         }
         return result;
@@ -196,7 +196,7 @@ namespace {
         const vh::Declaration& specification, const TemplateBodies& bodies,
         diagnostic::Engine& diagnostics)
     {
-        const auto found = bodies.find(support::vhdl_symbol(specification.name).index());
+        const auto found = bodies.find(vh::declared_identifier_symbol(specification).index());
         if (found != bodies.end()) {
             for (const auto* body : found->second) {
                 if (body->form == specification.form
@@ -253,7 +253,7 @@ namespace {
                 const auto* const candidate = declaration(design, id);
                 if (candidate != nullptr && candidate->callable
                     && candidate->callable->defined) {
-                    bodies.emplace(support::vhdl_symbol(candidate->name).index(), candidate);
+                    bodies.emplace(vh::declared_identifier_symbol(*candidate).index(), candidate);
                 }
             }
             for (const auto id : type->protected_members) {
@@ -265,7 +265,7 @@ namespace {
                 }
                 std::size_t conforming { };
                 const auto [first, last]
-                    = bodies.equal_range(support::vhdl_symbol(member->name).index());
+                    = bodies.equal_range(vh::declared_identifier_symbol(*member).index());
                 for (auto candidate = first; candidate != last; ++candidate) {
                     if (candidate->second->form == member->form
                         && semantic::vhdl_specifications_conform(
@@ -341,7 +341,7 @@ namespace {
                             && (candidate->form == vh::DeclarationForm::generic_function_template
                                 || candidate->form
                                     == vh::DeclarationForm::generic_procedure_template)) {
-                            templates[support::vhdl_symbol(candidate->name).index()].push_back(
+                            templates[vh::declared_identifier_symbol(*candidate).index()].push_back(
                                 candidate);
                         }
                     }

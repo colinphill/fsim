@@ -504,11 +504,12 @@ public:
     named_systemverilog_type(
         const sv::TypeReference&, ScopeId use_scope) const;
 
-    /// `X::name` where type parameter X is bound to a class: the typedef
-    /// that class declares, to be resolved in the unit its actuals derive
-    /// (IEEE 1800-2017 8.25.1).
+    /// `X::name` where type parameter X is bound to a class, or
+    /// `C #(...)::name` written with the class's actuals: the typedef that
+    /// class declares, to be resolved in the unit its actuals derive (IEEE
+    /// 1800-2023 8.25.1). The one class-scope path (owner Q-m45-25 R3b).
     [[nodiscard]] std::optional<CompiledClassScopedTypedef>
-    systemverilog_type_parameter_scoped_typedef(
+    systemverilog_class_scoped_typedef(
         const sv::TypeReference&, ScopeId use_scope) const;
 
     /// The class handle type of the class whose class_declaration_identity
@@ -526,6 +527,45 @@ public:
     /// to. None when V is not bound here.
     [[nodiscard]] std::optional<sv::TypeReference>
     systemverilog_dependent_type(const sv::Name&, ScopeId use_scope) const;
+
+    /// The class scope a name `X::n` (or `X::c::n`) selects its last
+    /// segment in, where X is the type parameter `formal` analysis stored as
+    /// the name's qualifier (gate BD2 K3): the class X's actual binds in this
+    /// resolver's specialization (IEEE 1800-2023 8.25.1), then each nested
+    /// class the middle segments name (8.23). `member` views `spelling`.
+    /// None when X is not visible at `use_scope` or binds no class here.
+    struct DependentClassScope {
+        const sv::ClassDeclaration* bound { };
+        const sv::ClassDeclaration* scope { };
+        std::string_view member;
+        sv::TypeReference owner;
+    };
+    [[nodiscard]] std::optional<DependentClassScope>
+    systemverilog_dependent_class_scope(DeclarationId formal,
+        std::string_view spelling, std::uint64_t source_order,
+        ScopeId use_scope, std::string_view reader) const;
+
+    /// The declared type `declared` (at `declared_scope`) of a member of
+    /// the class whose canonical identity is `declaring` (a property, a
+    /// method's return type) as a value of the class handle type
+    /// `receiver` sees it (IEEE 1800-2023 8.25, 8.13): resolved in the unit
+    /// the receiver's actuals derive along its extends clauses up to
+    /// `declaring`. None when no actual binds on the way (the declared type
+    /// holds) or `declaring` is not the receiver's class or a base of it.
+    [[nodiscard]] std::optional<sv::TypeReference>
+    systemverilog_receiver_member_type(const sv::TypeReference& receiver,
+        std::string_view declaring, const sv::TypeReference& declared,
+        ScopeId declared_scope) const;
+    /// The class among the class of the handle type `receiver` and its
+    /// bases (IEEE 1800-2023 8.13) that `accepts`, nearest first: a base
+    /// named by a type parameter (`extends T`) is the class the receiver's
+    /// actuals bind T to (8.25). Null when none accepts. `self`: the
+    /// receiver is `this` (8.11) of the specialization this resolver's unit
+    /// binds, which binds the class's own parameters.
+    [[nodiscard]] const sv::ClassDeclaration* systemverilog_receiver_class(
+        const sv::TypeReference& receiver,
+        const std::function<bool(const sv::ClassDeclaration&)>& accepts,
+        bool self = false) const;
 
     /// The actuals the class type `owner` (`E#(e_t)`) binds the parameters
     /// of its class `declaration` to, for the unit its members resolve in
@@ -737,6 +777,25 @@ public:
         std::string_view name) const;
 
 private:
+    // The class among `start` and its bases (extends clauses, IEEE
+    // 1800-2023 8.13) that `stop` accepts, and the actuals the class type
+    // `owner` of `start` and the clauses bind on the way, each clause's
+    // folded in the unit the actuals so far derive (8.25). `self`: `owner`
+    // is `this` of the specialization of `start` this resolver's unit binds.
+    struct ClassChainScope {
+        const sv::ClassDeclaration* declaring { };
+        std::vector<SpecializedHirActualIdentity> actuals;
+    };
+    [[nodiscard]] std::optional<ClassChainScope>
+    systemverilog_class_chain_scope(const sv::ClassDeclaration& start,
+        const sv::TypeReference& owner,
+        const std::function<bool(const sv::ClassDeclaration&)>& stop,
+        bool self = false) const;
+    // The class unit `actuals` derive from this resolver's unit; null when
+    // there are none.
+    [[nodiscard]] std::shared_ptr<const SpecializedHirUnit>
+    derive_class_scope_unit(
+        std::span<const SpecializedHirActualIdentity> actuals) const;
     /// `stored_declaration`: the declaration the reference names, as analysis
     /// stored it (a scoped name's type-parameter qualifier, gate BD2 K3),
     /// selected instead of looking the reference's spelling up.

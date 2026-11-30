@@ -1133,8 +1133,107 @@ endmodule
     config.source_sets.front().files = { multiple };
     fsim::diagnostic::Engine multiple_diagnostics;
     assert(!fsim::app::build_project(config, multiple_diagnostics));
+    // A string has one dimension (IEEE 1800-2023 12.7.3).
+    assert(has_diagnostic(multiple_diagnostics, "FSIM-SV-SEM-420"));
+
+    // The second position iterates the characters of a string no loop
+    // variable selects: the first is omitted (12.7.3).
+    const auto unselected = statements / "unselected-element.sv";
+    write_text(unselected,
+        "module assignment_revision(output logic [31:0] result); "
+        "string names[2]; initial foreach (names[, k]) result = k; "
+        "endmodule\n");
+    config.project.name = "sv-2023-foreach-unselected-element";
+    config.source_sets.front().files = { unselected };
+    fsim::diagnostic::Engine unselected_diagnostics;
+    assert(!fsim::app::build_project(config, unselected_diagnostics));
     assert(has_diagnostic(
-        multiple_diagnostics, "FSIM-ELAB-SVFOREACH-001"));
+        unselected_diagnostics, "FSIM-ELAB-SVFOREACH-001"));
+
+    // "It shall be an error for any loop variable to have the same
+    // identifier as the array" (12.7.3).
+    const auto same_name = statements / "same-identifier.sv";
+    write_text(same_name,
+        "module assignment_revision(output logic [31:0] result); "
+        "int values[2]; initial foreach (values[values]) result = 1; "
+        "endmodule\n");
+    config.project.name = "sv-2023-foreach-same-identifier";
+    config.source_sets.front().files = { same_name };
+    fsim::diagnostic::Engine same_name_diagnostics;
+    assert(!fsim::app::build_project(config, same_name_diagnostics));
+    assert(has_diagnostic(
+        same_name_diagnostics, "FSIM-ELAB-SVFOREACH-003"));
+
+    // More loop variables than the array's dimensions, unpacked then
+    // packed (12.7.3): one error per foreach statement. An integer atom
+    // element has one [n-1:0] dimension (7.4.1, 20.7): `atoms[i, j]` is
+    // legal, `atoms[i, j, k]` is not.
+    const auto excess = statements / "excess-dimensions.sv";
+    write_text(excess,
+        "module assignment_revision(output logic [31:0] result); "
+        "logic one_dimension[10]; logic [3:0][2:1] packed_dimensions; "
+        "logic [3:0] packed_vector; int atoms[2]; initial begin "
+        "foreach (atoms[i, j]) begin end "
+        "foreach (atoms[i, j, k]) begin end "
+        "foreach (one_dimension[i, j]) begin end "
+        "foreach (one_dimension[, k]) begin end "
+        "foreach (packed_dimensions[packed_i, packed_j]) begin end "
+        "foreach (packed_vector[packed_i, packed_j]) begin end "
+        "result = 0; end endmodule\n");
+    config.project.name = "sv-2023-foreach-excess-dimensions";
+    config.source_sets.front().files = { excess };
+    fsim::diagnostic::Engine excess_diagnostics;
+    assert(!fsim::app::build_project(config, excess_diagnostics));
+    assert(std::ranges::count_if(excess_diagnostics.diagnostics(),
+               [](const auto& diagnostic) {
+                   return diagnostic.code == "FSIM-SV-SEM-420";
+               })
+        == 4);
+
+    // An integral element's own dimension (6.11.1, 20.7, owner Q-m45-33):
+    // an enumeration and a packed structure or union have one, a packed
+    // array over an enumeration its own and the enumeration's. Each legal
+    // foreach is followed by one with a loop variable too many.
+    const auto element_rank = statements / "excess-element-dimensions.sv";
+    write_text(element_rank,
+        "module assignment_revision(output logic [31:0] result); "
+        "typedef enum {A0, A1} ei_t; typedef enum logic [3:0] {B0, B1} el_t; "
+        "typedef struct packed { bit [3:0] a; bit [3:0] b; } ps_t; "
+        "typedef union packed { bit [7:0] a; byte b; } pu_t; "
+        "ei_t ei[2]; el_t el[2]; ei_t [1:0] epa[2]; ps_t ps[2]; pu_t pu[2]; "
+        "ps_t [1:0] pspa[2]; initial begin "
+        "foreach (ei[i, j]) begin end foreach (ei[i, j, k]) begin end "
+        "foreach (el[i, j]) begin end foreach (el[i, j, k]) begin end "
+        "foreach (epa[i, j, k]) begin end "
+        "foreach (epa[i, j, k, l]) begin end "
+        "foreach (ps[i, j]) begin end foreach (ps[i, j, k]) begin end "
+        "foreach (pu[i, j]) begin end foreach (pu[i, j, k]) begin end "
+        "foreach (pspa[i, j, k]) begin end "
+        "foreach (pspa[i, j, k, l]) begin end "
+        "result = 0; end endmodule\n");
+    config.project.name = "sv-2023-foreach-excess-element-dimensions";
+    config.source_sets.front().files = { element_rank };
+    fsim::diagnostic::Engine element_rank_diagnostics;
+    assert(!fsim::app::build_project(config, element_rank_diagnostics));
+    assert(std::ranges::count_if(element_rank_diagnostics.diagnostics(),
+               [](const auto& diagnostic) {
+                   return diagnostic.code == "FSIM-SV-SEM-420";
+               })
+        == 6);
+
+    // The same rule at analysis for a property through a class handle in
+    // code that is never called (12.7.3, 8.4): a task no process calls.
+    const auto handle_excess = statements / "excess-handle-dimensions.sv";
+    write_text(handle_excess,
+        "class holder; logic m[2]; endclass\n"
+        "module assignment_revision(output logic [31:0] result); "
+        "task automatic never(holder h); foreach (h.m[i, j]) result = i; "
+        "endtask initial result = 0; endmodule\n");
+    config.project.name = "sv-2023-foreach-excess-handle-dimensions";
+    config.source_sets.front().files = { handle_excess };
+    fsim::diagnostic::Engine handle_excess_diagnostics;
+    assert(!fsim::app::check_project(config, handle_excess_diagnostics));
+    assert(has_diagnostic(handle_excess_diagnostics, "FSIM-SV-SEM-420"));
 
     const auto write_index = statements / "write-index.sv";
     write_text(

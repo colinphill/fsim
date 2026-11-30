@@ -6,7 +6,6 @@
 
 #include "fsim/compiler/object_cache.hpp"
 #include "fsim/runtime/simir.hpp"
-#include "fsim/frontend/class_specialization.hpp"
 #include "fsim/frontend/coverage_persistence.hpp"
 #include "fsim/frontend/parser.hpp"
 #include "fsim/frontend/preprocessor.hpp"
@@ -73,30 +72,41 @@ struct BinaryPayloadReadResult {
 
 class VhdlPslExecution {
 public:
-    using SignalReader = std::function<runtime::PackedLogic4(
-        runtime::simir::SignalId)>;
-
     VhdlPslExecution(
         const semantic::vhdl::Hir& hir,
         const semantic::Model& semantics,
-        const elaboration::ElaboratedDesign& design,
-        const semantic::design::DesignIr& design_ir,
-        SignalReader reader);
+        const semantic::design::DesignIr& design_ir);
     ~VhdlPslExecution();
     VhdlPslExecution(const VhdlPslExecution&) = delete;
     VhdlPslExecution& operator=(const VhdlPslExecution&) = delete;
 
-    void observe(runtime::SimulationTick time, std::uint64_t delta);
+    /// A VhdlPslSample run by `process`, a synthesized PSL sampling process
+    /// (gate BD2 F-K-V123): a tick of its sampling group (IEEE 1850-2010
+    /// 5.3), or an async_abort condition (6.2.1.5.1).
+    void sample(runtime::simir::ProcessId process,
+        const runtime::simir::VhdlPslSample& operation,
+        std::span<const bool> leaves, std::span<const std::string> reports,
+        runtime::SimulationTick time, std::uint64_t delta);
     void finish(runtime::SimulationTick time, std::uint64_t delta);
     /// The design has PSL directives to evaluate.
     [[nodiscard]] bool active() const noexcept;
     [[nodiscard]] const std::vector<runtime::VhdlPslAttemptSnapshot>&
     attempts() const noexcept;
+    /// The source span of the directive an attempt's stable source identity
+    /// names.
+    [[nodiscard]] std::optional<semantic::SourceSpanId> directive_source(
+        std::uint32_t source_identity) const;
     [[nodiscard]] std::vector<ConcurrentAssertionCoverage> coverage() const;
     [[nodiscard]] bool apply_api(
         runtime::simir::VhdlPslApiKind kind,
         std::optional<bool> enable = std::nullopt);
     void set_completion_hook(runtime::VhdlPslCompletionHook hook);
+    /// The run state (IEEE 1076-2019 20.7-20.9): the attempts, the report
+    /// Strings of the latest tick of each group, the coverage counts and the
+    /// directive controls (section app.vhdl_psl).
+    void run_state_io(runtime::RunStateArchive& archive);
+    /// Returns to the state before the first tick.
+    void clear_run_state();
 
 private:
     struct Impl;
@@ -386,9 +396,7 @@ void complete_vhdl_executable_hir(
 
 [[nodiscard]] semantic::sv::Hir build_systemverilog_hir(
     const frontend::ParsedDesign& parsed,
-    semantic::Model& semantics,
-    std::span<frontend::SystemVerilogClassSpecialization>
-        class_specializations = { });
+    semantic::Model& semantics);
 
 /// Non-owning functional-coverage inventory over the compiled SystemVerilog
 /// HIR. Declarations remain owned by their unit or class and mutable instance
@@ -743,8 +751,6 @@ struct CompiledUnitAvailability {
 /// this syntax workspace before the compilation API returns.
 struct CompilationWorkspace final : CheckedProject {
     frontend::ParsedDesign parsed;
-    std::vector<frontend::SystemVerilogClassSpecialization>
-        systemverilog_class_specializations;
     std::vector<semantic::CompiledDesign> mapped_compiled_designs;
     // The units of the mapped libraries loaded for this compile, by their
     // metadata index: the environment of the analysis-order check (13.5).

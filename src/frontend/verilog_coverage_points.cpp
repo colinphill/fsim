@@ -58,6 +58,8 @@ bool is_executable_verilog_statement_kind(
     case frontend::StatementKind::Null:
     // A point of a concurrent assertion's generated monitor.
     case frontend::StatementKind::SvaMarker:
+    // The sampling statement of a PSL directive's synthesized process.
+    case frontend::StatementKind::PslSample:
         return false;
     case frontend::StatementKind::Assignment:
     case frontend::StatementKind::Force:

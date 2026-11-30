@@ -46,7 +46,9 @@ enum class TraceChannel : std::uint8_t {
     elab_parameters,
     hir_lower_failures,
     hir_sv_value_path,
+    hir_sv_signed,
     vhdl_operator_undecided,
+    sv_constraint_binding,
 };
 
 struct TraceChannelInfo {
@@ -130,11 +132,19 @@ inline constexpr std::array trace_channels {
     TraceChannelInfo { TraceChannel::hir_sv_value_path, "hir-sv-value-path",
         "lowering: SystemVerilog structured value paths rejected, their "
         "leaf shapes and copy-out refusals (7.2, 7.4)" },
+    TraceChannelInfo { TraceChannel::hir_sv_signed, "hir-sv-signed",
+        "lowering: the receiver type a SystemVerilog array reduction's "
+        "signedness is read from (7.12.3, 11.8.1)" },
     TraceChannelInfo { TraceChannel::vhdl_operator_undecided,
         "vhdl-operator-undecided",
         "typing census: each VHDL operator node typing leaves with neither "
         "a predefined operation nor a declared function (12.5), with the "
         "operator and the reason" },
+    TraceChannelInfo { TraceChannel::sv_constraint_binding,
+        "sv-constraint-binding",
+        "specialization: each class constraint name bound in each "
+        "specialization deriving its class (18.5), and each binding that "
+        "differs from the one the compiled HIR held" },
 };
 
 static_assert(trace_channels.size() < 64U);

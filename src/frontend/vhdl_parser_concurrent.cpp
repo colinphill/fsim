@@ -14,6 +14,7 @@ GenerateRegion VhdlParser::parse_vhdl_conditional_generate(
   const Token& start) {
   GenerateRegion result;
   result.then_scope = vhdl_name(label.text);
+  result.vhdl_label_spelling = vhdl_written_spelling(label);
   result.else_scope = result.then_scope;
   // `[alternative_label :] condition generate ... [end [alternative_label];]`
   // (IEEE 1076-2008 11.8): each branch may have its own label and end.
@@ -61,6 +62,7 @@ GenerateRegion VhdlParser::parse_vhdl_conditional_generate(
         "use separate VHDL-93 if-generate statements");
     GenerateRegion alternative;
     alternative.then_scope = result.then_scope;
+    alternative.vhdl_label_spelling = result.vhdl_label_spelling;
     alternative.else_scope = result.then_scope;
     alternative_label();
     alternative.condition = parse_expression();
@@ -106,8 +108,10 @@ GenerateRegion VhdlParser::parse_vhdl_iterative_generate(
   GenerateRegion result;
   result.kind = GenerateKind::Iterative;
   result.then_scope = vhdl_name(label.text);
+  result.vhdl_label_spelling = vhdl_written_spelling(label);
   const auto variable = expect_identifier("generate loop variable");
   result.variable = vhdl_name(variable.text);
+  result.vhdl_variable_spelling = vhdl_written_spelling(variable);
   expect_keyword("in", true, "FSIM-VHDL-PARSE-062");
   result.initial = parse_expression();
   if (result.initial.kind == ExpressionKind::Identifier
@@ -203,6 +207,7 @@ GenerateRegion VhdlParser::parse_vhdl_selection_generate(
   // The statement's label names it, as for the other generate statements
   // (IEEE 1076-2008 11.8; a block configuration names it, 3.4.2).
   result.then_scope = vhdl_name(label.text);
+  result.vhdl_label_spelling = vhdl_written_spelling(label);
   result.condition = parse_expression();
   expect_keyword("generate", true, "FSIM-VHDL-PARSE-069");
   bool saw_default = false;
@@ -220,10 +225,13 @@ GenerateRegion VhdlParser::parse_vhdl_selection_generate(
     // the alternative is named by the generate label.
     if (match_keyword("when", true)) {
       if (at(TokenKind::Identifier) && at(TokenKind::Colon, 1)) {
-        alternative.scope = vhdl_name(advance().text);
+        const auto written_label = advance();
+        alternative.scope = vhdl_name(written_label.text);
+        alternative.vhdl_scope_spelling = vhdl_written_spelling(written_label);
         advance();
       } else {
         alternative.scope = vhdl_name(label.text);
+        alternative.vhdl_scope_spelling = vhdl_written_spelling(label);
       }
     } else {
       if (!(at(TokenKind::Identifier)
@@ -237,6 +245,8 @@ GenerateRegion VhdlParser::parse_vhdl_selection_generate(
       const auto alternative_label =
           expect_identifier("case-generate alternative label");
       alternative.scope = vhdl_name(alternative_label.text);
+      alternative.vhdl_scope_spelling =
+          vhdl_written_spelling(alternative_label);
       expect(
           TokenKind::Colon,
           "':' after case-generate alternative label",
@@ -330,6 +340,7 @@ GenerateRegion VhdlParser::parse_vhdl_static_block(
   GenerateRegion result;
   result.kind = GenerateKind::StaticBlock;
   result.then_scope = vhdl_name(label.text);
+  result.vhdl_label_spelling = vhdl_written_spelling(label);
   if (match(TokenKind::LeftParen)) {
     const auto guard_start = current();
     result.condition = parse_expression();
@@ -364,6 +375,8 @@ GenerateRegion VhdlParser::parse_vhdl_static_block(
   }
   (void)match_keyword("is", true);
   DesignUnit interface;
+  const VhdlDeclarationIndexes::Frame interface_declarations{
+      declaration_indexes_, interface};
   Instance associations;
   if (match_keyword("generic", true)) {
     parse_vhdl_generics(interface, previous());
@@ -526,6 +539,8 @@ GenerateRegion VhdlParser::parse_vhdl_static_block(
 bool VhdlParser::parse_vhdl_generate_declarations(
     GenerateBody& body,
     const VhdlComponentDeclarationRegion region) {
+  const VhdlDeclarationIndexes::Frame body_declarations{
+      declaration_indexes_, body};
   struct GeneratedDeclarationName {
     std::string name;
     std::string family;
@@ -629,6 +644,8 @@ bool VhdlParser::parse_vhdl_generate_declarations(
     if (match_keyword("type", true)) {
       parsed = true;
       DesignUnit declarations;
+      const VhdlDeclarationIndexes::Frame declarations_declarations{
+          declaration_indexes_, declarations};
       declarations.type_aliases =
           std::move(body.type_aliases);
       parse_type_declaration(
@@ -640,6 +657,8 @@ bool VhdlParser::parse_vhdl_generate_declarations(
     if (match_keyword("subtype", true)) {
       parsed = true;
       DesignUnit declarations;
+      const VhdlDeclarationIndexes::Frame declarations_declarations{
+          declaration_indexes_, declarations};
       declarations.type_aliases =
           std::move(body.type_aliases);
       parse_subtype_declaration(
@@ -667,6 +686,8 @@ bool VhdlParser::parse_vhdl_generate_declarations(
     if (match_keyword("generic", true)) {
       parsed = true;
       DesignUnit declarations;
+      const VhdlDeclarationIndexes::Frame declarations_declarations{
+          declaration_indexes_, declarations};
       declarations.generic_function_templates =
           std::move(body.generic_function_templates);
       declarations.generic_procedure_templates =
@@ -682,6 +703,8 @@ bool VhdlParser::parse_vhdl_generate_declarations(
     if (match_keyword("function", true)) {
       parsed = true;
       DesignUnit declarations;
+      const VhdlDeclarationIndexes::Frame declarations_declarations{
+          declaration_indexes_, declarations};
       declarations.functions = std::move(body.functions);
       declarations.procedures = std::move(body.procedures);
       declarations.generic_function_instances =
@@ -701,6 +724,8 @@ bool VhdlParser::parse_vhdl_generate_declarations(
     if (match_keyword("procedure", true)) {
       parsed = true;
       DesignUnit declarations;
+      const VhdlDeclarationIndexes::Frame declarations_declarations{
+          declaration_indexes_, declarations};
       declarations.functions = std::move(body.functions);
       declarations.procedures = std::move(body.procedures);
       declarations.generic_function_instances =
@@ -763,6 +788,8 @@ bool VhdlParser::parse_vhdl_generate_declarations(
     if (match_keyword("attribute", true)) {
       parsed = true;
       DesignUnit declarations;
+      const VhdlDeclarationIndexes::Frame declarations_declarations{
+          declaration_indexes_, declarations};
       declarations.vhdl_attributes = std::move(body.vhdl_attributes);
       declarations.vhdl_groups = std::move(body.vhdl_groups);
       parse_vhdl_attribute_declaration(declarations, previous());
@@ -773,6 +800,8 @@ bool VhdlParser::parse_vhdl_generate_declarations(
     if (match_keyword("group", true)) {
       parsed = true;
       DesignUnit declarations;
+      const VhdlDeclarationIndexes::Frame declarations_declarations{
+          declaration_indexes_, declarations};
       declarations.vhdl_attributes = std::move(body.vhdl_attributes);
       declarations.vhdl_groups = std::move(body.vhdl_groups);
       parse_vhdl_group_declaration(declarations, previous());
@@ -806,6 +835,8 @@ bool VhdlParser::parse_vhdl_generate_declarations(
       // 1076-2008 3.3.2, 11.2, 11.8).
       parsed = true;
       DesignUnit declarations;
+      const VhdlDeclarationIndexes::Frame declarations_declarations{
+          declaration_indexes_, declarations};
       declarations.variables = std::move(body.variables);
       declarations.signals = std::move(body.signals);
       declarations.parameters = std::move(body.constants);
@@ -859,20 +890,13 @@ void VhdlParser::parse_vhdl_generate_constant(
       "FSIM-VHDL-PARSE-085");
   for (const auto& name : names) {
     const auto canonical = vhdl_name(name.text);
-    vhdl_object_classes_.insert_or_assign(canonical, "constant");
-    const bool duplicate =
-        std::any_of(
-            body.constants.begin(),
-            body.constants.end(),
-            [&](const ParameterDeclaration& constant) {
-              return constant.name == canonical;
-            })
-        || std::any_of(
-            body.signals.begin(),
-            body.signals.end(),
-            [&](const SignalDeclaration& signal) {
-              return signal.name == canonical;
-            });
+    vhdl_object_classes_.insert_or_assign(vhdl_identity_key(name), "constant");
+    // The same identifier (15.4: \s\ and s differ) declared twice.
+    const auto identity = vhdl_identity_key(name);
+    const bool duplicate = vhdl_declares(
+            "vhdl-generate-constant-duplicate", body.constants, identity)
+        || vhdl_declares("vhdl-generate-constant-signal-conflict",
+            body.signals, identity);
     if (duplicate) {
       error(
           name,
@@ -889,6 +913,7 @@ void VhdlParser::parse_vhdl_generate_constant(
         span_from(start, previous()),
         ParameterKind::Value,
         std::nullopt});
+    body.constants.back().vhdl_spelling = vhdl_written_spelling(name);
   }
 }
 
@@ -1147,6 +1172,14 @@ void VhdlParser::parse_vhdl_port_map(
 // for the port map of a binding indication (IEEE 1076-2019 7.3.2.3, 6.5.7.1).
 void VhdlParser::parse_vhdl_port_associations(
     std::vector<PortConnection>& connections) {
+  const VhdlDeclarationIndexes::Frame connection_frame{
+      declaration_indexes_, connections};
+  const auto port_key = [](const PortConnection& existing) {
+    return existing.port.value_or(std::string{});
+  };
+  const auto named = [](const PortConnection& existing) {
+    return existing.port.has_value();
+  };
   bool saw_named_port = false;
   // Individual association of formal subelements (IEEE 1076-2008 6.5.7.1):
   // `d(7) => x, d(6 downto 0) => y` or `p.field => z`. The parts of one
@@ -1157,6 +1190,8 @@ void VhdlParser::parse_vhdl_port_associations(
     std::string port;
   };
   std::vector<SubelementGroup> subelement_groups;
+  const VhdlDeclarationIndexes::Frame subelement_group_frame{
+      declaration_indexes_, subelement_groups};
   // A formal part that selects subelements: a port name followed by a chain
   // of record elements `.f` and parenthesized indexes or slices `(1)`,
   // `(7 downto 0)`, then `=>` (IEEE 1076-2019 6.5.7.1, 6.5.7.3), as in
@@ -1212,7 +1247,9 @@ void VhdlParser::parse_vhdl_port_associations(
         if (match(TokenKind::Dot)) {
           auto element = advance();
           path.push_back({ true, element,
-              Expression { ExpressionKind::Identifier, vhdl_name(element.text),
+              // The element's lexical form (IEEE 1076-2019 15.4.3).
+              Expression { ExpressionKind::Identifier,
+                  support::canonical_vhdl_spelling(element.text),
                   { }, element.span } });
         } else if (match(TokenKind::LeftParen)) {
           auto left = parse_expression();
@@ -1246,13 +1283,22 @@ void VhdlParser::parse_vhdl_port_associations(
         return marked_expression(support::ExpressionMarker::vhdl_inertial, { },
             { std::move(value) }, cover(keyword.span, previous().span));
       }();
-      auto group = std::ranges::find(
-          subelement_groups, port, &SubelementGroup::port);
+      const auto* const found_group = declaration_indexes_.find(
+          "vhdl-port-subelement-group", subelement_groups,
+          VhdlDeclarationIndexes::Key::name, port,
+          [](const SubelementGroup& existing) -> const std::string& {
+            return existing.port;
+          },
+          [](const SubelementGroup&) { return true; });
+      auto group = found_group == nullptr
+          ? subelement_groups.end()
+          : subelement_groups.begin()
+              + static_cast<std::ptrdiff_t>(
+                  found_group - subelement_groups.data());
       if (group == subelement_groups.end()) {
-        if (std::ranges::any_of(connections,
-                [&](const PortConnection& existing) {
-                  return existing.port == port;
-                })) {
+        if (declaration_indexes_.find("vhdl-port-association-duplicate",
+                connections, VhdlDeclarationIndexes::Key::name, port,
+                port_key, named) != nullptr) {
           error(actual_start, "FSIM-VHDL-SEM-078",
               "duplicate named port actual '" + port + "'");
         }
@@ -1288,8 +1334,9 @@ void VhdlParser::parse_vhdl_port_associations(
           };
       for (std::size_t step { }; step + 1U < path.size(); ++step) {
         const auto& outer = path[step];
-        const auto name = outer.element ? vhdl_name(outer.token.text)
-                                        : std::string { };
+        const auto name = outer.element
+            ? support::canonical_vhdl_spelling(outer.token.text)
+            : std::string { };
         const auto name_marker = outer.element
             ? support::ExpressionMarker::none
             : support::ExpressionMarker::vhdl_array_choice;
@@ -1342,11 +1389,9 @@ void VhdlParser::parse_vhdl_port_associations(
     auto connection = parse_vhdl_port_connection();
     if (connection.port) {
       saw_named_port = true;
-      if (std::ranges::any_of(
-              connections,
-              [&](const PortConnection& existing) {
-                return existing.port == connection.port;
-              })) {
+      if (declaration_indexes_.find("vhdl-port-association-duplicate",
+              connections, VhdlDeclarationIndexes::Key::name,
+              *connection.port, port_key, named) != nullptr) {
         error(
             actual_start,
             "FSIM-VHDL-SEM-078",
@@ -1688,6 +1733,8 @@ Process VhdlParser::parse_process(
   const auto start =
       expect_keyword("process", true, "FSIM-VHDL-PARSE-019");
   Process process;
+  const VhdlDeclarationIndexes::Frame process_declarations{
+      declaration_indexes_, process};
   process.kind = ProcessKind::VhdlProcess;
   process.vhdl_postponed = postponed;
   process.name = label ? vhdl_name(label->text) : std::string{};
@@ -1732,6 +1779,15 @@ Process VhdlParser::parse_process(
         if (expression.vhdl_selected_name_spelling) {
           process.sensitivities.back().vhdl_spelling
               = *expression.vhdl_selected_name_spelling;
+        }
+        // A selected name (`p.e`: a record element, or an expanded name)
+        // keeps its expression, as a wait statement's sensitivity clause
+        // does: the list is the sensitivity of the equivalent wait (IEEE
+        // 1076-2019 11.3), and typing gives the name the object it denotes
+        // (8.3), which its folded text does not (15.4.3: `p.\F\` is not
+        // `p.f`).
+        if (expression.text.find('.') != std::string::npos) {
+          process.sensitivities.back().expression = std::move(expression);
         }
       } else if (!identifier) {
         process.sensitivities.back().expression = std::move(expression);
@@ -1835,7 +1891,8 @@ Process VhdlParser::parse_process(
           type,
           initializer,
           span_from(name, previous())});
-      note_vhdl_access_object(vhdl_name(name.text), type);
+      process.variables.back().vhdl_spelling = vhdl_written_spelling(name);
+      note_vhdl_access_object(vhdl_name(name.text), vhdl_identity_key(name), type);
     }
   }
   validate_vhdl_local_declaration_names(

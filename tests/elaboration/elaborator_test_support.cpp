@@ -16,7 +16,6 @@
 #include "fsim/support/symbol.hpp"
 #include "fsim/support/vhdl_identifier.hpp"
 #include "fsim/frontend/class_resolution.hpp"
-#include "fsim/frontend/class_specialization.hpp"
 #include "fsim/frontend/coverage_resolution.hpp"
 #include "fsim/frontend/design_core.hpp"
 #include "fsim/frontend/diagnostic.hpp"
@@ -128,8 +127,6 @@ static semantic::CompiledDesign compile_test_units(frontend::ParsedDesign parsed
     class_diagnostics.clear();
     (void)frontend::resolve_systemverilog_covergroups(
         parsed, class_diagnostics);
-    auto class_specializations
-        = frontend::specialize_systemverilog_classes(parsed);
 
     workspace.semantics = app::application_detail::build_semantic_model(
         parsed, { }, { }, { });
@@ -140,7 +137,7 @@ static semantic::CompiledDesign compile_test_units(frontend::ParsedDesign parsed
     std::optional<semantic::VhdlFoldingDeferral> folding_deferral;
     folding_deferral.emplace();
     workspace.systemverilog_hir = app::application_detail::build_systemverilog_hir(
-        parsed, workspace.semantics, class_specializations.specializations);
+        parsed, workspace.semantics);
     const auto identities = app::application_detail::compiled_source_unit_identities(
         workspace, test_design_config(workspace.semantics), { });
     semantic::refresh_compiled_design_metadata(workspace);
@@ -193,6 +190,13 @@ static semantic::CompiledDesign compile_test_units(frontend::ParsedDesign parsed
             throw std::runtime_error { "test design: analysis produced invalid compiled HIR" };
         }
         semantic::stamp_vhdl_analysis(workspace, workspace.source_units);
+    }
+    // The class specializations, and the constraint names they bind, as the
+    // check step installs them (owner Q-m45-25).
+    app::application_detail::install_compiled_class_specializations(
+        workspace, diagnostics);
+    if (diagnostics.has_error()) {
+        throw TestDesignAnalysisError { test_design_errors(diagnostics) };
     }
     // The design is then built as `fsim build` builds it: the bodies of its
     // generic-mapped packages are those in the design (4.9, 13.5), copied

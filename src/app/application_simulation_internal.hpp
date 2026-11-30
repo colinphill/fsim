@@ -595,6 +595,10 @@ struct Simulation::Impl {
         std::vector<runtime::SystemVerilogClassHandle> visited;
         bool raised { };
         bool ended { };
+        // A report whose action holds UVM_EXIT ended the run (uvm_root::die,
+        // IEEE 1800.2-2020 F.2.2.2, F.7.3.2): no more phase method runs, the
+        // run phase ends, and the run finishes after the report summary.
+        bool aborted { };
     };
     UvmRunTestState uvm_run_test;
     // The request the generated UVM dispatch process takes from the host
@@ -635,9 +639,20 @@ struct Simulation::Impl {
     // 12.2.10).
     std::map<runtime::SystemVerilogClassHandle, runtime::SystemVerilogClassHandle>
         uvm_tlm_owners;
-    // The ports constructed as implementations (their port type the
-    // library's UVM_IMPLEMENTATION, IEEE 1800.2-2020 5.4.2.1).
-    std::set<runtime::SystemVerilogClassHandle> uvm_tlm_implementations;
+    // The port type, minimum and maximum connection counts each TLM port,
+    // export or imp was constructed with (uvm_port_base::new, IEEE
+    // 1800.2-2020 5.5.2.1).
+    std::map<runtime::SystemVerilogClassHandle,
+        std::tuple<std::int64_t, std::int64_t, std::int64_t>>
+        uvm_tlm_port_shapes;
+    // The implementations each TLM object reaches through its connections,
+    // as the resolution at the start of end_of_elaboration found them
+    // (1800.2-2020 5.5.2.12 size, uvm_root::phase_started); size() counts
+    // them, and before the resolution a port has none.
+    std::map<runtime::SystemVerilogClassHandle,
+        std::vector<runtime::SystemVerilogClassHandle>>
+        uvm_tlm_implementations;
+    void resolve_uvm_tlm_bindings();
     std::map<runtime::SystemVerilogClassHandle,
         std::vector<runtime::SystemVerilogClassHandle>>
         uvm_analysis_connections;
@@ -1038,6 +1053,9 @@ struct Simulation::Impl {
             default_specialization_by_declaration;
         std::map<support::UvmRole, const semantic::sv::ClassSpecialization*>
             specialization_by_role;
+        // The value of the library's UVM_IMPLEMENTATION (IEEE 1800.2-2020
+        // F.2.3); none when the design has no uvm_port_base.
+        std::optional<std::uint64_t> uvm_port_implementation;
         // The tables the verify layer compares (every map the run reads; the
         // UVM and VPI helper views are made by their own builders).
         [[nodiscard]] friend bool operator==(
@@ -1067,7 +1085,9 @@ struct Simulation::Impl {
                     == right.specializations_by_declaration
                 && left.default_specialization_by_declaration
                     == right.default_specialization_by_declaration
-                && left.specialization_by_role == right.specialization_by_role;
+                && left.specialization_by_role == right.specialization_by_role
+                && left.uvm_port_implementation
+                    == right.uvm_port_implementation;
         }
     };
     [[nodiscard]] const RunLookupMaps& run_lookup() const;
@@ -1241,10 +1261,6 @@ struct Simulation::Impl {
     runtime::SystemVerilogUvmReportService uvm_reports;
 
     std::vector<runtime::ScheduledTaskHandle> uvm_report_setting_tasks;
-
-    std::set<std::tuple<runtime::simir::ProcessId, std::string,
-        std::uint32_t, std::uint32_t>>
-        numeric_metavalue_reports;
 
     std::map<std::string, runtime::SystemVerilogUvmRootHandle, std::less<>>
         uvm_roots_by_scope;

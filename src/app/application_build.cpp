@@ -985,10 +985,16 @@ std::optional<BuiltProject> build_checked_project(
     for (const auto& input : elaborated.diagnostics) {
         const auto source = intern_semantic_span(
             checked->semantics, input.span);
-        diagnostics.error(
-            input.code,
-            input.message,
-            diagnostic_span(checked->semantics, source));
+        // An assertion of severity failure run at elaboration reports as
+        // at run time (fatal); every other elaboration diagnostic is an
+        // error.
+        if (input.severity == elaboration::DiagnosticSeverity::fatal) {
+            diagnostics.fatal(input.code, input.message,
+                diagnostic_span(checked->semantics, source));
+        } else {
+            diagnostics.error(input.code, input.message,
+                diagnostic_span(checked->semantics, source));
+        }
     }
     if (!elaborated.design || diagnostics.has_error()) {
         return std::nullopt;

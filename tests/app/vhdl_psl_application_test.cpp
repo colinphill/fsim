@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <map>
 #include <cassert>
 #include <chrono>
 #include <cstdlib>
@@ -400,7 +401,27 @@ void verify(const Capture& capture, const bool compiled)
         }
         return result;
     };
-    assert(capture.attempts.size() == 63U);
+    if (capture.attempts.size() != 61U || capture.reports.size() != 30U) {
+        std::map<std::string, std::size_t> per_monitor;
+        for (const auto& attempt : capture.attempts) {
+            ++per_monitor[std::string { attempt.monitor }];
+        }
+        for (const auto& [monitor, count] : per_monitor) {
+            std::cerr << "psl attempts " << monitor << ' ' << count << '\n';
+        }
+        for (const auto& attempt : capture.attempts) {
+            std::cerr << "psl attempt " << attempt.monitor << ' '
+                      << static_cast<int>(attempt.outcome) << ' '
+                      << attempt.start_time << ' ' << attempt.end_time
+                      << '\n';
+        }
+        std::cerr << "psl reports " << capture.reports.size() << '\n';
+        for (const auto& report : capture.reports) {
+            std::cerr << "psl report " << static_cast<int>(report.second)
+                      << ' ' << report.first << '\n';
+        }
+    }
+    assert(capture.attempts.size() == 61U);
     assert(capture.callback_attempts.size() == capture.attempts.size());
     std::vector<std::uint64_t> callback_ids;
     for (const auto& attempt : capture.callback_attempts) {
@@ -412,11 +433,14 @@ void verify(const Capture& capture, const bool compiled)
     }
     assert(capture.assertion_events.size() == capture.attempts.size());
     assert(capture.coverage.size() == 21U);
-    assert(capture.reports.size() == 33U);
+    // One report per failed attempt (F-K-V176): the restriction's attempt
+    // passes (IEEE 1850-2010 7.1.3), and `always request = '1'` fails only
+    // at the cycle where request is 0 (6.2.1.6), so no report is a warning.
+    assert(capture.reports.size() == 30U);
     assert(std::ranges::count_if(capture.reports, [](const auto& report) {
         return report.second
             == fsim::runtime::simir::AssertionSeverity::warning;
-    }) == 1U);
+    }) == 0U);
     assert(capture.attempts[0].monitor == "work:rtl:check_response");
     assert(capture.attempts[0].attempt == 1U);
     assert(capture.attempts[0].outcome == VhdlPslAttemptOutcome::pass);
@@ -448,8 +472,12 @@ void verify(const Capture& capture, const bool compiled)
         == std::vector { VhdlPslAttemptOutcome::failure,
             VhdlPslAttemptOutcome::pass,
             VhdlPslAttemptOutcome::pass }));
+    // `always p` holds iff p holds at every cycle (IEEE 1850-2010
+    // 6.2.1.6): each cycle's attempt checks request = '1' at that cycle.
     assert((outcomes("work:rtl:check_always")
-        == std::vector(3U, VhdlPslAttemptOutcome::failure)));
+        == std::vector { VhdlPslAttemptOutcome::pass,
+            VhdlPslAttemptOutcome::pass,
+            VhdlPslAttemptOutcome::failure }));
     assert((outcomes("work:rtl:check_strong")
         == std::vector(3U, VhdlPslAttemptOutcome::failure)));
     assert((outcomes("work:rtl:check_weak")
@@ -478,8 +506,9 @@ void verify(const Capture& capture, const bool compiled)
         == std::vector(3U, VhdlPslAttemptOutcome::failure)));
     assert((outcomes("work:rtl:assume_response")
         == outcomes("work:rtl:check_response")));
+    // A restriction holds from the first cycle: one attempt (7.1.3).
     assert((outcomes("work:rtl:restrict_response")
-        == outcomes("work:rtl:check_response")));
+        == std::vector { VhdlPslAttemptOutcome::pass }));
     assert((outcomes("work:rtl:cover_response")
         == outcomes("work:rtl:check_response")));
     assert((outcomes("work:rtl:check_vital")
@@ -569,7 +598,9 @@ architecture rtl of psl_api is
   -- psl default clock is clk = '1';
 begin
   -- psl COVER_GOAL: cover goal = '1';
-  -- psl ASSERT_GOAL: assert goal = '1';
+  -- An assertion without `always` checks its first cycle only (IEEE
+  -- 1850-2010 4.4.5, 7.1.1); this one checks every cycle.
+  -- psl ASSERT_GOAL: assert always goal = '1';
 
   controller : process
   begin
@@ -709,7 +740,7 @@ architecture rtl of psl_execution is
   -- psl default clock is clk = '1';
   -- psl boolean requested is request = '1';
   -- psl sequence repeated is {requested[*2]};
-  -- psl sequence formal_repeat(count : natural := 2) is {requested[*count]};
+  -- psl sequence formal_repeat(const count) is {requested[*count]};
   -- psl sequence nonconsecutive is {requested[=2]};
   -- psl sequence goto_repeat is {requested[->2]};
   -- psl sequence nonconsecutive_tail is {pulse[=1] : tail};
@@ -719,15 +750,15 @@ architecture rtl of psl_execution is
   -- psl sequence enclosed is {requested} within envelope;
   -- psl property response is requested |-> next[1] acknowledge = '1';
   -- psl property repeated_property is repeated;
-  -- psl property formal_property is formal_repeat;
+  -- psl property formal_property is formal_repeat(2);
   -- psl property actual_property is formal_repeat(1);
   -- psl property nonconsecutive_property is nonconsecutive;
   -- psl property goto_property is goto_repeat;
   -- psl property within_property is enclosed;
   -- psl property fused_property is fused;
-  -- psl property eventually_ack is eventually[0:1] acknowledge = '1';
+  -- psl property eventually_ack is next_e[0 to 1] (acknowledge = '1');
   -- psl property request_until_ack is request = '1' until acknowledge = '1';
-  -- psl property request_history is prev request = '1';
+  -- psl property request_history is prev(request) = '1';
   -- psl property request_always is always request = '1';
   -- psl property strong_future is strong next[10] acknowledge = '1';
   -- psl property weak_future is weak next[10] acknowledge = '1';
@@ -738,27 +769,31 @@ architecture rtl of psl_execution is
 begin
   external_request <=
     << signal .psl_execution.request : std_logic >>;
-  -- psl CHECK_RESPONSE: assert response;
-  -- psl CHECK_REPEATED: assert repeated_property;
-  -- psl CHECK_FORMAL: assert formal_property;
-  -- psl CHECK_ACTUAL: assert actual_property;
-  -- psl CHECK_NONCONSECUTIVE: assert nonconsecutive_property;
-  -- psl CHECK_GOTO: assert goto_property;
-  -- psl CHECK_WITHIN: assert within_property;
-  -- psl CHECK_FUSED: assert fused_property;
-  -- psl CHECK_EVENTUALLY: assert eventually_ack;
-  -- psl CHECK_UNTIL: assert request_until_ack;
-  -- psl CHECK_HISTORY: assert request_history;
+  -- Each directive checks its property at every cycle (`always`); a
+  -- directive without it checks the first cycle only (IEEE 1850-2010
+  -- 4.4.5, 7.1.1). request_always is itself `always ...`, and a restriction
+  -- holds from the first cycle (7.1.3).
+  -- psl CHECK_RESPONSE: assert always response;
+  -- psl CHECK_REPEATED: assert always repeated_property;
+  -- psl CHECK_FORMAL: assert always formal_property;
+  -- psl CHECK_ACTUAL: assert always actual_property;
+  -- psl CHECK_NONCONSECUTIVE: assert always nonconsecutive_property;
+  -- psl CHECK_GOTO: assert always goto_property;
+  -- psl CHECK_WITHIN: assert always within_property;
+  -- psl CHECK_FUSED: assert always fused_property;
+  -- psl CHECK_EVENTUALLY: assert always eventually_ack;
+  -- psl CHECK_UNTIL: assert always request_until_ack;
+  -- psl CHECK_HISTORY: assert always request_history;
   -- psl CHECK_ALWAYS: assert request_always;
-  -- psl CHECK_STRONG: assert strong_future;
-  -- psl CHECK_WEAK: assert weak_future;
-  -- psl CHECK_ABORT: assert aborted_response;
-  -- psl CHECK_NONCONSECUTIVE_TAIL: assert nonconsecutive_tail_property;
-  -- psl CHECK_GOTO_TAIL: assert goto_tail_property;
-  -- psl ASSUME_RESPONSE: assume response;
+  -- psl CHECK_STRONG: assert always strong_future;
+  -- psl CHECK_WEAK: assert always weak_future;
+  -- psl CHECK_ABORT: assert always aborted_response;
+  -- psl CHECK_NONCONSECUTIVE_TAIL: assert always nonconsecutive_tail_property;
+  -- psl CHECK_GOTO_TAIL: assert always goto_tail_property;
+  -- psl ASSUME_RESPONSE: assume always response;
   -- psl RESTRICT_RESPONSE: restrict response;
   -- psl COVER_RESPONSE: cover response;
-  -- psl CHECK_VITAL: assert vital_property;
+  -- psl CHECK_VITAL: assert always vital_property;
 
   vital_delay_process : process(acknowledge)
     variable glitch : VitalGlitchDataType;
@@ -891,7 +926,8 @@ end architecture;
     breakpoint_debugger.execute({ "clear" });
     breakpoint_debugger.execute({ "continue" });
     assert(breakpoint_simulation.finished());
-    assert(breakpoint_simulation.vhdl_psl_attempts().size() == 63U);
+    // The same attempts as an uninterrupted run (verify: 61).
+    assert(breakpoint_simulation.vhdl_psl_attempts().size() == 61U);
     assert(breakpoint_error.str().empty());
     assert(!breakpoint_diagnostics.has_error());
 
@@ -1037,7 +1073,7 @@ architecture rtl of psl_root is
   -- psl default clock is rising_edge(clk);
   -- psl property seen is observed = '1';
 begin
-  -- psl CHECK_SEEN: assert seen;
+  -- psl CHECK_SEEN: assert always seen;
   clock_driver : process
   begin
     clk <= '0';
@@ -1093,6 +1129,75 @@ end architecture;
         == "work:rtl:check_seen@right");
     assert(reordered_roots.attempts[1].monitor
         == "work:rtl:check_seen@left");
+
+    // A directive without a top-level `always` or `never` starts one
+    // attempt, at the first tick of its clock, and is evaluated there
+    // (IEEE 1850-2010 7.1.1, 7.1.3, 4.4.5; F-K-V176): CHECK_ONCE holds at
+    // 1 ns and CHECK_FIRST fails there, though observed is '0' at 3 ns.
+    const auto plain_source = directory.path / "psl_plain.vhd";
+    {
+        std::ofstream output(plain_source, std::ios::binary);
+        output << R"(
+library ieee;
+use ieee.std_logic_1164.all;
+entity psl_plain is end entity;
+architecture rtl of psl_plain is
+  signal clk : std_logic;
+  signal observed : std_logic;
+  -- psl default clock is rising_edge(clk);
+  -- psl property seen is observed = '1';
+begin
+  -- psl CHECK_ONCE: assert seen;
+  -- psl CHECK_FIRST: assert observed = '0';
+  clock_driver : process
+  begin
+    clk <= '0';
+    wait for 1 ns;
+    clk <= '1';
+    wait for 1 ns;
+    clk <= '0';
+    wait for 1 ns;
+    clk <= '1';
+    wait;
+  end process;
+  stimulus : process
+  begin
+    observed <= '1';
+    wait for 2 ns;
+    observed <= '0';
+    wait;
+  end process;
+end architecture;
+)";
+        assert(output.good());
+    }
+    for (const auto engine : { fsim::app::SimulationEngine::interpreter,
+             fsim::app::SimulationEngine::compiled }) {
+        auto plain_config = make_config(directory.path, plain_source,
+            fsim::project::Optimization::o0);
+        plain_config.project.name = "vhdl_psl_plain_directives";
+        plain_config.project.top = "vhdl:work.psl_plain(rtl)";
+        plain_config.build.cache_path = directory.path
+            / (engine == fsim::app::SimulationEngine::compiled
+                    ? "plain-cache-compiled"
+                    : "plain-cache-interpreter");
+        const auto plain = run_once(plain_config, engine);
+        assert(plain.attempts.size() == 2U);
+        const auto plain_attempt = [&](const std::string_view monitor) {
+            const auto found = std::ranges::find_if(plain.attempts,
+                [&](const auto& attempt) { return attempt.monitor == monitor; });
+            assert(found != plain.attempts.end());
+            return *found;
+        };
+        const auto once = plain_attempt("work:rtl:check_once");
+        const auto first = plain_attempt("work:rtl:check_first");
+        assert(once.outcome == fsim::runtime::VhdlPslAttemptOutcome::pass);
+        assert(once.start_time == 1U && once.end_time == 1U);
+        assert(first.outcome
+            == fsim::runtime::VhdlPslAttemptOutcome::failure);
+        assert(first.start_time == 1U && first.end_time == 1U);
+        assert(plain.reports.size() == 1U);
+    }
 
     const auto sv_root_source = directory.path / "psl_mixed_root.sv";
     {

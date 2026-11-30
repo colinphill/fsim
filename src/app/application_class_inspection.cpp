@@ -172,8 +172,11 @@ runtime::SystemVerilogClassPropertyDescriptor class_property_descriptor(
     // 1800-2023 7.4, 8.7), built with the type the kernel reads it as. An
     // array beyond the dense storage budget keeps only its written
     // elements, as the kernel's storage of it does.
+    // The lowerer records it by the declaring specialization, whose
+    // parameters give its type (IEEE 1800-2023 8.25).
     if (container_types != nullptr) {
-      if (const auto type = container_types->find(property.canonical_identity);
+      if (const auto type = container_types->find(
+              property.owner_specialization + "::" + property.name);
           type != container_types->end()) {
         try {
           result.initial_container

@@ -126,16 +126,17 @@ CheckResult check(
                 && repeated->formals.size() == 1
                 && repeated->formals.front().expression_class
                     == fsim::semantic::vhdl::PslExpressionClass::static_integer
-                && repeated->formals.front().static_default == 3U
                 && repeated->analyzed_expression
                 && repeated->analyzed_expression->temporal_operators.size() == 1
                 && repeated->analyzed_expression->temporal_operators.front().range
-                && repeated->analyzed_expression->temporal_operators.front()
+                && !repeated->analyzed_expression->temporal_operators.front()
                         .range->minimum
-                    == 3U
                 && repeated->analyzed_expression->temporal_operators.front()
                         .range->minimum_formal
                     == "count"
+                // NATIVE_ASSERT only: the directives of vunit psl_monitor,
+                // bound to psl_target, stay with that unit (IEEE 1850-2010
+                // 7.2).
                 && unit.psl_directives.size() == 1
                 && unit.psl_directives.front().kind
                     == fsim::semantic::vhdl::PslDirectiveKind::assert_directive
@@ -148,10 +149,12 @@ CheckResult check(
                 && unit.psl_verification_unit->kind
                     == fsim::semantic::vhdl::PslVerificationUnitKind::unit
                 && unit.psl_verification_unit->target_tokens.size() == 1
-                && unit.psl_declarations.size() == 1
-                && unit.psl_declarations.front().name == "ready"
-                && unit.psl_declarations.front().analyzed_expression
-                && unit.psl_declarations.front().analyzed_expression->expression_class
+                && unit.psl_declarations.size() == 2
+                && unit.psl_declarations.front().kind
+                    == fsim::semantic::vhdl::PslDeclarationKind::default_clock
+                && unit.psl_declarations.back().name == "ready"
+                && unit.psl_declarations.back().analyzed_expression
+                && unit.psl_declarations.back().analyzed_expression->expression_class
                     == fsim::semantic::vhdl::PslExpressionClass::boolean
                 && unit.psl_directives.size() == 1
                 && unit.psl_directives.front().analyzed_property
@@ -284,12 +287,13 @@ end entity;
 
 architecture psl_arch of psl_target is
   -- psl default clock is rising_edge(clk);
-  -- psl sequence repeated(count : natural := 3) is {true[*count]};
+  -- psl sequence repeated(const count) is {true[*count]};
 begin
   NATIVE_ASSERT: assert property true;
 end architecture;
 
 -- psl vunit psl_monitor (psl_target) {
+-- psl   default clock is rising_edge(clk);
 -- psl   boolean ready is true;
 -- psl   CHECK_READY: cover ready;
 -- psl }

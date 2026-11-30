@@ -3,9 +3,12 @@
 
 #include "fsim/semantic/compiled_design_resolver.hpp"
 #include "fsim/semantic/compiled_design_specialization.hpp"
+#include "fsim/semantic/systemverilog_structure_image.hpp"
 
 #include <algorithm>
 #include <array>
+#include <set>
+#include <string>
 #include <string_view>
 
 namespace fsim::semantic {
@@ -714,6 +717,1113 @@ describe_systemverilog_expression_type(const SpecializedHirUnit& unit,
     default:
         return std::nullopt;
     }
+}
+
+std::optional<sv::TypeReference> systemverilog_element_type(
+    const sv::TypeReference& type)
+{
+    // A fixed-size dimension: the outermost is selected (IEEE 1800-2023
+    // 7.4.6); the last one leaves the element the array was declared over.
+    if (!type.unpacked_dimensions.empty()) {
+        auto element = type;
+        element.unpacked_dimensions.erase(element.unpacked_dimensions.begin());
+        if (element.unpacked_dimensions.empty()) {
+            if (element.container_element_types.size() == 1U
+                && element.container_element_types.front().container_form) {
+                return element.container_element_types.front();
+            }
+            if (element.container_form == sv::TypeForm::static_array) {
+                element.container_form.reset();
+            }
+            element.container_element_types.clear();
+        }
+        return element;
+    }
+    // A dynamic array, queue or associative array selects its element
+    // (7.5, 7.10, 7.8).
+    if (type.container_form
+        && (*type.container_form == sv::TypeForm::dynamic_array
+            || *type.container_form == sv::TypeForm::queue
+            || *type.container_form == sv::TypeForm::associative_array)) {
+        if (type.container_element_types.size() != 1U) {
+            return std::nullopt;
+        }
+        return type.container_element_types.front();
+    }
+    return std::nullopt;
+}
+
+std::vector<std::string_view> systemverilog_dotted_segments(
+    const std::string_view text)
+{
+    // `a.b.c` split at each '.' outside an escaped identifier, which runs
+    // from its backslash to the next white space (IEEE 1800-2023 5.6.1).
+    std::vector<std::string_view> segments;
+    std::size_t begin { };
+    bool escaped { };
+    for (std::size_t position { }; position < text.size(); ++position) {
+        const char c = text[position];
+        if (escaped) {
+            escaped = c != ' ' && c != '\t' && c != '\n' && c != '\r';
+            continue;
+        }
+        if (c == '\\') {
+            escaped = true;
+        } else if (c == '.') {
+            segments.push_back(text.substr(begin, position - begin));
+            begin = position + 1U;
+        }
+    }
+    segments.push_back(text.substr(begin));
+    return segments;
+}
+
+namespace {
+
+    // Member `name` of a value of the structure or union type `current`
+    // (IEEE 1800-2023 7.2, 7.3), typed in the unit `current` carries.
+    [[nodiscard]] std::optional<sv::TypeReference> structure_member_type(
+        const sv::Hir& hir, const sv::TypeReference& current,
+        const std::string_view name)
+    {
+        if (!current.unpacked_dimensions.empty() || current.container_form) {
+            return std::nullopt;
+        }
+        const auto* structure
+            = sv::systemverilog_structure_definition(hir, current);
+        if (structure == nullptr) {
+            return std::nullopt;
+        }
+        const auto member = std::ranges::find(
+            structure->members, name, &sv::PackedMember::name);
+        if (member == structure->members.end()) {
+            return std::nullopt;
+        }
+        const SystemVerilogMemberType typed { current, member->type };
+        return *typed;
+    }
+
+    // `s.m1.m2`: a member of a structure or union data object (IEEE
+    // 1800-2023 7.2, 7.3), its first segment the object as the name's scope
+    // sees it (23.9). Nothing for any other dotted name: a hierarchical
+    // reference or a member reached through a class handle (8.4), which
+    // 6.23 excludes from a type operator.
+    [[nodiscard]] std::optional<sv::TypeReference> dotted_member_type(
+        const SpecializedHirUnit& unit, const CompiledDesignResolver& resolver,
+        const sv::Expression& record)
+    {
+        if (record.text.find("::") != std::string::npos) {
+            return std::nullopt;
+        }
+        const auto segments = systemverilog_dotted_segments(record.text);
+        if (segments.size() < 2U
+            || std::ranges::any_of(segments, [](const std::string_view part) {
+                   return part.empty() || part.find('[') != std::string_view::npos;
+               })) {
+            return std::nullopt;
+        }
+        const auto id = resolver
+                            .resolve_systemverilog(segments.front(),
+                                record.scope,
+                                [](const CompiledDeclarationView& candidate) {
+                                    return candidate.systemverilog != nullptr
+                                        && candidate.systemverilog->type
+                                               .has_value();
+                                },
+                                false)
+                            .unique();
+        const auto declaration = id ? unit.find_declaration(*id) : std::nullopt;
+        if (!declaration || declaration->systemverilog == nullptr) {
+            return std::nullopt;
+        }
+        const auto& declared = *declaration->systemverilog->type;
+        auto current = resolver
+                           .effective_systemverilog_type(
+                               declared, declaration->systemverilog->scope)
+                           .value_or(declared);
+        const auto& hir = unit.design().systemverilog_hir;
+        for (std::size_t index = 1U; index < segments.size(); ++index) {
+            auto next = structure_member_type(hir, current, segments[index]);
+            if (!next) {
+                return std::nullopt;
+            }
+            current = std::move(*next);
+        }
+        return current;
+    }
+
+    // The type of a foreach position's loop variable over an element of
+    // type `element` (IEEE 1800-2023 12.7.3): an associative array's index
+    // type (7.8), int for an array's or string's dimension.
+    [[nodiscard]] sv::TypeReference foreach_position_type(
+        const sv::TypeReference& element)
+    {
+        if (element.container_form == sv::TypeForm::associative_array
+            && element.associative_index_metadata) {
+            return sv::type_reference_from_associative_index_metadata(
+                *element.associative_index_metadata);
+        }
+        sv::TypeReference result;
+        sv::set_builtin_type(result, support::SystemVerilogBuiltinType::int_type);
+        result.signed_value = true;
+        result.value_form = sv::TypeForm::packed_integral;
+        result.executable_width = 32U;
+        sv::PackedRange native;
+        native.left = 31;
+        native.right = 0;
+        native.descending = true;
+        result.packed_range = native;
+        return result;
+    }
+
+    // The type of the class member `record` accesses as its receiver sees
+    // it (context.class_member): the receiver is the selected class of a
+    // static access (`C#(A)::p`, 8.25.1), else the object operand.
+    [[nodiscard]] std::optional<sv::TypeReference> receiver_member(
+        const SystemVerilogExpressionTypeContext& context,
+        const sv::Expression& record)
+    {
+        if (!context.class_member || record.class_member_identity.empty()) {
+            return std::nullopt;
+        }
+        std::optional<sv::TypeReference> receiver;
+        if (!record.class_owner.empty()) {
+            receiver = record.class_owner.front();
+        } else if ((record.kind == sv::ExpressionKind::class_property
+                       || record.kind == sv::ExpressionKind::class_method_call)
+            && !record.operands.empty()) {
+            receiver = systemverilog_expression_type(
+                context, record.operands.front());
+        }
+        if (!receiver) {
+            return std::nullopt;
+        }
+        return context.class_member(*receiver, record);
+    }
+
+    // The declared type of the class member `record` accesses (its member
+    // identity: a property, or a method's return type) and the scope it
+    // is declared in, with its class's canonical identity.
+    struct DeclaredClassMember {
+        std::string_view owner;
+        const sv::TypeReference* type { };
+        ScopeId scope;
+    };
+    [[nodiscard]] std::optional<DeclaredClassMember> declared_class_member(
+        const SpecializedHirUnit& unit, const CompiledDesignResolver& resolver,
+        const sv::Expression& record)
+    {
+        const auto method = record.kind == sv::ExpressionKind::class_method_call
+            || record.kind == sv::ExpressionKind::class_static_method_call;
+        if (method) {
+            const auto* found = resolver
+                .resolve_systemverilog_class_method(
+                    record.class_member_identity)
+                .unique();
+            if (found == nullptr) {
+                return std::nullopt;
+            }
+            const auto declaration = unit.find_declaration(found->declaration);
+            if (!declaration || declaration->systemverilog == nullptr
+                || !declaration->systemverilog->callable) {
+                return std::nullopt;
+            }
+            return DeclaredClassMember { found->owner_identity,
+                &declaration->systemverilog->callable->return_type,
+                declaration->systemverilog->scope };
+        }
+        const auto* found = resolver
+            .resolve_systemverilog_class_property(record.class_member_identity,
+                record.kind == sv::ExpressionKind::class_static_property)
+            .unique();
+        if (found == nullptr) {
+            return std::nullopt;
+        }
+        const auto declaration = unit.find_declaration(found->declaration);
+        if (!declaration || declaration->systemverilog == nullptr) {
+            return std::nullopt;
+        }
+        return DeclaredClassMember { found->owner_identity, &found->type,
+            declaration->systemverilog->scope };
+    }
+
+    [[nodiscard]] std::optional<sv::TypeReference> receiver_member_type(
+        const SpecializedHirUnit& unit, const CompiledDesignResolver& resolver,
+        const sv::TypeReference& receiver, const sv::Expression& record)
+    {
+        if (receiver.class_identity.empty()) {
+            return std::nullopt;
+        }
+        const auto declared = declared_class_member(unit, resolver, record);
+        if (!declared) {
+            return std::nullopt;
+        }
+        return resolver.systemverilog_receiver_member_type(
+            receiver, declared->owner, *declared->type, declared->scope);
+    }
+
+    // The class whose declaration identity is `identity`, when one is.
+    [[nodiscard]] const sv::ClassDeclaration* class_with_identity(
+        const CompiledDesign& design, const std::string_view identity)
+    {
+        const auto positions
+            = design.systemverilog_classes_with_declaration_identity(identity);
+        return positions.size() == 1U
+            ? &design.systemverilog_hir.classes()[positions.front()]
+            : nullptr;
+    }
+
+    // Whether `unit` binds parameters of `declaration` (a class-scope
+    // unit, SpecializedHirUnit::with_class_scope_actuals, IEEE 1800-2023
+    // 8.25).
+    [[nodiscard]] bool binds_class_parameters(
+        const SpecializedHirUnit& unit, const sv::ClassDeclaration& declaration)
+    {
+        const auto& actuals = unit.specialization().actual_identities;
+        return std::ranges::any_of(declaration.parameters,
+            [&](const sv::ClassParameter& parameter) {
+                return actuals.find(parameter.declaration) != nullptr;
+            });
+    }
+
+    // The innermost parameterized class whose body encloses `scope` (its
+    // code is shared by every specialization, 8.25); none outside one.
+    [[nodiscard]] const sv::ClassDeclaration* enclosing_parameterized_class(
+        const CompiledDesign& design, ScopeId scope)
+    {
+        for (std::optional<ScopeId> current { scope };
+             current && current->valid();) {
+            if (const auto* enclosing
+                = design.systemverilog_class_of_body_scope(*current);
+                enclosing != nullptr && !enclosing->parameters.empty()) {
+                return enclosing;
+            }
+            const auto* entry = design.find_scope(*current);
+            current = entry != nullptr ? entry->parent : std::nullopt;
+        }
+        return nullptr;
+    }
+
+    // The declared type of the class member `record` accesses when the
+    // class declaring it has no parameters (8.4); none otherwise, where
+    // what it denotes is a specialization's (8.25).
+    [[nodiscard]] std::optional<sv::TypeReference> unparameterized_class_member(
+        const SpecializedHirUnit& unit, const CompiledDesignResolver& resolver,
+        const sv::Expression& record)
+    {
+        const auto declared = declared_class_member(unit, resolver, record);
+        if (!declared) {
+            return std::nullopt;
+        }
+        const auto* const owner
+            = class_with_identity(unit.design(), declared->owner);
+        if (owner == nullptr || !owner->parameters.empty()) {
+            return std::nullopt;
+        }
+        return resolver
+            .effective_systemverilog_type(*declared->type, declared->scope)
+            .value_or(*declared->type);
+    }
+
+    // The type of the class member `record` accesses in a unit that binds
+    // its class's parameters (the class scope of one specialization): its
+    // declared type as they bind it (8.25). None in any other unit, where
+    // the member's declared type is kept.
+    [[nodiscard]] std::optional<sv::TypeReference> class_scope_member(
+        const SpecializedHirUnit& unit, const CompiledDesignResolver& resolver,
+        const sv::Expression& record)
+    {
+        const auto declared = declared_class_member(unit, resolver, record);
+        if (!declared) {
+            return std::nullopt;
+        }
+        const auto* const owner
+            = class_with_identity(unit.design(), declared->owner);
+        if (owner == nullptr || !binds_class_parameters(unit, *owner)) {
+            return std::nullopt;
+        }
+        return resolver
+            .effective_systemverilog_type(*declared->type, declared->scope)
+            .value_or(*declared->type);
+    }
+
+} // namespace
+
+std::optional<sv::TypeReference> systemverilog_class_property_type(
+    const CompiledDesignResolver& resolver, const sv::Expression& record)
+{
+    // A property access names its member identity; a container property
+    // node, and an element select of one, carry it as their marker argument.
+    const bool container
+        = record.marker == support::ExpressionMarker::sv_container_property
+        || record.marker == support::ExpressionMarker::sv_container_index;
+    const auto& identity = !record.class_member_identity.empty()
+        ? record.class_member_identity
+        : container ? record.marker_argument
+                    : record.class_member_identity;
+    if (identity.empty()) {
+        return std::nullopt;
+    }
+    const auto* property
+        = resolver
+              .resolve_systemverilog_class_property(identity,
+                  record.kind == sv::ExpressionKind::class_static_property)
+              .unique();
+    return property != nullptr
+        ? std::optional<sv::TypeReference> { property->type }
+        : std::nullopt;
+}
+
+std::optional<sv::TypeReference> systemverilog_expression_type(
+    const SystemVerilogExpressionTypeContext& context,
+    const ExpressionId expression)
+{
+    const auto* record = context.expression(expression);
+    if (record == nullptr) {
+        return std::nullopt;
+    }
+    switch (record->kind) {
+    case sv::ExpressionKind::name:
+        // A data object denotes its declared type, as the context resolves
+        // it (6.23).
+        if (record->referenced_name && record->referenced_name->selected) {
+            if (auto declared = context.declared_type(
+                    *record->referenced_name->selected)) {
+                return declared;
+            }
+        }
+        if (context.dotted) {
+            if (auto member = context.dotted(*record)) {
+                return member;
+            }
+        }
+        break;
+    case sv::ExpressionKind::index:
+        // An element select denotes the element type of its prefix.
+        if (record->operands.size() == 2U && record->text == "index") {
+            const auto prefix = systemverilog_expression_type(
+                context, record->operands.front());
+            auto element
+                = prefix ? systemverilog_element_type(*prefix) : std::nullopt;
+            if (element && context.effective) {
+                element = context.effective(*element, record->scope);
+            }
+            return element;
+        }
+        break;
+    case sv::ExpressionKind::call:
+        // A container property through a class handle (`h.m`, 8.4) denotes
+        // the property's declared type, in the receiver's specialization
+        // that its member identity names; an element select of one
+        // (`h.m[i]`) its element type.
+        if (record->marker == support::ExpressionMarker::sv_container_property
+            || record->marker == support::ExpressionMarker::sv_container_index) {
+            auto property = context.class_property
+                ? context.class_property(*record)
+                : std::nullopt;
+            if (property
+                && record->marker
+                    == support::ExpressionMarker::sv_container_index) {
+                property = systemverilog_element_type(*property);
+                if (property && context.effective) {
+                    property = context.effective(*property, record->scope);
+                }
+            }
+            if (property) {
+                return property;
+            }
+            break;
+        }
+        if (record->marker == support::ExpressionMarker::sv_foreach_index
+            && record->operands.size() == 1U) {
+            auto element = systemverilog_expression_type(
+                context, record->operands.front());
+            if (element && context.effective) {
+                element = context.effective(*element, record->scope);
+            }
+            return foreach_position_type(
+                element.value_or(sv::TypeReference { }));
+        }
+        // A member of a structure value (`f().m`, `a[i].m`, IEEE 1800-2023
+        // 7.2) denotes the member's type.
+        if (record->marker == support::ExpressionMarker::sv_select
+            && record->operands.size() == 1U && context.structure_member) {
+            auto receiver = systemverilog_expression_type(
+                context, record->operands.front());
+            if (receiver && context.effective) {
+                receiver = context.effective(*receiver, record->scope);
+            }
+            // The member is typed in the unit its structure carries.
+            auto member = receiver
+                ? context.structure_member(*receiver, record->marker_argument)
+                : std::nullopt;
+            if (member) {
+                return member;
+            }
+            break;
+        }
+        // A function call denotes its function's return type (IEEE
+        // 1800-2023 13.4.1).
+        if (record->marker == support::ExpressionMarker::none
+            && record->system_tf == support::SystemTf::none
+            && record->referenced_name && record->referenced_name->selected
+            && context.callable_return) {
+            if (auto result = context.callable_return(
+                    *record->referenced_name->selected)) {
+                return result;
+            }
+        }
+        break;
+    case sv::ExpressionKind::class_property:
+    case sv::ExpressionKind::class_static_property:
+        // A property denotes its declared type (8.4, 8.9), as the
+        // specialization its receiver's class type, or the selected class
+        // (8.25.1), binds it (8.25).
+        if (context.class_property) {
+            if (auto property = context.class_property(*record)) {
+                if (auto member = receiver_member(context, *record)) {
+                    return member;
+                }
+                return property;
+            }
+        }
+        break;
+    case sv::ExpressionKind::class_method_call:
+    case sv::ExpressionKind::class_static_method_call:
+        // A method's result, as its receiver's specialization binds the
+        // return type (8.25).
+        if (auto member = receiver_member(context, *record)) {
+            return member;
+        }
+        break;
+    default:
+        break;
+    }
+    return context.fallback ? context.fallback(expression) : std::nullopt;
+}
+
+namespace {
+
+// The typing context of a specialized unit (`resolver` resolves in it).
+SystemVerilogExpressionTypeContext unit_type_context(
+    const SpecializedHirUnit& unit, const CompiledDesignResolver& resolver)
+{
+    SystemVerilogExpressionTypeContext context;
+    context.expression = [&unit](const ExpressionId id) -> const sv::Expression* {
+        const auto view = unit.find_expression(id);
+        return view ? view->systemverilog : nullptr;
+    };
+    context.declared_type = [&unit, &resolver](const DeclarationId id)
+        -> std::optional<sv::TypeReference> {
+        const auto declaration = unit.find_declaration(id);
+        if (!declaration || declaration->systemverilog == nullptr
+            || !declaration->systemverilog->type
+            || declaration->systemverilog->form
+                == sv::DeclarationForm::typedef_declaration
+            || declaration->systemverilog->form
+                == sv::DeclarationForm::type_parameter) {
+            return std::nullopt;
+        }
+        const auto& declared = *declaration->systemverilog->type;
+        return resolver
+            .effective_systemverilog_type(
+                declared, declaration->systemverilog->scope)
+            .value_or(declared);
+    };
+    context.dotted = [&unit, &resolver](const sv::Expression& record) {
+        return dotted_member_type(unit, resolver, record);
+    };
+    context.effective = [&resolver](const sv::TypeReference& type, const ScopeId scope) {
+        return resolver.effective_systemverilog_type(type, scope).value_or(type);
+    };
+    context.class_property = [&unit, &resolver](const sv::Expression& record) {
+        if (auto scoped = class_scope_member(unit, resolver, record)) {
+            return scoped;
+        }
+        return systemverilog_class_property_type(resolver, record);
+    };
+    context.class_member = [&unit, &resolver](
+                               const sv::TypeReference& receiver,
+                               const sv::Expression& record) {
+        if (auto member = receiver_member_type(unit, resolver, receiver, record)) {
+            return member;
+        }
+        // A member of the class whose specialization this unit's class
+        // scope binds (`this.t`, `get()` in its body, 8.25).
+        if (auto member = class_scope_member(unit, resolver, record)) {
+            return member;
+        }
+        // A member of a class without parameters has its declared type in
+        // every unit (8.4: a property's type, a method's return type).
+        return unparameterized_class_member(unit, resolver, record);
+    };
+    context.structure_member = [&unit](const sv::TypeReference& aggregate,
+                                   const std::string_view member) {
+        return structure_member_type(
+            unit.design().systemverilog_hir, aggregate, member);
+    };
+    context.callable_return = [&unit, &resolver](const DeclarationId id)
+        -> std::optional<sv::TypeReference> {
+        const auto declaration = unit.find_declaration(id);
+        if (!declaration || declaration->systemverilog == nullptr
+            || !declaration->systemverilog->callable
+            || !declaration->systemverilog->callable->function) {
+            return std::nullopt;
+        }
+        const auto& result = declaration->systemverilog->callable->return_type;
+        if (result.builtin == support::SystemVerilogBuiltinType::void_type) {
+            return std::nullopt;
+        }
+        return resolver
+            .effective_systemverilog_type(
+                result, declaration->systemverilog->scope)
+            .value_or(result);
+    };
+    context.fallback = [&unit](const ExpressionId id)
+        -> std::optional<sv::TypeReference> {
+        const auto described = describe_systemverilog_expression_type(unit, id);
+        return described ? systemverilog_type_reference(*described)
+                         : std::nullopt;
+    };
+    return context;
+}
+
+} // namespace
+
+std::optional<sv::TypeReference> systemverilog_expression_type_reference(
+    const SpecializedHirUnit& unit, const ExpressionId expression)
+{
+    const CompiledDesignResolver resolver { unit };
+    const auto context = unit_type_context(unit, resolver);
+    return systemverilog_expression_type(context, expression);
+}
+
+namespace {
+
+    // Why the local or protected member `member` of class `owner` is not
+    // visible at `use_scope` (IEEE 1800-2023 8.18): a local member is
+    // visible in its own class, a protected one also in the classes derived
+    // from it, the class whose body encloses the use. None when visible.
+    [[nodiscard]] std::optional<std::string> member_invisible(
+        const CompiledDesign& design, const ScopeId use_scope,
+        const sv::ClassVisibility visibility, const std::string& owner,
+        const std::string_view what, const std::string_view member)
+    {
+        if (visibility == sv::ClassVisibility::public_access) {
+            return std::nullopt;
+        }
+        const auto& classes = design.systemverilog_hir.classes();
+        const auto class_with = [&](const std::string_view identity)
+            -> const sv::ClassDeclaration* {
+            const auto positions
+                = design.systemverilog_classes_with_declaration_identity(
+                    identity);
+            return positions.size() == 1U ? &classes[positions.front()]
+                                          : nullptr;
+        };
+        const auto derives = [&](const sv::ClassDeclaration& derived) {
+            std::set<std::string_view> seen;
+            for (const auto* current = &derived;
+                 current != nullptr
+                 && seen.insert(current->canonical_identity).second;
+                 current = current->base
+                     ? class_with(current->base->declaration_identity)
+                     : nullptr) {
+                if (current->canonical_identity == owner) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        for (std::optional<ScopeId> scope { use_scope };
+             scope && scope->valid();) {
+            if (const auto* enclosing
+                = design.systemverilog_class_of_body_scope(*scope)) {
+                if (enclosing->canonical_identity == owner
+                    || (visibility == sv::ClassVisibility::protected_access
+                        && derives(*enclosing))) {
+                    return std::nullopt;
+                }
+            }
+            const auto* entry = design.find_scope(*scope);
+            scope = entry != nullptr ? entry->parent : std::nullopt;
+        }
+        return std::string { what } + " '" + std::string { member }
+            + "' of class '" + owner + "' is "
+            + (visibility == sv::ClassVisibility::local_access ? "local"
+                                                              : "protected")
+            + " (IEEE 1800-2023 8.18)";
+    }
+
+    // The type of `receiver`, the receiver of a dependent member at
+    // `scope`, in `unit` (IEEE 1800-2023 8.25). None, with `why`, for a
+    // member of a parameterized class's body, which each specialization's
+    // class scope binds rather than a unit sharing the body among them, and
+    // for a receiver with no type here.
+    [[nodiscard]] std::optional<sv::TypeReference> dependent_receiver_type(
+        const SpecializedHirUnit& unit, const CompiledDesignResolver& resolver,
+        const ScopeId scope, const ExpressionId receiver, bool& self,
+        std::string& why)
+    {
+        const auto* const owner
+            = enclosing_parameterized_class(unit.design(), scope);
+        if (owner != nullptr && !binds_class_parameters(unit, *owner)) {
+            why = "it is in the body of class '" + owner->canonical_identity
+                + "', which each specialization's class scope binds";
+            return std::nullopt;
+        }
+        // `this` is the object of the specialization this unit binds
+        // (8.11, 8.25); the keyword is lexical (5.6.2).
+        const auto record = unit.find_expression(receiver);
+        self = owner != nullptr && record && record->systemverilog != nullptr
+            && record->systemverilog->kind == sv::ExpressionKind::name
+            && record->systemverilog->text == "this"
+            && !(record->systemverilog->referenced_name
+                && record->systemverilog->referenced_name->selected);
+        if (self) {
+            sv::TypeReference type;
+            type.value_form = sv::TypeForm::class_handle;
+            type.class_identity = sv::class_declaration_identity(*owner);
+            type.target.spelling = owner->name;
+            return type;
+        }
+        const auto context = unit_type_context(unit, resolver);
+        auto type = systemverilog_expression_type(context, receiver);
+        if (!type) {
+            why = "its receiver has no type in this specialization";
+        }
+        return type;
+    }
+
+    // The method `member` the class of `receiver` declares or inherits, the
+    // nearest first (IEEE 1800-2023 8.13), visible at `use_scope` (8.18).
+    // Null, with `why`, otherwise; `declared` tells whether any class of
+    // the chain declares it.
+    [[nodiscard]] const sv::ClassMethod* receiver_method(
+        const CompiledDesign& design, const CompiledDesignResolver& resolver,
+        const sv::TypeReference& receiver, const bool self,
+        const std::string& member, const ScopeId use_scope, bool& declared,
+        std::string& why)
+    {
+        const sv::ClassMethod* method { };
+        (void)resolver.systemverilog_receiver_class(receiver,
+            [&](const sv::ClassDeclaration& current) {
+                method = resolver
+                             .resolve_systemverilog_class_method(
+                                 current.canonical_identity + "::" + member)
+                             .unique();
+                return method != nullptr;
+            },
+            self);
+        declared = method != nullptr;
+        if (method == nullptr) {
+            why = "class '" + receiver.class_identity
+                + "' has no property or method '" + member + "'";
+            return nullptr;
+        }
+        if (auto hidden = member_invisible(design, use_scope,
+                method->visibility, method->owner_identity, "method",
+                member)) {
+            why = std::move(*hidden);
+            return nullptr;
+        }
+        return method;
+    }
+
+} // namespace
+
+std::optional<sv::Expression> bind_systemverilog_dependent_select(
+    const SpecializedHirUnit& unit, const sv::Expression& record,
+    std::string* reason)
+{
+    std::string why;
+    const auto fail = [&](std::string text) -> std::optional<sv::Expression> {
+        if (reason != nullptr) {
+            *reason = std::move(text);
+        }
+        return std::nullopt;
+    };
+    const auto& member = record.marker_argument;
+    // A selection has its receiver alone; a method call the receiver,
+    // then the arguments.
+    if (record.operands.empty() || member.empty()
+        || (record.operands.size() != 1U
+            && record.marker
+                != support::ExpressionMarker::sv_dependent_method)) {
+        return fail("the selection has no receiver");
+    }
+    const CompiledDesignResolver resolver { unit };
+    bool self { };
+    const auto receiver = dependent_receiver_type(
+        unit, resolver, record.scope, record.operands.front(), self, why);
+    if (!receiver) {
+        return fail(std::move(why));
+    }
+    auto bound = record;
+    const bool method_call
+        = record.marker == support::ExpressionMarker::sv_dependent_method;
+    if (receiver->class_identity.empty() && method_call) {
+        return fail("its receiver is not of a class type in this "
+                    "specialization");
+    }
+    // The method of that name the receiver's class declares or inherits,
+    // called as the frontend writes a call of a known method (sv_method,
+    // sv_static_method; 8.10).
+    const auto bind_method = [&]() -> std::optional<sv::Expression> {
+        bool declared { };
+        const auto* const method = receiver_method(unit.design(),
+            resolver, *receiver, self, member, record.scope, declared, why);
+        if (method == nullptr) {
+            return fail(std::move(why));
+        }
+        bound.text.clear();
+        bound.marker_argument = method->canonical_identity;
+        bound.class_member_identity = method->canonical_identity;
+        if (method->static_method) {
+            // A static method called through a handle (8.10): no receiver.
+            bound.kind = sv::ExpressionKind::class_static_method_call;
+            bound.marker = support::ExpressionMarker::sv_static_method;
+            if (!bound.operands.empty()) {
+                bound.operands.erase(bound.operands.begin());
+            }
+            if (!bound.call_arguments.empty()) {
+                bound.call_arguments.erase(bound.call_arguments.begin());
+            }
+            if (!bound.argument_names.empty()) {
+                bound.argument_names.erase(bound.argument_names.begin());
+            }
+            if (!receiver->interface_parameter_actuals.empty()) {
+                bound.class_owner = { *receiver };
+            }
+        } else {
+            bound.kind = sv::ExpressionKind::class_method_call;
+            bound.marker = support::ExpressionMarker::sv_method;
+        }
+        // The class of a class-typed result, else the method's owner
+        // (bind_systemverilog_class_operation's rule).
+        const auto callable = unit.find_declaration(method->declaration);
+        const auto* const returned = callable && callable->systemverilog != nullptr
+                && callable->systemverilog->callable
+            ? &callable->systemverilog->callable->return_type
+            : nullptr;
+        bound.nominal_type = returned != nullptr ? returned->class_identity
+                                                 : std::string { };
+        bound.class_identity = !bound.nominal_type.empty()
+            ? bound.nominal_type
+            : method->owner_identity;
+        return bound;
+    };
+    if (method_call) {
+        return bind_method();
+    }
+    if (receiver->class_identity.empty()) {
+        // A member of a structure, union or interface value (7.2, 25.9),
+        // which its lowering selects by the receiver's type. A receiver of
+        // any other type here (a type parameter this unit leaves unbound,
+        // 8.25) is not one: the selection binds where it is bound.
+        if (!receiver->virtual_interface
+            && !structure_member_type(
+                unit.design().systemverilog_hir, *receiver, member)) {
+            const bool structure = receiver->unpacked_dimensions.empty()
+                && !receiver->container_form
+                && sv::systemverilog_structure_definition(
+                       unit.design().systemverilog_hir, *receiver)
+                    != nullptr;
+            return fail(structure
+                    ? "its receiver's structure or union type '"
+                        + receiver->target.spelling + "' has no member '"
+                        + member + "'"
+                    : "its receiver is not of a structure, union, "
+                      "interface or class type in this specialization");
+        }
+        bound.marker = support::ExpressionMarker::sv_select;
+        return bound;
+    }
+    // The property of that name the class declares or inherits, the
+    // nearest first (8.13). The chain binds a base named by a type
+    // parameter (`extends T`) to the class the receiver's actuals give T,
+    // or this unit's own for `this` (8.25).
+    const sv::ClassProperty* property { };
+    (void)resolver.systemverilog_receiver_class(*receiver,
+        [&](const sv::ClassDeclaration& current) {
+            property = resolver
+                           .resolve_systemverilog_class_property(
+                               current.canonical_identity + "::" + member)
+                           .unique();
+            return property != nullptr;
+        },
+        self);
+    if (property == nullptr) {
+        // A method the class inherits through a type-parameter base,
+        // called without an argument list (`h.f`, 13.4.1).
+        return bind_method();
+    }
+    if (auto hidden = member_invisible(unit.design(), record.scope,
+            property->visibility, property->owner_identity, "property",
+            member)) {
+        return fail(std::move(*hidden));
+    }
+    // The access a known class's property is written as (the HIR the
+    // frontend gives `h.p`, 8.4, 8.9): its member identity, the class of
+    // its value in the receiver's specialization (8.25).
+    const auto& identity = property->canonical_identity;
+    const auto container = property->type.container_form.has_value()
+        || !property->type.unpacked_dimensions.empty();
+    bound.text.clear();
+    bound.marker_argument = identity;
+    if (property->static_storage) {
+        bound.kind = container ? sv::ExpressionKind::call
+                               : sv::ExpressionKind::class_static_property;
+        bound.marker = container
+            ? support::ExpressionMarker::sv_static_container_property
+            : support::ExpressionMarker::sv_static_property;
+        bound.operands.clear();
+        if (!receiver->interface_parameter_actuals.empty()) {
+            bound.class_owner = { *receiver };
+        }
+    } else {
+        bound.kind = container ? sv::ExpressionKind::call
+                               : sv::ExpressionKind::class_property;
+        bound.marker = container
+            ? support::ExpressionMarker::sv_container_property
+            : support::ExpressionMarker::sv_property;
+    }
+    bound.class_member_identity = container ? std::string { } : identity;
+    auto typed = bound;
+    typed.class_member_identity = identity;
+    const auto value = receiver_member_type(unit, resolver, *receiver, typed)
+                           .value_or(property->type);
+    bound.nominal_type = value.class_identity;
+    bound.class_identity = !value.class_identity.empty() || container
+        ? value.class_identity
+        : property->owner_identity;
+    return bound;
+}
+
+std::optional<sv::Statement> bind_systemverilog_dependent_task(
+    const SpecializedHirUnit& unit, const sv::Statement& record,
+    std::string* reason)
+{
+    std::string why;
+    const auto fail = [&](std::string text) -> std::optional<sv::Statement> {
+        if (reason != nullptr) {
+            *reason = std::move(text);
+        }
+        return std::nullopt;
+    };
+    const auto& member = record.task_marker_argument;
+    if (record.task_arguments.empty() || !record.task_arguments.front().actual
+        || member.empty()) {
+        return fail("the call has no receiver");
+    }
+    const CompiledDesignResolver resolver { unit };
+    bool self { };
+    const auto receiver = dependent_receiver_type(unit, resolver,
+        record.scope, *record.task_arguments.front().actual, self, why);
+    if (!receiver) {
+        return fail(std::move(why));
+    }
+    if (receiver->class_identity.empty()) {
+        return fail("its receiver is not of a class type in this "
+                    "specialization");
+    }
+    bool declared { };
+    const auto* const method = receiver_method(unit.design(),
+        resolver, *receiver, self, member, record.scope, declared, why);
+    auto bound = record;
+    if (method == nullptr) {
+        // The built-in pre_randomize and post_randomize do nothing
+        // (IEEE 1800-2023 18.6.2).
+        if (!declared
+            && (member == "pre_randomize" || member == "post_randomize")) {
+            bound.kind = sv::StatementKind::null_statement;
+            bound.task_marker = support::ExpressionMarker::none;
+            bound.task_marker_argument.clear();
+            bound.task_arguments.clear();
+            return bound;
+        }
+        return fail(std::move(why));
+    }
+    bound.task_marker_argument = method->canonical_identity;
+    if (method->static_method) {
+        // A static method called through a handle runs without an object
+        // (8.10); the handle only names the class.
+        bound.task_marker = support::ExpressionMarker::sv_static_task;
+        bound.task_arguments.erase(bound.task_arguments.begin());
+    } else {
+        bound.task_marker = support::ExpressionMarker::sv_task;
+    }
+    return bound;
+}
+
+std::size_t systemverilog_foreach_positions(
+    const sv::Expression& condition) noexcept
+{
+    const auto operands = condition.operands.size();
+    constexpr auto stride = 1U + support::kForeachPositionQueries;
+    return operands > 1U && (operands - 1U) % stride == 0U
+        ? (operands - 1U) / stride
+        : 0U;
+}
+
+ExpressionId systemverilog_foreach_query(const sv::Expression& condition,
+    const std::size_t position, const support::ForeachQuery query)
+{
+    const auto positions = systemverilog_foreach_positions(condition);
+    return condition.operands.at(1U + positions
+        + position * support::kForeachPositionQueries
+        + static_cast<std::size_t>(query));
+}
+
+std::optional<SystemVerilogForeachPlan> systemverilog_foreach_plan(
+    const SpecializedHirUnit& unit, const sv::Expression& condition)
+{
+    const CompiledDesignResolver resolver { unit };
+    return systemverilog_foreach_plan(unit_type_context(unit, resolver),
+        condition, [&](const DeclarationId id) {
+            const auto declaration = unit.find_declaration(id);
+            return declaration && declaration->systemverilog != nullptr
+                && declaration->systemverilog->synthesized;
+        });
+}
+
+std::optional<SystemVerilogForeachPlan> systemverilog_foreach_plan(
+    const SystemVerilogExpressionTypeContext& context,
+    const sv::Expression& condition,
+    const std::function<bool(DeclarationId)>& synthesized)
+{
+    const auto positions = systemverilog_foreach_positions(condition);
+    if (positions == 0U || condition.operands.empty()) {
+        return std::nullopt;
+    }
+    const auto effective = [&](const sv::TypeReference& type,
+                               const ScopeId scope) {
+        return context.effective ? context.effective(type, scope) : type;
+    };
+    const auto scope_of = [&](const ExpressionId id) {
+        const auto* record = context.expression(id);
+        return record != nullptr ? record->scope : ScopeId { };
+    };
+    const auto typed = [&](const ExpressionId id)
+        -> std::optional<sv::TypeReference> {
+        auto type = systemverilog_expression_type(context, id);
+        if (type) {
+            type = effective(*type, scope_of(id));
+        }
+        return type;
+    };
+    const auto is_string = [](const sv::TypeReference& type) {
+        return !type.container_form && type.unpacked_dimensions.empty()
+            && (type.value_form == sv::TypeForm::string
+                || type.builtin == support::SystemVerilogBuiltinType::string);
+    };
+    const auto collection = typed(condition.operands.front());
+    if (!collection) {
+        return std::nullopt;
+    }
+    // The collection's dimensions: each unpacked level, then the packed
+    // ones of its element, or the one of an integral element without
+    // declared ranges (an integer atom, an enumeration, a packed structure
+    // or union; 6.11.1, 20.7); unknown through a type the shape of which is
+    // not known here (an unpacked structure or union).
+    const auto collection_scope = scope_of(condition.operands.front());
+    bool fixed = true;
+    std::optional<std::size_t> rank { 0U };
+    if (is_string(*collection)) {
+        rank = 1U;
+        fixed = false;
+    } else {
+        auto level = *collection;
+        for (std::size_t depth { }; depth < 64U; ++depth) {
+            if (level.container_form
+                && *level.container_form != sv::TypeForm::static_array) {
+                fixed = false;
+            }
+            if (!level.container_form && level.unpacked_dimensions.empty()) {
+                break;
+            }
+            auto element = systemverilog_element_type(level);
+            if (!element) {
+                break;
+            }
+            *rank += 1U;
+            level = effective(*element, collection_scope);
+        }
+        const auto atom = support::systemverilog_integer_atom(level.builtin);
+        if (is_string(level)) {
+            // A string element is a dynamic array of bytes (12.7.3).
+            *rank += 1U;
+        } else if (!level.packed_dimensions.empty()) {
+            *rank += level.packed_dimensions.size();
+        } else if (level.value_form == sv::TypeForm::packed_structure
+            || level.value_form == sv::TypeForm::packed_union
+            || (level.value_form == sv::TypeForm::tagged_union
+                && level.packed_range)) {
+            // A packed structure or union is integral (6.11.1), and the
+            // array query functions describe a dimension of an integral
+            // type (20.7): it has one, as an enumeration and an integer
+            // atom do (owner Q-m45-33). Vivado xsim 2025.2.1 counts 0
+            // (VRFC 10-9240 for a loop variable over it).
+            *rank += 1U;
+        } else if (level.packed_range && !atom
+            && level.builtin != support::SystemVerilogBuiltinType::none) {
+            *rank += 1U;
+        } else if (atom) {
+            // An integer type with a predefined width n is treated as a
+            // packed array with a single [n-1:0] dimension (7.4.1, 20.7).
+            *rank += 1U;
+        } else if (level.value_form == sv::TypeForm::tagged_union
+            || (level.builtin == support::SystemVerilogBuiltinType::none
+                && level.value_form != sv::TypeForm::class_handle
+                && level.value_form != sv::TypeForm::string)) {
+            rank.reset();
+        }
+    }
+    // The frontend synthesizes the loop variable of an omitted position.
+    const auto omitted = [&](const std::size_t position) {
+        const auto* variable = context.expression(
+            condition.operands.at(1U + position));
+        return variable != nullptr && variable->referenced_name
+            && variable->referenced_name->selected
+            && synthesized(*variable->referenced_name->selected);
+    };
+    SystemVerilogForeachPlan plan;
+    plan.rank = rank;
+    plan.positions.resize(positions, SystemVerilogForeachForm::bounded);
+    std::vector<std::optional<sv::TypeReference>> elements(positions);
+    for (std::size_t position { }; position < positions; ++position) {
+        elements[position] = typed(systemverilog_foreach_query(
+            condition, position, support::ForeachQuery::element));
+        if (!elements[position]) {
+            continue;
+        }
+        if (elements[position]->container_form
+            == sv::TypeForm::associative_array) {
+            plan.positions[position] = SystemVerilogForeachForm::associative;
+            fixed = false;
+        } else if (is_string(*elements[position])) {
+            plan.positions[position] = SystemVerilogForeachForm::string;
+            fixed = false;
+        }
+    }
+    // An omitted loop variable iterates no dimension (12.7.3); the element
+    // of a later position is then not selected, so its bounds are the
+    // collection's by dimension number (20.7), as are those of every
+    // position of a collection whose dimensions all have fixed bounds.
+    bool after_skipped = false;
+    for (std::size_t position { }; position < positions; ++position) {
+        auto& form = plan.positions[position];
+        if (omitted(position)) {
+            form = SystemVerilogForeachForm::skipped;
+            after_skipped = true;
+        } else if (form == SystemVerilogForeachForm::bounded
+            && (fixed || after_skipped)) {
+            form = SystemVerilogForeachForm::numbered;
+        } else if (after_skipped) {
+            plan.unselected_element = position;
+        }
+    }
+    return plan;
 }
 
 } // namespace fsim::semantic

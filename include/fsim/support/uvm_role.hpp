@@ -170,12 +170,20 @@ enum class UvmRole : std::uint8_t {
     // The registry's static `get` (IEEE 1800.2-2020 8.2.4.2.1, 8.2.5.2.1),
     // after the package's roles: an artifact keeps each role's value.
     registry_get,
+    // The write method of uvm_analysis_imp and its implementing-object
+    // property `m_imp` (IEEE 1800.2-2020 12.2.10.2.2), after registry_get
+    // for the same reason.
+    analysis_imp_write,
+    analysis_imp_target,
+    // uvm_port_base::size (IEEE 1800.2-2020 5.5.2.12), after the roles
+    // above for the same reason.
+    port_size,
 };
 
 /// Whether `role` is a value of the enumeration (a decoded artifact field).
 [[nodiscard]] constexpr bool valid_uvm_role(const UvmRole role) noexcept
 {
-    return role <= UvmRole::registry_get;
+    return role <= UvmRole::port_size;
 }
 
 /// The role of a package-level declaration of the library package, by its

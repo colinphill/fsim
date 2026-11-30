@@ -2434,6 +2434,48 @@ CompiledDesignResolver::resolve_systemverilog_name(
     } else if (name.selected && accepted(*name.selected)) {
         stored.push_back(*name.selected);
     }
+    // A dependent name `X::f` (X a type parameter, stored by analysis as
+    // the qualifier; gate BD2 K3) of a subprogram denotes the method f of
+    // the class X's actual binds in this specialization (IEEE 1800-2023
+    // 8.25.1, 6.20.3): a member of that class scope, the nearest of the class
+    // and the classes it inherits from (8.23, 8.13); the call runs in that
+    // specialization (Lowerer::hir_scoped_class_method). A dependent type
+    // (`X::t`) is the type systemverilog_dependent_type gives, with the
+    // class's actuals, and a value member is read in the specialization, so
+    // neither is selected here as a bare declaration.
+    if (stored.empty() && !name.selected && name.overloads.empty()
+        && name.class_scoped && name.qualifier.analyzed
+        && name.qualifier.type_parameter) {
+        if (const auto scope = systemverilog_dependent_class_scope(
+                *name.qualifier.type_parameter, name.spelling,
+                name.source_order, use_scope, reader)) {
+            const auto& classes = design_->systemverilog_hir.classes();
+            std::vector<const sv::ClassDeclaration*> visited;
+            for (const auto* current = scope->scope;
+                 current != nullptr && stored.empty();) {
+                if (std::ranges::find(visited, current) != visited.end()) {
+                    break;
+                }
+                visited.push_back(current);
+                visit_systemverilog_declarations_named_in_scope(*design_,
+                    effective_, current->scope, scope->member,
+                    [&](const CompiledDeclarationView& view) {
+                        const auto form = view.systemverilog->form;
+                        if ((form == sv::DeclarationForm::function
+                                || form == sv::DeclarationForm::task)
+                            && (!predicate || predicate(view))) {
+                            stored.push_back(view.systemverilog->id);
+                        }
+                    });
+                if (current->base_declaration_identity.empty()) {
+                    break;
+                }
+                const auto bases = design_->systemverilog_classes_with_identity(
+                    current->base_declaration_identity);
+                current = bases.empty() ? nullptr : &classes[bases.front()];
+            }
+        }
+    }
     if (stored.empty()) {
         note_systemverilog_unstored_name(reader,
             name.selected || !name.overloads.empty()
@@ -2620,6 +2662,30 @@ CompiledDesignResolver::resolve_systemverilog(
                     return { CompiledResolutionStatus::not_found, { } };
                 }
                 bound_class = bound->class_identity;
+            } else if (view && view->systemverilog != nullptr
+                && view->systemverilog->form
+                    == sv::DeclarationForm::typedef_declaration
+                && view->systemverilog->type
+                && view->systemverilog->type->value_form
+                    == sv::TypeForm::class_handle
+                && !view->systemverilog->type->class_identity.empty()) {
+                // A typedef of a class type as the scope (`typedef C #(8)
+                // c8_t; c8_t::t`, IEEE 1800-2023 6.18, 8.25.1) names that
+                // class; the specialization its actuals select binds the
+                // member's type (analysis stores them on the reference).
+                bound_class = view->systemverilog->type->class_identity;
+            }
+        }
+        // A class a package declares (`P::C::t`, IEEE 1800-2023 8.23,
+        // 26.3): the qualifier `P::C` selects the class through the
+        // package, and the class is then the one of that identity
+        // (F-K-SV49); a class name is never the whole qualifier.
+        if (!bound_class
+            && package_name.find("::") != std::string_view::npos) {
+            if (const auto* selected = resolve_systemverilog_class(
+                    package_name, use_scope, false, source_order)
+                        .unique()) {
+                bound_class = sv::class_declaration_identity(*selected);
             }
         }
         // A class scope's members include those it inherits; the nearest
@@ -3520,16 +3586,29 @@ CompiledDesignResolver::systemverilog_type(const sv::TypeReference& input,
     // `type(expression)` as a data type denotes the expression's type in
     // this specialization (IEEE 1800-2017 6.23).
     if (input.type_of && effective_ != nullptr) {
-        const auto described = describe_systemverilog_expression_type(
+        auto result = systemverilog_expression_type_reference(
             *effective_, *input.type_of);
-        auto result = described ? systemverilog_type_reference(*described)
-                                : std::nullopt;
-        if (result) {
-            result->unpacked_dimensions.insert(
-                result->unpacked_dimensions.begin(),
-                input.unpacked_dimensions.begin(),
-                input.unpacked_dimensions.end());
+        if (!result || input.unpacked_dimensions.empty()) {
+            return result;
         }
+        // Fixed-size dimensions declared over the type (7.4.2): over a
+        // dynamic array, queue or associative array they make an array of
+        // that container.
+        if (result->container_form
+            && *result->container_form != sv::TypeForm::static_array) {
+            auto array = *result;
+            array.container_form = sv::TypeForm::static_array;
+            array.queue_maximum.reset();
+            array.associative_index.reset();
+            array.associative_index_metadata = std::nullopt;
+            array.unpacked_dimensions = input.unpacked_dimensions;
+            array.container_element_types = { std::move(*result) };
+            return array;
+        }
+        result->unpacked_dimensions.insert(
+            result->unpacked_dimensions.begin(),
+            input.unpacked_dimensions.begin(),
+            input.unpacked_dimensions.end());
         return result;
     }
 
@@ -3664,7 +3743,7 @@ CompiledDesignResolver::systemverilog_type(const sv::TypeReference& input,
         // applied: it selects through none again.
         const auto scoped = candidate.class_scope_unit.resolved()
             ? std::nullopt
-            : systemverilog_type_parameter_scoped_typedef(candidate, scope);
+            : systemverilog_class_scoped_typedef(candidate, scope);
         if (scoped) {
             // The typedef resolves in the unit the class's actuals derive
             // (gate BD2 K4), memoized with this resolver's unit.
@@ -3803,7 +3882,7 @@ CompiledDesignResolver::systemverilog_type(const sv::TypeReference& input,
 }
 
 std::optional<CompiledClassScopedTypedef>
-CompiledDesignResolver::systemverilog_type_parameter_scoped_typedef(
+CompiledDesignResolver::systemverilog_class_scoped_typedef(
     const sv::TypeReference& input, const ScopeId use_scope) const
 {
     const auto& spelling = input.target.spelling;
@@ -3820,7 +3899,7 @@ CompiledDesignResolver::systemverilog_type_parameter_scoped_typedef(
         if (support::trace_enabled(support::TraceChannel::sv_lookup)) {
             support::trace(support::TraceChannel::sv_lookup,
                 "no stored qualifier at "
-                "systemverilog_type_parameter_scoped_typedef '"
+                "systemverilog_class_scoped_typedef '"
                     + spelling + "' (class_scope '" + input.class_scope
                     + "'; target "
                     + (input.target.target.valid() ? "stored"
@@ -3830,9 +3909,283 @@ CompiledDesignResolver::systemverilog_type_parameter_scoped_typedef(
         return std::nullopt;
     }
     if (!input.qualifier.type_parameter) {
-        return std::nullopt;
+        // `C #(...)::name`, `c_t::name` (analysis gives the actuals of the
+        // specialization the typedef c_t names) or `D::name` inherited from
+        // a specialized base (IEEE 1800-2023 8.25.1, 8.13): the class
+        // analysis stored as the qualifier (gate BD2 K3), then its base
+        // chain up to the class that declares `name`. The typedef resolves
+        // in the unit those classes' actuals derive: the selection's for
+        // the qualifier's class, each extends clause's for its base. With
+        // no actuals on the way (`C::name`), the class's defaults, which
+        // the selecting unit gives.
+        if (input.qualifier.class_identity.empty()) {
+            return std::nullopt;
+        }
+        const auto name = std::string_view { spelling }.substr(
+            spelling.rfind("::") + 2U);
+        const auto class_named = [&](const std::string_view identity)
+            -> const sv::ClassDeclaration* {
+            const auto positions
+                = classes_with_declaration_identity(*design_, identity);
+            return positions.size() == 1U
+                ? &design_->systemverilog_hir.classes()[positions.front()]
+                : nullptr;
+        };
+        const auto* declaring = class_named(input.qualifier.class_identity);
+        if (declaring == nullptr) {
+            return std::nullopt;
+        }
+        auto owner = systemverilog_class_handle_type(
+            declaring->canonical_identity, input.target.source);
+        if (!owner) {
+            return std::nullopt;
+        }
+        owner->interface_parameter_actuals = input.interface_parameter_actuals;
+        const sv::Declaration* alias { };
+        auto chain = systemverilog_class_chain_scope(*declaring, *owner,
+            [&](const sv::ClassDeclaration& candidate) {
+                visit_systemverilog_declarations_named_in_scope(*design_,
+                    effective_, candidate.scope, name,
+                    [&](const CompiledDeclarationView& view) {
+                        if (alias == nullptr
+                            && view.systemverilog->form
+                                == sv::DeclarationForm::typedef_declaration
+                            && view.systemverilog->type) {
+                            alias = view.systemverilog;
+                        }
+                    });
+                return alias != nullptr;
+            });
+        if (!chain) {
+            return std::nullopt;
+        }
+        auto& actuals = chain->actuals;
+        if (actuals.empty()) {
+            return std::nullopt;
+        }
+        // The selection denotes the typedef itself (8.25.1): resolved in
+        // the derived unit as any typedef is, a renaming typedef gives the
+        // type it renames there and an enumeration or structure keeps its
+        // own type.
+        auto denoted = *alias->type;
+        if (alias->declared_type) {
+            denoted = sv::TypeReference { };
+            denoted.target = { *alias->declared_type, input.target.source,
+                alias->name };
+            denoted.named = true;
+        }
+        return CompiledClassScopedTypedef { std::move(denoted), alias->scope,
+            std::move(actuals), DeclarationId { }, std::move(*owner),
+            alias->declared_type };
     }
     const auto formal = *input.qualifier.type_parameter;
+    const auto selected = systemverilog_dependent_class_scope(formal,
+        spelling, input.source_order, use_scope,
+        "systemverilog_class_scoped_typedef");
+    if (!selected) {
+        return std::nullopt;
+    }
+    const auto& owner = selected->owner;
+    const auto* scope_class = selected->scope;
+    const auto name = selected->member;
+    const sv::Declaration* alias { };
+    visit_systemverilog_declarations_named_in_scope(*design_, effective_,
+        scope_class->scope, name, [&](const CompiledDeclarationView& view) {
+            if (alias == nullptr
+                && view.systemverilog->form
+                    == sv::DeclarationForm::typedef_declaration
+                && view.systemverilog->type) {
+                alias = view.systemverilog;
+            }
+        });
+    if (alias == nullptr) {
+        return std::nullopt;
+    }
+    // The class type X denotes here: its class is the one the actual's
+    // stored identity selected above (gate BD2 K3).
+    return CompiledClassScopedTypedef { *alias->type, alias->scope,
+        systemverilog_class_scope_actuals(*selected->bound, owner), formal,
+        owner, alias->declared_type };
+}
+
+std::shared_ptr<const SpecializedHirUnit>
+CompiledDesignResolver::derive_class_scope_unit(
+    const std::span<const SpecializedHirActualIdentity> actuals) const
+{
+    if (actuals.empty()) {
+        return nullptr;
+    }
+    if (effective_ != nullptr) {
+        return effective_->with_class_scope_actuals(actuals);
+    }
+    if (auto base = make_specialized_hir_unit(*design_, selected_unit_,
+            std::span<const SpecializedHirActualIdentity> { })) {
+        return base->with_class_scope_actuals(actuals);
+    }
+    return nullptr;
+}
+
+std::optional<CompiledDesignResolver::ClassChainScope>
+CompiledDesignResolver::systemverilog_class_chain_scope(
+    const sv::ClassDeclaration& start, const sv::TypeReference& owner,
+    const std::function<bool(const sv::ClassDeclaration&)>& stop,
+    const bool self) const
+{
+    const auto class_named = [&](const std::string_view identity)
+        -> const sv::ClassDeclaration* {
+        const auto positions
+            = classes_with_declaration_identity(*design_, identity);
+        return positions.size() == 1U
+            ? &design_->systemverilog_hir.classes()[positions.front()]
+            : nullptr;
+    };
+    ClassChainScope chain;
+    chain.declaring = &start;
+    chain.actuals = systemverilog_class_scope_actuals(start, owner);
+    std::set<std::string_view> visited;
+    while (!stop(*chain.declaring)) {
+        if (!chain.declaring->base
+            || !visited.insert(chain.declaring->canonical_identity).second) {
+            return std::nullopt;
+        }
+        const auto& relation = *chain.declaring->base;
+        // The extends clause is in the derived class's scope (8.25): its
+        // actuals fold in the unit the actuals so far derive
+        // (`E #(N) extends B #(N)` selected as `E #(6)`).
+        const auto derived = derive_class_scope_unit(chain.actuals);
+        // `this` of a specialization: its own unit binds the parameters of
+        // the class it is the object of.
+        const SpecializedHirUnit* const binding = derived != nullptr
+            ? derived.get()
+            : self && chain.declaring == &start ? effective_ : nullptr;
+        const sv::ClassDeclaration* base { };
+        std::optional<sv::TypeReference> base_owner;
+        if (relation.declaration_identity.empty()
+            && relation.actuals.empty()) {
+            // `class C #(type T = D) extends T`: the base is the class the
+            // derived class's type parameter T is bound to in that unit, or
+            // its default (8.25; the specializer's relation_parameter
+            // rule).
+            const auto parameter = std::ranges::find(
+                chain.declaring->parameters, relation.name,
+                &sv::ClassParameter::name);
+            if (parameter == chain.declaring->parameters.end()
+                || !parameter->type_parameter) {
+                return std::nullopt;
+            }
+            const auto* const actual = binding != nullptr
+                ? binding->specialization().actual_identities.find(
+                      parameter->declaration)
+                : nullptr;
+            auto bound = actual != nullptr && actual->systemverilog_type
+                ? actual->systemverilog_type
+                : parameter->default_type;
+            if (!bound || bound->class_identity.empty()) {
+                return std::nullopt;
+            }
+            base = class_named(bound->class_identity);
+            base_owner = std::move(bound);
+        } else {
+            base = class_named(relation.declaration_identity);
+            if (base != nullptr) {
+                base_owner = systemverilog_class_handle_type(
+                    base->canonical_identity, relation.source);
+                if (base_owner) {
+                    base_owner->interface_parameter_actuals = relation.actuals;
+                }
+            }
+        }
+        if (base == nullptr || !base_owner) {
+            return std::nullopt;
+        }
+        CompiledDesignResolver in_derived { *design_, selected_unit_,
+            derived != nullptr ? derived.get() : effective_ };
+        in_derived.class_unit_ = derived != nullptr ? derived : class_unit_;
+        auto inherited
+            = in_derived.systemverilog_class_scope_actuals(*base, *base_owner);
+        chain.actuals.insert(chain.actuals.end(),
+            std::make_move_iterator(inherited.begin()),
+            std::make_move_iterator(inherited.end()));
+        chain.declaring = base;
+    }
+    return chain;
+}
+
+const sv::ClassDeclaration*
+CompiledDesignResolver::systemverilog_receiver_class(
+    const sv::TypeReference& receiver,
+    const std::function<bool(const sv::ClassDeclaration&)>& accepts,
+    const bool self) const
+{
+    if (design_ == nullptr || receiver.class_identity.empty()) {
+        return nullptr;
+    }
+    const auto positions
+        = classes_with_declaration_identity(*design_, receiver.class_identity);
+    if (positions.size() != 1U) {
+        return nullptr;
+    }
+    const auto chain = systemverilog_class_chain_scope(
+        design_->systemverilog_hir.classes()[positions.front()], receiver,
+        accepts, self);
+    return chain ? chain->declaring : nullptr;
+}
+
+std::optional<sv::TypeReference>
+CompiledDesignResolver::systemverilog_receiver_member_type(
+    const sv::TypeReference& receiver, const std::string_view declaring,
+    const sv::TypeReference& declared, const ScopeId declared_scope) const
+{
+    if (design_ == nullptr || receiver.class_identity.empty()) {
+        return std::nullopt;
+    }
+    const auto positions
+        = classes_with_declaration_identity(*design_, receiver.class_identity);
+    if (positions.size() != 1U) {
+        return std::nullopt;
+    }
+    const auto& start
+        = design_->systemverilog_hir.classes()[positions.front()];
+    const auto chain = systemverilog_class_chain_scope(start, receiver,
+        [&](const sv::ClassDeclaration& candidate) {
+            return candidate.canonical_identity == declaring;
+        });
+    if (!chain) {
+        return std::nullopt;
+    }
+    // A receiver of the class's default specialization (`C c;`, IEEE
+    // 1800-2023 8.25) binds no actual: the member's declared type is as the
+    // parameters' defaults give it.
+    if (chain->actuals.empty()) {
+        return effective_systemverilog_type(declared, declared_scope);
+    }
+    const auto derived = derive_class_scope_unit(chain->actuals);
+    if (derived == nullptr) {
+        return std::nullopt;
+    }
+    CompiledDesignResolver nested { *design_, selected_unit_, derived.get() };
+    nested.class_unit_ = derived;
+    auto resolved = nested.effective_systemverilog_type(declared, declared_scope);
+    if (!resolved) {
+        return std::nullopt;
+    }
+    // Its readers resolve it, and its members, in that unit (as a class
+    // scope selection's, 8.25.1).
+    carry_class_scope_unit(*resolved, sv::ClassScopeUnit { derived, true });
+    return resolved;
+}
+
+std::optional<CompiledDesignResolver::DependentClassScope>
+CompiledDesignResolver::systemverilog_dependent_class_scope(
+    const DeclarationId formal, const std::string_view spelling,
+    const std::uint64_t source_order, const ScopeId use_scope,
+    const std::string_view reader) const
+{
+    const auto separator = spelling.find("::");
+    if (design_ == nullptr || separator == std::string_view::npos
+        || separator == 0U) {
+        return std::nullopt;
+    }
     const auto formal_declaration
         = find_declaration(*design_, effective_, formal);
     if (!formal_declaration || formal_declaration->systemverilog == nullptr
@@ -3852,8 +4205,8 @@ CompiledDesignResolver::systemverilog_type_parameter_scoped_typedef(
     // selected by its stored declaration: the resolver binds it to its
     // actual in this unit (8.25.1).
     sv::TypeReference qualifier;
-    qualifier.target.spelling = spelling.substr(0U, separator);
-    qualifier.source_order = input.source_order;
+    qualifier.target.spelling = std::string { spelling.substr(0U, separator) };
+    qualifier.source_order = source_order;
     const auto owner = systemverilog_type(qualifier, use_scope, false, formal);
     if (!owner
         || (owner->class_identity.empty()
@@ -3876,10 +4229,9 @@ CompiledDesignResolver::systemverilog_type_parameter_scoped_typedef(
         if (bound
             && support::trace_enabled(support::TraceChannel::sv_lookup)) {
             support::trace(support::TraceChannel::sv_lookup,
-                "no stored class at "
-                "systemverilog_type_parameter_scoped_typedef '"
-                    + spelling + "' (actual '" + owner->target.spelling
-                    + "')");
+                "no stored class at " + std::string { reader } + " '"
+                    + std::string { spelling } + "' (actual '"
+                    + owner->target.spelling + "')");
         }
         return std::nullopt;
     }
@@ -3896,7 +4248,7 @@ CompiledDesignResolver::systemverilog_type_parameter_scoped_typedef(
     // the class body (8.23); a nested class is declared in its outer
     // class's body (the classes-in-scope index), a typedef there too (the
     // declarations-in-scope index).
-    auto name = std::string_view { spelling }.substr(separator + 2U);
+    auto name = spelling.substr(separator + 2U);
     const sv::ClassDeclaration* scope_class = &*selected_class;
     for (auto next = name.find("::"); next != std::string_view::npos;
          next = name.find("::")) {
@@ -3918,24 +4270,8 @@ CompiledDesignResolver::systemverilog_type_parameter_scoped_typedef(
         scope_class = nested;
         name = name.substr(next + 2U);
     }
-    const sv::Declaration* alias { };
-    visit_systemverilog_declarations_named_in_scope(*design_, effective_,
-        scope_class->scope, name, [&](const CompiledDeclarationView& view) {
-            if (alias == nullptr
-                && view.systemverilog->form
-                    == sv::DeclarationForm::typedef_declaration
-                && view.systemverilog->type) {
-                alias = view.systemverilog;
-            }
-        });
-    if (alias == nullptr) {
-        return std::nullopt;
-    }
-    // The class type X denotes here: its class is the one the actual's
-    // stored identity selected above (gate BD2 K3).
-    return CompiledClassScopedTypedef { *alias->type, alias->scope,
-        systemverilog_class_scope_actuals(*selected_class, *owner), formal,
-        *owner, alias->declared_type };
+    return DependentClassScope { &*selected_class, scope_class, name,
+        *owner };
 }
 
 std::optional<sv::TypeReference>
@@ -3989,13 +4325,13 @@ CompiledDesignResolver::systemverilog_dependent_type(
         return std::nullopt;
     }
     reference.qualifier = name.qualifier;
-    if (!systemverilog_type_parameter_scoped_typedef(reference, use_scope)) {
+    if (!systemverilog_class_scoped_typedef(reference, use_scope)) {
         return std::nullopt;
     }
     auto resolved = effective_systemverilog_type(reference, use_scope);
     // Still a name through a type parameter: V is not bound here.
     if (!resolved
-        || systemverilog_type_parameter_scoped_typedef(*resolved, use_scope)) {
+        || systemverilog_class_scoped_typedef(*resolved, use_scope)) {
         return std::nullopt;
     }
     if (const auto width
@@ -4211,6 +4547,13 @@ CompiledDesignResolver::vhdl_enumeration_literal_ordinal(
             && candidate->vhdl->kind
                 != vhdl::ExpressionKind::boolean_literal)) {
         return std::nullopt;
+    }
+    // A literal of STD.STANDARD's BOOLEAN: typing stored which (5.2.2.1;
+    // a declared literal TRUE or FALSE is a name node of it).
+    if (candidate->vhdl->kind == vhdl::ExpressionKind::boolean_literal) {
+        return candidate->vhdl->boolean_value
+            ? std::optional<std::int64_t> { *candidate->vhdl->boolean_value ? 1 : 0 }
+            : std::nullopt;
     }
     // A selected name (`pkg.literal`) denotes the literal by its simple
     // name.
@@ -5084,7 +5427,13 @@ CompiledDesignResolver::compute_effective_vhdl_subtype(
         const auto object_member = [&](const vhdl::Expression& name)
             -> std::optional<std::pair<DeclarationId,
                 std::vector<SelectionStep>>> {
-            const auto parts = vhdl_name_parts(name.text);
+            // The parts as written (Name::spelling keeps an extended
+            // identifier's backslashes, 15.4.3; the text decodes it): each
+            // element step names its element by lexical identity.
+            const auto parts = vhdl_name_parts(
+                name.referenced_name && !name.referenced_name->spelling.empty()
+                    ? std::string_view { name.referenced_name->spelling }
+                    : std::string_view { name.text });
             if (parts.size() < 2U) {
                 return std::nullopt;
             }
@@ -5272,6 +5621,7 @@ CompiledDesignResolver::compute_effective_vhdl_subtype(
                 }
             }
         }
+        vhdl::RecordElementIndex record_elements;
         for (const auto& step : steps) {
             const vhdl::TypeDefinition* composite { };
             std::set<TypeId> visited;
@@ -5300,18 +5650,15 @@ CompiledDesignResolver::compute_effective_vhdl_subtype(
                     *source_subtype, "", *composite->element_subtype);
                 continue;
             }
-            const std::string_view name { step.member };
-            const auto member = std::ranges::find_if(
-                composite->record_elements,
-                [&](const vhdl::RecordElement& candidate) {
-                    return same_vhdl_identifier(candidate.name, name);
-                });
-            if (composite->form != vhdl::TypeForm::record
-                || member == composite->record_elements.end()) {
+            // 8.3: the element whose identifier has the step's lexical
+            // identity (15.4.3).
+            const auto* const member = composite->form == vhdl::TypeForm::record
+                ? record_elements.find(*composite, std::string_view { step.member })
+                : nullptr;
+            if (member == nullptr) {
                 return finish(std::nullopt);
             }
-            source_subtype = vhdl::constrained_element_subtype(
-                *source_subtype, member->name, member->subtype);
+            source_subtype = vhdl::constrained_element_subtype(*source_subtype, *member);
         }
 
         const auto scalar_range_kind = [](const vhdl::RangeKind kind) {
@@ -6000,8 +6347,7 @@ CompiledDesignResolver::compute_effective_vhdl_subtype(
             bool concrete = !definition.record_elements.empty();
             for (const auto& element : definition.record_elements) {
                 const auto effective = resolve(
-                    vhdl::constrained_element_subtype(
-                        result, element.name, element.subtype),
+                    vhdl::constrained_element_subtype(result, element),
                     definition_scope);
                 // A null array element has no scalar subelements and adds
                 // no bits (IEEE 1076-2008 5.3.2.1).
@@ -6330,6 +6676,13 @@ CompiledDesignResolver::compute_effective_vhdl_subtype(
                     return std::optional<std::int64_t> { };
                 }
                 const auto& source = *expression->vhdl;
+                // A literal of STD.STANDARD's BOOLEAN: typing stored which
+                // (5.2.2.1).
+                if (source.kind == vhdl::ExpressionKind::boolean_literal) {
+                    return source.boolean_value
+                        ? std::optional<std::int64_t> { *source.boolean_value ? 1 : 0 }
+                        : std::optional<std::int64_t> { };
+                }
                 if (source.referenced_name) {
                     const auto& name = *source.referenced_name;
                     if (name.selected
@@ -6759,8 +7112,14 @@ CompiledDesignResolver::compute_effective_vhdl_subtype(
                     / *element->executable_width) {
                 result.executable_width
                     = count * *element->executable_width;
+                // An array whose elements are arrays (STRING values, IEEE
+                // 1076-2008 5.3.2.1) is a composite of its elements'
+                // scalar positions, never a string value itself, as a
+                // record of them is not.
                 if (result.domain == vhdl::ValueDomain::unknown) {
-                    result.domain = element->domain;
+                    result.domain = element->domain == vhdl::ValueDomain::string
+                        ? vhdl::ValueDomain::bit2
+                        : element->domain;
                 }
                 if (result.domain == vhdl::ValueDomain::integer
                     || result.domain == vhdl::ValueDomain::boolean) {

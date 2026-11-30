@@ -343,8 +343,10 @@ end architecture;
     (void)failing_interpreter->run();
     assert(false && "dynamic VHDL slice length failure was not reported");
   } catch (const fsim::runtime::simir::InterpreterError& error) {
+    // A slice of another length than its target is a length mismatch
+    // (IEEE 1076-2008 10.6.2.1).
     assert(std::string_view{error.what()}.find(
-               "VHDL integer subtype range check failed")
+               "VHDL value length does not match the length of its target")
            != std::string_view::npos);
   }
 }

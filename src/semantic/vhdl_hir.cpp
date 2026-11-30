@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "fsim/semantic/vhdl_hir.hpp"
+#include "fsim/semantic/lookup_verify.hpp"
 #include "fsim/semantic/vhdl_standard_declaration.hpp"
 #include "fsim/support/symbol.hpp"
 #include "fsim/support/vhdl_identifier.hpp"
@@ -15,6 +16,7 @@
 #include <memory>
 #include <ranges>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <type_traits>
 
@@ -259,13 +261,90 @@ std::optional<ForeignArchitectureBinding> foreign_architecture_binding(
     return std::nullopt;
 }
 
+std::string_view record_element_identifier(const RecordElement& element)
+{
+    // Every producer stores the identity (application_vhdl_hir_types);
+    // an element without one could not be told from an array step "".
+    if (!element.symbol.valid()) {
+        throw std::logic_error { "VHDL HIR: record element '" + element.name
+            + "' has no lexical identity" };
+    }
+    return support::SymbolTable::global().text(element.symbol);
+}
+
+bool step_names_element(const std::string_view step, const RecordElement& element)
+{
+    return !step.empty() && support::vhdl_symbol(step) == element.symbol;
+}
+
+bool same_element_step(const std::string_view left, const std::string_view right)
+{
+    if (left.empty() || right.empty()) {
+        return left.empty() && right.empty();
+    }
+    return support::vhdl_symbol(left) == support::vhdl_symbol(right);
+}
+
+const std::vector<std::uint32_t>& stored_element_positions(
+    const Name& name, const std::size_t suffixes, const char* const site)
+{
+    if (lookup_verify_enabled() && name.element_positions.size() < suffixes) {
+        std::fprintf(stderr,
+            "FSIM_VERIFY_LOOKUP_INDEXES: '%s': %zu element suffixes read, %zu "
+            "positions stored\n",
+            name.spelling.c_str(), suffixes, name.element_positions.size());
+        lookup_mismatch(site);
+    }
+    return name.element_positions;
+}
+
+std::optional<std::uint32_t> RecordElementIndex::position(
+    const TypeDefinition& record, const support::SymbolId element) const
+{
+    if (record.form != TypeForm::record || !element.valid()) {
+        return std::nullopt;
+    }
+    auto [entry, inserted] = positions_.try_emplace(record.id.value());
+    if (inserted) {
+        entry->second.reserve(record.record_elements.size());
+        for (std::uint32_t index { }; index < record.record_elements.size(); ++index) {
+            entry->second.try_emplace(record.record_elements[index].symbol.index(), index);
+        }
+    }
+    const auto found = entry->second.find(element.index());
+    if (found == entry->second.end() || found->second >= record.record_elements.size()) {
+        return std::nullopt;
+    }
+    return found->second;
+}
+
+const RecordElement* RecordElementIndex::find(
+    const TypeDefinition& record, const support::SymbolId element) const
+{
+    const auto found = position(record, element);
+    return found ? &record.record_elements[*found] : nullptr;
+}
+
+const RecordElement* RecordElementIndex::find(
+    const TypeDefinition& record, const std::string_view step) const
+{
+    return step.empty() ? nullptr : find(record, support::vhdl_symbol(step));
+}
+
+SubtypeIndication constrained_element_subtype(
+    const SubtypeIndication& owner,
+    const RecordElement& element)
+{
+    return constrained_element_subtype(owner, record_element_identifier(element), element.subtype);
+}
+
 SubtypeIndication constrained_element_subtype(
     const SubtypeIndication& owner,
     const std::string_view step,
     SubtypeIndication element)
 {
     const auto same_step = [&](const std::string& candidate) {
-        return support::equal_ignoring_ascii_case(candidate, step);
+        return same_element_step(candidate, step);
     };
     for (const auto& constraint : owner.element_constraints) {
         if (constraint.path.empty() || !same_step(constraint.path.front())) {

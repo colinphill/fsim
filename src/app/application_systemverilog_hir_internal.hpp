@@ -2,7 +2,6 @@
 #pragma once
 
 
-#include "fsim/frontend/class_specialization.hpp"
 #include "fsim/frontend/design.hpp"
 #include "fsim/frontend/design_core.hpp"
 #include "fsim/frontend/source.hpp"
@@ -967,11 +966,7 @@ private:
 
 class SystemVerilogHirBuilder final {
 public:
-    SystemVerilogHirBuilder(
-        semantic::Model& model,
-        sv::Hir& hir,
-        std::span<const frontend::SystemVerilogClassSpecialization>
-            class_specializations);
+    SystemVerilogHirBuilder(semantic::Model& model, sv::Hir& hir);
 
     void add_design(const frontend::ParsedDesign& parsed);
     [[nodiscard]] std::vector<semantic::DeclarationId>
@@ -1050,55 +1045,12 @@ private:
         const frontend::Expression& input) noexcept;
     [[nodiscard]] sv::ConstraintExpression constraint_expression(
         const frontend::Expression& input);
-    [[nodiscard]] sv::TypeReference class_property_type(
-        const frontend::Type& input,
-        semantic::SourceSpanId type_source);
-    [[nodiscard]] static bool owner_matches(
-        std::string_view owner, std::string_view selected) noexcept;
-    // The classes whose properties a member of `declaration_identity` names
-    // in `specialization`: that class (unless from_base) and its bases.
-    [[nodiscard]] std::vector<std::string_view> visible_property_owners(
-        const frontend::SystemVerilogClassSpecialization& specialization,
-        std::string_view declaration_identity, bool from_base) const;
-    [[nodiscard]] bool specializes_or_derives(
-        const frontend::SystemVerilogClassSpecialization& specialization,
-        std::string_view declaration_identity) const;
-    [[nodiscard]] std::optional<sv::ConstraintBinding> dotted_property_binding(
-        const frontend::SystemVerilogClassSpecialization& specialization,
-        std::string_view spelling,
-        semantic::SourceSpanId binding_source);
-    [[nodiscard]] std::optional<sv::ConstraintBinding> property_binding(
-        const frontend::SystemVerilogClassDeclaration& declaration,
-        const frontend::SystemVerilogClassSpecialization& specialization,
-        std::string spelling,
-        semantic::SourceSpanId binding_source);
-    /// A value parameter of a module, package or compilation unit that a
-    /// class constraint names (IEEE 1800-2017 18.5).
-    [[nodiscard]] std::optional<sv::ConstraintBinding> unit_parameter_binding(
-        const frontend::SystemVerilogClassDeclaration& declaration,
-        const frontend::SystemVerilogClassSpecialization& specialization,
-        std::string_view spelling,
-        semantic::SourceSpanId binding_source);
-    /// A variable of the unit that declares the class, which a class
-    /// constraint names as a state variable (IEEE 1800-2017 18.5).
-    [[nodiscard]] std::optional<sv::ConstraintBinding> state_variable_binding(
-        const frontend::SystemVerilogClassDeclaration& declaration,
-        const frontend::SystemVerilogClassSpecialization& specialization,
-        std::string_view spelling);
-    void collect_unit_parameters(const frontend::ParsedDesign& parsed);
-    [[nodiscard]] std::optional<sv::ConstraintBinding> parameter_binding(
-        const frontend::SystemVerilogClassDeclaration& declaration,
-        const frontend::SystemVerilogClassSpecialization& specialization,
-        std::string_view spelling,
-        semantic::SourceSpanId binding_source);
-    [[nodiscard]] std::optional<sv::ConstraintBinding> method_binding(
-        const frontend::SystemVerilogClassSpecialization& specialization,
-        std::string spelling,
-        semantic::SourceSpanId binding_source);
-    void resolve_constraint_expression(
+    // A cast `T'(x)` of a constraint to a typedef of a packed integral type
+    // takes its width and signedness (IEEE 1800-2023 6.24.1). The names are
+    // bound by the semantic class specializations (bind_constraints).
+    void resolve_constraint_casts(
         sv::ConstraintExpression& expression,
-        const frontend::SystemVerilogClassDeclaration& declaration,
-        std::optional<std::string_view> enclosing_foreach = std::nullopt);
+        const frontend::SystemVerilogClassDeclaration& declaration);
     [[nodiscard]] semantic::ScopeId ensure_compilation_unit(
         const frontend::SourceSpan& span,
         std::string_view source_library,
@@ -1351,8 +1303,6 @@ private:
     // The genvar of each loop-generate block scope, which hides outer
     // declarations of its name inside the block (IEEE 1800-2017 27.4).
     std::map<semantic::ScopeId, support::SymbolId> genvar_scopes_;
-    std::span<const frontend::SystemVerilogClassSpecialization>
-        class_specializations_;
     std::span<const frontend::SystemVerilogImport> current_imports_;
     // Block imports are supplied nearest-scope first during local typedef
     // projection; each import retains its owning scope for lexical lookup.
@@ -1365,38 +1315,6 @@ private:
         expressions_;
     std::unordered_map<std::string, semantic::TypeId>
         anonymous_aggregate_types_;
-    struct UnitParameter {
-        std::string unit;
-        frontend::Type type;
-        // The default when it is a constant; a class of the unit reads the
-        // value of its instance (IEEE 1800-2023 6.22), bound at run time.
-        std::optional<std::uint64_t> value;
-    };
-    std::multimap<std::string, UnitParameter, std::less<>> unit_parameters_;
-    // BD2 E1 R2 (W5): the class specializations are fixed for the builder's
-    // life, so their lookup maps are built once, on first use.
-    struct SpecializationIndex {
-        bool built { };
-        // The first specialization of each specialization identity.
-        std::unordered_map<std::string_view, std::size_t> by_identity;
-        // Specializations of each declaration identity: count and first.
-        std::unordered_map<std::string_view, std::pair<std::size_t, std::size_t>>
-            by_declaration;
-        // The specializations that specialize or derive from each
-        // declaration identity (the base chain, first-match walk), in table
-        // order, each once.
-        std::unordered_map<std::string_view, std::vector<std::size_t>> deriving;
-        // (owner identity, property name) -> (specialization, property
-        // position) of the first such property of each specialization, in
-        // specialization order.
-        std::unordered_map<std::string,
-            std::vector<std::pair<std::size_t, std::size_t>>>
-            layouts;
-        bool operator==(const SpecializationIndex&) const = default;
-    };
-    mutable SpecializationIndex specializations_;
-    void build_specialization_index() const;
-    void fill_specialization_index(SpecializationIndex& index) const;
     // The scope of a class body -> the smallest canonical identity of the
     // class_scopes_ entries with that scope (the first of them in
     // class_scopes_ order).

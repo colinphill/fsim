@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "fsim/runtime/class_randomize.hpp"
 #include "fsim/runtime/class_randomize_graph.hpp"
+#include "fsim/semantic/lookup_verify.hpp"
 
 #include "constraint_bounds_internal.hpp"
 
@@ -107,21 +108,35 @@ struct SelectedProperty {
   return result;
 }
 
+// The property `name` names in `randomize(name)` (18.11): the property of
+// that full name, else the last `Owner::name` (the object's own class's,
+// after its bases').
 [[nodiscard]] std::optional<std::size_t> property_index(
-    const SystemVerilogClassObject& object,
+    const SystemVerilogClassHeap& heap, const SystemVerilogClassHandle handle,
     const std::string_view name) {
-  const auto exact = std::ranges::find(object.property_names, name);
-  if (exact != object.property_names.end()) {
-    return static_cast<std::size_t>(
-        std::distance(object.property_names.begin(), exact));
-  }
+  if (const auto exact = heap.property_slot(handle, name)) return exact;
+  const auto& object = heap.object(handle);
   const auto suffix = "::" + std::string{name};
-  const auto found = std::find_if(
-      object.property_names.rbegin(), object.property_names.rend(),
-      [&](const auto& candidate) { return candidate.ends_with(suffix); });
-  if (found == object.property_names.rend()) return std::nullopt;
-  return static_cast<std::size_t>(
-      std::distance(object.property_names.begin(), std::prev(found.base())));
+  return semantic::checked_find("class_randomize property_index suffix",
+      [&]() -> std::optional<std::size_t> {
+        const auto separator = name.rfind("::");
+        const auto slots = heap.member_slots(handle,
+            separator == std::string_view::npos
+                ? name
+                : name.substr(separator + 2U));
+        for (auto slot = slots.rbegin(); slot != slots.rend(); ++slot) {
+          if (object.property_names[*slot].ends_with(suffix)) return *slot;
+        }
+        return std::nullopt;
+      },
+      [&]() -> std::optional<std::size_t> {
+        const auto found = std::find_if(
+            object.property_names.rbegin(), object.property_names.rend(),
+            [&](const auto& candidate) { return candidate.ends_with(suffix); });
+        if (found == object.property_names.rend()) return std::nullopt;
+        return static_cast<std::size_t>(std::distance(
+            object.property_names.begin(), std::prev(found.base())));
+      });
 }
 
 [[nodiscard]] SystemVerilogConstraintVariableProfile profile(
@@ -560,6 +575,11 @@ SystemVerilogClassRandomizeResult randomize_systemverilog_class_graph(
     /// Cleared for an element past the solved size of its container.
     bool active{true};
   };
+  // The position of the property `name` this call appended to `node`.
+  const auto synthetic_slot = [&heap](const Node& node,
+                                  const std::string& name) {
+    return heap.property_slot(node.handle, name);
+  };
   std::vector<Node> nodes;
   nodes.reserve(members.size() + 1U);
   nodes.push_back({handle, &heap.object(handle), std::string{}, {},
@@ -604,7 +624,7 @@ SystemVerilogClassRandomizeResult randomize_systemverilog_class_graph(
       nodes[node].selected.clear();
     }
     for (const auto& name : request.variable_list) {
-      const auto index = property_index(object, name);
+      const auto index = property_index(heap, handle, name);
       if (!index) {
         throw std::out_of_range{
             "SystemVerilog class randomize property '" + name
@@ -743,8 +763,7 @@ SystemVerilogClassRandomizeResult randomize_systemverilog_class_graph(
   const auto strip = [&] {
     for (std::size_t n = 0; n < nodes.size(); ++n) {
       auto& node = nodes[n];
-      node.object->properties.resize(original_counts[n]);
-      node.object->property_names.resize(original_counts[n]);
+      heap.truncate_properties(node.handle, original_counts[n]);
       std::erase_if(node.selected, [&](const std::size_t index) {
         return index >= original_counts[n];
       });
@@ -766,15 +785,13 @@ SystemVerilogClassRandomizeResult randomize_systemverilog_class_graph(
           "class randomize container belongs to no object of the call"};
     }
     const auto& node = nodes[container.node];
-    const auto found = std::ranges::find(
-        node.object->property_names, container.name);
-    if (found == node.object->property_names.end()) {
+    const auto found = heap.property_slot(node.handle, container.name);
+    if (!found) {
       throw std::invalid_argument{
           "class randomize container '" + container.name
           + "' is not a property of its object"};
     }
-    randomized_container[c] = node.selected.contains(static_cast<std::size_t>(
-        std::distance(node.object->property_names.begin(), found)));
+    randomized_container[c] = node.selected.contains(*found);
   }
   // Arrays and queues of class handles take part through their element
   // count `name[]` and, when random and resizable, a solved `name.size()`;
@@ -841,9 +858,8 @@ SystemVerilogClassRandomizeResult randomize_systemverilog_class_graph(
                              SystemVerilogClassPropertyValue value,
                              const bool chosen) {
     auto& node = nodes[n];
-    const auto index = node.object->properties.size();
-    node.object->property_names.push_back(std::move(name));
-    node.object->properties.push_back(std::move(value));
+    const auto index =
+        heap.append_property(node.handle, std::move(name), std::move(value));
     if (chosen) node.selected.insert(index);
     return index;
   };
@@ -1539,11 +1555,9 @@ SystemVerilogClassRandomizeResult randomize_systemverilog_class_graph(
             continue;
           }
           auto& node = nodes[containers[c].node];
-          const auto name = containers[c].name + ".size()";
-          const auto found = std::ranges::find(
-              node.object->property_names, name);
-          const auto index = static_cast<std::size_t>(
-              std::distance(node.object->property_names.begin(), found));
+          const auto index = synthetic_slot(
+              node, containers[c].name + ".size()")
+                                 .value_or(node.object->property_names.size());
           const auto chosen = std::ranges::find_if(
               sizing.selected, [&](const auto& item) {
                 return item.node == containers[c].node
@@ -1561,10 +1575,9 @@ SystemVerilogClassRandomizeResult randomize_systemverilog_class_graph(
         for (std::size_t h = 0; h < handle_containers.size(); ++h) {
           if (!sized_handles(handle_containers[h])) continue;
           const auto& node = nodes[handle_containers[h].node];
-          const auto found = std::ranges::find(node.object->property_names,
-              handle_containers[h].name + ".size()");
-          const auto index = static_cast<std::size_t>(
-              std::distance(node.object->property_names.begin(), found));
+          const auto index = synthetic_slot(
+              node, handle_containers[h].name + ".size()")
+                                 .value_or(node.object->property_names.size());
           const auto chosen = std::ranges::find_if(
               sizing.selected, [&](const auto& item) {
                 return item.node == handle_containers[h].node
@@ -1670,16 +1683,12 @@ SystemVerilogClassRandomizeResult randomize_systemverilog_class_graph(
       std::vector<PackedLogic4> values;
       values.reserve(sizes[c]);
       for (std::size_t index = 0; index < sizes[c]; ++index) {
-        const auto name = element_name(c, index);
-        const auto found = std::ranges::find(
-            node.object->property_names, name);
-        if (found == node.object->property_names.end()) {
+        const auto found = synthetic_slot(node, element_name(c, index));
+        if (!found) {
           throw std::logic_error{
               "class randomize container element was not materialized"};
         }
-        values.push_back(node.object->properties[static_cast<std::size_t>(
-            std::distance(node.object->property_names.begin(), found))]
-            .packed);
+        values.push_back(node.object->properties[*found].packed);
       }
       container.values = std::move(values);
       container.committed = true;

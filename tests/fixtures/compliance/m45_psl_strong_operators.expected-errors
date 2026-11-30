@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: Apache-2.0
+# IEEE 1850-2010 6.2.1.3, 6.2.1.6, 6.1.2, 7.1.1: the failing directives'
+# report Strings. next_fails, next_e_fails and sere_fails fail at tick 3
+# (done and ack are '0'); until_fails at tick 4 (busy is '0' before
+# `ack and not done` ever holds); before_fails at tick 4 (ack holds in the
+# cycle done first does, and before! needs done strictly before);
+# eventually_open when the run ends (ack and req never hold together).
+error[FSIM-HDL-REPORT]: eventually_open
+error[FSIM-HDL-REPORT]: next_fails
+error[FSIM-HDL-REPORT]: next_e_fails
+error[FSIM-HDL-REPORT]: until_fails
+error[FSIM-HDL-REPORT]: before_fails
+error[FSIM-HDL-REPORT]: sere_fails

@@ -202,7 +202,7 @@ foreach(case_name IN LISTS cases)
         "(${report_count} reports)\nworkspace: ${case_dir}")
     endif()
   elseif(case_name STREQUAL "dc_guard")
-    string(REGEX MATCHALL "detected a metavalue" warnings
+    string(REGEX MATCHALL "NUMERIC_STD\\.TO_INTEGER: metavalue detected" warnings
       "${reference_stdout}\n${reference_stderr}")
     list(LENGTH warnings warning_count)
     if(warning_count LESS 4 OR NOT collapsed_profile MATCHES " guarded=2 "

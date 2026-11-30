@@ -14294,6 +14294,7 @@ private:
         case KOp::vital_check:
         case KOp::vital_memory:
         case KOp::host_attribute:
+        case KOp::vhdl_assert:
             break;
         default:
             if (result_unknown != nullptr) {
@@ -19505,7 +19506,9 @@ private:
         case KOp::vital_delay:
         case KOp::vital_check:
         case KOp::vital_memory:
-        case KOp::host_attribute: {
+        case KOp::host_attribute:
+        // A STD.ENV assertion control or query (IEEE 1076-2019 16.5.6).
+        case KOp::vhdl_assert: {
             // E2 K1: the instruction's own helper (one per kind, no
             // dispatch over operation kinds): it reads the operation's
             // registers and writes its result through the register file (an
@@ -19516,6 +19519,7 @@ private:
             const char* name = inst.op == KOp::vital_delay ? "fsim_sk_vital_delay"
                 : inst.op == KOp::vital_check              ? "fsim_sk_vital_check"
                 : inst.op == KOp::vital_memory             ? "fsim_sk_vital_memory"
+                : inst.op == KOp::vhdl_assert              ? "fsim_sk_vhdl_assert"
                                                            : "fsim_sk_host_attribute";
             builder_.CreateCall(type, helper_symbol(name, type),
                 { frame_, registers_, llvm::ConstantInt::get(i32_, at) });
@@ -22778,6 +22782,7 @@ private:
         add("fsim_sk_vital_check", helpers.vital_check);
         add("fsim_sk_vital_memory", helpers.vital_memory);
         add("fsim_sk_host_attribute", helpers.host_attribute);
+        add("fsim_sk_vhdl_assert", helpers.vhdl_assert);
         add("fsim_sk_sva_tick", helpers.sva_tick);
         add("fsim_sk_sva_ensure", helpers.sva_ensure);
         add("fsim_sk_sva_grow", helpers.sva_grow);

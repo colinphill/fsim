@@ -60,6 +60,33 @@ struct BuiltinStdoutFlush final {
     }
 };
 
+/// A failed VHDL language check ("it is an error", F-K-V174): one fatal
+/// FSIM-RUN-CHECK diagnostic at the statement that made the check, naming
+/// the process when it is known. Returns the message.
+std::string report_run_time_check(diagnostic::Engine& diagnostics,
+    const runtime::simir::InterpreterError& error,
+    const std::optional<runtime::simir::SourceLocation>& source,
+    const std::string_view process_name)
+{
+    auto message = error.message();
+    if (!process_name.empty()) {
+        message += "; process '";
+        message += process_name;
+        message += '\'';
+    }
+    diagnostic::SourceSpan span;
+    if (source) {
+        span.path = source->path;
+        span.begin.line = source->line;
+        span.begin.column = source->column;
+        span.end = span.begin;
+    }
+    diagnostics.report(diagnostic::Diagnostic {
+        diagnostic::Severity::fatal, "FSIM-RUN-CHECK", message, std::move(span),
+        { } });
+    return message;
+}
+
 } // namespace
 
 std::optional<SimulationTick> configured_duration(
@@ -714,6 +741,16 @@ int run_built_project(
             foreign ? SystemVerilogVpiRuntimeUpdates::enabled
                         : SystemVerilogVpiRuntimeUpdates::omitted);
     } catch (const runtime::simir::InterpreterError& error) {
+        if (error.check() != runtime::simir::RunTimeCheck::none) {
+            const auto* const assertion
+                = dynamic_cast<const runtime::simir::AssertionError*>(&error);
+            (void)report_run_time_check(diagnostics, error,
+                assertion != nullptr
+                    ? std::optional { assertion->source() }
+                    : std::nullopt,
+                { });
+            return 1;
+        }
         diagnostics.error("FSIM-RUN-0001", error.what());
         return 1;
     }
@@ -1044,6 +1081,34 @@ int run_built_project(
         diagnostics.error(
             "FSIM-RUN-DELTA-0001", message.str());
     } catch (const runtime::simir::AssertionError& error) {
+        if (error.check() != runtime::simir::RunTimeCheck::none) {
+            const bool design = error.process() < design_process_count;
+            const auto* const program = design
+                ? &simulation.process_program(error.process())
+                : nullptr;
+            // A function result's length check names the calling statement
+            // (F-K-V178); another check names its own source.
+            auto source = std::optional { error.source() };
+            if (design && !error.call_sites().empty()
+                && runtime::simir::result_conversion(
+                    *program, error.instruction(), error.check())) {
+                if (auto caller = runtime::simir::statement_source(*program,
+                        error.instruction(), error.call_sites(),
+                        error.check())) {
+                    source = std::move(caller);
+                }
+            }
+            foreign_libraries->run_error(report_run_time_check(diagnostics,
+                error, source,
+                design ? std::string_view { program->name }
+                       : std::string_view { }));
+            return 1;
+        }
+        // A report statement's failure, or a 2019 assertion's, was printed
+        // by the report hook: one line per failure (F-K-V177).
+        if (error.reported()) {
+            return 1;
+        }
         diagnostic::SourceSpan span;
         span.path = error.source().path;
         span.begin.line = error.source().line;
@@ -1062,9 +1127,29 @@ int run_built_project(
             }
             return diagnostic::Severity::error;
         }();
+        // The assertion's message, without the internal process and
+        // instruction (F-K-V177).
         diagnostics.report(diagnostic::Diagnostic {
-            severity, "FSIM-RUN-ASSERT-0001", error.what(), std::move(span), { } });
+            severity, "FSIM-RUN-ASSERT-0001", error.message(), std::move(span),
+            { } });
     } catch (const runtime::simir::InterpreterError& error) {
+        if (error.check() != runtime::simir::RunTimeCheck::none) {
+            // The statement of the failed check: the registered program's
+            // debug point before the instruction (a design process only).
+            const bool design = error.process() < design_process_count;
+            const auto* const program = design
+                ? &simulation.process_program(error.process())
+                : nullptr;
+            foreign_libraries->run_error(report_run_time_check(diagnostics,
+                error,
+                design ? runtime::simir::statement_source(*program,
+                             error.instruction(), error.call_sites(),
+                             error.check())
+                       : std::nullopt,
+                design ? std::string_view { program->name }
+                       : std::string_view { }));
+            return 1;
+        }
         auto message = std::string { error.what() };
         if (error.process() < design_process_count) {
             message += "; process '";

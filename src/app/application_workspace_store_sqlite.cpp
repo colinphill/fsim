@@ -22,7 +22,7 @@
 namespace fsim::app::workspace::detail {
 namespace {
 
-constexpr std::array<std::pair<std::string_view, const char*>, 5> kSchema { {
+constexpr std::array<std::pair<std::string_view, const char*>, 6> kSchema { {
     { "metadata",
         "CREATE TABLE metadata(version INTEGER NOT NULL, library TEXT NOT NULL)" },
     { "artifacts",
@@ -47,6 +47,19 @@ constexpr std::array<std::pair<std::string_view, const char*>, 5> kSchema { {
         "artifact TEXT NOT NULL, checksum TEXT NOT NULL, standard TEXT NOT NULL, profile TEXT NOT NULL, "
         "fingerprint TEXT NOT NULL, name_form INTEGER NOT NULL DEFAULT 0, "
         "primary_name_form INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(owner, ordinal))" },
+    { "obsolete",
+        "CREATE TABLE obsolete(identity TEXT PRIMARY KEY NOT NULL, "
+        "language TEXT NOT NULL, kind TEXT NOT NULL, name TEXT NOT NULL, "
+        "primary_name TEXT NOT NULL, architecture TEXT NOT NULL, artifact TEXT NOT NULL, "
+        "checksum TEXT NOT NULL, standard TEXT NOT NULL, profile TEXT NOT NULL, "
+        "name_form INTEGER NOT NULL, primary_name_form INTEGER NOT NULL, "
+        "dependency_library TEXT NOT NULL, dependency_language TEXT NOT NULL, "
+        "dependency_kind TEXT NOT NULL, dependency_name TEXT NOT NULL, "
+        "dependency_primary_name TEXT NOT NULL, dependency_architecture TEXT NOT NULL, "
+        "dependency_artifact TEXT NOT NULL, dependency_checksum TEXT NOT NULL, "
+        "dependency_standard TEXT NOT NULL, dependency_profile TEXT NOT NULL, "
+        "dependency_name_form INTEGER NOT NULL, "
+        "dependency_primary_name_form INTEGER NOT NULL)" },
 } };
 
 } // namespace

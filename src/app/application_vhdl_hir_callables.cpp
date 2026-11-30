@@ -14,7 +14,8 @@ namespace fsim::app::application_detail {
         semantic::DeclarationKind::function,
         input.name,
         input.span,
-        parent);
+        parent,
+        input.vhdl_spelling);
     const auto declaration_span = declaration(id).source;
     const auto declaration_origin = declaration(id).origin;
     const auto function_scope = nested_scope(
@@ -101,7 +102,8 @@ namespace fsim::app::application_detail {
         semantic::DeclarationKind::procedure,
         input.name,
         input.span,
-        parent);
+        parent,
+        input.vhdl_spelling);
     const auto declaration_span = declaration(id).source;
     const auto declaration_origin = declaration(id).origin;
     const auto procedure_scope = nested_scope(

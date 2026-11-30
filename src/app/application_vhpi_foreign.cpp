@@ -396,6 +396,11 @@ enum class ListKind : std::uint8_t {
     use_clauses,
 };
 
+// No record element: a formal part's `.` step whose choice analysis
+// resolved to no element (Object::formal_elements).
+inline constexpr std::uint32_t kNoElement
+    = std::numeric_limits<std::uint32_t>::max();
+
 struct Object final : Handle {
     Object()
         : Handle { HandleTag::object }
@@ -486,6 +491,12 @@ struct Object final : Handle {
     // keeps as one association with an aggregate actual (IEEE 1076-2019
     // 6.5.7.1).
     std::string formal_text;
+    // The positions of the record elements the `.` steps of formal_text
+    // select, in order: the position analysis stored for each choice of
+    // the group (AggregateAssociation::record_element, the choice resolved
+    // by the formal's record type, 6.5.7.1, 15.4), never its spelling;
+    // kNoElement where analysis resolved none.
+    std::vector<std::uint32_t> formal_elements;
     // The formal declaration analysis stored for the formal designator of
     // the association (the association's formal name, or for a part of a
     // conversion group in a binding indication's port map, the port its
@@ -5697,12 +5708,12 @@ private:
         if (!statement.condition) {
             return true;
         }
+        // A loop statement without an iteration scheme (10.10): the parser
+        // supplied its condition.
         const auto* const condition = hir_expression(*statement.condition);
         return condition != nullptr
-            && condition->kind == vhdl::ExpressionKind::boolean_literal
-            && same_name(condition->text, "true")
-            && source_position(condition->source)
-            == source_position(statement.source);
+            && condition->marker
+            == support::ExpressionMarker::vhdl_implicit_true;
     }
 
     // The implicit signals S'DELAYED(t), S'STABLE(t), S'QUIET(t) and
@@ -5959,7 +5970,10 @@ private:
     {
         std::vector<StatementMember> result;
         for (const auto id : processes) {
-            if (const auto* const process = hir_process(id)) {
+            // A PSL sampling process is no process of the source (gate BD2
+            // F-K-V123): no object.
+            if (const auto* const process = hir_process(id);
+                process != nullptr && !process->synthesized) {
                 result.push_back({ process, nullptr });
             }
         }
@@ -7212,10 +7226,13 @@ private:
             auto* current = enclosing_frame_parameter(call, *root);
             for (auto link = chain.rbegin();
                  current != nullptr && link != chain.rend(); ++link) {
-                const auto& prefix = *(*link)->parent;
-                const auto element = std::string_view { (*link)->case_name }
-                                         .substr(prefix.case_name.size() + 1U);
-                current = selected(*current, element);
+                // The element the link selected, by its position
+                // (selected_at sets the suffix declaration).
+                const auto* const suffix = (*link)->suffix;
+                current = suffix != nullptr && suffix->position >= 0
+                    ? selected_at(*current,
+                          static_cast<std::size_t>(suffix->position))
+                    : nullptr;
             }
             return current;
         }
@@ -7668,8 +7685,9 @@ private:
     // formal part of each is the formal's name followed by its record
     // elements and indexes or slices.
     void expand_subelements(Object& region, const vhdl::Association& association,
-        const std::string& prefix, const semantic::ExpressionId aggregate,
-        const std::size_t depth, std::vector<Object*>& result)
+        const std::string& prefix, const std::vector<std::uint32_t>& elements,
+        const semantic::ExpressionId aggregate, const std::size_t depth,
+        std::vector<Object*>& result)
     {
         const auto* const expression = hir_expression(aggregate);
         if (expression == nullptr) {
@@ -7679,6 +7697,7 @@ private:
             const bool index = part.choice_marker
                 == support::ExpressionMarker::vhdl_array_choice;
             std::string text = prefix;
+            auto part_elements = elements;
             if (index) {
                 text += "(";
                 for (std::size_t position = 0U; position < part.choices.size();
@@ -7688,11 +7707,15 @@ private:
                 }
                 text += ")";
             } else {
-                text += "." + part.choice_spelling;
+                // The element goes by the position analysis stored for the
+                // choice (formal_elements); the text keeps only the step.
+                text += ".";
+                part_elements.push_back(
+                    part.record_element.value_or(kNoElement));
             }
             if (is_formal_subelements(part.value)) {
-                expand_subelements(
-                    region, association, text, part.value, depth + 1U, result);
+                expand_subelements(region, association, text, part_elements,
+                    part.value, depth + 1U, result);
                 continue;
             }
             auto* const object = make_object(vhpiAssocElemK, "", &region);
@@ -7700,6 +7723,7 @@ private:
             object->port_association = &association;
             object->actual = part.value;
             object->formal_text = std::move(text);
+            object->formal_elements = std::move(part_elements);
             // A conversion group's part converts the port its choice
             // names; any other part belongs to the association's formal.
             const auto* const choice = association.formal_conversion
@@ -7742,7 +7766,7 @@ private:
             if (!generic && association.formal && association.expression
                 && is_formal_subelements(*association.expression)) {
                 expand_subelements(region, association, association.formal->spelling,
-                    *association.expression, 0U, result);
+                    { }, *association.expression, 0U, result);
                 continue;
             }
             auto* const object = make_object(vhpiAssocElemK, "", &region);
@@ -7920,8 +7944,11 @@ private:
     // The part of a port that `rest` (what follows the port name in a formal
     // part) selects: nothing, or a chain of literal indexes, literal slices
     // and record elements (`(1)(2)`, `.f`, `.f(1)`, `(0).f(1 to 2)`), each
-    // applied to the part before it (IEEE 1076-2019 6.5.7.1, 6.5.7.3).
-    [[nodiscard]] Object* designated_part(Object& base, std::string_view rest)
+    // applied to the part before it (IEEE 1076-2019 6.5.7.1, 6.5.7.3). Each
+    // `.` step selects the element at the next of `elements` (the positions
+    // analysis stored, Object::formal_elements), never by a spelling.
+    [[nodiscard]] Object* designated_part(Object& base, std::string_view rest,
+        std::span<const std::uint32_t> elements)
     {
         Object* current = &base;
         for (;;) {
@@ -7933,18 +7960,14 @@ private:
             }
             if (rest.front() == '.') {
                 rest.remove_prefix(1U);
-                while (!rest.empty() && rest.front() == ' ') {
-                    rest.remove_prefix(1U);
-                }
-                const auto element = leading_identifier(rest);
-                if (element.empty()) {
+                if (elements.empty()) {
                     return nullptr;
                 }
-                current = selected(*current, element);
+                current = selected_at(*current, elements.front());
+                elements = elements.subspan(1U);
                 if (current == nullptr) {
                     return nullptr;
                 }
-                rest.remove_prefix(element.size());
                 continue;
             }
             if (rest.front() != '(') {
@@ -7994,6 +8017,7 @@ private:
     // Association::conversion: the function or type mark F of
     // `F(formal_designator)` as analysis resolved it, 6.5.7.1, 12.3).
     [[nodiscard]] Object* named_formal(Object& region, std::string_view text,
+        const std::span<const std::uint32_t> elements,
         Object*& conversion, const std::size_t depth,
         const vhdl::DeclarationForm form,
         const vhdl::Name* const conversion_mark,
@@ -8014,7 +8038,8 @@ private:
                 : nullptr;
             auto* const port
                 = local != nullptr ? declared(region, *local) : nullptr;
-            return port != nullptr ? designated_part(*port, rest) : nullptr;
+            return port != nullptr ? designated_part(*port, rest, elements)
+                                   : nullptr;
         }
         // `conversion(port part)`.
         while (!rest.empty() && rest.front() == ' ') {
@@ -8027,7 +8052,8 @@ private:
             return nullptr;
         }
         auto* const part = named_formal(
-            region, rest.substr(1U, rest.size() - 2U), conversion, depth + 1U,
+            region, rest.substr(1U, rest.size() - 2U), elements, conversion,
+            depth + 1U,
             form, nullptr, formal, false);
         if (part != nullptr && conversion == nullptr) {
             // A type mark makes a type conversion (class typeConv), any
@@ -8043,11 +8069,15 @@ private:
     // The declaration of `region` a stored formal denotes: the formal
     // itself when it is one of the region's declarations; for the instance
     // of a component bound to an entity (whose declarations are the
-    // entity's), the formal is the component's local port, and the default
-    // binding associates it with the entity port of the same simple name
-    // (IEEE 1076-2019 7.3.3; identifier equality, 15.4).
+    // entity's), the formal is the component's local, and the binding
+    // indication associates it with an entity formal. A configuration
+    // specification whose binding indication writes a generic or port map
+    // associates each entity formal with the local its actual names
+    // (IEEE 1076-2019 7.3.2.1, 6.5.7.1); an omitted map is the default one,
+    // which associates the entity formal of the same simple name (7.3.3;
+    // identifier equality, 15.4).
     [[nodiscard]] const vhdl::Declaration* region_formal(
-        const Object& region, const vhdl::Declaration& formal)
+        Object& region, const vhdl::Declaration& formal)
     {
         auto [entry, inserted] = region_formals_.try_emplace(&region);
         auto& index = entry->second;
@@ -8057,14 +8087,68 @@ private:
                 index.by_symbol.try_emplace(
                     support::vhdl_symbol(declaration->name).index(), declaration);
             }
+            const auto* const specification = region.kind == vhpiCompInstStmtK
+                ? config_spec_of(region)
+                : nullptr;
+            if (specification != nullptr
+                && specification->component_config != nullptr) {
+                const auto& binding = specification->component_config->binding;
+                index.generic_map_written = !binding.generic_map.empty();
+                index.port_map_written = !binding.port_map.empty();
+                for (const auto* const map : { &binding.generic_map, &binding.port_map }) {
+                    for (const auto& association : *map) {
+                        const auto* const entity_formal = stored_formal(association);
+                        const auto* const actual = association.expression
+                            ? hir_expression(*association.expression)
+                            : nullptr;
+                        if (entity_formal != nullptr && actual != nullptr
+                            && actual->kind == vhdl::ExpressionKind::name
+                            && actual->referenced_name
+                            && actual->referenced_name->selected) {
+                            index.by_local.try_emplace(
+                                actual->referenced_name->selected->value(),
+                                entity_formal);
+                        }
+                    }
+                }
+            }
         }
         if (index.members.contains(&formal)) {
             return &formal;
+        }
+        if (formal.form == vhdl::DeclarationForm::port
+                ? index.port_map_written
+                : index.generic_map_written) {
+            const auto bound = index.by_local.find(formal.id.value());
+            return bound != index.by_local.end() && bound->second->form == formal.form
+                ? bound->second
+                : nullptr;
         }
         const auto found
             = index.by_symbol.find(support::vhdl_symbol(formal.name).index());
         return found != index.by_symbol.end() && found->second->form == formal.form
             ? found->second
+            : nullptr;
+    }
+
+    // The generic or port at `position` of the component declaration a
+    // component instantiation names, as analysis stored it on the
+    // instantiated unit's name (11.7.1, 6.8); none when it stored none.
+    [[nodiscard]] const vhdl::Declaration* component_local(
+        const vhdl::Instance& source, const vhdl::DeclarationForm form,
+        const std::int64_t position) const
+    {
+        const auto* const component = source.target.selected
+            ? hir_.find_declaration(*source.target.selected)
+            : nullptr;
+        if (component == nullptr || !component->component || position < 0) {
+            return nullptr;
+        }
+        const auto& locals = form == vhdl::DeclarationForm::port
+            ? component->component->ports
+            : component->component->generics;
+        return static_cast<std::size_t>(position) < locals.size()
+            ? hir_.find_declaration(locals[static_cast<std::size_t>(position)])
             : nullptr;
     }
 
@@ -8259,6 +8343,7 @@ private:
                     association.formal_text.empty()
                         ? std::string_view { source->formal->spelling }
                         : std::string_view { association.formal_text },
+                    association.formal_elements,
                     connection.formal_conversion, 0U, form,
                     source->conversion ? &*source->conversion : nullptr,
                     association.formal_text.empty()
@@ -8266,6 +8351,19 @@ private:
                         : association.formal_declaration,
                     source->formal_conversion
                         && !association.formal_text.empty());
+            } else if (const auto* const source_instance = region->kind == vhpiCompInstStmtK
+                           ? instantiation_of(*region)
+                           : nullptr;
+                       source_instance != nullptr && source_instance->component) {
+                // A positional element of a component instantiation's map
+                // associates the component's local at its position (6.5.7.1),
+                // which the binding associates with an entity formal.
+                const auto* const local = component_local(
+                    *source_instance, form, association.position);
+                const auto* const bound
+                    = local != nullptr ? region_formal(*region, *local) : nullptr;
+                connection.formal
+                    = bound != nullptr ? declared(*region, *bound) : nullptr;
             } else {
                 std::size_t seen { };
                 for (const auto* const declaration : region->region_declarations) {
@@ -9723,7 +9821,12 @@ private:
             break;
         }
         case vhdl::ExpressionKind::boolean_literal: {
-            const bool value = same_name(expression.text, "true");
+            // BOOLEAN's literal as typing decided it (5.2.2.1); the name
+            // is the literal's (vhpiNameP, 19.4.5).
+            if (!expression.boolean_value) {
+                return nullptr;
+            }
+            const bool value = *expression.boolean_value;
             object = make_object(
                 vhpiEnumLiteralK, value ? "TRUE" : "FALSE", nullptr);
             object->position = value ? 1 : 0;
@@ -11227,18 +11330,22 @@ private:
                 const auto& association = expression->associations[index];
                 auto position = index;
                 if (!association.positional()) {
-                    const auto named = std::ranges::find_if(fields,
-                        [&](const Field& field) {
-                            return same_name(field.name,
-                                association.choice_spelling);
-                        });
-                    if (named == fields.end()) {
+                    // The element the choice names, at the position typing
+                    // stored for it by the element's lexical identity
+                    // (15.4; vhdl::Name::element_positions).
+                    const auto* const choice = association.choices.size() == 1U
+                        ? find(association.choices.front())
+                        : nullptr;
+                    if (choice == nullptr
+                        || choice->kind != vhdl::ExpressionKind::name
+                        || !choice->referenced_name
+                        || choice->referenced_name->element_positions.size()
+                            != 1U) {
                         return std::nullopt;
                     }
-                    position = static_cast<std::size_t>(
-                        named - fields.begin());
+                    position = choice->referenced_name->element_positions.front();
                 }
-                if (values[position]) {
+                if (position >= values.size() || values[position]) {
                     return std::nullopt;
                 }
                 auto element = literal_value(
@@ -11298,6 +11405,20 @@ private:
             && (expression->kind == vhdl::ExpressionKind::boolean_literal
                 || expression->kind == vhdl::ExpressionKind::logic_literal
                 || expression->kind == vhdl::ExpressionKind::name)) {
+            if (expression->kind == vhdl::ExpressionKind::boolean_literal) {
+                // BOOLEAN's literal as typing decided it (5.2.2.1): its
+                // position in the type (FALSE 0, TRUE 1).
+                const auto position = expression->boolean_value
+                    ? static_cast<std::size_t>(*expression->boolean_value ? 1U : 0U)
+                    : data.literals.size();
+                if (position >= data.literals.size()) {
+                    return std::nullopt;
+                }
+                if (auto value = enumeration_constant(data, data.literals[position])) {
+                    return std::pair { type, std::move(*value) };
+                }
+                return std::nullopt;
+            }
             auto text = expression->text;
             if (expression->kind == vhdl::ExpressionKind::logic_literal
                 && text.size() == 1U) {
@@ -11520,20 +11641,21 @@ private:
                 return result;
             }
         }
-        if (data.storage == Storage::record && !metadata.packed_members.empty()) {
+        // Elaboration lays out one member per record element, in the
+        // record's element order (5.3.3), so a field's member is the one at
+        // its position.
+        if (data.storage == Storage::record && !metadata.packed_members.empty()
+            && metadata.packed_members.size() == data.fields.size()) {
             auto fields = data.fields;
             bool changed = false;
-            for (auto& field : fields) {
-                const auto member = std::ranges::find_if(
-                    metadata.packed_members, [&](const auto& candidate) {
-                        return same_name(candidate.name, field.name);
-                    });
-                if (member == metadata.packed_members.end()
-                    || member->nested_types.empty()) {
+            for (std::size_t index = 0U; index < fields.size(); ++index) {
+                auto& field = fields[index];
+                const auto& member = metadata.packed_members[index];
+                if (member.nested_types.empty()) {
                     continue;
                 }
                 auto* const refined
-                    = refine(field.type, member->nested_types.front());
+                    = refine(field.type, member.nested_types.front());
                 changed = changed || refined != field.type;
                 field.type = refined;
             }
@@ -11589,7 +11711,10 @@ private:
 
     // --- names -----------------------------------------------------------------------
 
-    // The element of a composite object a selected or indexed name denotes.
+    // The element of a record object a foreign name's suffix `element`
+    // denotes (vhpi_handle_by_name, IEEE 1076-2019 23.3: the name is text
+    // the foreign program wrote); the element itself is selected by its
+    // position.
     [[nodiscard]] Object* selected(Object& prefix, std::string_view element)
     {
         auto* const type = prefix.type;
@@ -11597,7 +11722,27 @@ private:
             || type->type_data->storage != Storage::record) {
             return nullptr;
         }
-        const auto key = "." + lower(element);
+        const auto& fields = type->type_data->fields;
+        for (std::size_t index = 0U; index < fields.size(); ++index) {
+            if (same_name(fields[index].name, element)) {
+                return selected_at(prefix, index);
+            }
+        }
+        return nullptr;
+    }
+
+    // The element at `position` of a record object (8.3: the element a
+    // selected name's suffix selects, by the position typing stored for
+    // it; 5.3.3: the elements in declaration order).
+    [[nodiscard]] Object* selected_at(Object& prefix, const std::size_t position)
+    {
+        auto* const type = prefix.type;
+        if (type == nullptr || type->type_data == nullptr
+            || type->type_data->storage != Storage::record
+            || position >= type->type_data->fields.size()) {
+            return nullptr;
+        }
+        const auto key = ".#" + std::to_string(position);
         if (const auto found = prefix.children.find(key);
             found != prefix.children.end()) {
             return found->second;
@@ -11605,33 +11750,30 @@ private:
         const auto& fields = type->type_data->fields;
         auto& declarations = element_declarations(*type);
         std::size_t lsb = prefix.offset + width_of(*type);
-        for (std::size_t index = 0U; index < fields.size(); ++index) {
-            const auto& field = fields[index];
-            lsb -= width_of(*field.type);
-            if (!same_name(field.name, element)) {
-                continue;
-            }
-            auto* const object
-                = make_object(vhpiSelectedNameK, field.case_name, &prefix);
-            object->name = prefix.name + "." + field.case_name;
-            object->case_name = prefix.case_name + "." + field.case_name;
-            object->full_name = prefix.full_name + "." + field.case_name;
-            object->full_case_name
-                = prefix.full_case_name + "." + field.case_name;
-            object->signal = prefix.signal;
-            object->constant = prefix.constant;
-            object->call_slot = prefix.call_slot;
-            object->call_result = prefix.call_result;
-            object->offset = lsb;
-            object->type = field.type;
-            object->declaration = prefix.declaration;
-            if (index < declarations.size()) {
-                object->suffix = declarations[index];
-            }
-            prefix.children.emplace(key, object);
-            return object;
+        for (std::size_t index = 0U; index < position; ++index) {
+            lsb -= width_of(*fields[index].type);
         }
-        return nullptr;
+        const auto& field = fields[position];
+        lsb -= width_of(*field.type);
+        auto* const object
+            = make_object(vhpiSelectedNameK, field.case_name, &prefix);
+        object->name = prefix.name + "." + field.case_name;
+        object->case_name = prefix.case_name + "." + field.case_name;
+        object->full_name = prefix.full_name + "." + field.case_name;
+        object->full_case_name
+            = prefix.full_case_name + "." + field.case_name;
+        object->signal = prefix.signal;
+        object->constant = prefix.constant;
+        object->call_slot = prefix.call_slot;
+        object->call_result = prefix.call_result;
+        object->offset = lsb;
+        object->type = field.type;
+        object->declaration = prefix.declaration;
+        if (position < declarations.size()) {
+            object->suffix = declarations[position];
+        }
+        prefix.children.emplace(key, object);
+        return object;
     }
 
     // `left downto right` or `left to right` with literal bounds.
@@ -14313,8 +14455,9 @@ private:
             || object->type->type_data->storage != Storage::record) {
             return result;
         }
-        for (const auto& field : object->type->type_data->fields) {
-            if (auto* const element = selected(*object, field.name)) {
+        const auto count = object->type->type_data->fields.size();
+        for (std::size_t index = 0U; index < count; ++index) {
+            if (auto* const element = selected_at(*object, index)) {
                 result.push_back(element);
             }
         }
@@ -14575,6 +14718,7 @@ private:
         case Kind::none:
         case Kind::declared:
         case Kind::served:
+        case Kind::anonymous: // typing's alone, never stored (vhdl_hir.hpp)
             break;
         }
         return nullptr;
@@ -15171,8 +15315,19 @@ private:
             auto& data = *result->type_data;
             data.storage = Storage::record;
             for (const auto& element : definition.record_elements) {
-                data.fields.push_back(Field { upper(element.name),
-                    element.name, subtype_object(element.subtype, nullptr) });
+                // The element's identifier in its lexical form (IEEE
+                // 1076-2019 15.4.3): a basic identifier names the field in
+                // upper case (vhpiNameP, 19.4.3), an extended one as
+                // written, backslashes included, in both names; the
+                // decoded RecordElement::name names f and \F\ alike.
+                const auto identifier
+                    = vhdl::record_element_identifier(element);
+                const bool extended
+                    = !identifier.empty() && identifier.front() == '\\';
+                data.fields.push_back(Field {
+                    extended ? std::string { identifier } : upper(identifier),
+                    std::string { identifier },
+                    subtype_object(element.subtype, nullptr) });
             }
             break;
         }
@@ -18130,13 +18285,19 @@ private:
             return 0;
         }
         default:
-            // A scalar format reads the leftmost element.
-            if (count != 0U && store_scalar(element, offset_of(0U), value.format)) {
+            // A scalar format represents the value of a one-dimensional
+            // array only when the array has one element, whose value is the
+            // whole value (an implementation may read in formats other than
+            // the native one, IEEE 1076-2019 22.4). It cannot represent the
+            // values of several elements, or of none: that is an error
+            // (23.19, 22.2.8).
+            if (count == 1U && store_scalar(element, offset_of(0U), value.format)) {
                 value.numElems = 1;
                 return 0;
             }
-            error(vhpiError, "unsupported value format "
-                    + std::to_string(value.format));
+            error(vhpiError, "value format " + std::to_string(value.format)
+                    + " cannot represent the array value of "
+                    + object.full_name);
             return -1;
         }
     }
@@ -18633,6 +18794,17 @@ private:
                 if (!scalar_of(*value)) {
                     error(vhpiError, "unsupported value format "
                             + std::to_string(value->format));
+                    return false;
+                }
+                // A scalar format gives the value of a one-element array,
+                // its element's; it cannot give the value of several
+                // elements or of none (IEEE 1076-2019 22.4, 23.28 NOTE; lead
+                // decision on a point the LRM leaves unspecified).
+                if (count != 1U) {
+                    error(vhpiError, "value format "
+                            + std::to_string(value->format)
+                            + " cannot represent the array value of "
+                            + object->full_name);
                     return false;
                 }
                 break;
@@ -20205,6 +20377,12 @@ private:
     struct RegionFormals {
         std::unordered_set<const vhdl::Declaration*> members;
         std::unordered_map<std::uint32_t, const vhdl::Declaration*> by_symbol;
+        // The instance of a component a configuration specification binds:
+        // the entity formal of each local the binding's maps associate, by
+        // the local's declaration, and whether each map is written.
+        std::unordered_map<std::uint32_t, const vhdl::Declaration*> by_local;
+        bool generic_map_written { };
+        bool port_map_written { };
     };
     std::unordered_map<const Object*, RegionFormals> region_formals_;
     // Protected type -> the body that completes it (protected_body_of).

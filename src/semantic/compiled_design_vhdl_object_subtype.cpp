@@ -426,17 +426,16 @@ private:
             if (record == nullptr) {
                 return false;
             }
-            const auto element = std::ranges::find_if(record->record_elements,
-                [&](const vhdl::RecordElement& candidate) {
-                    return support::vhdl_symbol(candidate.name) == parts[index];
-                });
-            if (element == record->record_elements.end()) {
+            // 8.3: the element whose identifier has the suffix's lexical
+            // identity (15.4.3); a constraint step names it the same way.
+            const auto* const element = elements_.find(*record, parts[index]);
+            if (element == nullptr) {
                 return false;
             }
             auto element_subtype = element->subtype;
             for (const auto& constraint : current.element_constraints) {
                 if (constraint.path.empty()
-                    || support::vhdl_symbol(constraint.path.front()) != parts[index]) {
+                    || !vhdl::step_names_element(constraint.path.front(), *element)) {
                     continue;
                 }
                 if (constraint.path.size() == 1U) {
@@ -543,13 +542,15 @@ private:
             }
             if (const auto* const record = definition_of(element, vhdl::TypeForm::record)) {
                 for (const auto& member : record->record_elements) {
-                    const auto symbol = support::vhdl_symbol(member.name);
+                    // A path step names the element by its lexical identity
+                    // (15.4.3); a made step is the element's lexical form.
+                    const auto identifier = std::string { vhdl::record_element_identifier(member) };
                     const auto constrained = [&](const std::vector<ElementConstraint>& constraints,
                                                  const std::size_t offset) {
                         return std::ranges::any_of(constraints, [&](const ElementConstraint& existing) {
                             return existing.path.size() > offset
                                 && (offset == 0U || existing.path.front().empty())
-                                && support::vhdl_symbol(existing.path[offset]) == symbol;
+                                && vhdl::step_names_element(existing.path[offset], member);
                         });
                     };
                     if (constrained(result.element_constraints, 1U)
@@ -558,10 +559,10 @@ private:
                     }
                     if (const auto count = open_dimensions(member.subtype); count != 0U) {
                         ElementConstraint constraint;
-                        constraint.path = { std::string { }, member.name };
+                        constraint.path = { std::string { }, identifier };
                         append_ranges(constraint.constraints,
                             [&] {
-                                return member_expression(member.name,
+                                return member_expression(identifier,
                                     element_expression(mark, scope, origin), scope, origin, source);
                             },
                             count, scope, origin, source);
@@ -572,21 +573,21 @@ private:
         }
         if (const auto* const record = definition_of(result, vhdl::TypeForm::record)) {
             for (const auto& member : record->record_elements) {
-                const auto symbol = support::vhdl_symbol(member.name);
+                const auto identifier = std::string { vhdl::record_element_identifier(member) };
                 if (has_index_constraint(member.subtype.constraints)
                     || std::ranges::any_of(result.element_constraints,
                         [&](const ElementConstraint& existing) {
                             return !existing.path.empty()
-                                && support::vhdl_symbol(existing.path.front()) == symbol;
+                                && vhdl::step_names_element(existing.path.front(), member);
                         })) {
                     continue;
                 }
                 if (const auto count = open_dimensions(member.subtype); count != 0U) {
                     ElementConstraint constraint;
-                    constraint.path.push_back(member.name);
+                    constraint.path.push_back(identifier);
                     append_ranges(constraint.constraints,
                         [&] {
-                            return member_expression(member.name,
+                            return member_expression(identifier,
                                 name_expression(mark, scope, origin), scope, origin, source);
                         },
                         count, scope, origin, source);
@@ -687,6 +688,8 @@ private:
     }
 
     CompiledDesign& design_;
+    /// The elements of record types by lexical identity (15.4.3).
+    vhdl::RecordElementIndex elements_;
     std::vector<vhdl::Expression> created_;
     std::unordered_set<std::uint32_t> active_;
 };

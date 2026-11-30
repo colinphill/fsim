@@ -972,11 +972,16 @@ VhdlDebugSnapshot Simulation::vhdl_debug_snapshot(
         }
         for (const auto process_id : specialization.processes) {
             const auto& process = design_ir().processes().at(process_id.value());
+            const auto* source_process
+                = vhdl_process_for(hir, process_names, process);
+            // A PSL sampling process is no process of the source and has no
+            // VHPI object (gate BD2 F-K-V123).
+            if (source_process != nullptr && source_process->synthesized) {
+                continue;
+            }
             reserve(1U);
             VhdlDebugProcess item;
             item.path = occurrence_path(instance_path, process.name);
-            const auto* source_process
-                = vhdl_process_for(hir, process_names, process);
             const auto source = source_process
                 ? std::optional { source_process->source }
                 : process.source;

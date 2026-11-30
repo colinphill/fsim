@@ -241,7 +241,10 @@ bool CompiledDesign::build_extended_lookup_section(
         for (std::uint32_t position { }; position < sv.classes().size(); ++position) {
             const auto& record = sv.classes()[position];
             for (const auto& method : record.methods) {
-                add_once(rebuilt.systemverilog_classes_by_method_name[method.name], position);
+                if (method.symbol.valid()) {
+                    add_once(rebuilt.systemverilog_classes_by_method_symbol[
+                        method.symbol.index()], position);
+                }
             }
             for (const auto& relation : record.implemented_interfaces) {
                 add_once(rebuilt.systemverilog_classes_by_implemented[
@@ -1194,11 +1197,11 @@ CompiledDesign::systemverilog_classes_holding_member(
         : std::span<const CompiledSystemVerilogClassMember> { found->second };
 }
 
-std::span<const std::uint32_t> CompiledDesign::systemverilog_classes_with_method_named(
-    const std::string_view name) const noexcept
+std::span<const std::uint32_t> CompiledDesign::systemverilog_classes_with_method_symbol(
+    const support::SymbolId name) const noexcept
 {
-    return positions_at(lookup_section(LookupSection::systemverilog_classes).systemverilog_classes_by_method_name,
-        std::string { name });
+    return positions_at(lookup_section(LookupSection::systemverilog_classes).systemverilog_classes_by_method_symbol,
+        name.index());
 }
 
 std::span<const std::uint32_t> CompiledDesign::systemverilog_classes_implementing(

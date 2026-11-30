@@ -627,13 +627,23 @@ endmodule
                 == ExpressionKind::Call
             && foreach_statements.front().condition.marker
                 == fsim::support::ExpressionMarker::sv_foreach
-            && foreach_statements.front().condition.operands.size() == 2
+            // The collection, then per position its loop variable and its
+            // queries (fsim::support::ForeachQuery).
+            && foreach_statements.front().condition.operands.size()
+                == 1U + 1U + fsim::support::kForeachPositionQueries
             && foreach_statements.front().statements.size() == 1
-            // An array foreach is rewritten into nested loops over each
-            // dimension (IEEE 1800-2017 12.7.3).
-            && foreach_statements.back().kind == StatementKind::Block,
-        "foreach over a string stays a runtime loop; an array foreach is "
-        "rewritten into nested loops");
+            && foreach_statements.front().declarations.size() == 1
+            // An array foreach stays one statement over all its positions
+            // (IEEE 1800-2023 12.7.3), the body once.
+            && foreach_statements.back().kind == StatementKind::Loop
+            && foreach_statements.back().loop_runtime
+            && foreach_statements.back().condition.operands.size()
+                == 1U + 2U * (1U + fsim::support::kForeachPositionQueries)
+            && foreach_statements.back().declarations.size() == 2
+            // An unlabeled begin-end body is its statements (12.7).
+            && foreach_statements.back().statements.size() == 2,
+        "a foreach statement is kept: one loop over its positions, its body "
+        "once");
 
     const auto packed_foreach = parse_verilog(
         SourceText { "foreach_packed_dimensions.sv",
@@ -669,14 +679,13 @@ module foreach_excess_dimensions;
 endmodule
 )" },
         StandardRevision::SystemVerilog2017);
+    // The number of positions is checked against the collection's type by
+    // the foreach plan at analysis, once names are bound
+    // (sv_conformance_application_test).
     require(
-        !excess_foreach.ok()
-            && std::ranges::count_if(
-                excess_foreach.diagnostics,
-                [](const Diagnostic& diagnostic) {
-                    return diagnostic.code == "FSIM-SV-SEM-420";
-                }) == 3,
-        "foreach rejects excess positions for explicit unpacked and packed arrays");
+        excess_foreach.ok(),
+        "foreach positions are not counted against the collection while "
+        "parsing");
 
     const auto selected_foreach = parse_verilog(
         SourceText { "selected_foreach.sv",
@@ -733,18 +742,28 @@ endclass
     require(
         selected_foreach.ok()
             && selected_foreach.design.systemverilog_classes.size() == 1
-            // A queue property is iterated through its dimensions; only a
-            // string collection keeps the SystemVerilog-2023 string loop.
+            // A foreach over a selected collection is kept as one loop
+            // over its positions (12.7.3), its collection as written.
             && selected_foreach.design.systemverilog_classes.front()
                     .methods.front()
                     .statements.front()
                     .kind
-                == StatementKind::Block
+                == StatementKind::Loop
+            && selected_foreach.design.systemverilog_classes.front()
+                    .methods.front()
+                    .statements.front()
+                    .foreach_collection.kind
+                != ExpressionKind::Invalid
             && selected_foreach.design.systemverilog_classes.front()
                     .methods.front()
                     .statements[1]
                     .kind
-                == StatementKind::Block
+                == StatementKind::Loop
+            && selected_foreach.design.systemverilog_classes.front()
+                    .methods.front()
+                    .statements[1]
+                    .foreach_collection.kind
+                != ExpressionKind::Invalid
             && selected_foreach.design.systemverilog_classes.front()
                     .methods.front()
                     .statements[2]

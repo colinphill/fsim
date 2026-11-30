@@ -997,6 +997,14 @@ namespace {
     }
 }
 
+// The language check of a native fail reason: the VHDL integer
+// arithmetic errors (IEEE 1076-2008 9.2.6, 9.2.7, 9.2.8).
+[[nodiscard]] RunTimeCheck native_fail_check(const std::uint32_t reason) noexcept
+{
+    return reason >= 6U && reason <= 8U ? RunTimeCheck::arithmetic
+                                        : RunTimeCheck::none;
+}
+
 } // namespace
 
 std::uint32_t Interpreter::Impl::StaticKernel::native_dyn_grow(
@@ -1333,7 +1341,7 @@ void Interpreter::Impl::StaticKernel::native_fail(
     try {
         kernel.fail(frame->member,
             (kernel.members_[frame->member].vhdl ? 0U : kernel.members_[frame->member].body_begin) + at,
-            native_fail_message(reason));
+            native_fail_message(reason), native_fail_check(reason));
     } catch (...) {
         kernel.scratch().native_exception = std::current_exception();
         frame->status = 1U;
@@ -2786,6 +2794,7 @@ std::size_t Interpreter::Impl::StaticKernel::forward_partition_stores(
         case KOp::vital_check:
         case KOp::vital_memory:
         case KOp::host_attribute:
+        case KOp::vhdl_assert:
         case KOp::mem_write:
         case KOp::mem_copy:
         case KOp::mem_read:
@@ -3122,6 +3131,7 @@ void Interpreter::Impl::StaticKernel::concatenate_members(CompiledBody& program,
             case KOp::vital_check:
             case KOp::vital_memory:
             case KOp::host_attribute:
+            case KOp::vhdl_assert:
                 inst.y += register_base;
                 break;
             // E2 K2: the operation's registers at the member's base.

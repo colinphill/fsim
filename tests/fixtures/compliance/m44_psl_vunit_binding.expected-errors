@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: Apache-2.0
+# IEEE 1850-2010 7.1.1, 7.2: the entity directive in instance u2 (req
+# without go at the second tick) and the entity-bound vunit directive in
+# both instances (go low at the third tick after req at the second).
+error[FSIM-HDL-REPORT]: entity_check failed
+error[FSIM-HDL-REPORT]: go missing in a1
+error[FSIM-HDL-REPORT]: go missing in a2

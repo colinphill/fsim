@@ -339,7 +339,8 @@ struct KnownDivision {
 void check_integer_range(
     const PackedLogic4& source,
     std::int64_t lower,
-    std::int64_t upper);
+    std::int64_t upper,
+    RunTimeCheck check = RunTimeCheck::value_range);
 
 [[nodiscard]] PackedLogic4 conditional_value(
     const PackedLogic4& condition,
@@ -363,6 +364,18 @@ void validate_module_path_expression(
 void validate_container_value(const ContainerValue& value);
 [[nodiscard]] PackedLogic4 default_container_element(
     const ContainerType& type);
+/// Whether `value` may be stored as a packed element of a container of
+/// `type`: of the element width, a Logic9 value only in a container of
+/// nine-valued elements (ContainerType::logic9_elements), and no unknown
+/// bits in a two-state one.
+[[nodiscard]] bool container_element_admissible(
+    const ContainerType& type, const PackedLogic4& value);
+/// `value` as an element of a container of `type`: in a container of
+/// nine-valued elements a Logic4 value is promoted to the Logic9 encoding
+/// (kept in `promoted`), so every element has one encoding; else `value`.
+[[nodiscard]] const PackedLogic4& stored_container_element(
+    const ContainerType& type, const PackedLogic4& value,
+    std::optional<PackedLogic4>& promoted);
 
 struct Interpreter::Impl : SchedulerBatchTask {
     struct ExecutionContext;
@@ -1742,6 +1755,15 @@ struct Interpreter::Impl : SchedulerBatchTask {
     std::set<std::pair<ProcessId, SignalId>> dormant_driver_regions;
     std::unordered_map<SignalId, PackedLogic4> vhdl_resolved_values;
     std::unordered_map<SignalId, PackedLogic4> vhdl_driver_initial_values;
+    // The drivers that start at another value than their signal's default
+    // (Signal::vhdl_driver_initials, IEEE 1076-2019 14.7.2), by
+    // vhdl_driver_initial_key; read when a driver is registered.
+    std::unordered_map<std::uint64_t, PackedLogic4> vhdl_driver_initials;
+    [[nodiscard]] static std::uint64_t vhdl_driver_initial_key(
+        const SignalId signal_id, const ProcessId process) noexcept
+    {
+        return (std::uint64_t { signal_id } << 32U) | process;
+    }
     mutable std::vector<SignalId> pending_vhdl_resolutions;
     mutable std::unordered_set<SignalId> pending_vhdl_resolution_set;
     bool running_vhdl_resolvers { };
@@ -2383,6 +2405,7 @@ struct Interpreter::Impl : SchedulerBatchTask {
     CoverageQueryHook coverage_query_hook;
     CoverageOptionHook coverage_option_hook;
     VhdlPslApiHook vhdl_psl_api_hook;
+    VhdlPslSampleHook vhdl_psl_sample_hook;
     std::array<std::uint64_t, 4> vhdl_assert_counts { };
     std::array<bool, 4> vhdl_assert_enabled { true, true, true, true };
     std::array<std::string, 4> vhdl_assert_formats {
@@ -2866,6 +2889,11 @@ struct Interpreter::Impl : SchedulerBatchTask {
         std::vector<ContainerObjectId>& objects);
 
     [[nodiscard]] ProcessState& get_process(ProcessId id);
+    /// Gives an error leaving a run the Call instructions of the calls
+    /// active in its process, outermost first: the kernel member's, or the
+    /// evaluator's dynamic call stack (InterpreterError::call_sites). An
+    /// error that has them keeps them.
+    void attach_call_sites(InterpreterError& error);
 
     [[nodiscard]] ProcessFrame& ensure_process_frame(ProcessState& process);
 
@@ -3676,6 +3704,9 @@ struct Interpreter::Impl : SchedulerBatchTask {
     struct ProcessRandomizeStorage;
     void run_scope_randomize(RandomizeStorage& storage,
         InstructionIndex instruction, const ScopeRandomize& operation);
+    void execute_vhdl_psl_api(ProcessState& process, const VhdlPslApi& operation);
+    void execute_vhdl_psl_sample(
+        ProcessState& process, const VhdlPslSample& operation);
     void execute_vhdl_assert_api(
         ProcessState& process, const VhdlAssertApi& operation);
     /// The registers and reports of the process that runs a std.env
@@ -3744,6 +3775,11 @@ struct Interpreter::Impl : SchedulerBatchTask {
         const DpiBoundSite* bound = nullptr);
     // The assertion controls and counts (16.5.6).
     void run_vhdl_assert_api(VhdlApiStorage&, const VhdlAssertApi&);
+    // The std.env PSL API (1076-2019 16.5.8) and the sampling of a PSL
+    // group by `process` (gate BD2 F-K-V123) on a register file.
+    void run_vhdl_psl_api(VhdlApiStorage&, const VhdlPslApi&);
+    void run_vhdl_psl_sample(VhdlApiStorage&, ProcessId process,
+        const VhdlPslSample&);
     // The date and time functions (16.5.5); a bad operand fails.
     void run_vhdl_environment_time(VhdlApiStorage&, const VhdlEnvironmentTime&);
     // TO_STRING of a date/time record (16.5.5) and GETENV (16.5.6).
@@ -4346,8 +4382,12 @@ struct Interpreter::Impl : SchedulerBatchTask {
         PackedLogic4 value,
         SignalChangeOrigin origin = { });
 
+    // The initial value of a driver of the signal (IEEE 1076-2019 14.7.2):
+    // the process's own (vhdl_driver_initials) when it has one, otherwise
+    // the signal's.
     [[nodiscard]] PackedLogic4 initial_driver_value(
-        const SignalId signal_id) const;
+        const SignalId signal_id,
+        std::optional<ProcessId> process = std::nullopt) const;
 
     void require_writable_aggregate_signal(SignalId signal_id) const;
     void promote_container_alias_authority(SignalId signal_id);

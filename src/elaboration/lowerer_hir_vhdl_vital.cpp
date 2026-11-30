@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "lowerer_internal.hpp"
 #include "lowerer_vhdl_vital_names.hpp"
+#include "fsim/semantic/lookup_verify.hpp"
 
 #include <algorithm>
 #include <array>
+#include <cstdio>
 #include <bit>
 #include <cctype>
 #include <limits>
@@ -13,6 +15,21 @@ namespace fsim::elaboration {
 using namespace runtime::simir;
 
 namespace {
+
+// Typing stores the formal of every actual of a VITAL call (4.2.2.1,
+// 6.5.7.1, 12.5) and rejects a missing, excessive, duplicate or unknown
+// one at analysis, so the lowering never meets one (code VITAL-003
+// retired, gate BD2 m44). Verify mode aborts if it does; otherwise the
+// call is an internal lowering failure (FSIM-ELAB-HIR-001).
+void vital_actual_gap(const char* site)
+{
+    if (semantic::lookup_verify_enabled()) {
+        std::fprintf(stderr,
+            "FSIM_VERIFY_LOOKUP_INDEXES: a VITAL call reached the lowering "
+            "with an association typing did not store\n");
+        semantic::lookup_mismatch(site);
+    }
+}
 
 using VitalName = semantic::VhdlNativeName;
 
@@ -512,7 +529,8 @@ Lowerer::lower_hir_vhdl_vital_expression(
                 target = positions[index];
             }
             if (!target || bound[*target]) {
-                report("FSIM-ELAB-VITAL-003",
+                vital_actual_gap("Lowerer::lower_hir_vhdl_vital_expression");
+                report("FSIM-ELAB-HIR-001",
                     name + " has an unknown, duplicate, or misplaced argument",
                     operand_span(source.operands[index]));
                 return std::nullopt;
@@ -705,7 +723,8 @@ Lowerer::lower_hir_vhdl_vital_expression(
         if (source.operands.size() != 1U
             || !vital_operand_positions(source).front()
             || *vital_operand_positions(source).front() != 0U) {
-            report("FSIM-ELAB-VITAL-003",
+            vital_actual_gap("Lowerer::lower_hir_vhdl_vital_expression");
+            report("FSIM-ELAB-HIR-001",
                 "vitalextendtofilldelay requires one Delay argument",
                 span);
             return { true, std::nullopt };
@@ -786,7 +805,8 @@ Lowerer::lower_hir_vhdl_vital_expression(
         // body :9430/:9481 then yields MAXIMUM(tr10, tr01) for both X);
         // Delay has no default.
         if (!arguments[2] || width != 64U) {
-            report("FSIM-ELAB-VITAL-003",
+            vital_actual_gap("Lowerer::lower_hir_vhdl_vital_expression");
+            report("FSIM-ELAB-HIR-001",
                 "vitalcalcdelay requires Delay and returns TIME", span);
             return { true, std::nullopt };
         }
@@ -945,14 +965,16 @@ Lowerer::lower_hir_vhdl_vital_expression(
         for (std::size_t index { }; index < source.operands.size(); ++index) {
             const auto position = positions[index];
             if (!position || *position > input_count) {
-                report("FSIM-ELAB-VITAL-003",
+                vital_actual_gap("Lowerer::lower_hir_vhdl_vital_expression");
+                report("FSIM-ELAB-HIR-001",
                     name + " has an unknown, duplicate, or misplaced association",
                     operand_span(source.operands[index]));
                 return { true, std::nullopt };
             }
             if (*position == input_count) {
                 if (map) {
-                    report("FSIM-ELAB-VITAL-003",
+                    vital_actual_gap("Lowerer::lower_hir_vhdl_vital_expression");
+                    report("FSIM-ELAB-HIR-001",
                         name + " has duplicate ResultMap associations",
                         operand_span(source.operands[index]));
                     return { true, std::nullopt };
@@ -961,7 +983,8 @@ Lowerer::lower_hir_vhdl_vital_expression(
                 continue;
             }
             if (inputs[*position]) {
-                report("FSIM-ELAB-VITAL-003",
+                vital_actual_gap("Lowerer::lower_hir_vhdl_vital_expression");
+                report("FSIM-ELAB-HIR-001",
                     name + " has an unknown, duplicate, or misplaced association",
                     operand_span(source.operands[index]));
                 return { true, std::nullopt };
@@ -970,7 +993,8 @@ Lowerer::lower_hir_vhdl_vital_expression(
         }
         if (std::ranges::any_of(inputs,
                 [](const auto& input) { return !input; })) {
-            report("FSIM-ELAB-VITAL-003",
+            vital_actual_gap("Lowerer::lower_hir_vhdl_vital_expression");
+            report("FSIM-ELAB-HIR-001",
                 name + " is missing a required input", span);
             return { true, std::nullopt };
         }
@@ -1077,56 +1101,6 @@ Lowerer::lower_hir_vhdl_vital_expression(
         if (!bound) {
             return { true, std::nullopt };
         }
-        auto table_expression = (*bound)[0];
-        const auto data_expression = (*bound)[1];
-        const auto data_width = data_expression
-            ? hir_expression_width(*data_expression, hir_process_scope_)
-            : std::nullopt;
-        // A table actual naming a constant stands for the constant's value
-        // (the TruthTable formal is an ordinary constant parameter, body
-        // :24049): follow the name to its initializer, also through
-        // constants initialised by another constant.
-        for (std::size_t steps { }; table_expression && steps < 8U; ++steps) {
-            const auto declaration
-                = hir_referenced_declaration(*table_expression);
-            const auto initializer = declaration
-                ? hir_constant_initializer(*declaration)
-                : std::nullopt;
-            if (!initializer || *initializer == *table_expression) {
-                break;
-            }
-            table_expression = initializer;
-        }
-        const auto table = table_expression
-            ? specialized_hir_unit_->find_expression(*table_expression)
-            : std::nullopt;
-        if (!table || table->vhdl == nullptr || !data_expression
-            || !data_width || *data_width == 0U
-            || table->vhdl->kind
-                != semantic::vhdl::ExpressionKind::aggregate
-            || table->vhdl->operands.empty()) {
-            report("FSIM-ELAB-VITAL-008",
-                "vitaltruthtable requires a nonempty static two-dimensional "
-                "table and a non-null DataIn",
-                span);
-            return { true, std::nullopt };
-        }
-        // OutSize = TruthTable'LENGTH(2) - DataIn'LENGTH (:24053). The
-        // std_logic overload takes a table with more output columns than one
-        // too: it calls the vector overload, reports ErrTabResLrg (severity
-        // WARNING, :18498, :24131-24135) and returns TempResult(0), the
-        // rightmost output column (:24138). Which overload the call
-        // denotes follows from the callee's declared return type.
-        std::size_t row_columns { };
-        {
-            const auto first_row = specialized_hir_unit_->find_expression(
-                table->vhdl->operands.front());
-            if (first_row && first_row->vhdl != nullptr
-                && first_row->vhdl->kind
-                    == semantic::vhdl::ExpressionKind::aggregate) {
-                row_columns = first_row->vhdl->operands.size();
-            }
-        }
         std::optional<bool> declared_scalar;
         if (source.resolved_declaration) {
             const auto declaration = specialized_hir_unit_->find_declaration(
@@ -1154,258 +1128,9 @@ Lowerer::lower_hir_vhdl_vital_expression(
                 span);
             return { true, std::nullopt };
         }
-        if (row_columns <= *data_width) {
-            // ErrTabWidSml (:24114, :24144-24147), severity ERROR: the std_logic
-            // overload returns 'X'.
-            const auto never = load_constant(unsigned_value(0U, 1U),
-                frontend::ValueDomain::Boolean);
-            process_.operations.emplace_back(Assert { never,
-                InternedString { std::string {
-                    "VitalTruthTable: Width of the Truth/State table is too small." } },
-                AssertionSeverity::error, runtime_source_location(span) });
-            if (!*declared_scalar) {
-                report("FSIM-ELAB-VITAL-008",
-                    "vitaltruthtable has no output column", span);
-                return { true, std::nullopt };
-            }
-            return { true, state(runtime::Logic9::x) };
-        }
-        const auto out_size = row_columns - *data_width;
-        const bool scalar_overload = *declared_scalar;
-        const std::size_t result_width = scalar_overload ? 1U : out_size;
-        if (expected_width != 0U && expected_width != result_width) {
-            report("FSIM-ELAB-VITAL-008",
-                "each vitaltruthtable row must contain exactly "
-                "DataIn'length plus result-width symbols",
-                span);
-            return { true, std::nullopt };
-        }
-        if (scalar_overload && out_size > 1U) {
-            const auto never = load_constant(unsigned_value(0U, 1U),
-                frontend::ValueDomain::Boolean);
-            process_.operations.emplace_back(Assert { never,
-                InternedString { std::string {
-                    "VitalTruthTable: Result of Truth/State table has too few elements." } },
-                AssertionSeverity::warning, runtime_source_location(span) });
-        }
-        const auto data = promote_logic(lower_hir_expression(
-            *data_expression, *data_width), *data_width);
-        if (!data) {
-            report("FSIM-ELAB-VITAL-004",
-                "vitaltruthtable DataIn must be a standard-logic vector",
-                operand_span(*data_expression));
-            return { true, std::nullopt };
-        }
-        const auto symbol = [&](const semantic::ExpressionId id)
-            -> std::optional<char> {
-            const auto value = specialized_hir_unit_->find_expression(id);
-            if (!value || value->vhdl == nullptr) {
-                return std::nullopt;
-            }
-            auto text = std::string_view { value->vhdl->text };
-            if (text.size() >= 3U && text.front() == '\''
-                && text.back() == '\'') {
-                text.remove_prefix(1U);
-                text.remove_suffix(1U);
-            }
-            return text.size() == 1U
-                ? std::optional { static_cast<char>(std::toupper(
-                      static_cast<unsigned char>(text.front()))) }
-                : std::nullopt;
-        };
-        const auto boolean = [&](const bool value) {
-            const auto result
-                = load_constant(unsigned_value(value ? 1U : 0U, 1U),
-                    frontend::ValueDomain::Boolean);
-            return result;
-        };
-        std::vector<RegisterId> outputs(
-            result_width, state(runtime::Logic9::x));
-        // A matched row whose output portion holds 'B' (TruthTableOutMap
-        // gives '-', body :18245-18249) is the run-time error ErrOutSym of
-        // TruthOutputX01Z (:18909-18925): ERROR "VitalTruthTable: Illegal
-        // symbol in the output portion of a Truth/State table." with the
-        // symbol, and the whole result is 'X' (:24072-24085). The error is
-        // raised only when the row is the first one that matches.
-        // An input column symbol VitalTruthTable rejects ('Z':
-        // ValidTruthTableInput, body :17693-17696) is the run-time error
-        // ErrInpSym of the row the search reaches (every earlier column of
-        // the row matched, no earlier row did): ERROR "VitalTruthTable:
-        // Illegal symbol in the input portion of a Truth/State table." with
-        // the symbol, the search ends (EXIT ColLoop) and the result is 'X'.
-        // Both errors are decided in table order by the rows' matches.
-        struct RowError {
-            std::size_t reverse_index { };
-            char symbol { };
-            bool input { };
-        };
-        std::vector<RowError> row_errors;        // reverse table order
-        std::vector<RegisterId> row_matches;     // reverse table order, every row
-        for (auto row_id = table->vhdl->operands.rbegin();
-             row_id != table->vhdl->operands.rend(); ++row_id) {
-            const auto row = specialized_hir_unit_->find_expression(*row_id);
-            if (!row || row->vhdl == nullptr
-                || row->vhdl->kind
-                    != semantic::vhdl::ExpressionKind::aggregate
-                || row->vhdl->operands.size() != row_columns) {
-                report("FSIM-ELAB-VITAL-008",
-                    "each vitaltruthtable row must contain exactly "
-                    "DataIn'length plus result-width symbols",
-                    operand_span(*row_id));
-                return { true, std::nullopt };
-            }
-            auto row_match = boolean(true);
-            // The row ends at its first rejected input symbol: the body
-            // never looks at the columns after it.
-            bool bad_input { };
-            for (std::size_t column { }; column < *data_width && !bad_input;
-                 ++column) {
-                const auto table_symbol = symbol(
-                    row->vhdl->operands[column]);
-                if (!table_symbol || (*table_symbol != 'X'
-                        && *table_symbol != '0' && *table_symbol != '1'
-                        && *table_symbol != '-' && *table_symbol != 'B'
-                        && *table_symbol != 'Z')) {
-                    report("FSIM-ELAB-VITAL-009",
-                        "a vitaltruthtable input symbol must be a static "
-                        "VitalTruthSymbolType literal",
-                        operand_span(row->vhdl->operands[column]));
-                    return { true, std::nullopt };
-                }
-                if (*table_symbol == 'Z') {
-                    bad_input = true;
-                    continue;
-                }
-                const auto input = allocate_register(
-                    1U, frontend::ValueDomain::Logic9);
-                process_.operations.emplace_back(Extract { input, *data,
-                    static_cast<std::uint32_t>(
-                        *data_width - 1U - column),
-                    1U });
-                const auto is_zero = either(state_matches(input,
-                                                runtime::Logic9::zero),
-                    state_matches(input, runtime::Logic9::l));
-                const auto is_one = either(state_matches(input,
-                                               runtime::Logic9::one),
-                    state_matches(input, runtime::Logic9::h));
-                auto matches = boolean(true);
-                if (*table_symbol == '0') {
-                    matches = is_zero;
-                } else if (*table_symbol == '1') {
-                    matches = is_one;
-                } else if (*table_symbol == 'B') {
-                    matches = either(is_zero, is_one);
-                } else if (*table_symbol == 'X') {
-                    const auto known = either(is_zero, is_one);
-                    matches = allocate_register(
-                        1U, frontend::ValueDomain::Boolean);
-                    process_.operations.emplace_back(
-                        UnaryNot { matches, known });
-                }
-                const auto combined = allocate_register(
-                    1U, frontend::ValueDomain::Boolean);
-                process_.operations.emplace_back(Binary {
-                    BinaryOperator::bit_and, combined, row_match,
-                    matches });
-                row_match = combined;
-            }
-            // The first illegal output symbol of the row: the vector function
-            // converts the columns from the last one on and stops at the
-            // first error (:24072-24081); the std_logic overload calls it.
-            char bad_output { };
-            for (std::size_t column { row_columns };
-                 !bad_input && column > *data_width && bad_output == 0;
-                 --column) {
-                const auto table_symbol = symbol(
-                    row->vhdl->operands[column - 1U]);
-                if (table_symbol && *table_symbol == 'B') {
-                    bad_output = 'B';
-                }
-            }
-            if (bad_input) {
-                row_errors.push_back({ row_matches.size(), 'Z', true });
-            } else if (bad_output != 0) {
-                row_errors.push_back({ row_matches.size(), bad_output, false });
-            }
-            row_matches.push_back(row_match);
-            for (std::size_t output { }; output < result_width; ++output) {
-                // The std_logic overload keeps the rightmost output column
-                // (TempResult(0), :24138); the vector one keeps all of them,
-                // the first output column leftmost.
-                const auto value_id = row->vhdl->operands[scalar_overload
-                        ? row_columns - 1U
-                        : *data_width + output];
-                const auto table_symbol = symbol(value_id);
-                auto value = runtime::Logic9::x;
-                if (bad_input || bad_output != 0) {
-                    // The whole result of the row is 'X'.
-                } else if (table_symbol && *table_symbol == '0') {
-                    value = runtime::Logic9::zero;
-                } else if (table_symbol && *table_symbol == '1') {
-                    value = runtime::Logic9::one;
-                } else if (table_symbol && *table_symbol == 'Z') {
-                    value = runtime::Logic9::z;
-                } else if (!table_symbol || (*table_symbol != 'X'
-                               && *table_symbol != '-')) {
-                    report("FSIM-ELAB-VITAL-009",
-                        "a vitaltruthtable output symbol must be X, 0, 1, -, "
-                        "B, or Z",
-                        operand_span(value_id));
-                    return { true, std::nullopt };
-                }
-                outputs[output] = select(row_match, state(value),
-                    outputs[output], 1U, frontend::ValueDomain::Logic9);
-            }
-        }
-        if (!row_errors.empty()) {
-            // Forward table order: a row's error is raised when the search
-            // reaches it, that is when no earlier row matched or ended it.
-            auto earlier_matched = boolean(false);
-            const auto rows = row_matches.size();
-            auto next_error = row_errors.size();
-            for (std::size_t forward { }; forward < rows && next_error != 0U;
-                 ++forward) {
-                const auto reverse_index = rows - 1U - forward;
-                const auto row_match = row_matches[reverse_index];
-                if (row_errors[next_error - 1U].reverse_index
-                    == reverse_index) {
-                    const auto& error = row_errors[next_error - 1U];
-                    --next_error;
-                    const auto none_before = allocate_register(
-                        1U, frontend::ValueDomain::Boolean);
-                    process_.operations.emplace_back(
-                        UnaryNot { none_before, earlier_matched });
-                    const auto selected = allocate_register(
-                        1U, frontend::ValueDomain::Boolean);
-                    process_.operations.emplace_back(Binary {
-                        BinaryOperator::bit_and, selected, row_match,
-                        none_before });
-                    const auto holds = allocate_register(
-                        1U, frontend::ValueDomain::Boolean);
-                    process_.operations.emplace_back(
-                        UnaryNot { holds, selected });
-                    process_.operations.emplace_back(Assert { holds,
-                        InternedString { std::string {
-                            error.input
-                                ? "VitalTruthTable: Illegal symbol in the "
-                                  "input portion of a Truth/State table."
-                                : "VitalTruthTable: Illegal symbol in the "
-                                  "output portion of a Truth/State table." }
-                            + error.symbol },
-                        AssertionSeverity::error,
-                        runtime_source_location(span) });
-                }
-                earlier_matched = either(earlier_matched, row_match);
-            }
-        }
-        if (result_width == 1U) {
-            return { true, outputs.front() };
-        }
-        const auto result = allocate_register(
-            result_width, frontend::ValueDomain::Logic9);
-        process_.operations.emplace_back(Concatenate { result,
-            std::move(outputs), static_cast<std::uint32_t>(result_width) });
-        return { true, result };
+        return { true,
+            lower_hir_vhdl_vital_truth_table_value((*bound)[0], (*bound)[1],
+                *declared_scalar, expected_width, span) };
     }
 
     if (native_name == VitalName::vitalmux
@@ -1443,7 +1168,8 @@ Lowerer::lower_hir_vhdl_vital_expression(
                 assigned = assign_once(map);
             }
             if (!assigned) {
-                report("FSIM-ELAB-VITAL-003",
+                vital_actual_gap("Lowerer::lower_hir_vhdl_vital_expression");
+                report("FSIM-ELAB-HIR-001",
                     name + " has an unknown, duplicate, or misplaced argument",
                     operand_span(source.operands[index]));
                 return { true, std::nullopt };
@@ -1453,7 +1179,8 @@ Lowerer::lower_hir_vhdl_vital_expression(
             || (native_name == VitalName::vitalmux2
                     ? !data0_expression || !data1_expression
                     : !data_expression)) {
-            report("FSIM-ELAB-VITAL-003",
+            vital_actual_gap("Lowerer::lower_hir_vhdl_vital_expression");
+            report("FSIM-ELAB-HIR-001",
                 name + " is missing a required data or select input", span);
             return { true, std::nullopt };
         }
@@ -1575,7 +1302,8 @@ Lowerer::lower_hir_vhdl_vital_expression(
             }
             if (!position || *position >= arguments.size()
                 || arguments[*position]) {
-                report("FSIM-ELAB-VITAL-003",
+                vital_actual_gap("Lowerer::lower_hir_vhdl_vital_expression");
+                report("FSIM-ELAB-HIR-001",
                     name + " has an unknown, duplicate, or misplaced argument",
                     operand_span(source.operands[index]));
                 return { true, std::nullopt };
@@ -1690,7 +1418,8 @@ Lowerer::lower_hir_vhdl_vital_expression(
             }
             if (!position || *position >= arguments.size()
                 || arguments[*position]) {
-                report("FSIM-ELAB-VITAL-003",
+                vital_actual_gap("Lowerer::lower_hir_vhdl_vital_expression");
+                report("FSIM-ELAB-HIR-001",
                     name + " has an unknown, duplicate, or misplaced argument",
                     operand_span(source.operands[index]));
                 return { true, std::nullopt };
@@ -1698,7 +1427,8 @@ Lowerer::lower_hir_vhdl_vital_expression(
             arguments[*position] = source.operands[index];
         }
         if (width != 1U || !arguments[0] || !arguments[1]) {
-            report("FSIM-ELAB-VITAL-003",
+            vital_actual_gap("Lowerer::lower_hir_vhdl_vital_expression");
+            report("FSIM-ELAB-HIR-001",
                 name + " requires Data and Enable std_ulogic inputs", span);
             return { true, std::nullopt };
         }
@@ -2004,6 +1734,367 @@ std::string Lowerer::hir_vital_static_string(
         return std::string { fallback };
     }
     return *expression->vhdl->decoded_string;
+}
+
+std::optional<RegisterId> Lowerer::lower_hir_vhdl_vital_truth_table_value(
+    std::optional<semantic::ExpressionId> table_expression,
+    const std::optional<semantic::ExpressionId> data_expression,
+    const bool scalar_overload, const std::size_t expected_width,
+    const frontend::SourceSpan& span)
+{
+    // The VITAL_Primitives VitalTruthTable functions (IEEE 1076.4-2000
+    // :24047-24143), shared by the procedures that call them (:24144-24190).
+    const auto state = [&](const runtime::Logic9 value) {
+        PackedLogic4 packed(1U);
+        packed.fill(value);
+        return load_constant(std::move(packed), frontend::ValueDomain::Logic9);
+    };
+    const auto state_matches = [&](const RegisterId value,
+                                   const runtime::Logic9 expected) {
+        const auto result = allocate_register(
+            1U, frontend::ValueDomain::Boolean);
+        process_.operations.emplace_back(Binary {
+            BinaryOperator::case_equal, result, value, state(expected) });
+        return result;
+    };
+    const auto either = [&](const RegisterId left,
+                            const RegisterId right) {
+        const auto result = allocate_register(
+            1U, frontend::ValueDomain::Boolean);
+        process_.operations.emplace_back(Binary {
+            BinaryOperator::bit_or, result, left, right });
+        return result;
+    };
+    const auto select = [&](const RegisterId condition,
+                            const RegisterId when_true,
+                            const RegisterId when_false,
+                            const std::size_t selected_width,
+                            const frontend::ValueDomain domain) {
+        const auto result = allocate_register(selected_width, domain);
+        process_.operations.emplace_back(ConditionalSelect {
+            result, condition, when_true, when_false });
+        return result;
+    };
+    const auto operand_span = [&](const semantic::ExpressionId id) {
+        return hir_expression_span(id, span);
+    };
+    const auto promote_logic = [&](std::optional<RegisterId> value,
+                                   const std::size_t value_width)
+        -> std::optional<RegisterId> {
+        if (!value) {
+            return std::nullopt;
+        }
+        if (register_domain(*value) == frontend::ValueDomain::Logic9) {
+            return value;
+        }
+        if (register_domain(*value) != frontend::ValueDomain::Bit2
+            && register_domain(*value) != frontend::ValueDomain::Logic4) {
+            return std::nullopt;
+        }
+        const auto promoted = allocate_register(
+            value_width, frontend::ValueDomain::Logic9);
+        process_.operations.emplace_back(CopyRegister { promoted, *value });
+        return promoted;
+    };
+    const auto data_width = data_expression
+        ? hir_expression_width(*data_expression, hir_process_scope_)
+        : std::nullopt;
+    // A table actual naming a constant stands for the constant's value
+    // (the TruthTable formal is an ordinary constant parameter, body
+    // :24049): follow the name to its initializer, also through
+    // constants initialised by another constant.
+    for (std::size_t steps { }; table_expression && steps < 8U; ++steps) {
+        const auto declaration
+            = hir_referenced_declaration(*table_expression);
+        const auto initializer = declaration
+            ? hir_constant_initializer(*declaration)
+            : std::nullopt;
+        if (!initializer || *initializer == *table_expression) {
+            break;
+        }
+        table_expression = initializer;
+    }
+    const auto table = table_expression
+        ? specialized_hir_unit_->find_expression(*table_expression)
+        : std::nullopt;
+    if (!table || table->vhdl == nullptr || !data_expression
+        || !data_width || *data_width == 0U
+        || table->vhdl->kind
+            != semantic::vhdl::ExpressionKind::aggregate
+        || table->vhdl->operands.empty()) {
+        report("FSIM-ELAB-VITAL-008",
+            "vitaltruthtable requires a nonempty static two-dimensional "
+            "table and a non-null DataIn",
+            span);
+        return std::nullopt;
+    }
+    // OutSize = TruthTable'LENGTH(2) - DataIn'LENGTH (:24053). The
+    // std_logic overload takes a table with more output columns than one
+    // too: it calls the vector overload, reports ErrTabResLrg (severity
+    // WARNING, :18498, :24131-24135) and returns TempResult(0), the
+    // rightmost output column (:24138). Which overload the call
+    // denotes follows from the callee's declared return type.
+    std::size_t row_columns { };
+    {
+        const auto first_row = specialized_hir_unit_->find_expression(
+            table->vhdl->operands.front());
+        if (first_row && first_row->vhdl != nullptr
+            && first_row->vhdl->kind
+                == semantic::vhdl::ExpressionKind::aggregate) {
+            row_columns = first_row->vhdl->operands.size();
+        }
+    }
+    if (row_columns <= *data_width) {
+        // ErrTabWidSml (:24114, :24144-24147), severity ERROR: the std_logic
+        // overload returns 'X'.
+        const auto never = load_constant(unsigned_value(0U, 1U),
+            frontend::ValueDomain::Boolean);
+        process_.operations.emplace_back(Assert { never,
+            InternedString { std::string {
+                "VitalTruthTable: Width of the Truth/State table is too small." } },
+            AssertionSeverity::error, runtime_source_location(span) });
+        if (!scalar_overload) {
+            report("FSIM-ELAB-VITAL-008",
+                "vitaltruthtable has no output column", span);
+            return std::nullopt;
+        }
+        return state(runtime::Logic9::x);
+    }
+    const auto out_size = row_columns - *data_width;
+    const std::size_t result_width = scalar_overload ? 1U : out_size;
+    if (expected_width != 0U && expected_width != result_width) {
+        report("FSIM-ELAB-VITAL-008",
+            "each vitaltruthtable row must contain exactly "
+            "DataIn'length plus result-width symbols",
+            span);
+        return std::nullopt;
+    }
+    if (scalar_overload && out_size > 1U) {
+        const auto never = load_constant(unsigned_value(0U, 1U),
+            frontend::ValueDomain::Boolean);
+        process_.operations.emplace_back(Assert { never,
+            InternedString { std::string {
+                "VitalTruthTable: Result of Truth/State table has too few elements." } },
+            AssertionSeverity::warning, runtime_source_location(span) });
+    }
+    const auto data = promote_logic(lower_hir_expression(
+        *data_expression, *data_width), *data_width);
+    if (!data) {
+        report("FSIM-ELAB-VITAL-004",
+            "vitaltruthtable DataIn must be a standard-logic vector",
+            operand_span(*data_expression));
+        return std::nullopt;
+    }
+    const auto symbol = [&](const semantic::ExpressionId id)
+        -> std::optional<char> {
+        const auto value = specialized_hir_unit_->find_expression(id);
+        if (!value || value->vhdl == nullptr) {
+            return std::nullopt;
+        }
+        auto text = std::string_view { value->vhdl->text };
+        if (text.size() >= 3U && text.front() == '\''
+            && text.back() == '\'') {
+            text.remove_prefix(1U);
+            text.remove_suffix(1U);
+        }
+        return text.size() == 1U
+            ? std::optional { static_cast<char>(std::toupper(
+                  static_cast<unsigned char>(text.front()))) }
+            : std::nullopt;
+    };
+    const auto boolean = [&](const bool value) {
+        const auto result
+            = load_constant(unsigned_value(value ? 1U : 0U, 1U),
+                frontend::ValueDomain::Boolean);
+        return result;
+    };
+    std::vector<RegisterId> outputs(
+        result_width, state(runtime::Logic9::x));
+    // A matched row whose output portion holds 'B' (TruthTableOutMap
+    // gives '-', body :18245-18249) is the run-time error ErrOutSym of
+    // TruthOutputX01Z (:18909-18925): ERROR "VitalTruthTable: Illegal
+    // symbol in the output portion of a Truth/State table." with the
+    // symbol, and the whole result is 'X' (:24072-24085). The error is
+    // raised only when the row is the first one that matches.
+    // An input column symbol VitalTruthTable rejects ('Z':
+    // ValidTruthTableInput, body :17693-17696) is the run-time error
+    // ErrInpSym of the row the search reaches (every earlier column of
+    // the row matched, no earlier row did): ERROR "VitalTruthTable:
+    // Illegal symbol in the input portion of a Truth/State table." with
+    // the symbol, the search ends (EXIT ColLoop) and the result is 'X'.
+    // Both errors are decided in table order by the rows' matches.
+    struct RowError {
+        std::size_t reverse_index { };
+        char symbol { };
+        bool input { };
+    };
+    std::vector<RowError> row_errors;        // reverse table order
+    std::vector<RegisterId> row_matches;     // reverse table order, every row
+    for (auto row_id = table->vhdl->operands.rbegin();
+         row_id != table->vhdl->operands.rend(); ++row_id) {
+        const auto row = specialized_hir_unit_->find_expression(*row_id);
+        if (!row || row->vhdl == nullptr
+            || row->vhdl->kind
+                != semantic::vhdl::ExpressionKind::aggregate
+            || row->vhdl->operands.size() != row_columns) {
+            report("FSIM-ELAB-VITAL-008",
+                "each vitaltruthtable row must contain exactly "
+                "DataIn'length plus result-width symbols",
+                operand_span(*row_id));
+            return std::nullopt;
+        }
+        auto row_match = boolean(true);
+        // The row ends at its first rejected input symbol: the body
+        // never looks at the columns after it.
+        bool bad_input { };
+        for (std::size_t column { }; column < *data_width && !bad_input;
+             ++column) {
+            const auto table_symbol = symbol(
+                row->vhdl->operands[column]);
+            if (!table_symbol || (*table_symbol != 'X'
+                    && *table_symbol != '0' && *table_symbol != '1'
+                    && *table_symbol != '-' && *table_symbol != 'B'
+                    && *table_symbol != 'Z')) {
+                report("FSIM-ELAB-VITAL-009",
+                    "a vitaltruthtable input symbol must be a static "
+                    "VitalTruthSymbolType literal",
+                    operand_span(row->vhdl->operands[column]));
+                return std::nullopt;
+            }
+            if (*table_symbol == 'Z') {
+                bad_input = true;
+                continue;
+            }
+            const auto input = allocate_register(
+                1U, frontend::ValueDomain::Logic9);
+            process_.operations.emplace_back(Extract { input, *data,
+                static_cast<std::uint32_t>(
+                    *data_width - 1U - column),
+                1U });
+            const auto is_zero = either(state_matches(input,
+                                            runtime::Logic9::zero),
+                state_matches(input, runtime::Logic9::l));
+            const auto is_one = either(state_matches(input,
+                                           runtime::Logic9::one),
+                state_matches(input, runtime::Logic9::h));
+            auto matches = boolean(true);
+            if (*table_symbol == '0') {
+                matches = is_zero;
+            } else if (*table_symbol == '1') {
+                matches = is_one;
+            } else if (*table_symbol == 'B') {
+                matches = either(is_zero, is_one);
+            } else if (*table_symbol == 'X') {
+                const auto known = either(is_zero, is_one);
+                matches = allocate_register(
+                    1U, frontend::ValueDomain::Boolean);
+                process_.operations.emplace_back(
+                    UnaryNot { matches, known });
+            }
+            const auto combined = allocate_register(
+                1U, frontend::ValueDomain::Boolean);
+            process_.operations.emplace_back(Binary {
+                BinaryOperator::bit_and, combined, row_match,
+                matches });
+            row_match = combined;
+        }
+        // The first illegal output symbol of the row: the vector function
+        // converts the columns from the last one on and stops at the
+        // first error (:24072-24081); the std_logic overload calls it.
+        char bad_output { };
+        for (std::size_t column { row_columns };
+             !bad_input && column > *data_width && bad_output == 0;
+             --column) {
+            const auto table_symbol = symbol(
+                row->vhdl->operands[column - 1U]);
+            if (table_symbol && *table_symbol == 'B') {
+                bad_output = 'B';
+            }
+        }
+        if (bad_input) {
+            row_errors.push_back({ row_matches.size(), 'Z', true });
+        } else if (bad_output != 0) {
+            row_errors.push_back({ row_matches.size(), bad_output, false });
+        }
+        row_matches.push_back(row_match);
+        for (std::size_t output { }; output < result_width; ++output) {
+            // The std_logic overload keeps the rightmost output column
+            // (TempResult(0), :24138); the vector one keeps all of them,
+            // the first output column leftmost.
+            const auto value_id = row->vhdl->operands[scalar_overload
+                    ? row_columns - 1U
+                    : *data_width + output];
+            const auto table_symbol = symbol(value_id);
+            auto value = runtime::Logic9::x;
+            if (bad_input || bad_output != 0) {
+                // The whole result of the row is 'X'.
+            } else if (table_symbol && *table_symbol == '0') {
+                value = runtime::Logic9::zero;
+            } else if (table_symbol && *table_symbol == '1') {
+                value = runtime::Logic9::one;
+            } else if (table_symbol && *table_symbol == 'Z') {
+                value = runtime::Logic9::z;
+            } else if (!table_symbol || (*table_symbol != 'X'
+                           && *table_symbol != '-')) {
+                report("FSIM-ELAB-VITAL-009",
+                    "a vitaltruthtable output symbol must be X, 0, 1, -, "
+                    "B, or Z",
+                    operand_span(value_id));
+                return std::nullopt;
+            }
+            outputs[output] = select(row_match, state(value),
+                outputs[output], 1U, frontend::ValueDomain::Logic9);
+        }
+    }
+    if (!row_errors.empty()) {
+        // Forward table order: a row's error is raised when the search
+        // reaches it, that is when no earlier row matched or ended it.
+        auto earlier_matched = boolean(false);
+        const auto rows = row_matches.size();
+        auto next_error = row_errors.size();
+        for (std::size_t forward { }; forward < rows && next_error != 0U;
+             ++forward) {
+            const auto reverse_index = rows - 1U - forward;
+            const auto row_match = row_matches[reverse_index];
+            if (row_errors[next_error - 1U].reverse_index
+                == reverse_index) {
+                const auto& error = row_errors[next_error - 1U];
+                --next_error;
+                const auto none_before = allocate_register(
+                    1U, frontend::ValueDomain::Boolean);
+                process_.operations.emplace_back(
+                    UnaryNot { none_before, earlier_matched });
+                const auto selected = allocate_register(
+                    1U, frontend::ValueDomain::Boolean);
+                process_.operations.emplace_back(Binary {
+                    BinaryOperator::bit_and, selected, row_match,
+                    none_before });
+                const auto holds = allocate_register(
+                    1U, frontend::ValueDomain::Boolean);
+                process_.operations.emplace_back(
+                    UnaryNot { holds, selected });
+                process_.operations.emplace_back(Assert { holds,
+                    InternedString { std::string {
+                        error.input
+                            ? "VitalTruthTable: Illegal symbol in the "
+                              "input portion of a Truth/State table."
+                            : "VitalTruthTable: Illegal symbol in the "
+                              "output portion of a Truth/State table." }
+                        + error.symbol },
+                    AssertionSeverity::error,
+                    runtime_source_location(span) });
+            }
+            earlier_matched = either(earlier_matched, row_match);
+        }
+    }
+    if (result_width == 1U) {
+        return outputs.front();
+    }
+    const auto result = allocate_register(
+        result_width, frontend::ValueDomain::Logic9);
+    process_.operations.emplace_back(Concatenate { result,
+        std::move(outputs), static_cast<std::uint32_t>(result_width) });
+    return result;
 }
 
 } // namespace fsim::elaboration

@@ -1,5 +1,5 @@
 -- fsim-expect-run: top=e5_eval_package_procedure_index std=2008
--- fsim-expect-text: VHDL integer subtype range check failed
+-- fsim-expect-text: fatal[FSIM-RUN-CHECK]: VHDL index is outside the index range of its prefix
 -- SPDX-License-Identifier: Apache-2.0
 -- IEEE 1076-2008 4.9, 8.4, 14.6: in the generic-mapped package (N => 1)
 -- the procedure RUN indexes BIT_VECTOR(1 downto 0) with its parameter; the

@@ -614,7 +614,16 @@ namespace codec_detail {
         } else if constexpr (
             std::same_as<T, runtime::simir::VhdlShapedOperation>) {
             return value >= runtime::simir::VhdlShapedOperation::create
-                && value <= runtime::simir::VhdlShapedOperation::slice;
+                && value
+                    <= runtime::simir::VhdlShapedOperation::slice_result;
+        } else if constexpr (
+            std::same_as<T, runtime::simir::VhdlShapedNumeric>) {
+            return value >= runtime::simir::VhdlShapedNumeric::none
+                && value <= runtime::simir::VhdlShapedNumeric::to_vector;
+        } else if constexpr (
+            std::same_as<T, runtime::simir::VhdlShapedNumericOperands>) {
+            return value >= runtime::simir::VhdlShapedNumericOperands::vectors
+                && value <= runtime::simir::VhdlShapedNumericOperands::integer;
         } else if constexpr (
             std::same_as<T, runtime::simir::VhdlShapedAttribute>) {
             return value >= runtime::simir::VhdlShapedAttribute::left
@@ -910,6 +919,9 @@ namespace codec_detail {
         } else if constexpr (std::same_as<T, fsim::runtime::simir::AssertionSeverity>) {
             return value >= fsim::runtime::simir::AssertionSeverity::note
                 && value <= fsim::runtime::simir::AssertionSeverity::failure;
+        } else if constexpr (std::same_as<T, fsim::runtime::simir::RunTimeCheck>) {
+            return value >= fsim::runtime::simir::RunTimeCheck::none
+                && value <= fsim::runtime::simir::RunTimeCheck::arithmetic;
         } else if constexpr (std::same_as<T, fsim::runtime::simir::BinaryOperator>) {
             return value >= fsim::runtime::simir::BinaryOperator::bit_and
                 && value <= fsim::runtime::simir::BinaryOperator::vhdl_match_equal;
@@ -1326,6 +1338,10 @@ namespace codec_detail {
         } else if constexpr (std::same_as<T, fsim::semantic::ScopeRole>) {
             return value >= fsim::semantic::ScopeRole::named
                 && value <= fsim::semantic::ScopeRole::last;
+        } else if constexpr (std::same_as<T,
+                                 fsim::semantic::SystemVerilogForeachForm>) {
+            return value >= fsim::semantic::SystemVerilogForeachForm::bounded
+                && value <= fsim::semantic::SystemVerilogForeachForm::skipped;
         } else {
             // Every enumeration a saved record holds has its range checked
             // when it is read back: one without a branch fails the build.
@@ -1498,7 +1514,7 @@ namespace codec_detail {
     {
         // Every member is listed: one added to the record and not here
         // fails the build (the binding names each member).
-        [[maybe_unused]] auto& [m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13]
+        [[maybe_unused]] auto& [m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14]
             = value;
         return std::tie(
             value.name, value.initial_value, value.resolution, value.value_kind,
@@ -1506,7 +1522,19 @@ namespace codec_detail {
             value.charge_strength, value.charge_decay,
             value.systemverilog_scalar, value.event_variable,
             value.vhdl_resolver, value.vhdl_scalar_width,
-            value.vhdl_conversion_drivers, value.sampled_property);
+            value.vhdl_conversion_drivers, value.sampled_property,
+            value.vhdl_driver_initials);
+    }
+
+    template <typename T>
+        requires std::same_as<
+            std::remove_cv_t<T>, runtime::simir::VhdlDriverInitialValue>
+    auto archive_fields(T& value)
+    {
+        // Every member is listed: one added to the record and not here
+        // fails the build (the binding names each member).
+        [[maybe_unused]] auto& [m0, m1] = value;
+        return std::tie(value.process, value.value);
     }
 
     template <typename T>
@@ -1853,6 +1881,7 @@ namespace codec_detail {
         hasher.add_u64(static_cast<std::uint64_t>(value.scalar_kind));
         hasher.add_u64(value.element_width);
         hasher.add_bool(value.two_state);
+        hasher.add_bool(value.logic9_elements);
         hasher.add_bool(value.signed_elements);
         hasher.add_bool(value.union_aggregate);
         hasher.add_bool(value.tagged_union);

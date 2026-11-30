@@ -1123,7 +1123,6 @@ DesignUnit VerilogParser::parse_module(
     unit_container_names_.clear();
     unit_string_names_.clear();
     unit_port_names_.clear();
-    unit_associative_index_types_.clear();
     unit_foreach_types_.clear();
     generate_dpi_declarations_.clear();
     generate_block_dpi_exports_.clear();

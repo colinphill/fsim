@@ -33,7 +33,6 @@ DesignUnit VerilogParser::parse_package(const Token& start) {
     unit_container_names_.clear();
     unit_string_names_.clear();
     unit_port_names_.clear();
-    unit_associative_index_types_.clear();
     unit_foreach_types_.clear();
   port_type_refinements_.clear();
   implicit_net_references_.clear();
@@ -1614,6 +1613,7 @@ Type VerilogParser::parse_parameter_type() {
       set_systemverilog_builtin_type(type, support::SystemVerilogBuiltinType::string);
       type.domain = ValueDomain::String;
       type.is_signed = false;
+      skip_packed_dimensions_over(type);
       return type;
     }
     if (keyword("chandle")) {
@@ -1622,6 +1622,7 @@ Type VerilogParser::parse_parameter_type() {
       type.domain = ValueDomain::Bit2;
       type.is_signed = false;
       type.systemverilog_scalar = SystemVerilogScalarKind::Chandle;
+      skip_packed_dimensions_over(type);
       return type;
     }
     if (keyword("event")) {
@@ -1629,6 +1630,7 @@ Type VerilogParser::parse_parameter_type() {
       set_systemverilog_builtin_type(type, support::SystemVerilogBuiltinType::event);
       type.domain = ValueDomain::Logic4;
       type.is_signed = false;
+      skip_packed_dimensions_over(type);
       return type;
     }
     if (keyword("shortreal") || keyword("real")
@@ -1643,6 +1645,7 @@ Type VerilogParser::parse_parameter_type() {
           : token.text == "real"
               ? SystemVerilogScalarKind::Real
               : SystemVerilogScalarKind::Realtime;
+      skip_packed_dimensions_over(type);
       return type;
     }
     if (keyword("bit") || keyword("logic") || keyword("reg")
@@ -1683,6 +1686,9 @@ Type VerilogParser::parse_parameter_type() {
         || support::systemverilog_integer_vector(
             type.systemverilog_builtin)) {
       parse_optional_range(type);
+    } else {
+      // An integer atom takes no packed dimensions (7.4.1).
+      skip_packed_dimensions_over(type);
     }
     return type;
   }();

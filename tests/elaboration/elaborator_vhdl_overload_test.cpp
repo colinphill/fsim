@@ -1462,8 +1462,10 @@ end architecture;
       = compile_and_elaborate(wrong_character_array_literal_length.design,
           "vhdl:work.character_array_literal_length(rtl)");
   assert(!wrong_character_array_literal_length_result.ok());
+  // classify is still the function called (12.5 reads no lengths): the
+  // 2-element actual of the 3-element formal is a length mismatch.
   assert(has_diagnostic(wrong_character_array_literal_length_result,
-      "FSIM-ELAB-VHOVER-002"));
+      "FSIM-ELAB-VHARRAY-006"));
 
   const auto nonempty_actual_for_null_array_formal = fsim::frontend::parse_text(
       "vhdl-nonempty-actual-for-null-array-formal.vhd",
@@ -1487,8 +1489,9 @@ end architecture;
       = compile_and_elaborate(nonempty_actual_for_null_array_formal.design,
           "vhdl:work.nonempty_actual_for_null_array_formal(rtl)");
   assert(!nonempty_actual_for_null_array_formal_result.ok());
+  // The 1-element actual of the null formal is a length mismatch.
   assert(has_diagnostic(nonempty_actual_for_null_array_formal_result,
-      "FSIM-ELAB-VHOVER-002"));
+      "FSIM-ELAB-VHARRAY-006"));
 
   const auto wrong_arity = fsim::frontend::parse_text(
       "vhdl-callable-wrong-arity.vhd",

@@ -280,6 +280,19 @@ struct VhdlTargetSpelling {
     return value;
 }
 
+/// The simple name of a VHDL named entity in an elaborated path and in
+/// 'SIMPLE_NAME / 'PATH_NAME / 'INSTANCE_NAME: its identifier as written, a
+/// basic identifier folded to lower case and an extended identifier kept
+/// exactly with its backslashes (IEEE 1076-2008 15.4.3, 16.2.5). `name` is
+/// the decoded identifier and `spelling` the written one when it differs
+/// (empty otherwise), so `\al\` and `al` give two names.
+[[nodiscard]] inline std::string vhdl_path_simple_name(
+    const std::string_view name, const std::string_view spelling)
+{
+    return spelling.empty() ? std::string { name }
+                            : canonical_vhdl_spelling(spelling);
+}
+
 // The folded key of the instance path of a project binding
 // (project::Binding, `fsim::bind add INSTANCE ...`), a hierarchical path
 // whose parts are separated by '.', and of an elaborated instance path: a

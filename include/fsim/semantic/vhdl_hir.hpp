@@ -22,6 +22,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -341,6 +342,9 @@ enum class StatementKind : std::uint8_t {
     block,
     force,
     release,
+    /// The sampling statement of a PSL sampling process (Statement::
+    /// psl_sample; gate BD2 F-K-V123).
+    psl_sample,
     null_statement,
 };
 
@@ -495,6 +499,16 @@ struct Name {
     /// TYPE_CLASS literal), which has no HIR declaration; none when the
     /// name denotes the package itself or visibility gives several.
     support::VhdlReflectionMember served_member { support::VhdlReflectionMember::none };
+    /// A selected name whose leading `selected_parts` parts denote an
+    /// object (8.3): for each later suffix other than `all`, in order, the
+    /// position of the element it selects among the elements of the record
+    /// type of the value the parts before it denote (after an implicit
+    /// dereference, 8.3), as typing found it by the element's lexical
+    /// identity (RecordElement::symbol). An element-name choice of a record
+    /// aggregate (9.3.3.2): the one position it names. Set by typing only
+    /// when every such suffix selects an element; empty otherwise. Left
+    /// out of equality, like `symbol`.
+    std::vector<std::uint32_t> element_positions { };
 
     /// The canonical text, or the source spelling when there is none.
     [[nodiscard]] std::string_view text() const noexcept
@@ -622,12 +636,20 @@ struct TypeIdentity {
         /// `served` is its row (INDEX, INDEX_VECTOR, TYPE_CLASS, a mirror
         /// access or protected type; never a subtype or the alias).
         served,
-        last = served,
+        /// The anonymous formal generic type an interface object written
+        /// with an unspecified type indication of a private or scalar class
+        /// implies (2019 6.5.2, 5.8.2-5.8.7): `interface_object` is that
+        /// port or formal parameter; each object has its own (6.4.2.1).
+        /// Typing's alone: the template is typed against it, never stored
+        /// on a node (elaboration types the actual).
+        anonymous,
+        last = anonymous,
     };
     Kind kind { Kind::none };
     TypeId declared;
     support::StandardDeclaration standard { support::StandardDeclaration::none };
     support::VhdlReflectionMember served { support::VhdlReflectionMember::none };
+    DeclarationId interface_object;
 
     [[nodiscard]] explicit operator bool() const noexcept
     {
@@ -658,7 +680,10 @@ enum class Interpretation : std::uint8_t {
     null_value,
     physical_literal,
     type_mark,
-    last = type_mark,
+    /// A PSL built-in function call (IEEE 1850-2010 5.2.3; the node's
+    /// marker names it).
+    psl_builtin,
+    last = psl_builtin,
 };
 
 /// A type or subtype whose declaration the compiler provides (IEEE
@@ -834,6 +859,13 @@ struct Expression {
     // (19.8, funcCall). The node is shared by every copy of the expression and
     // its operand ids index the same expression table.
     std::shared_ptr<const Expression> unfolded_call;
+    // The declaration a name or call denoted when normalization folded it
+    // into this literal (its Name::selected, else resolved_declaration):
+    // the unit still depends on the unit declaring it (IEEE 1076-2019
+    // 13.5), and the linker derives that reference from it (a folded
+    // `work.i.k` keeps its dependency on package instance `i`). Unset on
+    // every node normalization did not fold from such a name.
+    std::optional<DeclarationId> folded_from;
     // The type mark of a qualified expression `T'(...)` (IEEE 1076-2019
     // 9.3.5) or of the subtype indication of an external name (8.7), as
     // written, with `selected` the type or subtype declaration it denotes
@@ -858,6 +890,14 @@ struct Expression {
     support::StandardDeclaration resolved_standard {
         support::StandardDeclaration::none
     };
+    /// A boolean_literal node: the literal of STD.STANDARD's BOOLEAN it
+    /// denotes (5.2.2.1, 16.3: FALSE, TRUE), decided by typing from the
+    /// identifier's identity (12.3, 12.4; an identifier that denotes a
+    /// declaration makes the node a name of it instead), or by the pass
+    /// that made the node (a folded constant, the condition the parser
+    /// supplies, marker vhdl_implicit_true). Readers take the value from
+    /// here, never from `text` (display only). Unset on any other node.
+    std::optional<bool> boolean_value;
     PredefinedOperation predefined_operation { PredefinedOperation::none };
     std::optional<PredefinedAttribute> predefined_attribute;
     std::vector<std::uint32_t> resolved_formals;
@@ -940,6 +980,25 @@ struct CaseAlternative {
     SourceSpanId source;
 };
 
+/// The control of a PSL sampling statement (StatementKind::psl_sample, gate
+/// BD2 F-K-V123; IEEE 1850-2010 5.3, 6.1.1.1, 6.2.1.5.1): the statement
+/// runs its one child statement, `wait until clock;` (or the condition of an
+/// asynchronous abort), forever, and each time it returns evaluates its
+/// procedure_arguments, `leaf_count` leaves (the maximal HDL Booleans of the
+/// group's directives, conditions, 1076-2019 9.2.9) then the group's report
+/// Strings (1850 5.1.5), and hands them to the monitors of sampling group
+/// `group` of its unit, the first leaf at position `leaf_base`. A
+/// `check_only` statement (Unit::psl_checks) is analyzed and typed, never
+/// lowered: `leaf_count` conditions, then names each of which denotes
+/// something, of the PSL declarations no directive uses (1076-2019 12, 13).
+struct PslSampleControl {
+    std::uint32_t group { };
+    std::uint32_t leaf_base { };
+    std::uint32_t leaf_count { };
+    bool asynchronous { };
+    bool check_only { };
+};
+
 struct Statement {
     StatementId id;
     ScopeId scope;
@@ -1010,6 +1069,8 @@ struct Statement {
     /// (10.11, 10.12: the loop its label names, else the innermost
     /// enclosing loop), set by name analysis.
     std::optional<StatementId> loop_target;
+    /// StatementKind::psl_sample (schema 35).
+    std::optional<PslSampleControl> psl_sample;
 };
 
 struct Process {
@@ -1022,11 +1083,18 @@ struct Process {
     std::vector<DeclarationId> declarations;
     std::vector<Sensitivity> sensitivities;
     std::vector<StatementId> statements;
+    /// A process PSL analysis made (a sampling process, gate BD2
+    /// F-K-V123): no process of the source, so no VHPI object (schema 35).
+    bool synthesized { };
 };
 
 // An element constraint (IEEE 1076-2008 5.3.2.1, 5.3.3.1): the path walks
 // array elements ("") and record elements (simple names) from the subtype.
 struct ElementConstraint {
+    /// One step per selection (5.3.2.2, 5.3.3): "" the element subtype of
+    /// an array, otherwise a record element's identifier in its lexical
+    /// form (15.4.3: a basic identifier folded, an extended one exactly as
+    /// written), compared by step_names_element / same_element_step.
     std::vector<std::string> path;
     std::vector<RangeConstraint> constraints;
 
@@ -1089,12 +1157,22 @@ struct AliasSignature {
 };
 
 // Applies `owner`'s element constraints addressed to `step` ("" for its
-// array element, a record element's simple name otherwise) to `element`, the
-// element's declared subtype.  Deeper constraints move onto the element.
+// array element, a record element's identifier in its lexical form
+// otherwise: record_element_identifier, 15.4.3) to `element`, the element's
+// declared subtype.  Deeper constraints move onto the element. Steps are
+// compared by lexical identity (same_element_step).
 [[nodiscard]] SubtypeIndication constrained_element_subtype(
     const SubtypeIndication& owner,
     std::string_view step,
     SubtypeIndication element);
+
+struct RecordElement;
+// The subtype of record element `element` of an object of subtype `owner`:
+// constrained_element_subtype(owner, record_element_identifier(element),
+// element.subtype).
+[[nodiscard]] SubtypeIndication constrained_element_subtype(
+    const SubtypeIndication& owner,
+    const RecordElement& element);
 
 // Whether a subprogram designator is an operator symbol (IEEE 1076-2008
 // 4.2.1, 9.2), with or without its string-literal quotes.
@@ -1128,6 +1206,13 @@ struct RecordElement {
     std::string name;
     SubtypeIndication subtype;
     SourceSpanId source;
+    /// The lexical identity of the element's identifier (15.4: a basic
+    /// identifier case-folded, an extended one exact), set by the front
+    /// end. Every reader finds an element by it (RecordElementIndex,
+    /// step_names_element) or by the position typing stored
+    /// (Name::element_positions); `name` is the decoded identifier, for
+    /// display only: element f and element \F\ decode alike.
+    support::SymbolId symbol { };
 };
 
 struct ArrayDimension {
@@ -1184,6 +1269,61 @@ struct TypeDefinition {
     std::optional<RangeConstraint> scalar_range;
     SourceSpanId source;
     OriginId origin;
+};
+
+// ---- record elements by lexical identity (IEEE 1076-2019 15.4.3) ---------
+// A record element, a record-constraint path step (ElementConstraint::path,
+// 5.3.3) and a mode view element name (6.5.2) are identified by the
+// lexical identity of their identifier: a basic identifier folded, an
+// extended one exactly as written, backslashes included (support::
+// vhdl_symbol). Path steps and mode view element names are stored in that
+// lexical form; element f and element \F\ are different elements.
+
+/// The lexical form of `element`'s identifier (a basic identifier folded,
+/// an extended one exactly as written): the step text a compiler-made
+/// element-constraint path or member expression uses for it, never the
+/// decoded RecordElement::name.
+[[nodiscard]] std::string_view record_element_identifier(const RecordElement& element);
+
+/// Whether the stored path step or element name `step` (lexical form)
+/// names `element` (15.4.3).
+[[nodiscard]] bool step_names_element(std::string_view step, const RecordElement& element);
+
+/// Whether two stored path steps (lexical form) name the same element;
+/// "" (an array element step, 5.3.2.2) only names "".
+[[nodiscard]] bool same_element_step(std::string_view left, std::string_view right);
+
+/// The positions typing stored for the element suffixes of the selected
+/// name `name` (Name::element_positions; for an element-name choice of a
+/// record aggregate, its one position), read after typing by the reader
+/// `site`, which walks `suffixes` element suffixes. Verify mode
+/// (FSIM_VERIFY_LOOKUP_INDEXES=1): fewer stored positions than `suffixes`
+/// abort naming `site` -- a typing gap, or a copier (specialization,
+/// hierarchy, cache) that dropped them. Never a spelling lookup.
+[[nodiscard]] const std::vector<std::uint32_t>& stored_element_positions(
+    const Name& name, std::size_t suffixes, const char* site);
+
+/// The positions of the elements of record types by lexical identity
+/// (RecordElement::symbol): one table per record type, built on its first
+/// use, so a lookup is O(1). Keyed by TypeDefinition::id within one design;
+/// not thread-safe.
+class RecordElementIndex {
+public:
+    /// The position of the element `element` among `record`'s elements;
+    /// none when `record` is no record type or has no such element.
+    [[nodiscard]] std::optional<std::uint32_t> position(
+        const TypeDefinition& record, support::SymbolId element) const;
+    /// The element `element` of `record`, or nullptr.
+    [[nodiscard]] const RecordElement* find(
+        const TypeDefinition& record, support::SymbolId element) const;
+    /// The element a stored path step or written element simple name
+    /// (lexical form, 15.4) names, or nullptr.
+    [[nodiscard]] const RecordElement* find(
+        const TypeDefinition& record, std::string_view step) const;
+
+private:
+    mutable std::unordered_map<std::uint32_t,
+        std::unordered_map<std::uint32_t, std::uint32_t>> positions_;
 };
 
 struct Association {
@@ -1311,7 +1451,9 @@ enum class ModeViewCompositionState : std::uint8_t {
 struct ModeViewElement {
     // The record element designator (IEEE 1076-2019 6.5.2): a simple name
     // of an element of the view's record subtype, resolved by that type,
-    // not by visibility.
+    // not by visibility. Its spelling is the identifier's lexical form
+    // (15.4.3: a basic identifier folded, an extended one as written), so
+    // its symbol is the element's lexical identity (RecordElement::symbol).
     Name element;
     // The position in TypeDefinition::record_elements of the view's record
     // type of the element the designator denotes, decided by name analysis
@@ -1506,7 +1648,6 @@ struct PslFormal {
     std::string name;
     std::vector<std::string> profile_tokens;
     PslExpressionClass expression_class { PslExpressionClass::invalid };
-    std::optional<std::uint64_t> static_default;
     SourceSpanId source;
 };
 
@@ -1548,7 +1689,6 @@ struct PslAnalyzedExpression {
     std::vector<std::string> expression_tokens;
     std::vector<PslTemporalOperator> temporal_operators;
     std::vector<PslReference> references;
-    std::vector<std::string> sampled_names;
     std::optional<PslClock> clock;
     PslUnknownPolicy unknown_policy { PslUnknownPolicy::false_value };
     SourceSpanId source;
@@ -1564,6 +1704,15 @@ struct PslDeclaration {
     SourceSpanId source;
 };
 
+/// One token of a directive's executable property (gate BD2 F-K-V123): a
+/// PSL operator or delimiter (`text`), or a leaf, a maximal HDL Boolean
+/// (IEEE 1850-2010 5.1.2) its sampling statement evaluates: `leaf` is the
+/// position among the leaves of the directive's sampling group.
+struct PslStructureToken {
+    std::string text;
+    std::optional<std::uint32_t> leaf;
+};
+
 struct PslDirective {
     PslDirectiveKind kind { PslDirectiveKind::assert_directive };
     std::string label;
@@ -1571,6 +1720,14 @@ struct PslDirective {
     std::optional<PslAnalyzedExpression> analyzed_property;
     bool comment_embedded { };
     SourceSpanId source;
+    /// The executable form (schema 35): the property as operators and
+    /// leaves, the unit's sampling group whose psl_sample statements
+    /// evaluate them (none: the directive does not execute), and the
+    /// position of its report String (IEEE 1850-2010 7.1.1) among the
+    /// group's Strings.
+    std::vector<PslStructureToken> structure;
+    std::optional<std::uint32_t> group;
+    std::optional<std::uint32_t> report;
 };
 
 struct PslVerificationUnit {
@@ -1578,6 +1735,29 @@ struct PslVerificationUnit {
     std::vector<std::string> target_tokens;
     bool comment_embedded { };
 };
+
+/// The unit a verification unit is bound to (IEEE 1850-2010 7.2): an entity
+/// (`vunit v (e)`, architecture empty) or an entity and architecture
+/// (`vunit v (e(a))`) of the verification unit's library, as written.
+struct PslBindingTarget {
+    std::string entity;
+    std::string architecture;
+};
+
+/// The binding of `unit` from its target tokens; none for a target of any
+/// other form (a design module instance, which the parser reports).
+[[nodiscard]] inline std::optional<PslBindingTarget> psl_binding_target(
+    const PslVerificationUnit& unit)
+{
+    const auto& tokens = unit.target_tokens;
+    if (tokens.size() == 1U && !tokens[0].empty() && tokens[0] != "(") {
+        return PslBindingTarget { tokens[0], { } };
+    }
+    if (tokens.size() == 4U && tokens[1] == "(" && tokens[3] == ")") {
+        return PslBindingTarget { tokens[0], tokens[2] };
+    }
+    return std::nullopt;
+}
 
 struct PredefinedEnvironment {
     std::string identity;
@@ -1964,6 +2144,9 @@ struct Unit {
     std::optional<PslVerificationUnit> psl_verification_unit;
     std::vector<PslDeclaration> psl_declarations;
     std::vector<PslDirective> psl_directives;
+    /// The check-only PSL sampling statements of the unit (PslSampleControl
+    /// ::check_only): analyzed and typed in the unit's scope, never lowered.
+    std::vector<StatementId> psl_checks;
     std::vector<DeclarationId> declarations;
     std::vector<DisconnectionSpecification> disconnection_specifications;
     std::vector<ProcessId> processes;
@@ -2377,6 +2560,23 @@ void intern_names(Hir& hir);
 
 /// The direction of a range or slice node (IEEE 1076-2019 5.2.1, 8.5),
 /// stored as Expression::range_direction.
+/// The identifier a declaration declares as one interned symbol (IEEE
+/// 1076-2019 15.4): an extended identifier's written spelling, a basic one's
+/// decoded name, so `c` and `\c\` differ; invalid for an anonymous
+/// declaration (gate BD2 m45, F-K-V162).
+[[nodiscard]] inline support::SymbolId declared_identifier_symbol(
+    const Declaration& declaration)
+{
+    if (declaration.name.empty()) {
+        return { };
+    }
+    if (!declaration.spelling.empty()
+        && support::is_extended_vhdl_identifier(declaration.spelling)) {
+        return support::vhdl_symbol(declaration.spelling);
+    }
+    return support::vhdl_symbol(declaration.name);
+}
+
 [[nodiscard]] inline WrittenRangeDirection written_range_direction(
     const Expression& expression) noexcept
 {

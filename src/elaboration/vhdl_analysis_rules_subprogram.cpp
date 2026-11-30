@@ -468,8 +468,10 @@ private:
             == semantic::ScopeRole::loop_parameters) {
             return;
         }
+        // By identity (15.4: `u` and `\u\` differ; F-K-V162).
         auto& names = declared_[declaration.scope.value()];
-        if (!names.insert(declaration.name).second) {
+        if (!names.insert(support::vhdl_path_simple_name(
+                    declaration.name, declaration.spelling)).second) {
             report("FSIM-ELAB-053",
                 "duplicate local variable in the same scope '"
                     + declaration.name + "'",

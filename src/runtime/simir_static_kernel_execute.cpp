@@ -396,6 +396,9 @@ void Interpreter::Impl::StaticKernel::execute_body(
         case KOp::vital_memory:
             execute_dedicated<KOp::vital_memory>(body, registers, inst, member_index);
             break;
+        case KOp::vhdl_assert:
+            execute_dedicated<KOp::vhdl_assert>(body, registers, inst, member_index);
+            break;
         case KOp::host_attribute:
             execute_dedicated<KOp::host_attribute>(body, registers, inst, member_index);
             break;
@@ -1033,6 +1036,7 @@ void Interpreter::Impl::StaticKernel::execute_body(
             case KOp::vital_check:
             case KOp::vital_memory:
             case KOp::host_attribute:
+            case KOp::vhdl_assert:
             // Wide registers hold their own 'U' masks.
             case KOp::wide_load:
             case KOp::wide_copy:
@@ -2079,9 +2083,10 @@ bool Interpreter::Impl::StaticKernel::execute_dedicated(CompiledBody& body,
     operation_written_registers(operation, writes);
     generic_load_operands(body, registers, inst, member_index, reads);
     generic_load_written(body, registers, inst, member_index, reads, writes);
-    // FSIM_KERNEL_VERIFY: a VITAL call ran once with its effects (its state,
-    // schedules and reports); the reference replay takes its recorded
-    // results (run_dedicated_reference). A host attribute has no effect:
+    // FSIM_KERNEL_VERIFY: a VITAL call or a STD.ENV assertion control ran
+    // once with its effects (its state, schedules and reports, the host's
+    // assertion counts and controls); the reference replay takes its
+    // recorded results (run_dedicated_reference). A host attribute has no effect:
     // the replay reads the host's history again and compares.
     constexpr bool recorded = K != KOp::host_attribute;
     if (recorded && shadow_ != nullptr && !shadow_->reference) {
@@ -2093,6 +2098,8 @@ bool Interpreter::Impl::StaticKernel::execute_dedicated(CompiledBody& body,
         run_vital_check(member_index, inst.x);
     } else if constexpr (K == KOp::vital_memory) {
         run_vital_memory(member_index, inst.x);
+    } else if constexpr (K == KOp::vhdl_assert) {
+        run_vhdl_assert(member_index, inst.x);
     } else {
         static_assert(K == KOp::host_attribute);
         run_host_attribute(member_index, inst.x);
@@ -2118,7 +2125,7 @@ void Interpreter::Impl::StaticKernel::run_dedicated_reference(
         if (!replay_generic_record(member_index, pc, mismatch)) {
             fail(member_index, pc,
                 "FSIM_KERNEL_VERIFY: the reference replay reached a VITAL "
-                "call the compiled run did not make");
+                "or STD.ENV assertion call the compiled run did not make");
         }
         if (!mismatch.empty()) {
             fail(member_index, pc, "FSIM_KERNEL_VERIFY: " + mismatch);
@@ -2139,6 +2146,10 @@ void Interpreter::Impl::StaticKernel::run_dedicated_reference(
         run_vital_check(member_index, pc);
     } else if (operation_holds<VitalMemoryDeclare>(operation)) {
         run_vital_memory(member_index, pc);
+    } else if (operation_holds<VhdlAssertApi>(operation)
+        || operation_holds<VhdlPslApi>(operation)
+        || operation_holds<VhdlPslSample>(operation)) {
+        run_vhdl_assert(member_index, pc);
     } else {
         fail(member_index, pc,
             "static kernel VITAL step names no VITAL operation");
@@ -3515,6 +3526,7 @@ void Interpreter::Impl::StaticKernel::set_instruction_helpers(
     helpers.vital_delay = &StaticKernel::native_dedicated<KOp::vital_delay>;
     helpers.vital_check = &StaticKernel::native_dedicated<KOp::vital_check>;
     helpers.vital_memory = &StaticKernel::native_dedicated<KOp::vital_memory>;
+    helpers.vhdl_assert = &StaticKernel::native_dedicated<KOp::vhdl_assert>;
     helpers.host_attribute
         = &StaticKernel::native_dedicated<KOp::host_attribute>;
     helpers.sva_tick = &StaticKernel::native_sva_tick;

@@ -101,9 +101,6 @@ struct VhdlLoweringIndex {
     /// Whether the design declares a record type, without which no function
     /// result is a partially constrained record (IEEE 1076-2008 5.3.3).
     std::optional<bool> record_types;
-    /// Whether the design declares an access type, whose designated shapes
-    /// the lowering learns as it allocates (IEEE 1076-2008 5.4).
-    std::optional<bool> access_types;
     /// The callables whose formals a nested scope declares, by the
     /// callable's nested scope (IEEE 1076-2008 4.2.2).
     std::optional<std::unordered_map<std::uint32_t,

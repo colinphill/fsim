@@ -51,15 +51,23 @@ Lowerer::hir_vhdl_shaped_call_profile(
     }
     const auto expression = specialized_hir_unit_->find_expression(
         expression_id);
-    // An operator a user function overloads is a call of it too.
+    // An operator a user function overloads is a call of it too, and so is
+    // the name of a function without actuals (IEEE 1076-2008 9.3.4).
     if (!expression || expression->vhdl == nullptr
         || !expression->vhdl->referenced_name
         || (expression->vhdl->kind != ExpressionKind::call
             && expression->vhdl->kind != ExpressionKind::unary
-            && expression->vhdl->kind != ExpressionKind::binary)
+            && expression->vhdl->kind != ExpressionKind::binary
+            && !(expression->vhdl->kind == ExpressionKind::name
+                && hir_vhdl_function_name(expression_id)))
         || expression->vhdl->predefined_attribute
         || expression->vhdl->marker != support::ExpressionMarker::none
         || expression->vhdl->text.starts_with('@')) {
+        return std::nullopt;
+    }
+    // A NUMERIC_STD or NUMERIC_BIT function of run-time length is computed
+    // as the body computes it (VhdlShapedOperation::numeric), not called.
+    if (hir_vhdl_shaped_numeric(expression_id)) {
         return std::nullopt;
     }
     const auto resolution = resolve_hir_vhdl_function_call(
@@ -144,12 +152,15 @@ Lowerer::lower_hir_vhdl_shaped_range_use(
     const auto span = hir_source_span(source.source);
     // A call prefix is lowered syntactically first: most expressions are
     // neither form.
+    // A function name without actuals is a call too (9.3.4).
     const auto call_prefix = [&](const semantic::ExpressionId prefix) {
         const auto node = specialized_hir_unit_->find_expression(prefix);
         return node && node->vhdl != nullptr && node->vhdl->referenced_name
             && (node->vhdl->kind == ExpressionKind::call
                 || node->vhdl->kind == ExpressionKind::unary
-                || node->vhdl->kind == ExpressionKind::binary);
+                || node->vhdl->kind == ExpressionKind::binary
+                || (node->vhdl->kind == ExpressionKind::name
+                    && hir_vhdl_function_name(prefix)));
     };
     // The dimension an attribute's optional argument selects.
     const auto dimension = [&](const semantic::vhdl::Expression& attribute)
@@ -192,12 +203,23 @@ Lowerer::lower_hir_vhdl_shaped_range_use(
         }
         const auto profile = hir_vhdl_shaped_call_profile(
             source.operands.front());
+        // A NUMERIC_STD or NUMERIC_BIT result of run-time length is
+        // computed, not called (`resize(a, n)'length`, 16.8.5; F-K-V179).
+        const auto numeric = profile
+            ? std::nullopt
+            : hir_vhdl_shaped_numeric(source.operands.front());
         const auto selected = dimension(source);
-        if (!profile || !selected) {
+        if ((!profile && !(numeric && !numeric->relation)) || !selected) {
             return std::nullopt;
         }
-        const auto container = lower_hir_vhdl_shaped_call(
-            source.operands.front(), *profile);
+        std::optional<ContainerRegisterId> container;
+        if (profile) {
+            container = lower_hir_vhdl_shaped_call(
+                source.operands.front(), *profile);
+        } else if (const auto value = lower_hir_vhdl_shaped_container(
+                       source.operands.front(), span)) {
+            container = value->first;
+        }
         if (!container) {
             return std::optional<RegisterId> { };
         }

@@ -3,6 +3,8 @@
 #include "fsim/frontend/parser.hpp"
 
 #include "parser_support.hpp"
+#include "fsim/semantic/lookup_verify.hpp"
+#include "fsim/support/vhdl_identifier.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -21,6 +23,59 @@ namespace fsim::frontend {
 using detail::decimal_i64;
 using detail::decimal_u64;
 using detail::vhdl_name;
+
+// The written identifier of a declaration's name token when it is not the
+// decoded name (an extended identifier, or a basic identifier written in
+// another case), else empty: a declaration's vhdl_spelling (IEEE 1076-2019
+// 15.4; gate BD2 m44, F-K-V152).
+[[nodiscard]] inline std::string vhdl_written_spelling(const Token& name)
+{
+    return name.text == vhdl_name(name.text) ? std::string { }
+                                             : std::string { name.text };
+}
+
+// The identity of an identifier as a string (15.4): a basic identifier's
+// decoded (folded) name, an extended identifier's written text. Two
+// declarations name the same identifier exactly when their keys are equal.
+[[nodiscard]] inline std::string vhdl_identity_key(const Token &name) {
+  return support::is_extended_vhdl_identifier(name.text)
+             ? std::string{name.text}
+             : vhdl_name(name.text);
+}
+template <typename Declaration>
+[[nodiscard]] std::string vhdl_declared_identity_key(
+    const Declaration &declaration) {
+  return support::is_extended_vhdl_identifier(declaration.vhdl_spelling)
+             ? declaration.vhdl_spelling
+             : declaration.name;
+}
+
+// Gives each declaration a construction function appends to `declarations`
+// under one name token that token's written identifier (vhdl_spelling, 15.4)
+// on every return path of the function. Only the appended entries are
+// visited.
+template <typename Declarations> class VhdlWrittenSpellingScope {
+public:
+  VhdlWrittenSpellingScope(Declarations &declarations, const Token &name)
+      : declarations_(declarations), first_(declarations.size()),
+        name_(vhdl_name(name.text)), spelling_(vhdl_written_spelling(name)) {}
+  VhdlWrittenSpellingScope(const VhdlWrittenSpellingScope &) = delete;
+  VhdlWrittenSpellingScope &operator=(const VhdlWrittenSpellingScope &) =
+      delete;
+  ~VhdlWrittenSpellingScope() {
+    for (auto index = first_; index < declarations_.size(); ++index) {
+      if (declarations_[index].name == name_) {
+        declarations_[index].vhdl_spelling = spelling_;
+      }
+    }
+  }
+
+private:
+  Declarations &declarations_;
+  std::size_t first_;
+  std::string name_;
+  std::string spelling_;
+};
 
 [[nodiscard]] std::optional<std::int64_t>
 simple_vhdl_integer_constant(const Expression& expression);
@@ -45,6 +100,133 @@ simple_vhdl_integer_constant(const Expression& expression);
 /// `begin` folded likewise, every other element as written.
 [[nodiscard]] std::string vhdl_lexical_elements(
     const std::vector<Token>& tokens, std::size_t begin, std::size_t end);
+
+// The declarations of the lists of the declarative regions being parsed,
+// by key (gate BD2 m45, F-K-V158: duplicate checks without scans). A
+// frame is opened by the parse that owns the lists, right after the owner
+// object (a design unit, a subprogram, a generate body, a component, a
+// local list), and closed before it ends; a list belongs to the innermost
+// frame whose owner object holds it (a member list lies within its owner).
+// The frame holds an index of each list a check looks into: built on its
+// first lookup, caught up with what was appended since, built again when
+// the list's storage moved or it shrank (a list handed to another region
+// and back), and dropped by erase(), the only way a declaration leaves a
+// list. A lookup takes the index's candidates for the key and returns
+// the first the site's predicate accepts, in list order; verify mode also
+// runs the old scan of the whole list and aborts on a difference, and on a
+// list no open frame holds (production then scans).
+class VhdlDeclarationIndexes {
+public:
+  class Frame {
+  public:
+    template <typename Owner>
+    Frame(VhdlDeclarationIndexes &indexes, const Owner &owner)
+        : indexes_(indexes) {
+      const auto begin = reinterpret_cast<std::uintptr_t>(&owner);
+      indexes_.frames_.push_back(FrameState{begin, begin + sizeof(Owner), {}});
+    }
+    Frame(const Frame &) = delete;
+    Frame &operator=(const Frame &) = delete;
+    ~Frame() { indexes_.frames_.pop_back(); }
+
+  private:
+    VhdlDeclarationIndexes &indexes_;
+  };
+
+  // The key a list is indexed by: one index per (list, key kind).
+  enum class Key : std::uint8_t { identity, name };
+
+  // `list` is a std::vector of declarations, const or not: the result
+  // points into it with the same constness.
+  template <typename List, typename KeyOf, typename Accept>
+  [[nodiscard]] auto find(const char *site, List &list, const Key key_kind,
+                          const std::string &key, KeyOf &&key_of,
+                          Accept &&accept) -> decltype(list.data()) {
+    using Pointer = decltype(list.data());
+    const auto old_scan = [&]() -> Pointer {
+      for (std::size_t position = 0; position < list.size(); ++position) {
+        if (key_of(list[position]) == key && accept(list[position])) {
+          return list.data() + position;
+        }
+      }
+      return nullptr;
+    };
+    auto *const keys = keys_of(&list, key_kind);
+    if (keys == nullptr) {
+      if (semantic::lookup_verify_enabled()) {
+        semantic::lookup_mismatch(site);
+      }
+      return old_scan();
+    }
+    return semantic::checked_find(
+        site,
+        [&]() -> Pointer {
+          if (keys->data != static_cast<const void *>(list.data()) ||
+              list.size() < keys->indexed) {
+            keys->positions.clear();
+            keys->indexed = 0U;
+            keys->data = list.data();
+          }
+          for (; keys->indexed < list.size(); ++keys->indexed) {
+            keys->positions[key_of(list[keys->indexed])].push_back(
+                keys->indexed);
+          }
+          const auto bucket = keys->positions.find(key);
+          if (bucket == keys->positions.end()) {
+            return nullptr;
+          }
+          for (const auto position : bucket->second) {
+            if (key_of(list[position]) == key && accept(list[position])) {
+              return list.data() + position;
+            }
+          }
+          return nullptr;
+        },
+        old_scan);
+  }
+
+  // Removes `position` from `list` (a list of a region being parsed): its
+  // indexes are dropped, since every later declaration moves, and built
+  // again on the next lookup. An index sees only appends, and a removal
+  // followed by an append keeps the list's size and storage
+  // (F-K-V182: an incomplete type completed, then a second one).
+  template <typename List>
+  auto erase(List &list, const typename List::iterator position) {
+    const auto begin =
+        reinterpret_cast<std::uintptr_t>(static_cast<const void *>(&list));
+    for (auto &frame : frames_) {
+      frame.lists.erase({begin, Key::identity});
+      frame.lists.erase({begin, Key::name});
+    }
+    return list.erase(position);
+  }
+
+private:
+  struct Keys {
+    const void *data{};
+    std::size_t indexed{};
+    std::unordered_map<std::string, std::vector<std::size_t>> positions;
+  };
+  struct FrameState {
+    std::uintptr_t begin{};
+    std::uintptr_t end{};
+    std::map<std::pair<std::uintptr_t, Key>, Keys> lists;
+  };
+
+  template <typename List> Keys *keys_of(List *list, const Key key_kind) {
+    const auto begin =
+        reinterpret_cast<std::uintptr_t>(static_cast<const void *>(list));
+    const auto end = begin + sizeof(List);
+    for (auto frame = frames_.rbegin(); frame != frames_.rend(); ++frame) {
+      if (frame->begin <= begin && end <= frame->end) {
+        return &frame->lists[{begin, key_kind}];
+      }
+    }
+    return nullptr;
+  }
+
+  std::vector<FrameState> frames_;
+};
 
 class VhdlParser final : private detail::ParserBase {
 public:
@@ -466,6 +648,42 @@ private:
   static void infer_process_edge(Process &process);
 
   std::size_t sequential_loop_depth_{};
+  // The declaration indexes of the regions being parsed (F-K-V158).
+  VhdlDeclarationIndexes declaration_indexes_;
+  // The first declaration of `list` (a list of a region being parsed) of
+  // the identifier `identity` (15.4) that `accept` takes.
+  template <typename Declaration, typename Accept>
+  [[nodiscard]] const Declaration *
+  vhdl_declared(const char *site, const std::vector<Declaration> &list,
+                const std::string &identity, Accept &&accept) {
+    return declaration_indexes_.find(
+        site, list, VhdlDeclarationIndexes::Key::identity, identity,
+        [](const Declaration &declaration) {
+          return vhdl_declared_identity_key(declaration);
+        },
+        std::forward<Accept>(accept));
+  }
+  // The first declaration of `list` whose decoded `name` is `name` that
+  // `accept` takes (the checks that compare decoded names).
+  template <typename Declaration, typename Accept>
+  [[nodiscard]] const Declaration *
+  vhdl_named(const char *site, const std::vector<Declaration> &list,
+             const std::string &name, Accept &&accept) {
+    return declaration_indexes_.find(
+        site, list, VhdlDeclarationIndexes::Key::name, name,
+        [](const Declaration &declaration) -> const std::string & {
+          return declaration.name;
+        },
+        std::forward<Accept>(accept));
+  }
+  template <typename Declaration>
+  [[nodiscard]] bool vhdl_declares(const char *site,
+                                   const std::vector<Declaration> &list,
+                                   const std::string &identity) {
+    return vhdl_declared(site, list, identity,
+                         [](const Declaration &) { return true; }) !=
+           nullptr;
+  }
   std::unordered_set<std::string> vhdl_named_types_;
   // Type and subtype names declared anywhere in this design file, collected
   // on first use.
@@ -482,6 +700,13 @@ private:
   // name.
   std::string vhdl_declaration_identity(const Token &start,
                                         std::string_view name) const;
+  // The type of the interface object `object` of an interface declaration
+  // whose subtype indication is `type` (IEEE 1076-2019 6.4.2.1, 6.5.2): an
+  // identifier list is a sequence of single declarations, so each object
+  // written with an unspecified type indication has an anonymous type of
+  // its own (and so has each anonymous part of it): `type` with every
+  // unspecified type identity made the object's.
+  Type vhdl_interface_object_type(const Type &type, const Token &object) const;
   std::vector<std::string> sequential_loop_labels_;
   std::vector<std::string> sequential_loop_labels_seen_;
   bool numeric_bit_context_{};
@@ -540,7 +765,8 @@ private:
   [[nodiscard]] std::optional<std::string> vhdl_base_type_mark(
       std::string name) const;
   std::unordered_set<std::string> vhdl_access_object_names_;
-  void note_vhdl_access_object(const std::string& name, const Type& type);
+  void note_vhdl_access_object(const std::string& name,
+                                const std::string& identity, const Type& type);
   bool vhdl_profile_compatible_{true};
   VhdlStandard vhdl_standard_ { VhdlStandard::Vhdl2008 };
 };

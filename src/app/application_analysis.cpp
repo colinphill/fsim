@@ -4,6 +4,7 @@
 #include "fsim/project/configuration.hpp"
 #include "fsim/support/native_filesystem.hpp"
 #include "fsim/support/payload_checksum.hpp"
+#include "fsim/support/trace.hpp"
 #include "fsim/support/path.hpp"
 #include "fsim/support/vhdl_identifier.hpp"
 
@@ -17,9 +18,11 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -1535,6 +1538,256 @@ std::optional<library::UnitIndexEntry> compiled_class_metadata_entry(
     };
 }
 
+namespace {
+
+std::string constraint_binding_text(
+    const semantic::sv::ConstraintBinding& binding)
+{
+    using Kind = semantic::sv::ConstraintReferenceKind;
+    std::ostringstream out;
+    switch (binding.kind) {
+    case Kind::property: out << "property"; break;
+    case Kind::parameter: out << "parameter"; break;
+    case Kind::local_variable: out << "iterator"; break;
+    case Kind::method: out << "method"; break;
+    case Kind::state: out << "state"; break;
+    }
+    out << ' ' << binding.specialization_identity << ' '
+        << binding.canonical_identity;
+    if (!binding.constant_value.empty()) {
+        out << " =" << binding.constant_value;
+    }
+    const auto& type = binding.type;
+    out << " form="
+        << (type.value_form ? static_cast<int>(*type.value_form) : -1)
+        << " container="
+        << (type.container_form ? static_cast<int>(*type.container_form) : -1)
+        << " builtin=" << support::systemverilog_builtin_type_name(type.builtin)
+        << " width="
+        << (type.executable_width ? std::to_string(*type.executable_width)
+                                  : std::string { "-" })
+        << (type.signed_value ? " signed" : "")
+        << (type.four_state ? " 4state" : "") << " nominal="
+        << type.target.spelling;
+    if (type.packed_range && type.packed_range->left
+        && type.packed_range->right) {
+        out << " [" << *type.packed_range->left << ':'
+            << *type.packed_range->right << ']';
+    }
+    if (binding.declaration) {
+        out << " declaration";
+    }
+    return out.str();
+}
+
+std::vector<std::string> constraint_binding_texts(
+    const semantic::sv::ConstraintExpression& expression)
+{
+    std::vector<std::string> texts;
+    texts.reserve(expression.bindings.size());
+    for (const auto& binding : expression.bindings) {
+        texts.push_back(constraint_binding_text(binding));
+    }
+    std::ranges::sort(texts);
+    return texts;
+}
+
+std::string joined_texts(const std::vector<std::string>& texts)
+{
+    std::string joined { "{" };
+    for (const auto& text : texts) {
+        if (joined.size() > 1U) {
+            joined += "; ";
+        }
+        joined += text;
+    }
+    return joined + "}";
+}
+
+// The sv-constraint-binding records of one constraint expression: each name
+// or call bound (or `unbound`), and each binding that differs from the one
+// the compiled HIR held.
+void trace_constraint_bindings(const std::string_view class_identity,
+    const semantic::sv::ConstraintExpression* held,
+    const semantic::sv::ConstraintExpression& bound)
+{
+    using Kind = semantic::sv::ConstraintExpressionKind;
+    if (held != nullptr
+        && (held->kind != bound.kind || held->text != bound.text
+            || held->operands.size() != bound.operands.size())) {
+        support::trace(support::TraceChannel::sv_constraint_binding,
+            "class " + std::string { class_identity } + " shape differs: held '"
+                + held->text + "' bound '" + bound.text + "'");
+        held = nullptr;
+    }
+    const auto texts = constraint_binding_texts(bound);
+    if (bound.kind == Kind::name || bound.kind == Kind::call) {
+        support::trace(support::TraceChannel::sv_constraint_binding,
+            "class " + std::string { class_identity } + " name '" + bound.text
+                + "': " + (texts.empty() ? std::string { "unbound" }
+                                         : joined_texts(texts)));
+    }
+    if (held != nullptr) {
+        const auto held_texts = constraint_binding_texts(*held);
+        if (held_texts != texts) {
+            support::trace(support::TraceChannel::sv_constraint_binding,
+                "class " + std::string { class_identity } + " differs '"
+                    + bound.text + "': held " + joined_texts(held_texts)
+                    + " bound " + joined_texts(texts));
+        }
+    }
+    for (std::size_t operand = 0; operand < bound.operands.size();
+        ++operand) {
+        trace_constraint_bindings(class_identity,
+            held == nullptr ? nullptr : &held->operands[operand],
+            bound.operands[operand]);
+    }
+}
+
+// The constraints the semantic class specializations bound (IEEE 1800-2023
+// 18.5) replace the compiled HIR's.
+void install_constraint_bindings(CheckedProject& checked,
+    std::vector<semantic::sv::ClassConstraintBindings>& bindings)
+{
+    auto& classes = checked.systemverilog_hir.mutable_classes();
+    const bool traced = support::trace_enabled(
+        support::TraceChannel::sv_constraint_binding);
+    for (auto& bound : bindings) {
+        if (bound.class_position >= classes.size()) {
+            continue;
+        }
+        auto& declaration = classes[bound.class_position];
+        if (traced) {
+            for (std::size_t constraint = 0;
+                constraint < bound.constraints.size(); ++constraint) {
+                const auto* held = constraint < declaration.constraints.size()
+                    ? &declaration.constraints[constraint]
+                    : nullptr;
+                const auto& expressions
+                    = bound.constraints[constraint].expressions;
+                for (std::size_t expression = 0;
+                    expression < expressions.size(); ++expression) {
+                    trace_constraint_bindings(declaration.canonical_identity,
+                        held != nullptr
+                                && expression < held->expressions.size()
+                            ? &held->expressions[expression]
+                            : nullptr,
+                        expressions[expression]);
+                }
+            }
+        }
+        declaration.constraints = std::move(bound.constraints);
+    }
+}
+
+// "Only random variables are allowed, i.e., they shall be rand. randc
+// variables are not allowed" in a solve-before ordering (IEEE 1800-2023
+// 18.5.10): FSIM-SV-SEM-484 at each operand of a class constraint's
+// ordering that binds no random property (a randc one is
+// FSIM-SV-CLASS-030's). An element or slice of an
+// array is the array; another operand form is not a variable named here.
+void check_solve_before_variables(
+    const CheckedProject& checked, diagnostic::Engine& diagnostics)
+{
+    using semantic::sv::ConstraintExpression;
+    using semantic::sv::ConstraintExpressionKind;
+    const auto& hir = checked.systemverilog_hir;
+    std::unordered_map<std::string_view, semantic::sv::ClassRandomKind> random;
+    for (const auto& declaration : hir.classes()) {
+        for (const auto& property : declaration.properties) {
+            random.emplace(property.canonical_identity, property.random_kind);
+        }
+    }
+    std::set<std::pair<std::uint32_t, std::string_view>> reported;
+    const auto check = [&](const ConstraintExpression& operand) {
+        const ConstraintExpression* variable = &operand;
+        while ((variable->kind == ConstraintExpressionKind::index
+                   || variable->kind == ConstraintExpressionKind::slice)
+            && !variable->operands.empty()) {
+            variable = &variable->operands.front();
+        }
+        if (variable->kind != ConstraintExpressionKind::name) {
+            return;
+        }
+        const auto* binding = variable->bindings.empty()
+            ? nullptr
+            : &variable->bindings.front();
+        const auto found = binding != nullptr
+                && binding->kind == semantic::sv::ConstraintReferenceKind::property
+            ? random.find(binding->canonical_identity)
+            : random.end();
+        if (found != random.end()
+            && found->second != semantic::sv::ClassRandomKind::none) {
+            return;
+        }
+        if (!reported.emplace(variable->source.value(), variable->text).second) {
+            return;
+        }
+        diagnostics.error("FSIM-SV-SEM-484",
+            "'" + variable->text + "' in a solve-before ordering is not a "
+                "random variable (IEEE 1800-2023 18.5.10)",
+            compiled_source_span(checked.semantics, variable->source));
+    };
+    const auto visit = [&](const auto& self,
+                           const ConstraintExpression& node) -> void {
+        if (node.kind == ConstraintExpressionKind::solve_before) {
+            for (const auto& side : node.operands) {
+                if (side.kind == ConstraintExpressionKind::solve_list) {
+                    for (const auto& operand : side.operands) {
+                        check(operand);
+                    }
+                } else {
+                    check(side);
+                }
+            }
+            return;
+        }
+        for (const auto& operand : node.operands) {
+            self(self, operand);
+        }
+    };
+    for (const auto& declaration : hir.classes()) {
+        for (const auto& constraint : declaration.constraints) {
+            for (const auto& expression : constraint.expressions) {
+                visit(visit, expression);
+            }
+        }
+    }
+}
+
+// The code of a class specialization error the source causes; empty for
+// an error of the compiled HIR itself (CLASS-033 names the class).
+std::string_view class_specialization_error_code(
+    const semantic::sv::ClassSpecializationErrorKind kind)
+{
+    using Kind = semantic::sv::ClassSpecializationErrorKind;
+    switch (kind) {
+    case Kind::unknown_parameter: return "FSIM-SV-CLASS-SPEC-001";
+    case Kind::duplicate_parameter: return "FSIM-SV-CLASS-SPEC-002";
+    case Kind::incompatible_actual: return "FSIM-SV-CLASS-SPEC-003";
+    case Kind::nonconstant_actual: return "FSIM-SV-CLASS-SPEC-004";
+    case Kind::mixed_parameter_style: return "FSIM-SV-CLASS-SPEC-005";
+    case Kind::missing_parameter: return "FSIM-SV-CLASS-SPEC-006";
+    case Kind::nonconstant_default: return "FSIM-SV-CLASS-SPEC-007";
+    case Kind::inheritance_cycle: return "FSIM-SV-CLASS-SPEC-008";
+    case Kind::infinite_layout: return "FSIM-SV-CLASS-SPEC-009";
+    case Kind::layout_overflow: return "FSIM-SV-CLASS-SPEC-010";
+    case Kind::slot_overflow: return "FSIM-SV-CLASS-SPEC-011";
+    case Kind::ambiguous_interface: return "FSIM-SV-CLASS-SPEC-012";
+    case Kind::duplicate_declaration:
+    case Kind::unknown_declaration:
+    case Kind::forward_declaration:
+    case Kind::unresolved_constant:
+    case Kind::unresolved_member:
+    case Kind::incompatible_relation:
+    case Kind::unsupported_parameterized_class_handle:
+        break;
+    }
+    return { };
+}
+
+} // namespace
+
 bool compiled_class_metadata_matches(
     const library::UnitIndexEntry& entry,
     const semantic::CompiledDesign& design,
@@ -1550,14 +1803,38 @@ void install_compiled_class_specializations(
     CheckedProject& checked, diagnostic::Engine& diagnostics,
     const bool report_dropped)
 {
-    auto specialized = semantic::sv::specialize_classes(checked);
+    auto specialized
+        = semantic::sv::specialize_classes_binding_constraints(checked);
     checked.compiled_systemverilog_class_specializations
         = std::move(specialized.specializations);
+    install_constraint_bindings(checked, specialized.constraint_bindings);
+    if (report_dropped) {
+        check_solve_before_variables(checked, diagnostics);
+    }
     // A class of the design (not of the UVM library) whose specialization the
     // specializer dropped cannot be allocated or extended by the runtime
     // adapter's rules; saying so beats a later "missing class" failure.
     // Always on for a complete design (task #188, owner Q17); the specializer
     // stays strict.
+    // Each specialization error the source causes, with its code (IEEE
+    // 1800-2023 8.25, 8.26.5, 6.20.2): the semantic specializer is the one
+    // that checks class parameter actuals and layouts (owner Q-m45-25).
+    std::unordered_set<std::string_view> reported_classes;
+    if (report_dropped) {
+        std::set<std::tuple<std::string_view, std::uint32_t, std::string_view>>
+            reported;
+        for (const auto& error : specialized.errors) {
+            const auto code = class_specialization_error_code(error.kind);
+            if (code.empty()
+                || !reported.emplace(code, error.source.value(), error.message)
+                        .second) {
+                continue;
+            }
+            diagnostics.error(std::string { code }, error.message,
+                compiled_source_span(checked.semantics, error.source));
+            reported_classes.insert(error.declaration_identity);
+        }
+    }
     if (report_dropped) {
         // BD2 E1 R2: the specialized declaration identities, built once
         // (the specialization table is not written below).
@@ -1579,7 +1856,8 @@ void install_compiled_class_specializations(
                 || !declaration.alternative_discriminator.empty()) {
                 continue;
             }
-            if (specialized_identities.contains(identity)) {
+            if (specialized_identities.contains(identity)
+                || reported_classes.contains(identity)) {
                 continue;
             }
             std::string reason = "the class or one of its bases has a member "

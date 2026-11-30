@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "class_expression_resolution_internal.hpp"
+#include "fsim/frontend/class_resolution.hpp"
 #include "fsim/support/process_method.hpp"
 #include "fsim/support/stack_growth.hpp"
 #include <array>
@@ -55,7 +56,8 @@ void mark_task(Statement& statement, const support::ExpressionMarker marker,
   return (marker >= support::ExpressionMarker::sv_select
           && marker <= support::ExpressionMarker::sv_coverage_option)
       || (marker >= support::ExpressionMarker::builtin_randomize
-          && marker <= support::ExpressionMarker::builtin_get_randstate);
+          && marker <= support::ExpressionMarker::builtin_get_randstate)
+      || support::sv_dependent_member(marker);
 }
 
 // Array methods whose call takes an iterator with-clause (IEEE 1800-2023
@@ -144,9 +146,8 @@ void mark_task(Statement& statement, const support::ExpressionMarker marker,
     const std::string_view name,
     const SystemVerilogClassMethodKind kind,
     const std::size_t actual_count,
-    const SourceSpan& span,
-    const Type* receiver) {
-  auto matches = find_methods(identity, name, kind, receiver);
+    const SourceSpan& span) {
+  auto matches = find_methods(identity, name, kind);
   std::erase_if(matches, [&](const MethodMatch& match) {
     const auto required = static_cast<std::size_t>(std::ranges::count_if(
         match.method->arguments,
@@ -429,7 +430,7 @@ void Resolver::retain_task_profile(
             expression.systemverilog_class_selection.get());
         selection && selects_specialization(name, *selection)) {
       expression.systemverilog_class_owner =
-          std::make_shared<const Type>(selection->type);
+          std::make_shared<const Type>(selection_owner_type(*selection));
     }
     mark_expression(expression, support::ExpressionMarker::sv_new);
     return resolve_expression(
@@ -447,10 +448,13 @@ void Resolver::retain_task_profile(
     }
     const auto expected_declaration = find_class(*expected_class);
     if (expected_declaration == nullptr) {
+      // A class this unit does not see (a class type parameter's actual,
+      // IEEE 1800-2023 8.25; a class of another library): the object is
+      // of its target's type (8.7), which elaboration types in each
+      // specialization; the spelling the target's type is written with
+      // names no class here.
       mark_expression(expression,
-          support::ExpressionMarker::sv_new_constructor, *expected_class,
-          *expected_class);
-      expression.nominal_type = *expected_class;
+          support::ExpressionMarker::sv_new_constructor);
       for (auto& operand : expression.operands) {
         resolve_expression(operand, scope);
       }
@@ -517,10 +521,21 @@ void Resolver::retain_task_profile(
     const auto identity = receiver_type
         ? class_identity(*receiver_type) : std::nullopt;
     const auto member = expression.marker_argument;
-    // A member of a packed structure class property stays a selection.
+    // A member of a structure class property stays a selection; one of a
+    // property whose type only a specialization decides (a class type
+    // parameter's actual, IEEE 1800-2023 8.25) is a dependent selection,
+    // which each specialized unit binds.
     if (!identity && receiver_type
         && is_class_property_access(expression.operands.front())) {
-      return packed_member_type(*receiver_type, member);
+      if (auto type = structure_value_member_type(
+              *receiver_type, member, scope)) {
+        return type;
+      }
+      if (!receiver_type->systemverilog_virtual_interface) {
+        mark_expression(expression,
+            support::ExpressionMarker::sv_dependent_select, member);
+      }
+      return std::nullopt;
     }
     // A class handle member of an unpacked structure element (7.2).
     if (!identity && receiver_type) {
@@ -581,6 +596,45 @@ void Resolver::retain_task_profile(
         return type;
       }
     }
+    // A member of a function or method result (IEEE 1800-2023 7.2,
+    // 13.4): a structure's member stays a selection of the result, and a
+    // member of a result whose type only a specialization decides (a
+    // method returning a class type parameter, 8.25) a dependent one.
+    if (!identity
+        && expression.operands.front().kind == ExpressionKind::Call) {
+      // A plain call of a function the caller names lexically has its
+      // declared result type, resolved where the function is declared
+      // (13.4.1, 23.9): one found only by the upward hierarchical search
+      // (23.8) is elaboration's.
+      const auto plain = receiver_type
+          ? std::nullopt
+          : plain_call_result(expression.operands.front(), scope);
+      const auto* result_type = receiver_type ? &*receiver_type
+          : plain ? &plain->type : nullptr;
+      const auto& member_scope = plain ? plain->scope : scope;
+      if (result_type != nullptr) {
+        if (auto type = structure_value_member_type(
+                *result_type, member, member_scope)) {
+          return type;
+        }
+        // A structure or union result has no member of that name (7.2):
+        // the result type is known here, so no specialization binds it.
+        const bool known_structure = !result_type->packed_members.empty()
+            || (plain && structure_type(*result_type, member_scope) != nullptr);
+        if (known_structure) {
+          diagnose(diagnostics_, "FSIM-SV-SEM-485",
+              "the result of '" + expression.operands.front().text
+                  + "' has no member '" + std::string{member} + "'",
+              expression.span);
+          return std::nullopt;
+        }
+      }
+      if (!receiver_type || !receiver_type->systemverilog_virtual_interface) {
+        mark_expression(expression,
+            support::ExpressionMarker::sv_dependent_select, member);
+        return std::nullopt;
+      }
+    }
     if (!identity) {
       auto receiver = std::move(expression.operands.front());
       receiver.text += "." + std::string{member};
@@ -592,9 +646,17 @@ void Resolver::retain_task_profile(
       expression = std::move(receiver);
       return receiver_type;
     }
-    const auto match = find_property(*identity, member);
+    const auto match = find_property(*identity, member,
+        receiver_type ? &*receiver_type : nullptr);
     if (match.property
         && !check_member_visibility(match, scope, member, expression.span)) {
+      return std::nullopt;
+    }
+    // A member the class inherits through a base named by a type
+    // parameter: the one each specialization binds (8.25).
+    if (!match.property && match.dependent) {
+      mark_expression(expression,
+          support::ExpressionMarker::sv_dependent_select, std::string{member});
       return std::nullopt;
     }
     if (!match.property) {
@@ -624,11 +686,14 @@ void Resolver::retain_task_profile(
               method->owner->canonical_identity);
           retain_call_profile(expression, *method->method, true);
         }
-        if (const auto result_identity = class_identity(
-                method->method->return_type)) {
+        auto result = class_member_result_type(
+            resolve_alias_type(method->method->return_type,
+                method->owner->canonical_identity),
+            *method->owner);
+        if (const auto result_identity = class_identity(result)) {
           expression.nominal_type = *result_identity;
         }
-        return method->method->return_type;
+        return result;
       }
       // `p.randomize` without parentheses calls the built-in method
       // (IEEE 1800-2017 13.5.5, 18.6.1).
@@ -973,41 +1038,15 @@ void Resolver::retain_task_profile(
         // The marked methods are the ones the container method lowering
         // reads (IEEE 1800-2017 7.5.1, 7.10.2, 7.12.3).
         using Marker = support::ExpressionMarker;
-        using Method = support::BuiltinMethod;
         const auto builtin = support::builtin_method_named(method);
-        const auto container_marker = [&] {
-          switch (builtin) {
-          case Method::pop_front:
-            return Marker::sv_container_pop_front;
-          case Method::pop_back:
-            return Marker::sv_container_pop_back;
-          case Method::size:
-            return Marker::sv_container_size;
-          case Method::sum:
-            return Marker::sv_container_sum;
-          case Method::product:
-            return Marker::sv_container_product;
-          case Method::reduce_and:
-            return Marker::sv_container_and;
-          case Method::reduce_or:
-            return Marker::sv_container_or;
-          case Method::reduce_xor:
-            return Marker::sv_container_xor;
-          default:
-            return Marker::none;
-          }
-        }();
-        if (container_marker != Marker::none) {
-          mark_expression(expression, container_marker, property);
-        } else {
-          // Any other built-in array method keeps its name as the text
-          // for display; push_back has its own marker, as in a task call
-          // statement.
-          const std::string method_name { method };
-          mark_expression(expression,
-              builtin == Method::push_back ? Marker::sv_container_push_back
-                                           : Marker::sv_container_method,
-              property);
+        const auto container_marker
+            = systemverilog_container_method_marker(builtin);
+        const std::string method_name { method };
+        mark_expression(expression, container_marker, property);
+        // Any other built-in array method keeps its name as the text for
+        // display.
+        if (container_marker == Marker::sv_container_push_back
+            || container_marker == Marker::sv_container_method) {
           expression.text = method_name;
         }
         expression.builtin_method = builtin;
@@ -1182,8 +1221,7 @@ void Resolver::retain_task_profile(
           }
           if (!local && unresolved_receiver
               && !find_methods(receiver_identity, std::string{callee},
-                      SystemVerilogClassMethodKind::Function,
-                      &*receiver_type).empty()) {
+                      SystemVerilogClassMethodKind::Function).empty()) {
             return Callee::object;
           }
           if (scope.class_owner != nullptr
@@ -1370,12 +1408,19 @@ void Resolver::retain_task_profile(
       retain_result_type(expression, result);
       return result;
     }
+    // A method the class inherits through a base named by a type
+    // parameter: the one each specialization binds (8.25).
+    if (expression.operands.front().text != "super"
+        && dependent_member(*class_identity(*receiver_type), name)) {
+      mark_dependent_method(expression, name, scope);
+      return std::nullopt;
+    }
     const auto match = select_method(
         *class_identity(*receiver_type),
         name,
         SystemVerilogClassMethodKind::Function,
         expression.operands.size() - 1U,
-        expression.span, &*receiver_type);
+        expression.span);
     if (!match || !match->method) return std::nullopt;
     mark_expression(expression,
         expression.operands.front().text == "super"
@@ -1412,18 +1457,15 @@ void Resolver::retain_task_profile(
       }
       retain_call_profile(expression, *match->method, false);
     }
-    // The result type as the receiver's specialization sees it
-    // (`T get()` of `C#(D)` returns a D, IEEE 1800-2017 8.25).
-    auto return_type = match->method->return_type;
-    if (const auto* receiver_class = find_class(*class_identity(*receiver_type));
-        receiver_class != nullptr && !receiver_class->parameters.empty()
-        && match->method->canonical_identity.starts_with(
-            receiver_class->canonical_identity + "::")) {
-      ClassSelection selection{receiver_class, *receiver_type};
-      normalize_selection_actuals(selection, scope);
-      return_type = specialize_selected_method(
-          *match->method, selection, scope).return_type;
-    }
+    // The result type as declared, its names resolved in the class that
+    // declares the method (never in the caller's scope, where a same-named
+    // type may be visible): one named by the class's type parameter is the
+    // specialization's, which the semantic specializer types (`T get()` of
+    // `C#(D)` returns a D, IEEE 1800-2023 8.25; owner Q-m45-25).
+    auto return_type = class_member_result_type(
+        resolve_alias_type(match->method->return_type,
+            match->owner->canonical_identity),
+        *match->owner);
     if (const auto identity = class_identity(return_type)) {
       expression.nominal_type = *identity;
     }
@@ -1444,8 +1486,8 @@ void Resolver::retain_task_profile(
           expression.operands.size(),
           expression.span);
       if (match && match->method && match->method->is_static) {
-        const auto method = specialize_selected_method(
-            *match->method, *owner, scope);
+        const auto method = canonical_selected_method(
+            *match->method, *match->owner, scope);
         // A typedef's actuals (`uvm_config_int` names
         // `uvm_config_db#(uvm_bitstream_t)`) select the type they denote.
         auto normalized_owner = *owner;
@@ -1470,7 +1512,7 @@ void Resolver::retain_task_profile(
                               : std::string { });
         if (specialized) {
           expression.systemverilog_class_owner =
-              std::make_shared<const Type>(owner->type);
+              std::make_shared<const Type>(selection_owner_type(*owner));
         }
         // A registry's create makes an object of the class its type
         // expression denotes (`C#(3)::type_id::create`, IEEE 1800-2023
@@ -1482,6 +1524,14 @@ void Resolver::retain_task_profile(
           resolve_class_owner_constants(expression, scope, 0U);
         }
         retain_call_profile(expression, method, false);
+        // Its result is a handle of that class (8.2.4 of IEEE 1800.2-2020),
+        // whatever specialization the registry's type parameter names.
+        if (intrinsic.starts_with("@uvm-registry-create:")
+            || intrinsic.starts_with("@uvm-registry-get:")) {
+          expression.call_result_width = 64U;
+          expression.call_result_signed = false;
+          expression.call_result_domain = ValueDomain::Bit2;
+        }
         for (std::size_t index = 0;
              index < expression.operands.size(); ++index) {
           const auto formal = index < method.arguments.size()
@@ -1539,6 +1589,23 @@ void Resolver::retain_task_profile(
         scope.class_owner->canonical_identity,
         expression.text,
         SystemVerilogClassMethodKind::Function);
+    // A method of the class's own body it inherits through a base named
+    // by a type parameter: called on `this`, the one each specialization
+    // binds (8.25, 8.13).
+    if (visible.empty()
+        && dependent_member(
+            scope.class_owner->canonical_identity, expression.text)) {
+      const auto name = expression.text;
+      Expression receiver{
+          ExpressionKind::Identifier, "this", {}, expression.span};
+      receiver.nominal_type = scope.class_owner->canonical_identity;
+      expression.operands.insert(
+          expression.operands.begin(), std::move(receiver));
+      expression.call_argument_names.insert(
+          expression.call_argument_names.begin(), std::string{});
+      mark_dependent_method(expression, name, scope);
+      return std::nullopt;
+    }
     if (visible.empty()) {
       for (auto& operand : expression.operands) {
         resolve_expression(operand, scope);
@@ -1663,6 +1730,92 @@ Type Resolver::release_hidden_standard_class(
   released.systemverilog_source_order = type.systemverilog_source_order;
   released.systemverilog_container = std::move(type.systemverilog_container);
   return released;
+}
+std::optional<Resolver::VisibleFunction> Resolver::visible_function(
+    const std::string_view name, const Scope& scope) const {
+  // The region's definition of `name`: none when it declares none, null
+  // when it declares two.
+  const auto in_region = [&](const std::vector<FunctionDeclaration>& functions)
+      -> std::optional<const FunctionDeclaration*> {
+    auto [index, fresh] = function_region_index_.try_emplace(&functions);
+    if (fresh) {
+      for (const auto& function : functions) {
+        const auto [entry, added]
+            = index->second.try_emplace(function.name, &function);
+        if (added || entry->second == nullptr) continue;
+        // A prototype and its definition declare one function (13.4).
+        if (entry->second->defined && function.defined) {
+          entry->second = nullptr;
+        } else if (function.defined) {
+          entry->second = &function;
+        }
+      }
+    }
+    const auto found = index->second.find(name);
+    if (found == index->second.end()) return std::nullopt;
+    return found->second;
+  };
+  for (auto region = scope.function_regions.rbegin();
+       region != scope.function_regions.rend(); ++region) {
+    if (const auto found = in_region(*region->functions)) {
+      if (*found == nullptr) return std::nullopt;
+      return VisibleFunction{*found, *region};
+    }
+  }
+  const auto package_region = [&](const SystemVerilogImport& import)
+      -> std::optional<FunctionRegion> {
+    const auto found = packages_.find(std::pair{scope.library, import.package});
+    if (found == packages_.end() || found->second == nullptr) {
+      return std::nullopt;
+    }
+    return FunctionRegion{&found->second->functions,
+        scope.library + "::" + found->second->name, found->second};
+  };
+  // An explicit import of the name (26.3).
+  for (const auto* import : scope.imports) {
+    if (import->name != name) continue;
+    const auto region = package_region(*import);
+    if (!region) return std::nullopt;
+    const auto found = in_region(*region->functions);
+    if (!found || *found == nullptr) return std::nullopt;
+    return VisibleFunction{*found, *region};
+  }
+  // A wildcard import makes it visible when exactly one such package
+  // declares it (26.3).
+  std::optional<VisibleFunction> selected;
+  for (const auto* import : scope.imports) {
+    if (!import->name.empty()) continue;
+    const auto region = package_region(*import);
+    if (!region) continue;
+    const auto found = in_region(*region->functions);
+    if (!found) continue;
+    if (*found == nullptr
+        || (selected && selected->function != *found)) {
+      return std::nullopt;
+    }
+    selected = VisibleFunction{*found, *region};
+  }
+  return selected;
+}
+std::optional<Resolver::PlainCallResult> Resolver::plain_call_result(
+    const Expression& call, const Scope& scope) const {
+  if (call.kind != ExpressionKind::Call
+      || call.marker != support::ExpressionMarker::none
+      || call.text.empty() || call.text.front() == '$'
+      || call.text.find_first_of(".:") != std::string::npos) {
+    return std::nullopt;
+  }
+  const auto visible = visible_function(call.text, scope);
+  if (!visible) return std::nullopt;
+  const auto* package = visible->region.package;
+  Scope declaring{
+      package != nullptr ? effective_library(package->library) : scope.library,
+      package != nullptr ? package->compilation_unit_identity
+                         : scope.compilation_unit_identity,
+      visible->region.lexical_identity, nullptr, {}};
+  auto type = resolve_alias_type(
+      visible->function->return_type, visible->region.lexical_identity);
+  return PlainCallResult{std::move(type), std::move(declaring)};
 }
 // A subroutine the unit declares, or a package it imports declares, under a
 // std package subroutine's name hides that subroutine (IEEE 1800-2023 26.7).
@@ -2342,15 +2495,24 @@ void Resolver::resolve_task_call(Statement& statement, const Scope& scope) {
         resolve_expression(statement.task_arguments.back(), scope);
         return;
       }
+      // A task or function the class inherits through a base named by a
+      // type parameter: the one each specialization binds (8.25).
+      if (name != "new"
+          && !(receiver.kind == ExpressionKind::Identifier
+              && receiver.text == "super")
+          && dependent_member(*class_identity(*receiver_type), name)) {
+        mark_dependent_task(statement, name, std::move(receiver), scope);
+        return;
+      }
       // The built-in pre_randomize and post_randomize do nothing unless a
       // class overrides them (IEEE 1800-2017 18.6.2).
       if ((name == "pre_randomize" || name == "post_randomize")
           && statement.task_arguments.empty()
           && find_methods(*class_identity(*receiver_type), name,
-                 SystemVerilogClassMethodKind::Function, &*receiver_type)
+                 SystemVerilogClassMethodKind::Function)
                  .empty()
           && find_methods(*class_identity(*receiver_type), name,
-                 SystemVerilogClassMethodKind::Task, &*receiver_type)
+                 SystemVerilogClassMethodKind::Task)
                  .empty()) {
         statement.kind = StatementKind::Null;
         statement.task_name.clear();
@@ -2363,7 +2525,7 @@ void Resolver::resolve_task_call(Statement& statement, const Scope& scope) {
         kind = find_methods(
                    *class_identity(*receiver_type),
                    name,
-                   SystemVerilogClassMethodKind::Task, &*receiver_type)
+                   SystemVerilogClassMethodKind::Task)
                        .empty()
             ? SystemVerilogClassMethodKind::Function
             : SystemVerilogClassMethodKind::Task;
@@ -2377,7 +2539,7 @@ void Resolver::resolve_task_call(Statement& statement, const Scope& scope) {
           && (builtin_function
               || (scope.class_owner == nullptr
                   && !find_methods(*class_identity(*receiver_type), name,
-                      SystemVerilogClassMethodKind::Function, &*receiver_type)
+                      SystemVerilogClassMethodKind::Function)
                       .empty()))) {
         // A function method called as a statement discards its result
         // (IEEE 1800-2017 13.4.1); outside class methods it lowers as an
@@ -2414,7 +2576,7 @@ void Resolver::resolve_task_call(Statement& statement, const Scope& scope) {
           name,
           kind,
           statement.task_arguments.size(),
-          statement.span, &*receiver_type);
+          statement.span);
       // A static task called through a handle runs without an object
       // (IEEE 1800-2017 8.10); the handle only names the class.
       if (match && match->method && match->method->is_static
@@ -2573,8 +2735,8 @@ void Resolver::resolve_task_call(Statement& statement, const Scope& scope) {
           mark_task(statement, support::ExpressionMarker::sv_static_task,
               intrinsic.empty() ? match->method->canonical_identity
                                 : intrinsic);
-          const auto method = specialize_selected_method(
-              *match->method, *owner, scope);
+          const auto method = canonical_selected_method(
+              *match->method, *match->owner, scope);
           retain_task_profile(
               statement,
               method,
@@ -2591,7 +2753,7 @@ void Resolver::resolve_task_call(Statement& statement, const Scope& scope) {
             selection.systemverilog_source_order
                 = statement.systemverilog_source_order;
             selection.systemverilog_class_owner =
-                std::make_shared<const Type>(owner->type);
+                std::make_shared<const Type>(selection_owner_type(*owner));
             resolve_class_owner_constants(selection, scope, 0U);
             statement.value = std::move(selection);
           }
@@ -2623,6 +2785,20 @@ void Resolver::resolve_task_call(Statement& statement, const Scope& scope) {
           scope.class_owner->canonical_identity,
           statement.task_name,
           kind);
+    }
+    // A task or function of the class's own body it inherits through a
+    // base named by a type parameter: called on `this`, the one each
+    // specialization binds (8.25, 8.13).
+    if (matches.empty()
+        && dependent_member(
+            scope.class_owner->canonical_identity, statement.task_name)) {
+      Expression receiver{
+          ExpressionKind::Identifier, "this", {}, statement.span};
+      receiver.nominal_type = scope.class_owner->canonical_identity;
+      auto name = statement.task_name;
+      mark_dependent_task(statement, std::move(name), std::move(receiver),
+          scope);
+      return;
     }
     if (!matches.empty()) {
       const auto match = select_method(
@@ -2822,6 +2998,25 @@ void Resolver::resolve_task_call(Statement& statement, const Scope& scope) {
       statement.task_argument_names.assign(2U, std::string{});
       resolve_expression(statement.task_arguments.back(), scope);
       statement.value = Expression{};
+      return false;
+    }
+    // A task or function the class inherits through a base named by a
+    // type parameter: the one each specialization binds (8.25).
+    if (identity && dependent_member(*identity, name)) {
+      statement.task_arguments.clear();
+      statement.task_argument_names.clear();
+      for (std::size_t index = 1U; index < statement.value.operands.size();
+           ++index) {
+        statement.task_arguments.push_back(
+            std::move(statement.value.operands[index]));
+        statement.task_argument_names.push_back(
+            index < statement.value.call_argument_names.size()
+                ? statement.value.call_argument_names[index]
+                : std::string{});
+      }
+      statement.value = Expression{};
+      mark_dependent_task(statement, std::string{name}, std::move(receiver),
+          scope);
       return false;
     }
     if (identity
@@ -3229,3 +3424,35 @@ void Resolver::resolve_class(SystemVerilogClassDeclaration& declaration, Scope s
   }
 }
 } // namespace fsim::frontend::class_resolution_detail
+
+namespace fsim::frontend {
+
+support::ExpressionMarker systemverilog_container_method_marker(
+    const support::BuiltinMethod method) {
+  using Marker = support::ExpressionMarker;
+  using Method = support::BuiltinMethod;
+  switch (method) {
+  case Method::pop_front:
+    return Marker::sv_container_pop_front;
+  case Method::pop_back:
+    return Marker::sv_container_pop_back;
+  case Method::size:
+    return Marker::sv_container_size;
+  case Method::sum:
+    return Marker::sv_container_sum;
+  case Method::product:
+    return Marker::sv_container_product;
+  case Method::reduce_and:
+    return Marker::sv_container_and;
+  case Method::reduce_or:
+    return Marker::sv_container_or;
+  case Method::reduce_xor:
+    return Marker::sv_container_xor;
+  case Method::push_back:
+    return Marker::sv_container_push_back;
+  default:
+    return Marker::sv_container_method;
+  }
+}
+
+} // namespace fsim::frontend

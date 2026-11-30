@@ -1569,16 +1569,24 @@ provided_type_of_stored_identity(
             }
             auto next = candidate.element_constraints;
             bool changed { };
+            // One index per specialization: TypeDefinition::id keys a table
+            // within one design only.
+            semantic::vhdl::RecordElementIndex formal_elements;
+            semantic::vhdl::RecordElementIndex actual_elements;
             for (const auto& association : aggregate->vhdl->associations) {
-                if ((association.choice_spelling.empty()
-                    && association.choice_marker == support::ExpressionMarker::none)
+                // A part `f.e` selects the element at the position analysis
+                // stored for its choice by the formal's record type
+                // (6.5.7.1, 15.4); an index part or a choice that selects
+                // no element constrains nothing here.
+                if (!association.record_element
                     || association.choice_marker
                         == support::ExpressionMarker::vhdl_array_choice) {
                     continue;
                 }
-                const auto formal_element = record_element_subtype(
+                std::string choice_step;
+                const auto formal_element = record_element_subtype_at(
                     formal_specialization, candidate, formal_scope,
-                    association.choice_spelling);
+                    *association.record_element, choice_step);
                 const auto actual_element = actual_subtype(
                     actual_specialization, association.value);
                 if (!formal_element || !actual_element) {
@@ -1650,16 +1658,8 @@ provided_type_of_stored_identity(
                     const auto existing = std::ranges::find_if(
                         next,
                         [&](const semantic::vhdl::ElementConstraint& item) {
-                            if (item.path.size() != path.size()) {
-                                return false;
-                            }
-                            return std::ranges::equal(
-                                item.path, path,
-                                [](const std::string& left,
-                                    const std::string& right) {
-                                    return compiled_vhdl_name_equal(
-                                        left, right);
-                                });
+                            // Path steps are lexical forms (15.4).
+                            return item.path == path;
                         });
                     if (existing != next.end()) {
                         const auto existing_ranges
@@ -1678,7 +1678,7 @@ provided_type_of_stored_identity(
                     return true;
                 };
                 if (!append_static_array_constraint(
-                        { association.choice_spelling },
+                        { choice_step },
                         formal_element->first, formal_element->second,
                         actual_element->first, actual_element->second)) {
                     return { Result::Status::incompatible, { },
@@ -1691,17 +1691,24 @@ provided_type_of_stored_identity(
                     auto formal_nested = *formal_element;
                     auto actual_nested = *actual_element;
                     bool resolved_nested_path = true;
+                    // The formal's path to the element, by the lexical form
+                    // of each element it names (ElementConstraint::path).
+                    auto path = std::vector<std::string> { choice_step };
                     for (const auto& member : nested.path) {
                         if (member.empty()) {
                             resolved_nested_path = false;
                             break;
                         }
+                        std::string formal_step;
+                        std::string actual_step;
                         const auto formal_member = record_element_subtype(
                             formal_specialization, formal_nested.first,
-                            formal_nested.second, member);
+                            formal_nested.second, member, formal_elements,
+                            formal_step);
                         const auto actual_member = record_element_subtype(
                             actual_specialization, actual_nested.first,
-                            actual_nested.second, member);
+                            actual_nested.second, member, actual_elements,
+                            actual_step);
                         if (!formal_member || !actual_member) {
                             resolved_nested_path = false;
                             break;
@@ -1737,15 +1744,11 @@ provided_type_of_stored_identity(
                         }
                         formal_nested = *formal_member;
                         actual_nested = *actual_member;
+                        path.push_back(std::move(formal_step));
                     }
                     if (!resolved_nested_path) {
                         continue;
                     }
-                    auto path = std::vector<std::string> {
-                        association.choice_spelling
-                    };
-                    path.insert(
-                        path.end(), nested.path.begin(), nested.path.end());
                     if (!append_static_array_constraint(
                             std::move(path), formal_nested.first,
                             formal_nested.second, actual_nested.first,
@@ -1937,14 +1940,8 @@ provided_type_of_stored_identity(
                     const auto duplicate = std::ranges::any_of(
                         base.element_constraints,
                         [&](const semantic::vhdl::ElementConstraint& item) {
-                            return item.path.size() == inherited.path.size()
-                                && std::ranges::equal(
-                                    item.path, inherited.path,
-                                    [](const std::string& left,
-                                        const std::string& right) {
-                                        return compiled_vhdl_name_equal(
-                                            left, right);
-                                    })
+                            // Path steps are lexical forms (15.4).
+                            return item.path == inherited.path
                                 && item.constraints == inherited.constraints;
                         });
                     if (!duplicate) {
@@ -1956,32 +1953,61 @@ provided_type_of_stored_identity(
             }
         }
 
+        // The subtype of the element at `position` of a record subtype
+        // (the position analysis or typing stored for a selection by the
+        // element's lexical identity, 15.4), with the owner's element
+        // constraints applied; `step` receives the element's path step
+        // (its lexical form, ElementConstraint::path).
+        [[nodiscard]] static std::optional<std::pair<Subtype, Scope>>
+        record_element_subtype_at(
+            const SpecializedUnit& specialization,
+            const Subtype& owner,
+            const Scope owner_scope,
+            const std::uint32_t position,
+            std::string& step)
+        {
+            const auto record = record_subtype(
+                specialization, owner, owner_scope);
+            if (!record
+                || position >= record->definition->record_elements.size()) {
+                return std::nullopt;
+            }
+            const auto& element = record->definition->record_elements[position];
+            step = std::string {
+                semantic::vhdl::record_element_identifier(element)
+            };
+            auto subtype = semantic::vhdl::constrained_element_subtype(
+                record->subtype, element);
+            subtype = link_subtype(
+                specialization, std::move(subtype), record->scope);
+            return std::pair { std::move(subtype), record->scope };
+        }
+
+        // The subtype of the element of a record subtype that a stored path
+        // step `step` (ElementConstraint::path, lexical form, 5.3.3.1)
+        // names: the element of the same lexical identity (15.4.3), found
+        // in `elements` by its stored symbol.
         [[nodiscard]] static std::optional<std::pair<Subtype, Scope>>
         record_element_subtype(
             const SpecializedUnit& specialization,
             const Subtype& owner,
             const Scope owner_scope,
-            const std::string_view element_name)
+            const std::string_view step,
+            const semantic::vhdl::RecordElementIndex& elements,
+            std::string& element_step)
         {
             const auto record = record_subtype(
                 specialization, owner, owner_scope);
             if (!record) {
                 return std::nullopt;
             }
-            const auto element = std::ranges::find_if(
-                record->definition->record_elements,
-                [&](const semantic::vhdl::RecordElement& candidate) {
-                    return compiled_vhdl_name_equal(
-                        candidate.name, element_name);
-                });
-            if (element == record->definition->record_elements.end()) {
+            const auto position = elements.position(*record->definition,
+                support::vhdl_symbol(step));
+            if (!position) {
                 return std::nullopt;
             }
-            auto subtype = semantic::vhdl::constrained_element_subtype(
-                record->subtype, element->name, element->subtype);
-            subtype = link_subtype(
-                specialization, std::move(subtype), record->scope);
-            return std::pair { std::move(subtype), record->scope };
+            return record_element_subtype_at(specialization, owner,
+                owner_scope, *position, element_step);
         }
 
         [[nodiscard]] static std::optional<semantic::TypeId> type_identity(
@@ -2132,29 +2158,24 @@ provided_type_of_stored_identity(
                     std::move(current), declaration->vhdl->scope
                 };
             }
+            // Each suffix selects the element at the position typing
+            // stored for it by the element's lexical identity (8.3, 15.4;
+            // Name::element_positions).
             auto current_scope = declaration->vhdl->scope;
-            auto remaining = std::string_view { source.text }
-                                 .substr(separator + 1U);
-            if (remaining.empty()) {
+            if (!source.referenced_name
+                || source.referenced_name->element_positions.empty()) {
                 return std::nullopt;
             }
-            while (!remaining.empty()) {
-                const auto member_separator = remaining.find('.');
-                const auto member = remaining.substr(0U, member_separator);
-                if (member.empty()) {
-                    return std::nullopt;
-                }
-                const auto selected_element = record_element_subtype(
-                    specialization, current, current_scope, member);
+            for (const auto position :
+                source.referenced_name->element_positions) {
+                std::string step;
+                const auto selected_element = record_element_subtype_at(
+                    specialization, current, current_scope, position, step);
                 if (!selected_element) {
                     return std::nullopt;
                 }
                 current = selected_element->first;
                 current_scope = selected_element->second;
-                if (member_separator == std::string_view::npos) {
-                    break;
-                }
-                remaining.remove_prefix(member_separator + 1U);
             }
             return std::pair { std::move(current), current_scope };
         }
@@ -3372,7 +3393,7 @@ provided_type_of_stored_identity(
                     // element subtype (IEEE 1076-2008 5.3.3, 6.4.2.3).
                     const auto layout = resolve_subtype(
                         semantic::vhdl::constrained_element_subtype(
-                            subtype, element.name, element.subtype));
+                            subtype, element));
                     const auto merged = layout
                         ? merge_domain(record_domain, layout->domain)
                         : std::nullopt;
@@ -5018,6 +5039,25 @@ provided_type_of_stored_identity(
                     result.named_type = spelling;
                     result.vhdl_type_declaration = declaration;
                     result.builtin_declaration = false;
+                    // A floating type declaration is kept as a subtype of
+                    // REAL with its range (5.2.5.1), which replaces REAL's
+                    // 64-bit layout constraint above: the scalar keeps the
+                    // width of the object's layout (an element of a record
+                    // reads its width from this metadata).
+                    if (definition.floating_type && !result.packed_range
+                        && !result.vhdl_array
+                        && result.packed_members.empty()) {
+                        if (const auto layout = compiled_vhdl_named_signal_layout(
+                                specialization, subtype, owner_scope);
+                            layout && layout->width != 0U
+                            && result.width() != layout->width) {
+                            result.packed_range = frontend::PackedRange {
+                                static_cast<std::int64_t>(layout->width - 1U),
+                                0,
+                                true
+                            };
+                        }
+                    }
                 }
             } else if (definition.form == TypeForm::enumeration) {
                 result.domain = frontend::ValueDomain::Bit2;
@@ -5117,7 +5157,7 @@ provided_type_of_stored_identity(
                 for (const auto& element : definition.record_elements) {
                     const auto element_subtype = declared_element(
                         semantic::vhdl::constrained_element_subtype(
-                            subtype, element.name, element.subtype));
+                            subtype, element));
                     auto nested = self(self, element_subtype);
                     const auto nested_layout
                         = compiled_vhdl_named_signal_layout(
@@ -5128,7 +5168,17 @@ provided_type_of_stored_identity(
                     }
                     remaining -= nested_layout->width;
                     PackedMemberMetadata member;
-                    member.name = canonical_name(element.name);
+                    // The member's name is the element identifier's
+                    // lexical form (IEEE 1076-2019 15.4.3: a basic
+                    // identifier folded, an extended one as written), so
+                    // the members of the elements f and \F\ are named
+                    // apart; never the decoded RecordElement::name, under
+                    // which both are `f`. Readers that address a member
+                    // by its element take its position (the members are
+                    // in the order of record_elements).
+                    member.name = std::string {
+                        semantic::vhdl::record_element_identifier(element)
+                    };
                     member.domain = nested->domain;
                     member.spelling = nested->spelling;
                     member.vhdl_std_logic_resolved
@@ -6339,6 +6389,72 @@ provided_type_of_stored_identity(
                   constraint->left_expression, width);
     }
 
+    // The leftmost value of a range-constrained subtype of BIT or BOOLEAN
+    // (`subtype one is bit range '1' to '1'`): the left bound of the first
+    // range constraint along the subtype chain, a position of the type
+    // (IEEE 1076-2008 6.4.2.3, 5.2.2.1, 16.3). Both types are STD.STANDARD's
+    // (identified by the declaration a mark along the chain denotes, never
+    // by a spelling) and have no type definition in the design. Nullopt for
+    // any other subtype, without a range constraint, or with a left bound
+    // that does not evaluate to a position.
+    std::optional<PackedLogic4> compiled_vhdl_standard_enumeration_left(
+        const semantic::SpecializedHirUnit& specialization,
+        const semantic::vhdl::SubtypeIndication& subtype,
+        const std::size_t width)
+    {
+        using Standard = support::StandardDeclaration;
+        if (width != 1U) {
+            return std::nullopt;
+        }
+        const auto standard_enumeration = [](const Standard mark) {
+            return mark == Standard::bit || mark == Standard::boolean;
+        };
+        const auto ranged = [](const semantic::vhdl::RangeConstraint& range) {
+            return range.kind != semantic::vhdl::RangeKind::array_index
+                && (range.left.has_value() || range.left_expression.has_value());
+        };
+        bool enumeration = standard_enumeration(compiled_vhdl_standard_mark(subtype));
+        const semantic::vhdl::RangeConstraint* constraint = nullptr;
+        if (const auto found = std::ranges::find_if(subtype.constraints, ranged);
+            found != subtype.constraints.end()) {
+            constraint = &*found;
+        }
+        auto type_id = subtype.type_mark.target.valid()
+            ? subtype.type_mark.target
+            : compiled_vhdl_link_subtype(specialization, subtype)
+                  .type_mark.target;
+        std::unordered_set<std::uint32_t> visiting;
+        while (type_id.valid() && visiting.insert(type_id.value()).second) {
+            const auto type = specialization.find_type(type_id);
+            if (!type || type->vhdl == nullptr
+                || (type->vhdl->form != semantic::vhdl::TypeForm::subtype
+                    && type->vhdl->form != semantic::vhdl::TypeForm::alias)) {
+                break;
+            }
+            enumeration = enumeration
+                || standard_enumeration(compiled_vhdl_standard_mark(type->vhdl->base));
+            const auto& constraints = type->vhdl->base.constraints;
+            if (constraint == nullptr) {
+                if (const auto found = std::ranges::find_if(constraints, ranged);
+                    found != constraints.end()) {
+                    constraint = &*found;
+                }
+            }
+            type_id = type->vhdl->base.type_mark.target;
+        }
+        if (!enumeration || constraint == nullptr) {
+            return std::nullopt;
+        }
+        const auto left = constraint->left_expression
+            ? specialization.evaluate_integral_expression(
+                  *constraint->left_expression)
+            : constraint->left;
+        if (!left || (*left != 0 && *left != 1)) {
+            return std::nullopt;
+        }
+        return unsigned_value(static_cast<std::uint64_t>(*left), 1U);
+    }
+
     // The default value of a record or array subtype (IEEE 1076-2008
     // 6.4.2.3): each scalar subelement takes its subtype's leftmost value.
     // A record's first element is most significant, as is an array's left
@@ -6464,7 +6580,7 @@ provided_type_of_stored_identity(
                 const auto element_subtype = compiled_vhdl_link_subtype(
                     specialization,
                     semantic::vhdl::constrained_element_subtype(
-                        subtype, element.name, element.subtype));
+                        subtype, element));
                 const auto element_width
                     = compiled_vhdl_signal_width(element_subtype);
                 if (!element_width || *element_width > offset) {
@@ -6607,6 +6723,10 @@ provided_type_of_stored_identity(
             return unsigned_value(static_cast<std::uint64_t>(
                 compiled_vhdl_character_bound(specialization, chain_left,
                     chain_left_expression).value_or(0)), width);
+        }
+        if (auto left = compiled_vhdl_standard_enumeration_left(
+                specialization, subtype, width)) {
+            return left;
         }
         if (const auto predefined = compiled_vhdl_predefined_scalar_default(
                 compiled_vhdl_standard_mark(subtype), domain, width)) {
@@ -7375,8 +7495,7 @@ provided_type_of_stored_identity(
                 auto element_subtype = compiled_vhdl_link_subtype(
                     specialization,
                     semantic::vhdl::constrained_element_subtype(
-                        effective_subtype, elements[index].name,
-                        elements[index].subtype),
+                        effective_subtype, elements[index]),
                     scope);
                 const auto layout = compiled_vhdl_named_signal_layout(
                     specialization, element_subtype, scope);
@@ -7407,39 +7526,42 @@ provided_type_of_stored_identity(
                     others = association.value;
                     continue;
                 }
-                std::vector<std::string> names;
+                // An element-name choice selects the element at the
+                // position typing stored for it by the element's lexical
+                // identity (9.3.3.2, 15.4; Name::element_positions).
+                std::vector<std::uint32_t> positions;
+                bool named { };
                 for (const auto choice_id : association.choices) {
                     const auto selected
                         = specialization.find_expression(choice_id);
                     if (selected && selected->vhdl != nullptr
                         && selected->vhdl->kind
                             == semantic::vhdl::ExpressionKind::name) {
-                        names.push_back(selected->vhdl->text);
+                        named = true;
+                        if (!selected->vhdl->referenced_name
+                            || selected->vhdl->referenced_name
+                                    ->element_positions.size()
+                                != 1U) {
+                            return std::nullopt;
+                        }
+                        positions.push_back(selected->vhdl->referenced_name
+                                                ->element_positions.front());
                     }
                 }
                 // A named association whose choices are not element names
                 // has no static record value here (9.3.3.2).
-                if (names.empty() && !association.choice_spelling.empty()) {
+                if (!named && !association.choice_spelling.empty()) {
                     return std::nullopt;
                 }
-                if (names.empty()) {
+                if (!named) {
                     if (!association.choices.empty()
                         || !assign(positional++, association.value)) {
                         return std::nullopt;
                     }
                     continue;
                 }
-                for (const auto& name : names) {
-                    const auto element = std::ranges::find_if(
-                        elements, [&](const auto& candidate) {
-                            return compiled_vhdl_name_equal(
-                                candidate.name, name);
-                        });
-                    if (element == elements.end()
-                        || !assign(
-                            static_cast<std::size_t>(
-                                std::distance(elements.begin(), element)),
-                            association.value)) {
+                for (const auto position : positions) {
+                    if (!assign(position, association.value)) {
                         return std::nullopt;
                     }
                 }
@@ -8574,11 +8696,67 @@ provided_type_of_stored_identity(
         return resolve(resolve, subtype);
     }
 
+    // Whether a subtype indication denotes an array subtype, by its stored
+    // identity (5.3.2): an index constraint, a STD.STANDARD array type the
+    // compiler serves without a TypeId (16.3), or a type mark whose type
+    // (through its subtypes) is an array type. Its ValueDomain is then its
+    // element's, never a scalar subtype of its own.
+    bool compiled_vhdl_array_subtype(
+        const semantic::SpecializedHirUnit& specialization,
+        const semantic::vhdl::SubtypeIndication& subtype)
+    {
+        using semantic::vhdl::ProvidedType;
+        if (std::ranges::any_of(subtype.constraints, [](const auto& range) {
+                return range.kind == semantic::vhdl::RangeKind::array_index;
+            })) {
+            return true;
+        }
+        if (!subtype.type_mark.target.valid()) {
+            switch (subtype.provided_type) {
+            case ProvidedType::string:
+            case ProvidedType::bit_vector:
+            case ProvidedType::boolean_vector:
+            case ProvidedType::integer_vector:
+            case ProvidedType::real_vector:
+            case ProvidedType::time_vector:
+                return true;
+            default:
+                return false;
+            }
+        }
+        std::set<semantic::TypeId> visited;
+        for (auto target = subtype.type_mark.target;
+             target.valid() && visited.insert(target).second;) {
+            const auto type = specialization.find_type(target);
+            if (!type || type->vhdl == nullptr) {
+                return false;
+            }
+            if (type->vhdl->form == semantic::vhdl::TypeForm::array) {
+                return true;
+            }
+            if (type->vhdl->form != semantic::vhdl::TypeForm::subtype
+                && type->vhdl->form != semantic::vhdl::TypeForm::alias) {
+                return false;
+            }
+            target = type->vhdl->base.type_mark.target;
+        }
+        return false;
+    }
+
+    // Whether an integral generic value satisfies the formal's bounded
+    // scalar subtype (5.2, 6.5.6.2). An array formal has no scalar
+    // constraint: the integral value its actual folds to is the packed
+    // encoding of its elements (a cache key), and its length is checked
+    // against the formal's index range elsewhere (GENERIC-008's composite
+    // half).
     bool compiled_vhdl_specialization_value_satisfies_subtype(
         const semantic::SpecializedHirUnit& specialization,
         const semantic::vhdl::SubtypeIndication& subtype,
         const std::int64_t value)
     {
+        if (compiled_vhdl_array_subtype(specialization, subtype)) {
+            return true;
+        }
         if (subtype.domain == semantic::vhdl::ValueDomain::boolean) {
             return value == 0 || value == 1;
         }
@@ -22552,6 +22730,195 @@ std::optional<SignalId> HierarchyBuilder::compiled_vhdl_name_signal(
     return std::nullopt;
 }
 
+namespace {
+
+    // The number of elements of a one-dimensional constrained array subtype
+    // (5.3.2.2); nullopt when it is not static here.
+    std::optional<std::uint64_t> vhdl_one_dimensional_length(
+        const VhdlArrayMetadata* const array)
+    {
+        if (array == nullptr || array->unconstrained
+            || array->dimensions.size() != 1U) {
+            return std::nullopt;
+        }
+        const auto& dimension = array->dimensions.front();
+        if (dimension.unconstrained || !dimension.range) {
+            return std::nullopt;
+        }
+        if (dimension.null) {
+            return 0U;
+        }
+        const auto& range = *dimension.range;
+        const auto low = range.descending ? range.right : range.left;
+        const auto high = range.descending ? range.left : range.right;
+        return high < low ? 0U : static_cast<std::uint64_t>(high - low) + 1U;
+    }
+
+    // The static length of a one-dimensional array value (IEEE 1076-2019
+    // 9.4): a string or bit-string literal has one element per character of
+    // its value (9.3.2); a positional aggregate one per association, a named
+    // aggregate without others one per static index choice (9.3.3.3); a
+    // qualified expression the length of its constrained subtype, else of
+    // its operand (9.3.5); a predefined concatenation the sum of its
+    // operands, an element operand counting one (9.2.5); a constant that of
+    // its declared subtype. Nullopt when the length is not static here.
+    std::optional<std::uint64_t> vhdl_static_array_length(
+        const semantic::SpecializedHirUnit& specialization,
+        const semantic::ExpressionId id, const std::size_t depth = 0U)
+    {
+        const auto expression = specialization.find_expression(id);
+        if (!expression || expression->vhdl == nullptr || depth > 256U) {
+            return std::nullopt;
+        }
+        const auto& actual = *expression->vhdl;
+        using Kind = semantic::vhdl::ExpressionKind;
+        const auto subtype_length = [&](const semantic::vhdl::Declaration& declaration)
+            -> std::optional<std::uint64_t> {
+            if (!declaration.subtype) {
+                return std::nullopt;
+            }
+            const auto type = compiled_vhdl_signal_type(
+                specialization, *declaration.subtype, declaration.scope);
+            return type ? vhdl_one_dimensional_length(type->vhdl_array.get())
+                        : std::nullopt;
+        };
+        if (actual.kind == Kind::string_literal && actual.decoded_string) {
+            return actual.decoded_string->size();
+        }
+        if (actual.kind == Kind::aggregate
+            && actual.marker == support::ExpressionMarker::none
+            && !actual.associations.empty()) {
+            const bool positional = std::ranges::all_of(actual.associations,
+                [](const semantic::vhdl::AggregateAssociation& association) {
+                    return association.choices.empty()
+                        && association.choice_marker
+                        == support::ExpressionMarker::none;
+                });
+            if (positional) {
+                return actual.associations.size();
+            }
+            // Each choice is a static index value or a static range of them;
+            // `others` leaves the length to the context (9.3.3.3).
+            std::uint64_t elements { };
+            for (const auto& association : actual.associations) {
+                if (association.choices.empty()
+                    || (association.choice_marker
+                            != support::ExpressionMarker::none
+                        && association.choice_marker
+                            != support::ExpressionMarker::vhdl_array_choice)) {
+                    return std::nullopt;
+                }
+                for (const auto choice : association.choices) {
+                    const auto range = specialization.find_expression(choice);
+                    if (range && range->vhdl != nullptr
+                        && range->vhdl->kind == Kind::binary
+                        && range->vhdl->range_direction
+                            != semantic::vhdl::WrittenRangeDirection::none
+                        && range->vhdl->operands.size() == 2U) {
+                        const auto left = specialization.evaluate_integral_expression(
+                            range->vhdl->operands[0]);
+                        const auto right = specialization.evaluate_integral_expression(
+                            range->vhdl->operands[1]);
+                        if (!left || !right) {
+                            return std::nullopt;
+                        }
+                        const bool descending = range->vhdl->range_direction
+                            == semantic::vhdl::WrittenRangeDirection::downto;
+                        const auto low = descending ? *right : *left;
+                        const auto high = descending ? *left : *right;
+                        elements += high < low
+                            ? 0U
+                            : static_cast<std::uint64_t>(high - low) + 1U;
+                        continue;
+                    }
+                    if (!specialization.evaluate_integral_expression(choice)) {
+                        return std::nullopt;
+                    }
+                    ++elements;
+                }
+            }
+            return elements;
+        }
+        if (actual.kind == Kind::call
+            && actual.marker == support::ExpressionMarker::vhdl_qualified
+            && actual.operands.size() == 1U) {
+            if (actual.qualified_type_mark
+                && actual.qualified_type_mark->selected) {
+                const auto mark = specialization.find_declaration(
+                    *actual.qualified_type_mark->selected);
+                if (mark && mark->vhdl != nullptr
+                    && mark->vhdl->form == semantic::vhdl::DeclarationForm::subtype) {
+                    if (const auto length = subtype_length(*mark->vhdl)) {
+                        return length;
+                    }
+                }
+            }
+            return support::with_stack([&] {
+                return vhdl_static_array_length(
+                    specialization, actual.operands.front(), depth + 1U);
+            });
+        }
+        if (actual.kind == Kind::binary && actual.operands.size() == 2U
+            && semantic::vhdl::applied_operator(actual).operation
+                == semantic::vhdl::PredefinedOperation::concatenate) {
+            std::uint64_t total { };
+            for (const auto operand : actual.operands) {
+                const auto part = specialization.find_expression(operand);
+                if (!part || part->vhdl == nullptr || !part->vhdl->type
+                    || !actual.type) {
+                    return std::nullopt;
+                }
+                if (part->vhdl->type != actual.type) {
+                    ++total;
+                    continue;
+                }
+                const auto length = support::with_stack([&] {
+                    return vhdl_static_array_length(
+                        specialization, operand, depth + 1U);
+                });
+                if (!length) {
+                    return std::nullopt;
+                }
+                total += *length;
+            }
+            return total;
+        }
+        if (actual.kind == Kind::name && actual.referenced_name
+            && actual.referenced_name->selected) {
+            const auto constant = specialization.find_declaration(
+                *actual.referenced_name->selected);
+            if (constant && constant->vhdl != nullptr
+                && constant->vhdl->form == semantic::vhdl::DeclarationForm::constant) {
+                return subtype_length(*constant->vhdl);
+            }
+        }
+        return std::nullopt;
+    }
+
+    // Whether an array actual of a static length has the length of a
+    // constrained one-dimensional array formal: an actual converted to the
+    // formal's subtype does not belong to it otherwise (IEEE 1076-2019
+    // 5.3.2.2, 6.5.6.2, 6.5.6.3, 14.3.x). Nullopt when either length is not
+    // static here.
+    std::optional<bool> vhdl_static_actual_length_fits(
+        const semantic::SpecializedHirUnit& actual_specialization,
+        const semantic::ExpressionId actual,
+        const VhdlArrayMetadata* const formal_array)
+    {
+        const auto formal_length = vhdl_one_dimensional_length(formal_array);
+        if (!formal_length) {
+            return std::nullopt;
+        }
+        const auto actual_length
+            = vhdl_static_array_length(actual_specialization, actual);
+        if (!actual_length) {
+            return std::nullopt;
+        }
+        return *actual_length == *formal_length;
+    }
+
+} // namespace
+
 std::optional<HierarchyBuilder::CompiledVhdlPortActual>
 HierarchyBuilder::materialize_compiled_vhdl_port_actual(
     const semantic::SpecializedHirAssociationBinding& binding,
@@ -22580,6 +22947,24 @@ HierarchyBuilder::materialize_compiled_vhdl_port_actual(
     const bool produces_output = direction == frontend::PortDirection::Output
         || direction == frontend::PortDirection::Inout
         || direction == frontend::PortDirection::Buffer;
+    // The value of an expression actual is converted to the formal's
+    // subtype (IEEE 1076-2019 6.5.6.3, 14.3.x): an array value of a static
+    // length takes a constrained formal only with its length.
+    if (binding.expression && formal_declaration.subtype) {
+        const auto formal_type = compiled_vhdl_signal_type(
+            child_interface_specialization, *formal_declaration.subtype,
+            formal_declaration.scope);
+        if (formal_type
+            && vhdl_static_actual_length_fits(port_actual_specialization,
+                   *binding.expression, formal_type->vhdl_array.get())
+                == false) {
+            report("FSIM-ELAB-VHARRAY-006",
+                "the actual of a VHDL constrained array formal does not "
+                "have the formal's length",
+                compiled_source_span(*compiled_, binding.source));
+            return std::nullopt;
+        }
+    }
     if (expression && expression->vhdl != nullptr) {
         const auto& actual_expression = *expression->vhdl;
         if (formal_declaration.subtype
@@ -22885,14 +23270,22 @@ HierarchyBuilder::materialize_compiled_vhdl_port_actual(
                 = port_actual_specialization.find_declaration(
                     *selected_actual);
             if (declaration && declaration->vhdl != nullptr) {
-                const auto member_separator
-                    = expression->vhdl->text.find('.');
                 if (declaration->vhdl->subtype) {
                     auto subtype = compiled_vhdl_link_subtype(
                         port_actual_specialization,
                         *declaration->vhdl->subtype,
                         declaration->vhdl->scope);
-                    if (member_separator != std::string::npos) {
+                    // A selected name `r.f.g` denotes the element each
+                    // suffix selects, at the position typing stored for it
+                    // by the element's lexical identity (8.3, 15.4;
+                    // Name::element_positions); the object's element
+                    // constraints apply to the selected element (5.3.3, 6.3).
+                    static const std::vector<std::uint32_t> no_positions;
+                    const auto& positions
+                        = expression->vhdl->referenced_name
+                        ? expression->vhdl->referenced_name->element_positions
+                        : no_positions;
+                    for (const auto position : positions) {
                         auto type_id = subtype.type_mark.target;
                         const semantic::vhdl::TypeDefinition*
                             definition = nullptr;
@@ -22923,36 +23316,18 @@ HierarchyBuilder::materialize_compiled_vhdl_port_actual(
                             type_id
                                 = type->vhdl->base.type_mark.target;
                         }
-                        if (definition != nullptr) {
-                            auto member_name = std::string_view {
-                                expression->vhdl->text
-                            }
-                                                   .substr(member_separator + 1U);
-                            if (const auto nested
-                                = member_name.find('.');
-                                nested != std::string_view::npos) {
-                                member_name
-                                    = member_name.substr(0U, nested);
-                            }
-                            const auto member = std::ranges::find_if(
-                                definition->record_elements,
-                                [&](const auto& element) {
-                                    return compiled_vhdl_name_equal(
-                                        element.name, member_name);
-                                });
-                            if (member
-                                != definition->record_elements.end()) {
-                                // The object's element constraint applies
-                                // to the selected element (5.3.3, 6.3).
-                                subtype = semantic::vhdl::
-                                    constrained_element_subtype(subtype,
-                                        member->name,
-                                        compiled_vhdl_link_subtype(
-                                            port_actual_specialization,
-                                            member->subtype,
-                                            declaration->vhdl->scope));
-                            }
+                        if (definition == nullptr
+                            || position >= definition->record_elements.size()) {
+                            break;
                         }
+                        const auto& member
+                            = definition->record_elements[position];
+                        subtype = semantic::vhdl::constrained_element_subtype(
+                            subtype,
+                            semantic::vhdl::record_element_identifier(member),
+                            compiled_vhdl_link_subtype(
+                                port_actual_specialization, member.subtype,
+                                declaration->vhdl->scope));
                     }
                     actual_hir_type = compiled_vhdl_signal_type(
                         port_actual_specialization,
@@ -23108,28 +23483,41 @@ HierarchyBuilder::materialize_compiled_vhdl_port_actual(
                         design_.signals_[*actual].initial_value.width());
                 } else {
                     // A composite default (a record aggregate or a function
-                    // call) is run at elaboration.
+                    // call) is run at elaboration. The reports of the run
+                    // that gives the value, or that an assertion of
+                    // severity failure ends, report as at run time; one of
+                    // severity error or failure stops elaboration.
+                    bool stopped { };
                     const auto evaluate = [&](const std::optional<
                         semantic::vhdl::SubtypeIndication>& subtype) {
                         auto signals = working_signals;
                         auto read_only_signals = working_read_only_signals;
+                        VhdlElaborationReports reports;
                         auto value = evaluate_compiled_vhdl_value(
                             child_interface_specialization,
                             *formal_declaration.initializer, *actual,
                             subtype, child_path, signals,
-                            read_only_signals, container_objects);
-                        return value
-                                && value->width()
-                                    == design_.signals_[*actual]
-                                           .initial_value.width()
-                            ? value
-                            : std::nullopt;
+                            read_only_signals, container_objects,
+                            std::nullopt, &reports);
+                        const bool fits = value
+                            && value->width()
+                                == design_.signals_[*actual]
+                                       .initial_value.width();
+                        if ((fits || reports.failure)
+                            && issue_compiled_vhdl_elaboration_reports(
+                                reports)) {
+                            stopped = true;
+                        }
+                        return fits ? value : std::nullopt;
                     };
                     port_default = evaluate(formal_declaration.subtype);
                     // A formal with unconstrained elements takes its
                     // constraints from the actual (6.5.6.3).
-                    if (!port_default && actual_hir_subtype) {
+                    if (!stopped && !port_default && actual_hir_subtype) {
                         port_default = evaluate(actual_hir_subtype);
+                    }
+                    if (stopped) {
+                        return std::nullopt;
                     }
                 }
             } else if (produces_output && formal_declaration.subtype
@@ -23189,7 +23577,7 @@ HierarchyBuilder::materialize_compiled_vhdl_port_actual(
                 }
             }
             if (produces_output) {
-                vhdl_port_sources_[*actual].push_back(
+                record_vhdl_port_source(*actual,
                     VhdlPortSource { child_path, port_default });
             }
             if (!resolved_actual && port_default) {
@@ -23974,11 +24362,18 @@ HierarchyBuilder::materialize_compiled_vhdl_port_actual(
                 && formal_declaration.subtype && !null_input) {
                 auto default_signals = working_signals;
                 auto default_read_only_signals = working_read_only_signals;
+                VhdlElaborationReports reports;
                 const auto evaluated = evaluate_compiled_vhdl_value(
                     child_interface_specialization,
                     *formal_declaration.initializer, id,
                     formal_declaration.subtype, child_path, default_signals,
-                    default_read_only_signals, container_objects);
+                    default_read_only_signals, container_objects,
+                    std::nullopt, &reports);
+                // Its reports report as at run time; one of severity
+                // error or failure stops elaboration.
+                if (issue_compiled_vhdl_elaboration_reports(reports)) {
+                    return std::nullopt;
+                }
                 if (evaluated && evaluated->width() == *width) {
                     design_.signals_[id].initial_value = *evaluated;
                 }
@@ -24756,8 +25151,10 @@ HierarchyBuilder::add_compiled_vhdl_elaborated_scalar_constant_signal(
     const std::string& path,
     SignalMap& signals,
     ReadOnlySignalSet& read_only_signals,
-    ContainerMap& container_objects)
+    ContainerMap& container_objects,
+    bool& reported)
 {
+    reported = false;
     if (declaration.form != semantic::vhdl::DeclarationForm::constant
         || !declaration.subtype || !declaration.initializer
         || design_.signal_by_name_.contains(name)
@@ -24788,12 +25185,17 @@ HierarchyBuilder::add_compiled_vhdl_elaborated_scalar_constant_signal(
     // The value of a constant is fixed when its declaration is elaborated
     // (IEEE 1076-2019 14.4.2.1); it is read back by name through VHPI
     // (19.4.3), so it is held in a read-only signal found only by `name`.
+    // The reports of its call are issued once, here (F-K-V183).
+    VhdlElaborationReports reports;
     const auto value = evaluate_compiled_vhdl_integer(specialization,
         *declaration.initializer, layout->width, path, signals,
-        read_only_signals, container_objects, layout->domain);
-    if (!value || design_.signal_by_name_.contains(name)) {
+        read_only_signals, container_objects, layout->domain, std::nullopt,
+        &reports);
+    if (issue_compiled_vhdl_value_reports(reports, value.has_value())
+        || !value || design_.signal_by_name_.contains(name)) {
         return std::nullopt;
     }
+    reported = !reports.reports.empty();
     const auto domain = layout->domain;
     const auto id = static_cast<SignalId>(design_.signals_.size());
     design_.signal_by_name_.emplace(name, id);
@@ -24938,6 +25340,9 @@ HierarchyBuilder::evaluate_compiled_vhdl_result_range(
     }
     using runtime::simir::VhdlShapedAttribute;
     const auto width = compiled_vhdl_integer_width(specialization);
+    // The call runs once per bound; its reports are those of one call
+    // (the first run's, F-K-V183).
+    VhdlElaborationReports reports;
     const auto run = [&](const VhdlShapedAttribute bound) {
         const bool ascending = bound == VhdlShapedAttribute::ascending;
         return evaluate_compiled_vhdl_integer(specialization, call,
@@ -24945,9 +25350,13 @@ HierarchyBuilder::evaluate_compiled_vhdl_result_range(
             container_objects,
             ascending ? frontend::ValueDomain::Boolean
                       : frontend::ValueDomain::Integer,
-            bound);
+            bound,
+            bound == VhdlShapedAttribute::left ? &reports : nullptr);
     };
     const auto left = run(VhdlShapedAttribute::left);
+    if (issue_compiled_vhdl_value_reports(reports, left.has_value())) {
+        return std::nullopt;
+    }
     const auto right = left ? run(VhdlShapedAttribute::right) : std::nullopt;
     const auto ascending = right ? run(VhdlShapedAttribute::ascending)
                                  : std::nullopt;
@@ -24983,11 +25392,13 @@ HierarchyBuilder::evaluate_compiled_vhdl_residual_bounds(
             if (*value || !*expression) {
                 continue;
             }
+            VhdlElaborationReports reports;
             *value = evaluate_compiled_vhdl_integer(specialization,
                 **expression, compiled_vhdl_integer_width(specialization),
                 path, signals, read_only_signals, container_objects,
-                frontend::ValueDomain::Integer);
-            if (!*value) {
+                frontend::ValueDomain::Integer, std::nullopt, &reports);
+            if (issue_compiled_vhdl_value_reports(reports, value->has_value())
+                || !*value) {
                 return std::nullopt;
             }
             expression->reset();
@@ -25072,18 +25483,30 @@ HierarchyBuilder::add_compiled_vhdl_composite_value_signal(
     if (known) {
         return id;
     }
+    // The reports and assertions of the evaluation (a function call's,
+    // IEEE 1076-2008 14.4.2.5, 10.3, 10.4) report as at run time
+    // (F-K-V183: they were dropped).
+    VhdlElaborationReports reports;
     const auto value = evaluate_compiled_vhdl_value(specialization,
         *expression, id, subtype, path, signals, read_only_signals,
-        container_objects);
+        container_objects, std::nullopt, &reports);
     if (elaboration_detail::trace_lowering_failures()) {
         std::cerr << "[fsim-hir-lower] vhdl-elaborated-constant " << name
                   << " width=" << layout->width << " value="
                   << (value ? value->width() : 0U) << '\n';
     }
+    const bool value_used = value && value->width() == layout->width;
+    if (issue_compiled_vhdl_value_reports(reports, value_used)) {
+        if (design_.signals_.size() == id + 1U) {
+            design_.signals_.pop_back();
+            design_.signal_info_.pop_back();
+        }
+        return std::nullopt;
+    }
     // Evaluating the value can materialize the package constants it reads
     // (IEEE 1076-2019 14.4.2): those signals follow this one, which keeps
     // its identity; only a trailing failed signal is withdrawn.
-    if (!value || value->width() != layout->width) {
+    if (!value_used) {
         if (design_.signals_.size() == id + 1U) {
             design_.signals_.pop_back();
             design_.signal_info_.pop_back();
@@ -27190,6 +27613,17 @@ bool HierarchyBuilder::materialize_compiled_systemverilog_package_initializers()
 }
 
 namespace {
+// The simple name of a VHDL object in an elaborated path: its identifier
+// as written, a basic identifier folded to lower case and an extended
+// identifier kept exactly with its backslashes (IEEE 1076-2008 15.4.3,
+// 16.2.5), so `\al\` and `al` of one region are two paths. The HIR's
+// decoded name is the same for both (Declaration::spelling keeps which).
+[[nodiscard]] std::string compiled_vhdl_path_segment(
+    const semantic::vhdl::Declaration& declaration)
+{
+    return support::vhdl_path_simple_name(
+        declaration.name, declaration.spelling);
+}
 
 // The package instantiations (IEEE 1076-2019 4.9; gate BD2 E3) whose copy
 // regions enclose a scope of `unit`, from the design's copy index
@@ -27254,7 +27688,7 @@ bool HierarchyBuilder::materialize_compiled_vhdl_instance_copy_declaration(
 {
     auto instance_path = path;
     for (const auto* const instance : instances) {
-        instance_path += "." + instance->name;
+        instance_path += "." + compiled_vhdl_path_segment(*instance);
     }
     SignalMap own_signals;
     ReadOnlySignalSet read_only;
@@ -27446,6 +27880,31 @@ bool HierarchyBuilder::materialize_compiled_vhdl_region_package_copies(
         return region && region->root == *declaration.nested_scope
             && region->declaration == std::optional { declaration.id } && !region->formal;
     };
+    // A package declared as a declarative item of the region (IEEE
+    // 1076-2008 4.7) that is no uninstantiated package (it has no generic
+    // clause, 4.9): it is elaborated with the region (14.4.2.1, 14.5.2), so
+    // its signals and shared variables are objects of each elaboration of
+    // the region, as a local instance's copy's are.
+    const auto local_package = [&](const semantic::vhdl::Declaration& declaration) {
+        if (declaration.form != Form::package_declaration || !declaration.nested_scope) {
+            return false;
+        }
+        const auto members = compiled_->vhdl_declarations_in_scope(*declaration.nested_scope);
+        return !members
+            || std::ranges::none_of(*members, [&](const semantic::DeclarationId id) {
+                   const auto member = specialization.find_declaration(id);
+                   if (!member || member->vhdl == nullptr) {
+                       return false;
+                   }
+                   const auto form = member->vhdl->form;
+                   return form == Form::generic_constant || form == Form::generic_type
+                       || form == Form::generic_function || form == Form::generic_procedure
+                       || form == Form::generic_package;
+               });
+    };
+    const auto nested_region = [&](const semantic::vhdl::Declaration& declaration) {
+        return local_copy(declaration) || local_package(declaration);
+    };
     // The copy declarations of the instantiation `chain.back()` (declared in
     // the region at `path`) and of the instantiations nested in them.
     const auto materialize_copy
@@ -27462,7 +27921,7 @@ bool HierarchyBuilder::materialize_compiled_vhdl_region_package_copies(
             if (!member || member->vhdl == nullptr) {
                 continue;
             }
-            if (local_copy(*member->vhdl)) {
+            if (nested_region(*member->vhdl)) {
                 auto nested = chain;
                 nested.push_back(member->vhdl);
                 if (!support::with_stack([&] { return self(self, nested); })) {
@@ -27481,7 +27940,7 @@ bool HierarchyBuilder::materialize_compiled_vhdl_region_package_copies(
     for (const auto id : declarations) {
         const auto declaration = specialization.find_declaration(id);
         if (!declaration || declaration->vhdl == nullptr
-            || !local_copy(*declaration->vhdl)) {
+            || !nested_region(*declaration->vhdl)) {
             continue;
         }
         if (!materialize_copy(materialize_copy, { declaration->vhdl })) {
@@ -27717,9 +28176,9 @@ bool HierarchyBuilder::materialize_compiled_vhdl_declaration(
             return false;
         }
         const auto full_alias
-            = working_path + "." + declaration.name;
+            = working_path + "." + compiled_vhdl_path_segment(declaration);
         working_signals.insert_or_assign(
-            declaration.name, *target);
+            compiled_vhdl_path_segment(declaration), *target);
         working_signals.insert_or_assign(
             full_alias, *target);
         // A whole-object alias denotes its object (6.6.2); an alias of a
@@ -27731,7 +28190,7 @@ bool HierarchyBuilder::materialize_compiled_vhdl_declaration(
         design_.signal_by_name_.insert_or_assign(
             full_alias, *target);
         register_root_relative_signal(
-            working_path, declaration.name, *target);
+            working_path, compiled_vhdl_path_segment(declaration), *target);
         return true;
     }
     if (declaration.form == Form::variable
@@ -27786,7 +28245,7 @@ bool HierarchyBuilder::materialize_compiled_vhdl_declaration(
                     declaration.scope);
             VhdlProtectedObjectInfo object;
             object.id = object_id;
-            object.name = working_path + "." + declaration.name;
+            object.name = working_path + "." + compiled_vhdl_path_segment(declaration);
             object.type_name = materialized_object_type
                 ? materialized_object_type->spelling
                 : object_type->vhdl->name;
@@ -27902,13 +28361,16 @@ bool HierarchyBuilder::materialize_compiled_vhdl_declaration(
     if (declaration.form == Form::generic_constant) {
         // A composite actual evaluated when the parent was elaborated is a
         // read-only signal holding its value (IEEE 1076-2008 14.4.2.1).
-        const auto& actuals
-            = working_specialization.specialization().actual_identities;
-        const auto actual = std::ranges::find(actuals, declaration.id,
-            &semantic::SpecializedHirActualIdentity::declaration);
-        if (actual == actuals.end() || !actual->vhdl_elaborated_bits
+        // The generic already has its signal in this region.
+        const auto materialized = [&] {
+            return working_declared_signal_names.contains(compiled_vhdl_path_segment(declaration));
+        };
+        // The formal's actual by its declaration (the identities' index).
+        const auto* const actual = working_specialization.specialization()
+                                       .actual_identities.find(declaration.id);
+        if (actual == nullptr || !actual->vhdl_elaborated_bits
             || !declaration.subtype
-            || working_declared_signal_names.contains(declaration.name)) {
+            || materialized()) {
             // A composite generic that keeps its default takes the default's
             // value when its region is elaborated (IEEE 1076-2019 14.3.2,
             // 14.4.2.1), a read-only signal that VHPI and name reads share.
@@ -27916,38 +28378,38 @@ bool HierarchyBuilder::materialize_compiled_vhdl_declaration(
             // expression is the declaration's own default and that holds no
             // elaborated bits: it keeps the default, so it gets the signal
             // too.
-            const bool default_actual = actual != actuals.end()
+            const bool default_actual = actual != nullptr
                 && !actual->vhdl_elaborated_bits
                 && actual->actual_expression && declaration.initializer
                 && *actual->actual_expression == *declaration.initializer;
-            if ((actual == actuals.end() || default_actual)
-                && !working_declared_signal_names.contains(declaration.name)) {
+            if ((actual == nullptr || default_actual)
+                && !materialized()) {
                 const auto generic_name
-                    = working_path + "." + declaration.name;
+                    = working_path + "." + compiled_vhdl_path_segment(declaration);
                 if (const auto id
                     = add_compiled_vhdl_evaluated_constant_signal(
                         working_specialization, declaration, generic_name,
                         working_path, working_signals,
                         working_read_only_signals, container_objects)) {
-                    working_declared_signal_names.insert(declaration.name);
-                    working_signals.insert_or_assign(declaration.name, *id);
+                    working_declared_signal_names.insert(compiled_vhdl_path_segment(declaration));
+                    working_signals.insert_or_assign(compiled_vhdl_path_segment(declaration), *id);
                     working_signals.assign_storage(
                         vhdl_object_key(declaration.id), *id);
                     working_signals.emplace(generic_name, *id);
                     register_root_relative_signal(
-                        working_path, declaration.name, *id);
+                        working_path, compiled_vhdl_path_segment(declaration), *id);
                     working_read_only_signals.insert(*id);
                     return true;
                 }
             }
             // An external constant name may denote a scalar generic (IEEE
             // 1076-2008 8.7, NOTE 1); reads inside the block keep folding.
-            if (!working_declared_signal_names.contains(declaration.name)) {
+            if (!materialized()) {
                 if (const auto external
                     = add_compiled_vhdl_external_constant_signal(
                         working_specialization, declaration,
-                        working_path + "." + declaration.name,
-                        actual != actuals.end()
+                        working_path + "." + compiled_vhdl_path_segment(declaration),
+                        actual != nullptr
                             ? actual->actual_expression
                             : std::nullopt)) {
                     working_read_only_signals.insert(*external);
@@ -27963,7 +28425,7 @@ bool HierarchyBuilder::materialize_compiled_vhdl_declaration(
             && subtype->domain == semantic::vhdl::ValueDomain::string) {
             return true;
         }
-        const auto name = working_path + "." + declaration.name;
+        const auto name = working_path + "." + compiled_vhdl_path_segment(declaration);
         const auto id = subtype
             ? add_compiled_vhdl_composite_value_signal(working_specialization,
                   *subtype, declaration.scope, declaration.source, name,
@@ -27986,11 +28448,11 @@ bool HierarchyBuilder::materialize_compiled_vhdl_declaration(
             return false;
         }
         design_.signal_by_name_.emplace(name, *id);
-        working_declared_signal_names.insert(declaration.name);
-        working_signals.insert_or_assign(declaration.name, *id);
+        working_declared_signal_names.insert(compiled_vhdl_path_segment(declaration));
+        working_signals.insert_or_assign(compiled_vhdl_path_segment(declaration), *id);
         working_signals.assign_storage(vhdl_object_key(declaration.id), *id);
         working_signals.emplace(name, *id);
-        register_root_relative_signal(working_path, declaration.name, *id);
+        register_root_relative_signal(working_path, compiled_vhdl_path_segment(declaration), *id);
         working_read_only_signals.insert(*id);
         return true;
     }
@@ -28003,7 +28465,7 @@ bool HierarchyBuilder::materialize_compiled_vhdl_declaration(
             != nullptr) {
             return true;
         }
-        const auto constant_name = working_path + "." + declaration.name;
+        const auto constant_name = working_path + "." + compiled_vhdl_path_segment(declaration);
         // A constant whose subtype is unconstrained takes the shape of its
         // value (IEEE 1076-2008 6.4.2.2); others keep their static value.
         const auto declared = declaration.subtype
@@ -28031,15 +28493,19 @@ bool HierarchyBuilder::materialize_compiled_vhdl_declaration(
                 working_path, working_signals, working_read_only_signals,
                 container_objects);
         }
-        if (id) {
-            working_declared_signal_names.insert(declaration.name);
-            working_signals.insert_or_assign(declaration.name, *id);
+        const auto bind = [&](const SignalId bound) {
+            working_declared_signal_names.insert(compiled_vhdl_path_segment(declaration));
+            working_signals.insert_or_assign(compiled_vhdl_path_segment(declaration), bound);
             working_signals.assign_storage(
-                vhdl_object_key(declaration.id), *id);
-            working_signals.emplace(constant_name, *id);
+                vhdl_object_key(declaration.id), bound);
+            working_signals.emplace(constant_name, bound);
             register_root_relative_signal(
-                working_path, declaration.name, *id);
-            working_read_only_signals.insert(*id);
+                working_path, compiled_vhdl_path_segment(declaration), bound);
+            working_read_only_signals.insert(bound);
+        };
+        bool reported { };
+        if (id) {
+            bind(*id);
         } else if (const auto external
                    = add_compiled_vhdl_external_constant_signal(
                        working_specialization, declaration, constant_name)) {
@@ -28049,9 +28515,16 @@ bool HierarchyBuilder::materialize_compiled_vhdl_declaration(
                    = add_compiled_vhdl_elaborated_scalar_constant_signal(
                        working_specialization, declaration, constant_name,
                        working_path, working_signals,
-                       working_read_only_signals, container_objects)) {
-            // Found by name only, so reads keep folding the constant.
-            working_read_only_signals.insert(*elaborated);
+                       working_read_only_signals, container_objects,
+                       reported)) {
+            if (reported) {
+                // Its call reported: reads use the elaborated value, so the
+                // call is not run again (F-K-V183, IEEE 1076-2008 14.4.2.1).
+                bind(*elaborated);
+            } else {
+                // Found by name only, so reads keep folding the constant.
+                working_read_only_signals.insert(*elaborated);
+            }
         }
         return true;
     }
@@ -28061,7 +28534,7 @@ bool HierarchyBuilder::materialize_compiled_vhdl_declaration(
         return true;
     }
     const auto full_name
-        = working_path + "." + declaration.name;
+        = working_path + "." + compiled_vhdl_path_segment(declaration);
     // A binding of the declaration itself (a port bound by the
     // instantiation or the block's port map, 6.5.6.3) already in this
     // region, found by its identity: a declaration of an enclosing region
@@ -28909,7 +29382,10 @@ bool HierarchyBuilder::materialize_compiled_vhdl_declaration(
             } else if (definition->form
                 == semantic::vhdl::TypeForm::record) {
                 for (const auto& element : definition->record_elements) {
-                    visit(element.name, element.subtype);
+                    visit(std::string {
+                              semantic::vhdl::record_element_identifier(
+                                  element) },
+                        element.subtype);
                 }
             }
         };
@@ -28936,12 +29412,17 @@ bool HierarchyBuilder::materialize_compiled_vhdl_declaration(
                 if (value || !expression) {
                     return;
                 }
+                VhdlElaborationReports reports;
                 value = evaluate_compiled_vhdl_integer(
                     working_specialization, *expression,
                     compiled_vhdl_integer_width(working_specialization),
                     working_path, working_signals, working_read_only_signals,
-                    container_objects, frontend::ValueDomain::Integer);
-                if (!value) {
+                    container_objects, frontend::ValueDomain::Integer,
+                    std::nullopt, &reports);
+                if (issue_compiled_vhdl_value_reports(reports,
+                        value.has_value())
+                    || !value) {
+                    value.reset();
                     complete = false;
                     return;
                 }
@@ -29000,20 +29481,12 @@ bool HierarchyBuilder::materialize_compiled_vhdl_declaration(
             compiled_source_span(*compiled_, declaration.source));
         return false;
     }
-    if (std::ranges::any_of(
-            working_declared_signal_names,
-            [&](const std::string_view existing) {
-                return compiled_vhdl_name_equal(
-                    existing, declaration.name);
-            })) {
-        report(
-            "FSIM-ELAB-HIR-001",
-            "duplicate compiled VHDL signal declaration '"
-                + declaration.name + "'",
-            compiled_source_span(*compiled_, declaration.source));
-        return false;
-    }
-    working_declared_signal_names.insert(declaration.name);
+    // No duplicate check here: same-region homographs never reach
+    // elaboration (12.3; FSIM-VHDL-NAME-004 at analysis), and names that
+    // differ only as a basic and an extended identifier (`s` and `\S\`)
+    // are distinct declarations (IEEE 1076-2008 15.4.3). A port reaches
+    // here after its boundary already holds its storage.
+    working_declared_signal_names.insert(compiled_vhdl_path_segment(declaration));
     const auto width = *executable_width;
     const auto direction = compiled_port_direction(
         declaration.direction);
@@ -29132,7 +29605,7 @@ bool HierarchyBuilder::materialize_compiled_vhdl_declaration(
             vhdl_object_key(declaration.id), *alias);
         design_.signal_by_name_.emplace(full_name, *alias);
         register_root_relative_signal(
-            working_path, declaration.name, *alias);
+            working_path, compiled_vhdl_path_segment(declaration), *alias);
         if (direction == frontend::PortDirection::Input) {
             working_read_only_signals.insert(*alias);
         }
@@ -29160,12 +29633,12 @@ bool HierarchyBuilder::materialize_compiled_vhdl_declaration(
     }
     const auto id = static_cast<SignalId>(design_.signals_.size());
     bool runtime_initializer { };
-    working_signals.insert_or_assign(declaration.name, id);
+    working_signals.insert_or_assign(compiled_vhdl_path_segment(declaration), id);
     working_signals.assign_storage(vhdl_object_key(declaration.id), id);
     working_signals.emplace(full_name, id);
     design_.signal_by_name_.emplace(full_name, id);
     register_root_relative_signal(
-        working_path, declaration.name, id);
+        working_path, compiled_vhdl_path_segment(declaration), id);
     SignalInfo info;
     info.id = id;
     info.name = full_name;
@@ -29314,6 +29787,10 @@ bool HierarchyBuilder::materialize_compiled_vhdl_declaration(
                     working_specialization, *declaration.subtype, width)) {
                 initial = std::move(*left);
             }
+        } else if (auto left = compiled_vhdl_standard_enumeration_left(
+                       working_specialization, *declaration.subtype, width)) {
+            // So does a BIT or BOOLEAN subtype with a range.
+            initial = std::move(*left);
         }
     }
     if (declaration.initializer) {
@@ -29668,10 +30145,17 @@ bool HierarchyBuilder::materialize_compiled_vhdl_declaration(
         vhdl_unprotected_shared_signals_.insert(id);
     }
     if (runtime_initializer) {
+        VhdlElaborationReports reports;
         const auto evaluated = evaluate_compiled_vhdl_value(
             working_specialization, *declaration.initializer, id,
             declaration.subtype, working_path, working_signals,
-            working_read_only_signals, container_objects);
+            working_read_only_signals, container_objects, std::nullopt,
+            &reports);
+        // The initial value's reports and assertions report as at run
+        // time; one of severity error or failure stops elaboration.
+        if (issue_compiled_vhdl_elaboration_reports(reports)) {
+            return false;
+        }
         if (!evaluated
             || evaluated->width() != design_.signals_[id].initial_value.width()) {
             report(
@@ -30091,12 +30575,55 @@ bool HierarchyBuilder::validate_compiled_vhdl_context_visibility(
                 }
             }
         }
+        // The packages the unit depends on through an expanded name (8.3,
+        // 13.5: the linker's package references, by stored identity for a
+        // name normalization folded) are evaluated like those its use
+        // clauses name; an uninstantiated package (4.7) is elaborated only
+        // in its instances.
+        for (const auto position : compiled_->references_of(owner.id)) {
+            const auto& reference = compiled_->references()[position];
+            if (reference.owner != owner.id || !reference.target
+                || reference.kind != semantic::CompiledReferenceKind::package) {
+                continue;
+            }
+            const auto* package
+                = compiled_vhdl_unit(*compiled_, *reference.target);
+            if (package == nullptr
+                || package->kind != semantic::vhdl::UnitKind::package
+                || !package->primary_name.empty() || package->id == owner.id) {
+                continue;
+            }
+            if (const auto state = package_state.find(package->id.value());
+                state != package_state.end() && state->second == 2U) {
+                continue;
+            }
+            const bool uninstantiated = !package->package_instance
+                && vhdl_generic_package(*package);
+            if (!uninstantiated) {
+                validate_package(*package, reference.source);
+            }
+        }
     };
 
 
     validate_items(*entity);
     validate_items(architecture);
     return valid;
+}
+
+bool HierarchyBuilder::vhdl_generic_package(const semantic::vhdl::Unit& package)
+{
+    const auto [entry, inserted]
+        = vhdl_generic_packages_.try_emplace(package.id.value(), false);
+    if (inserted) {
+        entry->second = std::ranges::any_of(package.declarations,
+            [&](const semantic::DeclarationId id) {
+                const auto record = compiled_->find_declaration(id);
+                return record && record->vhdl != nullptr
+                    && semantic::vhdl::is_generic_formal(record->vhdl->form);
+            });
+    }
+    return entry->second;
 }
 
 bool HierarchyBuilder::validate_compiled_vhdl_access_type_declarations(
@@ -30395,7 +30922,7 @@ bool HierarchyBuilder::validate_compiled_vhdl_object_composite_types(
                 issues |= inspect(
                     element_subtype(
                         semantic::vhdl::constrained_element_subtype(
-                            subtype, element.name, element.subtype)),
+                            subtype, element)),
                     visiting, false);
             }
         } else if (definition.form
@@ -30665,12 +31192,11 @@ HierarchyBuilder::materialize_compiled_vhdl_generic_actuals(
                 formal->vhdl->scope, std::string { evaluation->path },
                 signals, read_only, containers);
         }
-        // A value with unknown bits came from no complete evaluation. A
-        // std_ulogic composite (a FLOAT) is known when every bit is '0' or
-        // '1'.
-        if (!value
-            || value->to_msb_string().find_first_not_of("01")
-                != std::string::npos) {
+        // An evaluation that completes gives the actual's value, whatever
+        // values of the formal's subtype its elements have ('U', 'X', 'H',
+        // ... of STD_ULOGIC, IEEE 1076-2019 6.5.6.2, 14.4.2.1); one that
+        // does not gives none.
+        if (!value) {
             return std::nullopt;
         }
         return std::pair { std::move(*subtype), std::move(*value) };
@@ -31109,9 +31635,7 @@ HierarchyBuilder::materialize_compiled_vhdl_generic_actuals(
             *formal->vhdl->initializer, *subtype, formal->vhdl->scope,
             std::string { evaluation->path }, signals, read_only,
             containers);
-        if (!value
-            || value->to_msb_string().find_first_not_of("01")
-                != std::string::npos) {
+        if (!value) {
             return std::nullopt;
         }
         semantic::SpecializedHirActualIdentity result;
@@ -31393,6 +31917,20 @@ HierarchyBuilder::materialize_compiled_vhdl_generic_actuals(
                 working_specialization,
                 *formal->vhdl->subtype,
                 formal->vhdl->scope);
+            // A composite generic actual is converted to the formal's
+            // subtype (IEEE 1076-2019 14.3.3.2): an array actual of a static
+            // length takes a constrained formal only with its length.
+            if (const auto formal_type = compiled_vhdl_signal_type(
+                    working_specialization, *formal->vhdl->subtype,
+                    formal->vhdl->scope);
+                formal_type
+                && vhdl_static_actual_length_fits(working_specialization,
+                       *binding.expression, formal_type->vhdl_array.get())
+                    == false) {
+                report_composite_length(record.name, binding.source);
+                child_actuals_valid = false;
+                continue;
+            }
             auto value = working_specialization
                              .evaluate_integral_expression(
                                  *binding.expression);
@@ -31734,16 +32272,7 @@ void HierarchyBuilder::validate_compiled_vhdl_package_instances(
                 continue;
             }
             const auto* package = candidates.front();
-            const auto generic = std::ranges::any_of(
-                package->declarations,
-                [&](const semantic::DeclarationId id) {
-                    const auto record = specialized.find_declaration(id);
-                    if (!record || record->vhdl == nullptr) {
-                        return false;
-                    }
-                    return semantic::vhdl::is_generic_formal(
-                        record->vhdl->form);
-                });
+            const auto generic = vhdl_generic_package(*package);
             if (!generic) {
                 report(
                     "FSIM-ELAB-VHPKG-013",
@@ -33188,10 +33717,11 @@ HierarchyBuilder::compiled_vhdl_formal_boundary_port(
     port.vhdl_standard_mark = compiled_vhdl_standard_mark(*declaration.subtype);
     port.width = *width;
     port.domain = domain;
-    if (const auto type = compiled_vhdl_signal_type(
-            child,
-            *declaration.subtype,
-            declaration.scope)) {
+    const auto type = compiled_vhdl_signal_type(
+        child,
+        *declaration.subtype,
+        declaration.scope);
+    if (type) {
         port.packed_aggregate = !type->packed_members.empty();
         port.vhdl_array = type->vhdl_array;
     }
@@ -33204,8 +33734,31 @@ HierarchyBuilder::compiled_vhdl_formal_boundary_port(
     port.direction = direction;
     port.declaration_source = compiled_source_span(
         *compiled_, declaration.source);
+    // The port's default value is T'LEFT of its subtype (IEEE 1076-2008
+    // 6.4.2.3, 6.5.2), as a VHDL signal declaration's
+    // (materialize_compiled_vhdl_declaration): the other language sees it
+    // until the VHDL side drives the port.
     port.initial = compiled_vhdl_initial_value(
         *declaration.subtype, domain, *width);
+    if (type
+        && (!type->packed_members.empty() || type->enumeration_range
+            || type->vhdl_access || type->vhdl_physical
+            || type->domain == frontend::ValueDomain::Logic9
+            || type->domain == frontend::ValueDomain::Integer)) {
+        port.initial = default_compiled_packed_value(*type, *width);
+    }
+    if (const auto composite = compiled_vhdl_composite_default(
+            child, *declaration.subtype, *width, 0U, false)) {
+        port.initial = *composite;
+    } else if (domain == frontend::ValueDomain::Logic9) {
+        if (auto left = compiled_vhdl_logic9_left(
+                child, *declaration.subtype, *width)) {
+            port.initial = std::move(*left);
+        }
+    } else if (auto left = compiled_vhdl_standard_enumeration_left(
+                   child, *declaration.subtype, *width)) {
+        port.initial = std::move(*left);
+    }
     return port;
 }
 
@@ -34750,12 +35303,16 @@ bool HierarchyBuilder::instantiate_compiled_vhdl_unit_in_stack(
                               **expression)) {
                           continue;
                       }
+                      VhdlElaborationReports reports;
                       const auto evaluated = evaluate_compiled_vhdl_integer(
                           *specialized, **expression,
                           compiled_vhdl_integer_width(*specialized), path,
                           signals, read_only_signals, container_objects,
-                          frontend::ValueDomain::Integer);
-                      if (!evaluated) {
+                          frontend::ValueDomain::Integer, std::nullopt,
+                          &reports);
+                      if (issue_compiled_vhdl_value_reports(reports,
+                              evaluated.has_value())
+                          || !evaluated) {
                           return;
                       }
                       *value = *evaluated;
@@ -34821,10 +35378,13 @@ bool HierarchyBuilder::instantiate_compiled_vhdl_unit_in_stack(
                     *declaration->vhdl)) {
                 return false;
             }
-            // A local package instance's copy is a nested region (4.9), not
-            // a listed declaration: its signals and shared variables are
-            // elaborated here, in declaration order (14.4.2.1).
-            if (declaration->vhdl->form == semantic::vhdl::DeclarationForm::package_instance
+            // A local package instance's copy, or a local package, is a
+            // nested region (4.7, 4.9), not a listed declaration: its signals
+            // and shared variables are elaborated here, in declaration order
+            // (14.4.2.1).
+            if ((declaration->vhdl->form == semantic::vhdl::DeclarationForm::package_instance
+                    || declaration->vhdl->form
+                        == semantic::vhdl::DeclarationForm::package_declaration)
                 && !materialize_compiled_vhdl_region_package_copies(*specialized, path,
                     std::span<const semantic::DeclarationId> { &declaration_id, 1U },
                     signals, container_objects, architecture.standard,
@@ -35147,7 +35707,29 @@ bool HierarchyBuilder::instantiate_compiled_vhdl_unit_in_stack(
         *entity, architecture, *specialized, signals, path, specialization);
     record_vhdl_toggle_coverage_signals(
         design_.specializations_.size(), *entity, architecture, signals);
+    // The ports its parent associated just before are this instance's, and
+    // the instance being elaborated is its parent (IEEE 1076-2019 14.5.4).
+    tag_vhdl_port_sources(specialization_id);
+    if (vhdl_specialization_parents_.size() <= specialization_index) {
+        vhdl_specialization_parents_.resize(specialization_index + 1U,
+            std::numeric_limits<SpecializationId>::max());
+    }
+    vhdl_specialization_parents_[specialization_index]
+        = vhdl_instantiation_stack_.empty()
+        ? std::numeric_limits<SpecializationId>::max()
+        : vhdl_instantiation_stack_.back();
     design_.specializations_.push_back(std::move(specialization));
+    vhdl_instantiation_stack_.push_back(specialization_id);
+    struct InstantiationScope {
+        std::vector<SpecializationId>& stack;
+        explicit InstantiationScope(std::vector<SpecializationId>& entered)
+            : stack(entered)
+        {
+        }
+        InstantiationScope(const InstantiationScope&) = delete;
+        InstantiationScope& operator=(const InstantiationScope&) = delete;
+        ~InstantiationScope() { stack.pop_back(); }
+    } instantiation_scope { vhdl_instantiation_stack_ };
 
     auto instance_materializations
         = collect_compiled_vhdl_instance_worklist(
@@ -35733,6 +36315,9 @@ bool HierarchyBuilder::instantiate_compiled_vhdl_unit_in_stack(
             }
         }
         SignalMap child_aliases;
+        // The port sources recorded from here on are the child's
+        // (tag_vhdl_port_sources).
+        vhdl_port_sources_untagged_ = vhdl_port_source_log_.size();
         if (!materialize_compiled_vhdl_port_associations(
                 CompiledVhdlPortAssociationContext {
                     .architecture = architecture,
@@ -36136,10 +36721,21 @@ bool HierarchyBuilder::lower_compiled_vhdl_unit_processes(
                         process_id))) {
                 return false;
             }
+            const auto diagnostics_before = diagnostics_.size();
             auto lowered = lower_cached_vhdl_occurrence(
                 entity, owner, specialized, lowerer,
                 semantic::StatementId { }, path, 0U, process_id);
             if (!lowered) {
+                // The process's lowering reported the error that stops it
+                // (a declaration's or a statement's): no second one.
+                if (std::any_of(diagnostics_.begin()
+                            + static_cast<std::ptrdiff_t>(diagnostics_before),
+                        diagnostics_.end(), [](const Diagnostic& diagnostic) {
+                            return diagnostic.severity
+                                == DiagnosticSeverity::error;
+                        })) {
+                    return false;
+                }
                 const auto process_name = process
                         && process->vhdl != nullptr
                         && !process->vhdl->name.empty()
@@ -36186,7 +36782,88 @@ bool HierarchyBuilder::lower_compiled_vhdl_unit_processes(
         || !lower_processes(architecture)) {
         return false;
     }
+    // A verification unit bound to the entity or to this architecture of it
+    // runs in each instance (IEEE 1850-2010 7.2, 7.2.1): its sampling
+    // processes are lowered here, its names those of the bound unit.
+    for (const auto* verification :
+        bound_vhdl_verification_units(entity, architecture)) {
+        if (!lower_processes(*verification)) {
+            return false;
+        }
+    }
     return true;
+}
+
+namespace {
+
+// The key of the unit a verification unit is bound to: its library, the
+// entity and the architecture (empty for an entity binding), as symbols of
+// their identifiers (IEEE 1076-2019 15.4).
+[[nodiscard]] std::string bound_vhdl_verification_key(
+    const std::string_view library, const std::string_view entity,
+    const std::string_view architecture)
+{
+    const auto symbol = [](const std::string_view text) {
+        return text.empty()
+            ? std::string { }
+            : std::to_string(support::vhdl_symbol(text).index());
+    };
+    return symbol(library.empty() ? std::string_view { "work" } : library)
+        + '\n' + symbol(entity) + '\n' + symbol(architecture);
+}
+
+} // namespace
+
+const std::vector<const semantic::vhdl::Unit*>&
+HierarchyBuilder::bound_vhdl_verification_units(
+    const semantic::vhdl::Unit& entity,
+    const semantic::vhdl::Unit& architecture)
+{
+    if (!vhdl_verification_units_) {
+        auto& units = vhdl_verification_units_.emplace();
+        for (const auto& unit : compiled_->vhdl_units()) {
+            if (unit.kind != semantic::vhdl::UnitKind::psl_verification_unit
+                || !unit.psl_verification_unit || unit.processes.empty()) {
+                continue;
+            }
+            if (const auto target = semantic::vhdl::psl_binding_target(
+                    *unit.psl_verification_unit)) {
+                units[bound_vhdl_verification_key(unit.library,
+                          target->entity, target->architecture)]
+                    .push_back(&unit);
+            }
+        }
+    }
+    static const std::vector<const semantic::vhdl::Unit*> none;
+    const auto encoded = [](const semantic::vhdl::Unit& unit) {
+        return support::encode_vhdl_identifier(unit.name, unit.extended_name);
+    };
+    const auto entity_key = bound_vhdl_verification_key(
+        entity.library, encoded(entity), { });
+    const auto architecture_key = bound_vhdl_verification_key(
+        entity.library, encoded(entity), encoded(architecture));
+    const auto by_entity = vhdl_verification_units_->find(entity_key);
+    const auto by_architecture = vhdl_verification_units_->find(architecture_key);
+    if (by_architecture == vhdl_verification_units_->end()) {
+        return by_entity == vhdl_verification_units_->end() ? none : by_entity->second;
+    }
+    if (by_entity == vhdl_verification_units_->end()) {
+        return by_architecture->second;
+    }
+    // Both: one list per (entity, architecture), in unit order.
+    const auto merged_key = architecture_key + "\n*";
+    if (const auto found = vhdl_verification_units_->find(merged_key);
+        found != vhdl_verification_units_->end()) {
+        return found->second;
+    }
+    auto merged = by_entity->second;
+    merged.insert(merged.end(), by_architecture->second.begin(),
+        by_architecture->second.end());
+    std::ranges::sort(merged, [](const auto* left, const auto* right) {
+        return left->id.value() < right->id.value();
+    });
+    return vhdl_verification_units_->emplace(merged_key, std::move(merged))
+        .first->second;
 }
 
 bool HierarchyBuilder::materialize_compiled_vhdl_port_associations(
@@ -38300,6 +38977,9 @@ bool HierarchyBuilder::instantiate_compiled_systemverilog_vhdl_child(
         // A VHDL instantiation keeps the rule of 6.5.6.3.
         SignalMap child_aliases;
         std::vector<ProcessId> boundary_processes;
+        // The port sources recorded from here on are the child's
+        // (tag_vhdl_port_sources).
+        vhdl_port_sources_untagged_ = vhdl_port_source_log_.size();
         for (const auto& binding : port_bindings.bindings) {
             const auto formal = child_specialization->find_declaration(
                 binding.formal);
@@ -38575,7 +39255,7 @@ bool HierarchyBuilder::instantiate_compiled_systemverilog_vhdl_child(
                         ? *port_default
                         : runtime::collapse_to_logic4(*port_default);
                 }
-                vhdl_port_sources_[*actual_signal].push_back(
+                record_vhdl_port_source(*actual_signal,
                     VhdlPortSource { child_path, std::move(port_default) });
             }
             child_aliases.emplace(declaration.name, *formal_signal);
@@ -38980,6 +39660,12 @@ bool HierarchyBuilder::materialize_compiled_vhdl_generated_block(
     std::vector<std::optional<std::pair<
         semantic::ExpressionId, semantic::SourceSpanId>>>
         block_view_actuals(block_ports.size());
+    // An out or buffer port associated part by part keeps its own signal;
+    // each part drives the actual associated with it (IEEE 1076-2019
+    // 6.5.7.1, 11.2).
+    std::vector<std::optional<std::pair<
+        semantic::ExpressionId, semantic::SourceSpanId>>>
+        block_group_actuals(block_ports.size());
     for (const auto& association : region.port_map) {
         const semantic::vhdl::Declaration* formal = nullptr;
         std::optional<std::size_t> formal_index;
@@ -39135,6 +39821,29 @@ bool HierarchyBuilder::materialize_compiled_vhdl_generated_block(
             stored = std::move(replacement);
             block_ports[*formal_index] = &stored;
             association_materialized_block_ports.push_back(stored.id);
+            continue;
+        }
+        // An out or buffer port associated by subelements (`bo.a => s`):
+        // the port is a signal of its own whose parts each drive their
+        // actual, one source of it (IEEE 1076-2019 6.5.7.1, 14.7.3.1); the
+        // port's effective value is its driving value (14.7.3.3 e), which
+        // the block reads back (a buffer port, 6.5.2). An inout port so
+        // associated takes its effective value from its actuals while only
+        // its own drivers give its driving value (14.7.3.2-3): it is split
+        // as an instance's inout formal is (an input conversion from the
+        // actuals, a driving-value mirror and an output adapter from the
+        // mirror to each part's actual), never two copies of the actuals.
+        if ((formal->direction == semantic::vhdl::Direction::output
+                || formal->direction == semantic::vhdl::Direction::buffer
+                || formal->direction == semantic::vhdl::Direction::inout)
+            && actual->vhdl->kind == semantic::vhdl::ExpressionKind::aggregate
+            && actual->vhdl->marker
+                == support::ExpressionMarker::vhdl_formal_subelements) {
+            local_block_ports[*formal_index] = true;
+            block_group_actuals[*formal_index] = std::pair {
+                *association.expression,
+                association.source,
+            };
             continue;
         }
         if (writable_formal
@@ -39433,6 +40142,180 @@ bool HierarchyBuilder::materialize_compiled_vhdl_generated_block(
         block_ports[port_index] = &stored;
         return true;
     };
+    // The routes of an out or buffer port `formal` (signal `formal_signal`)
+    // associated part by part, `group` being its combined subelement
+    // association (IEEE 1076-2019 6.5.7.1, 11.2): each part copies one way,
+    // from the port to the whole signal its actual names, one source of
+    // that signal (14.7.3.1). A part is the record element analysis stored
+    // for the formal part's selector (AggregateAssociation::record_element,
+    // by the element's lexical identity, 15.4.3); a further selector
+    // (`bo.n.x`) selects into that element. nullopt when a part is not a
+    // record element or its actual is not a whole signal of the part's
+    // width.
+    using BlockRoute = VhdlHirMaterialization::BlockViewRoute;
+    const auto block_group_routes = [&](const semantic::vhdl::Declaration& formal,
+                                        const SignalId formal_signal,
+                                        const semantic::ExpressionId group)
+        -> std::optional<std::vector<BlockRoute>> {
+        const auto& specialization = materialization.specialization;
+        if (!formal.subtype || formal_signal >= design_.signal_info_.size()
+            || formal_signal >= design_.signals_.size()) {
+            return std::nullopt;
+        }
+        const auto& formal_info = design_.signal_info_[formal_signal];
+        auto root_type = compiled_vhdl_signal_type(
+            specialization, *formal.subtype, formal.scope);
+        if (!root_type) {
+            return std::nullopt;
+        }
+        // A formal with an unconstrained element takes the elaborated
+        // layout of its signal (IEEE 1076-2019 6.5.6.3, 5.3.3).
+        if (!formal_info.packed_members.empty()
+            && std::ranges::any_of(root_type->packed_members,
+                [](const PackedMemberMetadata& member) {
+                    const auto member_width
+                        = compiled_vhdl_mode_view_member_type(member).width();
+                    return !member_width || *member_width == 0U;
+                })) {
+            root_type->packed_members = formal_info.packed_members;
+            root_type->packed_range = formal_info.packed_range;
+        }
+        // The record type a subtype denotes, through its subtypes.
+        const auto record_of = [&](const semantic::vhdl::SubtypeIndication& subtype)
+            -> const semantic::vhdl::TypeDefinition* {
+            auto type_id = subtype.type_mark.target;
+            std::unordered_set<std::uint32_t> visiting;
+            while (type_id.valid() && visiting.insert(type_id.value()).second) {
+                const auto type = specialization.find_type(type_id);
+                if (!type || type->vhdl == nullptr) {
+                    return nullptr;
+                }
+                if (type->vhdl->form == semantic::vhdl::TypeForm::record) {
+                    return type->vhdl;
+                }
+                if (type->vhdl->form != semantic::vhdl::TypeForm::subtype
+                    && type->vhdl->form != semantic::vhdl::TypeForm::alias) {
+                    return nullptr;
+                }
+                type_id = type->vhdl->base.type_mark.target;
+            }
+            return nullptr;
+        };
+        // A record level of the port: its subtype, its record type, its
+        // packed layout and its place in the port's storage.
+        struct Level {
+            semantic::vhdl::SubtypeIndication subtype;
+            const semantic::vhdl::TypeDefinition* record { };
+            const PackedTypeMetadata* type { };
+            std::uint64_t offset { };
+        };
+        std::vector<BlockRoute> routes;
+        bool valid { true };
+        const auto visit = [&](const auto& self,
+                               const semantic::vhdl::Expression& aggregate,
+                               const Level& level) -> void {
+            // A packed record has one member per element of its record
+            // type, in the order of its elements (compiled_vhdl_signal_type).
+            if (level.record == nullptr || level.type == nullptr
+                || level.type->packed_members.size()
+                    != level.record->record_elements.size()) {
+                valid = false;
+                return;
+            }
+            for (const auto& association : aggregate.associations) {
+                if (!valid) {
+                    return;
+                }
+                const auto value = specialization.find_expression(
+                    association.value);
+                if (!value || value->vhdl == nullptr
+                    || !association.record_element
+                    || *association.record_element
+                        >= level.type->packed_members.size()) {
+                    valid = false;
+                    return;
+                }
+                const auto position = *association.record_element;
+                const auto& member = level.type->packed_members[position];
+                const auto member_type
+                    = compiled_vhdl_mode_view_member_type(member);
+                // The element's subtype with the level's element
+                // constraints (5.3.3) gives the part's width.
+                auto element_subtype = compiled_vhdl_link_subtype(
+                    specialization,
+                    semantic::vhdl::constrained_element_subtype(
+                        level.subtype, level.record->record_elements[position]),
+                    formal.scope);
+                const auto element_layout = compiled_vhdl_named_signal_layout(
+                    specialization, element_subtype, formal.scope);
+                const auto member_width
+                    = element_layout && element_layout->width != 0U
+                    ? std::optional<std::uint64_t> { element_layout->width }
+                    : member_type.width();
+                if (!member_width || *member_width == 0U
+                    || member.lsb_offset > formal_info.width
+                    || level.offset > formal_info.width - member.lsb_offset
+                    || *member_width
+                        > formal_info.width - (level.offset + member.lsb_offset)) {
+                    valid = false;
+                    return;
+                }
+                const auto member_offset = level.offset + member.lsb_offset;
+                if (value->vhdl->kind == semantic::vhdl::ExpressionKind::aggregate
+                    && (value->vhdl->marker
+                            == support::ExpressionMarker::vhdl_formal_subelements
+                        || value->vhdl->marker
+                            == support::ExpressionMarker::
+                                vhdl_formal_subelements_nested)) {
+                    const auto* const nested_record = record_of(element_subtype);
+                    const Level nested { std::move(element_subtype),
+                        nested_record, &member_type, member_offset };
+                    support::with_stack(
+                        [&] { return self(self, *value->vhdl, nested); });
+                    continue;
+                }
+                // An OPEN part is left unassociated (6.5.7.1).
+                if (semantic::vhdl::open_actual(*value->vhdl)) {
+                    continue;
+                }
+                if (value->vhdl->kind != semantic::vhdl::ExpressionKind::name) {
+                    valid = false;
+                    return;
+                }
+                // The actual is the signal its analyzed name denotes (12.3);
+                // the part and the signal are of one layout.
+                const auto signal_id = compiled_vhdl_name_signal(
+                    *parent_signals, *value->vhdl, "block port part actual");
+                if (!signal_id || *signal_id >= design_.signal_info_.size()
+                    || *signal_id >= design_.signals_.size()
+                    || design_.signal_info_[*signal_id].width != *member_width
+                    || *member_width > std::numeric_limits<std::uint32_t>::max()
+                    || member_offset > std::numeric_limits<std::uint32_t>::max()) {
+                    valid = false;
+                    return;
+                }
+                routes.push_back(BlockRoute { formal_signal,
+                    static_cast<std::uint32_t>(member_offset), *signal_id, 0U,
+                    static_cast<std::uint32_t>(*member_width) });
+            }
+        };
+        const auto aggregate = specialization.find_expression(group);
+        if (!aggregate || aggregate->vhdl == nullptr
+            || aggregate->vhdl->kind != semantic::vhdl::ExpressionKind::aggregate
+            || aggregate->vhdl->marker
+                != support::ExpressionMarker::vhdl_formal_subelements) {
+            return std::nullopt;
+        }
+        auto root_subtype = compiled_vhdl_link_subtype(
+            specialization, *formal.subtype, formal.scope);
+        const auto* const root_record = record_of(root_subtype);
+        visit(visit, *aggregate->vhdl,
+            Level { std::move(root_subtype), root_record, &*root_type, 0U });
+        if (!valid || routes.empty()) {
+            return std::nullopt;
+        }
+        return routes;
+    };
     for (std::size_t index = block_ports.size(); index-- > 0U;) {
         if (!local_block_ports[index]) {
             continue;
@@ -39482,6 +40365,58 @@ bool HierarchyBuilder::materialize_compiled_vhdl_generated_block(
                     materialization.block_view_routes.end(),
                     routes->begin(), routes->end());
             }
+            continue;
+        }
+        // An inout port associated by subelements is split as an instance's
+        // inout formal is (IEEE 1076-2019 6.5.7.1, 14.7.3.2-3): its
+        // effective value is the conversion of its actuals (the input
+        // adapter), its driving value its own drivers' (the mirror), which
+        // the output adapter carries to each part's actual. The pair of
+        // adapters naming one port tells the generated region's lowering
+        // to split it (lower_compiled_vhdl_generated_processes).
+        if (block_group_actuals[index]
+            && port->direction == semantic::vhdl::Direction::inout) {
+            if (!port_signal) {
+                report(
+                    "FSIM-ELAB-HIR-001",
+                    "compiled VHDL block inout port '" + port->name
+                        + "' has no materialized signal",
+                    compiled_source_span(
+                        *compiled_, block_group_actuals[index]->second));
+                return false;
+            }
+            materialization.block_input_adapters.push_back({
+                block_group_actuals[index]->first,
+                *port_signal,
+                port->subtype,
+                block_group_actuals[index]->second,
+            });
+            materialization.block_output_adapters.push_back({
+                *port_signal,
+                block_group_actuals[index]->first,
+                block_group_actuals[index]->second,
+            });
+            continue;
+        }
+        if (block_group_actuals[index]) {
+            const auto routes = port_signal
+                ? block_group_routes(*port, *port_signal,
+                      block_group_actuals[index]->first)
+                : std::nullopt;
+            if (!routes) {
+                report(
+                    "FSIM-ELAB-VHBLOCK-002",
+                    "output or buffer block port '" + port->name
+                        + "' associated by subelements requires each part "
+                          "to be a record element associated with a whole "
+                          "signal of its width",
+                    compiled_source_span(
+                        *compiled_, block_group_actuals[index]->second));
+                return false;
+            }
+            materialization.block_view_routes.insert(
+                materialization.block_view_routes.end(),
+                routes->begin(), routes->end());
             continue;
         }
         if (block_output_drivers[index]) {

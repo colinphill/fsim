@@ -1,0 +1,23 @@
+-- Compiled before mixed_vhdl_out_port_range_left_20261127.sv into the same library.
+-- SPDX-License-Identifier: Apache-2.0
+-- Out ports of range-constrained subtypes, driven only after 10 ns.
+library ieee;
+use ieee.std_logic_1164.all;
+
+entity mixed_vhdl_out_port_range_left_20261127_source is
+  port (i : out integer range 5 to 9;
+        b : out bit range '1' to '1';
+        x : out X01);
+end entity;
+
+architecture rtl of mixed_vhdl_out_port_range_left_20261127_source is
+begin
+  process
+  begin
+    wait for 10 ns;
+    i <= 7;
+    b <= '1';
+    x <= '0';
+    wait;
+  end process;
+end architecture;

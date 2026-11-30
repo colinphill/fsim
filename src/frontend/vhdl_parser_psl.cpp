@@ -92,32 +92,84 @@ bool VhdlParser::parse_vhdl_psl_declaration(DesignUnit& unit)
     if (!default_clock && match(TokenKind::LeftParen)) {
         std::vector<Token> formal_tokens;
         std::size_t nested = 0;
+        // Formal_Parameter ::= Param_Spec PSL_Identifier { , PSL_Identifier }
+        // (IEEE 1850-2010 6.5, Syntax 6-57); Param_Spec ::= const
+        // | [const | mutable] Value_Parameter | Temporal_Parameter, with
+        // Value_Parameter ::= hdltype HDL_VARIABLE_TYPE | boolean | bit
+        // | bitvector | numeric | string and Temporal_Parameter ::= sequence
+        // | property (PSL keywords, 4.2.1: compared lexically).
         const auto flush_formal = [&]() {
             if (formal_tokens.empty()) {
                 error(current(), "FSIM-VHDL-PSL-005",
                     "a PSL formal parameter cannot be empty");
                 return;
             }
-            if (formal_tokens.front().kind != TokenKind::Identifier) {
+            // The identifier list ends the formal parameter.
+            auto first_name = formal_tokens.size();
+            while (first_name != 0U
+                && formal_tokens[first_name - 1U].kind == TokenKind::Identifier) {
+                --first_name;
+                if (first_name == 0U
+                    || formal_tokens[first_name - 1U].kind != TokenKind::Comma) {
+                    break;
+                }
+                --first_name;
+            }
+            const auto word = [&](const std::size_t index) {
+                return index < first_name
+                        && formal_tokens[index].kind == TokenKind::Identifier
+                    ? vhdl_name(formal_tokens[index].text)
+                    : std::string { };
+            };
+            const auto value_class = [](const std::string& text) {
+                return text == "boolean" || text == "bit" || text == "bitvector"
+                    || text == "numeric" || text == "string";
+            };
+            std::size_t spec_end { };
+            const auto head = word(0U);
+            if (head == "sequence" || head == "property") {
+                spec_end = 1U;
+            } else if (head == "hdltype") {
+                spec_end = first_name;
+            } else if (head == "const" || head == "mutable") {
+                const auto next = word(1U);
+                spec_end = value_class(next) ? 2U
+                    : next == "hdltype" ? first_name
+                    : head == "const" ? 1U : 0U;
+            } else if (value_class(head)) {
+                spec_end = 1U;
+            }
+            const bool hdl_type = head == "hdltype" || word(1U) == "hdltype";
+            if (spec_end == 0U || spec_end != first_name
+                || first_name >= formal_tokens.size()
+                || (hdl_type && first_name < (head == "hdltype" ? 2U : 3U))) {
                 error(formal_tokens.front(), "FSIM-VHDL-PSL-005",
-                    "a PSL formal parameter requires an identifier");
+                    "a PSL formal parameter is a parameter kind (const, "
+                    "mutable, hdltype, boolean, bit, bitvector, numeric, "
+                    "string, sequence or property) followed by its "
+                    "identifiers (IEEE 1850-2010 6.5)");
                 formal_tokens.clear();
                 return;
             }
-            VhdlPslFormal formal;
-            formal.name = vhdl_name(formal_tokens.front().text);
-            formal.name_token = formal_tokens.front();
-            formal.profile_tokens.assign(
-                formal_tokens.begin() + 1, formal_tokens.end());
-            formal.span = span_from(formal_tokens.front(), formal_tokens.back());
-            if (std::ranges::any_of(
-                    declaration.formals, [&](const auto& existing) {
-                        return existing.name == formal.name;
-                    })) {
-                error(formal.name_token, "FSIM-VHDL-PSL-005",
-                    "duplicate PSL formal parameter '" + formal.name + "'");
-            } else {
-                declaration.formals.push_back(std::move(formal));
+            for (auto index = first_name; index < formal_tokens.size();
+                 index += 2U) {
+                VhdlPslFormal formal;
+                formal.name = vhdl_name(formal_tokens[index].text);
+                formal.name_token = formal_tokens[index];
+                formal.profile_tokens.assign(
+                    formal_tokens.begin(),
+                    formal_tokens.begin()
+                        + static_cast<std::ptrdiff_t>(first_name));
+                formal.span = span_from(formal_tokens.front(), formal_tokens[index]);
+                if (std::ranges::any_of(
+                        declaration.formals, [&](const auto& existing) {
+                            return existing.name == formal.name;
+                        })) {
+                    error(formal.name_token, "FSIM-VHDL-PSL-005",
+                        "duplicate PSL formal parameter '" + formal.name + "'");
+                } else {
+                    declaration.formals.push_back(std::move(formal));
+                }
             }
             formal_tokens.clear();
         };
@@ -128,7 +180,7 @@ bool VhdlParser::parse_vhdl_psl_declaration(DesignUnit& unit)
                 (void)advance();
                 break;
             }
-            if (at(TokenKind::Comma) && nested == 0) {
+            if (at(TokenKind::Semicolon) && nested == 0) {
                 flush_formal();
                 (void)advance();
                 continue;
@@ -154,11 +206,11 @@ bool VhdlParser::parse_vhdl_psl_declaration(DesignUnit& unit)
     }
 
     skip_vhdl_psl_markers();
-    const bool has_separator = match_keyword("is", true)
-        || match(TokenKind::Assign) || match(TokenKind::ColonEqual);
-    if (!has_separator) {
+    // DEF_SYM is `is` in the VHDL flavor (IEEE 1850-2010 4.3.2.9,
+    // Syntax 4-10); `=` and `:=` are other flavors' DEF_SYM.
+    if (!match_keyword("is", true)) {
         error(current(), "FSIM-VHDL-PSL-002",
-            "a PSL declaration requires 'is', '=' or ':='");
+            "a PSL declaration requires 'is' (IEEE 1850-2010 4.3.2.9)");
     }
 
     std::size_t nesting = 0;
@@ -291,9 +343,25 @@ bool VhdlParser::parse_vhdl_psl_directive(
     skip_vhdl_psl_markers();
     (void)match_keyword("property", true);
     std::size_t nesting = 0;
+    // IEEE 1850-2010 7.1.1, 7.1.4 (1076-2019 11.1, 11.5 NOTE 4): an assert
+    // or cover directive is `assert Property [ report String ] ;`; the
+    // reserved word `report` ends the property at nesting level 0, and the
+    // String (a VHDL expression of type STRING, 1850 5.1.3) runs to the
+    // terminating ';'. Assume and restrict directives have no report clause.
+    bool report_clause = false;
     while (!at_end()) {
         skip_vhdl_psl_markers();
         if (at(TokenKind::Semicolon) && nesting == 0) {
+            break;
+        }
+        if (nesting == 0 && keyword("report", 0, true)) {
+            report_clause = true;
+            break;
+        }
+        // A PSL directive has no severity clause (1850-2010 7.1; 1076-2019
+        // 11.5 NOTE 4 names only `report`): the reserved word ends the
+        // property and the directive is not terminated by it.
+        if (keyword("severity", 0, true)) {
             break;
         }
         if (at(TokenKind::LeftParen) || at(TokenKind::LeftBracket)
@@ -308,8 +376,49 @@ bool VhdlParser::parse_vhdl_psl_directive(
         }
         directive.property_tokens.push_back(advance());
     }
+    bool report_valid = true;
+    if (report_clause) {
+        const auto report = advance();
+        std::vector<Token> report_tokens;
+        std::size_t report_nesting = 0;
+        while (!at_end()) {
+            skip_vhdl_psl_markers();
+            if ((at(TokenKind::Semicolon) && report_nesting == 0)
+                || keyword("severity", 0, true)) {
+                break;
+            }
+            if (at(TokenKind::LeftParen)) {
+                ++report_nesting;
+            } else if (at(TokenKind::RightParen)) {
+                if (report_nesting == 0) {
+                    break;
+                }
+                --report_nesting;
+            }
+            report_tokens.push_back(advance());
+        }
+        report_valid = !report_tokens.empty()
+            && (directive.kind == VhdlPslDirectiveKind::Assert
+                || directive.kind == VhdlPslDirectiveKind::Cover);
+        if (!report_valid) {
+            error(report, "FSIM-VHDL-PSL-006",
+                "a PSL report clause requires a String and belongs to an "
+                "assert or cover directive only (IEEE 1850-2010 7.1)");
+        } else {
+            directive.report_tokens = std::move(report_tokens);
+        }
+    }
+    if (keyword("severity", 0, true)) {
+        error(current(), "FSIM-VHDL-PSL-006",
+            "a PSL directive has no severity clause; it ends after its "
+            "property or report String (IEEE 1850-2010 7.1)");
+        report_valid = false;
+        while (!at_end() && !at(TokenKind::Semicolon)) {
+            (void)advance();
+        }
+    }
     const bool terminated = match(TokenKind::Semicolon);
-    if (directive.property_tokens.empty() || !terminated) {
+    if (report_valid && (directive.property_tokens.empty() || !terminated)) {
         error(start, "FSIM-VHDL-PSL-006",
             "a PSL directive requires a property and terminating ';'");
     }
@@ -332,6 +441,8 @@ DesignUnit VhdlParser::parse_vhdl_psl_verification_unit(
     const Token& start, const bool comment_embedded)
 {
     DesignUnit unit;
+    const VhdlDeclarationIndexes::Frame unit_declarations{
+        declaration_indexes_, unit};
     unit.kind = UnitKind::VhdlPslVerificationUnit;
     unit.language = Language::Vhdl2008;
     unit.vhdl_psl_verification_unit = VhdlPslVerificationUnit {
@@ -372,6 +483,15 @@ DesignUnit VhdlParser::parse_vhdl_psl_verification_unit(
             || unit.vhdl_psl_verification_unit->target_tokens.empty()) {
             error(start, "FSIM-VHDL-PSL-001",
                 "a PSL verification-unit target is empty or unbalanced");
+        }
+        // The entity the unit is bound to is its primary unit name: the unit
+        // depends on it and runs in its instances (IEEE 1850-2010 7.2).
+        const auto& target = unit.vhdl_psl_verification_unit->target_tokens;
+        if (depth == 0 && (target.size() == 1U || target.size() == 4U)
+            && target.front().kind == TokenKind::Identifier) {
+            unit.primary_name = vhdl_name(target.front().text);
+            unit.vhdl_extended_primary_name
+                = support::is_extended_vhdl_identifier(target.front().text);
         }
     }
 

@@ -312,6 +312,258 @@ void test_recompilation_removes_old_names_and_rolls_back_errors()
     assert_output(simulate(), "WORKSPACE_RENAMED");
 }
 
+// A typedef of the consumer's source that names a class of a separately
+// compiled package selects that class's specialization in a class scope
+// name: a compilation-unit typedef (`other_id::create()`, IEEE 1800-2023
+// 3.12.1, 6.18), a typedef member of a compilation-unit class
+// (`mine::type_id::create()`, 8.23) and a block typedef, for methods and
+// static properties (8.25.1; gate BD2 m45, F-K-SV40: analysis stored no
+// selection and lowering failed with FSIM-ELAB-HIR-001). Verified on Vivado
+// xsim 2025.2.1: "SV40 v=3 5 name=mine other local made=1 1".
+void test_library_class_through_source_typedefs()
+{
+    Directory directory;
+    write_file("lib_registry.sv", R"(package lib_registry_pkg;
+  class registry #(type T = int, string Tname = "<unknown>");
+    typedef registry #(T, Tname) this_type;
+    static int made = 0;
+    local static this_type me = get();
+    static function this_type get();
+      if (me == null) begin
+        me = new();
+        made++;
+      end
+      return me;
+    endfunction
+    static function T create();
+      T obj = new();
+      return obj;
+    endfunction
+    static function string name(); return Tname; endfunction
+  endclass
+endpackage
+)");
+    invoke({ "compile", "--quiet", "lib_registry.sv" });
+    fs::remove("lib_registry.sv");
+    write_file("registry_user.sv", R"(import lib_registry_pkg::*;
+class mine;
+  typedef registry #(mine, "mine") type_id;
+  int v = 3;
+endclass
+class other;
+  int v = 5;
+endclass
+typedef registry #(other, "other") other_id;
+module registry_top;
+  initial begin
+    static mine m = mine::type_id::create();
+    static other o = other_id::create();
+    typedef registry #(mine, "local") local_id;
+    $display("SV40 v=%0d %0d name=%s %s %s made=%0d %0d", m.v, o.v,
+      mine::type_id::name(), other_id::name(), local_id::name(),
+      mine::type_id::made, other_id::made);
+  end
+endmodule
+)");
+    invoke({ "compile", "--quiet", "registry_user.sv" });
+    elaborate({ "registry_top" });
+    assert_output(simulate(), "SV40 v=3 5 name=mine other local made=1 1");
+}
+
+// IEEE 1850-2010 7.2, 7.2.1: a verification unit is a library unit bound
+// to an entity or an entity and architecture analyzed before it, possibly
+// from another design file (F-K-V153): an architecture-bound unit names the
+// architecture's signals, an entity-bound one the entity's, and both run in
+// the instances of the bound unit. A unit whose bound entity is not yet
+// analyzed is an analysis-order error (IEEE 1076-2019 13.5).
+void test_vhdl_psl_vunit_bound_from_another_file()
+{
+    Directory directory;
+    write_file("vunit_dut.vhd", R"(entity vunit_dut is
+  signal clk : bit := '0';
+  signal a : bit := '0';
+end;
+architecture rtl of vunit_dut is
+  signal b : bit := '0';
+begin
+  clk <= not clk after 5 ns when now < 100 ns;
+  process begin
+    wait for 22 ns; a <= '1'; wait for 10 ns; a <= '0'; wait;
+  end process;
+end;
+)");
+    invoke({ "compile", "--quiet", "vunit_dut.vhd" });
+    fs::remove("vunit_dut.vhd");
+    write_file("vunit_bound.vhd", R"(vunit arch_bound (vunit_dut(rtl)) {
+  default clock is rising_edge(clk);
+  assert always (a -> next b) report "V153 arch-bound failed";
+}
+vunit entity_bound (vunit_dut) {
+  default clock is rising_edge(clk);
+  assert always (a -> next a) report "V153 entity-bound failed";
+}
+)");
+    invoke({ "compile", "--quiet", "vunit_bound.vhd" });
+    elaborate({ "vunit_dut" });
+    const auto run = simulate();
+    assert_output(run, "V153 arch-bound failed");
+    assert_output(run, "V153 entity-bound failed");
+    write_file("vunit_early.vhd", R"(vunit early (vunit_later) {
+  assert always (true);
+}
+)");
+    const auto early = invoke({ "compile", "--quiet", "vunit_early.vhd" }, false);
+    assert(early.error.find("FSIM-FE-VHORDER-007") != std::string::npos);
+}
+
+// The container properties of a class compiled in an earlier compilation are
+// the same objects as those of a class of the source set (IEEE 1800-2023
+// 7.4, 7.5, 7.8, 7.10, 8.9): elements, whole-array assignment, and the
+// container methods (F-K-SV45: an element write read back 0, a string-keyed
+// write and queue methods were rejected). Values verified on Vivado xsim
+// 2025.2.1.
+void test_sv_library_class_container_properties_from_another_file()
+{
+    Directory directory;
+    write_file("container_lib.sv", R"(package container_lib;
+  class key;
+    int id;
+    function new(int i); id = i; endfunction
+  endclass
+  class store;
+    int by_key[key];
+    int by_name[string];
+    int fixed[3];
+    int q[$];
+    int dyn[];
+    int m[2][3];
+    key hq[$];
+    static int sfixed[2];
+  endclass
+endpackage
+)");
+    invoke({ "compile", "--quiet", "container_lib.sv" });
+    fs::remove("container_lib.sv");
+    write_file("container_user.sv", R"(import container_lib::*;
+module container_top;
+  initial begin
+    static store st = new;
+    static key k1 = new(4);
+    static key k;
+    st.fixed[1] = 6;
+    st.by_name["a"] = 3;
+    st.by_key[k1] = 7;
+    st.q.push_back(4); st.q.push_back(5);
+    $display("SV45 A %0d %0d %0d %0d %0d %0d %0d %0d", st.fixed[1],
+        st.by_name["a"], st.by_name.num(), st.by_name.exists("a"),
+        st.by_key[k1], st.q[0], st.q.size(), st.q[1]);
+    st.fixed = '{5, 6, 7};
+    st.dyn = new[2]; st.dyn[1] = 9;
+    store::sfixed[1] = 8;
+    st.m[1][2] = 4;
+    $display("SV45 B %0d %0d %0d %0d %0d %0d %0d", st.fixed[0], st.fixed[2],
+        st.dyn[1], st.dyn.size(), store::sfixed[1], st.m[1][2], st.q.sum());
+    st.hq.push_back(null); st.hq[0] = new(3); k = new(5); st.hq.push_back(k);
+    k = st.hq.pop_front();
+    $display("SV45 C %0d %0d %0d", k.id, st.hq[0].id, st.hq.size());
+  end
+endmodule
+)");
+    invoke({ "compile", "--quiet", "container_user.sv" });
+    elaborate({ "container_top" });
+    const auto run = simulate();
+    assert_output(run, "SV45 A 6 3 1 1 7 4 2 5");
+    assert_output(run, "SV45 B 5 7 9 2 8 4 9");
+    assert_output(run, "SV45 C 3 5 1");
+}
+
+// A foreach over an associative collection of a package compiled earlier
+// iterates its indices in order with a loop variable of the index type
+// (IEEE 1800-2023 12.7.3, 7.8.2-7.8.4, 26.3): built-in integral, packed
+// vector, typedef and enumeration index types (F-K-SV44: the bounded form
+// was taken, FSIM-ELAB-SVQUERY-003). Values verified on Vivado xsim 2025.2.1.
+void test_sv_library_assoc_foreach_index_types_from_another_file()
+{
+    Directory directory;
+    write_file("assoc_lib.sv", R"(package assoc_lib;
+  typedef enum {RED, GREEN, BLUE} color_t;
+  typedef bit [7:0] byte_key_t;
+  class store;
+    int by_int[int];
+    int by_bits[bit [3:0]];
+    int by_enum[color_t];
+    int by_td[byte_key_t];
+  endclass
+  int pkg_by_byte[byte];
+endpackage
+)");
+    invoke({ "compile", "--quiet", "assoc_lib.sv" });
+    fs::remove("assoc_lib.sv");
+    write_file("assoc_user.sv", R"(import assoc_lib::*;
+module assoc_top;
+  string seen;
+  initial begin
+    static store st = new;
+    color_t c;
+    st.by_int[-3] = 1; st.by_int[7] = 2;
+    st.by_bits[4'hf] = 5; st.by_bits[4'h2] = 6;
+    st.by_enum[BLUE] = 7; st.by_enum[RED] = 8;
+    st.by_td[8'hff] = 9; st.by_td[8'h01] = 10;
+    pkg_by_byte[-1] = 3; pkg_by_byte[5] = 4;
+    foreach (st.by_int[k]) seen = {seen, $sformatf("I%0d=%0d ", k, st.by_int[k])};
+    foreach (st.by_bits[k]) seen = {seen, $sformatf("T%0d=%0d ", k, st.by_bits[k])};
+    foreach (st.by_enum[k]) begin c = k; seen = {seen, $sformatf("E%s=%0d ", c.name(), st.by_enum[k])}; end
+    foreach (st.by_td[k]) seen = {seen, $sformatf("D%0d=%0d ", k, st.by_td[k])};
+    foreach (pkg_by_byte[k]) seen = {seen, $sformatf("B%0d=%0d ", k, pkg_by_byte[k])};
+    $display("SV44 %s", seen);
+  end
+endmodule
+)");
+    invoke({ "compile", "--quiet", "assoc_user.sv" });
+    elaborate({ "assoc_top" });
+    assert_output(simulate(),
+        "SV44 I-3=1 I7=2 T2=6 T15=5 ERED=8 EBLUE=7 D1=10 D255=9 B-1=3 B5=4 ");
+}
+
+// A typedef of a class of a package compiled in another file, named
+// `pkg::C::t` (IEEE 1800-2023 8.23, 26.3), with its enumeration methods
+// (6.19.5) and as an associative index type (F-K-SV49: FSIM-ELAB-SVTYPE-001
+// "type alias ... is not visible in this unit"). Values verified on Vivado
+// xsim 2025.2.1.
+void test_sv_library_class_scoped_typedef_from_another_file()
+{
+    Directory directory;
+    write_file("scoped_lib.sv", R"(package scoped_lib;
+  class store;
+    typedef enum {LOW, MID, HIGH} level_t;
+    int by_level[level_t];
+  endclass
+endpackage
+)");
+    invoke({ "compile", "--quiet", "scoped_lib.sv" });
+    fs::remove("scoped_lib.sv");
+    write_file("scoped_user.sv", R"(module scoped_top;
+  string seen;
+  initial begin
+    static scoped_lib::store st = new;
+    static scoped_lib::store::level_t v = scoped_lib::store::HIGH;
+    scoped_lib::store::level_t w;
+    w = v.prev();
+    st.by_level[scoped_lib::store::HIGH] = 5;
+    st.by_level[scoped_lib::store::LOW] = 6;
+    foreach (st.by_level[k]) begin
+      w = k;
+      seen = {seen, $sformatf("L%s=%0d ", w.name(), st.by_level[k])};
+    end
+    $display("SV49 %s %0d %s", v.name(), v.num(), seen);
+  end
+endmodule
+)");
+    invoke({ "compile", "--quiet", "scoped_user.sv" });
+    elaborate({ "scoped_top" });
+    assert_output(simulate(), "SV49 HIGH 3 LLOW=6 LHIGH=5 ");
+}
+
 void test_compiled_packages_and_stale_consumers()
 {
     Directory directory;
@@ -352,6 +604,56 @@ endmodule
     const auto deleted = elaborate({ "package_top" }, "default", false);
     assert(deleted.error.find("FSIM-WS-002") != std::string::npos);
     assert_output(simulate(), "WORKSPACE_VALUE=29");
+}
+
+// A VHDL unit becomes obsolete when a unit it depends on is analyzed again
+// (IEEE 1076-2019 13.5), and the compile removes it from its library. A
+// request for it names it and the changed unit, in the words of the
+// dependency check (FSIM-WS-002), whether the dependency is the
+// architecture's expanded name `work.i.k` or the entity's use clause; it is
+// not reported missing. Analyzing it again makes it current.
+void test_obsolete_vhdl_units_named_when_requested()
+{
+    Directory directory;
+    workspace::Store store { directory.path };
+    const auto package = [](const int actual) {
+        return "package g is\n  generic (N : integer := 2);\n"
+               "  constant k : natural := N - 2;\nend package;\n"
+               "package i is new work.g generic map (N => "
+            + std::to_string(actual) + ");\n";
+    };
+    write_file("pk.vhd", package(3));
+    write_file("folded.vhd", R"(entity tb is end entity;
+architecture a of tb is
+begin
+  process begin report "FOLDED=" & integer'image(work.i.k); wait; end process;
+end architecture;
+)");
+    write_file("used.vhd", R"(use work.i.all;
+entity tbu is end entity;
+architecture a of tbu is
+begin
+  process begin report "USED=" & integer'image(k); wait; end process;
+end architecture;
+)");
+    invoke({ "compile", "--quiet", "--standard", "2008", "pk.vhd", "folded.vhd",
+        "used.vhd" });
+    write_file("pk.vhd", package(4));
+    invoke({ "compile", "--quiet", "--standard", "2008", "pk.vhd" });
+    const auto folded = elaborate({ "tb" }, "default", false);
+    assert(folded.error.find("error[FSIM-WS-002]: library 'work' architecture 'a' of "
+                             "'tb' must be recompiled: dependency 'work.i' has "
+                             "changed or was deleted")
+        != std::string::npos);
+    const auto used = elaborate({ "tbu" }, "default", false);
+    assert(used.error.find("error[FSIM-WS-002]: library 'work' entity 'tbu' must be "
+                           "recompiled: dependency 'work.i' has changed or was deleted")
+        != std::string::npos);
+    invoke({ "compile", "--quiet", "--standard", "2008", "folded.vhd", "used.vhd" });
+    elaborate({ "tb" });
+    assert_output(simulate(), "FOLDED=2");
+    elaborate({ "tbu" });
+    assert_output(simulate(), "USED=2");
 }
 
 // Objects record where their sources were, not the text. A header edited
@@ -736,6 +1038,63 @@ endmodule
     }
     std::ranges::sort(loop_line_hits);
     assert((loop_line_hits == std::vector<std::uint64_t> { 1U, 2U, 2U }));
+}
+
+// Each decision owns its arms, the implicit alternatives included: an if
+// without else has an implicit else arm, a case without default an
+// implicit default arm counted at the case statement (COVBASE-C07).
+void test_implicit_branch_arm_coverage()
+{
+    Directory directory;
+    workspace::Store store { directory.path };
+    write_file("arms.sv", R"(module tb;
+  logic [1:0] sel;
+  logic [7:0] v;
+  integer saved;
+  initial begin
+    sel = 2'd1;
+    v = 8'd0;
+    if (sel == 2'd1) v = 8'd1;
+    case (sel)
+      2'd0: v = 8'd2;
+      2'd1: v = 8'd3;
+    endcase
+    case (sel)
+      2'd2: v = 8'd4;
+      default: v = 8'd5;
+    endcase
+    saved = $coverage_save(`SV_COV_STATEMENT, "run.fsimcov");
+    $display("ARMS v=%0d", v);
+    $finish;
+  end
+endmodule
+)");
+    invoke({ "compile", "--quiet", "--code-coverage", "arms.sv" });
+    invoke({ "elaborate", "--quiet", "--no-aot", "--code-coverage", "tb" });
+    assert_output(simulate(), "ARMS v=5");
+    const auto database = fsim::artifact::read_coverage_database(
+        directory.path / "run.fsimcov");
+    assert(database.ok());
+    std::map<std::uint64_t, std::multiset<std::uint64_t>> arm_hits;
+    std::set<fsim::artifact::CoverageDatabaseIdentity> instances;
+    for (const auto& metric : database.contents->metrics) {
+        if (metric.scope != fsim::artifact::CoverageDatabaseMetricScope::Instance
+            || metric.family != fsim::artifact::CoverageDatabaseMetricFamily::Branch) {
+            continue;
+        }
+        instances.insert(metric.instance_identity);
+        arm_hits[metric.source_line].insert(metric.hits);
+    }
+    assert(instances.size() == 1U);
+    using Hits = std::multiset<std::uint64_t>;
+    assert((arm_hits == std::map<std::uint64_t, Hits> {
+        { 8U, Hits { 0U, 1U } },  // taken arm, implicit else
+        { 9U, Hits { 0U } },      // implicit default of the first case
+        { 10U, Hits { 0U } },
+        { 11U, Hits { 1U } },
+        { 14U, Hits { 0U } },
+        { 15U, Hits { 1U } },     // explicit default
+    }));
 }
 
 void test_coverage_controls_and_callable_boundary()
@@ -2356,6 +2715,7 @@ int main(const int argc, const char* const* argv)
         Case { "managed-snapshots", test_managed_objects_default_and_named_snapshots },
         Case { "recompile-rollback", test_recompilation_removes_old_names_and_rolls_back_errors },
         Case { "compiled-packages", test_compiled_packages_and_stale_consumers },
+        Case { "obsolete-vhdl-units", test_obsolete_vhdl_units_named_when_requested },
         Case { "edited-shared-header",
             test_edited_shared_header_with_one_consumer_recompiled },
         Case { "mapped-library", test_external_library_mapping_and_current_directory },
@@ -2365,6 +2725,17 @@ int main(const int argc, const char* const* argv)
         Case { "language-tops", test_language_qualification_and_multiple_roots },
         Case { "procedural-coverage", test_module_procedural_coverage },
         Case { "loop-update-coverage", test_procedural_loop_update_coverage },
+        Case { "implicit-branch-arm-coverage", test_implicit_branch_arm_coverage },
+        Case { "library-class-through-source-typedefs",
+            test_library_class_through_source_typedefs },
+        Case { "vhdl-psl-vunit-bound-from-another-file",
+            test_vhdl_psl_vunit_bound_from_another_file },
+        Case { "sv-library-class-container-properties-from-another-file",
+            test_sv_library_class_container_properties_from_another_file },
+        Case { "sv-library-assoc-foreach-index-types-from-another-file",
+            test_sv_library_assoc_foreach_index_types_from_another_file },
+        Case { "sv-library-class-scoped-typedef-from-another-file",
+            test_sv_library_class_scoped_typedef_from_another_file },
         Case { "vhdl-procedural-coverage", test_vhdl_procedural_coverage },
         Case { "case-item-coverage", test_case_item_coverage },
         Case { "condition-coverage", test_condition_coverage },

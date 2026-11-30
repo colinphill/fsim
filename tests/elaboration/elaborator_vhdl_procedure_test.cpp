@@ -425,8 +425,10 @@ end architecture;
         wrong_slice_extent.design,
         "vhdl:work.variable_in_slice_wrong_extent(sim)");
     assert(!wrong_slice_extent_result.ok());
+    // consume is still the procedure called (12.5 reads no lengths): the
+    // 3-element actual of the 4-element formal is a length mismatch.
     assert(has_diagnostic(
-        wrong_slice_extent_result, "FSIM-ELAB-VHOVER-005"));
+        wrong_slice_extent_result, "FSIM-ELAB-VHARRAY-006"));
 
     const auto wrong_slice_nominal_type = fsim::frontend::parse_text(
         "variable-in-slice-wrong-nominal-type.vhd",
@@ -489,7 +491,8 @@ end architecture;
     const auto null_slice_result = compile_and_elaborate(
         null_slice.design, "vhdl:work.variable_in_null_slice(sim)");
     assert(!null_slice_result.ok());
-    assert(has_diagnostic(null_slice_result, "FSIM-ELAB-VHOVER-005"));
+    // The null actual of the 4-element formal is a length mismatch.
+    assert(has_diagnostic(null_slice_result, "FSIM-ELAB-VHARRAY-006"));
 
     const auto open_without_default = fsim::frontend::parse_text(
         "open-variable-without-default.vhd",

@@ -54,8 +54,11 @@ void add_elaboration_signals(runtime::simir::Interpreter& interpreter,
 // Whether a one-shot program's value depends only on its operations and
 // the values of the signals it names: it covers nothing and reads no
 // container object or string, which the run takes from the whole design.
-// An assertion or report changes only the run's own counters, as the run
-// has no report hook; a failure throws, and a failed run is not kept.
+// A report or assertion does not prevent it: the same program on the same
+// values reports the same, so a hit issues the reports its run collected
+// again (issue_compiled_vhdl_elaboration_reports), and a run whose reports
+// are not collected (no report hook) drops them as a hit does (F-K-V174P:
+// refusing such programs re-ran every instance's ROM initializer).
 bool elaboration_program_memoizable(const runtime::simir::Process& process)
 {
     using namespace runtime::simir;
@@ -94,7 +97,8 @@ std::optional<PackedLogic4> HierarchyBuilder::evaluate_compiled_vhdl_value(
     SignalMap& signals,
     ReadOnlySignalSet& read_only_signals,
     ContainerMap& container_objects,
-    const std::optional<runtime::simir::VhdlShapedAttribute> bound)
+    const std::optional<runtime::simir::VhdlShapedAttribute> bound,
+    VhdlElaborationReports* const reports)
 {
     if (destination >= design_.signals_.size()) {
         return std::nullopt;
@@ -143,13 +147,45 @@ std::optional<PackedLogic4> HierarchyBuilder::evaluate_compiled_vhdl_value(
         diagnostics_.resize(diagnostics_before);
         return std::nullopt;
     }
+    // The reports of this run only: a run that fails for another reason
+    // issues none (its value is computed another way or not at all).
+    VhdlElaborationReports issued;
     try {
         runtime::simir::Interpreter interpreter;
+        if (reports != nullptr) {
+            // A report statement or a failed assertion of severity note,
+            // warning or error (and any of a 2019 report) reaches the hook
+            // as at run time (IEEE 1076-2008 10.3, 10.4).
+            interpreter.set_report_hook(
+                [&issued](const auto, const std::string_view message,
+                    const runtime::simir::AssertionSeverity severity,
+                    const runtime::simir::SourceLocation& source, const auto,
+                    const auto) {
+                    issued.reports.push_back(VhdlElaborationReport {
+                        severity, std::string { message }, source });
+                });
+        }
         std::optional<PackedLogic4> value;
         static_cast<void>(run_compiled_vhdl_elaboration_program(
-            interpreter, std::move(*process), destination, &value));
+            interpreter, std::move(*process), destination, &value,
+            reports != nullptr ? &issued : nullptr));
         diagnostics_.resize(diagnostics_before);
+        if (reports != nullptr) {
+            *reports = std::move(issued);
+        }
         return value;
+    } catch (const runtime::simir::AssertionError& error) {
+        // An assertion of severity failure ends the evaluation as it ends
+        // the simulation at run time.
+        trace_evaluation("run", error.what());
+        diagnostics_.resize(diagnostics_before);
+        if (reports != nullptr) {
+            issued.failure = VhdlElaborationReport { error.severity(),
+                error.message(), error.source(), error.check(),
+                error.reported() };
+            *reports = std::move(issued);
+        }
+        return std::nullopt;
     } catch (const std::exception& error) {
         trace_evaluation("run", error.what());
         diagnostics_.resize(diagnostics_before);
@@ -157,11 +193,80 @@ std::optional<PackedLogic4> HierarchyBuilder::evaluate_compiled_vhdl_value(
     }
 }
 
+bool HierarchyBuilder::issue_compiled_vhdl_elaboration_reports(
+    const VhdlElaborationReports& reports)
+{
+    using runtime::simir::AssertionSeverity;
+    // The place the run-time report names: the statement's source.
+    const auto span_of = [](const runtime::simir::SourceLocation& source) {
+        frontend::SourceSpan span;
+        if (!source.path.empty()) {
+            span.source_name = frontend::SourceName { source.path.str() };
+            span.begin.line = source.line;
+            span.begin.column = source.column;
+            span.end = span.begin;
+        }
+        return span;
+    };
+    bool stop { };
+    for (const auto& report : reports.reports) {
+        if (report.severity == AssertionSeverity::note
+            || report.severity == AssertionSeverity::warning) {
+            if (messages_ != nullptr) {
+                messages_->push_back(frontend::Diagnostic {
+                    report.severity == AssertionSeverity::note
+                        ? frontend::DiagnosticSeverity::Note
+                        : frontend::DiagnosticSeverity::Warning,
+                    "FSIM-HDL-REPORT",
+                    report.message,
+                    span_of(report.source),
+                    { },
+                });
+            }
+            continue;
+        }
+        // Severity error (or a 2019 failure report): the run-time report
+        // line, and elaboration stops.
+        diagnostics_.push_back(
+            { "FSIM-HDL-REPORT", report.message, span_of(report.source) });
+        stop = true;
+    }
+    if (reports.failure) {
+        // A failed language check is FSIM-RUN-CHECK (F-K-V174); a failure
+        // the report hook issued above is not repeated (F-K-V177).
+        const bool check
+            = reports.failure->check != runtime::simir::RunTimeCheck::none;
+        if (check || !reports.failure->reported) {
+            diagnostics_.push_back({
+                check ? "FSIM-RUN-CHECK" : "FSIM-RUN-ASSERT-0001",
+                reports.failure->message, span_of(reports.failure->source),
+                { }, DiagnosticSeverity::fatal });
+        }
+        stop = true;
+    }
+    return stop;
+}
+
+bool HierarchyBuilder::issue_compiled_vhdl_value_reports(
+    const VhdlElaborationReports& reports, const bool value_used)
+{
+    using runtime::simir::AssertionSeverity;
+    const bool stops = reports.failure
+        || std::ranges::any_of(reports.reports,
+            [](const VhdlElaborationReport& report) {
+                return report.severity != AssertionSeverity::note
+                    && report.severity != AssertionSeverity::warning;
+            });
+    return (value_used || stops)
+        && issue_compiled_vhdl_elaboration_reports(reports);
+}
+
 std::optional<SignalId> HierarchyBuilder::run_compiled_vhdl_elaboration_program(
     runtime::simir::Interpreter& interpreter,
     runtime::simir::Process process,
     const std::optional<SignalId> result,
-    std::optional<PackedLogic4>* const value)
+    std::optional<PackedLogic4>* const value,
+    VhdlElaborationReports* const reports)
 {
     process.id = 0U;
     process.initialize = true;
@@ -267,6 +372,10 @@ std::optional<SignalId> HierarchyBuilder::run_compiled_vhdl_elaboration_program(
                     }
                     trace_evaluation("memo", "an earlier run's value");
                     *value = entry.value;
+                    if (reports != nullptr) {
+                        reports->reports.insert(reports->reports.end(),
+                            entry.reports.begin(), entry.reports.end());
+                    }
                     return named_result_image;
                 }
             }
@@ -296,7 +405,7 @@ std::optional<SignalId> HierarchyBuilder::run_compiled_vhdl_elaboration_program(
     if (memoize) {
         memo_entry = VhdlElaborationProgramMemo {
             compacted, sequence, { }, *result_image, PackedLogic4 { },
-            std::nullopt };
+            std::nullopt, { } };
         memo_entry->inputs.reserve(named_signals);
         for (std::size_t index = 0; index < named_signals; ++index) {
             memo_entry->inputs.emplace_back(
@@ -344,7 +453,13 @@ std::optional<SignalId> HierarchyBuilder::run_compiled_vhdl_elaboration_program(
         interpreter.start();
         static_cast<void>(interpreter.run());
     } catch (const std::exception& error) {
+        // A run an assertion or check of severity failure ends is not kept
+        // when its reports are collected: the evaluation reports it
+        // (VhdlElaborationReports::failure), which a kept error would not.
         if (memo_entry
+            && (reports == nullptr
+                || dynamic_cast<const runtime::simir::AssertionError*>(&error)
+                    == nullptr)
             && vhdl_elaboration_program_memo_entries_
                 < maximum_memo_entries) {
             memo_entry->failure = error.what();
@@ -362,6 +477,9 @@ std::optional<SignalId> HierarchyBuilder::run_compiled_vhdl_elaboration_program(
             && vhdl_elaboration_program_memo_entries_
                 < maximum_memo_entries) {
             memo_entry->value = **value;
+            if (reports != nullptr) {
+                memo_entry->reports = reports->reports;
+            }
             vhdl_elaboration_program_memo_[memo_key].push_back(
                 std::move(*memo_entry));
             ++vhdl_elaboration_program_memo_entries_;
@@ -458,7 +576,8 @@ std::optional<std::int64_t> HierarchyBuilder::evaluate_compiled_vhdl_integer(
     ReadOnlySignalSet& read_only_signals,
     ContainerMap& container_objects,
     const frontend::ValueDomain domain,
-    const std::optional<runtime::simir::VhdlShapedAttribute> bound)
+    const std::optional<runtime::simir::VhdlShapedAttribute> bound,
+    VhdlElaborationReports* const reports)
 {
     if (const auto folded = bound
             ? std::nullopt
@@ -495,7 +614,7 @@ std::optional<std::int64_t> HierarchyBuilder::evaluate_compiled_vhdl_integer(
     });
     const auto value = evaluate_compiled_vhdl_value(specialization,
         expression, scratch, std::nullopt, path, signals, read_only_signals,
-        container_objects, bound);
+        container_objects, bound, reports);
     if (design_.signals_.size() != design_.signal_info_.size()) {
         throw std::logic_error(
             "VHDL elaboration-time evaluation left signal records unpaired");

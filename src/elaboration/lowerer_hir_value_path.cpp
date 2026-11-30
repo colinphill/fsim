@@ -7,6 +7,7 @@
 // structures uses one mechanism.
 #include "lowerer_internal.hpp"
 
+#include "fsim/semantic/systemverilog_type_descriptor.hpp"
 #include "fsim/support/trace.hpp"
 
 #include <cstdlib>
@@ -137,9 +138,44 @@ std::optional<Lowerer::HirSvValuePath> Lowerer::hir_sv_value_path(
         if (!expression || expression->systemverilog == nullptr) {
             return rejected(__LINE__);
         }
+        // A value already lowered (a function's result a selection starts
+        // at, lower_hir_call_result_selection) roots the path, read only.
+        if (current != expression_id) {
+            if (const auto captured
+                = hir_captured_containers_.find(current.value());
+                captured != hir_captured_containers_.end()) {
+                root = HirContainerObjectBinding { { }, { }, { },
+                    captured->second.value, &captured->second.type, true };
+                break;
+            }
+        }
         const auto& source = *expression->systemverilog;
+        // A dependent selection is a member step only of a function result
+        // the lowering captured (a function the upward search names, 23.8).
+        const auto captured_dependent = [&] {
+            const auto* step = &source;
+            for (;;) {
+                if (step->kind != semantic::sv::ExpressionKind::call
+                    || step->marker
+                        != support::ExpressionMarker::sv_dependent_select
+                    || step->operands.size() != 1U) {
+                    return false;
+                }
+                if (hir_captured_containers_.contains(
+                        step->operands.front().value())) {
+                    return true;
+                }
+                const auto receiver = specialized_hir_unit_->find_expression(
+                    step->operands.front());
+                if (!receiver || receiver->systemverilog == nullptr) {
+                    return false;
+                }
+                step = receiver->systemverilog;
+            }
+        }();
         if (source.kind == semantic::sv::ExpressionKind::call
-            && source.marker == support::ExpressionMarker::sv_select
+            && (source.marker == support::ExpressionMarker::sv_select
+                || captured_dependent)
             && source.operands.size() == 1U) {
             pending.push_back(PendingStep {
                 std::string_view { source.marker_argument },
@@ -185,7 +221,8 @@ std::optional<Lowerer::HirSvValuePath> Lowerer::hir_sv_value_path(
             const bool element = !place;
             auto identity = place ? place->identity
                                   : source.marker_argument;
-            auto type = hir_class_value_container_type(identity);
+            auto type = hir_class_value_container_type(
+                identity, current, source.operands.front());
             if (!type) {
                 return rejected(__LINE__);
             }
@@ -200,7 +237,7 @@ std::optional<Lowerer::HirSvValuePath> Lowerer::hir_sv_value_path(
                 return rejected(__LINE__);
             }
             class_root = HirSvValuePath::ClassRoot {
-                source.operands.front(), std::move(identity) };
+                source.operands.front(), std::move(identity), current };
             class_root_type = std::make_shared<const ContainerType>(
                 std::move(*type));
             root = HirContainerObjectBinding { property->declaration,
@@ -222,7 +259,7 @@ std::optional<Lowerer::HirSvValuePath> Lowerer::hir_sv_value_path(
             if (!root && hir_class_receiver_register_) {
                 if (auto property = hir_class_this_value_property(current)) {
                     class_root = HirSvValuePath::ClassRoot {
-                        std::nullopt, property->identity };
+                        std::nullopt, property->identity, current };
                     class_root_type = std::make_shared<const ContainerType>(
                         std::move(property->type));
                     root = HirContainerObjectBinding { property->declaration,
@@ -553,6 +590,18 @@ std::optional<Lowerer::HirSvValuePath> Lowerer::hir_sv_value_path(
             const auto found = std::ranges::find(
                 path.type.member_names, *step.member);
             if (found == path.type.member_names.end()) {
+                if (sv_value_path_trace_enabled()) {
+                    std::string names;
+                    for (const auto& name : path.type.member_names) {
+                        names += names.empty() ? name : "," + name;
+                    }
+                    sv_value_path_trace("expression="
+                        + std::to_string(expression_id.value()) + " member "
+                        + std::string { *step.member } + " not in {" + names
+                        + "} of root '"
+                        + path.root.name + "' declaration "
+                        + std::to_string(path.root.declaration.value()));
+                }
                 return rejected(__LINE__);
             }
             const auto member = static_cast<std::uint32_t>(
@@ -626,6 +675,229 @@ std::optional<Lowerer::HirSvValuePath> Lowerer::hir_sv_value_path(
         path.type = *element;
     }
     return path;
+}
+
+std::optional<Lowerer::HirCallResultSelection>
+Lowerer::hir_call_result_selection(
+    const semantic::ExpressionId expression_id) const
+{
+    if (specialized_hir_unit_ == nullptr
+        || language_ == frontend::Language::Vhdl2008) {
+        return std::nullopt;
+    }
+    // The steps from the call outward; only member steps select from a
+    // packed result here (its other selects are bit selects of the member).
+    std::string members;
+    bool only_members { true };
+    // A step a dependent selection makes: only a call the upward search
+    // names (23.8) gives it a result type here.
+    bool dependent { };
+    std::optional<semantic::DeclarationId> upward;
+    auto current = expression_id;
+    for (;;) {
+        const auto expression = specialized_hir_unit_->find_expression(
+            current);
+        if (!expression || expression->systemverilog == nullptr) {
+            return std::nullopt;
+        }
+        const auto& source = *expression->systemverilog;
+        using Kind = semantic::sv::ExpressionKind;
+        if (source.kind == Kind::call
+            && (source.marker == support::ExpressionMarker::sv_select
+                || source.marker
+                    == support::ExpressionMarker::sv_dependent_select)
+            && source.operands.size() == 1U) {
+            dependent = dependent
+                || source.marker
+                    == support::ExpressionMarker::sv_dependent_select;
+            members = members.empty()
+                ? source.marker_argument
+                : source.marker_argument + "." + members;
+            current = source.operands.front();
+            continue;
+        }
+        if (current == expression_id) {
+            return std::nullopt;
+        }
+        if ((source.kind == Kind::index && source.text == "index"
+                && source.operands.size() >= 2U)
+            || (source.kind == Kind::slice && source.operands.size() == 3U)) {
+            only_members = false;
+            current = source.operands.front();
+            continue;
+        }
+        // The call: a function, or a method of a class (13.4.1, 8.6); not
+        // an object's property or a container method, which the value
+        // path roots itself.
+        const bool plain = source.kind == Kind::call
+            && source.marker == support::ExpressionMarker::none
+            && source.system_tf == support::SystemTf::none;
+        const bool selected = plain && source.referenced_name
+            && source.referenced_name->selected;
+        // A function of an enclosing instance (23.8): its declaration.
+        if (plain && !selected) {
+            if (const auto profile
+                = hir_interface_function_profile(current, hir_process_scope_)) {
+                upward = profile->declaration;
+            }
+        }
+        const bool call = source.kind == Kind::class_method_call
+            || source.kind == Kind::class_static_method_call || selected
+            || upward;
+        if (!call || members.empty() || (dependent && !upward)) {
+            return std::nullopt;
+        }
+        break;
+    }
+    HirCallResultSelection selection;
+    selection.call = current;
+    if (auto container = hir_static_container_expression_type(current);
+        container && container->aggregate_value) {
+        selection.container = std::move(*container);
+        if (only_members) {
+            auto selected = *selection.container;
+            bool found { true };
+            for (std::string_view rest { members }; found && !rest.empty();) {
+                const auto dot = rest.find('.');
+                const auto name = rest.substr(0U, dot);
+                rest = dot == std::string_view::npos ? std::string_view { }
+                                                     : rest.substr(dot + 1U);
+                const auto member
+                    = std::ranges::find(selected.member_names, name);
+                found = aggregate_value_type(selected)
+                    && selected.member_names.size()
+                        == selected.element_types.size()
+                    && member != selected.member_names.end();
+                if (found) {
+                    auto next = selected.element_types[static_cast<
+                        std::size_t>(std::distance(
+                        selected.member_names.begin(), member))];
+                    selected = std::move(next);
+                }
+            }
+            // A packed, scalar or string member is a value, not a
+            // container (the value path's leaf).
+            const bool leaf = (packed_leaf_type(selected) && selected.fixed
+                                  && singleton_member_type(selected))
+                || (selected.element_kind == ContainerElementKind::String
+                    && singleton_member_type(selected));
+            if (found && !leaf) {
+                selection.selected = std::move(selected);
+            } else if (found) {
+                selection.leaf = std::move(selected);
+            } else if (dependent) {
+                // Analysis did not check the members of an upward call's
+                // result (23.8); a member it lacks selects nothing.
+                return std::nullopt;
+            }
+        }
+        return selection;
+    }
+    if (!only_members) {
+        return std::nullopt;
+    }
+    // The result type: the typer's, or the declared return type of the
+    // function the upward search names.
+    auto type = semantic::systemverilog_expression_type_reference(
+        *specialized_hir_unit_, current);
+    const auto call = specialized_hir_unit_->find_expression(current);
+    auto type_scope = call->systemverilog->scope;
+    if (!type && upward) {
+        // Declared in the module of the instance the search found.
+        if (const auto declaration
+            = specialized_hir_unit_->find_declaration(*upward);
+            declaration && declaration->systemverilog != nullptr
+            && declaration->systemverilog->type) {
+            type = declaration->systemverilog->type;
+            type_scope = declaration->systemverilog->scope;
+        }
+    }
+    const auto width = hir_expression_width(current, hir_process_scope_);
+    if (!type || !width || *width == 0U) {
+        return std::nullopt;
+    }
+    auto member = hir_systemverilog_type_member_path(*type, type_scope,
+        semantic::DeclarationId { }, members);
+    if (!member || member->tagged || member->width == 0U
+        || member->offset + member->width > *width) {
+        return std::nullopt;
+    }
+    selection.packed = std::move(*member);
+    selection.packed_width = *width;
+    return selection;
+}
+
+std::optional<RegisterId> Lowerer::lower_hir_call_result_selection(
+    const semantic::ExpressionId expression_id,
+    const HirCallResultSelection& selection, const std::size_t expected_width)
+{
+    std::optional<RegisterId> result;
+    bool signed_value { };
+    if (selection.packed) {
+        const auto whole = lower_hir_expression(
+            selection.call, selection.packed_width);
+        if (!whole || register_width(*whole) != selection.packed_width) {
+            return std::nullopt;
+        }
+        result = allocate_register(
+            selection.packed->width, selection.packed->domain);
+        process_.operations.emplace_back(Extract { *result, *whole,
+            static_cast<std::uint32_t>(selection.packed->offset),
+            static_cast<std::uint32_t>(selection.packed->width) });
+        signed_value = selection.packed->signed_value;
+    } else {
+        const auto value = lower_hir_static_container_value(selection.call);
+        if (!value || value->type != *selection.container) {
+            return std::nullopt;
+        }
+        hir_captured_containers_.insert_or_assign(
+            selection.call.value(), *value);
+        // The result is captured for this selection only (13.4.1).
+        struct CapturedCallResult {
+            std::unordered_map<std::uint32_t, HirStaticContainerValue>&
+                captured;
+            std::uint32_t call;
+            ~CapturedCallResult() { captured.erase(call); }
+        } const captured { hir_captured_containers_,
+            selection.call.value() };
+        const auto path = hir_sv_value_path(expression_id);
+        if (!path || !path->leaf) {
+            return std::nullopt;
+        }
+        result = lower_hir_sv_value_path_value(*path);
+        signed_value = path->packed_tail ? path->packed_tail->signed_value
+                                         : path->type.signed_elements;
+    }
+    if (result && expected_width != 0U
+        && register_width(*result) != expected_width) {
+        result = resize_register(*result, expected_width, signed_value);
+    }
+    return result;
+}
+
+std::optional<Lowerer::HirStaticContainerValue>
+Lowerer::lower_hir_call_result_container_selection(
+    const semantic::ExpressionId expression_id,
+    const HirCallResultSelection& selection)
+{
+    if (!selection.container) {
+        return std::nullopt;
+    }
+    const auto value = lower_hir_static_container_value(selection.call);
+    if (!value || value->type != *selection.container) {
+        return std::nullopt;
+    }
+    hir_captured_containers_.insert_or_assign(selection.call.value(), *value);
+    struct CapturedCallResult {
+        std::unordered_map<std::uint32_t, HirStaticContainerValue>& captured;
+        std::uint32_t call;
+        ~CapturedCallResult() { captured.erase(call); }
+    } const captured { hir_captured_containers_, selection.call.value() };
+    const auto path = hir_sv_value_path(expression_id);
+    if (!path || path->leaf) {
+        return std::nullopt;
+    }
+    return lower_hir_sv_value_path_container_read(*path);
 }
 
 std::optional<Lowerer::HirPlaceSignalImage> Lowerer::hir_place_signal_image(
@@ -769,7 +1041,8 @@ Lowerer::lower_hir_sv_value_path_descend(const HirSvValuePath& path)
         cursor.class_receiver = *hir_class_receiver_register_;
     } else if (path.class_root) {
         const auto held = lower_hir_class_value_container(
-            *path.class_root->receiver, path.class_root->identity);
+            *path.class_root->receiver, path.class_root->identity,
+            path.class_root->access);
         if (!held || held->container.type != *path.root.type) {
             return std::nullopt;
         }

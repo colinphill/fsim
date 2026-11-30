@@ -13,6 +13,7 @@
 #include "fsim/semantic/vhdl_standard_catalog.hpp"
 #include "fsim/support/vhdl_identifier.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <stdexcept>
 #include <string_view>
@@ -285,6 +286,31 @@ bool representable(const Types& types, const Type& type)
     return c == TypeClass::array && representable(types, types.element(type));
 }
 
+/// IEEE 1076-2008 5.3.2.4: whether `type` is "a character type that
+/// contains only character literals": an enumeration type every literal of
+/// which is a character literal (5.2.2.1; BIT, not CHARACTER, whose
+/// literals include identifiers such as NUL). The test reads the literal
+/// token's lexical form (15.6), not a name.
+bool only_character_literals(const Types& types, const Type& type)
+{
+    if (types.class_of(type) != TypeClass::enumeration) {
+        return false;
+    }
+    if (type.kind == Type::Kind::standard) {
+        return type.standard == sd::StandardDeclaration::bit;
+    }
+    if (type.kind != Type::Kind::declared) {
+        return false;
+    }
+    const auto record = types.design().find_type(type.declared);
+    if (!record || record->vhdl == nullptr || record->vhdl->enumeration_literals.empty()) {
+        return false;
+    }
+    return std::ranges::all_of(record->vhdl->enumeration_literals, [](const auto& literal) {
+        return !literal.spelling.empty() && literal.spelling.front() == '\'';
+    });
+}
+
 /// Whether a file type's element subtype is an unconstrained or partially
 /// constrained array (5.5.2: READ then gets a LENGTH formal).
 bool unconstrained_subtype(const Types& types, const vhdl::SubtypeIndication& subtype,
@@ -413,9 +439,12 @@ void array_operations(Emitter& e)
         e.add(s.ne, Op::ne, { a, a }, boolean);
     }
     // 1076-2019 5.3.2.4: TO_STRING of a representable array type (5.7);
-    // 1076-2008 5.3.2.4: of a one-dimensional array of a character type
-    // (absent before 2008).
-    if (e.since(2019U) ? representable(types, a) : (e.since(2008U) && types.string_type(a))) {
+    // 1076-2008 5.3.2.4: of a one-dimensional array whose element type is a
+    // character type that contains only character literals (absent before
+    // 2008).
+    if (e.since(2019U) ? representable(types, a)
+                       : (e.since(2008U) && types.dimensions(a) == 1U
+                           && only_character_literals(types, element))) {
         e.add(s.to_string, Op::to_string, { a },
             std_type(sd::StandardDeclaration::string), { s.value });
     }

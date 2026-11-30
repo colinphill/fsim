@@ -97,33 +97,6 @@ systemverilog_element_random_state(const semantic::sv::TypeReference& type,
     return state;
 }
 
-// The value of UVM_IMPLEMENTATION, the last literal of the library's
-// uvm_port_type_e (IEEE 1800.2-2020 F.2.1.4), found by the type's recorded
-// role; empty when the design does not declare it or a literal of the type
-// has an explicit value.
-[[nodiscard]] std::optional<std::uint64_t> uvm_port_implementation_value(
-    const semantic::sv::Hir& hir)
-{
-    for (const auto& unit : hir.units()) {
-        if (!support::uvm_library(unit.uvm_role))
-            continue;
-        for (const auto id : unit.declarations) {
-            const auto* declaration = hir.find_declaration(id);
-            if (declaration == nullptr
-                || declaration->uvm_role != support::UvmRole::port_type_enum
-                || !declaration->declared_type)
-                continue;
-            const auto* type = hir.find_type(*declaration->declared_type);
-            if (type == nullptr || type->enumeration_literals.empty()
-                || std::ranges::any_of(type->enumeration_literals,
-                    [](const auto& literal) { return literal.value.has_value(); }))
-                return std::nullopt;
-            return type->enumeration_literals.size() - 1U;
-        }
-    }
-    return std::nullopt;
-}
-
 } // namespace
 
 [[nodiscard]] std::filesystem::path Simulation::Impl::coverage_database_file(
@@ -706,6 +679,32 @@ Simulation::Impl::build_run_lookup() const
         maps->specialization_by_role.try_emplace(
             specialization.uvm_role, &specialization);
     }
+    // UVM_IMPLEMENTATION is the last literal of the library's
+    // uvm_port_type_e (IEEE 1800.2-2020 F.2.3), the type uvm_port_base
+    // declares its port type with: the type's recorded role finds it, and
+    // the property's enumeration domain holds the literals' values in
+    // declaration order, an implicit one following the previous one (IEEE
+    // 1800-2023 6.19).
+    if (const auto port_base
+        = maps->specialization_by_role.find(support::UvmRole::port_base);
+        port_base != maps->specialization_by_role.end()) {
+        for (const auto& property : port_base->second->properties) {
+            const auto* type = property.type.target.target.valid()
+                ? built.systemverilog_hir.find_type(
+                      property.type.target.target)
+                : nullptr;
+            const auto* declaration = type != nullptr
+                ? built.systemverilog_hir.find_declaration(type->declaration)
+                : nullptr;
+            if (declaration != nullptr
+                && declaration->uvm_role == support::UvmRole::port_type_enum
+                && !property.enumeration_domain.empty()) {
+                maps->uvm_port_implementation
+                    = property.enumeration_domain.back();
+                break;
+            }
+        }
+    }
     maps->vpi_units = make_vpi_unit_identity_index(built.semantics);
     maps->uvm = make_uvm_specialization_index(
         built.compiled_systemverilog_class_specializations);
@@ -1146,8 +1145,7 @@ void Simulation::Impl::add_constraint_state_variables(
                         = std::move(current.properties[slot]);
                 }
             }
-            current.properties.resize(own_count);
-            current.property_names.resize(own_count);
+            impl.class_heap.truncate_properties(handle, own_count);
         }
     } borrowed_statics { *this, handle,
         class_heap.object(handle).properties.size(), { } };
@@ -1174,8 +1172,7 @@ void Simulation::Impl::add_constraint_state_variables(
                 continue;
             }
             auto qualified = property.owner_identity + "::" + property.name;
-            if (std::ranges::find(owner_object.property_names, qualified)
-                != owner_object.property_names.end()) {
+            if (class_heap.property_slot(handle, qualified)) {
                 continue;
             }
             auto specialization = static_property_specialization(
@@ -1185,8 +1182,8 @@ void Simulation::Impl::add_constraint_state_variables(
             if (!stored.random_state) {
                 continue;
             }
-            owner_object.property_names.push_back(std::move(qualified));
-            owner_object.properties.push_back(stored);
+            (void)class_heap.append_property(
+                handle, std::move(qualified), stored);
             borrowed_statics.sources.emplace_back(
                 std::move(specialization), property.name);
         }
@@ -1732,9 +1729,8 @@ void Simulation::Impl::add_constraint_state_variables(
             if (!property.static_storage && !property.type.container_form) {
                 const auto* structure = structure_of(property.type);
                 if (structure == nullptr
-                    || std::ranges::find(target_object.property_names,
-                           property.canonical_identity)
-                        == target_object.property_names.end()) {
+                    || !class_heap.property_slot(
+                        target, property.canonical_identity)) {
                     continue;
                 }
                 const auto& held = class_heap.property(
@@ -1875,10 +1871,8 @@ void Simulation::Impl::add_constraint_state_variables(
             // it keeps its size. A fixed-size one never written holds its
             // default elements.
             const auto* element_structure = structure_of(*leaf_type);
-            const bool written = std::ranges::find(
-                                     target_object.property_names,
-                                     property.canonical_identity)
-                != target_object.property_names.end();
+            const bool written = class_heap.property_slot(
+                target, property.canonical_identity).has_value();
             auto structure_array = element_structure != nullptr && written
                     && element_structure->form
                         == semantic::sv::TypeForm::unpacked_structure
@@ -2026,9 +2020,8 @@ void Simulation::Impl::add_constraint_state_variables(
                 || leaf_type->value_form == semantic::sv::TypeForm::string
                 || leaf_type->value_form
                     == semantic::sv::TypeForm::class_handle
-                || std::ranges::find(target_object.property_names,
-                       property.canonical_identity)
-                    == target_object.property_names.end()) {
+                || !class_heap.property_slot(
+                    target, property.canonical_identity)) {
                 continue;
             }
             runtime::SystemVerilogClassRandomizeContainer container;
@@ -3243,16 +3236,52 @@ void Simulation::Impl::construct_uvm_base(
             specialization, support::UvmRole::port_base)
         && actuals.size() > 1U && actuals[1].low_word().bval == 0U) {
         uvm_tlm_owners[handle] = actuals[1].low_word().aval;
-        // uvm_port_base::new(name, parent, port_type, ...): the port type
-        // of an imp, the last literal of the library's uvm_port_type_e
-        // (UVM_IMPLEMENTATION, IEEE 1800.2-2020 5.4.2.1).
-        if (actuals.size() > 2U && actuals[2].low_word().bval == 0U) {
-            if (const auto implementation
-                = uvm_port_implementation_value(built.systemverilog_hir);
-                implementation
-                && actuals[2].low_word().aval == *implementation) {
-                uvm_tlm_implementations.insert(handle);
+        // uvm_port_base::new makes the port's component m_comp, a
+        // uvm_component named like the port under the port's parent (IEEE
+        // 1800.2-2020 5.5.2.1-5.5.2.3): the port's name, full name and
+        // instance number are its component's, which reports the port's
+        // connection errors (5.5.2.15). The component is made when the port
+        // is, so it takes its instance number then (5.3.4.3).
+        ensure_systemverilog_uvm_object_type(
+            run_lookup().uvm, specialization, uvm_objects);
+        if (!uvm_objects.contains(handle)) {
+            std::size_t name_index { };
+            if (!actual_names.empty()) {
+                const auto found = std::ranges::find(actual_names, "name");
+                if (found != actual_names.end()) {
+                    name_index = static_cast<std::size_t>(
+                        std::distance(actual_names.begin(), found));
+                }
             }
+            auto name = name_index < string_actuals.size()
+                ? string_actuals[name_index]
+                : std::string { };
+            const auto parent = actuals[1].low_word().aval;
+            const auto parent_name = uvm_components.contains(parent)
+                ? uvm_components.full_name(parent)
+                : std::string { };
+            auto full_name = parent_name.empty()
+                ? name
+                : parent_name + "." + name;
+            uvm_objects.initialize(handle, std::move(name));
+            uvm_objects.set_full_name(handle, std::move(full_name));
+        }
+        // uvm_port_base::new(name, parent, port_type, min_size = 0,
+        // max_size = 1) (IEEE 1800.2-2020 5.5.2.1): the shape the
+        // resolution of its connections reads.
+        const auto integer = [&](const std::size_t index,
+                                 const std::int64_t fallback) {
+            return index < actuals.size()
+                    && actuals[index].low_word().bval == 0U
+                ? static_cast<std::int64_t>(static_cast<std::int32_t>(
+                      static_cast<std::uint32_t>(
+                          actuals[index].low_word().aval)))
+                : fallback;
+        };
+        if (actuals.size() > 2U && actuals[2].low_word().bval == 0U) {
+            uvm_tlm_port_shapes.insert_or_assign(handle,
+                std::tuple { integer(2U, 0), integer(3U, 0),
+                    integer(4U, 1) });
         }
     }
     if (state.component) {

@@ -78,7 +78,10 @@ void VhdlHirBuilder::add_statement_regions(
                 std::nullopt,
                 child_scope,
                 child_origin,
-                children);
+                children,
+                { },
+                { },
+                span(statement.vhdl_local_packages));
         }
         add_statement_regions(
             statement.statements, child_scope, child_origin);

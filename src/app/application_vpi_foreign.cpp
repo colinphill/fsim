@@ -13717,7 +13717,8 @@ private:
         if (declaration == nullptr || !declaration->type) {
             return false;
         }
-        switch (vpi_hir_variable_type(*declaration->type)) {
+        switch (vpi_hir_variable_type(
+            simulation_.systemverilog_hir(), *declaration->type)) {
         case vpiIntVar:
         case vpiIntegerVar:
         case vpiByteVar:
@@ -14392,7 +14393,8 @@ private:
             return FSIM_VPI_STATUS_NOT_FOUND;
         }
         auto bits = value_bits(*value, width);
-        const auto type = vpi_hir_variable_type(*declared->type);
+        const auto type = vpi_hir_variable_type(
+            simulation_.systemverilog_hir(), *declared->type);
         if (type == vpiIntVar || type == vpiByteVar || type == vpiShortIntVar
             || type == vpiLongIntVar || type == vpiBitVar) {
             for (std::size_t bit = 0U; bit < width; ++bit) {
@@ -14471,8 +14473,10 @@ private:
             if (variable.host_string) {
                 return vpiStringVar;
             }
-            return declaration->type ? vpi_hir_variable_type(*declaration->type)
-                                     : vpiUndefined;
+            return declaration->type
+                ? vpi_hir_variable_type(
+                      simulation_.systemverilog_hir(), *declaration->type)
+                : vpiUndefined;
         }
         if (frame_variable_string(variable) != nullptr) {
             return vpiStringVar;

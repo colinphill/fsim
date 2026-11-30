@@ -468,11 +468,31 @@ std::optional<runtime::PackedLogic4> Simulation::Impl::invoke_uvm_run_test(
         if (kind == Kind::Extract) {
             complete_run_phase();
         }
+        // The TLM connections are resolved as end_of_elaboration starts
+        // (IEEE 1800.2-2020 5.5.2.15), and an error reported by then stops
+        // the run with the fatal BUILDERR, as the library's
+        // uvm_root::phase_started reports it; its action UVM_EXIT ends the
+        // run (F.2.2.2, F.7.3.2; the report server's control sink).
+        if (kind == Kind::EndOfElaboration && !uvm_run_test.aborted) {
+            resolve_uvm_tlm_bindings();
+            if (uvm_reports.server().severity_count(
+                    runtime::SystemVerilogUvmReportSeverity::Error) > 0U) {
+                runtime::SystemVerilogUvmReportRequest request;
+                request.report_object = uvm_root_report_handle();
+                request.severity = runtime::SystemVerilogUvmReportSeverity::Fatal;
+                request.id = "BUILDERR";
+                request.message = "stopping due to build errors";
+                request.verbosity = 0;
+                request.timestamp = interpreter->scheduler().now();
+                (void)uvm_reports.report(request);
+            }
+        }
         uvm_run_test.phase = kind;
         uvm_run_test.next = 0;
         uvm_run_test.visited.clear();
         uvm_run_test.order.clear();
-        if (kind != Kind::Build) {
+        // An ended run calls no more phase methods (uvm_root::die, F.7.3.2).
+        if (kind != Kind::Build && !uvm_run_test.aborted) {
             uvm_run_test.order = top_down();
             if (kind != Kind::Final) {
                 std::ranges::reverse(uvm_run_test.order);
@@ -481,7 +501,7 @@ std::optional<runtime::PackedLogic4> Simulation::Impl::invoke_uvm_run_test(
         return handle(uvm_phase_object(schedule->phase(kind)));
     }
     if (identity == "@uvm-run-test-next") {
-        if (uvm_run_test.phase == Kind::Build) {
+        if (uvm_run_test.phase == Kind::Build && !uvm_run_test.aborted) {
             // A parent's build_phase creates its children, so each call
             // walks the hierarchy again for the first unvisited component.
             for (const auto component : top_down()) {
@@ -498,7 +518,9 @@ std::optional<runtime::PackedLogic4> Simulation::Impl::invoke_uvm_run_test(
                 : runtime::SystemVerilogClassHandle { });
     }
     if (identity == "@uvm-run-test-components") {
-        uvm_run_test.components = top_down();
+        uvm_run_test.components = uvm_run_test.aborted
+            ? std::vector<runtime::SystemVerilogClassHandle> { }
+            : top_down();
         return runtime::PackedLogic4::from_aval_bval(
             32, uvm_run_test.components.size(), 0);
     }
@@ -526,8 +548,9 @@ std::optional<runtime::PackedLogic4> Simulation::Impl::invoke_uvm_run_test(
             0);
     }
     if (identity == "@uvm-run-test-ended") {
-        // A run phase in which nothing objected ends once its tasks start.
-        if (!uvm_run_test.raised) {
+        // A run phase in which nothing objected ends once its tasks start;
+        // an ended run ends it at once.
+        if (!uvm_run_test.raised || uvm_run_test.aborted) {
             uvm_run_test.ended = true;
         }
         return runtime::PackedLogic4::from_aval_bval(

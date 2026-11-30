@@ -157,6 +157,7 @@ VhdlParser::parse_vhdl_subprogram_instantiation(
       expect_identifier(
           std::string{kind} + " instance name");
   result.name = vhdl_name(name.text);
+  result.vhdl_spelling = vhdl_written_spelling(name);
   expect_keyword("is", true, "FSIM-VHDL-PARSE-194");
   expect_keyword("new", true, "FSIM-VHDL-PARSE-195");
   result.template_name =
@@ -290,6 +291,8 @@ void VhdlParser::parse_vhdl_generic_subprogram(
     const Token& start,
     const bool allow_declaration) {
   DesignUnit generic_interface;
+  const VhdlDeclarationIndexes::Frame generic_interface_declarations{
+      declaration_indexes_, generic_interface};
   generic_interface.language = Language::Vhdl2008;
   // The generic clause belongs to the subprogram specification (IEEE
   // 1076-2019 4.2.1), so it takes part in conformance (4.10).
@@ -339,17 +342,21 @@ void VhdlParser::parse_vhdl_generic_subprogram(
     with_generic_clause(function.vhdl_specification_lexemes);
     // Generic functions overload by parameter and result type profile
     // (IEEE 1076-2008 4.5.1).
-    const auto duplicate = std::ranges::any_of(
+    const auto profile = vhdl_subprogram_type_profile(
+        function.arguments, &function.return_type);
+    const auto duplicate = declaration_indexes_.find(
+        "vhdl-generic-function-template-duplicate",
         unit.generic_function_templates,
-        [&](const auto& existing) {
-          return existing.function.name == function.name
-              && existing.function.defined
-                  == function.defined
+        VhdlDeclarationIndexes::Key::name, function.name,
+        [](const GenericFunctionTemplate& existing) -> const std::string& {
+          return existing.function.name;
+        },
+        [&](const GenericFunctionTemplate& existing) {
+          return existing.function.defined == function.defined
               && vhdl_subprogram_type_profile(existing.function.arguments,
                      &existing.function.return_type)
-                  == vhdl_subprogram_type_profile(function.arguments,
-                      &function.return_type);
-        });
+                  == profile;
+        }) != nullptr;
     if (duplicate) {
       error(
           function_start,
@@ -370,17 +377,21 @@ void VhdlParser::parse_vhdl_generic_subprogram(
     auto procedure = parse_vhdl_procedure(
         procedure_start, allow_declaration);
     with_generic_clause(procedure.vhdl_specification_lexemes);
-    const auto duplicate = std::ranges::any_of(
+    const auto profile = vhdl_subprogram_type_profile(
+        procedure.arguments, nullptr);
+    const auto duplicate = declaration_indexes_.find(
+        "vhdl-generic-procedure-template-duplicate",
         unit.generic_procedure_templates,
-        [&](const auto& existing) {
-          return existing.procedure.name == procedure.name
-              && existing.procedure.defined
-                  == procedure.defined
+        VhdlDeclarationIndexes::Key::name, procedure.name,
+        [](const GenericProcedureTemplate& existing) -> const std::string& {
+          return existing.procedure.name;
+        },
+        [&](const GenericProcedureTemplate& existing) {
+          return existing.procedure.defined == procedure.defined
               && vhdl_subprogram_type_profile(existing.procedure.arguments,
                      nullptr)
-                  == vhdl_subprogram_type_profile(procedure.arguments,
-                      nullptr);
-        });
+                  == profile;
+        }) != nullptr;
     if (duplicate) {
       error(
           procedure_start,
@@ -410,6 +421,8 @@ VhdlParser::parse_vhdl_function_parameters(const bool pure) {
   const bool impure_parameters
       = !pure && vhdl_standard_ >= VhdlStandard::Vhdl2019;
   std::vector<FunctionArgument> arguments;
+  const VhdlDeclarationIndexes::Frame argument_declarations{
+      declaration_indexes_, arguments};
   (void)match_keyword("parameter", true);
   if (!match(TokenKind::LeftParen)) {
     return arguments;
@@ -500,11 +513,8 @@ VhdlParser::parse_vhdl_function_parameters(const bool pure) {
 
     for (const auto& name : names) {
       const auto canonical = vhdl_name(name.text);
-      if (std::ranges::any_of(
-              arguments,
-              [&](const FunctionArgument& existing) {
-                return existing.name == canonical;
-              })) {
+      if (vhdl_declares("vhdl-function-parameter-duplicate", arguments,
+              vhdl_identity_key(name))) {
         error(
             name,
             "FSIM-VHDL-SEM-042",
@@ -514,13 +524,14 @@ VhdlParser::parse_vhdl_function_parameters(const bool pure) {
       if (supported_class && input_mode) {
         arguments.push_back(FunctionArgument{
             canonical,
-            type,
+            vhdl_interface_object_type(type, name),
             direction,
             span_from(name, previous()),
             variable_class,
             default_value,
             file_class});
         arguments.back().vhdl_signal = signal_class;
+        arguments.back().vhdl_spelling = vhdl_written_spelling(name);
       }
     }
 
@@ -544,6 +555,8 @@ VhdlParser::parse_vhdl_function_parameters(const bool pure) {
 std::vector<ProcedureArgument>
 VhdlParser::parse_vhdl_procedure_parameters() {
   std::vector<ProcedureArgument> arguments;
+  const VhdlDeclarationIndexes::Frame argument_declarations{
+      declaration_indexes_, arguments};
   (void)match_keyword("parameter", true);
   if (!match(TokenKind::LeftParen)) {
     return arguments;
@@ -665,11 +678,8 @@ VhdlParser::parse_vhdl_procedure_parameters() {
 
     for (const auto& name : names) {
       const auto canonical = vhdl_name(name.text);
-      if (std::ranges::any_of(
-              arguments,
-              [&](const ProcedureArgument& existing) {
-                return existing.name == canonical;
-              })) {
+      if (vhdl_declares("vhdl-procedure-parameter-duplicate", arguments,
+              vhdl_identity_key(name))) {
         error(
             name,
             "FSIM-VHDL-SEM-050",
@@ -679,12 +689,13 @@ VhdlParser::parse_vhdl_procedure_parameters() {
       if (supported_class) {
         arguments.push_back(ProcedureArgument{
             canonical,
-            type,
+            vhdl_interface_object_type(type, name),
             direction,
             object_class,
             span_from(name, previous()),
             default_value,
             mode_view});
+        arguments.back().vhdl_spelling = vhdl_written_spelling(name);
       }
     }
 
@@ -719,6 +730,7 @@ ParameterDeclaration VhdlParser::parse_vhdl_interface_function(
   } else {
     name = expect_identifier("interface function name");
     generic.name = vhdl_name(name.text);
+    generic.vhdl_spelling = vhdl_written_spelling(name);
   }
 
   InterfaceFunctionProfile profile;
@@ -796,6 +808,7 @@ ParameterDeclaration VhdlParser::parse_vhdl_interface_procedure(
   } else {
     name = expect_identifier("interface procedure name");
     generic.name = vhdl_name(name.text);
+    generic.vhdl_spelling = vhdl_written_spelling(name);
   }
 
   InterfaceProcedureProfile profile;
@@ -837,6 +850,8 @@ FunctionDeclaration VhdlParser::parse_vhdl_function(
   const bool pure,
   const bool allow_declaration) {
   FunctionDeclaration function;
+  const VhdlDeclarationIndexes::Frame function_declarations{
+      declaration_indexes_, function};
   function.language = Language::Vhdl2008;
   function.pure = pure;
   function.automatic = true;
@@ -849,6 +864,7 @@ FunctionDeclaration VhdlParser::parse_vhdl_function(
   } else {
     name = expect_identifier("function name");
     function.name = vhdl_name(name.text);
+    function.vhdl_spelling = vhdl_written_spelling(name);
   }
   function.arguments = parse_vhdl_function_parameters(pure);
   // A function callable without parameters may prefix a selected name
@@ -858,7 +874,7 @@ FunctionDeclaration VhdlParser::parse_vhdl_function(
           [](const FunctionArgument& argument) {
               return argument.default_value.has_value();
           })) {
-    vhdl_parameterless_function_names_.insert(function.name);
+    vhdl_parameterless_function_names_.insert(vhdl_identity_key(name));
   }
   if (name.kind == TokenKind::StringLiteral) {
     // IEEE 1076-2008 4.5.2: an operator symbol names an operator, and an
@@ -939,6 +955,8 @@ FunctionDeclaration VhdlParser::parse_vhdl_function(
         { },
         { },
         false });
+    function.type_aliases.back().vhdl_spelling =
+        vhdl_written_spelling(*result_identifier);
     const bool conflicts_with_profile =
         function.vhdl_return_identifier == function.name
         || std::ranges::any_of(
@@ -987,7 +1005,8 @@ FunctionDeclaration VhdlParser::parse_vhdl_function(
     saved_access_formals.emplace_back(
         argument.name,
         vhdl_access_object_names_.contains(argument.name));
-    note_vhdl_access_object(argument.name, argument.type);
+    note_vhdl_access_object(argument.name,
+        vhdl_declared_identity_key(argument), argument.type);
   }
 
   expect_keyword(
@@ -1054,19 +1073,15 @@ FunctionDeclaration VhdlParser::parse_vhdl_function(
     for (const auto& local_name : names) {
       const auto canonical =
           vhdl_name(local_name.text);
+      // The same identifier (15.4: \v\ and v differ) declared twice.
+      const auto identity = vhdl_identity_key(local_name);
       const bool conflict =
-          canonical == function.name
+          vhdl_declared_identity_key(function) == identity
           || canonical == function.vhdl_return_identifier
-          || std::ranges::any_of(
-              function.arguments,
-              [&](const FunctionArgument& argument) {
-                return argument.name == canonical;
-              })
-          || std::ranges::any_of(
-              function.variables,
-              [&](const VariableDeclaration& variable) {
-                return variable.name == canonical;
-              });
+          || vhdl_declares("vhdl-function-local-parameter-conflict",
+              function.arguments, identity)
+          || vhdl_declares("vhdl-function-local-duplicate",
+              function.variables, identity);
       if (conflict) {
         error(
             local_name,
@@ -1080,7 +1095,9 @@ FunctionDeclaration VhdlParser::parse_vhdl_function(
           type,
           initializer,
           span_from(local_name, previous())});
-      note_vhdl_access_object(canonical, type);
+      function.variables.back().vhdl_spelling =
+          vhdl_written_spelling(local_name);
+      note_vhdl_access_object(canonical, vhdl_identity_key(local_name), type);
     }
   }
 
@@ -1240,6 +1257,8 @@ ProcedureDeclaration VhdlParser::parse_vhdl_procedure(
   const Token& start,
   const bool allow_declaration) {
   ProcedureDeclaration procedure;
+  const VhdlDeclarationIndexes::Frame procedure_declarations{
+      declaration_indexes_, procedure};
   procedure.language = Language::Vhdl2008;
   const auto specification_start = position();
 
@@ -1254,6 +1273,7 @@ ProcedureDeclaration VhdlParser::parse_vhdl_procedure(
   } else {
     name = expect_identifier("procedure name");
     procedure.name = vhdl_name(name.text);
+    procedure.vhdl_spelling = vhdl_written_spelling(name);
   }
   procedure.arguments = parse_vhdl_procedure_parameters();
   procedure.vhdl_specification_lexemes = vhdl_lexical_elements(
@@ -1276,7 +1296,8 @@ ProcedureDeclaration VhdlParser::parse_vhdl_procedure(
     saved_access_formals.emplace_back(
         argument.name,
         vhdl_access_object_names_.contains(argument.name));
-    note_vhdl_access_object(argument.name, argument.type);
+    note_vhdl_access_object(argument.name,
+        vhdl_declared_identity_key(argument), argument.type);
   }
 
   expect_keyword(
@@ -1340,17 +1361,13 @@ ProcedureDeclaration VhdlParser::parse_vhdl_procedure(
         "FSIM-VHDL-PARSE-175");
     for (const auto& local_name : names) {
       const auto canonical = vhdl_name(local_name.text);
-      const bool conflict =
-          std::ranges::any_of(
-              procedure.arguments,
-              [&](const ProcedureArgument& argument) {
-                return argument.name == canonical;
-              })
-          || std::ranges::any_of(
-              procedure.variables,
-              [&](const VariableDeclaration& variable) {
-                return variable.name == canonical;
-              });
+      // The same identifier (15.4: \v\ and v differ) declared twice.
+      const auto identity = vhdl_identity_key(local_name);
+      const bool conflict = vhdl_declares(
+              "vhdl-procedure-local-parameter-conflict", procedure.arguments,
+              identity)
+          || vhdl_declares("vhdl-procedure-local-duplicate",
+              procedure.variables, identity);
       if (conflict) {
         error(
             local_name,
@@ -1364,7 +1381,9 @@ ProcedureDeclaration VhdlParser::parse_vhdl_procedure(
           type,
           initializer,
           span_from(local_name, previous())});
-      note_vhdl_access_object(canonical, type);
+      procedure.variables.back().vhdl_spelling =
+          vhdl_written_spelling(local_name);
+      note_vhdl_access_object(canonical, vhdl_identity_key(local_name), type);
     }
   }
 

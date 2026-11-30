@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: Apache-2.0
+# The reports the UVM library issues by design for this fixture (exact lines,
+# Vivado xsim 2025.2.1 prints the same text; run_compliance.cmake requires each).
+UVM_ERROR @ 0: uvm_test_top.e.dangling [Connection Error] connection count of 0 does not meet required minimum of 1
+UVM_ERROR @ 0: uvm_test_top.e.narrow [Connection Error] connection count of 1 does not meet required minimum of 2
+UVM_ERROR @ 0: uvm_test_top.e.wide [Connection Error] connection count of 2 exceeds maximum of 1
+UVM_FATAL @ 0: reporter [BUILDERR] stopping due to build errors

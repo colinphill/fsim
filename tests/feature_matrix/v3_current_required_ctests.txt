@@ -101,7 +101,6 @@ fsim.design-library-schema-freeze
 fsim.deterministic-packaging
 fsim.diagnostics-catalog
 fsim.elaboration
-fsim.elaboration.coverage_branches
 fsim.elaboration.coverage_instance_identity
 fsim.foreign-abi-freeze
 fsim.frontend

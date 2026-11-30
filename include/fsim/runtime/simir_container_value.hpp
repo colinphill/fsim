@@ -86,6 +86,13 @@ struct ContainerType {
   // that stores more elements than a dense bit-plane image would cost keeps
   // that image instead (ContainerValue::compact_planes).
   bool sparse{};
+  // Packed elements of a VHDL nine-valued subtype (std_ulogic elements,
+  // IEEE 1076-2019 16.7): every element holds the four-plane Logic9
+  // encoding, and an element never written holds 'U' (std_ulogic'LEFT,
+  // 6.4.2.3). The objects of a VHDL access type whose designated subtype
+  // is nine-valued (9.3.7). False for every other container, whose
+  // elements never hold Logic9 values.
+  bool logic9_elements{};
   friend bool operator==(const ContainerType&,
                          const ContainerType&) = default;
 };

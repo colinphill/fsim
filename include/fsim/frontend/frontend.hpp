@@ -3,7 +3,6 @@
 
 #include "fsim/frontend/class_resolution.hpp"
 #include "fsim/frontend/class_inheritance.hpp"
-#include "fsim/frontend/class_specialization.hpp"
 #include "fsim/frontend/coverage_execution.hpp"
 #include "fsim/frontend/coverage_limits.hpp"
 #include "fsim/frontend/coverage_observation.hpp"

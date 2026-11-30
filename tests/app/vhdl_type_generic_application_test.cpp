@@ -713,13 +713,15 @@ end architecture;
 entity inferred_pair is
   port (
     Left, Right : in type is range <>;
-    Result_Value : out type is range <>
+    Result_Value : out integer
   );
 end entity;
 
+-- IEEE 1076-2019 6.4.2.1, 6.5.2: Left and Right each have an anonymous
+-- type of their own, so each is converted to INTEGER (9.3.6) before "+".
 architecture rtl of inferred_pair is
 begin
-  Result_Value <= Left + Right;
+  Result_Value <= integer(Left) + integer(Right);
 end architecture;
 
 entity unspecified_type_inference is
@@ -733,7 +735,7 @@ architecture rtl of unspecified_type_inference is
 
   function Pair(Left, Right : type is range <>) return integer is
   begin
-    return Left + Right;
+    return integer(Left) + integer(Right);
   end function;
 
   procedure Increment(variable Value : inout type is range <>) is
@@ -794,7 +796,8 @@ end architecture;
       });
   assert(inferred != checked->vhdl_hir.expressions().end());
   assert(inferred->unspecified_type_inference_unique);
-  assert(inferred->inferred_type_identities.size() == 1);
+  // One inferred actual type per formal: Left and Right (6.4.2.1, 6.5.2).
+  assert(inferred->inferred_type_identities.size() == 2);
   assert(inferred->referenced_name &&
          inferred->referenced_name->selected);
 
@@ -833,11 +836,14 @@ architecture rtl of invalid_unspecified_type_inference is
   begin
     return 0;
   end function;
-  signal Integer_Value : integer := 1;
   signal Boolean_Value : boolean := true;
   signal Result_Value : integer;
 begin
-  Result_Value <= Pair(Integer_Value, Boolean_Value);
+  -- IEEE 1076-2019 6.5.7.1: the subtype of the actual 1 (universal_integer)
+  -- is not determinable from the context, so Left's type is not inferred.
+  -- (Left and Right have a type each, 6.4.2.1: an INTEGER and a BOOLEAN
+  -- actual would be legal.)
+  Result_Value <= Pair(1, Boolean_Value);
 end architecture;
 )";
     assert(output.good());
@@ -897,10 +903,10 @@ end architecture;
         return diagnostic.code == "FSIM-ELAB-VHUNSPEC-002";
       }));
 
-  const auto invalid_port_source =
-      directory / "invalid_unspecified_port_inference.vhd";
+  const auto per_object_port_source =
+      directory / "per_object_unspecified_port_inference.vhd";
   {
-    std::ofstream output(invalid_port_source, std::ios::binary);
+    std::ofstream output(per_object_port_source, std::ios::binary);
     output << R"(
 entity inferred_pair is
   port (Left, Right : in type is private);
@@ -910,34 +916,37 @@ architecture rtl of inferred_pair is
 begin
 end architecture;
 
-entity invalid_unspecified_port_inference is
+entity per_object_unspecified_port_inference is
 end entity;
 
-architecture rtl of invalid_unspecified_port_inference is
+architecture rtl of per_object_unspecified_port_inference is
   signal Integer_Value : integer := 1;
   signal Boolean_Value : boolean := true;
 begin
-  conflicting_types: entity work.inferred_pair(rtl)
+  two_types: entity work.inferred_pair(rtl)
     port map (Integer_Value, Boolean_Value);
 end architecture;
 )";
     assert(output.good());
   }
-  auto invalid_port_config = config;
-  invalid_port_config.project.name =
-      "vhdl-invalid-unspecified-port-inference";
-  invalid_port_config.project.top =
-      "vhdl:work.invalid_unspecified_port_inference(rtl)";
-  invalid_port_config.source_sets.front().files = {invalid_port_source};
-  fsim::diagnostic::Engine invalid_port_diagnostics;
-  const auto invalid_port = fsim::app::build_project(
-      invalid_port_config, invalid_port_diagnostics);
-  assert(!invalid_port);
-  assert(std::ranges::any_of(
-      invalid_port_diagnostics.diagnostics(),
-      [](const auto& diagnostic) {
-        return diagnostic.code == "FSIM-ELAB-VHUNSPEC-001";
-      }));
+  auto per_object_port_config = config;
+  per_object_port_config.project.name =
+      "vhdl-per-object-unspecified-port-inference";
+  per_object_port_config.project.top =
+      "vhdl:work.per_object_unspecified_port_inference(rtl)";
+  per_object_port_config.source_sets.front().files = {per_object_port_source};
+  fsim::diagnostic::Engine per_object_port_diagnostics;
+  const auto per_object_port = fsim::app::build_project(
+      per_object_port_config, per_object_port_diagnostics);
+  // IEEE 1076-2019 6.4.2.1, 6.5.2: `Left, Right : in type is private` gives
+  // Left and Right an anonymous type each, so an INTEGER actual for one and
+  // a BOOLEAN actual for the other are legal.
+  if (!per_object_port) {
+    for (const auto& diagnostic : per_object_port_diagnostics.diagnostics()) {
+      std::cerr << diagnostic.code << ": " << diagnostic.message << '\n';
+    }
+  }
+  assert(per_object_port);
 }
 
 } // namespace

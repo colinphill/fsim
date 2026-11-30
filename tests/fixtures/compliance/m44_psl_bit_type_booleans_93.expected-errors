@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
+# IEEE 1850-2010 5.1.2, 7.1.1: x or y is '0' at the edge at 35 ns; each attempt of the
+# always property begun at 5, 15, 25 and 35 ns fails there with the report String.
+error[FSIM-HDL-REPORT]: neither x nor y

@@ -62,9 +62,21 @@ struct ExportedLibrary {
     std::filesystem::path path;
 };
 
+// A library unit a compile removed because it became obsolete (IEEE
+// 1076-2019 13.5): a unit it depends on was analyzed again, or a unit of
+// that chain was. Selection reports a request for it (FSIM-WS-002) instead
+// of reporting it missing. Analyzing the unit again removes the record.
+struct ObsoleteUnit {
+    library::UnitIndexEntry unit;
+    // The library unit whose re-analysis made it obsolete.
+    std::string dependency_library;
+    library::UnitIndexEntry dependency;
+};
+
 struct LibraryCatalog {
     LibraryLocation location;
     std::vector<ArtifactRecord> artifacts;
+    std::vector<ObsoleteUnit> obsolete {};
 };
 
 struct SnapshotRecord {

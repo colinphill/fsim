@@ -22,7 +22,6 @@
 #include "fsim/support/vhdl_standard_package_form.hpp"
 #include "fsim/app/built_project.hpp"
 #include "fsim/compiler/object_cache.hpp"
-#include "fsim/frontend/class_specialization.hpp"
 #include "fsim/frontend/design.hpp"
 #include "fsim/frontend/design_core.hpp"
 #include "fsim/frontend/diagnostic.hpp"
@@ -1264,13 +1263,6 @@ static std::optional<CompilationWorkspace> check_project_pass(
   for (const auto& diagnostic : inheritance_diagnostics) {
     import_diagnostic(diagnostics, diagnostic);
   }
-  auto class_specializations =
-      frontend::specialize_systemverilog_classes(checked.parsed);
-  for (const auto& diagnostic : class_specializations.diagnostics) {
-    import_diagnostic(diagnostics, diagnostic);
-  }
-  checked.systemverilog_class_specializations =
-      std::move(class_specializations.specializations);
   // A mapped library's API surface was validated when it was built.
   if (uvm_library == nullptr
       && !validate_uvm_api_release(*uvm_release, checked.parsed, diagnostics)) {
@@ -1300,8 +1292,7 @@ static std::optional<CompilationWorkspace> check_project_pass(
   // declarations with their native stamps (stamp_vhdl_native_intrinsics).
   checked.systemverilog_hir = build_systemverilog_hir(
       checked.parsed,
-      checked.semantics,
-      checked.systemverilog_class_specializations);
+      checked.semantics);
   if (diagnostics.has_error()) {
     return std::nullopt;
   }
@@ -1409,6 +1400,11 @@ static std::optional<CompilationWorkspace> check_project_pass(
   }
   semantic::stamp_vhdl_analysis(checked, checked.source_units);
   vhdl_typing_authority.reset();
+  // The references of the analyzed and normalized units (IEEE 1076-2019
+  // 13.5): an expanded name of a package instance's member is resolved only
+  // by the analysis above, and one normalization folded keeps its
+  // declaration (vhdl::Expression::folded_from).
+  semantic::refresh_compiled_design_metadata(checked);
   install_compiled_class_specializations(checked, diagnostics);
   checked.systemverilog_uvm_provenance.release = governed_release;
   checked.systemverilog_uvm_provenance.source_identity =

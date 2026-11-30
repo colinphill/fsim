@@ -2624,17 +2624,22 @@ endmodule
                 std::move(colliding_inputs))
                 .ok());
 
-    auto class_parsed = fsim::frontend::parse_text(
-        "class_hir.sv",
-        R"(
+    // Constraint names are bound by the semantic class specializations of
+    // the analyzed design (owner Q-m45-25), so the class HIR is checked
+    // through analysis.
+    const std::string class_hir_text = R"(
 class HirBase;
   rand int base_value;
   constraint nonnegative {
     base_value >= 0;
   }
 endclass
-class HirObject #(parameter int MAX = 3) extends HirBase;
-  int payload;
+// A pure constraint makes its class abstract (IEEE 1800-2023 18.5.2), so
+// the module allocates the concrete HirLeaf that implements it.
+virtual class HirObject #(parameter int MAX = 3) extends HirBase;
+  // rand: a solve-before names random variables only (IEEE 1800-2023
+  // 18.5.10).
+  rand int payload;
   static int count;
   local static const int limit = 3;
   // rand, not randc: a randc variable takes no soft, dist, or
@@ -2674,6 +2679,11 @@ class HirObject #(parameter int MAX = 3) extends HirBase;
     return limit;
   endfunction
 endclass
+class HirLeaf extends HirObject;
+  constraint inherited_contract {
+    payload >= 0;
+  }
+endclass
 class IllegalOverride extends HirBase;
   static constraint nonnegative {
     base_value >= 2;
@@ -2683,11 +2693,13 @@ class HirHolder;
   HirObject #(.MAX(7)) wide;
 endclass
 module class_hir_top;
+  HirLeaf leaf;
   HirObject handle;
   HirObject other;
   int result;
   initial begin
-    handle = new();
+    leaf = new();
+    handle = leaf;
     other = null;
     other = handle;
     result = $cast(other, handle);
@@ -2696,29 +2708,34 @@ module class_hir_top;
     result = HirObject#()::count;
   end
 endmodule
-)",
-        fsim::frontend::Language::SystemVerilog2017);
-    assert(class_parsed.ok());
-    for (auto& unit : class_parsed.design.units)
-        unit.library = "work";
-    for (auto& declaration : class_parsed.design.systemverilog_classes) {
-        declaration.library = "work";
+)";
+    const auto class_hir_source = directory.path / "class_hir.sv";
+    {
+        std::ofstream output { class_hir_source };
+        output << class_hir_text;
+        assert(output.good());
     }
-    std::vector<fsim::frontend::Diagnostic> class_resolution;
-    assert(fsim::frontend::resolve_systemverilog_classes(
-        class_parsed.design, class_resolution));
-    auto class_model = fsim::app::application_detail::build_semantic_model(
-        class_parsed.design,
-        std::span<const fsim::app::CheckedSource> { },
-        std::span<const fsim::app::CheckedSource> { },
-        std::span<const fsim::app::CheckedSource> { });
-    auto class_specializations = fsim::frontend::specialize_systemverilog_classes(
-        class_parsed.design);
-    assert(class_specializations.ok());
-    auto class_hir = fsim::app::application_detail::build_systemverilog_hir(
-        class_parsed.design,
-        class_model,
-        class_specializations.specializations);
+    fsim::project::Config class_hir_config;
+    class_hir_config.base_directory = directory.path;
+    class_hir_config.project.name = "systemverilog-class-hir";
+    fsim::project::SourceSet class_hir_sources;
+    class_hir_sources.language = fsim::project::Language::system_verilog;
+    class_hir_sources.standard = "2017";
+    class_hir_sources.library = "work";
+    class_hir_sources.files.push_back(class_hir_source);
+    class_hir_config.source_sets.push_back(std::move(class_hir_sources));
+    fsim::diagnostic::Engine class_hir_diagnostics;
+    auto class_checked = fsim::app::check_project(
+        class_hir_config, class_hir_diagnostics);
+    if (!class_checked)
+        fsim::diagnostic::print_text(std::cerr, class_hir_diagnostics);
+    assert(class_checked && class_checked->valid());
+    const auto& class_hir = class_checked->systemverilog_hir;
+    const auto unit_class = std::ranges::find(class_hir.classes(),
+        std::string { "HirObject" }, &fsim::semantic::sv::ClassDeclaration::name);
+    assert(unit_class != class_hir.classes().end());
+    const std::string unit_prefix = unit_class->canonical_identity.substr(
+        0, unit_class->canonical_identity.rfind("::"));
     const auto handle_declaration = std::ranges::find(
         class_hir.declarations(),
         std::string { "handle" },
@@ -2728,7 +2745,7 @@ endmodule
     assert(handle_declaration->type->value_form
         == fsim::semantic::sv::TypeForm::class_handle);
     assert(handle_declaration->type->class_identity
-        == "work::$unit::HirObject");
+        == unit_prefix + "::HirObject");
     const auto has_class_expression = [&](const auto kind) {
         return std::ranges::any_of(
             class_hir.expressions(), [&](const auto& expression) {
@@ -2755,24 +2772,24 @@ endmodule
         >= 3);
     const auto hir_base = std::ranges::find(
         class_hir.classes(),
-        std::string { "work::$unit::HirBase" },
+        unit_prefix + "::HirBase",
         &fsim::semantic::sv::ClassDeclaration::canonical_identity);
     const auto hir_object = std::ranges::find(
         class_hir.classes(),
-        std::string { "work::$unit::HirObject" },
+        unit_prefix + "::HirObject",
         &fsim::semantic::sv::ClassDeclaration::canonical_identity);
     const auto illegal_override = std::ranges::find(
         class_hir.classes(),
-        std::string { "work::$unit::IllegalOverride" },
+        unit_prefix + "::IllegalOverride",
         &fsim::semantic::sv::ClassDeclaration::canonical_identity);
     assert(hir_base != class_hir.classes().end());
     assert(hir_object != class_hir.classes().end());
     assert(illegal_override != class_hir.classes().end());
     assert(hir_object->base_declaration_identity
-        == "work::$unit::HirBase");
+        == unit_prefix + "::HirBase");
     assert(hir_base->properties.size() == 1);
     assert(hir_base->properties.front().owner_identity
-        == "work::$unit::HirBase");
+        == unit_prefix + "::HirBase");
     assert(hir_base->properties.front().random_kind
         == fsim::semantic::sv::ClassRandomKind::rand);
     assert(hir_object->properties.size() == 5);
@@ -2836,19 +2853,28 @@ endmodule
     assert(unique_samples.expressions.front().kind
         == fsim::semantic::sv::ConstraintExpressionKind::unique_constraint);
     assert(valid_choice.canonical_identity
-        == "work::$unit::HirObject::valid_choice");
-    assert(valid_choice.owner_identity == "work::$unit::HirObject");
+        == unit_prefix + "::HirObject::valid_choice");
+    assert(valid_choice.owner_identity == unit_prefix + "::HirObject");
     assert(valid_choice.expressions.size() == 4);
     assert(valid_choice.expressions.front().kind
         == fsim::semantic::sv::ConstraintExpressionKind::inside_set);
     assert(valid_choice.expressions.front().operands.size() == 3);
+    // One binding per specialization whose constraints include it:
+    // HirObject #(3), HirObject #(7) and HirLeaf, which inherits the
+    // constraint (IEEE 1800-2023 8.13, 18.5.2).
     assert(valid_choice.expressions.front().operands.front().bindings.size()
-        == 2);
+        == 3);
+    assert(std::ranges::any_of(
+        valid_choice.expressions.front().operands.front().bindings,
+        [&](const auto& binding) {
+            return binding.specialization_identity
+                == unit_prefix + "::HirLeaf<>";
+        }));
     assert(std::ranges::all_of(
         valid_choice.expressions.front().operands.front().bindings,
-        [](const auto& binding) {
+        [&](const auto& binding) {
             return binding.canonical_identity
-                == "work::$unit::HirObject::choice";
+                == unit_prefix + "::HirObject::choice";
         }));
     assert(valid_choice.expressions.front().operands[1].kind
         == fsim::semantic::sv::ConstraintExpressionKind::inside_range);
@@ -2857,7 +2883,7 @@ endmodule
     assert(valid_choice.expressions[1].operands.front().kind
         == fsim::semantic::sv::ConstraintExpressionKind::binary);
     assert(valid_choice.expressions[1].operands.front().operands[1].bindings.front().canonical_identity
-        == "work::$unit::HirBase::base_value");
+        == unit_prefix + "::HirBase::base_value");
     assert(valid_choice.expressions[1].operands[1].bindings.front().kind
         == fsim::semantic::sv::ConstraintReferenceKind::parameter);
     assert(std::ranges::any_of(
@@ -3102,7 +3128,7 @@ endmodule
     assert(structured_solver.solve().status
         == fsim::runtime::SystemVerilogConstraintSolveStatus::Unsatisfiable);
     assert(valid_choice.expressions[2].operands[1].bindings.front().canonical_identity
-        == "work::$unit::HirObject::limit");
+        == unit_prefix + "::HirObject::limit");
     // A function whose body returns one expression is that expression,
     // cast to the function's type (IEEE 1800-2017 18.5.12).
     assert(valid_choice.expressions.back().operands[1].kind
@@ -3120,7 +3146,7 @@ endmodule
         == fsim::support::ExpressionMarker::sv_static_property);
     assert(valid_choice.expressions.back().operands[1].operands.front()
             .marker_argument
-        == "work::$unit::HirObject::limit");
+        == unit_prefix + "::HirObject::limit");
     assert(valid_choice.expressions.front().source
         != valid_choice.source);
     assert(hir_object->constraints.back().pure
@@ -3128,11 +3154,11 @@ endmodule
     assert(hir_object->composed_constraints.size() == 6);
     assert(hir_object->composed_constraints.front().name == "nonnegative");
     assert(hir_object->composed_constraints.front().selected_identity
-        == "work::$unit::HirObject::nonnegative");
+        == unit_prefix + "::HirObject::nonnegative");
     assert(hir_object->composed_constraints.front().overrides);
     assert(hir_object->composed_constraints.front().override_legal);
     assert(hir_object->composed_constraints.front().overridden_identity
-        == "work::$unit::HirBase::nonnegative");
+        == unit_prefix + "::HirBase::nonnegative");
     assert(hir_object->composed_constraints.front().mode_enabled);
     assert(!hir_object->composed_constraints.back().mode_enabled);
     assert(illegal_override->composed_constraints.size() == 1);

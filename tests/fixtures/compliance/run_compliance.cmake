@@ -19,8 +19,11 @@
 # A fixture that checks a report a package body itself issues (a severity
 # error report of IEEE.FIXED_GENERIC_PKG on a division by zero, say) lists
 # each such report line exactly, one per line, in <fixture name>.expected-errors
-# beside it (lines starting with '#' are comments). Every listed line must be
-# printed; any other error, failure or fatal report still fails the fixture.
+# beside it (lines starting with '#' are comments). The check counts: each
+# listed line stands for one printed report, so a report printed N times is
+# listed N times. A listed line not printed fails the fixture, and so does a
+# report printed more often than it is listed or any other error, failure or
+# fatal report (F-K-V176).
 
 include("${CMAKE_CURRENT_LIST_DIR}/../../cmake/FsimTestWorkspace.cmake")
 
@@ -119,6 +122,9 @@ if(NOT before STREQUAL "")
 endif()
 run_step(compile ${compile_args})
 run_step(elaborate elaborate -q --no-aot --top "${top}" ${generics})
+# A report an elaboration-time evaluation issues (a signal's initial value,
+# IEEE 1076-2008 14.4.2.5) prints in the elaborate step.
+set(elaborate_output "${step_output}")
 run_step(simulate simulate --engine "${FSIM_ENGINE}")
 set(unexpected_output "${step_output}")
 get_filename_component(fixture_directory "${FSIM_FIXTURE}" DIRECTORY)
@@ -132,11 +138,28 @@ if(EXISTS "${expected_errors_file}")
     endif()
     string(FIND "${unexpected_output}" "${expected}" expected_at)
     if(expected_at EQUAL -1)
+      # Not printed by the simulation: one the elaborate step printed (each
+      # listed line still accounts for one printed report).
+      string(FIND "${elaborate_output}" "${expected}" elaborate_at)
+      if(NOT elaborate_at EQUAL -1)
+        string(LENGTH "${expected}" expected_length)
+        math(EXPR expected_end "${elaborate_at} + ${expected_length}")
+        string(SUBSTRING "${elaborate_output}" 0 ${elaborate_at} expected_before)
+        string(SUBSTRING "${elaborate_output}" ${expected_end} -1 expected_after)
+        set(elaborate_output "${expected_before}${expected_after}")
+        continue()
+      endif()
       message(FATAL_ERROR
-        "${fixture_name} did not print the expected report:\n${expected}\n"
+        "${fixture_name} did not print the expected report (or printed it "
+        "fewer times than listed):\n${expected}\n"
         "output:\n${step_output}\nworkspace: ${workspace}")
     endif()
-    string(REPLACE "${expected}" "" unexpected_output "${unexpected_output}")
+    # This listed line accounts for one printed report.
+    string(LENGTH "${expected}" expected_length)
+    math(EXPR expected_end "${expected_at} + ${expected_length}")
+    string(SUBSTRING "${unexpected_output}" 0 ${expected_at} expected_before)
+    string(SUBSTRING "${unexpected_output}" ${expected_end} -1 expected_after)
+    set(unexpected_output "${expected_before}${expected_after}")
   endforeach()
 endif()
 if(unexpected_output MATCHES "(error|failure|fatal)\\[")
