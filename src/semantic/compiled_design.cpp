@@ -835,7 +835,7 @@ const CompiledDesign::LookupDependencies& CompiledDesign::dependencies_of(
     { 0x80U, 0x000U, 0x00U }, // vhdl_generic_actuals: V:instances
     { 0x10U, 0x000U, 0x00U }, // vhdl_external_paths: V:expressions
     { 0x00U, 0x000U, 0x04U }, // model_declaration_names: M:declarations
-    { 0x00U, 0x000U, 0x02U }, // model_scope_names: M:scopes
+    { 0x00U, 0x000U, 0x06U }, // model_scope_names: M:scopes M:declarations
     { 0x06U, 0x000U, 0x02U }, // vhdl_types_by_unit: V:types V:declarations M:scopes
     { 0x07U, 0x000U, 0x02U }, // vhdl_copy_regions: V:units V:declarations V:types M:scopes
     { 0x07U, 0x000U, 0x00U }, // vhdl_edition_types: V:units V:declarations V:types

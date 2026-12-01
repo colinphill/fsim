@@ -188,7 +188,8 @@ void HierarchyBuilder::publish_systemverilog_concurrent_occurrence(
     SpecializationInfo& specialization,
     const std::optional<std::uint32_t> program_owner,
     const semantic::SourceSpanId statement_source,
-    const std::uint64_t source_order)
+    const std::uint64_t source_order,
+    const std::optional<OccurrenceId> owner)
 {
     if (source_order != 0U) {
         concurrent_source_orders_.emplace(
@@ -207,7 +208,7 @@ void HierarchyBuilder::publish_systemverilog_concurrent_occurrence(
         canonicalize_process_operations(lowered.common, instance);
         specialization.processes.push_back(instance.id);
         design_.append_process_instance_record(
-            std::move(lowered.common), std::move(instance));
+            std::move(lowered.common), std::move(instance), owner);
         return;
     }
     auto& process = *lowered.process;
@@ -217,7 +218,7 @@ void HierarchyBuilder::publish_systemverilog_concurrent_occurrence(
     process.program_owner = program_owner;
     canonicalize_process_operations(process);
     specialization.processes.push_back(process.id);
-    design_.append_process_record(std::move(process));
+    design_.append_process_record(std::move(process), owner);
 }
 
 const HierarchyBuilder::SystemVerilogDisableLabels&
@@ -253,6 +254,7 @@ void HierarchyBuilder::publish_systemverilog_process(Process& lowered,
     SpecializationInfo& specialization,
     const semantic::ProcessId process_id,
     const std::optional<std::uint32_t> program_owner,
+    const std::optional<OccurrenceId> owner,
     const bool canonicalize)
 {
     lowered.language_standard = unit.standard;
@@ -265,7 +267,7 @@ void HierarchyBuilder::publish_systemverilog_process(Process& lowered,
     }
     specialization.processes.push_back(lowered.id);
     specialization.semantic_processes.emplace_back(lowered.id, process_id);
-    design_.append_process_record(std::move(lowered));
+    design_.append_process_record(std::move(lowered), owner);
 }
 
 void HierarchyBuilder::append_generated_systemverilog_processes(
@@ -278,14 +280,14 @@ void HierarchyBuilder::append_generated_systemverilog_processes(
     record_lowering_census(
         systemverilog_lowerer_generated_processes_,
         generated_processes.size());
-    for (auto& generated : generated_processes) {
+    for (auto& [generated, generated_owner] : generated_processes) {
         generated.language_standard = unit.standard;
         generated.compatibility_profile = unit.compatibility_profile;
         generated.reactive = program_owner.has_value();
         generated.program_owner = program_owner;
         canonicalize_process_operations(generated);
         specialization.processes.push_back(generated.id);
-        design_.append_process_record(std::move(generated));
+        design_.append_process_record(std::move(generated), generated_owner);
     }
 }
 
@@ -333,7 +335,7 @@ HierarchyBuilder::UvmApiEmission HierarchyBuilder::emit_uvm_api_process(
     lowered->program_owner = program_owner;
     canonicalize_process_operations(*lowered);
     specialization.processes.push_back(lowered->id);
-    design_.append_process_record(std::move(*lowered));
+    design_.append_process_record(std::move(*lowered), source.occurrence());
     return UvmApiEmission::done;
 }
 
@@ -426,7 +428,8 @@ bool HierarchyBuilder::lower_compiled_systemverilog_processes(
                   lowered->program_owner = program_owner;
                   canonicalize_process_operations(*lowered);
                   specialization.processes.push_back(lowered->id);
-                  design_.append_process_record(std::move(*lowered));
+                  design_.append_process_record(
+                      std::move(*lowered), source.occurrence());
                   append_generated_processes(source);
               }
               return true;
@@ -444,7 +447,8 @@ bool HierarchyBuilder::lower_compiled_systemverilog_processes(
         process.program_owner = program_owner;
         canonicalize_process_operations(process);
         specialization.processes.push_back(process.id);
-        design_.append_process_record(std::move(process));
+        design_.append_process_record(
+            std::move(process), lowerer.occurrence());
     }
 
     for (const auto statement_id : active_concurrent_statements) {
@@ -483,7 +487,8 @@ bool HierarchyBuilder::lower_compiled_systemverilog_processes(
             *lowered, unit, specialization, program_owner, statement_source,
             statement && statement->systemverilog != nullptr
                 ? statement->systemverilog->source_order
-                : 0U);
+                : 0U,
+            lowerer.occurrence());
         append_generated_processes(lowerer);
     }
     // The static variables' initializers are lowered before the procedures:
@@ -538,7 +543,8 @@ bool HierarchyBuilder::lower_compiled_systemverilog_processes(
             specialization.semantic_processes.emplace_back(
                 runtime_process_id, process_id);
             design_.append_process_instance_record(
-                std::move(replay->common), std::move(replay->instance));
+                std::move(replay->common), std::move(replay->instance),
+                lowerer.occurrence());
             append_generated_processes(lowerer);
             continue;
         }
@@ -630,7 +636,8 @@ bool HierarchyBuilder::lower_compiled_systemverilog_processes(
         specialization.processes.push_back(lowered->id);
         specialization.semantic_processes.emplace_back(
             lowered->id, process_id);
-        design_.append_process_record(std::move(*lowered));
+        design_.append_process_record(
+            std::move(*lowered), lowerer.occurrence());
         append_generated_processes(lowerer);
     }
     if (!active_processes.empty()
@@ -653,7 +660,9 @@ bool HierarchyBuilder::lower_compiled_systemverilog_processes(
             process.id = static_cast<ProcessId>(design_.process_count());
             canonicalize_process_operations(process);
             specialization.processes.push_back(process.id);
-            design_.append_process_record(std::move(process));
+            // Merged across the instance's generate blocks: the instance's.
+            design_.append_process_record(
+                std::move(process), lowerer.occurrence());
         }
         constant_drivers.clear();
     };
@@ -677,6 +686,7 @@ bool HierarchyBuilder::lower_compiled_systemverilog_processes(
             &materialization.container_declaration_bindings);
         generated_lowerer.set_specialized_hir_unit(
             occurrence.specialization.get());
+        generated_lowerer.set_occurrence(materialization.occurrence);
         generated_lowerer.set_unit_callable_body_scope(path);
         generated_lowerer.set_ancestor_systemverilog_specializations(
             &materialization.type_owner_contexts);
@@ -689,6 +699,8 @@ bool HierarchyBuilder::lower_compiled_systemverilog_processes(
             &systemverilog_instance_specializations_,
             &systemverilog_interface_exports_,
             &systemverilog_design_element_instances_);
+        generated_lowerer.set_occurrence_interface_tables(
+            &occurrence_interface_tables_);
         {
             const auto& disable_labels = systemverilog_disable_labels();
             generated_lowerer.set_disable_labels(
@@ -774,7 +786,8 @@ bool HierarchyBuilder::lower_compiled_systemverilog_processes(
                 statement_source,
                 statement && statement->systemverilog != nullptr
                     ? statement->systemverilog->source_order
-                    : 0U);
+                    : 0U,
+                generated_lowerer.occurrence());
             append_generated_processes(generated_lowerer);
         }
         if (!lower_declaration_initializers(generated_lowerer,
@@ -829,7 +842,8 @@ bool HierarchyBuilder::lower_compiled_systemverilog_processes(
                 specialization.semantic_processes.emplace_back(
                     runtime_process_id, process_id);
                 design_.append_process_instance_record(
-                    std::move(replay->common), std::move(replay->instance));
+                    std::move(replay->common), std::move(replay->instance),
+                    generated_lowerer.occurrence());
                 append_generated_processes(generated_lowerer);
                 continue;
             }
@@ -932,7 +946,8 @@ bool HierarchyBuilder::lower_compiled_systemverilog_processes(
             specialization.processes.push_back(lowered->id);
             specialization.semantic_processes.emplace_back(
                 lowered->id, process_id);
-            design_.append_process_record(std::move(*lowered));
+            design_.append_process_record(
+                std::move(*lowered), generated_lowerer.occurrence());
             append_generated_processes(generated_lowerer);
         }
     }
@@ -975,6 +990,7 @@ bool HierarchyBuilder::lower_deferred_generated_systemverilog(
             &materialization.container_declaration_bindings);
         generated_lowerer.set_specialized_hir_unit(
             occurrence.specialization.get());
+        generated_lowerer.set_occurrence(materialization.occurrence);
         generated_lowerer.set_ancestor_systemverilog_specializations(
             &materialization.type_owner_contexts);
         generated_lowerer.set_systemverilog_interface_handles(
@@ -982,6 +998,8 @@ bool HierarchyBuilder::lower_deferred_generated_systemverilog(
             &systemverilog_instance_specializations_,
             &systemverilog_interface_exports_,
             &systemverilog_design_element_instances_);
+        generated_lowerer.set_occurrence_interface_tables(
+            &occurrence_interface_tables_);
         {
             const auto& disable_labels = systemverilog_disable_labels();
             generated_lowerer.set_disable_labels(
@@ -1019,7 +1037,8 @@ bool HierarchyBuilder::lower_deferred_generated_systemverilog(
                     : unit.source,
                 statement && statement->systemverilog != nullptr
                     ? statement->systemverilog->source_order
-                    : 0U);
+                    : 0U,
+                generated_lowerer.occurrence());
             append_generated();
             continue;
         }
@@ -1046,7 +1065,8 @@ bool HierarchyBuilder::lower_deferred_generated_systemverilog(
             lowered->name = occurrence.path;
         }
         publish_systemverilog_process(*lowered, unit, concurrent_assertion,
-            specialization, *item.process, program_owner);
+            specialization, *item.process, program_owner,
+            generated_lowerer.occurrence());
         append_generated();
     }
     return true;
@@ -1099,7 +1119,8 @@ bool HierarchyBuilder::lower_deferred_systemverilog_processes(
             *lowered, unit, specialization, program_owner, statement_source,
             statement && statement->systemverilog != nullptr
                 ? statement->systemverilog->source_order
-                : 0U);
+                : 0U,
+            lowerer.occurrence());
         append_generated_systemverilog_processes(
             lowerer, unit, specialization, program_owner);
     }
@@ -1135,7 +1156,7 @@ bool HierarchyBuilder::lower_deferred_systemverilog_processes(
         auto& specialization
             = design_.specializations_[specialization_index];
         publish_systemverilog_process(*lowered, unit, concurrent_assertion,
-            specialization, process_id, program_owner);
+            specialization, process_id, program_owner, lowerer.occurrence());
         append_generated_systemverilog_processes(
             lowerer, unit, specialization, program_owner);
     }
@@ -1203,6 +1224,7 @@ bool HierarchyBuilder::lower_deferred_unit_lowerings()
         };
         lowerer.set_vhdl_lowering_index(&vhdl_lowering_index_);
         lowerer.set_specialized_hir_unit(materialization.specialization);
+        lowerer.set_occurrence(materialization.occurrence);
         lowerer.set_ancestor_systemverilog_specializations(
             &materialization.type_owner_contexts);
         lowerer.set_systemverilog_interface_handles(
@@ -1210,6 +1232,8 @@ bool HierarchyBuilder::lower_deferred_unit_lowerings()
             &systemverilog_instance_specializations_,
             &systemverilog_interface_exports_,
             &systemverilog_design_element_instances_);
+        lowerer.set_occurrence_interface_tables(
+            &occurrence_interface_tables_);
         lowerer.set_hir_container_declaration_bindings(
             &materialization.container_declaration_bindings);
         {
@@ -1273,6 +1297,7 @@ void HierarchyBuilder::lower_forward_deferred_systemverilog(
         lowerer.set_vhdl_lowering_index(
             &vhdl_lowering_index_);
         lowerer.set_specialized_hir_unit(materialization.specialization);
+        lowerer.set_occurrence(materialization.occurrence);
         lowerer.set_ancestor_systemverilog_specializations(
             &materialization.type_owner_contexts);
         lowerer.set_systemverilog_interface_handles(
@@ -1280,6 +1305,8 @@ void HierarchyBuilder::lower_forward_deferred_systemverilog(
             &systemverilog_instance_specializations_,
             &systemverilog_interface_exports_,
             &systemverilog_design_element_instances_);
+        lowerer.set_occurrence_interface_tables(
+            &occurrence_interface_tables_);
         lowerer.set_hir_container_declaration_bindings(
             &materialization.container_declaration_bindings);
         {

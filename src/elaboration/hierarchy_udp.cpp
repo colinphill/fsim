@@ -811,8 +811,17 @@ bool HierarchyBuilder::instantiate_compiled_udp(
     const ReadOnlyStringSet& read_only_strings,
     const ContainerMap& parent_containers,
     const ReadOnlyContainerSet& read_only_containers,
-    const Binding*)
+    const Binding*,
+    const std::optional<OccurrenceId> owner)
 {
+    // The primitive instance is a scope of the instantiating occurrence; its
+    // terminals belong to it (gate BE H5).
+    const auto primitive_scope = owner
+        ? std::optional { design_.occurrences_.add_local_scope(*owner,
+              OccurrenceKind::primitive_instance, instance.id.value(), path,
+              array_index ? std::vector<std::int64_t> { *array_index }
+                          : std::vector<std::int64_t> { }) }
+        : std::nullopt;
     const auto source = compiled_source_span(*compiled_, instance.source);
     if (!instance.parameters.empty()) {
         report(
@@ -938,6 +947,8 @@ bool HierarchyBuilder::instantiate_compiled_udp(
                               : support::GeneratedObjectOrigin::udp_signal;
         info.declaration_span = compiled_source_span(
             *compiled_, declaration.source);
+        ElaboratedDesign::record_owner(design_.signal_owners_,
+            design_.signal_info_.size(), primitive_scope); // gate BE H5
         design_.signal_info_.push_back(std::move(info));
         design_.signals_.push_back(runtime::simir::Signal {
             name,
@@ -994,6 +1005,9 @@ bool HierarchyBuilder::instantiate_compiled_udp(
                 direct_inputs.push_back(true);
                 design_.signal_by_name_.insert_or_assign(
                     path + "." + input, *actual);
+                // A terminal name of the primitive instance (gate BE H5).
+                ElaboratedDesign::record_alias_owner(design_.alias_owners_,
+                    path + "." + input, primitive_scope);
                 continue;
             }
         }
@@ -1189,7 +1203,7 @@ bool HierarchyBuilder::instantiate_compiled_udp(
     const auto append_process = [&](runtime::simir::Process process) {
         canonicalize_process_operations(process);
         profile.processes.push_back(process.id);
-        design_.append_process_record(std::move(process));
+        design_.append_process_record(std::move(process), primitive_scope);
     };
     const auto append_manual_input = [&](
         const SelectedArrayTerminal actual,
@@ -1341,6 +1355,8 @@ bool HierarchyBuilder::instantiate_compiled_udp(
                 *output_association.expression)) {
             design_.signal_by_name_.insert_or_assign(
                 path + "." + declaration.output, *actual);
+            ElaboratedDesign::record_alias_owner(design_.alias_owners_,
+                path + "." + declaration.output, primitive_scope); // gate BE H5
         }
         auto lowerer = make_lowerer();
         const auto diagnostics_before = diagnostics_.size();
@@ -1419,6 +1435,8 @@ bool HierarchyBuilder::instantiate_compiled_udp(
     // 1364-2005 14.2). The enclosing paths were attached before the
     // primitive existed.
     attach_verilog_specify_drivers(0U, profile.processes);
+    ElaboratedDesign::record_owner(design_.specialization_occurrences_,
+        design_.specializations_.size(), primitive_scope); // gate BE H5
     design_.specializations_.push_back(std::move(profile));
     return true;
 }

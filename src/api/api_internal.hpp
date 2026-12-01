@@ -50,6 +50,18 @@ struct DriverObject {
   fsim::runtime::simir::SignalId signal{};
   std::size_t process{};
   std::string full_name;
+  // Its own name (`$driver[n]`).
+  std::string name;
+};
+
+// The children of a debug scope, of a process, or of the root (gate BE H5):
+// built once from the DesignIR scope table with the debug objects.
+struct DebugChildren {
+  std::vector<std::size_t> scopes;
+  std::vector<fsim::runtime::simir::SignalId> signals;
+  std::vector<std::size_t> processes;
+  std::vector<std::size_t> systemc;
+  std::vector<std::size_t> variables;
 };
 
 enum class ScopeObjectKind : std::uint8_t {
@@ -123,6 +135,19 @@ struct Session {
       current_execution_process;
   std::vector<ScopeObject> scopes;
   std::vector<std::string> process_names;
+  // Gate BE H5: the debug scope of each DesignIR scope (its own, or the
+  // nearest enclosing one that is a debug scope); the parent and own name
+  // of each process; the parent of each SystemC object; and the children
+  // of each scope, process, signal and the root.
+  std::vector<std::optional<std::size_t>> debug_scope_by_design_scope;
+  std::vector<std::optional<std::size_t>> process_scope;
+  std::vector<std::string> process_leaf;
+  std::vector<std::optional<std::size_t>> systemc_parent_scope;
+  std::vector<DebugChildren> scope_children;
+  std::vector<DebugChildren> process_children;
+  DebugChildren root_children;
+  std::unordered_map<fsim::runtime::simir::SignalId, std::vector<std::size_t>>
+      signal_drivers;
   std::vector<VariableObject> variables;
   std::vector<DriverObject> drivers;
   std::optional<fsim::app::VerilogScopeProvenance> query_provenance;
@@ -265,31 +290,11 @@ std::optional<std::size_t> object_driver(
     const Session& session,
     const fsim_object_t object);
 
-std::optional<std::size_t> ensure_scope(
-    Session& session,
-    const std::size_t process,
-    const std::optional<std::size_t> parent_scope,
-    const std::string& full_name,
-    const fsim::runtime::simir::SourceLocation& source);
-
-bool path_is_within(
-    const std::string_view path,
-    const std::string_view scope) noexcept;
-
-std::optional<std::size_t> owning_design_scope(
-    const Session& session, const std::string_view path);
-
-std::optional<std::size_t> append_design_scope(
-    Session& session,
-    const ScopeObjectKind kind,
-    const std::optional<std::size_t> parent_scope,
-    std::string full_name,
-    std::string type_name,
-    const std::string& source);
-
 bool rebuild_debug_objects(Session& session);
 
-std::string_view leaf_name(const std::string_view name);
+// The debug scope a DesignIR object or process's scope gives (gate BE H5).
+std::optional<std::size_t> debug_scope_of(const Session& session,
+    std::optional<fsim::semantic::design::HierarchyScopeId> scope);
 
 bool variable_initialized(
     Session& session, const VariableObject& variable);

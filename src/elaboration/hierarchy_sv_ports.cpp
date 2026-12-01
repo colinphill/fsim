@@ -325,15 +325,31 @@ bool HierarchyBuilder::bind_compiled_systemverilog_ports(
     };
     const auto forward_interface_port = [&](
                                             const semantic::sv::Declaration& formal,
-                                            const std::string& source_path) -> bool {
+                                            const std::string& source_path,
+                                            std::vector<std::int64_t> indices
+                                            = { }) -> bool {
+        // The names the port gives the instance's members (gate BE H5).
+        ForwardedInterfaceNames names { formal.id, std::move(indices),
+            formal.name, std::nullopt, { } };
+        auto* const saved_names = forwarded_interface_names_;
+        forwarded_interface_names_
+            = context.made_objects != nullptr ? &names : nullptr;
         std::vector<CompiledSystemVerilogInterfaceDiagnostic> diagnostics;
+        const auto port_key = context.child_key
+            ? std::optional { InterfacePortKey { *context.child_key,
+                  formal.id } }
+            : std::nullopt;
         const auto forwarded
             = forward_compiled_systemverilog_interface_port(
                 formal, *child->systemverilog,
                 *child_interface_specialization,
                 source_path, child_path, diagnostics,
                 specialize_interface,
-                child_aliases);
+                child_aliases, port_key ? &*port_key : nullptr);
+        forwarded_interface_names_ = saved_names;
+        if (context.made_objects != nullptr && !names.names.empty()) {
+            context.made_objects->interface_names.push_back(std::move(names));
+        }
         for (const auto& diagnostic : diagnostics) {
             report(
                 diagnostic.code,
@@ -795,6 +811,10 @@ bool HierarchyBuilder::bind_compiled_systemverilog_ports(
                     }
                     const auto full_name = child_path + "."
                         + formal_declaration.name;
+                    if (context.made_objects != nullptr) { // gate BE H5
+                        context.made_objects->containers.push_back(
+                            static_cast<ContainerObjectId>(design_.container_object_info_.size()));
+                    }
                     design_.container_object_info_.push_back(
                         ContainerObjectInfo {
                             connected_object,
@@ -923,6 +943,10 @@ bool HierarchyBuilder::bind_compiled_systemverilog_ports(
                         }
                         const auto full_name
                             = child_path + "." + formal_declaration.name;
+                        if (context.made_objects != nullptr) { // gate BE H5
+                            context.made_objects->strings.push_back(
+                                static_cast<StringObjectId>(design_.string_object_info_.size()));
+                        }
                         design_.string_object_info_.push_back(
                             StringObjectInfo {
                                 id,
@@ -1068,6 +1092,25 @@ bool HierarchyBuilder::bind_compiled_systemverilog_ports(
                 }
                 suffixes = std::move(expanded);
             };
+            // The same elements as indices (gate BE R3 port half).
+            const auto expand_indices
+                = [](std::vector<std::vector<std::int64_t>>& elements,
+                      const std::int64_t left, const std::int64_t right) {
+                      std::vector<std::vector<std::int64_t>> expanded;
+                      for (const auto& prefix : elements) {
+                          for (auto index = left;;
+                               index += left > right ? -1 : 1) {
+                              auto element = prefix;
+                              element.push_back(index);
+                              expanded.push_back(std::move(element));
+                              if (index == right) {
+                                  break;
+                              }
+                          }
+                      }
+                      elements = std::move(expanded);
+                  };
+            std::vector<std::vector<std::int64_t>> formal_indices { { } };
             std::vector<std::string> formal_suffixes { std::string { } };
             for (const auto& dimension : dimensions) {
                 const auto left
@@ -1081,6 +1124,7 @@ bool HierarchyBuilder::bind_compiled_systemverilog_ports(
                     break;
                 }
                 expand(formal_suffixes, *left, *right);
+                expand_indices(formal_indices, *left, *right);
             }
             // The actual's elements: an interface instance array of this
             // unit, or an interface port array forwarded into it, or a
@@ -1203,9 +1247,24 @@ bool HierarchyBuilder::bind_compiled_systemverilog_ports(
                 position < formal_suffixes.size(); ++position) {
                 auto element = formal_declaration;
                 element.name += formal_suffixes[position];
-                if (!forward_interface_port(element,
-                        actual_base + (*actual_suffixes)[position])) {
+                const auto element_actual
+                    = actual_base + (*actual_suffixes)[position];
+                if (!forward_interface_port(element, element_actual,
+                        { static_cast<std::int64_t>(position) })) {
                     child_ports_valid = false;
+                } else if (const auto handle
+                    = systemverilog_interface_handles_.find(element_actual);
+                    context.child_key
+                    && handle != systemverilog_interface_handles_.end()) {
+                    // Each element's binding by the port and the element's
+                    // indices (gate BE R3 port half, 25.5).
+                    occurrence_interface_tables_.port_element_handles
+                        .insert_or_assign(
+                            InterfacePortElementKey {
+                                InterfacePortKey { *context.child_key,
+                                    formal_declaration.id },
+                                formal_indices[position] },
+                            handle->second);
                 }
             }
             systemverilog_interface_array_indices_.insert_or_assign(
@@ -1295,6 +1354,10 @@ bool HierarchyBuilder::bind_compiled_systemverilog_ports(
                     formal_declaration);
                 info.declaration_span = compiled_source_span(
                     *compiled_, formal_declaration.source);
+                if (context.made_objects != nullptr) { // gate BE H5
+                    context.made_objects->signals.push_back(
+                        static_cast<SignalId>(design_.signal_info_.size()));
+                }
                 design_.signal_info_.push_back(std::move(info));
                 design_.signals_.push_back(
                     runtime::simir::Signal {
@@ -1862,6 +1925,10 @@ bool HierarchyBuilder::bind_compiled_systemverilog_ports(
                 }
                 info.origin = support::GeneratedObjectOrigin::actual_adapter;
                 formal_adapter_net = id;
+                if (context.made_objects != nullptr) { // gate BE H5
+                    context.made_objects->signals.push_back(
+                        static_cast<SignalId>(design_.signal_info_.size()));
+                }
                 design_.signal_info_.push_back(std::move(info));
                 design_.signals_.push_back(
                     runtime::simir::Signal {
@@ -1889,6 +1956,11 @@ bool HierarchyBuilder::bind_compiled_systemverilog_ports(
                 };
                 actual_lowerer.set_specialized_hir_unit(
                     &working_specialization);
+                // Actuals are lowered in the instantiating occurrence (gate
+                // BE H3).
+                if (context.child_key) {
+                    actual_lowerer.set_occurrence(context.child_key->parent);
+                }
                 if (context.package_signal) {
                     actual_lowerer.set_package_constant_signal(
                         context.package_signal);
@@ -1906,6 +1978,8 @@ bool HierarchyBuilder::bind_compiled_systemverilog_ports(
             &systemverilog_instance_specializations_,
             &systemverilog_interface_exports_,
             &systemverilog_design_element_instances_);
+                actual_lowerer.set_occurrence_interface_tables(
+                    &occurrence_interface_tables_);
                 const auto append_adapter = [&](std::optional<Process> lowered) {
                     if (!lowered) {
                         return false;
@@ -1917,7 +1991,7 @@ bool HierarchyBuilder::bind_compiled_systemverilog_ports(
                     child_boundary_processes.push_back(
                         lowered->id);
                     design_.append_process_record(
-                        std::move(*lowered));
+                        std::move(*lowered), actual_lowerer.occurrence());
                     return true;
                 };
                 const auto accepts_input
@@ -2011,7 +2085,12 @@ bool HierarchyBuilder::bind_compiled_systemverilog_ports(
                         process.initialize = false;
                         process.operations.emplace_back(Halt { });
                         child_boundary_processes.push_back(process.id);
-                        design_.append_process_record(std::move(process));
+                        // Made while binding the child's port in the
+                        // instantiating occurrence (gate BE H5).
+                        design_.append_process_record(std::move(process),
+                            context.child_key
+                                ? std::optional { context.child_key->parent }
+                                : std::nullopt);
                     }
                     actual_signal = id;
                     adapted = false;

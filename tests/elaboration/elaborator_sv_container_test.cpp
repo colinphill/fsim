@@ -592,7 +592,11 @@ endmodule
             transformed_reductions.push_back(reduction);
         }
     }
-    assert(transformed_reductions.size() >= 5);
+    // The graph form holds the reductions whose with expression has the
+    // element type; a wider one (`pending.sum() with (... ? item : 0)` is
+    // int over byte elements) accumulates in its own type through the loop
+    // form (IEEE 1800-2023 7.12.3, 11.4.11).
+    assert(transformed_reductions.size() >= 3);
     assert(same_predicate(
         transformed_reductions[1]->transformation,
         transformed_reductions[2]->transformation));
@@ -2224,6 +2228,8 @@ module container_invalid_lowering;
         item == item.index ? item : 0);
     fixed.sort() with (
         runtime_bound ? item : 0);
+    // A key with no relational operators, an unpacked array (7.12.2).
+    fixed.sort() with (strings);
     fixed.sort(collision) with (collision);
     fixed.sort(entry) with (unknown.index == 0 ? entry : 0);
     result.sort();

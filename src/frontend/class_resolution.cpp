@@ -1101,6 +1101,56 @@ bool resolve_systemverilog_classes(
           definition.span);
       continue;
     }
+    // The return type of an out-of-block definition is written outside the
+    // class: a type or parameter the class declares is named with the class
+    // scope there (`C::T`, IEEE 1800-2023 8.24).
+    {
+      const auto& owner_class = *owners.front()->declaration;
+      std::set<std::string_view> class_names;
+      for (const auto& parameter : owner_class.parameters) {
+        class_names.insert(parameter.name);
+      }
+      for (const auto& alias : owner_class.type_aliases) {
+        class_names.insert(alias.name);
+      }
+      const auto class_member = [&](const std::string_view name) {
+        return class_names.contains(name);
+      };
+      std::optional<std::string> unscoped;
+      const auto scan = [&](const auto& self, const Type& type) -> void {
+        if (unscoped) return;
+        if (!type.named_type.empty()
+            && type.named_type.find("::") == std::string::npos
+            && class_member(type.named_type)) {
+          unscoped = type.named_type;
+          return;
+        }
+        for (const auto& actual : type.systemverilog_class_parameter_actuals) {
+          if (actual.type_actual) {
+            self(self, *actual.type_actual);
+          } else if (actual.value.kind == ExpressionKind::Identifier
+              && actual.value.name_components.empty()
+              && class_member(actual.value.text)) {
+            unscoped = actual.value.text;
+          }
+          if (unscoped) return;
+        }
+      };
+      scan(scan, definition.return_type);
+      if (unscoped) {
+        diagnose(
+            diagnostics,
+            "FSIM-SV-CLASS-034",
+            "the return type of out-of-block definition '" + canonical
+                + "' names '" + *unscoped + "', which class '"
+                + owner_class.name + "' declares; write '" + owner_class.name
+                + "::" + *unscoped + "' (IEEE 1800-2023 8.24)",
+            definition.return_type.named_type.empty()
+                ? definition.span
+                : definition.return_type.named_type_span);
+        continue;
+      }
+    }
     std::set<std::string> definition_shadowed_types;
     for (const auto& parameter : owners.front()->declaration->parameters) {
       if (parameter.kind == ParameterKind::Type) {

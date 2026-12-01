@@ -387,6 +387,12 @@ Expression VerilogParser::parse_lvalue()
                 }
                 expression.name_components.push_back({ selected.text,
                     separator.kind == TokenKind::Scope });
+            } else if (expression.kind == ExpressionKind::Index) {
+                // The members selected after an index (`g[0].u.v`, the
+                // combined `index.u.v` form), in source order: what
+                // analysis records as the name's later components (23.6).
+                expression.name_components.push_back({ selected.text,
+                    separator.kind == TokenKind::Scope });
             }
             expression.text += separator.kind == TokenKind::Scope ? "::" : ".";
             expression.text += selected.text;

@@ -24,6 +24,15 @@ struct Occurrence {
     // the scope that holds the generate.
     std::int64_t genvar_value { };
     std::string parent_path;
+    // The position of the occurrence of the generate block that encloses
+    // this one in the collection; none for one directly in the unit. An
+    // unnamed `else` that adds no scope (IEEE 1800-2023 27.5) is still the
+    // enclosing occurrence of the blocks nested in it.
+    std::optional<std::size_t> parent;
+    // The block's name segment (its label; empty for an unnamed `else` that
+    // adds no scope) and whether it adds a scope (gate BE H3).
+    std::string name;
+    bool adds_scope { true };
 };
 
 struct Diagnostic {

@@ -904,76 +904,36 @@ fsim_status_t fsim_session_visit_children(
             return FSIM_STATUS_INVALID_ARGUMENT;
         }
         const auto& design = value.simulation->design_ir();
-        const auto visit_systemc_children =
-            [&](const std::string_view parent_name) {
-                for (std::size_t index = 0;
-                    index < value.systemc_design_object_by_object.size();
-                    ++index) {
-                    const auto* object = design_systemc_object(value, index);
-                    const auto* process = design_systemc_process(value, index);
-                    const auto path = object != nullptr
-                        ? design.path(object->path)
-                        : process != nullptr ? std::string_view { process->name }
-                                             : std::string_view { };
-                    const auto separator = path.rfind('.');
-                    const auto object_parent = separator == std::string_view::npos
-                        ? std::string_view { }
-                        : path.substr(0, separator);
-                    if (object_parent != parent_name
-                        || (object != nullptr
-                            && object->kind
-                                == fsim::semantic::design::ObjectKind::systemc_module)) {
-                        continue;
-                    }
-                    CallbackGuard guard { value };
-                    if (callback(
-                            value.handle,
-                            debug_systemc_object_handle(value, index),
-                            user_data)
-                        == 0) {
-                        return false;
-                    }
+        // Gate BE H5: the children lists the debug objects were built with.
+        const auto visit = [&](const fsim_object_t child) {
+            CallbackGuard guard { value };
+            return callback(value.handle, child, user_data) != 0;
+        };
+        const auto visit_design_children = [&](const DebugChildren& children) {
+            for (const auto index : children.systemc) {
+                if (!visit(debug_systemc_object_handle(value, index))) {
+                    return;
                 }
-                return true;
-            };
-        const auto systemc_replaces_signal =
-            [&](const fsim::semantic::design::Object& signal,
-                const std::string_view parent_name) {
-                for (std::size_t index = 0;
-                    index < value.systemc_design_object_by_object.size();
-                    ++index) {
-                    const auto* object = design_systemc_object(value, index);
-                    if (object == nullptr || object->width == 0
-                        || object->runtime_index != signal.runtime_index
-                        || leaf_name(design.path(object->path))
-                            != leaf_name(design.path(signal.path))) {
-                        continue;
-                    }
-                    const auto object_path = design.path(object->path);
-                    const auto separator = object_path.rfind('.');
-                    const auto object_parent = separator == std::string::npos
-                        ? std::string_view { }
-                        : object_path.substr(0, separator);
-                    if (object_parent == parent_name) {
-                        return true;
-                    }
+            }
+            for (const auto signal : children.signals) {
+                if (!visit(signal_handle(value, signal))) {
+                    return;
                 }
-                return false;
-            };
+            }
+            for (const auto process : children.processes) {
+                if (!visit(process_handle(value, process))) {
+                    return;
+                }
+            }
+        };
         if (parent != root_handle(value)) {
             if (const auto signal = object_signal(value, parent)) {
-                for (std::size_t index = 0;
-                    index < value.drivers.size(); ++index) {
-                    if (value.drivers[index].signal != *signal) {
-                        continue;
-                    }
-                    CallbackGuard guard { value };
-                    if (callback(
-                            value.handle,
-                            driver_handle(value, index),
-                            user_data)
-                        == 0) {
-                        break;
+                if (const auto drivers = value.signal_drivers.find(*signal);
+                    drivers != value.signal_drivers.end()) {
+                    for (const auto index : drivers->second) {
+                        if (!visit(driver_handle(value, index))) {
+                            break;
+                        }
                     }
                 }
                 return FSIM_STATUS_OK;
@@ -983,34 +943,17 @@ fsim_status_t fsim_session_visit_children(
                 return FSIM_STATUS_OK;
             }
             if (const auto process = object_process(value, parent)) {
-                for (std::size_t index = 0;
-                    index < value.scopes.size(); ++index) {
-                    const auto& scope = value.scopes[index];
-                    if (scope.kind != ScopeObjectKind::lexical
-                        || scope.process != *process || scope.parent_scope) {
-                        continue;
-                    }
-                    CallbackGuard guard { value };
-                    if (callback(
-                            value.handle,
-                            scope_handle(value, index),
-                            user_data)
-                        == 0) {
+                if (*process >= value.process_children.size()) {
+                    return FSIM_STATUS_OK;
+                }
+                const auto& children = value.process_children[*process];
+                for (const auto index : children.scopes) {
+                    if (!visit(scope_handle(value, index))) {
                         return FSIM_STATUS_OK;
                     }
                 }
-                for (std::size_t index = 0;
-                    index < value.variables.size(); ++index) {
-                    if (value.variables[index].process != *process
-                        || value.variables[index].parent_scope) {
-                        continue;
-                    }
-                    CallbackGuard guard { value };
-                    if (callback(
-                            value.handle,
-                            variable_handle(value, index),
-                            user_data)
-                        == 0) {
+                for (const auto index : children.variables) {
+                    if (!visit(variable_handle(value, index))) {
                         break;
                     }
                 }
@@ -1020,82 +963,18 @@ fsim_status_t fsim_session_visit_children(
                 return FSIM_STATUS_OK;
             }
             if (const auto scope_index = object_scope(value, parent)) {
-                const auto& parent_scope = value.scopes[*scope_index];
-                for (std::size_t index = 0;
-                    index < value.scopes.size(); ++index) {
-                    const auto& scope = value.scopes[index];
-                    if (scope.parent_scope != scope_index) {
-                        continue;
-                    }
-                    CallbackGuard guard { value };
-                    if (callback(
-                            value.handle,
-                            scope_handle(value, index),
-                            user_data)
-                        == 0) {
+                const auto& children = value.scope_children[*scope_index];
+                for (const auto index : children.scopes) {
+                    if (!visit(scope_handle(value, index))) {
                         return FSIM_STATUS_OK;
                     }
                 }
-                if (parent_scope.kind != ScopeObjectKind::lexical) {
-                    if (!visit_systemc_children(parent_scope.full_name)) {
-                        return FSIM_STATUS_OK;
-                    }
-                    for (const auto& signal :
-                        value.simulation->design_ir().objects()) {
-                        if (signal.kind
-                                != fsim::semantic::design::ObjectKind::signal
-                            || signal.parent_object
-                            || owning_design_scope(
-                                   value, design.path(signal.path))
-                                != scope_index
-                            || systemc_replaces_signal(
-                                signal, parent_scope.full_name)) {
-                            continue;
-                        }
-                        CallbackGuard guard { value };
-                        if (callback(
-                                value.handle,
-                                signal_handle(
-                                    value,
-                                    static_cast<fsim::runtime::simir::SignalId>(
-                                        signal.runtime_index)),
-                                user_data)
-                            == 0) {
-                            return FSIM_STATUS_OK;
-                        }
-                    }
-                    for (const auto& process :
-                        value.simulation->design_ir().processes()) {
-                        const auto index = static_cast<std::size_t>(
-                            process.runtime_index);
-                        if (owning_design_scope(value, process.name)
-                                != scope_index
-                            || (index < value.systemc_object_by_process.size()
-                                && value.systemc_object_by_process[index])) {
-                            continue;
-                        }
-                        CallbackGuard guard { value };
-                        if (callback(
-                                value.handle,
-                                process_handle(value, index),
-                                user_data)
-                            == 0) {
-                            return FSIM_STATUS_OK;
-                        }
-                    }
+                if (value.scopes[*scope_index].kind != ScopeObjectKind::lexical) {
+                    visit_design_children(children);
                     return FSIM_STATUS_OK;
                 }
-                for (std::size_t index = 0;
-                    index < value.variables.size(); ++index) {
-                    if (value.variables[index].parent_scope != scope_index) {
-                        continue;
-                    }
-                    CallbackGuard guard { value };
-                    if (callback(
-                            value.handle,
-                            variable_handle(value, index),
-                            user_data)
-                        == 0) {
+                for (const auto index : children.variables) {
+                    if (!visit(variable_handle(value, index))) {
                         break;
                     }
                 }
@@ -1103,58 +982,15 @@ fsim_status_t fsim_session_visit_children(
             }
             return FSIM_STATUS_INVALID_HANDLE;
         }
-        for (std::size_t index = 0;
-            index < value.scopes.size(); ++index) {
-            const auto& scope = value.scopes[index];
-            if (scope.kind == ScopeObjectKind::lexical
-                || scope.parent_scope) {
-                continue;
-            }
-            CallbackGuard guard { value };
-            if (callback(
-                    value.handle, scope_handle(value, index), user_data)
-                == 0) {
+        for (const auto index : value.root_children.scopes) {
+            if (!visit(scope_handle(value, index))) {
                 return FSIM_STATUS_OK;
             }
         }
         if (has_synthetic_root(design)) {
             return FSIM_STATUS_OK;
         }
-        const auto top = design.top();
-        if (!visit_systemc_children(top)) {
-            return FSIM_STATUS_OK;
-        }
-        for (const auto& signal : value.simulation->design_ir().objects()) {
-            if (signal.kind != fsim::semantic::design::ObjectKind::signal
-                || signal.parent_object
-                || owning_design_scope(value, design.path(signal.path))
-                || systemc_replaces_signal(signal, top)) {
-                continue;
-            }
-            CallbackGuard guard { value };
-            if (callback(
-                    value.handle,
-                    signal_handle(
-                        value,
-                        static_cast<fsim::runtime::simir::SignalId>(
-                            signal.runtime_index)),
-                    user_data)
-                == 0) {
-                return FSIM_STATUS_OK;
-            }
-        }
-        for (const auto& process : value.simulation->design_ir().processes()) {
-            const auto index = static_cast<std::size_t>(process.runtime_index);
-            if (owning_design_scope(value, process.name)
-                || (index < value.systemc_object_by_process.size()
-                    && value.systemc_object_by_process[index])) {
-                continue;
-            }
-            CallbackGuard guard { value };
-            if (callback(value.handle, process_handle(value, index), user_data) == 0) {
-                break;
-            }
-        }
+        visit_design_children(value.root_children);
         return FSIM_STATUS_OK;
     });
 }
@@ -1327,39 +1163,21 @@ fsim_status_t fsim_session_get_object_info(
             if (path.empty()) {
                 return FSIM_STATUS_INVALID_HANDLE;
             }
+            // Its parent: the module whose scope holds it, or that scope
+            // (gate BE H5).
             out_info->parent = root_handle(value);
-            const auto separator = path.rfind('.');
-            const auto parent_path = separator == std::string_view::npos
-                ? std::string_view { }
-                : path.substr(0, separator);
-            if (!parent_path.empty()
-                && (has_synthetic_root(design)
-                    || !is_design_root(design, parent_path))) {
-                const auto parent = std::ranges::find_if(
-                    value.simulation->design_ir().objects(),
-                    [&](const fsim::semantic::design::Object& candidate) {
-                        return design.path(candidate.path) == parent_path;
-                    });
-                if (parent != value.simulation->design_ir().objects().end()) {
-                    if (const auto adapter = systemc_adapter_for_object(value, parent->id)) {
-                        out_info->parent = debug_systemc_object_handle(value, *adapter);
-                    }
-                } else {
-                    const auto scope_parent = std::find_if(
-                        value.scopes.begin(), value.scopes.end(),
-                        [&](const ScopeObject& candidate) {
-                            return candidate.full_name == parent_path;
-                        });
-                    if (scope_parent != value.scopes.end()) {
-                        out_info->parent = scope_handle(
-                            value,
-                            static_cast<std::size_t>(
-                                std::distance(value.scopes.begin(), scope_parent)));
-                    }
-                }
+            if (const auto parent_scope
+                = value.systemc_parent_scope.at(*systemc)) {
+                const auto& holder = value.scopes[*parent_scope];
+                out_info->parent = holder.systemc_object
+                    ? debug_systemc_object_handle(value, *holder.systemc_object)
+                    : scope_handle(value, *parent_scope);
             }
             out_info->width = design_object == nullptr ? 0 : design_object->width;
-            out_info->name = view(leaf_name(path));
+            out_info->name = design_object != nullptr
+                ? view(design_object->name)
+                : view(value.process_leaf.at(static_cast<std::size_t>(
+                      process->runtime_index)));
             out_info->full_name = view(path);
             out_info->type_name = design_object == nullptr
                 ? view("process")
@@ -1415,7 +1233,7 @@ fsim_status_t fsim_session_get_object_info(
             }
             const auto path = design.path(design_object->path);
             const auto& runtime_info = value.simulation->runtime_adapter().signals().at(*signal);
-            const auto owner = owning_design_scope(value, path);
+            const auto owner = debug_scope_of(value, design_object->scope);
             out_info->parent = owner ? scope_handle(value, *owner) : root_handle(value);
             const auto is_port = std::ranges::any_of(
                 value.simulation->design_ir().ports(), [&](const auto& port) {
@@ -1423,7 +1241,7 @@ fsim_status_t fsim_session_get_object_info(
                 });
             out_info->kind = is_port ? FSIM_OBJECT_PORT : FSIM_OBJECT_SIGNAL;
             out_info->width = design_object->width;
-            out_info->name = view(leaf_name(path));
+            out_info->name = view(design_object->name);
             out_info->full_name = view(path);
             out_info->type_name = design_object->type.spelling.empty()
                 ? view("logic4")
@@ -1446,11 +1264,11 @@ fsim_status_t fsim_session_get_object_info(
                 return FSIM_STATUS_INTERNAL_ERROR;
             }
             const auto& public_name = value.process_names.at(*process);
-            const auto owner = owning_design_scope(value, occurrence->name);
+            const auto owner = value.process_scope.at(*process);
             out_info->parent = owner ? scope_handle(value, *owner) : root_handle(value);
             out_info->kind = FSIM_OBJECT_PROCESS;
             out_info->width = 0;
-            out_info->name = view(leaf_name(public_name));
+            out_info->name = view(value.process_leaf.at(*process));
             out_info->full_name = view(public_name);
             out_info->type_name = view("process");
             const auto source = design_source(value, occurrence->source);
@@ -1511,7 +1329,7 @@ fsim_status_t fsim_session_get_object_info(
             out_info->parent = signal_handle(value, reference.signal);
             out_info->kind = FSIM_OBJECT_DRIVER;
             out_info->width = signal->width;
-            out_info->name = view(leaf_name(reference.full_name));
+            out_info->name = view(reference.name);
             out_info->full_name = view(reference.full_name);
             out_info->type_name = view("driver");
             const auto source = design_source(value, process->source);

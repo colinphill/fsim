@@ -20578,9 +20578,15 @@ private:
         }
         for (const auto& instance : design_.instances()) {
             const auto path = design_.path(instance.path);
-            if (const auto dot = path.rfind('.'); dot != std::string_view::npos) {
-                indexes.instances_by_parent_path[path.substr(0U, dot)]
-                    .push_back(&instance);
+            // The scope enclosing the instance, from the scope table (gate
+            // BE H5).
+            if (instance.scope) {
+                if (const auto parent
+                    = design_.scopes().at(instance.scope->value()).parent) {
+                    indexes.instances_by_parent_path[design_.path(
+                        design_.scopes().at(parent->value()).path)]
+                        .push_back(&instance);
+                }
             }
             if (root_instance(instance) && design_unit_instance(instance)) {
                 indexes.design_roots_by_name.try_emplace(lower(path), &instance);

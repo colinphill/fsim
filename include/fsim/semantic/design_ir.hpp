@@ -21,6 +21,7 @@ struct SensitivityTag;
 struct TransactionTag;
 struct ConversionTag;
 struct BoundaryTag;
+struct HierarchyScopeTag;
 
 using SpecializationId = semantic::Id<SpecializationTag>;
 using InstanceOccurrenceId = semantic::Id<InstanceOccurrenceTag>;
@@ -30,6 +31,49 @@ using SensitivityId = semantic::Id<SensitivityTag>;
 using TransactionId = semantic::Id<TransactionTag>;
 using ConversionId = semantic::Id<ConversionTag>;
 using BoundaryId = semantic::Id<BoundaryTag>;
+using HierarchyScopeId = semantic::Id<HierarchyScopeTag>;
+
+/// What a scope of the elaborated hierarchy is (gate BE H5).
+enum class HierarchyScopeKind : std::uint8_t {
+    /// A top-level design element instance.
+    root,
+    /// A design element instance (an element of an instance array).
+    instance,
+    /// A generate block (IEEE 1800-2023 27; IEEE 1076-2019 11.8).
+    generate_block,
+    /// A package (or a generic package instance) at the top.
+    package,
+    /// A named block, a block that declares items, or a process body that
+    /// holds static storage (IEEE 1800-2023 9.3.5, 6.21).
+    block,
+    /// The static variables of a task or function (IEEE 1800-2023 13.3.1).
+    callable,
+    /// A VHDL package instance declared in a region (IEEE 1076-2008 4.9).
+    package_instance,
+    /// An interface port of an instance, or a scope of the bound interface
+    /// instance seen through it (IEEE 1800-2023 25.5).
+    interface_port,
+    /// An instance of a user-defined primitive (IEEE 1800-2023 29).
+    primitive_instance,
+    /// A clocking block (IEEE 1800-2023 14.3).
+    clocking_block,
+};
+
+/// A scope of the elaborated hierarchy (gate BE H5): its parent scope, its
+/// own name component as displayed (`g[1]`, an escaped identifier whole),
+/// and its hierarchical path.
+struct HierarchyScope {
+    HierarchyScopeId id;
+    std::optional<HierarchyScopeId> parent;
+    HierarchyScopeKind kind{HierarchyScopeKind::root};
+    std::string name;
+    HierarchyPathId path;
+    /// The instance occurrence this scope is (instances, roots, packages
+    /// and primitive instances).
+    std::optional<InstanceOccurrenceId> instance;
+    /// The design object this scope is (a SystemC module instance).
+    std::optional<ObjectId> object;
+};
 
 enum class ObjectKind : std::uint8_t {
     signal,
@@ -101,6 +145,19 @@ struct InstanceOccurrence {
     std::string target;
     std::optional<SourceSpanId> source;
     std::optional<OriginId> origin;
+    // The scope this instance is (gate BE H5).
+    std::optional<HierarchyScopeId> scope;
+};
+
+// The scopes of a parameter assignment's VPI object (IEEE 1800-2023 37.28;
+// gate BE H5), parallel to the runtime record: the scope declaring the
+// parameter it sets and the scope holding the statement.
+struct ParamAssignScopes {
+    std::optional<HierarchyScopeId> parameter;
+    std::optional<HierarchyScopeId> holder;
+    // The named blocks of `parameter` that declare the parameter (IEEE
+    // 1800-2023 9.3.5), outermost first, by their names.
+    std::vector<std::string> parameter_blocks;
 };
 
 struct Specialization {
@@ -117,6 +174,7 @@ struct Specialization {
     std::vector<DeclarationId> callables;
     std::vector<ProcessOccurrenceId> processes;
     std::vector<ObjectId> objects;
+    std::vector<ParamAssignScopes> param_assign_scopes;
 };
 
 struct Object {
@@ -148,6 +206,9 @@ struct Object {
     // declared object. VPI and traces list declared objects only (IEEE
     // 1800-2023 37.12, 21.7).
     support::GeneratedObjectOrigin origin{support::GeneratedObjectOrigin::none};
+    // The scope that holds the object's name (gate BE H5); none for an
+    // object with no hierarchical name (class storage, support storage).
+    std::optional<HierarchyScopeId> scope;
 };
 
 struct Port {
@@ -212,6 +273,9 @@ struct ProcessOccurrence {
     // A process VPI publishes under a name the tool made (the driver of a
     // procedural continuous assignment), hidden from iteration.
     bool generated_name{};
+    // The scope that holds the process's name (gate BE H5): the occurrence
+    // its maker named; none for a process of no scope.
+    std::optional<HierarchyScopeId> scope;
 };
 
 struct Conversion {
@@ -270,6 +334,7 @@ public:
     [[nodiscard]] const std::vector<Conversion>&
     conversions() const noexcept;
     [[nodiscard]] const std::vector<Boundary>& boundaries() const noexcept;
+    [[nodiscard]] const std::vector<HierarchyScope>& scopes() const noexcept;
 
     HierarchyPathId& mutable_top() noexcept;
     std::vector<HierarchyPathId>& mutable_roots() noexcept;
@@ -283,6 +348,7 @@ public:
     std::vector<Transaction>& mutable_transactions() noexcept;
     std::vector<Conversion>& mutable_conversions() noexcept;
     std::vector<Boundary>& mutable_boundaries() noexcept;
+    std::vector<HierarchyScope>& mutable_scopes() noexcept;
 
     /// Validate dense IDs and every internal DesignIR relationship.
     [[nodiscard]] bool valid() const noexcept;
@@ -305,6 +371,7 @@ private:
     std::vector<Transaction> transactions_;
     std::vector<Conversion> conversions_;
     std::vector<Boundary> boundaries_;
+    std::vector<HierarchyScope> scopes_;
 };
 
 } // namespace fsim::semantic::design

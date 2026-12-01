@@ -42,7 +42,7 @@ set(FSIM_REVIEWED_NATIVE_CALLS
   # The NUL device for compiler standard input.
   "src/systemc/plugin_compiler_process.cpp|CreateFileW|1"
   # SQLite catalog and container handles, not file streams.
-  "src/app/application_workspace_store_catalog.cpp|open|2"
+  "src/app/application_workspace_store_catalog.cpp|open|3"
   "src/app/application_workspace_store_sqlite.cpp|open|1"
   "src/artifact/container.cpp|open|2"
   "src/compiler/object_cache.cpp|open|1"

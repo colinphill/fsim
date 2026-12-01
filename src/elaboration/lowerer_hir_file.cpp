@@ -9,6 +9,7 @@
 #include "fsim/semantic/vhdl_native_identity.hpp"
 #include "fsim/semantic/vhdl_subtype_marks.hpp"
 #include "fsim/support/vhdl_identifier.hpp"
+#include "fsim/support/vhdl_standard_enumeration.hpp"
 #include "fsim/support/stack_growth.hpp"
 
 #include <algorithm>
@@ -605,6 +606,20 @@ Lowerer::hir_vhdl_standard_enumeration_literal(
     }
     const auto& source = *expression->vhdl;
     const auto name = vhdl_simple_name(source.text);
+    // Typing decided the literal's STANDARD type (12.5, 16.3): its position
+    // among that type's literals.
+    if (source.interpretation
+            == semantic::vhdl::Interpretation::enumeration_literal
+        && source.type.kind == semantic::vhdl::TypeIdentity::Kind::standard) {
+        if (const auto* enumeration
+            = support::vhdl_standard_enumeration_of(source.type.standard)) {
+            if (const auto position
+                = support::vhdl_standard_enumeration_position(
+                    *enumeration, name)) {
+                return static_cast<std::uint64_t>(*position);
+            }
+        }
+    }
     const auto predefined_type = name == "open_ok"
             || name == "status_error" || name == "name_error"
             || name == "mode_error"

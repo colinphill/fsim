@@ -4,8 +4,10 @@
 #include <fsim/semantic/systemverilog_class_specialization.hpp>
 #include <fsim/semantic/systemverilog_type_descriptor.hpp>
 #include <fsim/support/payload_checksum.hpp>
+#include <fsim/support/trace.hpp>
 
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 
 namespace fsim::elaboration {
@@ -104,6 +106,10 @@ std::optional<Lowerer::HirMailboxElement> Lowerer::hir_mailbox_element(
     }
     const auto* element = mailbox_element_type(mailbox_type);
     std::optional<semantic::sv::TypeReference> named_element;
+    // The typedef an element type names, as a variable declared with that
+    // name refers to it: its equivalence class is the typedef's type
+    // (6.18, 6.22.2), an enumeration or class by itself.
+    std::optional<semantic::sv::TypeReference> identity_type;
     const auto resolver = hir_resolver();
     // A typedef's bounds use the names visible where it is declared (a
     // class's local parameters).
@@ -128,6 +134,19 @@ std::optional<Lowerer::HirMailboxElement> Lowerer::hir_mailbox_element(
             ? specialized_hir_unit_->find_declaration(*alias)
             : std::nullopt;
         if (declaration && declaration->systemverilog != nullptr
+            && !declaration->systemverilog->type
+            && declaration->systemverilog->declared_type) {
+            // A class name (`mailbox #(C)`, 8.3, 15.4): the class type, as
+            // a variable declared with that name has it.
+            semantic::sv::TypeReference named;
+            named.target.target = *declaration->systemverilog->declared_type;
+            named.target.spelling = declaration->systemverilog->name;
+            named.named = true;
+            named_element = named;
+            element = &*named_element;
+            element_scope = declaration->systemverilog->scope;
+            identity_type = named;
+        } else if (declaration && declaration->systemverilog != nullptr
             && declaration->systemverilog->type) {
             element = &*declaration->systemverilog->type;
             element_scope = declaration->systemverilog->scope;
@@ -140,6 +159,35 @@ std::optional<Lowerer::HirMailboxElement> Lowerer::hir_mailbox_element(
                     = *declaration->systemverilog->declared_type;
                 named_element->target.spelling = declaration->systemverilog->name;
                 element = &*named_element;
+                semantic::sv::TypeReference named;
+                named.target.target = *declaration->systemverilog->declared_type;
+                named.target.spelling = declaration->systemverilog->name;
+                named.named = true;
+                identity_type = named;
+            }
+        }
+        if (element == nullptr && !alias && expression
+            && expression->systemverilog != nullptr
+            && expression->systemverilog->kind
+                == semantic::sv::ExpressionKind::name) {
+            // A class name (`mailbox #(C)`, `mailbox #(p::D)`, 8.3, 15.4)
+            // denotes the class type, as a variable declared with that
+            // name has it: the class handle of its canonical identity.
+            if (const auto* const named_class
+                = resolver
+                      .resolve_systemverilog_class(
+                          expression->systemverilog->text,
+                          expression->systemverilog->scope)
+                      .unique()) {
+                semantic::sv::TypeReference named;
+                named.target.spelling = expression->systemverilog->text;
+                named.named = true;
+                named.value_form = semantic::sv::TypeForm::class_handle;
+                named.class_identity = named_class->canonical_identity;
+                named_element = named;
+                element = &*named_element;
+                element_scope = expression->systemverilog->scope;
+                identity_type = named;
             }
         }
     } else if (element != nullptr) {
@@ -165,8 +213,23 @@ std::optional<Lowerer::HirMailboxElement> Lowerer::hir_mailbox_element(
         ? std::optional { fully_effective_systemverilog_type(
               resolver, *element, element_scope) }
         : std::nullopt;
+    // The element type's equivalence class, which the arguments of put,
+    // get and peek must have (15.4.9, 6.22.2).
+    std::uint64_t element_type { };
+    HirMailboxTypeClass element_type_class;
+    if (element) {
+        if (const auto identity = hir_mailbox_message_of_type(std::nullopt,
+                identity_type ? identity_type : std::optional { *element },
+                element_scope, std::nullopt, nullptr)) {
+            element_type = identity->type;
+            element_type_class = identity->type_class;
+        }
+    }
     if (effective_element && mailbox_string_element(*effective_element)) {
-        return HirMailboxElement { true, 0U };
+        HirMailboxElement result { true, 0U };
+        result.type = element_type;
+        result.type_class = element_type_class;
+        return result;
     }
     // An unpacked array, structure or union element (IEEE 1800-2023 15.4:
     // a mailbox holds data of any type): a fixed-size one of known width
@@ -191,7 +254,10 @@ std::optional<Lowerer::HirMailboxElement> Lowerer::hir_mailbox_element(
                 container = hir_systemverilog_container_type(*effective_element);
             }
             if (const auto bits = hir_mailbox_stream_width(container)) {
-                return HirMailboxElement { false, *bits };
+                HirMailboxElement result { false, *bits };
+                result.type = element_type;
+        result.type_class = element_type_class;
+                return result;
             }
             if (!container) {
                 report("FSIM-ELAB-SVSYNC-002", std::string { message }, span);
@@ -199,6 +265,8 @@ std::optional<Lowerer::HirMailboxElement> Lowerer::hir_mailbox_element(
             }
             HirMailboxElement result { false, 0U, false };
             result.container = *container;
+            result.type = element_type;
+        result.type_class = element_type_class;
             return result;
         }
     }
@@ -215,14 +283,16 @@ std::optional<Lowerer::HirMailboxElement> Lowerer::hir_mailbox_element(
         report("FSIM-ELAB-SVSYNC-002", std::string { message }, span);
         return std::nullopt;
     }
-    return HirMailboxElement { false, static_cast<std::uint32_t>(*width) };
+    HirMailboxElement result { false, static_cast<std::uint32_t>(*width) };
+    result.type = element_type;
+        result.type_class = element_type_class;
+    return result;
 }
 
 std::optional<Lowerer::HirMailboxMessage>
 Lowerer::hir_typeless_mailbox_message(const semantic::ExpressionId value,
-    const frontend::SourceSpan& span)
+    const frontend::SourceSpan& span, const bool report_unknown)
 {
-    using Kind = semantic::SystemVerilogTypeDescriptor::Kind;
     // A sampled value function's value has its expression's type (IEEE
     // 1800-2023 16.9.3, 16.15); $signed and $unsigned keep their operand's
     // width and states with the signedness they name (11.7).
@@ -413,20 +483,45 @@ Lowerer::hir_typeless_mailbox_message(const semantic::ExpressionId value,
     if (!declared) {
         declared = hir_systemverilog_value_type(message);
     }
+    return hir_mailbox_message_of_type(message, declared, declared_scope,
+        sign_override, report_unknown ? &span : nullptr);
+}
+
+// A message's equivalence class (IEEE 1800-2023 6.22.2) from its declared
+// type, or from `message`'s form when no type is declared: the identity a
+// typeless mailbox compares at run time and a parameterized one at compile
+// time (15.4.9). `refusal_span`, when given, reports a type of unknown
+// equivalence.
+std::optional<Lowerer::HirMailboxMessage> Lowerer::hir_mailbox_message_of_type(
+    const std::optional<semantic::ExpressionId> message,
+    const std::optional<semantic::sv::TypeReference>& declared,
+    const semantic::ScopeId declared_scope,
+    const std::optional<bool> sign_override,
+    const frontend::SourceSpan* const refusal_span)
+{
+    using Kind = semantic::SystemVerilogTypeDescriptor::Kind;
+    if (!declared && !message) {
+        return std::nullopt;
+    }
     const auto described = declared
         ? semantic::describe_systemverilog_type(
               *specialized_hir_unit_, *declared, declared_scope)
         : semantic::describe_systemverilog_expression_type(
-              *specialized_hir_unit_, message);
+              *specialized_hir_unit_, *message);
     // The equivalence class of a message's element type (6.22.2): a
     // string; a packed integral type by its total width, signedness and 2-
     // or 4-state values; an enumeration, a class and an unpacked structure
     // or union only by itself; realtime is real. `element_type` is the
     // element's type reference where known (a class specialization).
+    using Category = HirMailboxTypeClass::Category;
     const auto element_identity = [&](const semantic::SystemVerilogTypeDescriptor& element,
-                                      const std::optional<semantic::sv::TypeReference>& element_type)
+                                      const std::optional<semantic::sv::TypeReference>& element_type,
+                                      HirMailboxTypeClass* const type_class = nullptr)
         -> std::optional<std::string> {
+        HirMailboxTypeClass ignored;
+        auto& formed = type_class != nullptr ? *type_class : ignored;
         if (element.kind == Kind::string) {
+            formed.category = Category::string;
             return std::string { "string" };
         }
         if ((element.kind == Kind::structure || element.kind == Kind::union_type)
@@ -451,9 +546,12 @@ Lowerer::hir_typeless_mailbox_message(const semantic::ExpressionId value,
         case Kind::real:
         case Kind::realtime:
             identity = "real";
+            formed.category = Category::real;
             break;
         case Kind::shortreal:
             identity = "shortreal";
+            formed.category = Category::real;
+            formed.short_real = true;
             break;
         case Kind::chandle:
             identity = "chandle";
@@ -487,8 +585,9 @@ Lowerer::hir_typeless_mailbox_message(const semantic::ExpressionId value,
             }
             std::optional<std::uint32_t> specialization;
             if (element.kind == Kind::class_handle && element_type) {
-                const auto expression
-                    = specialized_hir_unit_->find_expression(message);
+                const auto expression = message
+                    ? specialized_hir_unit_->find_expression(*message)
+                    : std::nullopt;
                 const auto source = expression && expression->systemverilog
                     ? expression->systemverilog->source
                     : semantic::SourceSpanId { };
@@ -507,10 +606,15 @@ Lowerer::hir_typeless_mailbox_message(const semantic::ExpressionId value,
             }
             if (specialization) {
                 identity = "class:" + std::to_string(*specialization);
+                formed.category = Category::class_handle;
+                formed.class_specialization = specialization;
             } else if (nominal) {
                 identity = (element.kind == Kind::enumeration ? "enum:"
                                                                  : "class-type:")
                     + std::to_string(nominal->value());
+                if (element.kind == Kind::enumeration) {
+                    formed.category = Category::enumeration;
+                }
             } else {
                 return std::nullopt;
             }
@@ -535,14 +639,17 @@ Lowerer::hir_typeless_mailbox_message(const semantic::ExpressionId value,
             identity = "packed:" + std::to_string(*width)
                 + (element.is_signed ? ":signed" : ":unsigned")
                 + (element.four_state ? ":4" : ":2");
+            formed.category = Category::packed;
         }
         return identity;
     };
     const auto refuse = [&]() -> std::optional<HirMailboxMessage> {
-        report("FSIM-ELAB-SVSYNC-002",
-            "a typeless mailbox message must have a type of known "
-            "equivalence (IEEE 1800-2023 6.22.2, 15.4.9)",
-            span);
+        if (refusal_span != nullptr) {
+            report("FSIM-ELAB-SVSYNC-002",
+                "a typeless mailbox message must have a type of known "
+                "equivalence (IEEE 1800-2023 6.22.2, 15.4.9)",
+                *refusal_span);
+        }
         return std::nullopt;
     };
     if (!described) {
@@ -624,9 +731,23 @@ Lowerer::hir_typeless_mailbox_message(const semantic::ExpressionId value,
             return refuse();
         }
         identity += ":" + *leaf;
+        HirMailboxTypeClass type_class;
+        if (!described->unpacked.empty()) {
+            const auto& first = described->unpacked.front();
+            type_class.category = Category::unpacked;
+            type_class.single_dimension = described->unpacked.size() == 1U;
+            type_class.resizable = first.form
+                && (*first.form == Form::dynamic_array
+                    || *first.form == Form::queue);
+            type_class.listed = !first.form || type_class.resizable;
+            type_class.element = support::Xxh64::digest(*leaf);
+        }
         if (const auto bits = hir_mailbox_stream_width(container)) {
-            return HirMailboxMessage { false, *bits,
+            HirMailboxMessage result { false, *bits,
                 support::Xxh64::digest(identity) | 1U };
+            result.identity = std::move(identity);
+            result.type_class = type_class;
+            return result;
         }
         if (!container) {
             return refuse();
@@ -634,13 +755,19 @@ Lowerer::hir_typeless_mailbox_message(const semantic::ExpressionId value,
         HirMailboxMessage result { false, 0U,
             support::Xxh64::digest(identity) | 1U };
         result.container = *container;
+        result.identity = std::move(identity);
+        result.type_class = type_class;
         return result;
     }
     if (described->kind == Kind::string) {
-        return HirMailboxMessage { true, 0U,
+        HirMailboxMessage result { true, 0U,
             support::Xxh64::digest("string") | 1U };
+        result.identity = "string";
+        result.type_class.category = Category::string;
+        return result;
     }
     std::optional<std::string> identity;
+    HirMailboxTypeClass type_class;
     if (sign_override) {
         // $signed and $unsigned of an integral value (11.7).
         const bool integral = described->kind == Kind::integer_atom
@@ -655,9 +782,10 @@ Lowerer::hir_typeless_mailbox_message(const semantic::ExpressionId value,
             identity = "packed:" + std::to_string(*bits)
                 + (*sign_override ? ":signed" : ":unsigned")
                 + (described->four_state ? ":4" : ":2");
+            type_class.category = Category::packed;
         }
     } else {
-        identity = element_identity(*described, declared);
+        identity = element_identity(*described, declared, &type_class);
     }
     if (!identity) {
         return refuse();
@@ -666,8 +794,73 @@ Lowerer::hir_typeless_mailbox_message(const semantic::ExpressionId value,
             || described->kind == Kind::chandle
         ? std::optional<std::uint64_t> { 64U }
         : described->total_bits();
-    return HirMailboxMessage { false, static_cast<std::uint32_t>(*width),
+    HirMailboxMessage result { false, static_cast<std::uint32_t>(*width),
         support::Xxh64::digest(*identity) | 1U };
+    result.identity = std::move(*identity);
+    result.type_class = type_class;
+    return result;
+}
+
+// Whether a value of the type `argument` identifies (6.22.2 classes, as
+// hir_mailbox_message_of_type writes them) is assignment compatible with
+// the type `element` identifies (6.22.3) without being equivalent: an
+// integral, real or enumeration value converts to an integral or real type
+// (6.24.1; an enumeration only from itself, 6.19.3), a derived class handle
+// to its base (8.15), and a one-dimensional unpacked array to a dynamic
+// array or queue of an equivalent element type (7.6). An integral value
+// needs a cast to become a string (6.16).
+bool Lowerer::hir_mailbox_put_compatible(
+    const HirMailboxTypeClass& element,
+    const HirMailboxTypeClass& argument) const
+{
+    using Category = HirMailboxTypeClass::Category;
+    const auto numeric = [](const HirMailboxTypeClass& type) {
+        return type.category == Category::packed
+            || type.category == Category::real;
+    };
+    if (numeric(element)
+        && (numeric(argument) || argument.category == Category::enumeration)) {
+        return true;
+    }
+    if (element.category == Category::class_handle
+        && argument.category == Category::class_handle) {
+        const auto wanted = element.class_specialization;
+        auto current = argument.class_specialization;
+        // A class's base chain ends at a class with no base; its length
+        // bounds the walk.
+        for (std::size_t depth { }; wanted && current && depth < 4096U;
+             ++depth) {
+            current = class_specializations().base(*current);
+            if (current == wanted) {
+                return true;
+            }
+        }
+        return false;
+    }
+    // A one-dimensional fixed-size array, dynamic array or queue to a
+    // dynamic array or queue of an equivalent element type (7.6).
+    return element.category == Category::unpacked
+        && argument.category == Category::unpacked
+        && element.single_dimension && argument.single_dimension
+        && element.resizable && argument.listed
+        && element.element == argument.element;
+}
+
+const semantic::sv::TypeReference* Lowerer::hir_synchronization_reference(
+    const semantic::sv::TypeReference* const type,
+    std::optional<semantic::sv::TypeReference>& resolved,
+    const semantic::ScopeId scope) const
+{
+    if (type == nullptr || type->standard_class != StandardClass::none
+        || !type->names_type() || specialized_hir_unit_ == nullptr) {
+        return type;
+    }
+    auto effective = hir_resolver().effective_systemverilog_type(*type, scope);
+    if (!effective || effective->standard_class == StandardClass::none) {
+        return type;
+    }
+    resolved = std::move(*effective);
+    return &*resolved;
 }
 
 Lowerer::HirSynchronizationAttempt
@@ -691,6 +884,9 @@ Lowerer::lower_hir_synchronization_expression(
         return { };
     }
 
+    std::optional<semantic::sv::TypeReference> resolved_expected;
+    expected_type = hir_synchronization_reference(
+        expected_type, resolved_expected, hir_process_scope_);
     if (source.marker == support::ExpressionMarker::sv_sync_new) {
         const bool mailbox
             = synchronization_type(expected_type, StandardClass::mailbox);
@@ -770,22 +966,55 @@ Lowerer::lower_hir_synchronization_expression(
             receiver_type = &property_receiver->type;
         }
     }
+    // A handle another scope declares (`u.sm.try_get(1)`, 23.6): its
+    // declaration and storage by occurrence (gate BE H3; F70).
+    std::optional<HirHierarchicalSynchronizationReceiver> hierarchical;
+    if (receiver_type == nullptr) {
+        if (const auto operand = specialized_hir_unit_->find_expression(
+                source.operands.front());
+            operand && operand->systemverilog != nullptr
+            && operand->systemverilog->hierarchical) {
+            const auto& recorded = *operand->systemverilog->hierarchical;
+            hierarchical = hir_hierarchical_synchronization_receiver(
+                recorded, recorded.components.size());
+            if (hierarchical) {
+                receiver_type = hierarchical->reference();
+            }
+        }
+    }
+    std::optional<semantic::sv::TypeReference> resolved_receiver;
+    if (!hierarchical) {
+        receiver_type = hir_synchronization_reference(receiver_type,
+            resolved_receiver,
+            declaration && declaration->systemverilog != nullptr
+                ? declaration->systemverilog->scope
+                : hir_process_scope_);
+    }
     const bool mailbox = synchronization_type(receiver_type, StandardClass::mailbox);
     const bool semaphore = synchronization_type(receiver_type, StandardClass::semaphore);
     if (!mailbox && !semaphore) {
         return { };
     }
-    const auto receiver = lower_hir_expression(
-        source.operands.front(), 64U,
-        frontend::SystemVerilogScalarKind::Chandle);
+    if (hierarchical && !hierarchical->storage) {
+        report("FSIM-ELAB-HIR-001",
+            "the mailbox or semaphore a hierarchical name selects has no "
+            "storage",
+            hir_source_span(source.source));
+        return { true, false, std::nullopt };
+    }
+    const auto receiver = hierarchical
+        ? std::optional { [&] {
+              const auto handle
+                  = allocate_register(64U, frontend::ValueDomain::Bit2);
+              process_.operations.emplace_back(
+                  ReadSignal { handle, *hierarchical->storage });
+              return handle;
+          }() }
+        : lower_hir_expression(source.operands.front(), 64U,
+              frontend::SystemVerilogScalarKind::Chandle);
     if (!receiver) {
         return { true, false, std::nullopt };
     }
-    // The method the call names, resolved from the class's member list
-    // (15.3, 15.4).
-    using Method = support::BuiltinMethod;
-    const auto method = semantic::sv::member_builtin_method(source);
-    const auto argument_count = source.operands.size() - 1U;
     // The methods' single formals are bound by position (13.5.3).
     if (std::ranges::any_of(source.argument_names,
             [](const std::string& name) { return !name.empty(); })) {
@@ -794,6 +1023,29 @@ Lowerer::lower_hir_synchronization_expression(
             hir_source_span(source.source));
         return { true, false, std::nullopt };
     }
+    const std::span<const semantic::ExpressionId> arguments {
+        source.operands.begin() + 1, source.operands.end() };
+    return lower_hir_synchronization_method(receiver_type, *receiver,
+        semantic::sv::member_builtin_method(source), arguments,
+        hir_source_span(source.source), expected_width,
+        hierarchical ? hierarchical->type_unit : nullptr,
+        hierarchical ? std::optional { hierarchical->type_scope }
+                     : std::nullopt);
+}
+
+Lowerer::HirSynchronizationAttempt Lowerer::lower_hir_synchronization_method(
+    const semantic::sv::TypeReference* const receiver_type,
+    const RegisterId receiver, const support::BuiltinMethod method,
+    const std::span<const semantic::ExpressionId> arguments,
+    const frontend::SourceSpan& span, const std::size_t expected_width,
+    const semantic::SpecializedHirUnit* const type_unit,
+    const std::optional<semantic::ScopeId> type_scope)
+{
+    using namespace runtime::simir;
+    using Method = support::BuiltinMethod;
+    const bool mailbox
+        = synchronization_type(receiver_type, StandardClass::mailbox);
+    const auto argument_count = arguments.size();
     const auto result = [&] {
         return allocate_register(32U, frontend::ValueDomain::Integer);
     };
@@ -819,13 +1071,75 @@ Lowerer::lower_hir_synchronization_expression(
     };
 
     if (mailbox) {
-        const auto mailbox_element = hir_mailbox_element(
-            receiver_type,
-            "mailbox operations require exactly one finite positive "
-            "packed element type",
-            hir_source_span(source.source));
+        // The element type is the declaring instance's (its parameters, its
+        // typedefs' scope) for a receiver named hierarchically (23.6).
+        const auto mailbox_element = [&] {
+            const auto saved_scope = hir_process_scope_;
+            const HirUnitSwap type_swap { *this, type_unit };
+            if (type_scope) {
+                hir_process_scope_ = *type_scope;
+            }
+            auto element = hir_mailbox_element(receiver_type,
+                "mailbox operations require exactly one finite positive "
+                "packed element type",
+                span);
+            hir_process_scope_ = saved_scope;
+            return element;
+        }();
         if (!mailbox_element) {
             return { true, false, std::nullopt };
+        }
+        // A parameterized mailbox's methods take arguments of the mailbox
+        // type, checked at compile time (IEEE 1800-2023 15.4.9): a message
+        // put is assigned to it, so put and try_put take a value
+        // assignment compatible with it (6.22.3, 13.5); get, try_get, peek
+        // and try_peek take a variable of an equivalent type (6.22.2). A
+        // string literal is a string message (15.4.9's `sm.put("hello")`).
+        const bool put_method
+            = method == Method::put || method == Method::try_put;
+        const bool message_method = put_method || method == Method::get
+            || method == Method::try_get || method == Method::peek
+            || method == Method::try_peek;
+        if (!mailbox_element->dynamic && message_method
+            && argument_count == 1U) {
+            const auto argument
+                = specialized_hir_unit_->find_expression(arguments[0]);
+            const bool string_literal = mailbox_element->string && put_method
+                && argument && argument->systemverilog != nullptr
+                && argument->systemverilog->kind
+                    == semantic::sv::ExpressionKind::string_literal;
+            const auto message = string_literal
+                ? std::nullopt
+                : hir_typeless_mailbox_message(arguments[0], span, false);
+            const bool known = mailbox_element->type != 0U && message;
+            const bool accepted = string_literal || !known
+                || message->type == mailbox_element->type
+                || (put_method
+                    && hir_mailbox_put_compatible(
+                        mailbox_element->type_class, message->type_class));
+            if (!string_literal && !known
+                && support::trace_enabled(
+                    support::TraceChannel::hir_lower_failures)) {
+                support::trace(support::TraceChannel::hir_lower_failures,
+                    std::string { "mailbox argument type unknown: " }
+                        + (mailbox_element->type == 0U ? "element"
+                                                       : "argument")
+                        + " at " + span.source_name.str() + ":"
+                        + std::to_string(span.begin.line));
+            }
+            if (!accepted) {
+                report("FSIM-ELAB-SVSYNC-005",
+                    put_method
+                        ? "the argument of a parameterized mailbox's put or "
+                          "try_put must be assignment compatible with the "
+                          "mailbox type (IEEE 1800-2023 15.4.9, 6.22.3)"
+                        : "the argument of a parameterized mailbox's get, "
+                          "try_get, peek or try_peek must have a type "
+                          "equivalent to the mailbox type (IEEE 1800-2023 "
+                          "15.4.9, 6.22.2)",
+                    span);
+                return { true, false, std::nullopt };
+            }
         }
         bool string_element = mailbox_element->string;
         auto element_width = mailbox_element->width;
@@ -834,7 +1148,7 @@ Lowerer::lower_hir_synchronization_expression(
         std::uint64_t message_type { };
         if (mailbox_element->dynamic && argument_count == 1U) {
             const auto message = hir_typeless_mailbox_message(
-                source.operands[1], hir_source_span(source.source));
+                arguments[0], span);
             if (!message) {
                 return { true, false, std::nullopt };
             }
@@ -846,13 +1160,13 @@ Lowerer::lower_hir_synchronization_expression(
         if (method == Method::num && argument_count == 0U) {
             const auto destination = result();
             process_.operations.emplace_back(
-                MailboxNum { destination, *receiver });
+                MailboxNum { destination, receiver });
             return { true, true, resize_result(destination) };
         }
         if ((method == Method::put || method == Method::try_put)
             && argument_count == 1U && container) {
             const auto value = lower_hir_static_container_actual(
-                source.operands[1], *container);
+                arguments[0], *container);
             if (!value) {
                 return { true, false, std::nullopt };
             }
@@ -861,7 +1175,7 @@ Lowerer::lower_hir_synchronization_expression(
                 destination = result();
             }
             MailboxPut put {
-                *receiver, 0U, 0U, destination,
+                receiver, 0U, 0U, destination,
                 MailboxElementKind::container, { }, message_type,
             };
             put.container_source = *value;
@@ -874,7 +1188,7 @@ Lowerer::lower_hir_synchronization_expression(
             && argument_count == 1U) {
             if (string_element) {
                 const auto value = lower_hir_string_expression(
-                    source.operands[1]);
+                    arguments[0]);
                 if (!value) {
                     return { true, false, std::nullopt };
                 }
@@ -883,32 +1197,58 @@ Lowerer::lower_hir_synchronization_expression(
                     destination = result();
                 }
                 process_.operations.emplace_back(MailboxPut {
-                    *receiver, 0U, 0U, destination,
+                    receiver, 0U, 0U, destination,
                     MailboxElementKind::string, *value, message_type,
                 });
                 return { true, true,
                     destination ? std::optional { resize_result(*destination) }
                                 : std::nullopt };
             }
-            auto value
-                = lower_hir_expression(source.operands[1], element_width);
+            // The message is assigned to the mailbox type (15.4.9, 13.5):
+            // a real value converts to an integral element and an integral
+            // value to a real one (6.12.2, 6.24.1).
+            using Scalar = frontend::SystemVerilogScalarKind;
+            const auto& element_class = mailbox_element->type_class;
+            const auto element_scalar
+                = element_class.category != HirMailboxTypeClass::Category::real
+                ? Scalar::None
+                : element_class.short_real ? Scalar::ShortReal
+                                           : Scalar::Real;
+            const auto value_scalar = hir_systemverilog_scalar_kind(arguments[0]);
+            const bool element_real = frontend::is_real_scalar_kind(element_scalar);
+            const bool value_real = !mailbox_element->dynamic
+                && frontend::is_real_scalar_kind(value_scalar);
+            auto value = element_real && !value_real
+                ? lower_hir_expression(arguments[0],
+                      hir_expression_width(arguments[0], hir_process_scope_)
+                          .value_or(element_width))
+                : value_real && !element_real
+                ? lower_hir_expression(arguments[0], 64U, value_scalar)
+                : lower_hir_expression(arguments[0], element_width,
+                      element_real ? element_scalar : Scalar::None);
             if (!value) {
                 return { true, false, std::nullopt };
+            }
+            if (element_real && !value_real) {
+                value = convert_hir_integral_to_real(*value,
+                    hir_expression_signed(arguments[0]), element_scalar);
+            } else if (value_real && !element_real) {
+                value = convert_hir_real_to_integral(*value, value_scalar);
             }
             if (register_width(*value) != element_width) {
                 value = resize_register(
                     *value, element_width,
-                    hir_expression_signed(source.operands[1]));
+                    hir_expression_signed(arguments[0]));
             }
             if (method == Method::put) {
                 process_.operations.emplace_back(MailboxPut {
-                    *receiver, *value, element_width, std::nullopt,
+                    receiver, *value, element_width, std::nullopt,
                     MailboxElementKind::packed, { }, message_type });
                 return { true, true, std::nullopt };
             }
             const auto destination = result();
             process_.operations.emplace_back(MailboxPut {
-                *receiver, *value, element_width, destination,
+                receiver, *value, element_width, destination,
                 MailboxElementKind::packed, { }, message_type });
             return { true, true, resize_result(destination) };
         }
@@ -921,7 +1261,7 @@ Lowerer::lower_hir_synchronization_expression(
                 success = result();
             }
             MailboxGet operation {
-                *receiver, 0U, 0U, success, peek,
+                receiver, 0U, 0U, success, peek,
                 MailboxElementKind::container, { }, message_type,
             };
             operation.container_destination = value;
@@ -933,7 +1273,7 @@ Lowerer::lower_hir_synchronization_expression(
                     condition, 0U, 0U, UnknownBranchPolicy::error });
                 const auto copy_out = static_cast<InstructionIndex>(
                     process_.operations.size());
-                if (!lower_hir_container_copy_out(source.operands[1], value)) {
+                if (!lower_hir_container_copy_out(arguments[0], value)) {
                     return { true, false, std::nullopt };
                 }
                 const auto end = static_cast<InstructionIndex>(
@@ -942,7 +1282,7 @@ Lowerer::lower_hir_synchronization_expression(
                     condition, copy_out, end, UnknownBranchPolicy::error };
                 return { true, true, resize_result(*success) };
             }
-            if (!lower_hir_container_copy_out(source.operands[1], value)) {
+            if (!lower_hir_container_copy_out(arguments[0], value)) {
                 return { true, false, std::nullopt };
             }
             return { true, true, std::nullopt };
@@ -955,7 +1295,7 @@ Lowerer::lower_hir_synchronization_expression(
                     success = result();
                 }
                 process_.operations.emplace_back(MailboxGet {
-                    *receiver, 0U, 0U, success, peek,
+                    receiver, 0U, 0U, success, peek,
                     MailboxElementKind::string, value, message_type,
                 });
                 if (success) {
@@ -967,7 +1307,7 @@ Lowerer::lower_hir_synchronization_expression(
                     const auto copy_out = static_cast<InstructionIndex>(
                         process_.operations.size());
                     if (!lower_hir_string_copy_out(
-                            source.operands[1], value)) {
+                            arguments[0], value)) {
                         return { true, false, std::nullopt };
                     }
                     const auto end = static_cast<InstructionIndex>(
@@ -976,7 +1316,7 @@ Lowerer::lower_hir_synchronization_expression(
                         condition, copy_out, end,
                         UnknownBranchPolicy::error };
                 } else if (!lower_hir_string_copy_out(
-                               source.operands[1], value)) {
+                               arguments[0], value)) {
                     return { true, false, std::nullopt };
                 }
                 return success
@@ -985,7 +1325,7 @@ Lowerer::lower_hir_synchronization_expression(
                     : HirSynchronizationAttempt { true, true, std::nullopt };
             }
             const auto domain = hir_expression_domain(
-                source.operands[1], hir_process_scope_)
+                arguments[0], hir_process_scope_)
                                     .value_or(frontend::ValueDomain::Logic4);
             const auto value = allocate_register(element_width, domain);
             std::optional<RegisterId> success;
@@ -993,7 +1333,7 @@ Lowerer::lower_hir_synchronization_expression(
                 success = result();
             }
             process_.operations.emplace_back(MailboxGet {
-                *receiver, value, element_width, success, peek,
+                receiver, value, element_width, success, peek,
                 MailboxElementKind::packed, { }, message_type });
             if (success) {
                 const auto condition
@@ -1004,7 +1344,7 @@ Lowerer::lower_hir_synchronization_expression(
                 const auto copy_out = static_cast<InstructionIndex>(
                     process_.operations.size());
                 if (!lower_hir_mailbox_copy_out(
-                        source.operands[1], value)) {
+                        arguments[0], value)) {
                     return { true, false, std::nullopt };
                 }
                 const auto end = static_cast<InstructionIndex>(
@@ -1012,7 +1352,7 @@ Lowerer::lower_hir_synchronization_expression(
                 process_.operations[branch] = Branch {
                     condition, copy_out, end, UnknownBranchPolicy::error };
             } else if (!lower_hir_mailbox_copy_out(
-                           source.operands[1], value)) {
+                           arguments[0], value)) {
                 return { true, false, std::nullopt };
             }
             return success
@@ -1024,7 +1364,7 @@ Lowerer::lower_hir_synchronization_expression(
             "FSIM-ELAB-SVSYNC-003",
             "mailbox method requires the standard num, put/try_put, "
             "get/try_get, or peek/try_peek arity",
-            hir_source_span(source.source));
+            span);
         return { true, false, std::nullopt };
     }
 
@@ -1033,7 +1373,7 @@ Lowerer::lower_hir_synchronization_expression(
         const auto keys = argument_count == 0U
             ? std::optional { allocate_register(
                   32U, frontend::ValueDomain::Integer) }
-            : lower_hir_expression(source.operands[1], 32U);
+            : lower_hir_expression(arguments[0], 32U);
         if (!keys) {
             return { true, false, std::nullopt };
         }
@@ -1043,25 +1383,151 @@ Lowerer::lower_hir_synchronization_expression(
         }
         if (method == Method::put) {
             process_.operations.emplace_back(SemaphorePut {
-                *receiver, *keys });
+                receiver, *keys });
             return { true, true, std::nullopt };
         }
         if (method == Method::get) {
             process_.operations.emplace_back(SemaphoreGet {
-                *receiver, *keys, std::nullopt });
+                receiver, *keys, std::nullopt });
             return { true, true, std::nullopt };
         }
         const auto destination = result();
         process_.operations.emplace_back(SemaphoreGet {
-            *receiver, *keys, destination });
+            receiver, *keys, destination });
         return { true, true, resize_result(destination) };
     }
     report(
         "FSIM-ELAB-SVSYNC-004",
         "semaphore method requires get/try_get/put with zero or one key-count "
         "argument",
-        hir_source_span(source.source));
+        span);
     return { true, false, std::nullopt };
+}
+
+std::optional<Lowerer::HirHierarchicalSynchronizationReceiver>
+Lowerer::hir_hierarchical_synchronization_receiver(
+    const semantic::sv::HierarchicalName& recorded,
+    const std::size_t count) const
+{
+    if (specialized_hir_unit_ == nullptr || count < 2U
+        || count > recorded.components.size()
+        || !recorded.components[count - 1U].indices.empty()) {
+        return std::nullopt;
+    }
+    // The object the first `count` components name, by the occurrence walk
+    // (gate BE H3); with members, as the components after it select one of
+    // its methods.
+    std::optional<OccurrenceId> holder;
+    std::optional<semantic::DeclarationId> object;
+    std::optional<SignalId> storage;
+    const auto walked = hir_walk_occurrence_hierarchical_name(recorded,
+        [&](const OccurrenceId occurrence,
+            const std::optional<semantic::DeclarationId> declaration,
+            const std::string&, const std::size_t position,
+            const std::vector<std::int64_t>& indices,
+            const std::optional<SignalId> direct) {
+            if (position + 1U != count || !declaration || !indices.empty()) {
+                return false;
+            }
+            holder = occurrence;
+            object = declaration;
+            storage = hir_walk_object_signal(occurrence, *declaration, direct);
+            return true;
+        },
+        count < recorded.components.size());
+    if (!walked || !*walked || !object) {
+        return std::nullopt;
+    }
+    const auto* const declaration
+        = specialized_hir_unit_->design().systemverilog_hir.find_declaration(
+            *object);
+    const auto* const declared = declaration != nullptr && declaration->type
+        ? &*declaration->type
+        : nullptr;
+    std::optional<semantic::sv::TypeReference> resolved;
+    const auto* const type = hir_synchronization_reference(
+        declared, resolved, declaration != nullptr ? declaration->scope
+                                                   : hir_process_scope_);
+    if (type == nullptr || type->container_form
+        || (!synchronization_type(type, StandardClass::mailbox)
+            && !synchronization_type(type, StandardClass::semaphore))) {
+        return std::nullopt;
+    }
+    HirHierarchicalSynchronizationReceiver result { declared, storage,
+        nullptr, declaration->scope, std::move(resolved) };
+    // Its type is read where it is declared: that occurrence's unit.
+    if (occurrence_interface_tables_ != nullptr && holder) {
+        const auto& instances = occurrence_interface_tables_->specializations;
+        const auto& blocks = occurrence_interface_tables_->generate_units;
+        if (const auto found = instances.find(holder->value());
+            found != instances.end()) {
+            result.type_unit = found->second.get();
+        } else if (const auto block = blocks.find(holder->value());
+                   block != blocks.end()) {
+            result.type_unit = block->second.get();
+        }
+    }
+    return result;
+}
+
+std::optional<bool> Lowerer::lower_hir_hierarchical_synchronization_task(
+    const semantic::sv::Statement& input, const frontend::SourceSpan& span)
+{
+    if (!input.task_callee || specialized_hir_unit_ == nullptr
+        || input.task_marker != support::ExpressionMarker::none) {
+        return std::nullopt;
+    }
+    const auto callee = specialized_hir_unit_->find_expression(
+        *input.task_callee);
+    if (!callee || callee->systemverilog == nullptr
+        || !callee->systemverilog->hierarchical) {
+        return std::nullopt;
+    }
+    const auto& recorded = *callee->systemverilog->hierarchical;
+    const auto count = recorded.components.size();
+    if (count < 2U || !recorded.components.back().indices.empty()) {
+        return std::nullopt;
+    }
+    const auto method = support::builtin_method_named(
+        recorded.components.back().name.spelling);
+    if (method == support::BuiltinMethod::none) {
+        return std::nullopt;
+    }
+    const auto object = hir_hierarchical_synchronization_receiver(
+        recorded, count - 1U);
+    if (!object) {
+        return std::nullopt;
+    }
+    const auto* const type = object->reference();
+    if (!object->storage) {
+        report("FSIM-ELAB-HIR-001",
+            "the mailbox or semaphore '" + callee->systemverilog->text
+                + "' names has no storage",
+            span);
+        return false;
+    }
+    // The methods' single formals are bound by position (13.5.3).
+    std::vector<semantic::ExpressionId> arguments;
+    for (const auto& argument : input.task_arguments) {
+        if (argument.formal || !argument.actual) {
+            report(synchronization_type(type, StandardClass::mailbox)
+                    ? "FSIM-ELAB-SVSYNC-003"
+                    : "FSIM-ELAB-SVSYNC-004",
+                "mailbox/semaphore methods require positional value "
+                "arguments",
+                span);
+            return false;
+        }
+        arguments.push_back(*argument.actual);
+    }
+    // The handle the declaring instance's variable holds.
+    const auto receiver = allocate_register(64U, frontend::ValueDomain::Bit2);
+    process_.operations.emplace_back(
+        runtime::simir::ReadSignal { receiver, *object->storage });
+    const auto attempt = lower_hir_synchronization_method(type, receiver,
+        method, arguments, span, 0U, object->type_unit, object->type_scope);
+    return attempt.handled ? std::optional { attempt.succeeded }
+                           : std::nullopt;
 }
 
 } // namespace fsim::elaboration

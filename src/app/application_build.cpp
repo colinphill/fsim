@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+#include "../elaboration/elaborated_design_process_access.hpp"
 #include "application_internal.hpp"
 #include "fsim/artifact/object.hpp"
 #include "application_workspace_internal.hpp"
@@ -974,6 +975,10 @@ std::optional<BuiltProject> build_checked_project(
                             "design");
                         return std::nullopt;
                     }
+                    // The rebuilt design keeps the object ids, so the
+                    // tables of their occurrences carry over (gate BE H5).
+                    elaboration::detail::ElaboratedDesignProcessAccess::
+                        move_occurrence_tables(*elaborated.design, *rebuilt);
                     elaborated.design = std::move(*rebuilt);
                 }
             }
@@ -1185,6 +1190,8 @@ std::optional<BuiltProject> build_checked_project(
         = make_runtime_path_views(*elaborated.design);
     auto design_ir = build_design_ir(
         *checked, *elaborated.design, runtime_paths);
+    elaboration::detail::ElaboratedDesignProcessAccess::
+        release_occurrence_tables(*elaborated.design);
     design_ir_phase.emplace("design_ir_checks");
     if (!design_ir.valid(checked->semantics)) {
         throw std::logic_error { "constructed an internally invalid DesignIR" };

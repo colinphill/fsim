@@ -1722,6 +1722,7 @@ backannotation. See [SDF support](sdf.md) for the format and API contract.
 | `FSIM-SV-CLASS-031` | error | An out-of-block constraint `constraint C::c { ... }` names no constraint prototype of class `C` (IEEE 1800-2017 18.5.1). |
 | `FSIM-SV-CLASS-032` | error | An explicit `extern constraint` prototype has no out-of-block definition (IEEE 1800-2017 18.5.1). |
 | `FSIM-SV-CLASS-033` | error | A class of the design has no specialization: the class specializer dropped it because a member of it or of a base cannot be resolved, so the class cannot be allocated or extended. The message gives the specializer's reason. Reported on every compile; classes of the UVM library, classes with parameters, forward declarations and classes of a conditional-generate alternative (checked only when elaboration selects it) are not checked. |
+| `FSIM-SV-CLASS-034` | error | The return type of an out-of-block class method definition names a type or parameter of the class without the class scope; outside the class it is written `C::T` (IEEE 1800-2023 8.24). |
 
 The standardized `$dist_*` callables use source-located simulation warnings
 rather than compile diagnostics for runtime-domain failures. Nonpositive
@@ -1840,7 +1841,7 @@ scheduler.
 | `FSIM-SV-SEM-415` | error | `$signed` or `$unsigned` is applied to a real literal; its argument is integral (IEEE 1364-2005 5.5.1, IEEE 1800-2017 11.7). |
 | `FSIM-SV-SEM-416` | error | A named block of a process has the name of a generate block of the same module (IEEE 1364-2005 12.4.3, IEEE 1800-2017 27.6). |
 | `FSIM-SV-SEM-417` | error | An attribute value names something other than a parameter or genvar; it must be a constant expression (IEEE 1364-2005 3.8). |
-| `FSIM-SV-SEM-418` | error | A compilation-unit type declaration names an undeclared type, or a forward type declaration is never completed (IEEE 1800-2017 6.18). |
+| `FSIM-SV-SEM-418` | error | A compilation-unit type declaration, or a declaration of a package or of the compilation unit (class members and method locals included), names an undeclared type, or a forward type declaration is never completed (IEEE 1800-2023 6.18). |
 | `FSIM-SV-SEM-419` | error | An overridable parameter's value names a specparam (IEEE 1800-2017 6.20.5). |
 | `FSIM-SV-SEM-420` | error | A foreach loop has more loop-variable positions than dimensions in its array (IEEE 1800-2017 12.7.3). |
 | `FSIM-SV-SEM-421` | error | A wildcard-imported identifier is referenced before a later conflicting declaration in the same scope. |
@@ -2056,6 +2057,7 @@ scheduler.
 | `FSIM-ELAB-SVSYNC-002` | error | A typed mailbox has no finite positive packed element width, or a message of a typeless mailbox is neither a string nor a singular value of a known type. |
 | `FSIM-ELAB-SVSYNC-003` | error | A mailbox operation has an unsupported method or argument profile. |
 | `FSIM-ELAB-SVSYNC-004` | error | A semaphore operation has an unsupported method or key-count argument profile. |
+| `FSIM-ELAB-SVSYNC-005` | error | A parameterized mailbox's put or try_put argument is not assignment compatible with the mailbox type, or its get, try_get, peek or try_peek argument has a type not equivalent to it (IEEE 1800-2023 15.4.9, 6.22.2, 6.22.3). |
 | `FSIM-ELAB-SVFOREACH-001` | error | A `foreach` position iterates an associative array or a string that no loop variable selects, because the position before it is omitted (IEEE 1800-2023 12.7.3). |
 | `FSIM-ELAB-SVFOREACH-002` | error | String `foreach` iteration is used outside the exact SystemVerilog-2023 profile. |
 | `FSIM-ELAB-SVFOREACH-003` | error | A `foreach` loop variable has the same identifier as its array (IEEE 1800-2023 12.7.3). |
@@ -2525,16 +2527,16 @@ scheduler.
 | `FSIM-ELAB-SVREDUCE-002` | error | A container reduction method has an argument or more than one retained `with` transformation. |
 | `FSIM-ELAB-SVREDUCE-003` | error | A result-producing container reduction is used as a standalone statement. |
 | `FSIM-ELAB-SVREDUCE-004` | error | A reduction `with` transformation uses unsupported arithmetic, calls, side effects, nonconstant operands, more than one conditional, or more than 64 graph nodes. |
-| `FSIM-ELAB-SVREDUCE-005` | error | A reduction `with` transformation contains an invalid iterator/index reference or mixes element and index comparison profiles. |
-| `FSIM-ELAB-SVREDUCE-006` | error | A reduction `with` transformation has a non-element root or uses an associative or otherwise excluded receiver profile. |
+| `FSIM-ELAB-SVREDUCE-005` | error | A reduction `with` transformation contains an invalid iterator/index reference: `.index` of something other than the iterator's direct `.index` leaf (IEEE 1800-2023 7.12.4). |
+| `FSIM-ELAB-SVREDUCE-006` | error | A reduction method's receiver has elements that are not integral (real, shortreal, realtime, chandle, string or aggregate elements; IEEE 1800-2023 7.12.3), or a reduction `with` transformation has a non-element root or uses an associative or otherwise excluded receiver profile. |
 | `FSIM-ELAB-SVREDUCE-007` | error | A named reduction transformation iterator is malformed or collides with a visible object. |
 | `FSIM-ELAB-SVORDER-001` | error | Container ordering lacks a direct writable supported SystemVerilog unpacked-container receiver. |
 | `FSIM-ELAB-SVORDER-002` | error | A container ordering method has an invalid retained receiver, optional iterator, or key-expression shape. |
 | `FSIM-ELAB-SVORDER-003` | error | A container ordering method is applied to an associative array. |
 | `FSIM-ELAB-SVORDER-004` | error | A void container ordering method is used as an expression result. |
 | `FSIM-ELAB-SVORDER-006` | error | A `sort` or `rsort` key uses unsupported arithmetic, calls, side effects, nonconstant operands, more than one conditional, or more than 64 graph nodes. |
-| `FSIM-ELAB-SVORDER-007` | error | A `sort` or `rsort` key contains an invalid iterator/index reference or mixes element and index comparison profiles. |
-| `FSIM-ELAB-SVORDER-008` | error | A `sort` or `rsort` key has a malformed or colliding named iterator, a non-element root, or an otherwise excluded receiver profile. |
+| `FSIM-ELAB-SVORDER-007` | error | A `sort` or `rsort` key contains an invalid iterator/index reference: `.index` of something other than the iterator's direct `.index` leaf (IEEE 1800-2023 7.12.4). |
+| `FSIM-ELAB-SVORDER-008` | error | A `sort` or `rsort` key has a malformed or colliding named iterator or an otherwise excluded receiver profile. |
 | `FSIM-ELAB-SVLOCATOR-001` | error | A container locator lacks a direct supported nonassociative SystemVerilog unpacked-container receiver. |
 | `FSIM-ELAB-SVLOCATOR-002` | error | A bounded container locator method has one or more arguments. |
 | `FSIM-ELAB-SVLOCATOR-003` | error | A container locator result target is not a compatible queue. |
@@ -2629,6 +2631,7 @@ scheduler.
 | `FSIM-ELAB-SVSPEC-019` | error | A controlled timing-check event lacks its required edge or contains an invalid scalar transition descriptor. |
 | `FSIM-ELAB-SVA-001` | error | A generated concurrent-property monitor call has malformed operands. |
 | `FSIM-ELAB-SVA-002` | error | A local variable of a concurrent property or sequence has the chandle type: a local's type is one IEEE 1800-2023 16.6 allows in assertion expressions, which shall not reference chandle variables (16.6, 16.10). |
+| `FSIM-ELAB-SVA-003` | error | An expression of a concurrent assertion (its property, sequence, sampled value function arguments) references a non-static class property, which IEEE 1800-2023 16.6 forbids; the assertion's action blocks may reference it. |
 | `FSIM-ELAB-GENERIC-001` | error | A VHDL generic actual is unknown, missing, excessive, or cannot target the selected SystemC factory. |
 | `FSIM-ELAB-GENERIC-002` | error | A VHDL generic receives more than one actual. |
 | `FSIM-ELAB-GENERIC-003` | error | A positional VHDL generic actual follows a named actual. |

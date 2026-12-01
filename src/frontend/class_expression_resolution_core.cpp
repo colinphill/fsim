@@ -2934,6 +2934,11 @@ Resolver::resolve_class_name(
 }
 [[nodiscard]] bool Resolver::dependent_member(
     const std::string_view identity, const std::string_view name) const {
+  // A system_tf_identifier (`$bits`, `$display`; IEEE 1800-2023 5.6.3)
+  // names a system task or function, never a member of a class (20.1).
+  if (name.starts_with('$')) {
+    return false;
+  }
   // The built-in methods of every class, which no class overrides
   // (IEEE 1800-2023 18.6.1, 18.13).
   if (name == "randomize" || name == "srandom" || name == "get_randstate"

@@ -3122,6 +3122,7 @@ standard_type_identity(const support::StandardDeclaration row)
     using Builtin = vhdl::BuiltinTypeIdentity;
     CompiledVhdlTypeIdentityResolution result;
     result.status = CompiledResolutionStatus::unique;
+    result.standard_row = row;
     switch (row) {
     case SD::bit: result.standard_scalar_type = Scalar::bit; break;
     case SD::boolean: result.standard_scalar_type = Scalar::boolean; break;
@@ -5081,9 +5082,13 @@ CompiledDesignResolver::compute_effective_vhdl_subtype(
             return true;
         } else if (const auto* enumeration = support::vhdl_standard_enumeration_of(
                        [&] {
-                           // The STANDARD enumeration row the stored scalar
-                           // identity is (16.3).
+                           // The STANDARD enumeration row the mark denotes,
+                           // or the one its stored scalar identity is (16.3).
                            using SD = support::StandardDeclaration;
+                           if (stored && !stored->type
+                               && stored->standard_row != SD::none) {
+                               return stored->standard_row;
+                           }
                            switch (stored_scalar) {
                            case Scalar::severity_level: return SD::severity_level;
                            case Scalar::file_open_kind: return SD::file_open_kind;

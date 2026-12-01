@@ -190,6 +190,7 @@ private:
         occurrence.iteration = iteration;
         occurrence.hierarchy_identities.assign(
             identities.begin(), identities.end());
+        occurrence.parent = current_parent_;
         result_.occurrences.push_back(std::move(occurrence));
     }
 
@@ -199,13 +200,22 @@ private:
         const std::span<const SpecializedHirNamedIdentity> identities,
         const vhdl::GenerateRegion* excluded = nullptr)
     {
+        // The children of the occurrence appended last (every caller
+        // appends the occurrence whose body they specialize just before).
+        const auto saved_parent = current_parent_;
+        current_parent_ = result_.occurrences.empty()
+            ? std::nullopt
+            : std::optional { result_.occurrences.size() - 1U };
+        bool specialized = true;
         for (const auto& child : children) {
             if (&child != excluded
                 && !specialize(child, parent_path, identities)) {
-                return false;
+                specialized = false;
+                break;
             }
         }
-        return true;
+        current_parent_ = saved_parent;
+        return specialized;
     }
 
     [[nodiscard]] const vhdl::GenerateRegion* else_region(
@@ -629,6 +639,7 @@ private:
 
     const SpecializedHirUnit& unit_;
     SpecializedVhdlGenerateResult result_;
+    std::optional<std::size_t> current_parent_;
 };
 
 } // namespace

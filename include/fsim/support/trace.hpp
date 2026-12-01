@@ -49,6 +49,7 @@ enum class TraceChannel : std::uint8_t {
     hir_sv_signed,
     vhdl_operator_undecided,
     sv_constraint_binding,
+    hir_hierarchical,
 };
 
 struct TraceChannelInfo {
@@ -145,6 +146,9 @@ inline constexpr std::array trace_channels {
         "specialization: each class constraint name bound in each "
         "specialization deriving its class (18.5), and each binding that "
         "differs from the one the compiled HIR held" },
+    TraceChannelInfo { TraceChannel::hir_hierarchical, "hir-hierarchical",
+        "lowering: each hierarchical name only the path-text walk resolves, "
+        "not the occurrence walk (gate BE H3, IEEE 1800-2023 23.8)" },
 };
 
 static_assert(trace_channels.size() < 64U);

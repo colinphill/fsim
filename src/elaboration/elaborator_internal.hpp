@@ -161,6 +161,33 @@ vhdl_character_control_literal_code(const std::string_view name)
         { declaration.value() }, { } };
 }
 
+// The storage `declaration` has in `from` or the generate block or design
+// entity instance that encloses it, nearest first (gate BE, Block H2): a
+// name in a generate block denotes the object of that block's own
+// iteration (IEEE 1076-2019 14.5.3, IEEE 1800-2023 27.4) or of an
+// enclosing scope of the same instance, never one of another instance.
+// O(generate nesting depth).
+template <typename Map>
+[[nodiscard]] const typename Map::mapped_type* find_occurrence_storage(
+    const OccurrenceTable& occurrences, const Map& storage,
+    std::optional<OccurrenceId> from,
+    const semantic::DeclarationId declaration, const StorageRole role)
+{
+    while (from) {
+        if (const auto found = storage.find(
+                DeclarationStorageKey { *from, declaration, role });
+            found != storage.end()) {
+            return &found->second;
+        }
+        const auto& occurrence = occurrences.at(*from);
+        if (occurrence.kind != OccurrenceKind::generate_block) {
+            return nullptr;
+        }
+        from = occurrence.parent;
+    }
+    return nullptr;
+}
+
 // An element of a named-event array declaration, by the element's index
 // text.
 [[nodiscard]] inline StorageKey event_array_element_key(

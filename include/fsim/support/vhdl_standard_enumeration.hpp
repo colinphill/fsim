@@ -48,6 +48,21 @@ inline constexpr std::array<VhdlStandardEnumeration, 4U> types { {
     { "range_direction", range_direction, 2019 },
 } };
 
+// FILE_OPEN_STATE and FILE_ORIGIN_KIND (IEEE 1076-2019 16.3): found by their
+// STANDARD row only (vhdl_standard_enumeration_of), never by a name search.
+inline constexpr std::array<std::string_view, 2U> file_open_state_literals {
+    "state_open", "state_closed"
+};
+inline constexpr std::array<std::string_view, 3U> file_origin_kind_literals {
+    "file_origin_begin", "file_origin_current", "file_origin_end"
+};
+inline constexpr VhdlStandardEnumeration file_open_state {
+    "file_open_state", file_open_state_literals, 2019
+};
+inline constexpr VhdlStandardEnumeration file_origin_kind {
+    "file_origin_kind", file_origin_kind_literals, 2019
+};
+
 } // namespace vhdl_standard_enumeration_detail
 
 [[nodiscard]] constexpr std::span<const VhdlStandardEnumeration>
@@ -86,6 +101,10 @@ vhdl_standard_enumeration_of(const StandardDeclaration row) noexcept
     case StandardDeclaration::file_open_kind: return &types[1];
     case StandardDeclaration::file_open_status: return &types[2];
     case StandardDeclaration::range_direction: return &types[3];
+    case StandardDeclaration::file_open_state:
+        return &vhdl_standard_enumeration_detail::file_open_state;
+    case StandardDeclaration::file_origin_kind:
+        return &vhdl_standard_enumeration_detail::file_origin_kind;
     default: return nullptr;
     }
 }

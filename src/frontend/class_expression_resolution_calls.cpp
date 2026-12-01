@@ -637,6 +637,16 @@ void Resolver::retain_task_profile(
     }
     if (!identity) {
       auto receiver = std::move(expression.operands.front());
+      // The member joins the receiver's name components (a selected name,
+      // or the members after an index, 23.6), as the parser records them.
+      if (receiver.kind == ExpressionKind::Identifier
+          && receiver.name_components.empty()) {
+        receiver.name_components.push_back({receiver.text, false});
+      }
+      if (receiver.kind == ExpressionKind::Identifier
+          || receiver.kind == ExpressionKind::Index) {
+        receiver.name_components.push_back({std::string{member}, false});
+      }
       receiver.text += "." + std::string{member};
       if (support::builtin_method_named(member)
           == support::BuiltinMethod::triggered) {
@@ -2307,6 +2317,34 @@ bool Resolver::this_mode_member(
   return property.property
       && (property.property->is_rand || property.property->is_randc);
 }
+namespace {
+
+// The receiver of a selected task name (`a.b` of `a.b.t;`), with the
+// identifiers the parser recorded for the name but its last, so analysis
+// records it as it records the same name in an expression (gate BE H3).
+Expression task_name_receiver(const Statement& statement, std::size_t dot) {
+  Expression receiver{ExpressionKind::Identifier,
+      statement.task_name.substr(0, dot), {}, statement.span};
+  const auto& components = statement.task_name_components;
+  if (components.size() < 3U || components.back().scoped) {
+    return receiver;
+  }
+  std::string spelled = components.front().name;
+  for (std::size_t index = 1U; index + 1U < components.size(); ++index) {
+    spelled += components[index].scoped ? "::" : ".";
+    spelled += components[index].name;
+  }
+  if (spelled != receiver.text) {
+    return receiver;
+  }
+  for (std::size_t index = 0U; index + 1U < components.size(); ++index) {
+    receiver.name_components.push_back(components[index]);
+  }
+  return receiver;
+}
+
+} // namespace
+
 
 void Resolver::resolve_task_call(Statement& statement, const Scope& scope) {
   // In a method, `c.constraint_mode(0);` and `v.rand_mode(0);` select a
@@ -2344,8 +2382,7 @@ void Resolver::resolve_task_call(Statement& statement, const Scope& scope) {
           || statement.task_name.ends_with(".rand_mode"))) {
     Expression call{ExpressionKind::Call,
         statement.task_name.substr(dot), {}, statement.span};
-    call.operands.push_back(Expression{ExpressionKind::Identifier,
-        statement.task_name.substr(0, dot), {}, statement.span});
+    call.operands.push_back(task_name_receiver(statement, dot));
     for (auto& argument : statement.task_arguments) {
       call.operands.push_back(std::move(argument));
     }
@@ -2358,11 +2395,7 @@ void Resolver::resolve_task_call(Statement& statement, const Scope& scope) {
     return;
   }
   if (dot != std::string::npos) {
-    Expression receiver{
-        ExpressionKind::Identifier,
-        statement.task_name.substr(0, dot),
-        {},
-        statement.span};
+    Expression receiver = task_name_receiver(statement, dot);
     const auto receiver_type = resolve_expression(receiver, scope);
     // A method of a semaphore or mailbox (IEEE 1800-2023 15.3, 15.4)
     // called as a statement: the member call with the receiver first, its
@@ -2378,8 +2411,7 @@ void Resolver::resolve_task_call(Statement& statement, const Scope& scope) {
       Expression call{ExpressionKind::Call, "." + std::string{name}, {},
           statement.span};
       call.builtin_method = support::builtin_method_named(name);
-      call.operands.push_back(Expression{ExpressionKind::Identifier,
-          statement.task_name.substr(0, dot), {}, statement.span});
+      call.operands.push_back(task_name_receiver(statement, dot));
       for (auto& argument : statement.task_arguments) {
         call.operands.push_back(std::move(argument));
       }
@@ -2428,8 +2460,7 @@ void Resolver::resolve_task_call(Statement& statement, const Scope& scope) {
         Expression call{ExpressionKind::Call, "." + std::string{name}, {},
             statement.span};
         call.builtin_method = support::builtin_method_named(name);
-        call.operands.push_back(Expression{ExpressionKind::Identifier,
-            statement.task_name.substr(0, dot), {}, statement.span});
+        call.operands.push_back(task_name_receiver(statement, dot));
         resolve_expression(call, scope);
         statement.kind = StatementKind::ContainerMethod;
         statement.value = std::move(call);
@@ -2549,11 +2580,12 @@ void Resolver::resolve_task_call(Statement& statement, const Scope& scope) {
         Expression call{
             ExpressionKind::Call, "." + std::string{name}, {}, statement.span};
         call.builtin_method = support::builtin_method_named(name);
-        call.operands.push_back(Expression{
-            ExpressionKind::Identifier,
-            statement.task_name.substr(0, dot),
-            {},
-            statement.span});
+        // The method's name after its receiver's, as the parser records a
+        // member call (gate BE H3).
+        if (!statement.task_name_components.empty()) {
+          call.name_components.push_back({std::string{name}, false});
+        }
+        call.operands.push_back(task_name_receiver(statement, dot));
         for (auto& argument : statement.task_arguments) {
           call.operands.push_back(std::move(argument));
         }

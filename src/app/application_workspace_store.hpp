@@ -131,6 +131,12 @@ public:
     [[nodiscard]] bool delete_library(std::string_view name, std::string& error) const;
     [[nodiscard]] std::optional<LibraryCatalog> read_library(
         std::string_view name, std::string& error) const;
+    // The sorted names of library `name`'s units of `language` and `kind`,
+    // read without its catalog records; nullopt when the library does not
+    // exist or cannot be read.
+    [[nodiscard]] std::optional<std::vector<std::string>> read_library_unit_names(
+        std::string_view name, std::string_view language, std::string_view kind,
+        std::string& error) const;
     [[nodiscard]] std::unique_ptr<LibraryTransaction> begin_library(
         std::string_view name, std::string& error) const;
     [[nodiscard]] std::optional<std::filesystem::path> artifact_path(

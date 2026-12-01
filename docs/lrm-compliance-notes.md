@@ -4239,3 +4239,35 @@ It compares TIME'LOW with -1 fs because comparing it with 0 fs is F-K-V74 (the c
 - A plain `new` assigned to a property or variable constructs the target's
   class (8.7). It does not construct a type of the same spelling visible
   in the caller.
+
+## Elaborated occurrences, per-occurrence storage, small LRM fixes (gate BE round R1)
+
+- Every elaborated scope is an occurrence: a top-level or design entity
+  instance, an element of an array of instances, a generate block or one
+  iteration of a loop generate, or a package. Storage belongs to an
+  occurrence and a declaration. The full hierarchical path is a display
+  name only (IEEE 1800-2023 23.6, IEEE 1076-2019 19.4.2).
+- A VHDL shared variable declared in a loop generate body is a separate
+  object in each iteration (IEEE 1076-2019 14.5.3). Before, every iteration
+  used the first iteration's protected object (F-BE-02). Process variables
+  of protected types were already per iteration.
+- An SV generate block nested under an unnamed `else` that adds no scope
+  (IEEE 1800-2023 27.5) sees the declarations of the named block around it
+  (27.6). Before, the nested block's parent was chosen by path text and
+  skipped that named block (F-BE-01).
+- A VHDL-2019 variable port of a protected type denotes the shared variable
+  its instance associates with it (6.5.2, 6.5.6.3); two instances of one
+  entity update their own actuals. Vivado xsim 2025.2.1 leaves the actuals
+  unchanged; the fixture keeps the LRM values.
+- SV fixed arrays of strings: a read out of range yields "", and a write out
+  of range is ignored (7.4.6). Reshaping a string array (`string t[1:3] =
+  s`) copies elementwise (7.6).
+- SV `sort() with (...)` and the array reduction methods may read
+  `item.index` (7.12.2, 7.12.4). Any other `.index` reference is
+  FSIM-ELAB-SVORDER-007 or SVREDUCE-005. A reduction over real or chandle
+  elements is SVREDUCE-006 (7.12.3).
+- An `'{default: v}` pattern for a large automatic fixed array fills it with
+  a loop instead of one store per element.
+- VHDL-2019 FILE_OPEN_STATE and FILE_ORIGIN_KIND (16.3, 5.3.3.2) are
+  STD.STANDARD enumerations: objects of them, `'pos`, `'image` and literals
+  work in every context.

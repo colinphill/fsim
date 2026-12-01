@@ -2,6 +2,12 @@
 #include "api_internal.hpp"
 #include "fsim/support/path.hpp"
 
+#include <limits>
+#include <map>
+#include <set>
+#include <tuple>
+#include <unordered_set>
+
 namespace fsim::api::detail {
 
 std::mutex registry_mutex;
@@ -486,103 +492,51 @@ std::optional<std::size_t> object_driver(
   return index;
 }
 
-std::optional<std::size_t> ensure_scope(
-    Session& session,
-    const std::size_t process,
-    const std::optional<std::size_t> parent_scope,
-    const std::string& full_name,
-    const std::string& name,
-    const fsim::runtime::simir::SourceLocation& source) {
-  for (std::size_t index = 0; index < session.scopes.size(); ++index) {
-    const auto& candidate = session.scopes[index];
-    if (candidate.kind == ScopeObjectKind::lexical
-        && candidate.process == process
-        && candidate.full_name == full_name) {
-      return index;
-    }
-  }
-  if (session.scopes.size()
-      > kScopeIndexMask - kScopePayloadBase) {
+
+std::optional<std::size_t> debug_scope_of(const Session& session,
+    const std::optional<fsim::semantic::design::HierarchyScopeId> scope) {
+  if (!scope || scope->value() >= session.debug_scope_by_design_scope.size()) {
     return std::nullopt;
   }
-  session.scopes.push_back(
-      ScopeObject{
-          ScopeObjectKind::lexical,
-          process,
-          parent_scope,
-          full_name,
-          "scope",
-          source,
-          std::nullopt,
-          name});
-  return session.scopes.size() - 1;
+  return session.debug_scope_by_design_scope[scope->value()];
 }
 
-bool path_is_within(
-    const std::string_view path,
-    const std::string_view scope) noexcept {
-  return path.size() > scope.size()
-      && path.starts_with(scope)
-      && path[scope.size()] == '.';
-}
+namespace {
 
-std::optional<std::size_t> owning_design_scope(
-    const Session& session, const std::string_view path) {
-  std::optional<std::size_t> owner;
-  std::size_t owner_length = 0;
-  for (std::size_t index = 0; index < session.scopes.size(); ++index) {
-    const auto& scope = session.scopes[index];
-    if (scope.kind != ScopeObjectKind::lexical
-        && (path == scope.full_name
-            || path_is_within(path, scope.full_name))
-        && scope.full_name.size() > owner_length) {
-      owner = index;
-      owner_length = scope.full_name.size();
-    }
-  }
-  return owner;
-}
-
-std::optional<std::size_t> append_design_scope(
-    Session& session,
-    const ScopeObjectKind kind,
-    const std::optional<std::size_t> parent_scope,
-    std::string full_name,
-    std::string type_name,
-    const std::string_view source) {
-  for (std::size_t index = 0; index < session.scopes.size(); ++index) {
-    auto& scope = session.scopes[index];
-    if (scope.kind != ScopeObjectKind::lexical
-        && scope.full_name == full_name) {
-      if (!source.empty()) {
-        scope.source =
-            fsim::runtime::simir::SourceLocation{
-                std::string{source}, 1, 1};
+// The DesignIR scopes the debug API publishes as scopes (gate BE H5): the
+// instances (HDL, SystemC module) other than the design root, and the
+// generate blocks. Another scope's objects belong to its nearest enclosing
+// debug scope.
+std::optional<ScopeObjectKind> debug_scope_kind(
+    const fsim::semantic::design::DesignIr& design,
+    const fsim::semantic::design::HierarchyScope& scope) {
+  using Kind = fsim::semantic::design::HierarchyScopeKind;
+  switch (scope.kind) {
+    case Kind::root:
+    case Kind::instance:
+    case Kind::package:
+    case Kind::primitive_instance:
+      if (!scope.instance && !scope.object) {
+        return std::nullopt;
       }
-      if (!type_name.empty()) {
-        scope.type_name = std::move(type_name);
+      if (!scope.parent && !has_synthetic_root(design)
+          && is_design_root(design, design.path(scope.path))) {
+        return std::nullopt;
       }
-      return index;
-    }
+      return ScopeObjectKind::instance;
+    case Kind::generate_block:
+      return ScopeObjectKind::generate;
+    default:
+      return std::nullopt;
   }
-  if (session.scopes.size()
-      > kScopeIndexMask - kScopePayloadBase) {
-    return std::nullopt;
-  }
-  // A design scope's path is a hierarchical name of the design (23.6).
-  auto name = std::string{leaf_name(full_name)};
-  session.scopes.push_back(ScopeObject{
-      kind,
-      std::nullopt,
-      parent_scope,
-      std::move(full_name),
-      std::move(type_name),
-      fsim::runtime::simir::SourceLocation{
-          std::string{source}, 1, 1},
-      std::nullopt,
-      std::move(name)});
-  return session.scopes.size() - 1;
 }
+
+DebugChildren& children_of(
+    Session& session, const std::optional<std::size_t> scope) {
+  return scope ? session.scope_children[*scope] : session.root_children;
+}
+
+} // namespace
 
 bool rebuild_debug_objects(Session& session) {
   session.scopes.clear();
@@ -593,9 +547,25 @@ bool rebuild_debug_objects(Session& session) {
   session.systemc_object_by_process.clear();
   session.systemc_design_object_by_object.clear();
   session.systemc_design_process_by_object.clear();
+  session.debug_scope_by_design_scope.clear();
+  session.process_scope.clear();
+  session.process_leaf.clear();
+  session.systemc_parent_scope.clear();
+  session.scope_children.clear();
+  session.process_children.clear();
+  session.root_children = { };
+  session.signal_drivers.clear();
   if (!session.simulation) {
     return true;
   }
+  const auto fail = [&] {
+    session.scopes.clear();
+    session.variables.clear();
+    session.scope_children.clear();
+    session.process_children.clear();
+    session.root_children = { };
+    return false;
+  };
   const auto& runtime_design = session.simulation->runtime_adapter();
   const auto& design = session.simulation->design_ir();
   const auto process_count = design.processes().size();
@@ -607,9 +577,11 @@ bool rebuild_debug_objects(Session& session) {
   session.systemc_object_by_process.resize(process_count);
   session.systemc_design_object_by_object.resize(systemc_objects.size());
   session.systemc_design_process_by_object.resize(systemc_objects.size());
+  session.systemc_parent_scope.resize(systemc_objects.size());
 
   using SystemCKind = fsim::elaboration::SystemCNamedObjectKind;
-  std::vector<std::size_t> systemc_scopes;
+  std::vector<std::optional<std::size_t>> adapter_by_object(
+      design.objects().size());
   for (std::size_t index = 0; index < systemc_objects.size(); ++index) {
     const auto& adapter = systemc_objects[index];
     if (adapter.kind == SystemCKind::process) {
@@ -662,122 +634,120 @@ bool rebuild_debug_objects(Session& session) {
       return false;
     }
     session.systemc_design_object_by_object[index] = object->id;
-    if (object->kind
-        == fsim::semantic::design::ObjectKind::systemc_module) {
-      systemc_scopes.push_back(index);
-    }
+    adapter_by_object[object->id.value()] = index;
   }
-  std::stable_sort(
-      systemc_scopes.begin(), systemc_scopes.end(),
-      [&](const std::size_t left, const std::size_t right) {
-        const auto left_path = design.path(
-            design_systemc_object(session, left)->path);
-        const auto right_path = design.path(
-            design_systemc_object(session, right)->path);
-        const auto left_depth = static_cast<std::size_t>(std::count(
-            left_path.begin(), left_path.end(), '.'));
-        const auto right_depth = static_cast<std::size_t>(std::count(
-            right_path.begin(), right_path.end(), '.'));
-        return left_depth < right_depth;
-      });
-  for (const auto index : systemc_scopes) {
-    const auto& object = *design_systemc_object(session, index);
-    const auto object_path = design.path(object.path);
-    if (!has_synthetic_root(design)
-        && is_design_root(design, object_path)) {
+
+  // The debug scopes, from the scope table: a scope's parent comes before
+  // it there (gate BE H5).
+  const auto& design_scopes = design.scopes();
+  session.debug_scope_by_design_scope.resize(design_scopes.size());
+  for (std::size_t index = 0; index < design_scopes.size(); ++index) {
+    const auto& scope = design_scopes[index];
+    const auto parent = scope.parent
+        ? session.debug_scope_by_design_scope[scope.parent->value()]
+        : std::nullopt;
+    const auto kind = debug_scope_kind(design, scope);
+    if (!kind) {
+      session.debug_scope_by_design_scope[index] = parent;
       continue;
     }
-    const auto separator = object_path.rfind('.');
-    const auto parent_path = separator == std::string::npos
-        ? std::string_view{}
-        : object_path.substr(0, separator);
-    const auto parent_scope = owning_design_scope(session, parent_path);
-    const auto source = design_source(session, object.source);
-    const auto scope = append_design_scope(
-        session,
-        ScopeObjectKind::instance,
-        parent_scope,
-        std::string { object_path },
-        object.external_type,
-        source.path);
-    if (!scope) {
-      session.scopes.clear();
-      return false;
+    if (session.scopes.size() > kScopeIndexMask - kScopePayloadBase) {
+      return fail();
     }
-    session.scopes[*scope].source = {
-        std::string{source.path}, source.line, source.column};
-    session.scopes[*scope].systemc_object = index;
-    session.systemc_scope_by_object[index] = *scope;
+    ScopeObject debug;
+    debug.kind = *kind;
+    debug.parent_scope = parent;
+    debug.full_name = std::string { design.path(scope.path) };
+    debug.name = scope.name;
+    if (scope.object) {
+      // A SystemC module instance.
+      const auto& object = design.objects()[scope.object->value()];
+      const auto source = design_source(session, object.source);
+      debug.type_name = object.external_type;
+      debug.source = { std::string { source.path }, source.line,
+          source.column };
+      debug.systemc_object = adapter_by_object[scope.object->value()];
+    } else if (scope.instance) {
+      const auto& instance = design.instances()[scope.instance->value()];
+      debug.type_name = instance.target;
+      debug.source = { std::string {
+          design_source(session, instance.source).path }, 1, 1 };
+    } else {
+      debug.type_name = "generate";
+      debug.source = parent ? fsim::runtime::simir::SourceLocation {
+          session.scopes[*parent].source.path, 1, 1 }
+          : fsim::runtime::simir::SourceLocation { std::string { }, 1, 1 };
+    }
+    const auto debug_index = session.scopes.size();
+    if (debug.systemc_object) {
+      session.systemc_scope_by_object[*debug.systemc_object] = debug_index;
+    }
+    session.scopes.push_back(std::move(debug));
+    session.scope_children.emplace_back();
+    children_of(session, parent).scopes.push_back(debug_index);
+    session.debug_scope_by_design_scope[index] = debug_index;
   }
 
-  for (const auto& instance : design.instances()) {
-    const auto& specialization =
-        design.specializations()[instance.specialization.value()];
-    const auto instance_path = design.path(instance.path);
-    if (specialization.language == fsim::semantic::Language::systemc
-        || (!has_synthetic_root(design)
-            && is_design_root(design, instance_path))) {
+  // SystemC objects and processes: children of the scope holding them; a
+  // module is listed as its scope.
+  std::unordered_map<std::uint64_t, std::vector<std::size_t>>
+      value_adapters_by_runtime;
+  for (std::size_t index = 0; index < systemc_objects.size(); ++index) {
+    const auto* object = design_systemc_object(session, index);
+    const auto* process = design_systemc_process(session, index);
+    const auto parent = debug_scope_of(session,
+        object != nullptr ? object->scope
+            : process != nullptr ? process->scope
+                                 : std::nullopt);
+    session.systemc_parent_scope[index] = parent;
+    if (object != nullptr
+        && object->kind
+            == fsim::semantic::design::ObjectKind::systemc_module) {
       continue;
     }
-
-    const auto owning_root = std::ranges::find_if(
-        design.roots(),
-        [&](const auto& root) {
-          const auto root_path = design.path(root);
-          return instance_path == root_path
-              || (instance_path.size() > root_path.size()
-                  && instance_path.starts_with(root_path)
-                  && instance_path[root_path.size()] == '.');
-        });
-    const auto parent_path = instance.parent
-        ? std::string_view{
-              design.path(
-                  design.instances()[instance.parent->value()].path)}
-        : owning_root != design.roots().end()
-                  && instance.path != *owning_root
-            ? design.path(*owning_root)
-            : std::string_view{};
-    auto parent_scope = owning_design_scope(session, instance_path);
-    const auto relative = instance_path.size() > parent_path.size()
-            && instance_path[parent_path.size()] == '.'
-        ? instance_path.substr(parent_path.size() + 1)
-        : instance_path;
-    const auto instance_source = design_source(session, instance.source);
-    std::size_t segment_begin = 0;
-    while (true) {
-      const auto segment_end = relative.find('.', segment_begin);
-      if (segment_end == std::string_view::npos) {
-        break;
-      }
-      const auto region_name =
-          std::string(parent_path) + "."
-          + std::string(relative.substr(0, segment_end));
-      parent_scope = append_design_scope(
-          session,
-          ScopeObjectKind::generate,
-          parent_scope,
-          region_name,
-          "generate",
-          instance_source.path);
-      if (!parent_scope) {
-        session.scopes.clear();
-        return false;
-      }
-      segment_begin = segment_end + 1;
+    if (object != nullptr && object->width != 0) {
+      value_adapters_by_runtime[object->runtime_index].push_back(index);
     }
-    if (!append_design_scope(
-            session,
-            ScopeObjectKind::instance,
-            parent_scope,
-            std::string { instance_path },
-            instance.target,
-            instance_source.path)) {
-      session.scopes.clear();
-      return false;
-    }
+    children_of(session, parent).systemc.push_back(index);
   }
 
+  // Signals: children of their scope's debug scope, unless a SystemC
+  // object of the same name there stands for the same signal.
+  for (const auto& signal : design.objects()) {
+    if (signal.kind != fsim::semantic::design::ObjectKind::signal
+        || signal.parent_object) {
+      continue;
+    }
+    const auto parent = debug_scope_of(session, signal.scope);
+    if (const auto adapters = value_adapters_by_runtime.find(
+            signal.runtime_index);
+        adapters != value_adapters_by_runtime.end()
+        && std::ranges::any_of(adapters->second, [&](const std::size_t adapter) {
+             return design_systemc_object(session, adapter)->name
+                     == signal.name
+                 && session.systemc_parent_scope[adapter] == parent;
+           })) {
+      continue;
+    }
+    children_of(session, parent).signals.push_back(
+        static_cast<fsim::runtime::simir::SignalId>(signal.runtime_index));
+  }
+
+  std::unordered_set<std::string_view> scope_names;
+  for (const auto& scope : session.scopes) {
+    scope_names.insert(scope.full_name);
+  }
   session.process_names.resize(process_count);
+  session.process_scope.resize(process_count);
+  session.process_leaf.resize(process_count);
+  session.process_children.resize(process_count);
+  // A process's lexical scopes, by (process, parent scope, name).
+  std::map<std::tuple<std::size_t, std::size_t, std::string_view>,
+      std::size_t> lexical_scopes;
+  constexpr auto no_parent = std::numeric_limits<std::size_t>::max();
+  std::vector<std::pair<std::size_t, std::optional<std::size_t>>>
+      process_parents;
+  process_parents.reserve(process_count);
   for (const auto& occurrence : design.processes()) {
     const auto process = static_cast<std::size_t>(occurrence.runtime_index);
     if (process >= process_count) {
@@ -801,24 +771,40 @@ bool rebuild_debug_objects(Session& session) {
       for (const auto& segment : debug_local.scope_path) {
         full_name += ".";
         full_name += segment;
-        parent_scope = ensure_scope(
-            session,
+        const auto key = std::tuple { process,
+            parent_scope.value_or(no_parent), std::string_view { segment } };
+        if (const auto found = lexical_scopes.find(key);
+            found != lexical_scopes.end()) {
+          parent_scope = found->second;
+          continue;
+        }
+        if (session.scopes.size() > kScopeIndexMask - kScopePayloadBase) {
+          return fail();
+        }
+        const auto lexical = session.scopes.size();
+        session.scopes.push_back(ScopeObject {
+            ScopeObjectKind::lexical,
             process,
             parent_scope,
             full_name,
-            segment,
-            debug_local.source);
-        if (!parent_scope) {
-          session.scopes.clear();
-          session.variables.clear();
-          return false;
-        }
+            "scope",
+            debug_local.source,
+            std::nullopt,
+            segment });
+        session.scope_children.emplace_back();
+        (parent_scope ? session.scope_children[*parent_scope]
+                      : session.process_children[process])
+            .scopes.push_back(lexical);
+        lexical_scopes.emplace(key, lexical);
+        scope_names.insert(session.scopes.back().full_name);
+        parent_scope = lexical;
       }
       if (session.variables.size() > kObjectIndexMask) {
-        session.scopes.clear();
-        session.variables.clear();
-        return false;
+        return fail();
       }
+      (parent_scope ? session.scope_children[*parent_scope]
+                    : session.process_children[process])
+          .variables.push_back(session.variables.size());
       session.variables.push_back({
           process,
           local,
@@ -826,21 +812,34 @@ bool rebuild_debug_objects(Session& session) {
           occurrence.name + "." + debug_local.name,
           debug_local.leaf});
     }
+    // Its own name: within its scope's path (gate BE H5).
+    const auto parent = debug_scope_of(session, occurrence.scope);
+    session.process_scope[process] = parent;
+    auto leaf = occurrence.name;
+    if (occurrence.scope) {
+      const auto& scope = design_scopes[occurrence.scope->value()];
+      const auto scope_path = design.path(scope.path);
+      const std::string_view name = occurrence.name;
+      if (name == scope_path) {
+        leaf = scope.name;
+      } else if (name.size() > scope_path.size()
+          && name.starts_with(scope_path) && name[scope_path.size()] == '.') {
+        leaf = std::string { name.substr(scope_path.size() + 1U) };
+      }
+    }
     auto name = occurrence.name;
-    const auto collides_with_scope =
-        std::any_of(
-            session.scopes.begin(),
-            session.scopes.end(),
-            [&](const ScopeObject& scope) {
-              return scope.full_name == name;
-            });
-    if (collides_with_scope) {
+    if (scope_names.contains(name)) {
       name += ".$process";
+      leaf = "$process";
     }
     session.process_names[process] = std::move(name);
+    session.process_leaf[process] = std::move(leaf);
+    if (!session.systemc_object_by_process[process]) {
+      children_of(session, parent).processes.push_back(process);
+    }
   }
 
-  std::vector<std::pair<std::size_t, fsim::runtime::simir::SignalId>>
+  std::set<std::pair<std::size_t, fsim::runtime::simir::SignalId>>
       driver_pairs;
   std::map<fsim::runtime::simir::SignalId, std::size_t> driver_ordinals;
   for (const auto& driver : design.drivers()) {
@@ -853,29 +852,24 @@ bool rebuild_debug_objects(Session& session) {
     }
     const auto signal = static_cast<fsim::runtime::simir::SignalId>(
         object.runtime_index);
-    const auto pair = std::pair<std::size_t, fsim::runtime::simir::SignalId>{
-        process.runtime_index, signal};
-    if (std::ranges::find(driver_pairs, pair) != driver_pairs.end()) {
+    if (!driver_pairs.emplace(process.runtime_index, signal).second) {
       continue;
     }
     if (session.drivers.size() > kDriverIndexMask) {
       return false;
     }
-    driver_pairs.push_back(pair);
     const auto ordinal = driver_ordinals[signal]++;
+    auto name = "$driver[" + std::to_string(ordinal) + "]";
+    session.signal_drivers[signal].push_back(session.drivers.size());
     session.drivers.push_back(DriverObject{
         signal,
         process.runtime_index,
-        std::string { design.path(object.path) } + ".$driver["
-            + std::to_string(ordinal) + "]"});
+        std::string { design.path(object.path) } + "." + name,
+        std::move(name)});
   }
   return true;
 }
 
-std::string_view leaf_name(const std::string_view name) {
-  const auto separator = name.find_last_of('.');
-  return separator == std::string_view::npos ? name : name.substr(separator + 1);
-}
 
 bool variable_initialized(
     Session& session, const VariableObject& variable) {

@@ -235,6 +235,12 @@ struct CompiledVhdlTypeIdentityResolution {
     CompiledVhdlStandardScalarSubtype standard_scalar_subtype {
         CompiledVhdlStandardScalarSubtype::none
     };
+    // The STANDARD row (16.3) the name denotes; the one identity of a
+    // STANDARD type with no scalar or builtin array identity
+    // (FILE_OPEN_STATE, FILE_ORIGIN_KIND).
+    support::StandardDeclaration standard_row {
+        support::StandardDeclaration::none
+    };
 };
 
 struct CompiledSystemVerilogLetResolution {

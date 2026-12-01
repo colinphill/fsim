@@ -7,7 +7,8 @@ void HierarchyBuilder::add_systemverilog_alias_connections(
     const SystemVerilogAliasPlan& plan,
     const std::string_view path,
     const SignalMap& signals,
-    SpecializationInfo& specialization)
+    SpecializationInfo& specialization,
+    const std::optional<OccurrenceId> owner)
 {
     std::size_t ordinal { };
     for (const auto& connection : plan.connections) {
@@ -46,7 +47,7 @@ void HierarchyBuilder::add_systemverilog_alias_connections(
         process.initialize = false;
         process.operations.emplace_back(Halt { });
         specialization.processes.push_back(process.id);
-        design_.append_process_record(std::move(process));
+        design_.append_process_record(std::move(process), owner);
     }
     for (const auto& [left, right] : plan.joined_nets) {
         const auto process_index = design_.process_count();
@@ -67,7 +68,7 @@ void HierarchyBuilder::add_systemverilog_alias_connections(
         process.initialize = false;
         process.operations.emplace_back(Halt { });
         specialization.processes.push_back(process.id);
-        design_.append_process_record(std::move(process));
+        design_.append_process_record(std::move(process), owner);
     }
 }
 

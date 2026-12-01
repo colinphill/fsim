@@ -1960,6 +1960,138 @@ void install_compiled_class_specializations(
                 compiled_source_span(checked.semantics, variable.source));
         }
     }
+    // A declaration of a package or of the compilation unit (its classes'
+    // members and method locals included) names a declared type (IEEE
+    // 1800-2023 6.18, 26.3): nothing elaborates it with parameters, so a
+    // simple type name the analysis left without a target names nothing.
+    // Module, interface and program declarations are checked with their
+    // specialization at elaboration (FSIM-ELAB-SVTYPE-001).
+    if (report_dropped) {
+        const auto& hir = checked.systemverilog_hir;
+        const auto& model = checked.semantics;
+        std::unordered_set<std::string_view> special_names;
+        for (const auto& unit : hir.units()) {
+            for (const auto& covergroup : unit.coverage) {
+                special_names.insert(covergroup.name);
+            }
+            if (unit.kind == semantic::sv::UnitKind::interface
+                || unit.kind == semantic::sv::UnitKind::program) {
+                special_names.insert(unit.name);
+            }
+        }
+        // A class inherits the type parameters and typedefs of its base
+        // classes (8.13, 8.25) and an interface class those of the interface
+        // classes it extends (8.26.3), bound when the class is specialized.
+        std::unordered_map<std::uint32_t, std::size_t> class_by_scope;
+        for (std::size_t position = 0; position < hir.classes().size();
+            ++position) {
+            if (!hir.classes()[position].forward_declaration) {
+                class_by_scope.try_emplace(
+                    hir.classes()[position].scope.value(), position);
+            }
+        }
+        const auto inherited_type = [&](const std::size_t derived,
+                                        const std::string_view name) {
+            std::vector<std::size_t> pending { derived };
+            std::unordered_set<std::size_t> visited { derived };
+            const auto push_relation
+                = [&](const semantic::sv::ClassRelation& relation) {
+                      for (const auto position :
+                          compiled_classes_with_declaration_identity(
+                              checked, relation.declaration_identity)) {
+                          if (!hir.classes()[position].forward_declaration
+                              && visited.insert(position).second) {
+                              pending.push_back(position);
+                          }
+                      }
+                  };
+            while (!pending.empty()) {
+                const auto& current = hir.classes()[pending.back()];
+                const bool own = pending.back() == derived;
+                pending.pop_back();
+                if (!own) {
+                    for (const auto& parameter : current.parameters) {
+                        if (parameter.type_parameter && parameter.name == name) {
+                            return true;
+                        }
+                    }
+                    for (const auto alias : current.type_aliases) {
+                        const auto* const record = hir.find_declaration(alias);
+                        if (record != nullptr && record->name == name) {
+                            return true;
+                        }
+                    }
+                }
+                if (current.base) {
+                    push_relation(*current.base);
+                }
+                for (const auto& relation : current.extended_interfaces) {
+                    push_relation(relation);
+                }
+            }
+            return false;
+        };
+        const auto inherited_in_scope = [&](const semantic::ScopeId scope,
+                                            const std::string_view name) {
+            for (auto current = std::optional { scope };
+                 current && current->valid()
+                 && current->value() < model.scopes().size();
+                 current = model.scopes()[current->value()].parent) {
+                if (const auto found = class_by_scope.find(current->value());
+                    found != class_by_scope.end()
+                    && inherited_type(found->second, name)) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        std::unordered_set<std::uint32_t> reported_sources;
+        for (const auto& declaration : hir.declarations()) {
+            if (!declaration.type || declaration.synthesized
+                || support::uvm_library(declaration.uvm_role)
+                || !declaration.scope.valid()
+                || declaration.scope.value() >= model.scopes().size()) {
+                continue;
+            }
+            const auto owner = model.scopes()[declaration.scope.value()].unit;
+            if (!owner.valid() || owner.value() >= model.units().size()
+                || (model.units()[owner.value()].kind
+                        != semantic::UnitKind::systemverilog_package
+                    && model.units()[owner.value()].kind
+                        != semantic::UnitKind::
+                            systemverilog_compilation_unit)) {
+                continue;
+            }
+            const auto& type = *declaration.type;
+            const auto& name = type.target.spelling;
+            if (type.implicit || !type.named || type.target.target.valid()
+                || name.empty() || name == "constructor"
+                || name.find_first_of(":.#$") != std::string::npos
+                || type.type_of || !type.class_scope.empty()
+                || type.builtin != support::SystemVerilogBuiltinType::none
+                || type.net_kind != support::SystemVerilogNetKind::none
+                || type.standard_class
+                    != support::SystemVerilogStandardClass::none
+                || !type.systemverilog_net_type.empty()
+                || !type.interface_type.empty() || type.virtual_interface
+                || !type.class_identity.empty()
+                || special_names.contains(name)
+                || checked.systemverilog_resolved_type_reference(
+                    type.target.source, name)
+                || inherited_in_scope(declaration.scope, name)) {
+                continue;
+            }
+            const auto source = type.target.source.valid()
+                ? type.target.source
+                : declaration.source;
+            if (!reported_sources.insert(source.value()).second) {
+                continue;
+            }
+            diagnostics.error("FSIM-SV-SEM-418",
+                "type '" + name + "' is not declared (IEEE 1800-2023 6.18)",
+                compiled_source_span(checked.semantics, source));
+        }
+    }
     // This inventory is the parser-independent migration seam, not yet the
     // runtime's authority. Keep every specialization the compiled HIR can
     // currently materialize, while the explicit frontend runtime adapter

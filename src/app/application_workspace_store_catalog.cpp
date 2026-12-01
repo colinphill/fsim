@@ -391,6 +391,33 @@ bool insert_record(Database& database, const ArtifactRecord& record,
 
 } // namespace
 
+std::optional<std::vector<std::string>> load_unit_names(
+    const LibraryLocation& location, const std::string_view language,
+    const std::string_view kind, std::string& error)
+{
+    Database database;
+    if (!database.open(location, Database::OpenMode::read_only, error)
+        || !database.execute("BEGIN", error) || !read_identity(database, location, error)
+        || !database.validate_schema(error))
+        return std::nullopt;
+    Statement query { database,
+        "SELECT DISTINCT name FROM units WHERE language = ? AND kind = ? ORDER BY name",
+        error };
+    if (!query || !query.bind(1, language, error) || !query.bind(2, kind, error))
+        return std::nullopt;
+    std::vector<std::string> names;
+    support::sqlite::Step status;
+    while ((status = query.step(error)) == support::sqlite::Step::row) {
+        auto name = query.text(0, error);
+        if (!name)
+            return std::nullopt;
+        names.push_back(std::move(*name));
+    }
+    if (status != support::sqlite::Step::done || !database.execute("COMMIT", error))
+        return std::nullopt;
+    return names;
+}
+
 std::optional<LibraryCatalog> load_catalog(const LibraryLocation& location,
     const bool create, const CatalogAccess access, std::string& error)
 {

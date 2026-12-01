@@ -737,6 +737,17 @@ void ElaboratedDesign::freeze_hierarchy_paths()
         container_by_path_.emplace(*builder.find(path), object);
     }
     hierarchy_paths_ = std::move(builder).freeze();
+    // The occurrence table and the declaration-keyed storage stay until the
+    // design IR has published the scopes from them (gate BE H5,
+    // ElaboratedDesignProcessAccess::release_occurrence_tables).
+    signal_companions_.clear();
+    container_companions_.clear();
+    vhdl_protected_pools_.clear();
+    interface_port_handles_.clear();
+    interface_handle_occurrences_.clear();
+    interface_port_aliases_.clear();
+    interface_handles_by_unit_.clear();
+    clockvar_signals_.clear();
     signal_by_name_.clear();
     string_by_name_.clear();
     container_by_name_.clear();
@@ -746,6 +757,7 @@ void ElaboratedDesign::freeze_hierarchy_paths()
     container_element_packed_shape_.clear();
     signal_packed_shape_.clear();
     event_array_by_name_.clear();
+    event_arrays_.clear();
     interface_array_elements_.clear();
     signal_unpacked_shape_.clear();
     signal_unpacked_element_members_.clear();
@@ -1377,8 +1389,10 @@ std::size_t ElaboratedDesign::process_count() const noexcept
     return process_rows_ ? process_rows_->rows.size() : processes_.size();
 }
 
-void ElaboratedDesign::append_process_record(runtime::simir::Process process)
+void ElaboratedDesign::append_process_record(runtime::simir::Process process,
+    const std::optional<OccurrenceId> owner)
 {
+    record_owner(process_owners_, process_count(), owner);
     if (!process_builder_) {
         if (process_rows_ || !processes_.empty()) {
             throw std::logic_error(
@@ -1392,8 +1406,10 @@ void ElaboratedDesign::append_process_record(runtime::simir::Process process)
 
 void ElaboratedDesign::append_process_instance_record(
     std::shared_ptr<const runtime::simir::ProcessProgramTemplate> common,
-    runtime::simir::ProcessInstanceProgram instance)
+    runtime::simir::ProcessInstanceProgram instance,
+    const std::optional<OccurrenceId> owner)
 {
+    record_owner(process_owners_, process_count(), owner);
     if (!process_builder_) {
         if (process_rows_ || !processes_.empty()) {
             throw std::logic_error(

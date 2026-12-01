@@ -4905,22 +4905,63 @@ private:
                 const auto found = registry_.find(path);
                 return found ? found.value->handle : fsim_vpi_handle_v1 { };
             };
-            for (const auto& specialization :
-                simulation_.design().specializations()) {
-                for (const auto& record : specialization.vpi_param_assigns) {
-                    const auto scope = object(record.parameter_scope);
+            // A scope of the design hierarchy is published under its full
+            // name; a named block of one is its child (gate BE H5).
+            const auto& design_ir = simulation_.design_ir();
+            const auto scope_object
+                = [&](const std::optional<semantic::design::HierarchyScopeId>
+                          scope,
+                      const std::vector<std::string>& blocks) {
+                if (!scope || scope->value() >= design_ir.scopes().size()) {
+                    return fsim_vpi_handle_v1 { };
+                }
+                auto handle = object(std::string { design_ir.path(
+                    design_ir.scopes()[scope->value()].path) });
+                for (const auto& block : blocks) {
+                    if (handle == 0U) {
+                        break;
+                    }
+                    const auto child = registry_.find_child(
+                        handle, systemverilog_vpi_identifier(block));
+                    handle = child ? child.value->handle
+                                   : fsim_vpi_handle_v1 { };
+                }
+                return handle;
+            };
+            const auto& specializations
+                = simulation_.design().specializations();
+            for (std::size_t index = 0U; index < specializations.size();
+                 ++index) {
+                const auto& specialization = specializations[index];
+                const auto* const scopes
+                    = index < design_ir.specializations().size()
+                    ? &design_ir.specializations()[index].param_assign_scopes
+                    : nullptr;
+                for (std::size_t position = 0U;
+                     position < specialization.vpi_param_assigns.size();
+                     ++position) {
+                    const auto& record
+                        = specialization.vpi_param_assigns[position];
+                    if (scopes == nullptr || position >= scopes->size()) {
+                        continue;
+                    }
+                    const auto& record_scopes = (*scopes)[position];
+                    const auto scope = scope_object(record_scopes.parameter,
+                        record_scopes.parameter_blocks);
                     const auto parameter = scope == 0U
                         ? runtime::SystemVerilogVpiObjectLookupResult { }
                         : registry_.find_child(
                               scope, systemverilog_vpi_identifier(record.name));
+                    const auto holding_scope
+                        = scope_object(record_scopes.holder, { });
                     ParamAssignObject assign;
                     assign.record = &record;
                     assign.parent = record.defparam
-                        ? object(record.scope_path)
+                        ? holding_scope
                         : object(specialization.instance);
                     assign.lhs = parameter ? parameter.value->handle
                                            : fsim_vpi_handle_v1 { };
-                    assign.scope = object(record.scope_path);
+                    assign.scope = holding_scope;
                     if (assign.parent == 0U || assign.lhs == 0U) {
                         continue;
                     }

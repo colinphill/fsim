@@ -39,6 +39,12 @@ std::string_view DesignIr::top() const
     return top_.valid() ? path(top_) : std::string_view { };
 }
 
+const std::vector<HierarchyScope>& DesignIr::scopes() const noexcept {
+    return scopes_;
+}
+std::vector<HierarchyScope>& DesignIr::mutable_scopes() noexcept {
+    return scopes_;
+}
 const std::vector<HierarchyPathId>& DesignIr::roots() const noexcept {
     return roots_;
 }
@@ -139,6 +145,11 @@ bool DesignIr::rebind_path_table(HierarchyPathTable paths) noexcept
             return false;
         }
     }
+    for (const auto& scope : scopes_) {
+        if (!contains_path(scope.path, paths)) {
+            return false;
+        }
+    }
     hierarchy_paths_ = std::move(paths);
     return true;
 }
@@ -173,6 +184,17 @@ bool DesignIr::valid() const noexcept {
             return false;
         }
     }
+    // A scope's parent comes before it (gate BE H5).
+    for (std::size_t index = 0; index < scopes_.size(); ++index) {
+        const auto& item = scopes_[index];
+        if (item.id.value() != index
+            || !contains_path(item.path, hierarchy_paths_)
+            || (item.parent && item.parent->value() >= index)
+            || (item.instance && !contains(*item.instance, instances_))
+            || (item.object && !contains(*item.object, objects_))) {
+            return false;
+        }
+    }
     if (!roots_.empty() && !top_.valid()) {
         return false;
     }
@@ -191,12 +213,19 @@ bool DesignIr::valid() const noexcept {
                 return false;
             }
         }
+        for (const auto& scopes : item.param_assign_scopes) {
+            if ((scopes.parameter && !contains(*scopes.parameter, scopes_))
+                || (scopes.holder && !contains(*scopes.holder, scopes_))) {
+                return false;
+            }
+        }
     }
     for (std::size_t index = 0; index < instances_.size(); ++index) {
         const auto& item = instances_[index];
         if (item.id.value() != index
             || !contains(item.specialization, specializations_)
-            || (item.parent && !contains(*item.parent, instances_))) {
+            || (item.parent && !contains(*item.parent, instances_))
+            || (item.scope && !contains(*item.scope, scopes_))) {
             return false;
         }
     }
@@ -205,7 +234,8 @@ bool DesignIr::valid() const noexcept {
         if (item.id.value() != index
             || !contains(item.specialization, specializations_)
             || (item.parent_object
-                && !contains(*item.parent_object, objects_))) {
+                && !contains(*item.parent_object, objects_))
+            || (item.scope && !contains(*item.scope, scopes_))) {
             return false;
         }
     }
@@ -219,7 +249,8 @@ bool DesignIr::valid() const noexcept {
     for (std::size_t index = 0; index < processes_.size(); ++index) {
         const auto& item = processes_[index];
         if (item.id.value() != index
-            || !contains(item.specialization, specializations_)) {
+            || !contains(item.specialization, specializations_)
+            || (item.scope && !contains(*item.scope, scopes_))) {
             return false;
         }
         for (const auto id : item.sensitivities) {

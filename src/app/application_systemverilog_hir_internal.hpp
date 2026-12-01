@@ -248,13 +248,14 @@ systemverilog_unadorned_class_scoped_name(const frontend::Expression& input)
         support::systemverilog_symbol(components[1].name) };
 }
 
-// `C::T`, the unadorned name of parameterized class C and its type
-// parameter T, written in C or in a class nested in it (its members and
-// out-of-block declarations): T itself, as though named inside C (IEEE
-// 1800-2023 8.23, 8.25.1). C is the nearest enclosing class body whose
-// class's symbol is C's; T is then looked up in that body's declarations
-// (`named(scope, symbol)`) among its type parameters. None when no
-// enclosing class C declares a type parameter T. `class_symbol(scope)` is
+// `C::T`, `C::N`: the unadorned name of parameterized class C and one of
+// its parameters, written in C or in a class nested in it (its members and
+// out-of-block declarations): the parameter itself, of the current
+// specialization, as though named inside C (IEEE 1800-2023 8.23, 8.25.1).
+// C is the nearest enclosing class body whose class's symbol is C's; the
+// parameter is then looked up in that body's declarations
+// (`named(scope, symbol)`) among its type and value parameters. None when
+// no enclosing class C declares such a parameter. `class_symbol(scope)` is
 // the symbol of the class whose body `scope` is (none for another scope).
 template <typename ClassSymbol, typename Named>
 [[nodiscard]] std::optional<semantic::DeclarationId>
@@ -274,7 +275,10 @@ systemverilog_enclosing_class_type_parameter(const support::SymbolId class_name,
         for (const auto id : named(*visible, parameter_name)) {
             const auto* declaration = hir.find_declaration(id);
             if (declaration != nullptr
-                && declaration->form == sv::DeclarationForm::type_parameter) {
+                && (declaration->form == sv::DeclarationForm::type_parameter
+                    || declaration->form == sv::DeclarationForm::parameter
+                    || declaration->form
+                        == sv::DeclarationForm::local_parameter)) {
                 return id;
             }
         }
@@ -921,6 +925,21 @@ private:
     const SystemVerilogTypeName& name,
     std::uint64_t source_order = 0U) noexcept;
 
+// `C::t` written with the unadorned name of a class C enclosing `scope`
+// (no actuals): t of the current specialization, as though written inside C
+// (IEEE 1800-2023 8.23, 8.25.1), a type parameter's type being its formal's
+// declared type; none otherwise. `class_bodies` (the symbol of the class
+// each body scope belongs to) serves while the class records are still
+// being built; without it the HIR classes are searched.
+[[nodiscard]] semantic::TypeId find_enclosing_systemverilog_class_type(
+    const semantic::Model& model,
+    const sv::Hir& hir,
+    SystemVerilogModelSymbols& symbols,
+    semantic::ScopeId scope,
+    std::string_view spelling,
+    const std::unordered_map<std::uint32_t, support::SymbolId>* class_bodies
+    = nullptr) noexcept;
+
 // The type `package::simple` of the package `package` names from `scope`'s
 // unit (26.3), as find_systemverilog_hir_type finds a qualified name.
 [[nodiscard]] semantic::TypeId find_systemverilog_package_type(
@@ -939,6 +958,39 @@ private:
     result.symbol = support::systemverilog_symbol(spelling);
     result.spelling = std::move(spelling);
     result.source = source;
+    return result;
+}
+
+// The components of a dotted name as the parser read them (IEEE 1800-2023
+// 23.6, gate BE H3); bind_hierarchical_names decides whether it is a
+// hierarchical name. None unless the name has two or more components and
+// none follows `::`.
+[[nodiscard]] inline std::optional<sv::HierarchicalName>
+systemverilog_dotted_name(
+    const frontend::Expression& input, const semantic::SourceSpanId source)
+{
+    // An index's components are the members selected after it (the
+    // parser's combined `index.m` form): the later components of the name
+    // its operand begins.
+    // A method call's one component is the method named on its receiver
+    // (`u.f()`).
+    const auto& components = input.name_components;
+    const bool method_call = input.kind == frontend::ExpressionKind::Call
+        && input.text.starts_with('.') && !input.operands.empty();
+    if (input.kind == frontend::ExpressionKind::Index ? components.empty()
+            : method_call ? components.size() != 1U
+                          : input.kind != frontend::ExpressionKind::Identifier
+                || components.size() < 2U) {
+        return std::nullopt;
+    }
+    sv::HierarchicalName result;
+    for (const auto& component : components) {
+        if (component.scoped) {
+            return std::nullopt;
+        }
+        result.components.push_back(
+            { systemverilog_name(component.name, source), { } });
+    }
     return result;
 }
 

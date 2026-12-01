@@ -2071,6 +2071,9 @@ struct Sensitivity {
     std::string vhdl_spelling { };
     // Its canonical name text, as an expression name holds it.
     std::string vhdl_name_text { };
+    // A SystemVerilog direct identifier's components as the parser read
+    // them (`dif.clk`; IEEE 1800-2023 23.6, gate BE H3).
+    support::RareVector<NameComponent> signal_components { };
 };
 
 struct CaseAlternative;
@@ -2171,6 +2174,9 @@ struct Statement {
     // SystemVerilog user-task invocation. Kept separate from expression calls
     // because task formals have direction and copy-out semantics.
     std::string task_name;
+    // The identifiers of a selected task name (`u.t`, `a.b.t`), in source
+    // order; empty for a simple name and for a name with an index.
+    support::RareVector<NameComponent> task_name_components;
     // A synthesized callee (a class method or static task, a covergroup
     // sample or control, a container push) and its payload; `task_name` is
     // empty then.

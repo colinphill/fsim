@@ -71,6 +71,15 @@ void Lowerer::record_container_object_dependency(
         info.type_name = "bit";
         info.systemverilog_builtin = support::SystemVerilogBuiltinType::bit;
         info.source_domain = frontend::ValueDomain::Bit2;
+        // The change notifier of class storage stands for no declaration
+        // and, like the storage, has no hierarchy scope (gate BE H5).
+        if (const auto base = design_.container_object_info_[object].origin;
+            base == support::GeneratedObjectOrigin::class_static
+            || base == support::GeneratedObjectOrigin::class_static_local) {
+            info.origin = support::GeneratedObjectOrigin::local_event;
+        }
+        ElaboratedDesign::record_owner(design_.signal_owners_,
+            design_.signal_info_.size(), ElaboratedDesign::owner_of(design_.container_owners_, object)); // gate BE H5
         design_.signal_info_.push_back(std::move(info));
         design_.signals_.push_back(Signal {
             name,

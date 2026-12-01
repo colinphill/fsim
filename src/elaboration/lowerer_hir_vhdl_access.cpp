@@ -7,6 +7,7 @@
 
 #include <cstdio>
 #include <utility>
+#include <stdexcept>
 
 namespace fsim::elaboration {
 namespace {
@@ -629,26 +630,34 @@ void Lowerer::load_hir_vhdl_shared_access_heaps()
         if (heap == nullptr) {
             return;
         }
-        // One heap per access type and declaring instance or package.
-        const auto& variable = design_.signal_info_[*binding->signal].name;
-        const auto owner = variable.substr(
-            0U, variable.find_last_of('.') == std::string::npos
-                ? 0U
-                : variable.find_last_of('.'));
+        // One heap per access type and declaring instance or package: the
+        // occurrence owning the shared variable (gate BE H5).
+        const auto owner_occurrence = ElaboratedDesign::owner_of(
+            design_.signal_owners_, *binding->signal);
+        if (!owner_occurrence) {
+            throw std::logic_error {
+                "a VHDL shared variable has no owning occurrence"
+            };
+        }
+        const auto& owner = design_.occurrences_.at(*owner_occurrence).path;
         const auto storage = [&](const ContainerRegisterId value,
                                  const std::string_view part) {
+            const auto key = std::tuple { owner_occurrence->value(),
+                type->id.value(), part == "handles" };
+            if (const auto found = design_.vhdl_shared_heap_storage_.find(key);
+                found != design_.vhdl_shared_heap_storage_.end()) {
+                return found->second;
+            }
             const auto name = owner + ".@vhdl-heap."
                 + std::to_string(type->id.value()) + "."
                 + std::string { part };
-            if (const auto found = design_.container_by_name_.find(name);
-                found != design_.container_by_name_.end()) {
-                return found->second;
-            }
             const auto& container_type = process_.container_register_types
                 [static_cast<std::size_t>(value)];
             guard_design_write();
             const auto object = static_cast<ContainerObjectId>(
                 design_.container_objects_.size());
+            ElaboratedDesign::record_owner(design_.container_owners_,
+                design_.container_object_info_.size(), owner_occurrence);
             design_.container_object_info_.push_back(ContainerObjectInfo {
                 object, name, container_type,
                 hir_source_span(declaration.source), false,
@@ -657,6 +666,7 @@ void Lowerer::load_hir_vhdl_shared_access_heaps()
                 name, default_container_value(container_type),
                 std::nullopt });
             design_.container_by_name_.emplace(name, object);
+            design_.vhdl_shared_heap_storage_.emplace(key, object);
             return object;
         };
         heap->shared_objects = storage(heap->objects, "objects");

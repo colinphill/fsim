@@ -28,6 +28,7 @@
 #include "fsim/semantic/systemverilog_hir.hpp"
 #include "fsim/semantic/vhdl_hir.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -131,19 +132,64 @@ struct DeferredGeneratedSystemVerilogItem {
     std::vector<semantic::DeclarationId> declarations;
 };
 
+// A scope as the names a hierarchical name gives it from a top-level
+// instance (IEEE 1800-2023 23.6, 23.10.1; gate BE H3b): the root's name,
+// then the name and indices (array element, loop generate iteration) of
+// each scope below it that adds a name (27.5). The same scope in every
+// elaboration pass; an occurrence's is occurrence_name_chain.
+struct DefparamStep {
+    support::SymbolId name;
+    std::vector<std::int64_t> indices;
+
+    bool operator==(const DefparamStep&) const = default;
+    [[nodiscard]] bool operator<(const DefparamStep& other) const noexcept
+    {
+        return name.index() != other.name.index()
+            ? name.index() < other.name.index()
+            : indices < other.indices;
+    }
+};
+using DefparamChain = std::vector<DefparamStep>;
+
+// A parameter assignment's VPI record as elaboration makes it (IEEE
+// 1800-2023 37.28), with what names its scopes (gate BE H5): the occurrence
+// holding an override's instance statement; a defparam's target scope and
+// the scope holding its statement by their name chains, resolved once the
+// hierarchy is complete.
+struct ElaboratedParamAssign {
+    runtime::SystemVerilogVpiParamAssign record;
+    std::optional<OccurrenceId> holder;
+    DefparamChain parameter_chain;
+    DefparamChain holder_chain;
+};
+
+// Whether `inner` names a scope strictly below `outer`.
+[[nodiscard]] inline bool defparam_chain_below(
+    const DefparamChain& inner, const DefparamChain& outer) noexcept
+{
+    return inner.size() > outer.size()
+        && std::equal(outer.begin(), outer.end(), inner.begin());
+}
+
 // A defparam whose target lies outside the instance that holds it (an
 // ancestor's, a sibling's or the instance's own parameter, IEEE 1800-2023
 // 23.10.1): found by one elaboration pass and applied from the root by the
 // next (the order of 23.10.4.1). `owner` evaluates the value in the scope
 // of the defparam statement as the pass found it.
 struct ExternalSystemVerilogDefparam {
-    std::string target_path;
-    std::string base;
+    // The scope whose parameter it sets (base, then the path's scopes below
+    // it), and the path as written, for messages (gate BE H3b).
+    DefparamChain target;
+    DefparamChain base;
     std::vector<std::string> below;
+    std::string target_text;
     std::string parameter;
     semantic::ExpressionId expression;
     semantic::SourceSpanId source;
     std::shared_ptr<const semantic::SpecializedHirUnit> owner;
+    // The scope that holds the defparam statement; its path is its full
+    // name (37.28 vpiDefParam).
+    DefparamChain owner_scope;
     std::string owner_path;
     // The value's canonical constant, empty when it is not a scalar
     // constant; compared between passes.
@@ -267,6 +313,14 @@ private:
         std::optional<semantic::SpecializedHirUnit>
             prepared_specialization;
         bool vhdl_types_validated { };
+        // The occurrence of the scope that holds the instantiation (Block
+        // H1).
+        std::optional<OccurrenceId> parent_occurrence { };
+        // The SystemC module the instance stands for nests in (gate BE H5).
+        std::optional<OccurrenceId> enclosing_occurrence { };
+        // The processes made for its ports before its occurrence existed:
+        // they belong to that occurrence (gate BE H5).
+        std::vector<ProcessId> port_processes { };
     };
 
     // Inputs borrow the child state for one synchronous recursive activation.
@@ -289,6 +343,7 @@ private:
         std::optional<semantic::SourceSpanId> component_source;
         std::optional<semantic::SourceSpanId>
             component_declaration_source;
+        std::optional<OccurrenceId> parent_occurrence { };
     };
 
     // Child target/configuration selection borrows the current architecture,
@@ -362,6 +417,47 @@ private:
         const Binding* external_binding { };
     };
 
+    // The objects made for a child's ports before the child's occurrence
+    // exists (gate BE H5).
+    // The names an interface port gives the members of its bound interface
+    // instance (gate BE H5). A name that mirrors a member's name in the
+    // instance carries the occurrence owning that name there; a modport
+    // expression port (IEEE 1800-2023 25.5.4) is a name of the port itself.
+    struct ForwardedInterfaceName {
+        std::string name;
+        std::optional<OccurrenceId> source_owner;
+        bool expression_port { };
+    };
+    struct ForwardedInterfaceNames {
+        semantic::DeclarationId formal;
+        std::vector<std::int64_t> indices;
+        std::string segment;
+        std::optional<OccurrenceId> instance;
+        std::vector<ForwardedInterfaceName> names;
+    };
+    // The occurrence owning the name `name` of an object whose storage
+    // owner table is `owners`: its alias owner when the name is another name
+    // of the storage, else the storage's owner (gate BE H5).
+    [[nodiscard]] std::optional<OccurrenceId> name_owner(
+        const std::string& name, const std::vector<OccurrenceId>& owners,
+        std::size_t object) const;
+    struct MadePortObjects {
+        std::vector<SignalId> signals;
+        std::vector<StringObjectId> strings;
+        std::vector<ContainerObjectId> containers;
+        std::vector<ForwardedInterfaceNames> interface_names;
+    };
+    // Collects the names forward_compiled_systemverilog_interface_port
+    // gives while it is set (gate BE H5).
+    ForwardedInterfaceNames* forwarded_interface_names_ { };
+    // The scope of the bound interface instance's occurrence `member` seen
+    // through the interface port scope `port` of `instance` (gate BE H5).
+    std::optional<OccurrenceId> interface_port_view_scope(OccurrenceId port,
+        OccurrenceId instance, std::optional<OccurrenceId> member);
+    // Records `owner` for each of `made` (gate BE H5).
+    void record_made_port_owners(
+        const MadePortObjects& made, std::optional<OccurrenceId> owner);
+
     struct CompiledVhdlSystemVerilogPortMappingResult {
         enum class Status {
             fatal,
@@ -372,6 +468,12 @@ private:
         SignalMap signal_aliases;
         StringMap string_aliases;
         ContainerMap container_aliases;
+        // The objects made for the child's ports, owned by the child's
+        // occurrence once it is made (gate BE H5).
+        std::vector<SignalId> made_signals;
+        // The processes made for the ports (gate BE H5).
+        std::vector<ProcessId> made_processes;
+        std::vector<ContainerObjectId> made_containers;
     };
 
     // Port associations are consumed in binding order. Actual materialization
@@ -404,6 +506,8 @@ private:
         // The signals the component's local ports denote when the instance
         // is bound with a port map (compiled_vhdl_component_port_signals).
         const VhdlDeclarationSignals* component_port_signals { };
+        // The occurrence of the scope that holds the instance (Block H1).
+        std::optional<OccurrenceId> parent_occurrence { };
     };
 
     // The formal conversions of a binding indication's port map
@@ -415,6 +519,8 @@ private:
         const VhdlDeclarationSignals& component_port_signals;
         const std::string& child_path;
         std::string_view working_path;
+        // The occurrence of `working_path` (gate BE H5).
+        std::optional<OccurrenceId> working_occurrence;
         const semantic::vhdl::Unit& architecture;
         const semantic::SpecializedHirUnit& working_specialization;
         const SignalMap& working_signals;
@@ -509,6 +615,8 @@ private:
         // this region, retained so descendant processes can bind local reads.
         std::vector<semantic::DeclarationId> signal_declarations;
         std::vector<BlockViewRoute> block_view_routes;
+        // The elaborated occurrence this block is (Block H1).
+        std::optional<OccurrenceId> occurrence { };
     };
 
     struct VhdlGeneratedBlockMaterializationContext {
@@ -528,6 +636,7 @@ private:
         std::vector<VhdlHirMaterialization>& generated_materializations;
         std::span<const semantic::DeclarationId>
             ancestor_signal_declarations;
+        std::optional<OccurrenceId> occurrence { };
     };
 
     enum class CompiledVhdlGeneratedOccurrenceStatus {
@@ -549,6 +658,10 @@ private:
         std::vector<std::pair<std::string, std::string>>&
             vhdl_port_shape_identities;
         std::vector<VhdlHirMaterialization>& generated_materializations;
+        // The materialization of each materialized occurrence, by the
+        // occurrence's position in the specializer's result (Block H1).
+        std::unordered_map<std::size_t, std::size_t>& materialized_positions;
+        std::size_t position { };
     };
 
     // Entries borrow their specialization, binding maps, and path from the
@@ -561,6 +674,8 @@ private:
         const ReadOnlySignalSet* read_only_signals { };
         std::string_view path;
         bool generated { };
+        // The occurrence of the scope that holds the instance (Block H1).
+        std::optional<OccurrenceId> scope_occurrence { };
     };
 
     struct CompiledSystemVerilogInstantiationContext {
@@ -579,7 +694,7 @@ private:
             type_owner_contexts;
         // The overrides and defparams that set the instance's parameters
         // (SpecializationInfo::vpi_param_assigns).
-        std::vector<runtime::SystemVerilogVpiParamAssign> param_assigns;
+        std::vector<ElaboratedParamAssign> param_assigns;
         // The scope of the parent SystemVerilog instance that holds the
         // instantiation (its path or a generate block's); empty for a
         // top-level instance or one a VHDL or SystemC parent holds.
@@ -588,6 +703,15 @@ private:
         bool array_element { };
         // A top-level instance (IEEE 1800-2023 23.3.1).
         bool top_level { };
+        // The occurrence of the scope that holds the instantiation (Block
+        // H1), and the element's indices of an array of instances.
+        std::optional<OccurrenceId> parent_occurrence { };
+        std::vector<std::int64_t> occurrence_indices { };
+        // The SystemC module the instance stands for nests in (gate BE H5).
+        std::optional<OccurrenceId> enclosing_occurrence { };
+        // The processes made for its ports before its occurrence existed:
+        // they belong to that occurrence (gate BE H5).
+        std::vector<ProcessId> port_processes { };
     };
 
     struct CompiledSystemVerilogParameterDiagnostic {
@@ -607,7 +731,7 @@ private:
         std::vector<CompiledSystemVerilogParameterDiagnostic> diagnostics;
         // The overrides and defparams that set the child's parameters
         // (IEEE 1800-2023 37.28), for SpecializationInfo::vpi_param_assigns.
-        std::vector<runtime::SystemVerilogVpiParamAssign> param_assigns;
+        std::vector<ElaboratedParamAssign> param_assigns;
     };
 
     struct CompiledSystemVerilogInterfaceDiagnostic {
@@ -656,6 +780,8 @@ private:
         // instantiation and are matched to type declarations by owner unit.
         std::vector<const semantic::SpecializedHirUnit*>
             type_owner_contexts;
+        // The occurrence of the scope that holds the instance (Block H1).
+        std::optional<OccurrenceId> scope_occurrence { };
     };
 
     struct CompiledSystemVerilogInstanceWorklistResult {
@@ -680,6 +806,8 @@ private:
         const ContainerMap& working_containers;
         const ReadOnlyContainerSet& working_read_only_containers;
         const Binding* external_binding { };
+        // The instantiating occurrence (gate BE H5).
+        std::optional<OccurrenceId> scope_occurrence { };
     };
 
     struct CompiledSystemVerilogInstanceDispatchResult {
@@ -716,6 +844,7 @@ private:
         const ReadOnlyContainerSet& working_read_only_containers;
         frontend::Language source_language;
         std::size_t& concurrent_order;
+        std::optional<OccurrenceId> parent_occurrence { };
     };
 
     using CompiledSystemVerilogSpecializationFactory = std::optional<semantic::SpecializedHirUnit> (*)(
@@ -753,6 +882,9 @@ private:
         // The position (left to right) and count of an instance-array
         // occurrence, whose wide actuals are sliced (23.3.3.5).
         std::optional<std::pair<std::size_t, std::size_t>> array_position { };
+        // The child occurrence's key (gate BE H3): its interface ports are
+        // recorded by it.
+        std::optional<OccurrenceChildKey> child_key { };
         // Package and `$unit` objects named by actuals (26.3), materialized
         // on first use like the instance's own processes do.
         std::function<std::optional<SignalId>(semantic::DeclarationId)>
@@ -761,6 +893,9 @@ private:
             package_container { };
         std::function<std::optional<StringObjectId>(semantic::DeclarationId)>
             package_string { };
+        // Collects the objects made for the child's ports: the child's
+        // occurrence, made when it is instantiated, owns them (gate BE H5).
+        MadePortObjects* made_objects { };
     };
 
     void add_compiled_vhdl_root(
@@ -795,7 +930,10 @@ private:
         std::string_view working_path,
         const std::string& child_path,
         const Binding* external_binding,
-        const frontend::SourceSpan& instance_source);
+        const frontend::SourceSpan& instance_source,
+        std::optional<OccurrenceId> parent_occurrence,
+        semantic::InstanceId source_instance,
+        std::vector<std::int64_t> indices);
     bool instantiate_compiled_vhdl_systemc_child(
         const semantic::vhdl::Instance& effective_instance,
         const semantic::SpecializedHirUnit& working_specialization,
@@ -803,7 +941,8 @@ private:
         std::string_view working_path,
         const std::string& selected_systemc_target,
         const Binding* external_binding,
-        const SignalMap& working_signals);
+        const SignalMap& working_signals,
+        std::optional<OccurrenceId> parent_occurrence);
 
     CompiledVhdlSystemVerilogParametersResult
     prepare_compiled_vhdl_systemverilog_parameters(
@@ -974,7 +1113,9 @@ private:
     std::optional<SignalId> add_compiled_vhdl_constant_signal(
         const semantic::SpecializedHirUnit& specialization,
         const semantic::vhdl::Declaration& declaration,
-        const std::string& name);
+        const std::string& name,
+        // The occurrence that owns the new signal (gate BE H5).
+        std::optional<OccurrenceId> owner);
     // A scalar VHDL constant or generic with a static value, materialized
     // as a read-only signal found only by its hierarchy path `name`, for the
     // external names of another block (IEEE 1076-2008 8.7); nullopt when
@@ -984,6 +1125,8 @@ private:
         const semantic::SpecializedHirUnit& specialization,
         const semantic::vhdl::Declaration& declaration,
         const std::string& name,
+        // The occurrence that owns the new signal (gate BE H5).
+        std::optional<OccurrenceId> owner,
         std::optional<semantic::ExpressionId> value = std::nullopt);
     // A scalar INTEGER or BOOLEAN constant whose initializer is computed
     // (not a literal), materialized as a read-only signal found only by its
@@ -996,6 +1139,8 @@ private:
         const semantic::SpecializedHirUnit& specialization,
         const semantic::vhdl::Declaration& declaration,
         const std::string& name,
+        // The occurrence that owns the new signal (gate BE H5).
+        std::optional<OccurrenceId> owner,
         const std::string& path,
         SignalMap& signals,
         ReadOnlySignalSet& read_only_signals,
@@ -1009,6 +1154,8 @@ private:
         const semantic::SpecializedHirUnit& specialization,
         const semantic::vhdl::Declaration& declaration,
         const std::string& name,
+        // The occurrence that owns the new signal (gate BE H5).
+        std::optional<OccurrenceId> owner,
         const std::string& path,
         SignalMap& signals,
         ReadOnlySignalSet& read_only_signals,
@@ -1022,6 +1169,8 @@ private:
         semantic::ScopeId scope,
         semantic::SourceSpanId source,
         const std::string& name,
+        // The occurrence that owns the new signal (gate BE H5).
+        std::optional<OccurrenceId> owner,
         const std::optional<PackedLogic4>& known,
         std::optional<semantic::ExpressionId> expression,
         const std::string& path,
@@ -1136,12 +1285,15 @@ private:
         ReadOnlyContainerSet& read_only_containers,
         std::size_t specialization_id,
         std::size_t& concurrent_order,
-        const VhdlDeclarationSignals* component_port_signals = nullptr,
+        const VhdlDeclarationSignals* component_port_signals,
         // The kind of the implicit signal of an expression actual:
         // `actual_adapter`, or `local_signal` for a local port of the
         // implied block of a bound component instance.
-        support::GeneratedObjectOrigin implicit_signal_origin
-        = support::GeneratedObjectOrigin::actual_adapter);
+        support::GeneratedObjectOrigin implicit_signal_origin,
+        // The child occurrence that owns the implicit signal (gate BE H5).
+        std::optional<OccurrenceId> owner,
+        // The occurrence of `working_path` (gate BE H5).
+        std::optional<OccurrenceId> working_occurrence);
 
     // The component declaration the component name `target` of a component
     // instantiation denotes, as name analysis stored it (IEEE 1076-2019
@@ -1158,7 +1310,8 @@ private:
         const SignalMap& signals,
         const ReadOnlySignalSet& read_only_signals,
         std::string_view path,
-        const std::vector<VhdlHirMaterialization>& generated_materializations);
+        const std::vector<VhdlHirMaterialization>& generated_materializations,
+        std::optional<OccurrenceId> occurrence = std::nullopt);
 
     // A foreign architecture's instance gets one placeholder process whose
     // driver regions cover its signals and its out, inout and buffer ports
@@ -1171,7 +1324,8 @@ private:
         const semantic::SpecializedHirUnit& specialized,
         const SignalMap& signals,
         std::string_view path,
-        SpecializationInfo& specialization);
+        SpecializationInfo& specialization,
+        std::optional<OccurrenceId> owner);
 
     bool lower_compiled_vhdl_generated_processes(
         std::vector<VhdlHirMaterialization>& materializations,
@@ -1207,7 +1361,8 @@ private:
         RegisterId input, RegisterId output, std::vector<SignalId>&& sources,
         SignalId destination,
         const std::optional<std::pair<std::uint32_t, std::uint32_t>>& slice,
-        bool resolved, const semantic::vhdl::Unit& owner);
+        bool resolved, const semantic::vhdl::Unit& owner,
+        std::optional<OccurrenceId> occurrence);
     // Whether a conversion's destination resolves its sources (IEEE
     // 1076-2008 14.7.3.2): the converted value is then one of them.
     [[nodiscard]] bool vhdl_conversion_destination_resolved(
@@ -1227,7 +1382,9 @@ private:
         semantic::ExpressionId actual_expression, SignalId actual,
         const frontend::IntegerRange& range, const std::string& path,
         const std::optional<semantic::vhdl::SubtypeIndication>& context,
-        const semantic::vhdl::Unit& owner);
+        const semantic::vhdl::Unit& owner,
+        // The occurrence that owns the check signal (gate BE H5).
+        std::optional<OccurrenceId> object_owner);
     bool lower_compiled_vhdl_input_conversion(Lowerer& lowerer,
         const semantic::SpecializedHirUnit& specialization,
         semantic::ExpressionId actual, SignalId destination,
@@ -1323,6 +1480,10 @@ private:
         ReadOnlyContainerSet& read_only_containers;
         std::size_t specialization_id { };
         std::size_t& concurrent_order;
+        // The component instance's occurrence (gate BE H5).
+        std::optional<OccurrenceId> child_occurrence { };
+        // The occurrence of `working_path` (gate BE H5).
+        std::optional<OccurrenceId> working_occurrence { };
     };
     // The signal each local port denotes: the instance's signal-name
     // actual, or an implied-block signal connected to any other actual by
@@ -1521,7 +1682,10 @@ private:
         ReadOnlyStringSet& read_only_strings,
         frontend::PortDirection direction,
         const frontend::SourceSpan& declaration_span,
-        bool procedural_initializer);
+        bool procedural_initializer,
+        std::optional<DeclarationStorageKey> storage,
+        // The occurrence that owns the string object (gate BE H5).
+        std::optional<OccurrenceId> owner);
 
     // The `parameter` named `name` declared in the named block, task or
     // function of `child` at `scope_path` (IEEE 1800-2017 23.10.1).
@@ -1535,8 +1699,8 @@ private:
         const semantic::CompiledUnitView& child,
         const semantic::sv::Instance& record,
         const semantic::CompiledInstanceView& instance,
-        std::string_view child_path,
-        const semantic::SpecializedHirUnit& working_specialization);
+        const semantic::SpecializedHirUnit& working_specialization,
+        const DefparamChain& child_scope);
     void append_systemverilog_type_actual_context(
         const semantic::CompiledUnitView& child,
         const semantic::SpecializedHirUnit& parent,
@@ -1573,7 +1737,8 @@ private:
         std::string_view member,
         bool input_direction,
         bool clocking_event,
-        SignalMap& child_aliases);
+        SignalMap& child_aliases,
+        bool expression_port);
 
     std::optional<CompiledSystemVerilogInterfaceDiagnostic>
     connect_compiled_systemverilog_modport_members(
@@ -1592,7 +1757,8 @@ private:
         const std::string& child_path,
         std::vector<CompiledSystemVerilogInterfaceDiagnostic>& diagnostics,
         CompiledSystemVerilogSpecializationFactory specialize,
-        SignalMap& child_aliases);
+        SignalMap& child_aliases,
+        const InterfacePortKey* port_key = nullptr);
 
     bool bind_compiled_systemverilog_ports(
         const CompiledSystemVerilogPortBindingContext& context);
@@ -1617,7 +1783,15 @@ private:
         std::string_view path,
         const std::vector<hierarchy_sv_generate_detail::Occurrence>&
             generate_occurrences,
-        std::string (*generated_path)(std::string_view, std::string_view));
+        std::string (*generated_path)(std::string_view, std::string_view),
+        std::optional<OccurrenceId> instance_occurrence,
+        const std::vector<SystemVerilogHirMaterialization>&
+            generated_materializations);
+    // The occurrence-keyed interface tables (gate BE H2/H3): an interface
+    // instance's handle and type, and an instance's or loop generate
+    // iteration's specialization, by OccurrenceId value.
+    void record_occurrence_interface(OccurrenceId occurrence,
+        std::uint64_t handle, const SystemVerilogInterfaceInstanceType& type);
     bool instantiate_compiled_systemverilog_instance_worklist(
         const semantic::sv::Unit& unit,
         const std::vector<CompiledSystemVerilogInstanceMaterialization>&
@@ -2084,6 +2258,32 @@ private:
         // The static block and callable variables of this scope whose
         // initializers run as declaration-initializer processes (6.8).
         std::vector<semantic::DeclarationId> declaration_initializers;
+        // The elaborated occurrence this scope is (Block H1).
+        std::optional<OccurrenceId> occurrence { };
+        // The block or callable scope inside `occurrence` whose static
+        // storage is being made, which owns it (gate BE H5); none: the
+        // occurrence owns it.
+        std::optional<OccurrenceId> object_owner { };
+    };
+    // The owner of the objects `materialization` makes now (gate BE H5).
+    [[nodiscard]] static std::optional<OccurrenceId> materialization_owner(
+        const SystemVerilogHirMaterialization& materialization)
+    {
+        return materialization.object_owner ? materialization.object_owner
+                                            : materialization.occurrence;
+    }
+    // Enters the block or callable scope `segment` of the static storage
+    // being made (gate BE H5): sets `materialization.object_owner` to its
+    // occurrence and restores the previous owner when it ends.
+    struct LocalScopeOwner {
+        SystemVerilogHirMaterialization& materialization;
+        std::optional<OccurrenceId> saved;
+        LocalScopeOwner(HierarchyBuilder& builder,
+            SystemVerilogHirMaterialization& target, OccurrenceKind kind,
+            std::uint32_t identity, const std::string& segment);
+        ~LocalScopeOwner() { materialization.object_owner = saved; }
+        LocalScopeOwner(const LocalScopeOwner&) = delete;
+        LocalScopeOwner& operator=(const LocalScopeOwner&) = delete;
     };
 
     // Specialization pointers borrow root/generated owners and are drained
@@ -2283,7 +2483,8 @@ private:
         SpecializationInfo& specialization,
         std::optional<std::uint32_t> program_owner,
         semantic::SourceSpanId statement_source,
-        std::uint64_t source_order);
+        std::uint64_t source_order,
+        std::optional<OccurrenceId> owner);
     // Append a lowered SystemVerilog process; concurrent assertions run in
     // the observed region. Canonicalization is skipped for a process
     // remembered as a template, which must keep the prototype's body.
@@ -2293,6 +2494,7 @@ private:
         SpecializationInfo& specialization,
         semantic::ProcessId process_id,
         std::optional<std::uint32_t> program_owner,
+        std::optional<OccurrenceId> owner,
         bool canonicalize = true);
     // Append the processes `source` generated while lowering (fork
     // branches, assertion threads) to the specialization.
@@ -2419,13 +2621,15 @@ private:
         SignalMap& signals,
         std::vector<Process>& clocking_processes,
         const std::function<std::optional<SignalId>(
-            semantic::DeclarationId)>& package_signal = { });
+            semantic::DeclarationId)>& package_signal = { },
+        std::optional<OccurrenceId> occurrence = std::nullopt);
 
     void add_systemverilog_alias_connections(
         const SystemVerilogAliasPlan& plan,
         std::string_view path,
         const SignalMap& signals,
-        SpecializationInfo& specialization);
+        SpecializationInfo& specialization,
+        std::optional<OccurrenceId> owner);
 
     struct CompiledBoundaryPort {
         std::string name;
@@ -2472,18 +2676,24 @@ private:
 
     // A native SystemC child marked as an HDL instance (mark_hdl_module):
     // instantiate its unit with the child's ports as the port map.
+    // `enclosing`: the occurrence of the SystemC module whose child it is.
     void instantiate_systemc_hdl_child(
         const SystemCInstanceDescription& child,
-        const ObjectMap& objects);
+        const ObjectMap& objects,
+        OccurrenceId enclosing);
     // While a SystemC root is built, the channels its HDL descendants drive.
     std::vector<SignalId>* systemc_hdl_wakes_ { };
 
+    // `owner`: the occurrence that owns a formal signal made for the port
+    // (gate BE H5); none when that occurrence does not exist yet (the
+    // caller records it) or the child is a SystemC module.
     std::optional<SignalId> connect_compiled_boundary_port(
         const CompiledBoundaryPort& port,
         SignalId actual,
         const std::string& path,
         frontend::SourceSpan connection_source,
-        const Binding* binding);
+        const Binding* binding,
+        std::optional<OccurrenceId> owner);
 
     void note_boundary_driver(
         SignalId signal,
@@ -2555,11 +2765,13 @@ private:
         const frontend::SourceSpan& instance_source,
         std::string_view missing_actual_code,
         std::string_view invalid_value_code);
+    // `occurrence`: the instance's own occurrence (gate BE H5).
     void instantiate_systemc(
         const SystemCInstanceDescription& instance,
         const std::string& path,
         SignalMap aliases,
         ObjectMap objects,
+        OccurrenceId occurrence,
         bool native_child = false);
 
     bool instantiate_compiled_udp(
@@ -2574,7 +2786,9 @@ private:
         const ReadOnlyStringSet& read_only_strings,
         const ContainerMap& parent_containers,
         const ReadOnlyContainerSet& read_only_containers,
-        const Binding* binding);
+        const Binding* binding,
+        // The instantiating occurrence (gate BE H5).
+        std::optional<OccurrenceId> owner);
     UdpTableId register_udp_table(UdpTableInfo table);
     UdpTableId normalized_udp_table(
         const semantic::sv::UdpDeclaration& declaration);
@@ -2638,7 +2852,7 @@ private:
         std::vector<std::string>>
         compiled_systemverilog_inherited_liblists_;
     struct ActiveCompiledSystemVerilogDefparam {
-        std::string target_path;
+        DefparamChain target;
         std::string parameter;
         semantic::ExpressionId expression;
         semantic::SourceSpanId source;
@@ -2648,9 +2862,14 @@ private:
         // the scope of its value and of its VPI object (37.28 vpiDefParam).
         std::string owner_path;
         // The scope the path's first name resolves to, and the names of the
-        // path's scopes below it (target_path is them joined).
-        std::string base;
+        // path's scopes below it (target is them, gate BE H3b).
+        DefparamChain base;
         std::vector<std::string> below;
+        // The path's scopes as written, for messages.
+        std::string target_text;
+        // The scope holding the defparam statement, by its names (gate BE
+        // H5).
+        DefparamChain owner_scope;
     };
     // A SystemVerilog instance being elaborated, as the upward search of a
     // defparam's first name sees it (IEEE 1800-2023 23.8, 23.10.1): its
@@ -2663,6 +2882,11 @@ private:
         std::string instantiating_scope;
         bool array_element { };
         bool top_level { };
+        // The instance's occurrence (gate BE H3b).
+        OccurrenceId occurrence;
+        // The position of each generate block occurrence in `occurrences`
+        // by its path (paths of one instance's collection are unique).
+        std::unordered_map<std::string_view, std::size_t> generate_positions;
     };
     struct DefparamSegment {
         std::string name;
@@ -2670,15 +2894,39 @@ private:
         // The segment as a path component: the name and its indices.
         std::string text;
     };
-    // The path of the scope a defparam path's first name resolves to, or
-    // nullopt when it names no scope.
-    [[nodiscard]] std::optional<std::string> resolve_defparam_target_scope(
+    // The scope a defparam path's first name resolves to (its path and its
+    // names, gate BE H3b), or nullopt when it names no scope.
+    struct DefparamScope {
+        std::string path;
+        DefparamChain chain;
+    };
+    [[nodiscard]] std::optional<DefparamScope> resolve_defparam_target_scope(
         std::span<const DefparamSegment> segments,
         std::string_view defparam_scope) const;
     // The innermost generate block instance or instance array element that
     // holds a defparam of `defparam_scope` (IEEE 1800-2023 23.10.1), if any.
-    [[nodiscard]] std::optional<std::string> defparam_enclosing_hierarchy(
+    [[nodiscard]] std::optional<DefparamScope> defparam_enclosing_hierarchy(
         std::string_view defparam_scope) const;
+    // The names of occurrence `id` from its root (gate BE H3b).
+    [[nodiscard]] DefparamChain occurrence_name_chain(OccurrenceId id) const;
+    // The occurrence a name chain names from its root, as far as its
+    // steps name occurrences (gate BE H5); `resolved` counts those steps.
+    [[nodiscard]] std::optional<OccurrenceId> chain_occurrence(
+        const DefparamChain& chain, std::size_t* resolved = nullptr) const;
+    // The defparams' VPI records whose scopes are named by chains, resolved
+    // by finalize() (gate BE H5).
+    struct PendingParamAssignChains {
+        std::uint32_t specialization { };
+        std::size_t index { };
+        DefparamChain parameter;
+        DefparamChain holder;
+    };
+    std::vector<PendingParamAssignChains> pending_param_assign_chains_;
+    // The names of the scope `scope` of the instance of frame `level`: the
+    // instance's own path, or the path of one of its generate block
+    // occurrences.
+    [[nodiscard]] DefparamChain defparam_frame_scope_chain(
+        std::size_t level, std::string_view scope) const;
     struct ActiveCompiledSystemVerilogBind {
         const semantic::sv::BindDirective* directive { };
         const semantic::sv::Unit* owner { };
@@ -2811,6 +3059,36 @@ private:
     std::unordered_map<std::string, UdpTableId> udp_table_by_identity_;
 
     SystemVerilogInterfaceHandleMap systemverilog_interface_handles_;
+    // The occurrence of the VHDL design entity instance being elaborated,
+    // and the occurrence whose declarations materialize_compiled_vhdl_
+    // declaration is making now (none for a package instance copy, whose
+    // objects are keyed by the package instance; Block H1/H2).
+    std::optional<OccurrenceId> active_vhdl_instance_occurrence_;
+    std::optional<OccurrenceId> vhdl_storage_occurrence_;
+    // The occurrence that owns the objects materialize_compiled_vhdl_
+    // declaration makes now (gate BE H5): the region's occurrence, a
+    // package's, or a package instance scope inside either. Set with
+    // vhdl_storage_occurrence_ by each region materializer; it stays set
+    // where storage keys drop the occurrence (package instance copies).
+    std::optional<OccurrenceId> vhdl_object_owner_;
+    // Sets an occurrence slot for one synchronous activation.
+    struct OccurrenceSlotScope {
+        std::optional<OccurrenceId>& slot;
+        std::optional<OccurrenceId> saved;
+        OccurrenceSlotScope(std::optional<OccurrenceId>& target,
+            const std::optional<OccurrenceId> value)
+            : slot(target), saved(target)
+        {
+            slot = value;
+        }
+        OccurrenceSlotScope(const OccurrenceSlotScope&) = delete;
+        OccurrenceSlotScope& operator=(const OccurrenceSlotScope&) = delete;
+        ~OccurrenceSlotScope() { slot = saved; }
+    };
+    // The occurrence of each package unit (by UnitId value; Block H1).
+    std::unordered_map<std::uint32_t, OccurrenceId> package_occurrences_;
+    // The occurrence of `unit`, a package, made on first use.
+    OccurrenceId package_occurrence(semantic::UnitId unit, std::string_view path);
     // The instance that defines each subroutine a modport exports, keyed
     // "<interface handle>:<name>" (IEEE 1800-2017 25.7.3).
     std::unordered_map<std::string, std::string>
@@ -2831,6 +3109,8 @@ private:
     std::unordered_map<std::string,
         std::shared_ptr<const semantic::SpecializedHirUnit>>
         systemverilog_instance_specializations_;
+    // The same tables by occurrence (gate BE H2/H3).
+    OccurrenceInterfaceTables occurrence_interface_tables_;
     // The source-token ordinal of the continuous assignment each concurrent
     // process was lowered from, by process: its place among the static
     // processes of its instance (IEEE 1800-2023 18.14.1).
@@ -3004,6 +3284,8 @@ private:
     struct VhdlPortSource {
         std::string instance;
         std::optional<PackedLogic4> initial;
+        // The instance's occurrence (gate BE H5).
+        std::optional<OccurrenceId> occurrence;
         SpecializationId specialization {
             std::numeric_limits<SpecializationId>::max()
         };
@@ -3057,6 +3339,10 @@ private:
     // its lowercase instance path and name) denotes.
     std::unordered_map<std::string, ContainerObjectId>
         vhdl_variable_port_anchors_;
+    // The same by the port's occurrence and formal declaration (Block H2).
+    std::unordered_map<DeclarationStorageKey, ContainerObjectId,
+        DeclarationStorageKeyHash>
+        vhdl_variable_port_anchor_by_formal_;
     // Guarded signals: 1 for bus, 2 for register (IEEE 1076-2008 6.4.2.3).
     std::unordered_map<SignalId, std::uint8_t> vhdl_guarded_signal_kinds_;
     std::unordered_map<std::string, ResolutionKind>
@@ -3231,9 +3517,9 @@ private:
         semantic::UnitId>
         udp_holder_unit_by_key_;
     bool udp_holder_units_built_ { };
-    // The first external defparam by (source, owner path); rebuilt by
+    // The first external defparam by (source, owner scope); rebuilt by
     // set_external_defparams, the only writer of external_defparams_.
-    std::map<std::pair<std::uint32_t, std::string>, std::size_t>
+    std::map<std::pair<std::uint32_t, DefparamChain>, std::size_t>
         external_defparam_first_by_key_;
     // The elaborated info record of a container object. Object ids are
     // positions of the info table (each writer pushes an info record whose

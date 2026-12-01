@@ -401,7 +401,7 @@ void verify(const Capture& capture, const bool compiled)
         }
         return result;
     };
-    if (capture.attempts.size() != 61U || capture.reports.size() != 30U) {
+    if (capture.attempts.size() != 61U || capture.reports.size() != 21U) {
         std::map<std::string, std::size_t> per_monitor;
         for (const auto& attempt : capture.attempts) {
             ++per_monitor[std::string { attempt.monitor }];
@@ -436,7 +436,10 @@ void verify(const Capture& capture, const bool compiled)
     // One report per failed attempt (F-K-V176): the restriction's attempt
     // passes (IEEE 1850-2010 7.1.3), and `always request = '1'` fails only
     // at the cycle where request is 0 (6.2.1.6), so no report is a warning.
-    assert(capture.reports.size() == 30U);
+    // The weak next_e attempt the run ends before holds (F-BE-07, 6.2.1.3),
+    // and so do the weak SEREs whose match the run cuts off (F-BE-10,
+    // 4.4.5): the [=2], [->2] and fused-tail attempts still open at the end.
+    assert(capture.reports.size() == 21U);
     assert(std::ranges::count_if(capture.reports, [](const auto& report) {
         return report.second
             == fsim::runtime::simir::AssertionSeverity::warning;
@@ -460,10 +463,12 @@ void verify(const Capture& capture, const bool compiled)
         == std::vector { VhdlPslAttemptOutcome::failure,
             VhdlPslAttemptOutcome::pass,
             VhdlPslAttemptOutcome::failure }));
+    // next_e[0 to 1] is weak: the last attempt, which the run ends before
+    // its range does, holds (IEEE 1850-2010 6.2.1.3; F-BE-07).
     assert((outcomes("work:rtl:check_eventually")
         == std::vector { VhdlPslAttemptOutcome::pass,
             VhdlPslAttemptOutcome::pass,
-            VhdlPslAttemptOutcome::failure }));
+            VhdlPslAttemptOutcome::vacuous }));
     assert((outcomes("work:rtl:check_until")
         == std::vector { VhdlPslAttemptOutcome::pass,
             VhdlPslAttemptOutcome::pass,
@@ -488,22 +493,23 @@ void verify(const Capture& capture, const bool compiled)
             VhdlPslAttemptOutcome::vacuous }));
     assert((outcomes("work:rtl:check_formal")
         == outcomes("work:rtl:check_repeated")));
-    assert((outcomes("work:rtl:check_nonconsecutive")
-        == outcomes("work:rtl:check_repeated")));
-    assert((outcomes("work:rtl:check_goto")
-        == outcomes("work:rtl:check_repeated")));
+    // [=2] and [->2] can still complete after the last sample: the two
+    // attempts the run cuts off hold (weak SERE, 4.4.5; F-BE-10).
+    const auto open_at_end = std::vector { VhdlPslAttemptOutcome::pass,
+        VhdlPslAttemptOutcome::vacuous, VhdlPslAttemptOutcome::vacuous };
+    assert(outcomes("work:rtl:check_nonconsecutive") == open_at_end);
+    assert(outcomes("work:rtl:check_goto") == open_at_end);
     assert((outcomes("work:rtl:check_within")
         == outcomes("work:rtl:check_repeated")));
     assert((outcomes("work:rtl:check_actual")
         == std::vector { VhdlPslAttemptOutcome::pass,
             VhdlPslAttemptOutcome::pass,
             VhdlPslAttemptOutcome::failure }));
-    assert((outcomes("work:rtl:check_nonconsecutive_tail")
-        == std::vector { VhdlPslAttemptOutcome::pass,
-            VhdlPslAttemptOutcome::failure,
-            VhdlPslAttemptOutcome::failure }));
+    assert(outcomes("work:rtl:check_nonconsecutive_tail") == open_at_end);
     assert((outcomes("work:rtl:check_goto_tail")
-        == std::vector(3U, VhdlPslAttemptOutcome::failure)));
+        == std::vector { VhdlPslAttemptOutcome::failure,
+            VhdlPslAttemptOutcome::vacuous,
+            VhdlPslAttemptOutcome::vacuous }));
     assert((outcomes("work:rtl:assume_response")
         == outcomes("work:rtl:check_response")));
     // A restriction holds from the first cycle: one attempt (7.1.3).

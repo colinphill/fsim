@@ -148,6 +148,10 @@ struct VcdWriter::Impl {
     std::string last_value;
     bool has_value{};
     TraceVarKind var_kind{TraceVarKind::Wire};
+    // A declaration of a trace model: its scopes, outermost first, by name
+    // and whether each is a block (gate BE H5); the name is not split.
+    bool structured{};
+    std::vector<std::pair<std::string, bool>> scopes;
   };
 
   struct TraceSelection {
@@ -390,7 +394,7 @@ VcdSignal VcdWriter::declare_signal(std::string_view hierarchical_name,
   impl_->declarations.push_back(
       {std::string(hierarchical_name), std::string(reference),
        make_identifier(index), width, SystemVerilogScalarKind::None, {}, false,
-       var_kind});
+       var_kind, false, {}});
   return VcdSignal{index};
 }
 
@@ -425,6 +429,24 @@ std::vector<VcdSignal> VcdWriter::declare_model(
     SystemVerilogScalarKind scalar_kind{SystemVerilogScalarKind::None};
     bool is_scalar{};
     TraceVarKind var_kind{TraceVarKind::Wire};
+    TraceScopeId scope;
+    std::string_view reference;
+  };
+  // The model's scopes of a declaration, outermost first.
+  const auto scope_chain = [&](TraceScopeId scope) {
+    std::vector<std::pair<std::string, bool>> chain;
+    const auto scopes = model.scopes();
+    while (scope.value != 0U) {
+      if (scope.value > scopes.size()) {
+        throw std::invalid_argument("trace model scope is out of range");
+      }
+      const auto& declared = scopes[scope.value - 1U];
+      chain.emplace_back(declared.name,
+          declared.kind == TraceScopeKind::Block);
+      scope = declared.parent;
+    }
+    std::ranges::reverse(chain);
+    return chain;
   };
 
   const auto entries = model.entries();
@@ -437,20 +459,27 @@ std::vector<VcdSignal> VcdWriter::declare_model(
     const TraceVariableDeclaration* variable = nullptr;
     std::string_view hierarchical_name;
     TraceVarKind var_kind{TraceVarKind::Wire};
+    TraceScopeId scope;
+    std::string_view reference;
     if (entry.kind == TraceDeclarationKind::Variable) {
       variable = &model.variable(entry.id);
       hierarchical_name = variable->hierarchical_name;
       var_kind = variable->var_kind;
+      scope = variable->scope;
+      reference = variable->reference;
     } else {
       const auto& alias = model.alias(entry.id);
       variable = &model.variable(alias.target);
       hierarchical_name = alias.hierarchical_name;
       var_kind = alias.var_kind;
+      scope = alias.scope;
+      reference = alias.reference;
     }
     const auto& type = model.type(variable->type);
     pending.push_back({
         entry.id, hierarchical_name, type.width, type.scalar_kind,
-        type.kind == TraceTypeKind::SystemVerilogScalar, var_kind});
+        type.kind == TraceTypeKind::SystemVerilogScalar, var_kind, scope,
+        reference});
   }
 
   if (pending.size()
@@ -468,6 +497,10 @@ std::vector<VcdSignal> VcdWriter::declare_model(
               selection.scalar_kind, selection.var_kind)
         : declare_signal(selection.hierarchical_name, selection.width,
               selection.var_kind);
+    auto& declared = impl_->declarations[signal.index];
+    declared.structured = true;
+    declared.scopes = scope_chain(selection.scope);
+    declared.reference = std::string{selection.reference};
     impl_->trace_signals.emplace(
         selection.identity.value,
         Impl::TraceSelection{selection.identity.value, signal});
@@ -497,6 +530,14 @@ void VcdWriter::begin(SimulationTick initial_time) {
   for (std::uint32_t index = 0; index < impl_->declarations.size(); ++index) {
     const auto &declaration = impl_->declarations[index];
     auto *scope = &root;
+    if (declaration.structured) {
+      for (const auto &[name, block] : declaration.scopes) {
+        scope = &find_or_add_scope(*scope, name);
+        scope->block = block;
+      }
+      scope->declarations.push_back(index);
+      continue;
+    }
     std::string_view remaining = declaration.hierarchical_name;
     while (true) {
       const auto separator = remaining.find('.');

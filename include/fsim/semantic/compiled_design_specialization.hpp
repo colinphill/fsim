@@ -284,6 +284,9 @@ struct SpecializedVhdlGenerateOccurrence {
     std::string relative_path;
     std::optional<std::int64_t> iteration;
     std::vector<SpecializedHirNamedIdentity> hierarchy_identities;
+    /// The position, in the result, of the occurrence of the generate
+    /// statement body that encloses this one; none in the unit itself.
+    std::optional<std::size_t> parent;
 };
 
 struct SpecializedVhdlGenerateResult {

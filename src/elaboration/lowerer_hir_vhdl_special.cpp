@@ -4,6 +4,7 @@
 #include "fsim/semantic/vhdl_subtype_marks.hpp"
 #include "fsim/frontend/parser.hpp"
 #include "fsim/support/stack_growth.hpp"
+#include <cstdio>
 
 namespace fsim::elaboration {
 namespace {
@@ -1128,12 +1129,28 @@ std::optional<ContainerObjectId> Lowerer::find_hir_vhdl_protected_pool(
 {
     const auto* body = protected_body_of(*specialized_hir_unit_,
         &protected_type);
-    const auto found = design_.container_by_name_.find(
-        protected_pool_name(body != nullptr ? *body : protected_type)
-        + ".@protected");
-    return found != design_.container_by_name_.end()
+    const auto& pool_type = body != nullptr ? *body : protected_type;
+    // By the type's identity (gate BE H-PO).
+    const auto found = design_.vhdl_protected_pools_.find(
+        pool_type.id.value());
+    const auto result = found != design_.vhdl_protected_pools_.end()
         ? std::optional { found->second }
         : std::nullopt;
+    if (semantic::lookup_verify_enabled()) {
+        const auto named = design_.container_by_name_.find(
+            protected_pool_name(pool_type) + ".@protected");
+        const auto old = named != design_.container_by_name_.end()
+            ? std::optional { named->second }
+            : std::nullopt;
+        if (old != result) {
+            std::fprintf(stderr,
+                "FSIM_VERIFY_LOOKUP_INDEXES: protected pool of type %u: "
+                "key and name differ\n",
+                static_cast<unsigned>(pool_type.id.value()));
+            semantic::lookup_mismatch("find_hir_vhdl_protected_pool");
+        }
+    }
+    return result;
 }
 
 ContainerObjectId Lowerer::hir_vhdl_protected_pool(
@@ -1148,7 +1165,12 @@ ContainerObjectId Lowerer::hir_vhdl_protected_pool(
     const auto name = protected_pool_name(
         body != nullptr ? *body : protected_type);
     const auto anchor = create_hir_vhdl_protected_anchor(
-        name, protected_type.name, source);
+        name, protected_type.name, source,
+        // A protected type's pool: no hierarchy scope (gate BE H5).
+        std::nullopt);
+    // The pool and its objects' members are named by the pool's key, not
+    // by a hierarchical name (gate BE H5).
+    design_.vhdl_protected_object_info_.back().storage_key_name = true;
     // Every object of the pool is keyed by its access value.
     auto& anchor_type = design_.container_object_info_[anchor].type;
     anchor_type.fixed = false;
@@ -1167,6 +1189,8 @@ ContainerObjectId Lowerer::hir_vhdl_protected_pool(
     guard_design_write();
     const auto counter = static_cast<ContainerObjectId>(
         design_.container_objects_.size());
+    ElaboratedDesign::record_owner(design_.container_owners_,
+        design_.container_object_info_.size(), std::optional<OccurrenceId> { } /* VHDL support storage: no hierarchy scope */); // gate BE H5
     design_.container_object_info_.push_back(ContainerObjectInfo {
         counter, name + ".@issued", issued, source, false,
         frontend::PortDirection::Unknown, std::nullopt });
@@ -1174,6 +1198,10 @@ ContainerObjectId Lowerer::hir_vhdl_protected_pool(
     design_.container_objects_.push_back(ContainerObject {
         name + ".@issued", default_container_value(issued), std::nullopt });
     design_.container_by_name_.emplace(name + ".@issued", counter);
+    design_.vhdl_protected_pools_.insert_or_assign(
+        (body != nullptr ? *body : protected_type).id.value(), anchor);
+    design_.container_companions_.insert_or_assign(
+        CompanionKey { anchor, CompanionRole::protected_issued }, counter);
     return anchor;
 }
 
@@ -1189,11 +1217,18 @@ RegisterId Lowerer::lower_hir_vhdl_protected_allocator(
     const frontend::SourceSpan& source)
 {
     const auto anchor = hir_vhdl_protected_pool(protected_type, source);
-    const auto counter = design_.container_by_name_.at(
-        design_.container_object_info_[anchor].name.substr(
-            0U, design_.container_object_info_[anchor].name.size()
-                - std::string_view { ".@protected" }.size())
-        + ".@issued");
+    // The pool's counter, its companion (gate BE H-PO).
+    const auto counter = design_.container_companions_.at(
+        CompanionKey { anchor, CompanionRole::protected_issued });
+    if (semantic::lookup_verify_enabled()
+        && design_.container_by_name_.at(
+               design_.container_object_info_[anchor].name.substr(
+                   0U, design_.container_object_info_[anchor].name.size()
+                       - std::string_view { ".@protected" }.size())
+               + ".@issued")
+            != counter) {
+        semantic::lookup_mismatch("protected pool counter");
+    }
     const auto& type = design_.container_object_info_[counter].type;
     const auto zero = load_integer(0, 32U, frontend::ValueDomain::Integer);
     const auto container = allocate_container_register(type);
@@ -1414,6 +1449,11 @@ std::optional<ContainerObjectId> Lowerer::hir_vhdl_protected_anchor(
             }
             frame.reset();
         }
+        const auto storage_key
+            = hir_vhdl_local_protected_storage_key(*object_id);
+        const auto keyed_local = storage_key
+            ? design_.declaration_containers_.find(*storage_key)
+            : design_.declaration_containers_.end();
         const auto local = hir_vhdl_local_protected_anchors_.find(
             hir_vhdl_local_protected_key(*object_id));
         // A shared variable of a generic-mapped package copy (4.9) is
@@ -1425,6 +1465,11 @@ std::optional<ContainerObjectId> Lowerer::hir_vhdl_protected_anchor(
                   *object_id, copied->name + ".@protected"));
         if (copy_anchor != nullptr) {
             anchor = *copy_anchor;
+        } else if (keyed_local != design_.declaration_containers_.end()) {
+            anchor = keyed_local->second;
+        } else if (storage_key) {
+            // Keyed by occurrence (gate BE H-PO): no such object exists
+            // yet in this occurrence.
         } else if (local != hir_vhdl_local_protected_anchors_.end()) {
             anchor = local->second;
         } else {
@@ -1440,8 +1485,25 @@ std::optional<ContainerObjectId> Lowerer::hir_vhdl_protected_anchor(
         }
     }
     if (!anchor) {
-        anchor = find_protected_storage(
-            container_objects_, object, "@protected");
+        // The object analysis resolved the name to (IEEE 1076-2019 12.3),
+        // by its declaration (gate BE H-PO).
+        const auto object_id = find_vhdl_object(
+            *specialized_hir_unit_, scope, object, stored);
+        // The object of this occurrence or of an enclosing scope of the
+        // same instance: the name lookup it replaces found one iteration's
+        // object for every iteration of a loop generate (IEEE 1076-2019
+        // 14.5.3), so it is no verify reference here.
+        const auto* const keyed = object_id && occurrence_
+            ? find_occurrence_storage(design_.occurrences_,
+                  design_.declaration_containers_, occurrence_, *object_id,
+                  StorageRole::protected_object)
+            : nullptr;
+        if (keyed != nullptr) {
+            anchor = *keyed;
+        } else {
+            anchor = find_protected_storage(
+                container_objects_, object, "@protected");
+        }
     }
     if (!anchor && object.find('.') != std::string_view::npos) {
         // An object named through a package instance (`inst.obj`) is that
@@ -1698,9 +1760,30 @@ std::string Lowerer::hir_vhdl_local_protected_key(
     return hierarchy_ + "@" + std::to_string(declaration.value());
 }
 
+std::optional<DeclarationStorageKey>
+Lowerer::hir_vhdl_local_protected_storage_key(
+    const semantic::DeclarationId declaration) const
+{
+    if (!occurrence_) {
+        return std::nullopt;
+    }
+    if (semantic::lookup_verify_enabled()
+        && design_.occurrences_.at(*occurrence_).path != hierarchy_) {
+        std::fprintf(stderr,
+            "FSIM_VERIFY_LOOKUP_INDEXES: lowering '%s' with occurrence "
+            "'%s'\n",
+            hierarchy_.c_str(),
+            design_.occurrences_.at(*occurrence_).path.c_str());
+        semantic::lookup_mismatch("hir_vhdl_local_protected_storage_key");
+    }
+    return DeclarationStorageKey { *occurrence_, declaration,
+        StorageRole::protected_object };
+}
+
 ContainerObjectId Lowerer::create_hir_vhdl_protected_anchor(
     const std::string& name, const std::string& type_name,
-    const frontend::SourceSpan& source)
+    const frontend::SourceSpan& source,
+    const std::optional<OccurrenceId> owner)
 {
     ContainerType type;
     type.element_width = 1U;
@@ -1712,6 +1795,8 @@ ContainerObjectId Lowerer::create_hir_vhdl_protected_anchor(
     guard_design_write();
     const auto storage = static_cast<ContainerObjectId>(
         design_.container_objects_.size());
+    ElaboratedDesign::record_owner(design_.container_owners_,
+        design_.container_object_info_.size(), owner); // gate BE H5
     design_.container_object_info_.push_back(ContainerObjectInfo {
         storage, name + ".@protected", type, source, false,
         frontend::PortDirection::Unknown, std::nullopt });
@@ -1899,6 +1984,8 @@ std::vector<Lowerer::HirVhdlGlobalFile> Lowerer::bind_hir_vhdl_global_files(
                 guard_design_write();
                 const auto storage = static_cast<ContainerObjectId>(
                     design_.container_objects_.size());
+                ElaboratedDesign::record_owner(design_.container_owners_,
+                    design_.container_object_info_.size(), std::optional<OccurrenceId> { } /* VHDL support storage: no hierarchy scope */); // gate BE H5
                 design_.container_object_info_.push_back(ContainerObjectInfo {
                     storage, name, type, hir_source_span(declaration->source),
                     false, frontend::PortDirection::Unknown, std::nullopt });
@@ -2052,6 +2139,8 @@ bool Lowerer::materialize_hir_vhdl_global_constant(
         guard_design_write();
         const auto storage = static_cast<ContainerObjectId>(
             design_.container_objects_.size());
+        ElaboratedDesign::record_owner(design_.container_owners_,
+            design_.container_object_info_.size(), std::optional<OccurrenceId> { } /* VHDL support storage: no hierarchy scope */); // gate BE H5
         design_.container_object_info_.push_back(ContainerObjectInfo {
             storage, flag_name, type, hir_source_span(declaration->source),
             false, frontend::PortDirection::Unknown, std::nullopt });
@@ -2100,6 +2189,8 @@ bool Lowerer::materialize_hir_vhdl_global_constant(
         guard_design_write();
         const auto storage = static_cast<ContainerObjectId>(
             design_.container_objects_.size());
+        ElaboratedDesign::record_owner(design_.container_owners_,
+            design_.container_object_info_.size(), std::optional<OccurrenceId> { } /* VHDL support storage: no hierarchy scope */); // gate BE H5
         design_.container_object_info_.push_back(ContainerObjectInfo {
             storage, value_name, type, hir_source_span(declaration->source),
             false, frontend::PortDirection::Unknown, std::nullopt });
@@ -2203,7 +2294,9 @@ Lowerer::hir_vhdl_protected_object_storage(const ContainerObjectId anchor,
                 }
                 const auto nested = create_hir_vhdl_protected_anchor(
                     name, subtype->type_mark.spelling,
-                    hir_source_span(member->source));
+                    hir_source_span(member->source),
+                    ElaboratedDesign::owner_of(
+                        design_.container_owners_, anchor));
                 created.push_back(VhdlProtectedMemberInfo {
                     member->name, false, 0U, 0U, nested,
                     hir_source_span(member->source) });
@@ -2240,6 +2333,8 @@ Lowerer::hir_vhdl_protected_object_storage(const ContainerObjectId anchor,
             guard_design_write();
             const auto storage = static_cast<ContainerObjectId>(
                 design_.container_objects_.size());
+            ElaboratedDesign::record_owner(design_.container_owners_,
+                design_.container_object_info_.size(), ElaboratedDesign::owner_of(design_.container_owners_, anchor)); // gate BE H5
             design_.container_object_info_.push_back(ContainerObjectInfo {
                 storage, name, type, hir_source_span(member->source),
                 false, frontend::PortDirection::Unknown, std::nullopt });
@@ -2287,6 +2382,52 @@ std::optional<bool> Lowerer::initialize_hir_vhdl_protected_object(
     // time its declaration is elaborated: create its anchor once and clear
     // it, so the first method call initializes the private variables.
     const auto key = hir_vhdl_local_protected_key(declaration_id);
+    // By occurrence and declaration (gate BE H-PO): the object another
+    // lowering of this occurrence made, else a new one.
+    if (const auto storage_key
+        = hir_vhdl_local_protected_storage_key(declaration_id)) {
+        auto keyed = design_.declaration_containers_.find(*storage_key);
+        if (semantic::lookup_verify_enabled()) {
+            const auto existing = design_.protected_object_first_named(
+                key + "." + variable.name);
+            const auto old = existing
+                ? std::optional { design_.vhdl_protected_object_info_
+                                      [*existing].members.front().storage }
+                : std::nullopt;
+            const auto now = keyed != design_.declaration_containers_.end()
+                ? std::optional { keyed->second }
+                : std::nullopt;
+            if (old != now) {
+                semantic::lookup_mismatch(
+                    "initialize_hir_vhdl_protected_object");
+            }
+        }
+        if (keyed == design_.declaration_containers_.end()) {
+            keyed = design_.declaration_containers_
+                        .emplace(*storage_key,
+                            create_hir_vhdl_protected_anchor(
+                                key + "." + variable.name,
+                                subtype->type_mark.spelling,
+                                hir_source_span(variable.source),
+                                std::optional { storage_key->occurrence }))
+                        .first;
+            design_.vhdl_protected_object_info_.back().storage_key_name
+                = true; // gate BE H5
+        }
+        hir_vhdl_local_protected_anchors_.insert_or_assign(key, keyed->second);
+        const auto storage = keyed->second;
+        const auto zero = load_integer(0, 32U, frontend::ValueDomain::Integer);
+        const auto cleared = load_integer(0, 1U, frontend::ValueDomain::Bit2);
+        const auto container = allocate_container_register(
+            design_.container_object_info_[storage].type);
+        process_.operations.emplace_back(
+            ReadContainerObject { container, storage });
+        process_.operations.emplace_back(
+            ContainerWrite { container, zero, cleared, true, false });
+        process_.operations.emplace_back(
+            WriteContainerObject { storage, container, std::nullopt });
+        return true;
+    }
     auto anchor = hir_vhdl_local_protected_anchors_.find(key);
     if (anchor == hir_vhdl_local_protected_anchors_.end()) {
         // Another lowering of this unit may have created the object.
@@ -2302,7 +2443,9 @@ std::optional<bool> Lowerer::initialize_hir_vhdl_protected_object(
     if (anchor == hir_vhdl_local_protected_anchors_.end()) {
         const auto storage = create_hir_vhdl_protected_anchor(
             key + "." + variable.name, subtype->type_mark.spelling,
-            hir_source_span(variable.source));
+            hir_source_span(variable.source), occurrence_);
+        design_.vhdl_protected_object_info_.back().storage_key_name
+            = true; // gate BE H5
         anchor = hir_vhdl_local_protected_anchors_.emplace(key, storage).first;
     }
     const auto zero = load_integer(0, 32U, frontend::ValueDomain::Integer);

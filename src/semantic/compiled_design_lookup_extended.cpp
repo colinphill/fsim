@@ -8,6 +8,7 @@
 #include "fsim/semantic/vhdl_native_intrinsics.hpp"
 #include "fsim/support/design_library.hpp"
 #include "fsim/support/expression_marker.hpp"
+#include "fsim/support/symbol.hpp"
 #include "fsim/support/vhdl_identifier.hpp"
 
 #include <string>
@@ -863,10 +864,46 @@ bool CompiledDesign::build_extended_lookup_section(
         return true;
     }
     case LookupSection::model_scope_names: {
+        std::unordered_map<std::uint32_t, const Scope*> scopes_by_id;
+        scopes_by_id.reserve(semantics.scopes().size());
+        for (const auto& scope : semantics.scopes()) {
+            scopes_by_id.emplace(scope.id.value(), &scope);
+        }
+        // The scopes that declare items: an unnamed one hides the named
+        // blocks within it from hierarchical names (9.3.5).
+        std::unordered_set<std::uint32_t> declaring;
+        for (const auto& declaration : semantics.declarations()) {
+            declaring.insert(declaration.scope.value());
+        }
         for (const auto& scope : semantics.scopes()) {
             rebuilt.scopes_by_unit_and_folded_name[
                 std::to_string(scope.unit.value()) + '\0'
                 + support::ascii_lower(scope.name)].push_back(scope.id);
+            if (scope.role != ScopeRole::named || scope.name.empty()) {
+                continue;
+            }
+            // The nearest named enclosing scope (9.3.5); none past an
+            // unnamed scope that declares items.
+            auto parent = scope.parent;
+            while (parent) {
+                const auto found = scopes_by_id.find(parent->value());
+                if (found == scopes_by_id.end()
+                    || (found->second->role != ScopeRole::named
+                        && declaring.contains(parent->value()))) {
+                    parent.reset();
+                    break;
+                }
+                if (found->second->role == ScopeRole::named) {
+                    break;
+                }
+                parent = found->second->parent;
+            }
+            if (parent) {
+                rebuilt.named_scopes_by_naming_parent[
+                    (static_cast<std::uint64_t>(parent->value()) << 32U)
+                    | support::systemverilog_symbol(scope.name).index()]
+                    .push_back(scope.id);
+            }
         }
         return true;
     }
@@ -1568,6 +1605,17 @@ const CompiledDesign::VhdlCopyMaps* CompiledDesign::vhdl_copy_maps(
     const auto& map = lookup_section(LookupSection::vhdl_copy_regions).vhdl_copy_maps;
     const auto found = map.find(root.value());
     return found == map.end() ? nullptr : &found->second;
+}
+
+std::span<const ScopeId> CompiledDesign::named_child_scopes(
+    const ScopeId parent, const support::SymbolId symbol) const noexcept
+{
+    const auto& map = lookup_section(LookupSection::model_scope_names)
+                          .named_scopes_by_naming_parent;
+    const auto found = map.find(
+        (static_cast<std::uint64_t>(parent.value()) << 32U) | symbol.index());
+    return found == map.end() ? std::span<const ScopeId> { }
+                              : std::span<const ScopeId> { found->second };
 }
 
 std::span<const ScopeId> CompiledDesign::scopes_of_unit_named_ignoring_case(

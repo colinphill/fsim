@@ -499,27 +499,6 @@ namespace {
         return path.find_last_of('.');
     }
 
-    // The start of a hierarchical path's last segment. An escaped
-    // identifier runs from its backslash to the white space that ends it
-    // (IEEE 1800-2023 5.6.1), so a period inside it separates nothing; an
-    // elaborator name may embed one after a prefix
-    // (`$declaration_initializer_\a.b `).
-    [[nodiscard]] std::size_t path_leaf_begin(const std::string_view path)
-    {
-        std::size_t begin { };
-        for (std::size_t index = 0U; index < path.size(); ++index) {
-            if (path[index] == '\\') {
-                while (index < path.size()
-                    && std::isspace(static_cast<unsigned char>(path[index])) == 0) {
-                    ++index;
-                }
-            } else if (path[index] == '.') {
-                begin = index + 1U;
-            }
-        }
-        return begin;
-    }
-
     // A VPI name for a design object. A simple identifier holds no period
     // or white space, so a name that does (an internal net derived from an
     // escaped port name) is published as an escaped identifier (IEEE
@@ -2633,6 +2612,24 @@ SystemVerilogVpiPublishedDesign make_systemverilog_vpi_design(
     std::map<std::string, fsim_vpi_handle_v1, std::less<>> instance_paths;
     std::map<std::string, fsim_vpi_handle_v1, std::less<>> published_scopes;
     std::set<std::uint32_t> visiting_instances;
+    // The design scopes strictly below `top` down to `scope`, outermost
+    // first (gate BE H5); none when `scope` is not below `top`.
+    const auto scopes_below = [&](const semantic::design::HierarchyScopeId top,
+                                  std::optional<semantic::design::HierarchyScopeId>
+                                      scope)
+        -> std::optional<std::vector<const semantic::design::HierarchyScope*>> {
+        std::vector<const semantic::design::HierarchyScope*> chain;
+        const auto& scopes = project.design_ir.scopes();
+        while (scope && *scope != top) {
+            chain.push_back(&scopes.at(scope->value()));
+            scope = scopes.at(scope->value()).parent;
+        }
+        if (!scope) {
+            return std::nullopt;
+        }
+        std::ranges::reverse(chain);
+        return chain;
+    };
     // Task, function, and named block scopes of an instance (IEEE 1800-2023
     // 37.42, 37.43): published after the instance and before its children,
     // in source order. A function's implicit return variable is not a
@@ -2984,7 +2981,46 @@ SystemVerilogVpiPublishedDesign make_systemverilog_vpi_design(
                                                        : direct_parent_end);
             auto prefix
                 = std::string { project.design_ir.path(ancestor->path) };
-            if (direct_parent != prefix) {
+            // The scopes between the ancestor and the instance, from the
+            // scope table (gate BE H5).
+            const auto between = instance.scope && ancestor->scope
+                ? scopes_below(*ancestor->scope,
+                      project.design_ir.scopes()
+                          .at(instance.scope->value())
+                          .parent)
+                : std::nullopt;
+            if (between) {
+                for (const auto* const between_scope : *between) {
+                    const std::string component { between_scope->name };
+                    prefix = std::string {
+                        project.design_ir.path(between_scope->path) };
+                    if (const auto existing_scope
+                        = published_scopes.find(prefix);
+                        existing_scope != published_scopes.end()) {
+                        descriptor.parent = existing_scope->second;
+                        continue;
+                    }
+                    runtime::SystemVerilogVpiObjectDescriptor scope;
+                    scope.kind
+                        = runtime::SystemVerilogVpiObjectKind::GenerateScope;
+                    scope.parent = descriptor.parent;
+                    scope.name = component;
+                    runtime::SystemVerilogVpiTypeInfo scope_type;
+                    scope_type.language = profile->second;
+                    apply_vpi_unit_provenance(
+                        scope_type, project, unit_identities, unit_identity);
+                    if (const auto enclosing
+                        = result.registry->lookup(descriptor.parent);
+                        enclosing && enclosing.value->type) {
+                        scope_type.foreign_instance
+                            = enclosing.value->type->foreign_instance;
+                    }
+                    scope.type = scope_type;
+                    descriptor.parent = create_checked(*result.registry,
+                        std::move(scope), prefix);
+                    published_scopes.emplace(prefix, descriptor.parent);
+                }
+            } else if (direct_parent != prefix) {
                 if (!direct_parent.starts_with(prefix)
                     || direct_parent.size() <= prefix.size()
                     || direct_parent[prefix.size()] != '.') {
@@ -4334,7 +4370,49 @@ SystemVerilogVpiPublishedDesign make_systemverilog_vpi_design(
             })) {
             continue;
         }
-        if (parent_end != std::string::npos) {
+        // The scopes between the instance and the object's, from the scope
+        // table (gate BE H5).
+        const auto between = !anonymous && object.scope && instance.scope
+                && !package_initializer_instances.contains(instance.id.value())
+            ? scopes_below(*instance.scope, object.scope)
+            : std::nullopt;
+        if (between) {
+            for (const auto* const between_scope : *between) {
+                const std::string prefix {
+                    project.design_ir.path(between_scope->path) };
+                if (const auto nested_object = published_paths.find(prefix);
+                    nested_object != published_paths.end()) {
+                    object_parent = nested_object->second.second;
+                } else if (const auto nested_instance
+                    = instance_paths.find(prefix);
+                    nested_instance != instance_paths.end()) {
+                    object_parent = nested_instance->second;
+                } else if (const auto existing_scope
+                    = published_scopes.find(prefix);
+                    existing_scope != published_scopes.end()) {
+                    object_parent = existing_scope->second;
+                } else {
+                    runtime::SystemVerilogVpiObjectDescriptor scope;
+                    scope.kind
+                        = runtime::SystemVerilogVpiObjectKind::GenerateScope;
+                    scope.parent = object_parent;
+                    scope.name = between_scope->name;
+                    runtime::SystemVerilogVpiTypeInfo scope_type;
+                    scope_type.language
+                        = vpi_profile_language(project, specialization);
+                    scope.type = scope_type;
+                    if (const auto* const recorded = recorded_generate_scope(
+                            std::string { project.design_ir.path(
+                                instance.path) },
+                            prefix)) {
+                        scope.ordinal = recorded->ordinal;
+                    }
+                    object_parent = create_checked(
+                        *result.registry, std::move(scope), prefix);
+                    published_scopes.emplace(prefix, object_parent);
+                }
+            }
+        } else if (parent_end != std::string::npos) {
             const auto parent_path = path.substr(0U, parent_end);
             const auto published_parent = published_paths.find(parent_path);
             if (published_parent != published_paths.end()) {
@@ -4636,9 +4714,45 @@ SystemVerilogVpiPublishedDesign make_systemverilog_vpi_design(
         // An array of a block is that block's, under its declared name.
         const auto anonymous = block_owner(object, path);
         auto parent = anonymous ? anonymous->first : owner->second;
-        const auto separator = anonymous
+        // The scopes between the instance and the memory's, from the scope
+        // table (gate BE H5).
+        const auto between = !anonymous && object.scope && instance.scope
+                && !package_initializer_instances.contains(instance.id.value())
+            ? scopes_below(*instance.scope, object.scope)
+            : std::nullopt;
+        const auto separator = anonymous || between
             ? std::string::npos
             : path_parent_end(path, object.name);
+        for (const auto* const between_scope :
+            between ? *between
+                    : std::vector<const semantic::design::HierarchyScope*> { }) {
+            const std::string prefix {
+                project.design_ir.path(between_scope->path) };
+            if (const auto nested_instance = instance_paths.find(prefix);
+                nested_instance != instance_paths.end()) {
+                parent = nested_instance->second;
+            } else if (const auto existing = published_scopes.find(prefix);
+                       existing != published_scopes.end()) {
+                parent = existing->second;
+            } else {
+                runtime::SystemVerilogVpiObjectDescriptor scope;
+                scope.kind = runtime::SystemVerilogVpiObjectKind::GenerateScope;
+                scope.parent = parent;
+                scope.name = between_scope->name;
+                runtime::SystemVerilogVpiTypeInfo scope_type;
+                scope_type.language
+                    = vpi_profile_language(project, specialization);
+                scope.type = scope_type;
+                if (const auto* const recorded = recorded_generate_scope(
+                        std::string { project.design_ir.path(instance.path) },
+                        prefix)) {
+                    scope.ordinal = recorded->ordinal;
+                }
+                parent = create_checked(
+                    *result.registry, std::move(scope), prefix);
+                published_scopes.emplace(prefix, parent);
+            }
+        }
         if (separator != std::string::npos) {
             const auto parent_path = path.substr(0U, separator);
             if (const auto nested_instance = instance_paths.find(parent_path);
@@ -4947,7 +5061,49 @@ SystemVerilogVpiPublishedDesign make_systemverilog_vpi_design(
         auto parent = anonymous ? anonymous->first : owner->second;
         const std::string instance_path {
             project.design_ir.path(instance.path) };
-        if (const auto separator = anonymous
+        // The scopes between the instance and the string's, from the scope
+        // table (gate BE H5); a name on the way that is no scope leaves the
+        // string unpublished.
+        const auto between = !anonymous && object.scope && instance.scope
+                && !package_initializer_instances.contains(instance.id.value())
+            ? scopes_below(*instance.scope, object.scope)
+            : std::nullopt;
+        bool blocked = false;
+        for (const auto* const between_scope :
+            between ? *between
+                    : std::vector<const semantic::design::HierarchyScope*> { }) {
+            const std::string prefix {
+                project.design_ir.path(between_scope->path) };
+            if (const auto nested_instance = instance_paths.find(prefix);
+                nested_instance != instance_paths.end()) {
+                parent = nested_instance->second;
+            } else if (const auto existing = published_scopes.find(prefix);
+                       existing != published_scopes.end()) {
+                parent = existing->second;
+            } else if (result.registry->find(prefix)) {
+                blocked = true;
+                break;
+            } else {
+                runtime::SystemVerilogVpiObjectDescriptor scope;
+                scope.kind = runtime::SystemVerilogVpiObjectKind::GenerateScope;
+                scope.parent = parent;
+                scope.name = between_scope->name;
+                scope.type = generate_scope_type(owner->second);
+                if (const auto* const recorded = find_recorded_generate_scope(
+                        instance_path,
+                        std::string_view { prefix }.substr(
+                            instance_path.size() + 1U))) {
+                    scope.ordinal = recorded->ordinal;
+                }
+                parent = create_checked(
+                    *result.registry, std::move(scope), prefix);
+                published_scopes.emplace(prefix, parent);
+            }
+        }
+        if (blocked) {
+            continue;
+        }
+        if (const auto separator = anonymous || between
                 ? std::string::npos
                 : path_parent_end(path, object.name);
             separator != std::string::npos) {
@@ -5048,10 +5204,26 @@ SystemVerilogVpiPublishedDesign make_systemverilog_vpi_design(
         runtime::SystemVerilogVpiObjectDescriptor descriptor;
         descriptor.kind = runtime::SystemVerilogVpiObjectKind::Process;
         descriptor.parent = instances.at(specialization.instance.value());
-        const auto leaf_begin = path_leaf_begin(path);
-        const auto leaf
-            = leaf_begin == 0U ? std::string::npos : leaf_begin - 1U;
-        descriptor.name = path.substr(leaf_begin);
+        // The scope holding the process and its name in it, from the scope
+        // table (gate BE H5). A process named like its scope (a generate
+        // block's) is named in the scope's parent.
+        std::string parent_path;
+        if (process.scope) {
+            const auto& scopes = project.design_ir.scopes();
+            const auto* scope = &scopes.at(process.scope->value());
+            if (project.design_ir.path(scope->path) == path && scope->parent) {
+                scope = &scopes.at(scope->parent->value());
+            }
+            const auto scope_path = project.design_ir.path(scope->path);
+            if (path.size() > scope_path.size()
+                && path.starts_with(scope_path)
+                && path[scope_path.size()] == '.') {
+                parent_path = scope_path;
+            }
+        }
+        descriptor.name = parent_path.empty()
+            ? path
+            : path.substr(parent_path.size() + 1U);
         const auto asserted = specialization.language
                 == semantic::Language::system_verilog
             && (process.observed || assertion_source != nullptr);
@@ -5071,10 +5243,9 @@ SystemVerilogVpiPublishedDesign make_systemverilog_vpi_design(
             // generate scope holding it or named like it.
             ensure_recorded_generate_scope(
                 instance_path, path, descriptor.parent);
-            if (leaf != std::string::npos) {
-                ensure_recorded_generate_scope(instance_path,
-                    std::string_view { path }.substr(0U, leaf),
-                    descriptor.parent);
+            if (!parent_path.empty()) {
+                ensure_recorded_generate_scope(
+                    instance_path, parent_path, descriptor.parent);
             }
         }
         // Another process of a generate scope that holds no published
@@ -5099,8 +5270,7 @@ SystemVerilogVpiPublishedDesign make_systemverilog_vpi_design(
             descriptor.name
                 = "$process_" + std::to_string(process.runtime_index);
             synthesized_name = true;
-        } else if (leaf != std::string::npos) {
-            const auto parent_path = path.substr(0U, leaf);
+        } else if (!parent_path.empty()) {
             if (const auto parent_scope = published_scopes.find(parent_path);
                 parent_scope != published_scopes.end()) {
                 descriptor.parent = parent_scope->second;

@@ -688,7 +688,7 @@ constexpr std::size_t kHierarchyPathHeaderBytes = 8U + 4U + 4U;
         design.specializations(), design.instances(), design.objects(),
         design.ports(), design.processes(), design.sensitivities(),
         design.drivers(), design.transactions(), design.conversions(),
-        design.boundaries()
+        design.boundaries(), design.scopes()
     };
     const auto& source = design.hierarchy_paths();
     const auto remap = [&](semantic::HierarchyPathId& id) {
@@ -731,7 +731,8 @@ constexpr std::size_t kHierarchyPathHeaderBytes = 8U + 4U + 4U;
     if (!remap_records(records.instances)
         || !remap_records(records.objects)
         || !remap_records(records.conversions)
-        || !remap_records(records.boundaries)) {
+        || !remap_records(records.boundaries)
+        || !remap_records(records.scopes)) {
         diagnostics.error(std::string { kCode },
             "DesignIR path is absent from the canonical table");
         return std::nullopt;
@@ -861,6 +862,7 @@ deserialize_design_ir_with_paths(
     design.mutable_transactions() = std::move(records->transactions);
     design.mutable_conversions() = std::move(records->conversions);
     design.mutable_boundaries() = std::move(records->boundaries);
+    design.mutable_scopes() = std::move(records->scopes);
     // Trusted loads still rebind the path table; the structural and
     // path-presence checks are verify-mode only.
     if (!design.rebind_path_table(std::move(paths))

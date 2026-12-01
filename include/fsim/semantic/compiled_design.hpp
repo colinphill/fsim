@@ -699,6 +699,12 @@ public:
     model_declarations_named_ignoring_case(std::string_view name) const noexcept;
     [[nodiscard]] std::span<const ScopeId> scopes_of_unit_named_ignoring_case(
         UnitId unit, std::string_view name) const noexcept;
+    /// The named scopes (named blocks, labeled statements, IEEE 1800-2023
+    /// 9.3.5, 23.6) whose nearest named enclosing scope is `parent`, named
+    /// `symbol`: unnamed blocks and processes add no level to a
+    /// hierarchical name.
+    [[nodiscard]] std::span<const ScopeId> named_child_scopes(
+        ScopeId parent, support::SymbolId symbol) const noexcept;
     /// VHDL type definitions (positions, table order) whose declaration's
     /// scope belongs to `unit` (semantic scope's unit).
     [[nodiscard]] std::span<const std::uint32_t> vhdl_types_of_declaring_unit(
@@ -1229,10 +1235,12 @@ private:
 
         bool operator==(const ModelDeclarationNamesLookup&) const = default;
     };
-    // Section model_scope_names (reads M:scopes).
+    // Section model_scope_names (reads M:scopes M:declarations).
     struct ModelScopeNamesLookup {
         std::unordered_map<std::string, std::vector<ScopeId>>
             scopes_by_unit_and_folded_name;
+        std::unordered_map<std::uint64_t, std::vector<ScopeId>>
+            named_scopes_by_naming_parent;
 
         bool operator==(const ModelScopeNamesLookup&) const = default;
     };

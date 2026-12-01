@@ -7883,25 +7883,56 @@ private:
     /// DynOp::text_read or text_write of a dense fixed-size array of strings
     /// (dyn_layout_fixed, dyn_layout_text): string register `offset` of the
     /// string file z from or to the text slot a declared index selects. An
-    /// unknown or out-of-range index is the reference's error for a read as
-    /// for a write (its fixed_offset).
+    /// unknown or out-of-range index reads the empty string and writes
+    /// nothing (IEEE 1800-2023 7.4.6); a known index that is not a 32-bit
+    /// value is the reference's error (fixed_index_in_range, fixed_offset).
     void emit_dyn_fixed_text(const KInst& inst, const std::uint32_t at, llvm::Value* header)
     {
         const bool writing = static_cast<detail::DynOp>(inst.sub) == detail::DynOp::text_write;
-        auto* ordinal = dyn_declared_ordinal(inst, at, true, dyn_load(header, dyn_size)).first;
+        const auto index = load_register(inst.y);
+        const auto index_mask = inst.width >= 64U ? ~std::uint64_t { 0 }
+                                                  : (std::uint64_t { 1 } << inst.width) - 1U;
+        auto* known = builder_.CreateICmpEQ(builder_.CreateAnd(index.b, constant(index_mask)),
+            constant(0U));
+        auto* value = sign_extend(index.a, inst.width);
+        auto* fits = builder_.CreateAnd(
+            builder_.CreateICmpSGE(value,
+                constant(static_cast<std::uint64_t>(
+                    std::int64_t { std::numeric_limits<std::int32_t>::min() }))),
+            builder_.CreateICmpSLE(value,
+                constant(static_cast<std::uint64_t>(
+                    std::int64_t { std::numeric_limits<std::int32_t>::max() }))));
+        dyn_check(builder_.CreateOr(builder_.CreateNot(known), fits), at,
+            detail::DynFailure::fixed_unknown);
+        const auto [ordinal, valid]
+            = dyn_declared_ordinal(inst, at, false, dyn_load(header, dyn_size));
         auto* file = dyn_header(inst.z);
-        auto* slot = dyn_element_address(header, ordinal);
+        auto* inside = llvm::BasicBlock::Create(context_, "dyn_text_in", &function_);
+        auto* outside = llvm::BasicBlock::Create(context_, "dyn_text_out", &function_);
+        auto* done = llvm::BasicBlock::Create(context_, "dyn_text_done", &function_);
+        builder_.CreateCondBr(valid, inside, outside);
+        builder_.SetInsertPoint(inside);
         if (writing) {
-            text_from_register(slot, file, inst.offset, at);
+            text_from_register(dyn_element_address(header, ordinal), file, inst.offset, at);
+            builder_.CreateBr(done);
+            builder_.SetInsertPoint(outside);
+            builder_.CreateBr(done);
+            builder_.SetInsertPoint(done);
             return;
         }
         auto* target = str_object(file, inst.offset);
+        auto* slot = dyn_element_address(header, ordinal);
         auto* size = builder_.CreateAnd(
             builder_.CreateLoad(i64_, builder_.CreateConstInBoundsGEP1_64(i64_, slot, 1U)),
             constant(text_size_mask));
         str_reserve(target, size, at);
         str_copy_bytes(str_data(target), builder_.CreateLoad(ptr_, slot), size);
         str_set_size(target, size);
+        builder_.CreateBr(done);
+        builder_.SetInsertPoint(outside);
+        str_set_size(target, constant(0U));
+        builder_.CreateBr(done);
+        builder_.SetInsertPoint(done);
     }
 
     /// DynOp::aggregate_unpack and aggregate_pack: the leaves of container

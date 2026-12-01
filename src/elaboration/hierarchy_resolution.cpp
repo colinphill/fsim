@@ -558,6 +558,8 @@ HierarchyBuilder::rewrite_eligible_element_net_families()
             // Hierarchy validation replaces this staging value with the
             // declared net type's real resolution kind before design freeze.
             leaf_signal.resolution = ResolutionKind::none;
+            ElaboratedDesign::record_owner(design_.signal_owners_,
+                design_.signal_info_.size(), ElaboratedDesign::owner_of(design_.signal_owners_, family.proxy)); // gate BE H5
             design_.signal_info_.push_back(std::move(leaf_info));
             design_.signals_.push_back(std::move(leaf_signal));
             family.leaves.push_back(leaf_id);
@@ -584,8 +586,23 @@ HierarchyBuilder::rewrite_eligible_element_net_families()
             design_.signal_by_name_.insert_or_assign(leaf_name, leaf_id);
             if (names != names_by_signal.end()) {
                 for (const auto& public_name : names->second) {
+                    // An element of another name of the array is a name of
+                    // the same kind: root-relative, or owned as that name
+                    // is (gate BE H5).
+                    const auto element_name = public_name + suffix;
                     design_.signal_by_name_.insert_or_assign(
-                        public_name + suffix, leaf_id);
+                        element_name, leaf_id);
+                    if (design_.root_relative_alias_paths_.contains(
+                            public_name)) {
+                        design_.root_relative_alias_paths_.insert(
+                            element_name);
+                    }
+                    if (const auto owner = design_.alias_owners_.find(
+                            public_name);
+                        owner != design_.alias_owners_.end()) {
+                        design_.alias_owners_.insert_or_assign(
+                            element_name, owner->second);
+                    }
                 }
             }
         }
@@ -3279,7 +3296,7 @@ void HierarchyBuilder::validate_process_drivers()
             driver.operations.emplace_back(Halt { });
             added.push_back(driver.id);
             port_default_drivers.emplace(driver.id, &port);
-            design_.append_process_record(std::move(driver));
+            design_.append_process_record(std::move(driver), port.occurrence);
         }
         auto& processes = driver_processes[signal];
         processes.insert(processes.end(), added.begin(), added.end());

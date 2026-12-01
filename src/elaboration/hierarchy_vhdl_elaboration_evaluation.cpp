@@ -600,6 +600,11 @@ std::optional<std::int64_t> HierarchyBuilder::evaluate_compiled_vhdl_integer(
     info.type_name = boolean ? "boolean" : "integer";
     info.source_domain = domain;
     info.is_signed = !boolean;
+    // Kept, it is bookkeeping storage of the evaluation: no declaration,
+    // no hierarchy scope (gate BE H5).
+    info.origin = support::GeneratedObjectOrigin::vhdl_support_storage;
+    ElaboratedDesign::record_owner(design_.signal_owners_,
+        design_.signal_info_.size(), std::optional<OccurrenceId> { });
     design_.signal_info_.push_back(std::move(info));
     design_.signals_.push_back(runtime::simir::Signal {
         path + ".@elaboration-integer",

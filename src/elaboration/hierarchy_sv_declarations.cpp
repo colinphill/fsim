@@ -1098,6 +1098,20 @@ hierarchy_sv_type_layout_detail::systemverilog_constant_container_initializer(
         specialization, type, initializer, element_type);
 }
 
+HierarchyBuilder::LocalScopeOwner::LocalScopeOwner(HierarchyBuilder& builder,
+    SystemVerilogHirMaterialization& target, const OccurrenceKind kind,
+    const std::uint32_t identity, const std::string& segment)
+    : materialization { target }, saved { target.object_owner }
+{
+    const auto parent = materialization_owner(target);
+    if (!parent) {
+        return;
+    }
+    target.object_owner = builder.design_.occurrences_.add_local_scope(*parent,
+        kind, identity,
+        builder.design_.occurrences_.at(*parent).path + "." + segment);
+}
+
 std::string HierarchyBuilder::process_static_scope(
     const semantic::sv::Process& process)
 {
@@ -1322,6 +1336,7 @@ bool HierarchyBuilder::materialize_compiled_systemverilog_static_storage(
             continue;
         }
         auto nested_path = scope_path;
+        std::string block_segment;
         // A block is a scope of its own when it is named or declares items
         // (IEEE 1800-2023 9.3.5, 37.12 detail 1); an unnamed one is named
         // by its HIR scope. Its static variables are storage (6.21).
@@ -1333,6 +1348,13 @@ bool HierarchyBuilder::materialize_compiled_systemverilog_static_storage(
                 ? statement.label
                 : "$block_" + std::to_string(statement.nested_scope->value());
             nested_path = scope_path.empty() ? name : scope_path + "." + name;
+            block_segment = name;
+        }
+        std::optional<LocalScopeOwner> block_owner;
+        if (!block_segment.empty()) {
+            block_owner.emplace(*this, materialization,
+                OccurrenceKind::block_scope,
+                statement.nested_scope->value(), block_segment);
         }
         if (!materialize_compiled_systemverilog_static_storage(unit,
                 materialization,
@@ -1416,6 +1438,24 @@ bool HierarchyBuilder::materialize_compiled_systemverilog_declaration(
     const SystemVerilogPackedFallbackResolver& packed_fallback_resolver,
     const bool runtime_package_initializer)
 {
+    // The declaration's storage in its occurrence (Block H2).
+    const auto storage_key = [&] {
+        return DeclarationStorageKey {
+            *materialization.occurrence, declaration_id, StorageRole::value
+        };
+    };
+    const auto record_signal = [&](const SignalId signal) {
+        if (materialization.occurrence) {
+            design_.declaration_signals_.insert_or_assign(storage_key(), signal);
+        }
+    };
+    const auto record_container = [&](
+                                      const runtime::simir::ContainerObjectId container) {
+        if (materialization.occurrence) {
+            design_.declaration_containers_.insert_or_assign(
+                storage_key(), container);
+        }
+    };
     const auto whole_alias_signal = [&](
                                         const SystemVerilogHirMaterialization& value,
                                         const std::string_view name) -> std::optional<SignalId> {
@@ -1541,6 +1581,9 @@ bool HierarchyBuilder::materialize_compiled_systemverilog_declaration(
                         callable_static_storage_key(declaration_id)));
             }
         }
+        const LocalScopeOwner callable_owner { *this, materialization,
+            OccurrenceKind::callable_scope, declaration_id.value(),
+            declaration.name };
         return materialize_compiled_systemverilog_static_storage(unit,
             materialization, declaration.children, declaration.statements,
             declaration.name,
@@ -1730,7 +1773,11 @@ bool HierarchyBuilder::materialize_compiled_systemverilog_declaration(
                 read_only_strings,
                 compiled_port_direction(declaration),
                 compiled_source_span(*compiled_, declaration.source),
-                declaration_initializer_process)) {
+                declaration_initializer_process,
+                materialization.occurrence
+                    ? std::optional { storage_key() }
+                    : std::nullopt,
+                materialization_owner(materialization))) {
             return false;
         }
         if (design_.string_object_info_.size() > first_new) {
@@ -2102,6 +2149,8 @@ bool HierarchyBuilder::materialize_compiled_systemverilog_declaration(
             };
             signal.event_variable = true;
             info.hir_declaration = declaration_id;
+            ElaboratedDesign::record_owner(design_.signal_owners_,
+                design_.signal_info_.size(), materialization_owner(materialization)); // gate BE H5
             design_.signal_info_.push_back(std::move(info));
             design_.signals_.push_back(std::move(signal));
             array_elements.emplace_back(
@@ -2129,6 +2178,10 @@ bool HierarchyBuilder::materialize_compiled_systemverilog_declaration(
             if (index == right) {
                 break;
             }
+        }
+        if (materialization.occurrence) {
+            design_.event_arrays_.insert_or_assign(
+                storage_key(), array_elements);
         }
         declared_signal_names.emplace(declaration.name);
         return true;
@@ -2175,6 +2228,9 @@ bool HierarchyBuilder::materialize_compiled_systemverilog_declaration(
                     full_name, alias->second);
                 design_.container_by_name_.insert_or_assign(
                     full_name, alias->second);
+                ElaboratedDesign::record_alias_owner(design_.alias_owners_,
+                    full_name, materialization_owner(materialization)); // gate BE H5
+                record_container(alias->second);
                 if (design_.roots_.size() == 1U
                     && materialized_path == active_root_) {
                     note_root_relative_name(design_.container_by_name_,
@@ -2325,6 +2381,8 @@ bool HierarchyBuilder::materialize_compiled_systemverilog_declaration(
             throw std::length_error(
                 "too many elaborated container objects");
         }
+        ElaboratedDesign::record_owner(design_.container_owners_,
+            design_.container_object_info_.size(), materialization_owner(materialization)); // gate BE H5
         design_.container_object_info_.push_back(
             ContainerObjectInfo {
                 id,
@@ -2507,6 +2565,7 @@ bool HierarchyBuilder::materialize_compiled_systemverilog_declaration(
                     : &materialization.specialization->specialization(),
             });
         design_.container_by_name_.emplace(full_name, id);
+        record_container(id);
         if (design_.roots_.size() == 1U
             && materialized_path == active_root_) {
             note_root_relative_name(
@@ -2621,6 +2680,8 @@ bool HierarchyBuilder::materialize_compiled_systemverilog_declaration(
                 configure_net_signal(signal, declaration, net_type.kind);
             }
             info.hir_declaration = declaration_id;
+            ElaboratedDesign::record_owner(design_.signal_owners_,
+                design_.signal_info_.size(), materialization_owner(materialization)); // gate BE H5
             design_.signal_info_.push_back(std::move(info));
             design_.signals_.push_back(std::move(signal));
             declared_signal_names.insert(declaration.name);
@@ -2629,6 +2690,7 @@ bool HierarchyBuilder::materialize_compiled_systemverilog_declaration(
             signals.insert_or_assign(full_name, signal_id);
             design_.signal_by_name_.insert_or_assign(
                 full_name, signal_id);
+            record_signal(signal_id);
             if (design_.roots_.size() == 1U) {
                 note_root_relative_name(design_.signal_by_name_,
                     declaration.name, signal_id);
@@ -2742,6 +2804,9 @@ bool HierarchyBuilder::materialize_compiled_systemverilog_declaration(
         signals.insert_or_assign(declaration.name, *alias);
         signals.insert_or_assign(full_name, *alias);
         design_.signal_by_name_.insert_or_assign(full_name, *alias);
+        ElaboratedDesign::record_alias_owner(design_.alias_owners_, full_name,
+            materialization_owner(materialization)); // gate BE H5
+        record_signal(*alias);
         if (design_.roots_.size() == 1U
             && materialized_path == active_root_) {
             note_root_relative_name(
@@ -3109,6 +3174,8 @@ bool HierarchyBuilder::materialize_compiled_systemverilog_declaration(
     signal.event_variable = event_variable;
     configure_net_signal(signal, declaration, net_type.kind);
     info.hir_declaration = declaration_id;
+    ElaboratedDesign::record_owner(design_.signal_owners_,
+        design_.signal_info_.size(), materialization_owner(materialization)); // gate BE H5
     design_.signal_info_.push_back(std::move(info));
     design_.signals_.push_back(std::move(signal));
     declared_signal_names.insert(declaration.name);
@@ -3119,6 +3186,7 @@ bool HierarchyBuilder::materialize_compiled_systemverilog_declaration(
     }
     signals.emplace(full_name, id);
     design_.signal_by_name_.emplace(full_name, id);
+    record_signal(id);
     if (design_.roots_.size() == 1U) {
         note_root_relative_name(
             design_.signal_by_name_, declaration.name, id, false);

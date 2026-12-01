@@ -181,14 +181,14 @@ enum class SystemVerilogVpiArrayKind {
 // its parameters (23.10.1) on the instance's specialization, and an
 // interface typespec's actuals on the typespec (37.30); the class model
 // builds a class typespec's (37.32 detail 3) when it is asked for them.
-// `name` is the parameter's, and `parameter_scope` the full name of the
-// scope that declares the parameter object set (vpiLhs): an instance, or a
-// named block of one for a defparam (23.10.1); empty when the parameter is
-// known by its name only (an interface typespec outside an instance). The right side
-// is the constant `value` when `constant`, else the HIR expression
-// `expression` seen from the scope `scope_path`, else (a type parameter)
-// the typespec of the type the parameter has. `defparam` marks a def param,
-// whose scope is the one that holds the defparam statement.
+// `name` is the parameter's; the scope that declares the parameter object
+// set (vpiLhs: an instance, or a named block of one for a defparam,
+// 23.10.1) and the scope holding the statement are the design IR's
+// (Specialization::param_assign_scopes, parallel to these records). The
+// right side is the constant `value` when `constant`, else the HIR
+// expression `expression` seen from the holding scope, else (a type
+// parameter) the typespec of the type the parameter has. `defparam` marks
+// a def param, whose scope is the one that holds the defparam statement.
 struct SystemVerilogVpiParamAssign {
     std::string name;
     std::int64_t value { };
@@ -197,8 +197,6 @@ struct SystemVerilogVpiParamAssign {
     bool defparam { };
     bool type_parameter { };
     std::optional<std::uint32_t> expression;
-    std::string parameter_scope;
-    std::string scope_path;
 
     friend bool operator==(const SystemVerilogVpiParamAssign&,
         const SystemVerilogVpiParamAssign&) = default;

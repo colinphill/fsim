@@ -997,6 +997,13 @@ void execute_container_operation(
             : std::string { };
         return;
     }
+    // An unknown or out-of-range index of a fixed-size array reads the
+    // empty string too (7.4.6).
+    if (source.type.fixed && !operation.linear_index
+        && !fixed_index_in_range(source.type, access.read(operation.index))) {
+        access.string(operation.destination) = std::string { };
+        return;
+    }
     const auto at = source.type.fixed
         ? operation.linear_index
             ? known_index(
@@ -1177,6 +1184,12 @@ void execute_container_operation(
         }
         static_cast<void>(
             write_sparse_container_string(target, ordinal, std::string { source }));
+        return;
+    }
+    // A fixed-size array ignores a write through an unknown or
+    // out-of-range index (7.4.6).
+    if (target.type.fixed && !operation.linear_index
+        && !fixed_index_in_range(target.type, access.read(operation.index))) {
         return;
     }
     const auto at = target.type.fixed

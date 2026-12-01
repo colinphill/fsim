@@ -286,7 +286,9 @@ void HierarchyBuilder::lower_compiled_systemverilog_resolvers(
             continue;
         }
         const auto process = program->process.id;
-        design_.append_process_record(std::move(program->process));
+        // Named in its net's scope (gate BE H5).
+        design_.append_process_record(std::move(program->process),
+            ElaboratedDesign::owner_of(design_.signal_owners_, signal));
         VhdlSignalResolver resolver {
             process, program->input, program->output, net_drivers };
         resolver.systemverilog_nettype = true;

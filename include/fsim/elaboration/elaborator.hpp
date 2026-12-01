@@ -3,6 +3,7 @@
 
 #include "fsim/elaboration/coverage_inventory.hpp"
 #include "fsim/elaboration/storage_key.hpp"
+#include "fsim/elaboration/occurrence.hpp"
 #include "fsim/frontend/design.hpp"
 #include "fsim/runtime/simir.hpp"
 #include "fsim/runtime/simir_driver_inventory.hpp"
@@ -27,6 +28,7 @@
 #include <span>
 #include <string>
 #include <map>
+#include <tuple>
 #include <set>
 #include <string_view>
 #include <unordered_map>
@@ -1008,6 +1010,10 @@ struct VhdlProtectedObjectInfo {
     std::string nominal_type;
     std::vector<VhdlProtectedMemberInfo> members;
     frontend::SourceSpan declaration_span;
+    // A variable of a process or subprogram: `name` is its storage key (the
+    // occurrence's path and the declaration), not a hierarchical name
+    // (gate BE H5).
+    bool storage_key_name { };
 };
 
 /// The interface-handle table of the hierarchy builder (instance path ->
@@ -1481,6 +1487,17 @@ struct VpiCalleeInfo {
     semantic::OriginId dpi { };
 };
 
+// The scopes of a VPI parameter assignment (IEEE 1800-2023 37.28; gate BE
+// H5): the one declaring the parameter it sets, and the one holding the
+// statement (an override's instance statement, a defparam).
+struct ParamAssignOccurrences {
+    std::optional<OccurrenceId> parameter;
+    std::optional<OccurrenceId> holder;
+    // The named blocks below `parameter` that declare the parameter (IEEE
+    // 1800-2023 9.3.5, 23.10.1), outermost first, by their names.
+    std::vector<support::SymbolId> parameter_blocks;
+};
+
 struct SpecializationInfo {
     SpecializationId id { };
     std::string unit;
@@ -1490,6 +1507,9 @@ struct SpecializationInfo {
     // lowering path is ported.
     std::optional<semantic::UnitId> source_unit;
     std::optional<semantic::InstanceId> source_instance;
+    // The instance's occurrence while the design is built (gate BE H3); not
+    // saved, and none once the design is published.
+    std::optional<OccurrenceId> occurrence;
     std::optional<semantic::SourceSpanId> source_span;
     std::optional<semantic::OriginId> origin;
     std::vector<runtime::simir::ProcessId> processes;
@@ -2417,10 +2437,14 @@ private:
         std::vector<runtime::simir::Process>* consumed_processes = nullptr,
         const ConeFusionPlan* plan = nullptr) const;
     void finalize_signal_driver_inventory();
-    void append_process_record(runtime::simir::Process process);
+    // `owner`: the occurrence the process belongs to (gate BE H5), named by
+    // each maker from its own context; none for a process of no scope.
+    void append_process_record(runtime::simir::Process process,
+        std::optional<OccurrenceId> owner);
     void append_process_instance_record(
         std::shared_ptr<const runtime::simir::ProcessProgramTemplate> common,
-        runtime::simir::ProcessInstanceProgram instance);
+        runtime::simir::ProcessInstanceProgram instance,
+        std::optional<OccurrenceId> owner);
     void replace_process_record(
         std::size_t process, runtime::simir::Process instance);
     void rebuild_process_record(
@@ -2644,6 +2668,108 @@ private:
     // Root-relative lookup names of a single-root design (see
     // root_relative_alias_path); construction record, not saved.
     std::set<std::string, std::less<>> root_relative_alias_paths_;
+    // Construction drafts (gate BE, Block H1/H2): the elaborated occurrences
+    // and the storage of each declaration in each occurrence, keyed by HIR
+    // identity, never by path text. Cleared before the design is published.
+    OccurrenceTable occurrences_;
+    std::unordered_map<DeclarationStorageKey, runtime::simir::SignalId,
+        DeclarationStorageKeyHash> declaration_signals_;
+    std::unordered_map<DeclarationStorageKey, runtime::simir::StringObjectId,
+        DeclarationStorageKeyHash> declaration_strings_;
+    std::unordered_map<DeclarationStorageKey,
+        runtime::simir::ContainerObjectId, DeclarationStorageKeyHash>
+        declaration_containers_;
+    // The occurrence each signal, string and container object was made in,
+    // by object id (gate BE H5); an invalid id: made outside any
+    // occurrence. Construction drafts, released with the occurrence table.
+    std::vector<OccurrenceId> signal_owners_;
+    std::vector<OccurrenceId> string_owners_;
+    std::vector<OccurrenceId> container_owners_;
+    // The occurrence that owns each name the name maps give to an object
+    // made elsewhere (a port formal bound to its actual, a member named
+    // through an interface port; gate BE H5), by the name.
+    std::unordered_map<std::string, OccurrenceId> alias_owners_;
+    // The occurrence each specialization (an instance, package or primitive
+    // instance) is, by specialization id (gate BE H5).
+    std::vector<OccurrenceId> specialization_occurrences_;
+    // The occurrence each SystemC instance is, by its position in
+    // systemc_instances_ (gate BE H5).
+    std::vector<OccurrenceId> systemc_instance_occurrences_;
+    // The occurrence each process belongs to, by process index (gate BE H5);
+    // transient like the object owners.
+    std::vector<OccurrenceId> process_owners_;
+    // The SystemC instance occurrence each named SystemC object was made in
+    // (a module: its own), by its index (gate BE H5).
+    std::vector<OccurrenceId> systemc_object_owners_;
+    // The scopes of each specialization's VPI parameter assignments,
+    // parallel to SpecializationInfo::vpi_param_assigns, by specialization
+    // id (gate BE H5).
+    std::vector<std::vector<ParamAssignOccurrences>>
+        param_assign_occurrences_;
+    // The shared storage of each VHDL access type's heap (objects, then
+    // issued handles) per occurrence declaring a shared variable of it, by
+    // (occurrence, access type, handles) (gate BE H5).
+    std::map<std::tuple<std::uint32_t, std::uint32_t, bool>,
+        runtime::simir::ContainerObjectId>
+        vhdl_shared_heap_storage_;
+    static void record_alias_owner(
+        std::unordered_map<std::string, OccurrenceId>& owners,
+        const std::string& name, const std::optional<OccurrenceId> owner)
+    {
+        if (owner) {
+            owners.insert_or_assign(name, *owner);
+        }
+    }
+    // Records the occurrence that owns a new object: each maker names it
+    // from its own context (gate BE H5).
+    static void record_owner(std::vector<OccurrenceId>& owners,
+        const std::size_t object, const std::optional<OccurrenceId> owner)
+    {
+        if (!owner) {
+            return;
+        }
+        if (owners.size() <= object) {
+            owners.resize(object + 1U);
+        }
+        owners[object] = *owner;
+    }
+    // The occurrence that owns an object, if recorded (gate BE H5).
+    [[nodiscard]] static std::optional<OccurrenceId> owner_of(
+        const std::vector<OccurrenceId>& owners, const std::size_t object)
+    {
+        if (object >= owners.size() || !owners[object].valid()) {
+            return std::nullopt;
+        }
+        return owners[object];
+    }
+    std::unordered_map<CompanionKey, runtime::simir::SignalId,
+        CompanionKeyHash> signal_companions_;
+    std::unordered_map<CompanionKey, runtime::simir::ContainerObjectId,
+        CompanionKeyHash> container_companions_;
+    // The object pool of each VHDL protected type (by the type definition
+    // id of its body, or of the type when it has none).
+    std::unordered_map<std::uint32_t, runtime::simir::ContainerObjectId>
+        vhdl_protected_pools_;
+    // The interface instance handle each interface port of a child
+    // occurrence is bound to, and each handle's interface instance
+    // occurrence (gate BE H3, IEEE 1800-2023 25.5).
+    std::unordered_map<InterfacePortKey, std::uint64_t, InterfacePortKeyHash>
+        interface_port_handles_;
+    std::unordered_map<std::uint64_t, OccurrenceId>
+        interface_handle_occurrences_;
+    // The handles of the instances of each interface (by SystemVerilog unit
+    // id), in elaboration order: what a virtual interface of its type may
+    // designate (25.9).
+    std::unordered_map<std::uint32_t, std::vector<std::uint64_t>>
+        interface_handles_by_unit_;
+    // The interface declaration each modport expression alias of a bound
+    // interface port names (25.5.4).
+    std::unordered_map<InterfacePortAliasKey, semantic::DeclarationId,
+        InterfacePortAliasKeyHash>
+        interface_port_aliases_;
+    // The signal each clockvar's name reads (14.3), by occurrence.
+    std::unordered_map<ClockvarKey, runtime::simir::SignalId, ClockvarKeyHash>
+        clockvar_signals_;
     // Construction drafts. Cleared before the design is published.
     PrefixIndexedNameMap<runtime::simir::SignalId> signal_by_name_;
     PrefixIndexedNameMap<runtime::simir::StringObjectId> string_by_name_;
@@ -2679,6 +2805,12 @@ private:
     std::unordered_map<std::string,
         std::vector<std::pair<std::int32_t, runtime::simir::SignalId>>>
         event_array_by_name_;
+    // The same by the array declaration's storage in its occurrence (gate
+    // BE H3): what a hierarchical name of the array reaches.
+    std::unordered_map<DeclarationStorageKey,
+        std::vector<std::pair<std::int32_t, runtime::simir::SignalId>>,
+        DeclarationStorageKeyHash>
+        event_arrays_;
     // Construction draft: the elements of an interface instance array by
     // the array's full path, outermost index first and each dimension from
     // its left bound, so the array named as a whole (`bus_array`) or sliced

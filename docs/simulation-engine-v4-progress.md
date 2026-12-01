@@ -6855,3 +6855,39 @@ The gate ran on a fresh CI-Release tree (`build/bd2-gate-release`: clang-22, -O3
 - nvc gensub7 and vhdl-compliance tb_099 fail as in the baselines.
 - The spelling ratchets report 0 sites.
 
+
+## Gate BE rounds 1-3: elaboration occurrences instead of path strings (2026-12-01)
+
+Gate BE (Block H) replaces the elaborator's hierarchical path strings with a table of occurrences, one per elaborated scope, and moves every consumer that found a parent, a storage object or a callee by its name text onto that table. Rounds 1-3 are in this commit; round 4 (H6 removal check, the `::` spelling rework, F-BE-06 and the BD2 carry-over items F-K-V160, F-K-V31 and F-K-V28) and the Release gate follow.
+
+**Round 1 (H1, H2).** `OccurrenceTable` gives every instance, generate block, package and root one `OccurrenceId`, keyed by parent, kind, HIR identity and indices. Storage the elaborator made per declaration is keyed by occurrence and declaration (`DeclarationStorageKey`) instead of by its path. Found and fixed: F-BE-01 (an SV generate under an unnamed `else` did not see the enclosing block's declarations), F-BE-02 (a VHDL shared variable of protected type in a loop generate was one object for every iteration, 14.5.3), F-BE-03 (container records found by reverse linear scans).
+
+**Round 2 (H3, H3b).** Analysis records a hierarchical name as components (a name and the index expressions of each); elaboration walks the occurrence table component by component and never parses the text. Defparam chains and the VPI parameter assignments read occurrences. Found and fixed: F-BE-04, F-BE-05, F-BE-08 (an upward name by the interface's own name inside a task called through a port, 23.8: was ELAB-HIR-001, now resolves as xsim does), plus the next-gate-found rows NGF-SV-CLS, NGF-SV-SAMPLED and NGF-VHDL-SHAPE.
+
+**Round 3 (H4, H5, F70/90, F119, 46-BE).**
+- H4: virtual-interface candidates, interface ports and their array elements (25.5), modport prototypes and exported callables resolve by occurrence.
+- H5: elaboration records the owning occurrence of every signal, string, container, process and SystemC object where it is created. DesignIR 24 publishes the hierarchy scope table (`HierarchyScope`) and the scope of each instance, object and process; the design IR, VCD/FST names, the VPI builder (objects and processes), VHPI, `$scope` and the debug C API read parents and leaf names from it. Runtime 145 deletes the path strings of the VPI parameter-assignment record.
+- F70/90: mailboxes and semaphores reached by hierarchical references (`u.mb.put(x)`, 23.6) lower.
+- F119: a parameter of a loop-generate iteration (`u.g[1].R`) reads by occurrence.
+- 46-BE: the callable frame key is a typed key whose receiver is an occurrence, not text.
+- Found and fixed: F-BE-07 and F-BE-10 (VHDL PSL weak `next` and weak SEREs cut off by the end of the run were failures, 4.4.5, 6.2.3), F-BE-09 (15.4.9: put and try_put take a value assignment compatible with the mailbox type, get and peek an equivalent one, as the owner decided), F-BE-11 to F-BE-14 (mailbox element forms and real/integral conversion on put), `core_mixed` (a bare `generate` region was given a scope with its parent's path), and two verify-only gaps of the new scope check (a kept VHDL elaboration scratch signal and the object pool of a VHDL-2019 protected allocator are bookkeeping storage with no hierarchical name).
+
+**Changed results:**
+- Debug C API: every generate block is a scope, and its signals and processes sit under it. Before, a generate block appeared only when an instance sat inside it. The owner accepted this (fsim's own API, no LRM).
+- `vif.sub.f()` dispatches on the nested instance `sub` names (25.9). xsim 2025.2.1 runs every such call on one instance (recorded as X-BE-02).
+- VHDL PSL `fsim.application.vhdl_psl`: attempts whose weak obligation outlives the run are vacuous, not failures; the pinned report count moves from 30 to 21 (F-BE-07, F-BE-10; LRM-conforming).
+- A parameterized mailbox rejects a put of a value that is not assignment compatible and a get or peek of a non-equivalent type (FSIM-ELAB-SVSYNC-005).
+
+**Validation** (d8-dbglibs, `FSIM_VERIFY_LOOKUP_INDEXES=1`, v4): full ctest 3833/3833, UVM 123/123; werror-debug (Debug -Werror) builds clean. The corpora match the BD2 final baselines:
+
+| Suite | Passed / in scope (BD2 final) | Passed / in scope (BE R3) | Excluded |
+|---|---:|---:|---:|
+| vests | 3642 / 3642 | 3642 / 3642 | 6 |
+| nvc | 1250 / 1252 | 1250 / 1252 | 230 |
+| vhdl-compliance | 62 / 63 | 62 / 63 | 9 |
+| ivtest | 2620 / 2620 | 2620 / 2620 | 291 |
+| sv-tests | 1460 / 1460 | 1460 / 1460 | 37 |
+| verilator | not run (not a gate BE corpus) | | |
+
+- nvc gensub7 and vhdl-compliance tb_099 fail as in the baselines (row NGF-VHDL-GENERIC).
+- The spelling ratchets report 0 sites.

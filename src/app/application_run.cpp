@@ -1391,6 +1391,51 @@ struct VcdPortKind {
                                 : std::optional { found->second };
 }
 
+// The trace name of a design object by its scopes (gate BE H5): the names
+// of the scopes from the root down to the object's, and its own name; none
+// for an object outside the scope table.
+struct DesignTraceName {
+    std::vector<std::string_view> scopes;
+    std::string_view path;
+    std::string_view reference;
+
+    [[nodiscard]] runtime::TraceHierarchicalName name() const noexcept
+    {
+        return { path, scopes, reference };
+    }
+};
+
+[[nodiscard]] std::optional<DesignTraceName> design_trace_name(
+    const semantic::design::DesignIr& design,
+    const semantic::design::Object& object)
+{
+    if (!object.scope) {
+        return std::nullopt;
+    }
+    DesignTraceName result;
+    for (auto scope = object.scope; scope;
+         scope = design.scopes()[scope->value()].parent) {
+        result.scopes.push_back(design.scopes()[scope->value()].name);
+    }
+    std::ranges::reverse(result.scopes);
+    result.path = design.path(object.path);
+    result.reference = object.name;
+    return result;
+}
+
+[[nodiscard]] runtime::TraceSignalId add_fst_trace_variable(
+    runtime::TraceDeclarationBuilder& builder,
+    const runtime::TraceHierarchicalName& name,
+    const elaboration::SignalInfo& signal,
+    const semantic::Language language,
+    const runtime::TraceSourceMetadata& source)
+{
+    const auto type = fst_trace_type(signal, language);
+    return builder.add_typed_variable(
+        name, type.kind, signal.width, type.scalar_kind,
+        type.canonical_metadata, source);
+}
+
 [[nodiscard]] runtime::TraceSignalId add_fst_trace_variable(
     runtime::TraceDeclarationBuilder& builder,
     const std::string_view name,
@@ -1533,6 +1578,12 @@ std::unique_ptr<TraceState> attach_trace(
             const auto trace_path = fst_object
                 ? std::string_view { fst_object->path }
                 : design_path;
+            // The name's components from the scope table; the canonical FST
+            // name of an object outside its owning instance's path is
+            // split as text.
+            const auto structured = design_trace_name(
+                simulation.design_ir(), object);
+
             const auto [existing, inserted]
                 = trace_signal_by_path.try_emplace(
                     std::string { trace_path }, signal_id);
@@ -1553,12 +1604,32 @@ std::unique_ptr<TraceState> attach_trace(
                 auto& primary = trace->signal_trace_ids[signal.id];
                 runtime::TraceSignalId declaration;
                 if (*format == project::TraceFormat::fst) {
+                    const bool by_scope = structured
+                        && fst_object->path == design_path;
+                    if (by_scope) {
+                        declaration = primary.value == 0
+                            ? add_fst_trace_variable(declaration_builder,
+                                  structured->name(), signal,
+                                  specialization->language, fst_object->source)
+                            : declaration_builder.add_alias(
+                                  structured->name(), primary,
+                                  fst_object->source);
+                    } else {
+                        declaration = primary.value == 0
+                            ? add_fst_trace_variable(declaration_builder,
+                                  fst_object->path, signal,
+                                  specialization->language,
+                                  fst_object->source)
+                            : declaration_builder.add_alias(
+                                  fst_object->path, primary,
+                                  fst_object->source);
+                    }
+                } else if (structured) {
                     declaration = primary.value == 0
-                        ? add_fst_trace_variable(declaration_builder,
-                              fst_object->path, signal,
-                              specialization->language, fst_object->source)
+                        ? declaration_builder.add_variable(structured->name(),
+                              signal.width, signal.systemverilog_scalar)
                         : declaration_builder.add_alias(
-                              fst_object->path, primary, fst_object->source);
+                              structured->name(), primary);
                 } else {
                     declaration = primary.value == 0
                         ? declaration_builder.add_variable(design_path,

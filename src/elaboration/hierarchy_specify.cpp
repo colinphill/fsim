@@ -532,31 +532,37 @@ void HierarchyBuilder::activate_compiled_systemverilog_defparams(
                 compiled_source_span(*compiled_, defparam.source));
             continue;
         }
+        // The scopes below the base the path names, by their names (gate
+        // BE H3b): the target is the scope they reach.
         std::vector<std::string> below;
-        auto target_path = std::optional<std::string> { *base };
+        auto target = base->chain;
+        auto target_text = base->path;
         for (std::size_t index = 1U; index + 1U < segments.size(); ++index) {
             below.push_back(segments[index].text);
-            *target_path += '.';
-            *target_path += segments[index].text;
+            target.push_back({
+                systemverilog_occurrence_name(segments[index].name),
+                segments[index].indices });
+            target_text += '.';
+            target_text += segments[index].text;
         }
+        const auto owner_scope = defparam_frame_scope_chain(
+            defparam_scope_frames_.size() - 1U, hierarchy_prefix);
         // A defparam that a pass before resolved to another target: its
         // name, resolved before the hierarchy was complete, resolves
         // differently in the elaborated hierarchy (23.10.4.2).
-        // BD2 E1 R2: the first external defparam by (source, owner path),
+        // BD2 E1 R2: the first external defparam by (source, owner scope),
         // from the map set_external_defparams builds.
         const auto earlier_found = external_defparam_first_by_key_.find(
-            std::make_pair(defparam.source.value(),
-                std::string { hierarchy_prefix }));
+            std::make_pair(defparam.source.value(), owner_scope));
         const auto* const earlier
             = earlier_found == external_defparam_first_by_key_.end()
             ? nullptr
             : &external_defparams_[earlier_found->second];
-        if (earlier != nullptr
-            && earlier->target_path != *target_path) {
+        if (earlier != nullptr && earlier->target != target) {
             report("FSIM-ELAB-DEFPARAM-007",
                 "defparam '" + written + "' resolved to '"
-                    + earlier->target_path + "' before the hierarchy was "
-                      "elaborated but resolves to '" + *target_path
+                    + earlier->target_text + "' before the hierarchy was "
+                      "elaborated but resolves to '" + target_text
                     + "' in the elaborated hierarchy",
                 compiled_source_span(*compiled_, defparam.source));
             continue;
@@ -564,12 +570,10 @@ void HierarchyBuilder::activate_compiled_systemverilog_defparams(
         // A defparam in or under a generate block instance or an array of
         // instances changes no parameter outside that hierarchy (23.10.1).
         if (const auto hierarchy = defparam_enclosing_hierarchy(hierarchy_prefix);
-            hierarchy && *target_path != *hierarchy
-            && !(target_path->size() > hierarchy->size()
-                && target_path->starts_with(*hierarchy)
-                && (*target_path)[hierarchy->size()] == '.')) {
+            hierarchy && target != hierarchy->chain
+            && !defparam_chain_below(target, hierarchy->chain)) {
             report("FSIM-ELAB-DEFPARAM-006",
-                "defparam '" + written + "' in '" + *hierarchy
+                "defparam '" + written + "' in '" + hierarchy->path
                     + "' changes a parameter outside that generate block "
                       "or instance array element",
                 compiled_source_span(*compiled_, defparam.source));
@@ -581,41 +585,44 @@ void HierarchyBuilder::activate_compiled_systemverilog_defparams(
         // instance's) is elaborated before or apart from it: the next
         // elaboration pass applies the defparam from the root (the order of
         // IEEE 1800-2023 23.10.4.1, elaborate()).
-        if (const auto& holder = defparam_scope_frames_.back().path;
-            !(target_path->size() > holder.size()
-                && target_path->starts_with(holder)
-                && (*target_path)[holder.size()] == '.')) {
+        if (!defparam_chain_below(target,
+                occurrence_name_chain(defparam_scope_frames_.back().occurrence))) {
             std::string error;
             const auto value = evaluate_hir_systemverilog_value(
                 specialization, defparam.value, error);
             deferred_external_defparams_.push_back({
-                *target_path,
-                *base,
-                below,
+                std::move(target),
+                std::move(base->chain),
+                std::move(below),
+                std::move(target_text),
                 segments.back().text,
                 defparam.value,
                 defparam.source,
                 std::make_shared<const semantic::SpecializedHirUnit>(specialization),
+                owner_scope,
                 std::string { hierarchy_prefix },
                 value ? value->canonical() : std::string { },
             });
             continue;
         }
         active_compiled_systemverilog_defparams_.push_back({
-            std::move(*target_path),
+            std::move(target),
             std::move(segments.back().text),
             defparam.value,
             defparam.source,
             &specialization,
             false,
             std::string { hierarchy_prefix },
-            std::move(*base),
+            std::move(base->chain),
             std::move(below),
+            std::move(target_text),
+            owner_scope,
         });
     }
 }
 
-std::optional<std::string> HierarchyBuilder::resolve_defparam_target_scope(
+std::optional<HierarchyBuilder::DefparamScope>
+HierarchyBuilder::resolve_defparam_target_scope(
     const std::span<const DefparamSegment> segments,
     const std::string_view defparam_scope) const
 {
@@ -623,12 +630,21 @@ std::optional<std::string> HierarchyBuilder::resolve_defparam_target_scope(
         return std::nullopt;
     }
     const auto& first = segments.front();
-    // The scope `scope` of instance `frame` holds a scope named by the first
-    // segment: an instance (or an element of an instance array) or a
-    // generate block instance declared there. The path of that scope.
-    const auto named_in = [&](const DefparamScopeFrame& frame,
+    const DefparamStep first_step {
+        systemverilog_occurrence_name(first.name), first.indices };
+    // The scope `scope` of instance `frame` (at `level`) holds a scope named
+    // by the first segment: an instance (or an element of an instance
+    // array) or a generate block instance declared there. That scope.
+    const auto named_in = [&](const std::size_t level,
+                              const DefparamScopeFrame& frame,
                               const std::string_view scope)
-        -> std::optional<std::string> {
+        -> std::optional<DefparamScope> {
+        const auto instance_scope = [&] {
+            auto chain = defparam_frame_scope_chain(level, scope);
+            chain.push_back(first_step);
+            return DefparamScope {
+                std::string { scope } + "." + first.text, std::move(chain) };
+        };
         const auto instance_named = [&](const semantic::InstanceId id) {
             const auto instance = compiled_->find_instance(id);
             return instance && instance->systemverilog != nullptr
@@ -636,13 +652,15 @@ std::optional<std::string> HierarchyBuilder::resolve_defparam_target_scope(
         };
         if (scope == frame.path
             && std::ranges::any_of(frame.unit->instances, instance_named)) {
-            return std::string { scope } + "." + first.text;
+            return instance_scope();
         }
-        for (const auto& occurrence : *frame.occurrences) {
-            if (occurrence.path == scope
-                && std::ranges::any_of(occurrence.region->instances, instance_named)) {
-                return std::string { scope } + "." + first.text;
-            }
+        if (const auto position = frame.generate_positions.find(scope);
+            position != frame.generate_positions.end()
+            && position->second < frame.occurrences->size()
+            && std::ranges::any_of(
+                (*frame.occurrences)[position->second].region->instances,
+                instance_named)) {
+            return instance_scope();
         }
         for (const auto& occurrence : *frame.occurrences) {
             if (occurrence.parent_path != scope || occurrence.path == scope
@@ -655,7 +673,8 @@ std::optional<std::string> HierarchyBuilder::resolve_defparam_target_scope(
                     ? first.indices.size() == 1U
                         && first.indices.front() == occurrence.genvar_value
                     : first.indices.empty()) {
-                return occurrence.path;
+                return DefparamScope { occurrence.path,
+                    defparam_frame_scope_chain(level, occurrence.path) };
             }
         }
         return std::nullopt;
@@ -668,8 +687,11 @@ std::optional<std::string> HierarchyBuilder::resolve_defparam_target_scope(
         if (scope == frame.path) {
             return std::nullopt;
         }
-        for (const auto& occurrence : *frame.occurrences) {
-            if (occurrence.path == scope && occurrence.parent_path != scope) {
+        if (const auto position = frame.generate_positions.find(scope);
+            position != frame.generate_positions.end()
+            && position->second < frame.occurrences->size()) {
+            const auto& occurrence = (*frame.occurrences)[position->second];
+            if (occurrence.parent_path != scope) {
                 return std::string_view { occurrence.parent_path };
             }
         }
@@ -680,7 +702,7 @@ std::optional<std::string> HierarchyBuilder::resolve_defparam_target_scope(
         const auto& frame = defparam_scope_frames_[level];
         for (std::optional<std::string_view> current { scope }; current;
              current = enclosing(frame, *current)) {
-            if (auto found = named_in(frame, *current)) {
+            if (auto found = named_in(level, frame, *current)) {
                 return found;
             }
         }
@@ -689,13 +711,14 @@ std::optional<std::string> HierarchyBuilder::resolve_defparam_target_scope(
         if (first.indices.empty()
             && (frame.unit->name == first.name
                 || (frame.top_level && frame.path == first.name))) {
-            return frame.path;
+            return DefparamScope { frame.path,
+                occurrence_name_chain(frame.occurrence) };
         }
         // The other top-level instances (23.3.1, 23.8 c).
         if (frame.top_level && first.indices.empty()
             && std::ranges::find(top_level_names_, first.name)
                 != top_level_names_.end()) {
-            return first.name;
+            return DefparamScope { first.name, { first_step } };
         }
         // The instantiating scope of the parent instance (23.8 b, c).
         if (frame.top_level || frame.instantiating_scope.empty() || level == 0U) {
@@ -714,12 +737,12 @@ void HierarchyBuilder::set_external_defparams(
     for (std::size_t index = 0U; index < external_defparams_.size(); ++index) {
         external_defparam_first_by_key_.try_emplace(
             std::make_pair(external_defparams_[index].source.value(),
-                external_defparams_[index].owner_path),
+                external_defparams_[index].owner_scope),
             index);
     }
     for (const auto& external : external_defparams_) {
         active_compiled_systemverilog_defparams_.push_back({
-            external.target_path,
+            external.target,
             external.parameter,
             external.expression,
             external.source,
@@ -728,6 +751,8 @@ void HierarchyBuilder::set_external_defparams(
             external.owner_path,
             external.base,
             external.below,
+            external.target_text,
+            external.owner_scope,
         });
     }
 }
@@ -740,14 +765,15 @@ void HierarchyBuilder::report_unmatched_external_defparams()
         const auto& active = active_compiled_systemverilog_defparams_[index];
         if (!active.matched) {
             report("FSIM-ELAB-DEFPARAM-002",
-                "unknown defparam hierarchical target '" + active.target_path
+                "unknown defparam hierarchical target '" + active.target_text
                     + "." + active.parameter + "'",
                 compiled_source_span(*compiled_, active.source));
         }
     }
 }
 
-std::optional<std::string> HierarchyBuilder::defparam_enclosing_hierarchy(
+std::optional<HierarchyBuilder::DefparamScope>
+HierarchyBuilder::defparam_enclosing_hierarchy(
     const std::string_view defparam_scope) const
 {
     if (defparam_scope_frames_.empty()) {
@@ -755,21 +781,78 @@ std::optional<std::string> HierarchyBuilder::defparam_enclosing_hierarchy(
     }
     // The defparam's own scope is a generate block instance.
     if (defparam_scope != defparam_scope_frames_.back().path) {
-        return std::string { defparam_scope };
+        return DefparamScope { std::string { defparam_scope },
+            defparam_frame_scope_chain(
+                defparam_scope_frames_.size() - 1U, defparam_scope) };
     }
     for (auto level = defparam_scope_frames_.size(); level-- != 0U;) {
         const auto& frame = defparam_scope_frames_[level];
         if (frame.array_element) {
-            return frame.path;
+            return DefparamScope { frame.path,
+                occurrence_name_chain(frame.occurrence) };
         }
         if (frame.top_level || frame.instantiating_scope.empty() || level == 0U) {
             break;
         }
         if (frame.instantiating_scope != defparam_scope_frames_[level - 1U].path) {
-            return frame.instantiating_scope;
+            return DefparamScope { frame.instantiating_scope,
+                defparam_frame_scope_chain(
+                    level - 1U, frame.instantiating_scope) };
         }
     }
     return std::nullopt;
+}
+
+DefparamChain HierarchyBuilder::occurrence_name_chain(
+    const OccurrenceId id) const
+{
+    DefparamChain chain;
+    for (std::optional<OccurrenceId> current { id }; current;) {
+        const auto& occurrence = design_.occurrences_.at(*current);
+        if (occurrence.kind == OccurrenceKind::root) {
+            chain.push_back({ occurrence.name, { } });
+            break;
+        }
+        // A scope that adds no name is named through its parent (27.5).
+        if (occurrence.adds_scope) {
+            chain.push_back({ occurrence.name, occurrence.indices });
+        }
+        current = occurrence.parent;
+    }
+    std::ranges::reverse(chain);
+    return chain;
+}
+
+DefparamChain HierarchyBuilder::defparam_frame_scope_chain(
+    const std::size_t level, const std::string_view scope) const
+{
+    const auto& frame = defparam_scope_frames_.at(level);
+    auto chain = occurrence_name_chain(frame.occurrence);
+    if (scope == frame.path) {
+        return chain;
+    }
+    // A generate block occurrence of the instance: the blocks from the
+    // instance's own scope down to it (27.4, 27.6).
+    const auto& occurrences = *frame.occurrences;
+    const auto found = frame.generate_positions.find(scope);
+    // (The collection moves away once the instance's children exist.)
+    if (found == frame.generate_positions.end()
+        || found->second >= occurrences.size()) {
+        return chain;
+    }
+    DefparamChain blocks;
+    for (std::optional<std::size_t> position { found->second }; position;) {
+        const auto& occurrence = occurrences.at(*position);
+        if (occurrence.adds_scope) {
+            blocks.push_back({ systemverilog_occurrence_name(occurrence.name),
+                occurrence.region->kind == semantic::sv::GenerateKind::iterative
+                    ? std::vector<std::int64_t> { occurrence.genvar_value }
+                    : std::vector<std::int64_t> { } });
+        }
+        position = occurrence.parent;
+    }
+    chain.insert(chain.end(), blocks.rbegin(), blocks.rend());
+    return chain;
 }
 
 void HierarchyBuilder::validate_verilog_specify(

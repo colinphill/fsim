@@ -187,6 +187,141 @@ public:
     [[nodiscard]] static bool row_backed(
         const ElaboratedDesign& design) noexcept;
 
+    /// The occurrence table of a freshly elaborated design (gate BE H5:
+    /// the design IR publishes its scopes); empty for a loaded design.
+    [[nodiscard]] static const OccurrenceTable& occurrences(
+        const ElaboratedDesign& design) noexcept
+    {
+        return design.occurrences_;
+    }
+    /// The signals of declarations by (occurrence, declaration, role).
+    [[nodiscard]] static const auto& declaration_signals(
+        const ElaboratedDesign& design) noexcept
+    {
+        return design.declaration_signals_;
+    }
+    /// The strings and containers of declarations, likewise.
+    [[nodiscard]] static const auto& declaration_strings(
+        const ElaboratedDesign& design) noexcept
+    {
+        return design.declaration_strings_;
+    }
+    [[nodiscard]] static const auto& declaration_containers(
+        const ElaboratedDesign& design) noexcept
+    {
+        return design.declaration_containers_;
+    }
+    /// Move the occurrence table, the declaration-keyed storage, the owners
+    /// and the alias name sets (none of them in the saved state) to a design
+    /// rebuilt from
+    /// `from`'s state, which keeps its object ids (gate BE H5).
+    static void move_occurrence_tables(
+        ElaboratedDesign& from, ElaboratedDesign& to) noexcept
+    {
+        to.occurrences_ = std::move(from.occurrences_);
+        to.declaration_signals_ = std::move(from.declaration_signals_);
+        to.declaration_strings_ = std::move(from.declaration_strings_);
+        to.declaration_containers_ = std::move(from.declaration_containers_);
+        to.signal_owners_ = std::move(from.signal_owners_);
+        to.string_owners_ = std::move(from.string_owners_);
+        to.container_owners_ = std::move(from.container_owners_);
+        to.alias_owners_ = std::move(from.alias_owners_);
+        to.specialization_occurrences_
+            = std::move(from.specialization_occurrences_);
+        to.systemc_instance_occurrences_
+            = std::move(from.systemc_instance_occurrences_);
+        to.process_owners_ = std::move(from.process_owners_);
+        to.systemc_object_owners_ = std::move(from.systemc_object_owners_);
+        to.param_assign_occurrences_
+            = std::move(from.param_assign_occurrences_);
+        to.vhdl_shared_heap_storage_
+            = std::move(from.vhdl_shared_heap_storage_);
+        // Which names are lookup or storage names, not hierarchical ones:
+        // not in the saved state either.
+        to.storage_alias_paths_ = std::move(from.storage_alias_paths_);
+        to.root_relative_alias_paths_
+            = std::move(from.root_relative_alias_paths_);
+    }
+    /// Release the occurrence table and the declaration-keyed storage once
+    /// the design IR is built: no later phase reads them.
+    static void release_occurrence_tables(ElaboratedDesign& design) noexcept
+    {
+        design.occurrences_ = OccurrenceTable { };
+        design.declaration_signals_.clear();
+        design.declaration_strings_.clear();
+        design.declaration_containers_.clear();
+        design.signal_owners_ = { };
+        design.string_owners_ = { };
+        design.container_owners_ = { };
+        design.alias_owners_ = { };
+        design.specialization_occurrences_ = { };
+        design.systemc_instance_occurrences_ = { };
+        design.process_owners_ = { };
+        design.systemc_object_owners_ = { };
+        design.param_assign_occurrences_ = { };
+        design.vhdl_shared_heap_storage_ = { };
+    }
+    /// The occurrence each object was made in (gate BE H5), by object id;
+    /// shorter than the object table when the last objects have none.
+    [[nodiscard]] static const std::vector<OccurrenceId>& signal_owners(
+        const ElaboratedDesign& design) noexcept
+    {
+        return design.signal_owners_;
+    }
+    [[nodiscard]] static const std::vector<OccurrenceId>& string_owners(
+        const ElaboratedDesign& design) noexcept
+    {
+        return design.string_owners_;
+    }
+    [[nodiscard]] static const std::vector<OccurrenceId>& container_owners(
+        const ElaboratedDesign& design) noexcept
+    {
+        return design.container_owners_;
+    }
+    [[nodiscard]] static const std::unordered_map<std::string, OccurrenceId>&
+    alias_owners(const ElaboratedDesign& design) noexcept
+    {
+        return design.alias_owners_;
+    }
+    /// The occurrence each process belongs to (gate BE H5), by process
+    /// index; shorter than the process table when the last have none.
+    [[nodiscard]] static const std::vector<OccurrenceId>& process_owners(
+        const ElaboratedDesign& design) noexcept
+    {
+        return design.process_owners_;
+    }
+    /// The SystemC instance occurrence each named SystemC object was made
+    /// in (a module: its own), by its index (gate BE H5).
+    [[nodiscard]] static const std::vector<OccurrenceId>&
+    systemc_object_owners(const ElaboratedDesign& design) noexcept
+    {
+        return design.systemc_object_owners_;
+    }
+    /// The occurrence of each SystemC instance (gate BE H5), by its
+    /// position in systemc_instances().
+    [[nodiscard]] static const std::vector<OccurrenceId>&
+    systemc_instance_occurrences(const ElaboratedDesign& design) noexcept
+    {
+        return design.systemc_instance_occurrences_;
+    }
+    /// The scopes of each specialization's VPI parameter assignments, by
+    /// specialization id (gate BE H5).
+    [[nodiscard]] static const std::vector<std::vector<ParamAssignOccurrences>>&
+    param_assign_occurrences(const ElaboratedDesign& design) noexcept
+    {
+        return design.param_assign_occurrences_;
+    }
+    [[nodiscard]] static const std::vector<OccurrenceId>&
+    specialization_occurrences(const ElaboratedDesign& design) noexcept
+    {
+        return design.specialization_occurrences_;
+    }
+    [[nodiscard]] static std::optional<OccurrenceId> owner_of(
+        const std::vector<OccurrenceId>& owners, const std::size_t object)
+    {
+        return ElaboratedDesign::owner_of(owners, object);
+    }
+
     /// The region graph over every process with complete accesses, as the
     /// driver inventory and the static-kernel planner use it. A row-backed
     /// design caches it on its row table, keyed by the signal and container

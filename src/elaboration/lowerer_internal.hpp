@@ -20,6 +20,7 @@
 #include "fsim/support/vhdl_standard_declaration.hpp"
 #include "fsim/support/vhdl_standard_enumeration.hpp"
 
+#include <source_location>
 #include <stdexcept>
 #include <array>
 #include <chrono>
@@ -27,6 +28,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <tuple>
 #include <memory>
 #include <set>
 #include <span>
@@ -452,6 +454,9 @@ struct InterfaceReceiver {
 
     Kind kind { };
     std::string text;
+    // The instance's occurrence, when the path was resolved to one (gate BE
+    // H3); the walk of a hierarchical name in the callee starts there.
+    std::optional<OccurrenceId> occurrence { };
 
     [[nodiscard]] static InterfaceReceiver named(std::string_view name)
     {
@@ -478,14 +483,23 @@ struct InterfaceReceiver {
             ? text
             : std::string { hierarchy } + "." + text;
     }
-    // A string that tells receivers apart in frame keys.
+    // A string that tells receivers apart in frame keys: the instance's
+    // occurrence (gate BE 46-BE), else the receiver's text.
     [[nodiscard]] std::string key() const
     {
+        if (occurrence) {
+            return std::to_string(static_cast<unsigned>(kind)) + ":o"
+                + std::to_string(occurrence->value());
+        }
         return std::to_string(static_cast<unsigned>(kind)) + ":"
             + std::to_string(text.size()) + ":" + text;
     }
-    [[nodiscard]] friend bool operator==(const InterfaceReceiver&,
-        const InterfaceReceiver&) = default;
+    // The occurrence is the path's: receivers compare by path.
+    [[nodiscard]] friend bool operator==(
+        const InterfaceReceiver& left, const InterfaceReceiver& right) noexcept
+    {
+        return left.kind == right.kind && left.text == right.text;
+    }
 };
 
 // Thrown where lowering on a thread of the parallel lowering stage would
@@ -545,6 +559,82 @@ private:
     std::array<std::size_t, 6> allocations_ { };
 };
 
+// A lowering table keyed by hierarchy path text (gate BE H3/H6): reads it
+// as the map it views, and each lookup that finds a key prints the call
+// site on the hir-hierarchical trace channel. The occurrence keys replace
+// every site it prints; H6 deletes the tables when it prints nothing.
+template <typename Map>
+class PathKeyedTableView {
+public:
+    PathKeyedTableView() = default;
+    PathKeyedTableView(const Map* map) noexcept : map_ { map } { }
+    PathKeyedTableView& operator=(const Map* map) noexcept
+    {
+        map_ = map;
+        return *this;
+    }
+    [[nodiscard]] bool operator==(std::nullptr_t) const noexcept
+    {
+        return map_ == nullptr;
+    }
+    [[nodiscard]] explicit operator bool() const noexcept
+    {
+        return map_ != nullptr;
+    }
+    [[nodiscard]] const PathKeyedTableView* operator->() const noexcept
+    {
+        return this;
+    }
+    [[nodiscard]] const Map& operator*() const noexcept { return *map_; }
+    [[nodiscard]] const Map* get() const noexcept { return map_; }
+    [[nodiscard]] typename Map::const_iterator find(const std::string& key,
+        const std::source_location where
+        = std::source_location::current()) const
+    {
+        const auto found = map_->find(key);
+        if (found != map_->end()) {
+            note(key, where);
+        }
+        return found;
+    }
+    [[nodiscard]] bool contains(const std::string& key,
+        const std::source_location where
+        = std::source_location::current()) const
+    {
+        const auto found = map_->contains(key);
+        if (found) {
+            note(key, where);
+        }
+        return found;
+    }
+    [[nodiscard]] typename Map::const_iterator begin() const noexcept
+    {
+        return map_->begin();
+    }
+    [[nodiscard]] typename Map::const_iterator end() const noexcept
+    {
+        return map_->end();
+    }
+    // A scan of the whole table (no key): the site, once per call.
+    void note_scan(const std::source_location where
+        = std::source_location::current()) const
+    {
+        note("<scan>", where);
+    }
+
+private:
+    static void note(const std::string& key, const std::source_location& where)
+    {
+        if (support::trace_enabled(support::TraceChannel::hir_hierarchical)) {
+            support::trace(support::TraceChannel::hir_hierarchical,
+                "path table: " + std::string { where.file_name() } + ":"
+                    + std::to_string(where.line()) + " '" + key + "'");
+        }
+    }
+
+    const Map* map_ { };
+};
+
 class Lowerer final {
 public:
     Lowerer(
@@ -572,6 +662,17 @@ public:
         noexcept;
     void set_hir_container_declaration_bindings(
         const ContainerDeclarationBindings* bindings) noexcept;
+    // The elaborated occurrence whose processes this Lowerer lowers (gate
+    // BE, Block H1); its path is the `hierarchy` they are lowered with.
+    void set_occurrence(const std::optional<OccurrenceId> occurrence) noexcept
+    {
+        occurrence_ = occurrence;
+    }
+    // The occurrence the processes it lowers belong to (gate BE H5).
+    [[nodiscard]] std::optional<OccurrenceId> occurrence() const noexcept
+    {
+        return occurrence_;
+    }
     // The signals that local ports of a component bound with a port map
     // denote while the binding map's conversions are lowered (IEEE
     // 1076-2019 14.5.4, 7.3.2.1): the instance's actual of each local port,
@@ -614,6 +715,12 @@ public:
                 handles),
             types, instance_units, exports, design_element_instances);
     }
+    // The builder's occurrence-keyed interface tables (gate BE H2/H3).
+    void set_occurrence_interface_tables(
+        const OccurrenceInterfaceTables* const tables) noexcept
+    {
+        occurrence_interface_tables_ = tables;
+    }
     // The reverse index of the interface-handle table: a table without its
     // index is a setup error (every setter caller passes the builder's map).
     [[nodiscard]] const SystemVerilogInterfaceHandleMap&
@@ -640,8 +747,11 @@ public:
         const std::unordered_set<std::string>* declared) noexcept;
     // The interface type bound to a generic `interface` port of this
     // instance, or empty.
+    // `occurrence`: the interface instance the receiver names, by its
+    // analysis record (gate BE R3 port half); the path text verifies it.
     [[nodiscard]] std::string hir_generic_interface_type(
-        std::string_view receiver) const;
+        std::string_view receiver,
+        std::optional<OccurrenceId> occurrence = std::nullopt) const;
     void diagnose_hir_systemverilog_file_process(
         semantic::ProcessId process, std::string_view hierarchy = { });
     [[nodiscard]] std::optional<semantic::SourceSpanId>
@@ -912,7 +1022,14 @@ public:
     lower_hir_vhdl_block_guard(semantic::StatementId statement,
         semantic::DeclarationId guard, std::string_view hierarchy);
 
-    [[nodiscard]] std::vector<Process> take_generated_processes();
+    // A process lowering made on the side (an implicit signal's driver, a
+    // procedural continuous assignment's): with the occurrence it belongs
+    // to (gate BE H5).
+    struct GeneratedProcess {
+        Process process;
+        std::optional<OccurrenceId> owner;
+    };
+    [[nodiscard]] std::vector<GeneratedProcess> take_generated_processes();
     // Notes the callable a user task or function call of this instance is
     // bound to, for the VPI (IEEE 1800-2023 37.42, 37.38); `receiver` names
     // the instance that owns it as the call profiles do (empty for this
@@ -1965,6 +2082,12 @@ private:
     // (5.3.2.2, 16.3).
     void check_hir_vhdl_shaped_string_bounds(
         ContainerRegisterId value, const frontend::SourceSpan& span);
+    // Fails the run unless a non-null index range of a one-dimensional
+    // array of `designated`'s type lies in that type's index subtype
+    // (5.3.2.2): NATURAL for the STD.STANDARD vectors but STRING (16.3).
+    void check_hir_vhdl_shaped_index_subtype(ContainerRegisterId value,
+        const semantic::vhdl::SubtypeIndication& designated,
+        semantic::ScopeId scope, const frontend::SourceSpan& span);
     // A STRING value whose bounds no static subtype gives (a named
     // aggregate, a call, a value held as text), as a shaped value; nullopt
     // when `profile` is not a STRING (with `converted`, another array of
@@ -2374,6 +2497,14 @@ private:
         std::size_t width { };
         frontend::ValueDomain domain { frontend::ValueDomain::Logic4 };
     };
+    // `vif.m` through the analysis record: each interface instance's member
+    // by occurrence (gate BE H3); none for the forms it does not take.
+    // `settled` is set when the record names an object that is neither a
+    // virtual interface nor a class handle: no virtual interface member.
+    [[nodiscard]] std::optional<HirVirtualInterfaceMember>
+    hir_virtual_interface_member_keyed(
+        const semantic::sv::HierarchicalName& reference,
+        bool& settled) const;
     // The virtual interface type of a declaration, through type aliases
     // (IEEE 1800-2017 25.9, 6.18).
     [[nodiscard]] std::optional<semantic::sv::TypeReference>
@@ -2403,6 +2534,39 @@ private:
     hir_virtual_interface_candidates(HirVirtualInterfaceMember result,
         const semantic::sv::TypeReference& virtual_type,
         const std::string& member) const;
+    // The same by path text: the verify oracle of the occurrence route (gate
+    // BE H4).
+    [[nodiscard]] std::optional<HirVirtualInterfaceMember>
+    hir_virtual_interface_candidates_by_text(HirVirtualInterfaceMember result,
+        const semantic::sv::TypeReference& virtual_type,
+        const std::string& member) const;
+    // An elaborated instance of an interface: its handle, occurrence and
+    // display path (gate BE H4).
+    struct HirInterfaceInstance {
+        std::uint64_t handle { };
+        OccurrenceId occurrence;
+        std::string_view path;
+    };
+    // The instances of interface `definition` a virtual interface of
+    // `virtual_type` may designate (IEEE 1800-2023 25.9): those of the
+    // specialization its parameters name (every instance when none of those
+    // is elaborated), in display path order.
+    [[nodiscard]] std::vector<HirInterfaceInstance> hir_interface_instances_of(
+        const semantic::sv::Unit& definition,
+        const semantic::sv::TypeReference& virtual_type) const;
+    // The storage `member` (`m`, `sub.m`, `m.field`, a clocking block `cb`
+    // or clockvar `cb.x`) names inside interface instance `occurrence` of
+    // `definition`: its signal, and the packed field's offset and width.
+    [[nodiscard]] std::optional<std::tuple<SignalId, std::uint64_t,
+        std::uint64_t>>
+    hir_interface_member_place(OccurrenceId occurrence,
+        const semantic::sv::Unit& definition, std::string_view member) const;
+    // The interface instance (handle and occurrence) `member` names inside
+    // interface instance `occurrence`: a nested instance or an interface
+    // port's actual (25.3, 25.5).
+    [[nodiscard]] std::optional<std::pair<std::uint64_t, OccurrenceId>>
+    hir_interface_member_instance(OccurrenceId occurrence,
+        const semantic::sv::Unit& definition, std::string_view member) const;
     [[nodiscard]] std::optional<RegisterId> lower_hir_virtual_interface_read(
         const HirVirtualInterfaceMember& member);
     [[nodiscard]] std::optional<RegisterId> lower_hir_virtual_interface_handle(
@@ -2447,16 +2611,26 @@ private:
     hir_vhdl_discrete_subtype_choice(semantic::ExpressionId expression) const;
     [[nodiscard]] std::optional<semantic::ExpressionId>
     hir_systemverilog_parameter_member(semantic::ExpressionId expression) const;
+    // One instance a virtual interface dispatch tests: the designated
+    // instance's handle, and the instance the call runs on (its path and
+    // occurrence; inside the designated one for `vif.sub.f()`).
+    struct HirInterfaceDispatchInstance {
+        std::uint64_t handle { };
+        std::string path;
+        std::optional<OccurrenceId> occurrence;
+    };
     [[nodiscard]] std::optional<std::pair<semantic::DeclarationId,
-        std::vector<std::pair<std::uint64_t, std::string>>>>
+        std::vector<HirInterfaceDispatchInstance>>>
     hir_virtual_interface_instances(const InterfaceReceiver& receiver,
         semantic::ScopeId scope = { }) const;
     // Tests a virtual interface `handle` against each instance of its
     // interface type (IEEE 1800-2017 25.9) and emits the matching
     // instance's call through `emit(path)`.
+    // `emit` lowers the call on one instance: its receiver, which carries
+    // the occurrence the instance's handle names (gate BE H3).
     [[nodiscard]] bool lower_hir_virtual_interface_dispatch(RegisterId handle,
-        const std::vector<std::pair<std::uint64_t, std::string>>& instances,
-        const std::function<bool(const std::string&)>& emit);
+        const std::vector<HirInterfaceDispatchInstance>& instances,
+        const std::function<bool(InterfaceReceiver)>& emit);
     // The specialization whose property initializers an implicit constructor
     // is lowering, and the callable that was active when they began.
     struct HirInitializerContext {
@@ -2525,6 +2699,18 @@ private:
     [[nodiscard]] std::optional<std::uint64_t>
     hir_systemverilog_interface_handle(
         semantic::ExpressionId expression) const;
+    // The interface instance an element select (`pair[1]`, `grid[1][2]`)
+    // names, by its analysis record (gate BE H3): an inner nullopt when it
+    // names an occurrence that is no interface instance; nullopt when the
+    // record decides nothing.
+    [[nodiscard]] std::optional<std::optional<OccurrenceId>>
+    hir_interface_element_occurrence(
+        const semantic::sv::Expression& element) const;
+    // The same by the expression's path text (gate BE H3: what the
+    // occurrence route above does not take, and its verify oracle).
+    [[nodiscard]] std::optional<std::uint64_t>
+    hir_systemverilog_interface_handle_text(
+        semantic::ExpressionId expression) const;
     // The elements of an interface instance array, or of a slice of one,
     // an expression names (`bus_array`, `bus_array[1:2]`): each element's
     // handle, instance path and indices, from the array's left bound;
@@ -2544,6 +2730,9 @@ private:
     [[nodiscard]] bool hir_virtual_interface_instance_matches(
         const semantic::sv::TypeReference& virtual_type,
         std::string_view instance_path) const;
+    [[nodiscard]] bool hir_virtual_interface_specialization_matches(
+        const semantic::sv::TypeReference& virtual_type,
+        const SpecializationInfo* specialization) const;
     [[nodiscard]] std::optional<std::vector<semantic::sv::Sensitivity>>
     hir_default_clocking_event() const;
     [[nodiscard]] std::optional<std::size_t> hir_loop_iteration_count(
@@ -2798,6 +2987,8 @@ private:
     hir_vhdl_constant_string_literal_range(semantic::ExpressionId actual);
     [[nodiscard]] bool hir_vhdl_predefined_string_type(
         const semantic::vhdl::SubtypeIndication& subtype) const;
+    [[nodiscard]] std::optional<semantic::ExpressionId>
+    hir_vhdl_qualified_operand_value(semantic::ExpressionId expression_id) const;
     [[nodiscard]] std::optional<semantic::vhdl::SubtypeIndication>
     hir_vhdl_qualified_integer_vector_subtype(
         semantic::ExpressionId expression) const;
@@ -2984,7 +3175,9 @@ private:
         semantic::ExpressionId receiver) const;
     // Creates a protected object's anchor and registry entry.
     ContainerObjectId create_hir_vhdl_protected_anchor(const std::string& name,
-        const std::string& type_name, const frontend::SourceSpan& source);
+        const std::string& type_name, const frontend::SourceSpan& source,
+        // The occurrence that owns the anchor (gate BE H5).
+        std::optional<OccurrenceId> owner);
     // The anchor of the protected object `object` names in `scope`.
     [[nodiscard]] std::optional<ContainerObjectId> hir_vhdl_protected_anchor(
         std::string_view object, semantic::ScopeId scope,
@@ -3024,6 +3217,13 @@ private:
         semantic::DeclarationId declaration,
         const semantic::vhdl::Declaration& variable);
     [[nodiscard]] std::string hir_vhdl_local_protected_key(
+        semantic::DeclarationId declaration) const;
+    // The design storage key of the protected object a process or
+    // subprogram variable declares in this Lowerer's occurrence (gate BE
+    // H-PO); none without an occurrence. Verify mode checks the
+    // occurrence is the one `hierarchy_` displays.
+    [[nodiscard]] std::optional<DeclarationStorageKey>
+    hir_vhdl_local_protected_storage_key(
         semantic::DeclarationId declaration) const;
     void load_hir_vhdl_protected_caches(
         std::span<const HirVhdlProtectedMember> members,
@@ -3953,6 +4153,27 @@ private:
         std::optional<HirConstantSelection> selection = std::nullopt);
     // The implicit signal S'DELAYED(T) (IEEE 1076-2008 16.2.3) when the
     // lowering already made it; nullopt before.
+    // The storage object elaboration made for `signal` in `role` (Block
+    // H2). Under FSIM_VERIFY_LOOKUP_INDEXES=1 it also finds the object by
+    // `signal`'s name plus `verify_suffix`, the lookup it replaces, and
+    // aborts when the two differ.
+    // The record of container object `id`: the table is dense by id (no
+    // search; verify mode checks the last record with that id, the search
+    // it replaces).
+    // A callable run on another instance (`u.t()`, `ifc.f()`, IEEE
+    // 1800-2023 23.8, 25.7) is active: names denote that instance's objects.
+    [[nodiscard]] bool hir_receiver_frame() const noexcept
+    {
+        return active_hir_callable_
+            && *active_hir_callable_ < hir_callable_frames_.size()
+            && !hir_callable_frames_[*active_hir_callable_]
+                    .interface_receiver.empty();
+    }
+    [[nodiscard]] const ContainerObjectInfo* container_object_info(
+        ContainerObjectId id) const;
+    [[nodiscard]] std::optional<SignalId> signal_companion(SignalId signal,
+        CompanionRole role, std::uint64_t parameter,
+        std::uint64_t element, std::string_view verify_suffix) const;
     [[nodiscard]] std::optional<SignalId> existing_vhdl_delayed_signal(
         SignalId source, runtime::SimulationTick duration) const;
     // The implicit signal S'DELAYED(T) a name in a sensitivity set denotes
@@ -4082,6 +4303,32 @@ private:
         // The property's declared type.
         const semantic::sv::TypeReference* type { };
     };
+    // What hir_mailbox_put_compatible compares of a message type's
+    // equivalence class (6.22.2, 6.22.3): recorded where the class is
+    // formed, never read back from its identity text.
+    struct HirMailboxTypeClass {
+        enum class Category : std::uint8_t {
+            other,
+            packed,
+            real,
+            enumeration,
+            class_handle,
+            unpacked,
+            string,
+        };
+        Category category { Category::other };
+        // A real type: shortreal rather than real or realtime.
+        bool short_real { };
+        // A class handle: its class specialization.
+        std::optional<std::uint32_t> class_specialization { };
+        // An unpacked array: whether it has one dimension, whether that is
+        // a fixed-size, dynamic array or queue (no associative array) and
+        // a dynamic array or queue, and its element's class digest.
+        bool single_dimension { };
+        bool listed { };
+        bool resizable { };
+        std::uint64_t element { };
+    };
     // A typed mailbox's element: a string, or a packed type of `width`
     // bits (IEEE 1800-2017 15.4.9). Reports FSIM-ELAB-SVSYNC-002 with
     // `message` when the element has neither form.
@@ -4094,6 +4341,11 @@ private:
         // An unpacked array, structure or union element: one container
         // value per message (15.4).
         std::optional<runtime::simir::ContainerType> container { };
+        // A parameterized mailbox: its element type's equivalence class
+        // (6.22.2, hir_mailbox_message_of_type), 0 where unknown.
+        std::uint64_t type { };
+        // What put compatibility compares of that class.
+        HirMailboxTypeClass type_class { };
     };
     // A message put into or taken from a typeless mailbox: its kind, width
     // and the identity of its type's equivalence class (6.22.2).
@@ -4102,10 +4354,22 @@ private:
         std::uint32_t width { };
         std::uint64_t type { };
         std::optional<runtime::simir::ContainerType> container { };
+        // The equivalence class `type` digests (6.22.2), and what put
+        // compatibility compares of it.
+        std::string identity { };
+        HirMailboxTypeClass type_class { };
     };
+    [[nodiscard]] bool hir_mailbox_put_compatible(
+        const HirMailboxTypeClass& element,
+        const HirMailboxTypeClass& argument) const;
     [[nodiscard]] std::optional<HirMailboxMessage>
     hir_typeless_mailbox_message(semantic::ExpressionId message,
-        const frontend::SourceSpan& span);
+        const frontend::SourceSpan& span, bool report_unknown = true);
+    [[nodiscard]] std::optional<HirMailboxMessage> hir_mailbox_message_of_type(
+        std::optional<semantic::ExpressionId> message,
+        const std::optional<semantic::sv::TypeReference>& declared,
+        semantic::ScopeId declared_scope, std::optional<bool> sign_override,
+        const frontend::SourceSpan* refusal_span);
     [[nodiscard]] bool lower_hir_mailbox_copy_out(
         semantic::ExpressionId target, RegisterId value);
     [[nodiscard]] std::optional<std::uint32_t> hir_mailbox_stream_width(
@@ -4113,6 +4377,50 @@ private:
     [[nodiscard]] std::optional<HirMailboxElement> hir_mailbox_element(
         const semantic::sv::TypeReference* mailbox_type,
         std::string_view message, const frontend::SourceSpan& span);
+    // A semaphore or mailbox method `method` of the handle in `receiver`,
+    // whose declared type is `receiver_type` (IEEE 1800-2023 15.3, 15.4).
+    // `type_unit` / `type_scope`: where that type is read when another
+    // instance declares the handle (23.6).
+    [[nodiscard]] HirSynchronizationAttempt lower_hir_synchronization_method(
+        const semantic::sv::TypeReference* receiver_type, RegisterId receiver,
+        support::BuiltinMethod method,
+        std::span<const semantic::ExpressionId> arguments,
+        const frontend::SourceSpan& span, std::size_t expected_width,
+        const semantic::SpecializedHirUnit* type_unit = nullptr,
+        std::optional<semantic::ScopeId> type_scope = std::nullopt);
+    // The mailbox or semaphore variable the first `count` components of a
+    // hierarchical name denote (23.6): its declared type, storage, and the
+    // unit and scope that type is read in. None for any other object.
+    struct HirHierarchicalSynchronizationReceiver {
+        const semantic::sv::TypeReference* type { };
+        std::optional<SignalId> storage;
+        const semantic::SpecializedHirUnit* type_unit { };
+        semantic::ScopeId type_scope;
+        // The mailbox or semaphore type a typedef `type` names (6.18).
+        std::optional<semantic::sv::TypeReference> resolved { };
+        [[nodiscard]] const semantic::sv::TypeReference* reference() const
+        {
+            return resolved ? &*resolved : type;
+        }
+    };
+    // The built-in mailbox or semaphore type a typedef names (`typedef
+    // mailbox #(string) s_mbox;`, 6.18, 15.4.9), held in `resolved`; else
+    // `type` itself.
+    [[nodiscard]] const semantic::sv::TypeReference* hir_synchronization_reference(
+        const semantic::sv::TypeReference* type,
+        std::optional<semantic::sv::TypeReference>& resolved,
+        semantic::ScopeId scope) const;
+    [[nodiscard]] std::optional<HirHierarchicalSynchronizationReceiver>
+    hir_hierarchical_synchronization_receiver(
+        const semantic::sv::HierarchicalName& recorded,
+        std::size_t count) const;
+    // A task call `u.mb.put(x);` of a mailbox or semaphore method through
+    // a hierarchical name (15.3, 15.4, 23.6): none when the call is not
+    // one; else whether it lowered.
+    [[nodiscard]] std::optional<bool>
+    lower_hir_hierarchical_synchronization_task(
+        const semantic::sv::Statement& input,
+        const frontend::SourceSpan& span);
     [[nodiscard]] HirSynchronizationAttempt
     lower_hir_synchronization_expression(
         semantic::ExpressionId expression,
@@ -5588,6 +5896,35 @@ private:
     hir_class_property_profile(
         semantic::ExpressionId expression,
         bool string_property = false) const;
+    // An object's property whose sampled value an assertion or a sampled
+    // value function reads (IEEE 1800-2023 16.5.1): its profile and the
+    // generated signal that samples it (none: the chain starts at an
+    // automatic handle or `this`); `failed` when one was reported.
+    struct HirSampledProperty {
+        HirClassPropertyProfile property;
+        std::optional<SignalId> signal;
+        bool failed { };
+    };
+    [[nodiscard]] std::optional<HirSampledProperty> hir_sampled_class_property(
+        semantic::ExpressionId expression);
+    void emit_sampled_property_presence_check(
+        const HirSampledProperty& sampled, RegisterId sample);
+    [[nodiscard]] bool report_assertion_class_property(
+        const HirClassPropertyProfile& property,
+        semantic::ExpressionId expression);
+    [[nodiscard]] RegisterId lower_hir_sampled_class_property_read(
+        const HirSampledProperty& sampled, std::size_t expected_width);
+    // The generated signal of each sampled chain: receiver (max: a static
+    // property), properties, value width, 2-state.
+    using SampledPropertyKey = std::tuple<SignalId, std::vector<std::string>,
+        std::uint32_t, bool>;
+    std::map<SampledPropertyKey, SignalId> sampled_property_signals_;
+    [[nodiscard]] std::optional<semantic::ExpressionId>
+    hir_declaration_initializer_value(semantic::DeclarationId declaration);
+    // By unit: declaration -> the value its initializer process assigns.
+    std::unordered_map<std::uint32_t,
+        std::unordered_map<std::uint32_t, semantic::ExpressionId>>
+        declaration_initializer_values_;
     // A member of a packed structure class property (`c.p.a`, IEEE
     // 1800-2017 7.2, 8.5): the property access and the member's position.
     struct HirClassPropertyMember {
@@ -5633,6 +5970,11 @@ private:
     // imported package variable.
     [[nodiscard]] std::optional<SignalId> hir_named_signal(
         const std::string& name, semantic::ScopeId scope,
+        std::uint64_t source_order = 0U);
+    // The same for an event control's direct identifier: a selected name
+    // (`dif.clk`) through its analysis record first (gate BE H3).
+    [[nodiscard]] std::optional<SignalId> hir_sensitivity_signal(
+        const semantic::sv::Sensitivity& sensitivity, semantic::ScopeId scope,
         std::uint64_t source_order = 0U);
     [[nodiscard]] bool lower_hir_class_string_property_write(
         semantic::ExpressionId target, StringRegisterId value);
@@ -6063,6 +6405,12 @@ private:
     };
     [[nodiscard]] std::optional<HirInterfaceFunctionProfile>
     hir_interface_function_profile(
+        semantic::ExpressionId expression,
+        semantic::ScopeId process_scope) const;
+    // The resolution by the receiver's text that the one above verifies
+    // and falls back to (gate BE H3: deleted at H6).
+    [[nodiscard]] std::optional<HirInterfaceFunctionProfile>
+    hir_interface_function_profile_by_text(
         semantic::ExpressionId expression,
         semantic::ScopeId process_scope) const;
     struct HirCallableType {
@@ -6773,6 +7121,11 @@ private:
     // scope is not within an instance declaring it.
     [[nodiscard]] std::optional<std::string> hir_class_instance_path(
         std::string_view declaration_identity) const;
+    // The innermost instance occurrence around the scope being lowered, by
+    // the occurrence tables (gate BE H3): its path when its unit is `unit`,
+    // none when it is another's; nullopt when the tables cannot tell.
+    [[nodiscard]] std::optional<std::optional<std::string>>
+    hir_class_instance_occurrence_path(semantic::UnitId unit) const;
     // The unit the members of class specialization `specialization` are
     // lowered in (gate BD2 K4). Its base is the root unit
     // (the current one, or the root a class unit was derived from: class
@@ -6817,8 +7170,33 @@ private:
     // Calls `visit` with each full path a hierarchical name can denote, in
     // lookup order (callee instance, enclosing scopes outward, top; only the
     // top for `$root.`), until it returns true; whether it did.
+    // `callee_base`, when given, is the instance a body run on a receiver
+    // runs in (an interface port's connected instance, 25.3), searched
+    // first; only the verify oracles give it.
     bool hir_walk_hierarchical_name(std::string_view name,
-        const std::function<bool(const std::string&)>& visit) const;
+        const std::function<bool(const std::string&)>& visit,
+        std::string_view callee_base = { }) const;
+    // The occurrence walk of a hierarchical name analysis recorded (gate BE
+    // H3, IEEE 1800-2023 23.6-23.8): calls `visit` with each (occurrence,
+    // declaration) the name can denote, in the order hir_walk_hierarchical_name
+    // offers paths, and the full path it stands for (display), until `visit`
+    // returns true. None when the name has a form the walk does not take yet
+    // (then the caller uses the text walk); else whether `visit` accepted one.
+    // With `members`, the object may be followed by member selects and
+    // carry element indices: `visit` also gets the position of the object's
+    // component and its evaluated indices. An object with no declaration
+    // (a clockvar, 14.3) comes with its signal and no declaration.
+    [[nodiscard]] std::optional<bool> hir_walk_occurrence_hierarchical_name(
+        const semantic::sv::HierarchicalName& reference,
+        const std::function<bool(OccurrenceId, semantic::DeclarationId,
+            const std::string&, std::size_t,
+            const std::vector<std::int64_t>&, std::optional<SignalId>)>&
+            visit,
+        bool members = false) const;
+    // The value storage of the object a walk reached.
+    [[nodiscard]] std::optional<SignalId> hir_walk_object_signal(
+        OccurrenceId occurrence, semantic::DeclarationId declaration,
+        std::optional<SignalId> direct) const;
     // The specialization of the class a handle named hierarchically
     // (`s2.m`, or an element `s2.arr[1]` of an array or queue of handles)
     // holds, from the type its instance declares it with (IEEE 1800-2023
@@ -6892,8 +7270,15 @@ private:
         };
     };
     // The packed member `path` of a structure parameter value (7.2.1).
+    // A parameter `name` of the generate block `occurrence` (a loop
+    // iteration's, its genvar bound; IEEE 1800-2023 27.4, 23.6), evaluated in
+    // the block's own unit.
+    [[nodiscard]] std::optional<HirHierarchicalParameter>
+    hir_generate_block_parameter_value(
+        OccurrenceId occurrence, std::string_view name) const;
     [[nodiscard]] std::optional<HirHierarchicalParameter>
     hir_parameter_member_slice(const HirHierarchicalParameter& whole,
+        std::optional<OccurrenceId> owner_occurrence,
         std::string_view owner_instance, semantic::UnitId unit,
         std::string_view formal, std::string_view path) const;
     // The signal an external name denotes (IEEE 1076-2008 8.7), checked
@@ -6916,6 +7301,28 @@ private:
     };
     [[nodiscard]] bool hir_is_interface_hierarchical_path(
         std::string_view name) const;
+    // The same for the name expression `expression` written as `name`: from
+    // the occurrence tables (gate BE H3), else the text answer (traced),
+    // cross-checked in verify mode.
+    [[nodiscard]] bool hir_is_interface_hierarchical_path(
+        std::string_view name, semantic::ExpressionId expression) const;
+    // Whether the name passes through an interface instance or port, from
+    // the occurrences; nullopt when they cannot tell.
+    [[nodiscard]] std::optional<bool> hir_occurrence_names_through_interface(
+        std::string_view name, semantic::ExpressionId expression) const;
+    // The occurrence the first `count` components of a hierarchical name
+    // name (gate BE H3): looked up from the scope being lowered outward
+    // (23.8), an interface port naming the interface instance bound to it
+    // (25.5); nullopt when they name no occurrence. `indices` holds each
+    // component's evaluated indices.
+    [[nodiscard]] std::optional<OccurrenceId> hir_hierarchical_prefix_occurrence(
+        const semantic::sv::HierarchicalName& reference, std::size_t count,
+        const std::vector<std::vector<std::int64_t>>& indices) const;
+    // The evaluated indices of each component; nullopt when one is not
+    // constant.
+    [[nodiscard]] std::optional<std::vector<std::vector<std::int64_t>>>
+    hir_hierarchical_component_indices(
+        const semantic::sv::HierarchicalName& reference) const;
     [[nodiscard]] bool hir_interface_path_has_lexical_root_binding(
         semantic::ExpressionId expression) const;
     // Whether the first segment of `name` names a virtual interface handle
@@ -6924,6 +7331,17 @@ private:
         std::string_view name, semantic::ScopeId scope) const;
     [[nodiscard]] std::optional<HirHierarchicalSignalMember>
     hir_hierarchical_signal_member(semantic::ExpressionId expression) const;
+    // The text walk the member resolution above falls back to (gate BE H3:
+    // deleted at H6).
+    [[nodiscard]] std::optional<HirHierarchicalSignalMember>
+    hir_hierarchical_signal_member_by_text(
+        semantic::ExpressionId expression) const;
+    // The member `member_names` select of element `element_indices` of
+    // `signal` (IEEE 1800-2023 7.2, 7.4).
+    [[nodiscard]] std::optional<HirHierarchicalSignalMember>
+    hir_hierarchical_member_of(SignalId signal,
+        std::vector<std::int64_t> element_indices,
+        std::span<const std::string_view> member_names) const;
     // A parameter or local parameter of a selected, non-loop generate block
     // of this unit named by its block labels (`blk.P`, IEEE 1800-2017 27.6).
     [[nodiscard]] std::optional<HirHierarchicalParameter>
@@ -7077,6 +7495,8 @@ private:
         bool is_signed { };
         std::optional<semantic::ExpressionId> expression;
         std::vector<std::pair<std::uint32_t, bool>> references;
+        // The expression reads `iterator.index` (7.12.4).
+        bool uses_index { };
     };
     struct HirContainerKeyValue {
         std::optional<RegisterId> value;
@@ -7091,16 +7511,21 @@ private:
         const std::vector<std::pair<std::uint32_t, bool>>& references,
         const runtime::simir::ContainerType& type,
         std::optional<RegisterId> element,
-        std::optional<StringRegisterId> text, bool bind);
+        std::optional<StringRegisterId> text, bool bind,
+        std::optional<RegisterId> index = std::nullopt);
+    /// `allow_index`: the caller evaluates the key once per element in
+    /// element order and supplies `iterator.index` (7.12.2, 7.12.4).
     [[nodiscard]] std::optional<HirContainerKey> hir_container_key(
         const runtime::simir::ContainerType& type,
         std::string_view iterator_name,
-        std::optional<semantic::ExpressionId> expression);
+        std::optional<semantic::ExpressionId> expression,
+        bool allow_index = false);
     [[nodiscard]] std::optional<HirContainerKeyValue>
     lower_hir_container_key_value(const HirContainerKey& key,
         const runtime::simir::ContainerType& type,
         std::optional<RegisterId> element,
-        std::optional<StringRegisterId> text);
+        std::optional<StringRegisterId> text,
+        std::optional<RegisterId> index = std::nullopt);
     [[nodiscard]] RegisterId lower_hir_container_key_compare(
         const HirContainerKey& key, bool equal,
         const HirContainerKeyValue& lhs, const HirContainerKeyValue& rhs);
@@ -7127,8 +7552,27 @@ private:
         support::BuiltinMethod method, runtime::simir::ContainerRegisterId source,
         const runtime::simir::ContainerType& source_type,
         std::string_view iterator_name, semantic::ExpressionId transformation);
+    // The width and signedness of a reduction's with expression, with the
+    // iterator an element (a row of a multidimensional array) and
+    // `iterator.index` of the receiver's index type (IEEE 1800-2023 7.12.3,
+    // 7.12.4); nullopt when it has no integral width.
+    struct HirContainerTransformationType {
+        std::uint32_t width { };
+        bool is_signed { };
+    };
+    [[nodiscard]] std::optional<HirContainerTransformationType>
+    hir_container_transformation_type(
+        const runtime::simir::ContainerType& source_type,
+        std::string_view iterator_name, semantic::ExpressionId transformation);
     // The with-clause expressions naming the iterator (`true` for
     // `iterator.index`).
+    /// A name in a with expression that reads `.index` of something other
+    /// than the scoped iterator's direct `.index` leaf (`item.index.m`,
+    /// `unknown.index`; IEEE 1800-2023 7.12.4), outside nested array-method
+    /// with clauses; null when there is none.
+    [[nodiscard]] const semantic::sv::Expression*
+    hir_container_invalid_index_reference(semantic::ExpressionId expression,
+        std::string_view iterator_name) const;
     [[nodiscard]] std::vector<std::pair<std::uint32_t, bool>>
     hir_container_iterator_references(semantic::ExpressionId expression,
         std::string_view iterator_name) const;
@@ -7377,18 +7821,21 @@ private:
         const std::unordered_map<std::string, std::string>* exports,
         const std::unordered_set<std::string>* design_element_instances)
         noexcept;
-    const std::unordered_map<std::string, std::uint64_t>*
+    PathKeyedTableView<std::unordered_map<std::string, std::uint64_t>>
         systemverilog_interface_handles_ { };
     // The reverse index of the same table when the builder's own table was
     // given (null otherwise: lookups then scan).
     const SystemVerilogInterfaceHandleMap* systemverilog_interface_handle_index_ {
     };
-    const std::unordered_map<std::string, SystemVerilogInterfaceInstanceType>*
+    PathKeyedTableView<
+        std::unordered_map<std::string, SystemVerilogInterfaceInstanceType>>
         systemverilog_interface_types_ { };
     // Each interface instance's specialization, by instance path: a
     // function or task called through the instance has its types
     // (IEEE 1800-2017 25.7).
-    const HirInstanceUnits* systemverilog_instance_units_ { };
+    PathKeyedTableView<HirInstanceUnits> systemverilog_instance_units_ { };
+    // The same tables by occurrence (gate BE H2/H3).
+    const OccurrenceInterfaceTables* occurrence_interface_tables_ { };
     // The paths of the module, interface and program instances among them.
     const std::unordered_set<std::string>*
         systemverilog_design_element_instances_ { };
@@ -8463,7 +8910,7 @@ private:
     std::vector<runtime::simir::Operation>
         deferred_assertion_action_effects_;
     std::optional<std::uint32_t> systemverilog_program_owner_;
-    std::vector<Process> generated_processes_;
+    std::vector<GeneratedProcess> generated_processes_;
     void record_implicit_signal_dependency(SignalId signal,
         std::uint32_t offset = 0U, std::uint32_t width = 0U);
     void record_container_object_dependency(ContainerObjectId object);
@@ -8657,6 +9104,7 @@ private:
         frontend::StandardRevision::SystemVerilog2017
     };
     std::string hierarchy_;
+    std::optional<OccurrenceId> occurrence_;
     // Labels of the named blocks enclosing the statement being lowered.
     std::vector<std::string> hir_named_blocks_;
     // `library.cell` of the unit being lowered, for %l (IEEE 1800-2017
@@ -8674,6 +9122,9 @@ private:
     mutable bool hierarchical_last_found_ { };
     mutable SignalId hierarchical_last_signal_ { };
     mutable std::string hierarchical_last_path_;
+    // Set while verify mode re-runs a text walk to compare it with the
+    // occurrence walk (gate BE H3): its own lookups are not traced.
+    mutable bool hierarchical_verifying_ { };
     // The reads of the process being lowered that went through a
     // hierarchical name; the finished process takes them into the design's
     // table (ElaboratedDesign::hierarchical_reads), where SDF net delays find
@@ -8692,7 +9143,14 @@ private:
     [[nodiscard]] std::optional<
         std::pair<semantic::DeclarationId, InterfaceReceiver>>
     hir_instance_callable(std::string_view receiver, std::string_view member,
-        bool function) const;
+        bool function,
+        // The instance occurrence the receiver names, when known (gate BE
+        // H3): taken instead of the upward search by path.
+        std::optional<OccurrenceId> receiver_occurrence = std::nullopt) const;
+    // The occurrence the receiver of a task call written with a selected
+    // name (`u.t;`) names, by its analysis record (gate BE H3).
+    [[nodiscard]] std::optional<OccurrenceId> hir_task_receiver_occurrence(
+        const semantic::sv::Statement& call) const;
     // The task or function a simple name `name` names by the upward search
     // (IEEE 1800-2023 23.8): that of the nearest enclosing instance whose
     // module declares it, with that instance as its receiver. None in a
@@ -8711,26 +9169,49 @@ private:
         std::pair<semantic::DeclarationId, InterfaceReceiver>>
     hir_exported_interface_callable(std::string_view receiver,
         semantic::DeclarationId declaration, bool function,
-        HirForkjoinBodies* forkjoin = nullptr) const;
+        HirForkjoinBodies* forkjoin = nullptr,
+        std::optional<OccurrenceId> receiver_occurrence = std::nullopt) const;
     // `bif.consumer` names interface instance `bif` through its modport
     // `consumer` (IEEE 1800-2017 25.5): the instance's name.
     [[nodiscard]] std::optional<std::string_view>
-    hir_interface_instance_through_modport(std::string_view receiver) const;
+    hir_interface_instance_through_modport(std::string_view receiver,
+        std::optional<OccurrenceId> instance_occurrence = std::nullopt) const;
     // `m1.a.t` names subroutine prototype `t` of the interface that module
     // instance `m1`'s interface port `a` connects to (IEEE 1800-2023
     // 25.7.4): the prototype, found through the elaborated port.
     [[nodiscard]] std::optional<semantic::DeclarationId>
     hir_interface_port_prototype(std::string_view receiver,
+        std::string_view member, bool function,
+        std::optional<OccurrenceId> receiver_occurrence = std::nullopt) const;
+    [[nodiscard]] std::optional<semantic::DeclarationId>
+    hir_interface_port_prototype_by_text(std::string_view receiver,
         std::string_view member, bool function) const;
+    // The occurrence the first `components - drop` components of the
+    // analysis record of name `expression` (a callee or receiver) reach
+    // (gate BE H3); none without a record or when nothing is elaborated.
+    [[nodiscard]] std::optional<OccurrenceId> hir_name_record_occurrence(
+        semantic::ExpressionId expression, std::size_t drop) const;
+    // The interface instance occurrence `occurrence` is, else none.
+    [[nodiscard]] std::optional<OccurrenceId> hir_interface_occurrence(
+        std::optional<OccurrenceId> occurrence) const;
     [[nodiscard]] std::optional<std::string> hir_systemverilog_constant_path(
         semantic::ExpressionId expression) const;
+    // `reference`: the expression whose own name `name` is, when the
+    // caller has it; its analysis record resolves it through occurrences.
+    // The object a hierarchical name selects members or elements of, through
+    // the analysis record (gate BE H3); none when the walk does not reach it.
+    [[nodiscard]] std::optional<SignalId> hir_hierarchical_object_signal(
+        semantic::ExpressionId expression) const;
     [[nodiscard]] std::optional<SignalId> hir_hierarchical_signal(
-        std::string_view name) const;
+        std::string_view name,
+        std::optional<semantic::ExpressionId> reference = std::nullopt,
+        std::source_location where = std::source_location::current()) const;
     // Resolves a hierarchical name (IEEE 1800-2023 23.8): offers `lookup`
     // each full path the name may denote, innermost scope first, until it
     // accepts one; whether one was accepted.
     bool hir_resolve_hierarchical_path(std::string_view name,
-        const std::function<bool(const std::string&)>& lookup) const;
+        const std::function<bool(const std::string&)>& lookup,
+        std::string_view callee_base = { }) const;
     [[nodiscard]] bool hir_genvar_hides_signal(
         std::string_view name, semantic::ScopeId scope) const;
 

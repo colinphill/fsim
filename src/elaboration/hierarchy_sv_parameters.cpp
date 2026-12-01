@@ -316,8 +316,8 @@ HierarchyBuilder::resolve_compiled_systemverilog_parameters(
     const semantic::CompiledUnitView& child,
     const semantic::sv::Instance& record,
     const semantic::CompiledInstanceView& instance,
-    const std::string_view child_path,
-    const semantic::SpecializedHirUnit& working_specialization)
+    const semantic::SpecializedHirUnit& working_specialization,
+    const DefparamChain& child_scope)
 {
     using Result = CompiledSystemVerilogParameterResult;
     auto result = Result { };
@@ -403,8 +403,8 @@ HierarchyBuilder::resolve_compiled_systemverilog_parameters(
         if (!assign.type_parameter && binding.expression) {
             assign.expression = binding.expression->value();
         }
-        assign.parameter_scope = std::string { child_path };
-        result.param_assigns.push_back(std::move(assign));
+        result.param_assigns.push_back(
+            { std::move(assign), std::nullopt, { }, { } });
     }
     // Of several defparams for one parameter the last one in the source
     // text applies (IEEE 1800-2023 23.10.1): they are applied in source
@@ -437,29 +437,21 @@ HierarchyBuilder::resolve_compiled_systemverilog_parameters(
         // is redefined through its scope's hierarchical name (IEEE
         // 1800-2017 23.10.1).
         std::optional<semantic::DeclarationId> scoped_parameter;
-        if (defparam.target_path != child_path) {
+        if (defparam.target != child_scope) {
             // The path's scopes below the instance, when the instance is
-            // one of the path's scopes.
-            std::optional<std::size_t> consumed;
-            auto scope = defparam.base;
-            if (scope == child_path) {
-                consumed = 0U;
+            // one of the path's scopes (gate BE H3b: by their names).
+            if (!defparam_chain_below(defparam.target, child_scope)
+                || child_scope.size() < defparam.base.size()
+                || !std::equal(defparam.base.begin(), defparam.base.end(),
+                    child_scope.begin())) {
+                continue;
             }
-            for (std::size_t index = 0U;
-                 !consumed && index < defparam.below.size()
-                 && scope.size() < child_path.size();
-                 ++index) {
-                scope += '.';
-                scope += defparam.below[index];
-                if (scope == child_path) {
-                    consumed = index + 1U;
-                }
-            }
-            if (!consumed || *consumed == defparam.below.size()) {
+            const auto consumed = child_scope.size() - defparam.base.size();
+            if (consumed >= defparam.below.size()) {
                 continue;
             }
             scoped_parameter = compiled_systemverilog_scoped_parameter(
-                child, std::span { defparam.below }.subspan(*consumed),
+                child, std::span { defparam.below }.subspan(consumed),
                 defparam.parameter);
             if (!scoped_parameter) {
                 continue;
@@ -514,7 +506,7 @@ HierarchyBuilder::resolve_compiled_systemverilog_parameters(
             add_diagnostic(
                 "FSIM-ELAB-DEFPARAM-002",
                 "unknown defparam parameter target '"
-                    + defparam.target_path + "."
+                    + defparam.target_text + "."
                     + defparam.parameter + "'",
                 defparam.source);
             continue;
@@ -530,7 +522,7 @@ HierarchyBuilder::resolve_compiled_systemverilog_parameters(
             add_diagnostic(
                 "FSIM-ELAB-DEFPARAM-002",
                 "defparam cannot override type parameter '"
-                    + defparam.target_path + "."
+                    + defparam.target_text + "."
                     + defparam.parameter + "'",
                 defparam.source);
             continue;
@@ -563,9 +555,8 @@ HierarchyBuilder::resolve_compiled_systemverilog_parameters(
         assign.name = defparam.parameter;
         assign.defparam = true;
         assign.expression = defparam.expression.value();
-        assign.parameter_scope = defparam.target_path;
-        assign.scope_path = defparam.owner_path;
-        result.param_assigns.push_back(std::move(assign));
+        result.param_assigns.push_back({ std::move(assign), std::nullopt,
+            defparam.target, defparam.owner_scope });
     }
 
     for (const auto& binding : parameter_bindings.bindings) {

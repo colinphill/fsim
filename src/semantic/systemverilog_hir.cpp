@@ -1788,6 +1788,381 @@ NamedPackedDimensions compose_over_named_shape(TypeReference& reference,
 
 } // namespace
 
+namespace {
+
+// The record of a select or index chain over a name (`g[1].e`, `u[0].v`):
+// the base name's components, each index on the component it follows,
+// each selected member as a component. None for any other expression.
+std::optional<HierarchicalName> hierarchical_chain(const Hir& hir,
+    const std::unordered_map<std::uint32_t, std::size_t>& positions,
+    const ExpressionId id)
+{
+    const auto found = positions.find(id.value());
+    if (found == positions.end()) {
+        return std::nullopt;
+    }
+    const auto& expression = hir.expressions()[found->second];
+    if (expression.kind == ExpressionKind::name) {
+        if (expression.hierarchical) {
+            return expression.hierarchical;
+        }
+        if (!expression.referenced_name
+            || !expression.referenced_name->symbol.valid()) {
+            return std::nullopt;
+        }
+        HierarchicalName base;
+        base.components.push_back({ *expression.referenced_name, { } });
+        return base;
+    }
+    const auto member = [&](HierarchicalName& chain, std::string spelling) {
+        Name name;
+        name.symbol = support::systemverilog_symbol(spelling);
+        name.spelling = std::move(spelling);
+        name.source = expression.source;
+        chain.components.push_back({ std::move(name), { } });
+    };
+    if (expression.kind == ExpressionKind::call
+        && expression.marker == support::ExpressionMarker::sv_select
+        && expression.operands.size() == 1U) {
+        auto chain = hierarchical_chain(hir, positions, expression.operands[0]);
+        if (chain) {
+            member(*chain, expression.marker_argument);
+        }
+        return chain;
+    }
+    // A method call `r.f(...)`: the method's name after its receiver's.
+    if (expression.kind == ExpressionKind::call && expression.text.starts_with('.')
+        && !expression.operands.empty()) {
+        if (!expression.hierarchical) {
+            return std::nullopt;
+        }
+        auto chain = hierarchical_chain(hir, positions, expression.operands[0]);
+        if (!chain) {
+            return std::nullopt;
+        }
+        for (const auto& component : expression.hierarchical->components) {
+            chain->components.push_back(component);
+        }
+        return chain;
+    }
+    // An index; `index.m` also selects member m of the element (the
+    // parser's combined form).
+    constexpr std::string_view indexed_member { "index." };
+    if (expression.kind == ExpressionKind::index
+        && expression.operands.size() == 2U
+        && (expression.text.empty() || expression.text == "index"
+            || expression.text.starts_with(indexed_member))) {
+        auto chain = hierarchical_chain(hir, positions, expression.operands[0]);
+        if (!chain) {
+            return std::nullopt;
+        }
+        chain->components.back().indices.push_back(expression.operands[1]);
+        if (expression.text.starts_with(indexed_member)) {
+            // The members the parser recorded after the index; a member
+            // path without them is no hierarchical name analysis records.
+            if (!expression.hierarchical) {
+                return std::nullopt;
+            }
+            for (const auto& component : expression.hierarchical->components) {
+                chain->components.push_back(component);
+            }
+        }
+        return chain;
+    }
+    return std::nullopt;
+}
+
+std::uint64_t scope_symbol_key(
+    const ScopeId scope, const support::SymbolId symbol) noexcept
+{
+    return (static_cast<std::uint64_t>(scope.value()) << 32U) | symbol.index();
+}
+
+void index_generate_regions(const std::vector<GenerateRegion>& regions,
+    std::unordered_map<std::uint32_t, ScopeId>& region_scopes)
+{
+    for (const auto& region : regions) {
+        region_scopes.try_emplace(region.declaration.value(), region.scope);
+        index_generate_regions(region.nested, region_scopes);
+    }
+}
+
+} // namespace
+
+void bind_hierarchical_names(Hir& hir, const Model& model)
+{
+    std::unordered_map<std::uint32_t, std::size_t> positions;
+    positions.reserve(hir.expressions().size());
+    for (std::size_t index { }; index < hir.expressions().size(); ++index) {
+        positions.emplace(hir.expressions()[index].id.value(), index);
+    }
+    // The chains of selects over names, recorded on the select that ends
+    // with a member.
+    std::vector<std::pair<std::size_t, HierarchicalName>> chains;
+    for (std::size_t index { }; index < hir.expressions().size(); ++index) {
+        const auto& expression = hir.expressions()[index];
+        const bool selects_member
+            = (expression.kind == ExpressionKind::call
+                  && expression.marker == support::ExpressionMarker::sv_select)
+            || (expression.kind == ExpressionKind::index
+                && expression.text.starts_with("index."))
+            || (expression.kind == ExpressionKind::call
+                && expression.text.starts_with('.')
+                && expression.hierarchical);
+        if (!selects_member) {
+            continue;
+        }
+        if (auto chain = hierarchical_chain(hir, positions, expression.id);
+            chain && chain->components.size() >= 2U) {
+            chains.emplace_back(index, std::move(*chain));
+        }
+    }
+    // An index's member list (from the parser) is no name on its own: only
+    // the chain it ends stays.
+    for (auto& expression : hir.mutable_expressions()) {
+        if (expression.kind == ExpressionKind::index
+            || (expression.kind == ExpressionKind::call
+                && expression.text.starts_with('.'))) {
+            expression.hierarchical.reset();
+        }
+    }
+    for (auto& [index, chain] : chains) {
+        hir.mutable_expressions()[index].hierarchical = std::move(chain);
+    }
+    // A simple name, or indices over one (`bus`, `bus[1][2]`), that may
+    // name an instance or an interface port as a whole (23.6, 25.5): bound
+    // below as the first component of a dotted name is, and kept only when
+    // it names one (gate BE H3). A name analysis bound to another
+    // declaration names no instance.
+    std::vector<std::size_t> single;
+    const auto names_instance_candidate = [&](const Expression& name) {
+        if (name.kind != ExpressionKind::name || name.hierarchical
+            || !name.referenced_name || !name.referenced_name->symbol.valid()
+            || name.referenced_name->class_scoped) {
+            return false;
+        }
+        if (!name.referenced_name->selected) {
+            return true;
+        }
+        const auto* const declaration
+            = hir.find_declaration(*name.referenced_name->selected);
+        return declaration != nullptr
+            && declaration->form == DeclarationForm::port
+            && !declaration->interface_type.empty();
+    };
+    for (std::size_t index { }; index < hir.expressions().size(); ++index) {
+        const auto& expression = hir.expressions()[index];
+        if (expression.hierarchical) {
+            continue;
+        }
+        const auto* base = &expression;
+        while (base->kind == ExpressionKind::index && base->operands.size() == 2U
+            && (base->text.empty() || base->text == "index")) {
+            const auto found = positions.find(base->operands[0].value());
+            if (found == positions.end()) {
+                base = nullptr;
+                break;
+            }
+            base = &hir.expressions()[found->second];
+        }
+        if (base == nullptr || !names_instance_candidate(*base)) {
+            continue;
+        }
+        if (auto chain = hierarchical_chain(hir, positions, expression.id);
+            chain && chain->components.size() == 1U) {
+            hir.mutable_expressions()[index].hierarchical = std::move(chain);
+            single.push_back(index);
+        }
+    }
+    bool any { };
+    for (const auto& expression : hir.expressions()) {
+        any = any || expression.hierarchical.has_value();
+    }
+    if (!any) {
+        return;
+    }
+    // The names each scope declares (13.3, 23.6, 27.6).
+    std::unordered_map<std::uint64_t, std::vector<std::size_t>> declarations;
+    for (std::size_t index { }; index < hir.declarations().size(); ++index) {
+        const auto& declaration = hir.declarations()[index];
+        if (declaration.symbol.valid()) {
+            declarations[scope_symbol_key(declaration.scope, declaration.symbol)]
+                .push_back(index);
+        }
+    }
+    std::unordered_map<std::uint64_t, InstanceId> instances;
+    for (const auto& instance : hir.instances()) {
+        if (!instance.anonymous && !instance.name.empty()) {
+            instances.try_emplace(scope_symbol_key(instance.scope,
+                                      support::systemverilog_symbol(instance.name)),
+                instance.id);
+        }
+    }
+    // Each named scope by its nearest named enclosing scope: unnamed
+    // blocks and processes add no level to a hierarchical name (9.3.5).
+    std::unordered_map<std::uint32_t, const Scope*> scopes_by_id;
+    for (const auto& scope : model.scopes()) {
+        scopes_by_id.emplace(scope.id.value(), &scope);
+    }
+    // An unnamed scope that declares items hides the named blocks within
+    // it (9.3.5).
+    std::unordered_set<std::uint32_t> declaring;
+    for (const auto& declaration : model.declarations()) {
+        declaring.insert(declaration.scope.value());
+    }
+    std::unordered_map<std::uint64_t, ScopeId> child_scopes;
+    for (const auto& scope : model.scopes()) {
+        if (scope.role != ScopeRole::named || scope.name.empty()) {
+            continue;
+        }
+        auto parent = scope.parent;
+        while (parent) {
+            const auto found = scopes_by_id.find(parent->value());
+            if (found == scopes_by_id.end()
+                || (found->second->role != ScopeRole::named
+                    && declaring.contains(parent->value()))) {
+                parent.reset();
+            } else if (found->second->role != ScopeRole::named) {
+                parent = found->second->parent;
+                continue;
+            }
+            break;
+        }
+        if (parent) {
+            child_scopes.try_emplace(scope_symbol_key(*parent,
+                                         support::systemverilog_symbol(scope.name)),
+                scope.id);
+        }
+    }
+    std::unordered_map<std::uint32_t, ScopeId> region_scopes;
+    for (const auto& unit : hir.units()) {
+        index_generate_regions(unit.generates, region_scopes);
+    }
+    // The clocking blocks each unit and generate block declares (14.3).
+    std::unordered_set<std::uint64_t> clocking_blocks;
+    const auto add_clocking = [&](const ScopeId scope,
+                                  const std::vector<ClockingBlock>& blocks) {
+        for (const auto& block : blocks) {
+            if (!block.name.empty()) {
+                clocking_blocks.insert(scope_symbol_key(
+                    scope, support::systemverilog_symbol(block.name)));
+            }
+        }
+    };
+    const auto add_region_clocking
+        = [&](const auto& self, const std::vector<GenerateRegion>& regions)
+        -> void {
+        for (const auto& region : regions) {
+            add_clocking(region.scope, region.clocking_blocks);
+            self(self, region.nested);
+        }
+    };
+    for (const auto& unit : hir.units()) {
+        add_clocking(unit.scope, unit.clocking_blocks);
+        add_region_clocking(add_region_clocking, unit.generates);
+    }
+    constexpr std::string_view root { "$root" };
+    for (auto& expression : hir.mutable_expressions()) {
+        if (!expression.hierarchical) {
+            continue;
+        }
+        auto& name = *expression.hierarchical;
+        name.start = HierarchicalStart::upward;
+        if (name.components.front().name.spelling == root) {
+            name.components.erase(name.components.begin());
+            name.start = HierarchicalStart::root;
+            if (name.components.empty()) {
+                expression.hierarchical.reset();
+            }
+            continue;
+        }
+        // `this.m` and `super.m` select class members (8.11, 8.15).
+        if (const auto& first = name.components.front().name.spelling;
+            first == "this" || first == "super") {
+            expression.hierarchical.reset();
+            continue;
+        }
+        const auto symbol = name.components.front().name.symbol;
+        bool member_select { };
+        // The first component from the reference's scope outward (23.8):
+        // a declaration, an instance, a named scope of an enclosing scope.
+        for (std::optional<ScopeId> scope = expression.scope;
+             scope && scope->value() < model.scopes().size()
+             && name.start == HierarchicalStart::upward && !member_select;
+             scope = model.scopes()[scope->value()].parent) {
+            const auto key = scope_symbol_key(*scope, symbol);
+            if (const auto found = declarations.find(key);
+                found != declarations.end()) {
+                const auto& declaration = hir.declarations()[found->second.front()];
+                if (declaration.form == DeclarationForm::generated) {
+                    name.start = HierarchicalStart::generate_block;
+                    name.declaration = declaration.id;
+                    if (const auto region
+                        = region_scopes.find(declaration.id.value());
+                        region != region_scopes.end()) {
+                        name.scope = region->second;
+                    }
+                } else if ((declaration.form == DeclarationForm::task
+                               || declaration.form == DeclarationForm::function)
+                    && declaration.nested_scope) {
+                    name.start = HierarchicalStart::scope;
+                    name.declaration = declaration.id;
+                    name.scope = *declaration.nested_scope;
+                } else if (declaration.form == DeclarationForm::port
+                    && !declaration.interface_type.empty()) {
+                    name.start = HierarchicalStart::interface_port;
+                    name.declaration = declaration.id;
+                } else if (declaration.type
+                    && declaration.type->virtual_interface
+                    && name.components.front().indices.empty()) {
+                    name.start = HierarchicalStart::virtual_interface;
+                    name.declaration = declaration.id;
+                } else if (declaration.form == DeclarationForm::variable
+                    || declaration.form == DeclarationForm::net
+                    || declaration.form == DeclarationForm::port) {
+                    // A data object of the scope: `s.f` selects its member
+                    // (7.2, 8.4), not a hierarchical name; the record names
+                    // the object so elaboration reads its storage, not the
+                    // name's text.
+                    name.start = HierarchicalStart::data_object;
+                    name.declaration = declaration.id;
+                } else {
+                    // A type, parameter or other item of the scope.
+                    member_select = true;
+                }
+                continue;
+            }
+            if (const auto found = instances.find(key); found != instances.end()) {
+                name.start = HierarchicalStart::instance;
+                name.instance = found->second;
+                continue;
+            }
+            if (const auto found = child_scopes.find(key);
+                found != child_scopes.end()) {
+                name.start = HierarchicalStart::scope;
+                name.scope = found->second;
+                continue;
+            }
+            if (clocking_blocks.contains(key)) {
+                name.start = HierarchicalStart::clocking_block;
+                name.scope = *scope;
+            }
+        }
+        if (member_select) {
+            expression.hierarchical.reset();
+        }
+    }
+    for (const auto index : single) {
+        auto& expression = hir.mutable_expressions()[index];
+        if (expression.hierarchical
+            && expression.hierarchical->start != HierarchicalStart::instance
+            && expression.hierarchical->start
+                != HierarchicalStart::interface_port) {
+            expression.hierarchical.reset();
+        }
+    }
+}
+
 void intern_names(Hir& hir)
 {
     intern_names_in(hir.mutable_units());

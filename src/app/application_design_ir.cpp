@@ -3,6 +3,7 @@
 #include "../elaboration/elaborated_design_process_access.hpp"
 #include "fsim/semantic/lookup_verify.hpp"
 #include "fsim/support/sva_marker.hpp"
+#include "fsim/support/symbol.hpp"
 #include "fsim/support/trace.hpp"
 
 #include <algorithm>
@@ -12,6 +13,7 @@
 #include <map>
 #include <set>
 #include <sstream>
+#include <cstdio>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -194,10 +196,14 @@ class DesignIrBuilder final {
     build_declaration_direction_index();
     add_hdl_specializations();
     add_systemc_specializations();
+    add_scopes();
     link_instance_parents();
     add_hdl_objects();
     add_systemc_objects();
+    assign_object_scopes();
+    verify_object_scopes();
     add_processes();
+    verify_process_scopes();
     add_conversions();
     build_pending_lazy_index_for_testing();
     if (!result_.rebind_path_table(std::move(paths_).freeze())) {
@@ -790,6 +796,314 @@ class DesignIrBuilder final {
     return start == 0U ? std::string{} : std::string{path.substr(0, start - 1U)};
   }
 
+  // The scopes of the elaborated hierarchy (gate BE H5), one per
+  // occurrence that adds a name: an `else` generate arm sharing its `if`
+  // arm's label adds none (IEEE 1800-2023 27.5) and is its parent's scope.
+  // A scope's name is its path below its parent scope's path: each
+  // occurrence's path extends its parent's by its own name component.
+  void add_scopes() {
+    using Access = elaboration::detail::ElaboratedDesignProcessAccess;
+    using elaboration::OccurrenceKind;
+    const auto& occurrences = Access::occurrences(elaborated_);
+    const auto& specialization_occurrences
+        = Access::specialization_occurrences(elaborated_);
+    std::vector<std::optional<di::InstanceOccurrenceId>> instance_of(
+        occurrences.size());
+    for (std::size_t index = 0; index < hdl_specialization_count_
+         && index < specialization_occurrences.size(); ++index) {
+      const auto occurrence = specialization_occurrences[index];
+      if (occurrence.valid() && occurrence.value() < instance_of.size()) {
+        instance_of[occurrence.value()] = result_.instances()[index].id;
+      }
+    }
+    // SystemC instances follow the HDL ones, in the same order.
+    const auto& systemc_occurrences
+        = Access::systemc_instance_occurrences(elaborated_);
+    for (std::size_t index = 0; index < systemc_occurrences.size()
+         && hdl_specialization_count_ + index < result_.instances().size();
+         ++index) {
+      const auto occurrence = systemc_occurrences[index];
+      if (occurrence.valid() && occurrence.value() < instance_of.size()) {
+        instance_of[occurrence.value()]
+            = result_.instances()[hdl_specialization_count_ + index].id;
+      }
+    }
+    const auto kind_of = [](const OccurrenceKind kind) {
+      switch (kind) {
+        case OccurrenceKind::root: return di::HierarchyScopeKind::root;
+        case OccurrenceKind::instance: return di::HierarchyScopeKind::instance;
+        case OccurrenceKind::generate_block:
+          return di::HierarchyScopeKind::generate_block;
+        case OccurrenceKind::package: return di::HierarchyScopeKind::package;
+        case OccurrenceKind::block_scope: return di::HierarchyScopeKind::block;
+        case OccurrenceKind::callable_scope:
+          return di::HierarchyScopeKind::callable;
+        case OccurrenceKind::package_instance_scope:
+          return di::HierarchyScopeKind::package_instance;
+        case OccurrenceKind::interface_port_scope:
+          return di::HierarchyScopeKind::interface_port;
+        case OccurrenceKind::primitive_instance:
+          return di::HierarchyScopeKind::primitive_instance;
+        case OccurrenceKind::clocking_block:
+          return di::HierarchyScopeKind::clocking_block;
+        case OccurrenceKind::systemc_instance:
+          return di::HierarchyScopeKind::instance;
+      }
+      return di::HierarchyScopeKind::root;
+    };
+    auto& scopes = result_.mutable_scopes();
+    scopes.reserve(occurrences.size());
+    scope_of_occurrence_.assign(occurrences.size(), std::nullopt);
+    for (std::size_t index = 0; index < occurrences.size(); ++index) {
+      const auto& occurrence = occurrences.at(
+          elaboration::OccurrenceId::from_index(
+              static_cast<std::uint32_t>(index)));
+      // A root nested in a SystemC module is a scope of that module.
+      const auto parent = occurrence.parent
+          ? scope_of_occurrence_[occurrence.parent->value()]
+          : occurrence.enclosing
+          ? scope_of_occurrence_[occurrence.enclosing->value()]
+          : std::nullopt;
+      if (occurrence.kind == OccurrenceKind::generate_block
+          && !occurrence.adds_scope) {
+        scope_of_occurrence_[index] = parent;
+        continue;
+      }
+      std::string name = occurrence.path;
+      if (parent) {
+        const auto parent_path = paths_.view(scopes[parent->value()].path);
+        if (occurrence.path.size() > parent_path.size() + 1U
+            && occurrence.path.starts_with(parent_path)
+            && occurrence.path[parent_path.size()] == '.') {
+          name = occurrence.path.substr(parent_path.size() + 1U);
+        } else {
+          throw std::logic_error("hierarchy scope '" + occurrence.path
+              + "' does not extend its parent's path '"
+              + std::string { parent_path } + "'");
+        }
+      }
+      const auto id = di::HierarchyScopeId::from_index(
+          static_cast<std::uint32_t>(scopes.size()));
+      scopes.push_back({ id, parent, kind_of(occurrence.kind),
+          std::move(name), paths_.intern(occurrence.path),
+          instance_of[index], std::nullopt });
+      scope_of_occurrence_[index] = id;
+    }
+    // The scopes of each specialization's VPI parameter assignments (gate
+    // BE H5), parallel to its runtime records.
+    const auto& param_assign_occurrences
+        = Access::param_assign_occurrences(elaborated_);
+    for (std::size_t index = 0; index < hdl_specialization_count_
+         && index < param_assign_occurrences.size(); ++index) {
+      auto& specialization = result_.mutable_specializations()[index];
+      for (const auto& owner : param_assign_occurrences[index]) {
+        di::ParamAssignScopes scopes_of_assign{
+            scope_of(owner.parameter), scope_of(owner.holder), {}};
+        for (const auto block : owner.parameter_blocks) {
+          scopes_of_assign.parameter_blocks.emplace_back(
+              support::SymbolTable::global().text(block));
+        }
+        specialization.param_assign_scopes.push_back(
+            std::move(scopes_of_assign));
+      }
+    }
+    // An instance's name is its scope's (gate BE H5).
+    for (std::size_t index = 0; index < hdl_specialization_count_
+         && index < specialization_occurrences.size(); ++index) {
+      auto& instance = result_.mutable_instances()[index];
+      instance.scope = scope_of(specialization_occurrences[index]);
+      if (instance.scope) {
+        instance.name = scopes[instance.scope->value()].name;
+      }
+    }
+  }
+
+  // An object's place (gate BE H5): the scope of the occurrence owning its
+  // name, the specialization of the nearest instance at or above that
+  // scope, and its name below the scope's path.
+  struct Placement {
+    std::optional<di::HierarchyScopeId> scope;
+    di::SpecializationId specialization;
+    std::string name;
+  };
+  [[nodiscard]] Placement place(
+      const std::optional<elaboration::OccurrenceId> owner,
+      const std::string_view path,
+      const std::optional<semantic::SourceSpanId> declaration_source
+      = std::nullopt) const {
+    if (const auto scope = scope_of(owner)) {
+      const auto scope_path
+          = paths_.view(result_.scopes()[scope->value()].path);
+      if (path.size() > scope_path.size() + 1U && path.starts_with(scope_path)
+          && path[scope_path.size()] == '.') {
+        for (auto at = std::optional { *scope }; at;
+             at = result_.scopes()[at->value()].parent) {
+          if (const auto instance = result_.scopes()[at->value()].instance) {
+            Placement placed { scope,
+                result_.instances()[instance->value()].specialization,
+                std::string { path.substr(scope_path.size() + 1U) } };
+            return placed;
+          }
+        }
+        // A scope under no instance (a VHDL package, which is no
+        // specialization) belongs to the design's first specialization.
+        return { scope,
+            result_.specializations().empty()
+                ? di::SpecializationId {}
+                : result_.specializations().front().id,
+            std::string { path.substr(scope_path.size() + 1U) } };
+      }
+    }
+    return { std::nullopt, specialization_for_path(path, declaration_source),
+        std::string { leaf_name(path) } };
+  }
+
+  [[nodiscard]] std::optional<elaboration::OccurrenceId> alias_owner(
+      const std::string_view path) const {
+    using Access = elaboration::detail::ElaboratedDesignProcessAccess;
+    const auto& owners = Access::alias_owners(elaborated_);
+    if (const auto found = owners.find(std::string { path });
+        found != owners.end()) {
+      return found->second;
+    }
+    return std::nullopt;
+  }
+
+  [[nodiscard]] std::optional<di::HierarchyScopeId> scope_of(
+      const std::optional<elaboration::OccurrenceId> occurrence) const {
+    if (!occurrence || !occurrence->valid()
+        || occurrence->value() >= scope_of_occurrence_.size()) {
+      return std::nullopt;
+    }
+    return scope_of_occurrence_[occurrence->value()];
+  }
+
+  // Each object's scope (gate BE H5): the scope of the occurrence that owns
+  // the storage, or of the one that owns another name of it.
+  void assign_object_scopes() {
+    using Access = elaboration::detail::ElaboratedDesignProcessAccess;
+    const auto& alias_owners = Access::alias_owners(elaborated_);
+    for (auto& object : result_.mutable_objects()) {
+      const auto runtime = static_cast<std::size_t>(object.runtime_index);
+      const bool alias = object.parent_object
+          && (object.kind == di::ObjectKind::signal
+              || object.kind == di::ObjectKind::string
+              || object.kind == di::ObjectKind::container)
+          && result_.objects()[object.parent_object->value()].runtime_index
+              == object.runtime_index
+          && result_.objects()[object.parent_object->value()].kind
+              == object.kind;
+      if (alias) {
+        if (const auto owner = alias_owners.find(
+                std::string { paths_.view(object.path) });
+            owner != alias_owners.end()) {
+          object.scope = scope_of(owner->second);
+        }
+        continue;
+      }
+      switch (object.kind) {
+        case di::ObjectKind::signal:
+          object.scope = scope_of(Access::owner_of(
+              Access::signal_owners(elaborated_), runtime));
+          break;
+        case di::ObjectKind::string:
+          object.scope = scope_of(Access::owner_of(
+              Access::string_owners(elaborated_), runtime));
+          break;
+        case di::ObjectKind::container:
+          object.scope = scope_of(Access::owner_of(
+              Access::container_owners(elaborated_), runtime));
+          break;
+        case di::ObjectKind::protected_member:
+          // A member is named within its protected object (IEEE 1076-2008
+          // 5.6.2), in that object's scope.
+          if (object.parent_object) {
+            object.scope
+                = result_.objects()[object.parent_object->value()].scope;
+          }
+          break;
+        default:
+          break;
+      }
+    }
+  }
+
+  // Verify mode (gate BE H5): every named object of the elaborated
+  // hierarchy has a scope, and its path is a name within that scope's path.
+  // Unnamed storage (no hierarchical name, root-relative lookup names,
+  // generated objects) and class storage (no hierarchy scope) are exempt.
+  void verify_object_scopes() const {
+    if (!semantic::lookup_verify_enabled()) {
+      return;
+    }
+    std::size_t failures = 0;
+    for (const auto& object : result_.objects()) {
+      if (object.no_hierarchical_name || object.root_relative_alias
+          || object.origin != support::GeneratedObjectOrigin::none
+          || (object.kind != di::ObjectKind::signal
+              && object.kind != di::ObjectKind::string
+              && object.kind != di::ObjectKind::container
+              && object.kind != di::ObjectKind::protected_object
+              && object.kind != di::ObjectKind::protected_member)) {
+        continue;
+      }
+      const auto path = paths_.view(object.path);
+      if (!object.scope) {
+        std::fprintf(stderr, "FSIM_VERIFY_LOOKUP_INDEXES: named object '%.*s'"
+            " has no hierarchy scope\n", static_cast<int>(path.size()),
+            path.data());
+        ++failures;
+        continue;
+      }
+      const auto scope = paths_.view(result_.scopes()[object.scope->value()].path);
+      if (path.size() <= scope.size() + 1U || !path.starts_with(scope)
+          || path[scope.size()] != '.') {
+        std::fprintf(stderr, "FSIM_VERIFY_LOOKUP_INDEXES: object '%.*s' is"
+            " not named within its scope '%.*s'\n",
+            static_cast<int>(path.size()), path.data(),
+            static_cast<int>(scope.size()), scope.data());
+        ++failures;
+      }
+    }
+    if (failures != 0) {
+      semantic::lookup_mismatch("design-ir:object_scopes");
+    }
+  }
+
+  // Every named process of the elaborated hierarchy has a scope, and its
+  // name is that scope's path or a name within it (gate BE H5).
+  void verify_process_scopes() const {
+    if (!semantic::lookup_verify_enabled()) {
+      return;
+    }
+    std::size_t failures = 0;
+    for (const auto& process : result_.processes()) {
+      const std::string_view name = process.name;
+      if (name.find('.') == std::string_view::npos) {
+        continue;
+      }
+      if (!process.scope) {
+        std::fprintf(stderr, "FSIM_VERIFY_LOOKUP_INDEXES: named process '%.*s'"
+            " has no hierarchy scope\n", static_cast<int>(name.size()),
+            name.data());
+        ++failures;
+        continue;
+      }
+      const auto scope = paths_.view(result_.scopes()[process.scope->value()].path);
+      if (name != scope && (name.size() <= scope.size() + 1U
+              || !name.starts_with(scope) || name[scope.size()] != '.')) {
+        std::fprintf(stderr, "FSIM_VERIFY_LOOKUP_INDEXES: process '%.*s' is"
+            " not named within its scope '%.*s'\n",
+            static_cast<int>(name.size()), name.data(),
+            static_cast<int>(scope.size()), scope.data());
+        ++failures;
+      }
+    }
+    if (failures != 0) {
+      semantic::lookup_mismatch("design-ir:process_scopes");
+    }
+  }
+
   void link_instance_parents() {
     auto& instances = result_.mutable_instances();
     instance_path_positions_.clear();
@@ -802,8 +1116,21 @@ class DesignIrBuilder final {
     }
     // The parent is the nearest enclosing instance: a generate block between
     // them is a scope of that instance, no instance of its own (IEEE
-    // 1800-2023 27.6, IEEE 1076-2019 11.8).
+    // 1800-2023 27.6, IEEE 1076-2019 11.8). An instance of the elaborated
+    // hierarchy finds it up its scope chain (gate BE H5).
     for (auto& instance : instances) {
+      if (instance.scope) {
+        std::optional<di::InstanceOccurrenceId> found_parent;
+        for (auto at = result_.scopes()[instance.scope->value()].parent; at;
+             at = result_.scopes()[at->value()].parent) {
+          if (const auto owner = result_.scopes()[at->value()].instance) {
+            found_parent = owner;
+            break;
+          }
+        }
+        instance.parent = found_parent;
+        continue;
+      }
       auto parent = parent_path(paths_.view(instance.path));
       while (!parent.empty()) {
         const auto parent_id = paths_.find(parent);
@@ -986,7 +1313,10 @@ class DesignIrBuilder final {
         width,
         signed_value,
         {},
-        false});
+        false,
+        false,
+        support::GeneratedObjectOrigin::none,
+        std::nullopt});
     if (specialization.valid()) {
       result_.mutable_specializations()[specialization.value()]
           .objects.push_back(id);
@@ -1019,10 +1349,13 @@ class DesignIrBuilder final {
   }
 
   void add_signal_object(const elaboration::SignalInfo& input) {
+    using Access = elaboration::detail::ElaboratedDesignProcessAccess;
     const auto object_source = source(input.declaration_span);
-    const auto specialization
-        = specialization_for_path(input.name, object_source);
-    const auto name = std::string{leaf_name(input.name)};
+    auto placed = place(Access::owner_of(Access::signal_owners(elaborated_),
+                            input.id),
+        input.name, object_source);
+    const auto specialization = placed.specialization;
+    const auto name = std::move(placed.name);
     const auto value = find_value(name, object_source, specialization);
     const auto object = add_object(
         di::ObjectKind::signal,
@@ -1065,10 +1398,17 @@ class DesignIrBuilder final {
         continue;
       }
       const auto& base_object = result_.objects()[base->second.value()];
-      const auto specialization = specialization_for_path(path);
+      // A name with no owner is a lookup name of the object (a
+      // root-relative or storage name), not a hierarchical one: it stands
+      // for the object where it is (gate BE H5).
+      const auto owner = alias_owner(path);
+      auto placed = owner ? place(owner, path)
+                          : Placement { std::nullopt,
+                                base_object.specialization, base_object.name };
+      const auto specialization = placed.specialization;
       const auto& specialization_record =
           result_.specializations()[specialization.value()];
-      const auto alias_name = std::string{leaf_name(path)};
+      const auto alias_name = std::move(placed.name);
       const auto declaration_id = declaration(
           specialization_record.scope, alias_name);
       std::optional<semantic::ValueId> alias_value;
@@ -1143,10 +1483,17 @@ class DesignIrBuilder final {
         continue;
       }
       const auto& base_object = result_.objects()[base->second.value()];
-      const auto specialization = specialization_for_path(path);
+      // A name with no owner is a lookup name of the object (a
+      // root-relative or storage name), not a hierarchical one: it stands
+      // for the object where it is (gate BE H5).
+      const auto owner = alias_owner(path);
+      auto placed = owner ? place(owner, path)
+                          : Placement { std::nullopt,
+                                base_object.specialization, base_object.name };
+      const auto specialization = placed.specialization;
       const auto& specialization_record =
           result_.specializations()[specialization.value()];
-      const auto alias_name = std::string{leaf_name(path)};
+      const auto alias_name = std::move(placed.name);
       const auto declaration_id = declaration(
           specialization_record.scope, alias_name);
       std::optional<semantic::ValueId> alias_value;
@@ -1202,10 +1549,14 @@ class DesignIrBuilder final {
       add_signal_object(input);
     }
     add_signal_aliases();
+    using Access = elaboration::detail::ElaboratedDesignProcessAccess;
     for (const auto& input : elaborated_.string_objects()) {
-      const auto specialization = specialization_for_path(input.name);
+      auto placed = place(Access::owner_of(Access::string_owners(elaborated_),
+                              input.id),
+          input.name);
+      const auto specialization = placed.specialization;
       const auto object_source = source(input.declaration_span);
-      const auto name = std::string{leaf_name(input.name)};
+      const auto name = std::move(placed.name);
       const auto value = find_value(name, object_source, specialization);
       const auto object = add_object(
           di::ObjectKind::string,
@@ -1233,10 +1584,37 @@ class DesignIrBuilder final {
             object_source);
       }
     }
+    // The storage of a member of a protected object is named by the member
+    // within the object (IEEE 1076-2019 5.6.2; gate BE H5).
+    std::unordered_map<runtime::simir::ContainerObjectId,
+        std::pair<runtime::simir::ContainerObjectId, std::string_view>>
+        protected_member_of;
+    for (const auto& object : elaborated_.vhdl_protected_objects()) {
+      for (const auto& member : object.members) {
+        if (!object.members.empty()) {
+          protected_member_of.try_emplace(member.storage,
+              object.members.front().storage, member.name);
+        }
+      }
+    }
     for (const auto& input : elaborated_.container_objects()) {
-      const auto specialization = specialization_for_path(input.name);
+      const auto member = protected_member_of.find(input.id);
+      auto placed = member == protected_member_of.end()
+          ? place(Access::owner_of(Access::container_owners(elaborated_),
+                      input.id),
+                input.name)
+          : Placement { std::nullopt, {}, std::string { member->second.second } };
+      if (member != protected_member_of.end()) {
+        // The member's object's place.
+        const auto anchor = Access::owner_of(
+            Access::container_owners(elaborated_), member->second.first);
+        const auto object_place = place(anchor,
+            elaborated_.container_objects()[member->second.first].name);
+        placed.specialization = object_place.specialization;
+      }
+      const auto specialization = placed.specialization;
       const auto object_source = source(input.declaration_span);
-      const auto name = std::string{leaf_name(input.name)};
+      const auto name = std::move(placed.name);
       const auto value = find_value(name, object_source, specialization);
       std::optional<di::ObjectId> parent;
       if (input.slice_alias) {
@@ -1278,11 +1656,16 @@ class DesignIrBuilder final {
     add_object_aliases(di::ObjectKind::container,
         runtime_paths_.container_paths, container_object_by_runtime_);
     for (const auto& input : elaborated_.vhdl_protected_objects()) {
-      const auto specialization = specialization_for_path(input.name);
+      auto placed = place(input.members.empty() || input.storage_key_name
+              ? std::nullopt
+              : Access::owner_of(Access::container_owners(elaborated_),
+                    input.members.front().storage),
+          input.name);
+      const auto specialization = placed.specialization;
       const auto object_source = source(input.declaration_span);
       const auto object = add_object(
           di::ObjectKind::protected_object,
-          std::string{leaf_name(input.name)},
+          std::move(placed.name),
           input.name,
           specialization,
           input.id,
@@ -1291,7 +1674,26 @@ class DesignIrBuilder final {
           false,
           object_source);
       object_by_path_[paths_.intern(input.name)] = object;
+      result_.mutable_objects()[object.value()].no_hierarchical_name
+          = input.storage_key_name;
+      // The shared variable's scope is its storage anchor's owner's
+      // (gate BE H5); its members are named within it.
+      if (!input.members.empty()) {
+        result_.mutable_objects()[object.value()].scope = scope_of(
+            Access::owner_of(Access::container_owners(elaborated_),
+                input.members.front().storage));
+      }
       for (const auto& member : input.members) {
+        // The storage of a member of a variable named by its storage key is
+        // named by that key too (gate BE H5).
+        if (input.storage_key_name) {
+          if (const auto storage = container_object_by_runtime_.find(
+                  member.storage);
+              storage != container_object_by_runtime_.end()) {
+            result_.mutable_objects()[storage->second.value()]
+                .no_hierarchical_name = true;
+          }
+        }
         const auto member_path = input.name + "." + member.name;
         const auto member_source = source(member.declaration_span);
         const auto child = add_object(
@@ -1306,6 +1708,8 @@ class DesignIrBuilder final {
             member_source,
             std::nullopt,
             object);
+        result_.mutable_objects()[child.value()].no_hierarchical_name
+            = input.storage_key_name;
         object_by_path_[paths_.intern(member_path)] = child;
       }
     }
@@ -1420,64 +1824,95 @@ class DesignIrBuilder final {
           std::pair{named_object.native_handle, named_object.name},
           &named_object);
     }
-    for (const auto& instance : elaborated_.systemc_instances()) {
+    // A SystemC object's name is held by its module's scope; a module's by
+    // the scope its own is a child of, and its own scope is the module
+    // (gate BE H5).
+    using Access = elaboration::detail::ElaboratedDesignProcessAccess;
+    const auto place_systemc = [&](const di::ObjectId id,
+                                   const std::optional<elaboration::OccurrenceId> owner,
+                                   const bool module) {
+      const auto own = scope_of(owner);
+      if (!own) {
+        return;
+      }
+      if (module) {
+        result_.mutable_objects()[id.value()].scope
+            = result_.scopes()[own->value()].parent;
+        result_.mutable_scopes()[own->value()].object = id;
+      } else {
+        result_.mutable_objects()[id.value()].scope = own;
+      }
+    };
+    const auto& instance_occurrences
+        = Access::systemc_instance_occurrences(elaborated_);
+    for (std::size_t instance_index = 0;
+         instance_index < elaborated_.systemc_instances().size();
+         ++instance_index) {
+      const auto& instance = elaborated_.systemc_instances()[instance_index];
+      const auto owner = instance_index < instance_occurrences.size()
+          ? std::optional { instance_occurrences[instance_index] }
+          : std::nullopt;
       const auto specialization =
           systemc_specialization_by_handle_.at(instance.native_handle);
       const auto instance_path = paths_.find(instance.instance);
       if (!instance_path || !object_by_path_.contains(*instance_path)) {
-        static_cast<void>(add_systemc_object(
+        place_systemc(add_systemc_object(
             di::ObjectKind::systemc_module,
             std::string{leaf_name(instance.instance)},
             instance.instance,
             specialization,
             instance.native_handle,
-            std::nullopt));
+            std::nullopt), owner, true);
+      } else if (const auto existing = object_by_path_.at(*instance_path);
+                 result_.objects()[existing.value()].kind
+                     == di::ObjectKind::systemc_module) {
+        place_systemc(existing, owner, true);
       }
       for (const auto& port : instance.ports) {
-        static_cast<void>(add_systemc_object(
+        place_systemc(add_systemc_object(
             di::ObjectKind::systemc_port,
             port.name,
             instance.instance + "." + port.name,
             specialization,
             port.native_handle,
-            port.signal));
+            port.signal), owner, false);
       }
       for (const auto& event : instance.events) {
-        static_cast<void>(add_systemc_object(
+        place_systemc(add_systemc_object(
             di::ObjectKind::systemc_event,
             event.name,
             instance.instance + "." + event.name,
             specialization,
             event.native_handle,
-            event.signal));
+            event.signal), owner, false);
       }
       for (const auto& channel : instance.primitive_channels) {
-        static_cast<void>(add_systemc_object(
+        place_systemc(add_systemc_object(
             di::ObjectKind::systemc_channel,
             channel.name,
             instance.instance + "." + channel.name,
             specialization,
             channel.native_handle,
-            std::nullopt));
+            std::nullopt), owner, false);
       }
       for (const auto& signal : instance.internal_signals) {
-        static_cast<void>(add_systemc_object(
+        place_systemc(add_systemc_object(
             di::ObjectKind::systemc_signal,
             signal.name,
             instance.instance + "." + signal.name,
             specialization,
             signal.native_handle,
-            signal.signal));
+            signal.signal), owner, false);
       }
       for (const auto& export_object : instance.exports) {
-        static_cast<void>(add_systemc_object(
+        place_systemc(add_systemc_object(
             di::ObjectKind::systemc_export,
             export_object.name,
             instance.instance + "." + export_object.name,
             specialization,
             export_object.native_handle,
             export_object.signal,
-            export_object.writable));
+            export_object.writable), owner, false);
       }
     }
     for (const auto& input : elaborated_.systemc_objects()) {
@@ -1495,13 +1930,17 @@ class DesignIrBuilder final {
         continue;
       }
       const auto specialization = specialization_for_path(input.name);
-      static_cast<void>(add_systemc_object(
+      place_systemc(add_systemc_object(
           expected_kind,
           std::string{leaf_name(input.name)},
           input.name,
           specialization,
           input.native_handle,
-          input.signal));
+          input.signal),
+          Access::owner_of(Access::systemc_object_owners(elaborated_),
+              static_cast<std::size_t>(
+                  &input - elaborated_.systemc_objects().data())),
+          expected_kind == di::ObjectKind::systemc_module);
     }
   }
 
@@ -1816,6 +2255,11 @@ class DesignIrBuilder final {
         output.synthesized = true;
       }
       output.name = input.name();
+      output.scope = scope_of(
+          elaboration::detail::ElaboratedDesignProcessAccess::owner_of(
+              elaboration::detail::ElaboratedDesignProcessAccess::
+                  process_owners(elaborated_),
+              runtime_index));
       output.runtime_index = runtime_id;
       output.initialize = input.initialize();
       output.observed = input.observed();
@@ -2010,6 +2454,7 @@ class DesignIrBuilder final {
   di::DesignIr result_;
   std::size_t hdl_specialization_count_{};
   std::set<std::string, std::less<>> instance_path_texts_;
+  std::vector<std::optional<di::HierarchyScopeId>> scope_of_occurrence_;
   // Built after all instance occurrences are appended and kept read-only
   // while objects and aliases are projected.
   std::map<semantic::HierarchyPathId, InstancePathPositions>

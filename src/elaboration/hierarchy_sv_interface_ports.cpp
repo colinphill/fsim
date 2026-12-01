@@ -19,7 +19,8 @@ bool HierarchyBuilder::connect_compiled_systemverilog_interface_member(
     const std::string_view member,
     const bool input_direction,
     const bool clocking_event,
-    SignalMap& child_aliases)
+    SignalMap& child_aliases,
+    const bool expression_port)
 {
     const auto signal = design_.signal_by_name_.find(source_name);
     const auto event = systemverilog_clocking_event_signals_.find(
@@ -38,6 +39,13 @@ bool HierarchyBuilder::connect_compiled_systemverilog_interface_member(
     child_aliases.insert_or_assign(local_name, signal_id);
     child_aliases.insert_or_assign(qualified_name, signal_id);
     design_.signal_by_name_.insert_or_assign(qualified_name, signal_id);
+    if (forwarded_interface_names_ != nullptr) { // gate BE H5
+        forwarded_interface_names_->names.push_back({ qualified_name,
+            expression_port ? std::nullopt
+                            : name_owner(source_name, design_.signal_owners_,
+                                  signal_id),
+            expression_port });
+    }
     if (clocking_event) {
         systemverilog_clocking_event_signals_.insert_or_assign(
             qualified_name, signal_id);
@@ -49,6 +57,17 @@ bool HierarchyBuilder::connect_compiled_systemverilog_interface_member(
             qualified_name);
     }
     return true;
+}
+
+std::optional<OccurrenceId> HierarchyBuilder::name_owner(
+    const std::string& name, const std::vector<OccurrenceId>& owners,
+    const std::size_t object) const
+{
+    if (const auto alias = design_.alias_owners_.find(name);
+        alias != design_.alias_owners_.end()) {
+        return alias->second;
+    }
+    return ElaboratedDesign::owner_of(owners, object);
 }
 
 std::optional<HierarchyBuilder::CompiledSystemVerilogInterfaceDiagnostic>
@@ -80,7 +99,7 @@ HierarchyBuilder::connect_compiled_systemverilog_modport_members(
                 source_name, formal_name, child_path,
                 alias.empty() ? member : alias,
                 direction == semantic::sv::Direction::input,
-                clocking_event, child_aliases)) {
+                clocking_event, child_aliases, !alias.empty())) {
             return CompiledSystemVerilogInterfaceDiagnostic {
                 "FSIM-ELAB-SVIFACE-005",
                 "interface member signal '" + source_name
@@ -132,7 +151,7 @@ HierarchyBuilder::connect_compiled_systemverilog_modport_members(
         const auto flag = "$clocking$" + block->name + "$event";
         (void)connect_compiled_systemverilog_interface_member(
             std::string { source_path } + "." + flag, formal_name,
-            child_path, flag, true, false, child_aliases);
+            child_path, flag, true, false, child_aliases, false);
         for (const auto& clocking_signal : block->signals) {
             if (auto diagnostic = connect_member(
                     block->name + "." + clocking_signal.name.spelling,
@@ -153,7 +172,8 @@ bool HierarchyBuilder::forward_compiled_systemverilog_interface_port(
     const std::string& child_path,
     std::vector<CompiledSystemVerilogInterfaceDiagnostic>& diagnostics,
     const CompiledSystemVerilogSpecializationFactory specialize,
-    SignalMap& child_aliases)
+    SignalMap& child_aliases,
+    const InterfacePortKey* const port_key)
 {
     const auto diagnose = [&](
                               std::string code,
@@ -165,6 +185,19 @@ bool HierarchyBuilder::forward_compiled_systemverilog_interface_port(
     const auto handle = systemverilog_interface_handles_.find(source_path);
     if (handle == systemverilog_interface_handles_.end()) {
         return false;
+    }
+    if (forwarded_interface_names_ != nullptr) { // gate BE H5
+        if (const auto instance
+            = design_.interface_handle_occurrences_.find(handle->second);
+            instance != design_.interface_handle_occurrences_.end()) {
+            forwarded_interface_names_->instance = instance->second;
+        }
+    }
+    // The port of the child occurrence is bound to that interface instance
+    // (gate BE H3, IEEE 1800-2023 25.5).
+    if (port_key != nullptr) {
+        design_.interface_port_handles_.insert_or_assign(
+            *port_key, handle->second);
     }
     const auto actual_type
         = systemverilog_interface_types_.find(source_path);
@@ -299,21 +332,36 @@ bool HierarchyBuilder::forward_compiled_systemverilog_interface_port(
                 members.emplace_back(name.substr(prefix.size()), signal_id);
             });
         for (const auto& [member, signal_id] : members) {
+            const auto source_name = prefix + member;
             const auto local_name = formal.name + "." + member;
             const auto qualified_name = child_path + "." + local_name;
             child_aliases.insert_or_assign(local_name, signal_id);
             child_aliases.insert_or_assign(qualified_name, signal_id);
             design_.signal_by_name_.insert_or_assign(
                 qualified_name, signal_id);
+            if (forwarded_interface_names_ != nullptr) { // gate BE H5
+                forwarded_interface_names_->names.push_back({ qualified_name,
+                    name_owner(source_name, design_.signal_owners_,
+                        signal_id),
+                    false });
+            }
         }
         // String and unpacked-array members are objects of the instance,
         // named through the port the same way (IEEE 1800-2023 25.3).
-        const auto forward_objects = [&](auto& objects) {
+        const auto forward_objects = [&](auto& objects,
+                                         const std::vector<OccurrenceId>&
+                                             owners) {
             std::vector<std::pair<std::string,
                 typename std::decay_t<decltype(objects)>::mapped_type>>
                 forwarded;
             objects.for_each_with_prefix(prefix,
                 [&](const std::string& name, const auto& object) {
+                    if (forwarded_interface_names_ != nullptr) { // gate BE H5
+                        forwarded_interface_names_->names.push_back(
+                            { child_path + "." + formal.name + "."
+                                    + name.substr(prefix.size()),
+                                name_owner(name, owners, object), false });
+                    }
                     forwarded.emplace_back(child_path + "." + formal.name
                             + "." + name.substr(prefix.size()),
                         object);
@@ -322,8 +370,8 @@ bool HierarchyBuilder::forward_compiled_systemverilog_interface_port(
                 objects.insert_or_assign(std::move(name), object);
             }
         };
-        forward_objects(design_.string_by_name_);
-        forward_objects(design_.container_by_name_);
+        forward_objects(design_.string_by_name_, design_.string_owners_);
+        forward_objects(design_.container_by_name_, design_.container_owners_);
         return true;
     }
 
@@ -534,6 +582,25 @@ bool HierarchyBuilder::forward_compiled_systemverilog_interface_port(
     }
 
     record_forwarded_interface();
+    // The interface object each modport expression names, by its
+    // port-visible name (25.5.4).
+    if (port_key != nullptr) {
+        for (const auto& member : modport->members) {
+            if (member.kind != semantic::sv::ModportMemberKind::signal
+                || member.alias.empty()) {
+                continue;
+            }
+            const auto declarations
+                = compiled_->systemverilog_declarations_named_in_scope(
+                    interface->scope, member.name.spelling);
+            if (declarations && declarations->size() == 1U) {
+                design_.interface_port_aliases_.insert_or_assign(
+                    InterfacePortAliasKey { *port_key,
+                        support::systemverilog_symbol(member.alias) },
+                    declarations->front());
+            }
+        }
+    }
     if (const auto diagnostic = connect_compiled_systemverilog_modport_members(
             *interface, *modport, source_path, formal.name,
             child_path, child_aliases)) {

@@ -670,8 +670,8 @@ ElaborationResult elaborate(
     // the first pass is the elaboration.
     using External = ExternalSystemVerilogDefparam;
     const auto key = [](const External& external) {
-        return std::tuple { external.source.value(), external.owner_path,
-            external.target_path, external.parameter, external.value_identity };
+        return std::tuple { external.source.value(), external.owner_scope,
+            external.target, external.parameter, external.value_identity };
     };
     const auto keys = [&](const std::vector<External>& externals) {
         std::vector<decltype(key(externals.front()))> result;

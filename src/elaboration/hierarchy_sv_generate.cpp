@@ -60,7 +60,9 @@ CollectionResult collect_occurrences(
     const auto collect_generate_occurrences = [&](const auto& self,
                                                   const semantic::sv::GenerateRegion& generate,
                                                   const std::string& current_path,
-                                                  const semantic::SpecializedHirUnit& parent_specialization)
+                                                  const semantic::SpecializedHirUnit& parent_specialization,
+                                                  const std::optional<std::size_t> parent_index,
+                                                  const std::string_view shared_label)
         -> bool {
         using Kind = semantic::sv::GenerateKind;
         // A failure points at the generate construct when it has a span.
@@ -150,9 +152,12 @@ CollectionResult collect_occurrences(
                 auto shared = std::make_shared<const semantic::SpecializedHirUnit>(
                     std::move(occurrence_specialization));
                 result.occurrences.push_back({ &generate, occurrence_path, shared,
-                    static_cast<std::int64_t>(value), current_path });
+                    static_cast<std::int64_t>(value), current_path,
+                    parent_index, generate.label, true });
+                const auto iteration_index = result.occurrences.size() - 1U;
                 for (const auto& nested : generate.nested) {
-                    if (!self(self, nested, occurrence_path, *shared)) {
+                    if (!self(self, nested, occurrence_path, *shared,
+                            iteration_index, std::string_view { })) {
                         return false;
                     }
                 }
@@ -342,6 +347,7 @@ CollectionResult collect_occurrences(
                                 selected, generate.declaration)
             != selected.end();
         auto nested_parent = current_path;
+        auto nested_parent_index = parent_index;
         if (active) {
             // The selected region's label is always its own hierarchy
             // name. alternative_label names the sibling else branch and is
@@ -357,10 +363,21 @@ CollectionResult collect_occurrences(
                 && generate.concurrent_statements.empty();
             nested_parent = generated_path(
                 current_path, transparent ? "" : generate.label);
+            // An `else` region named like its `if` region has no label of
+            // its own (it shares the `if` region's scope) but the same name
+            // (27.5; gate BE 46-BE).
+            // A region with no name segment (a bare `generate` region,
+            // IEEE 1800-2023 27.3) adds no scope either.
+            auto occurrence_name = transparent ? std::string { }
+                : generate.label.empty() ? std::string { shared_label }
+                                         : generate.label;
+            const bool adds_scope = !occurrence_name.empty();
             result.occurrences.push_back({ &generate, nested_parent,
                 std::make_shared<const semantic::SpecializedHirUnit>(
                     parent_specialization),
-                0, current_path });
+                0, current_path, parent_index,
+                std::move(occurrence_name), adds_scope });
+            nested_parent_index = result.occurrences.size() - 1U;
         }
         for (const auto& nested : generate.nested) {
             const bool same_alternative
@@ -374,12 +391,15 @@ CollectionResult collect_occurrences(
             }
             // An `else` region named like its `if` region shares its scope
             // and its name (IEEE 1800-2017 27.5).
-            const auto child_parent = !active && nested.label.empty()
-                    && nested.scope == generate.scope
+            const bool shares_name = !active && nested.label.empty()
+                && nested.scope == generate.scope;
+            const auto child_parent = shares_name
                 ? generated_path(current_path, generate.label)
                 : nested_parent;
             if (!self(self, nested, child_parent,
-                    parent_specialization)) {
+                    parent_specialization, nested_parent_index,
+                    shares_name ? std::string_view { generate.label }
+                                : std::string_view { })) {
                 return false;
             }
         }
@@ -389,7 +409,8 @@ CollectionResult collect_occurrences(
     for (const auto& generate : unit.generates) {
         if (!collect_generate_occurrences(
                 collect_generate_occurrences, generate,
-                std::string { parent_path }, specialization)) {
+                std::string { parent_path }, specialization, std::nullopt,
+                std::string_view { })) {
             return result;
         }
     }

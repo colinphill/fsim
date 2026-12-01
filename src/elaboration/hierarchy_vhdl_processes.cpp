@@ -19,12 +19,12 @@ void HierarchyBuilder::append_generated_vhdl_processes(Lowerer& source,
     auto generated_processes = source.take_generated_processes();
     record_lowering_census(
         vhdl_lowerer_generated_processes_, generated_processes.size());
-    for (auto& generated : generated_processes) {
+    for (auto& [generated, generated_owner] : generated_processes) {
         generated.language_standard = owner.standard;
         generated.compatibility_profile = owner.compatibility_profile;
         canonicalize_process_operations(generated);
         specialization.processes.push_back(generated.id);
-        design_.append_process_record(std::move(generated));
+        design_.append_process_record(std::move(generated), generated_owner);
     }
 }
 
@@ -34,7 +34,8 @@ void HierarchyBuilder::append_vhdl_foreign_architecture_process(
     const semantic::SpecializedHirUnit& specialized,
     const SignalMap& signals,
     const std::string_view path,
-    SpecializationInfo& specialization)
+    SpecializationInfo& specialization,
+    const std::optional<OccurrenceId> owner)
 {
     if (!semantic::vhdl::foreign_architecture_binding(architecture)) {
         return;
@@ -100,7 +101,7 @@ void HierarchyBuilder::append_vhdl_foreign_architecture_process(
     drive(architecture, false);
     canonicalize_process_operations(placeholder);
     specialization.processes.push_back(placeholder.id);
-    design_.append_process_record(std::move(placeholder));
+    design_.append_process_record(std::move(placeholder), owner);
 }
 
 bool HierarchyBuilder::report_vhdl_unspecified_inference(
@@ -168,6 +169,7 @@ bool HierarchyBuilder::lower_compiled_vhdl_generated_processes(
             &vhdl_lowering_index_);
         generated_lowerer.set_specialized_hir_unit(
             &materialization.specialization);
+        generated_lowerer.set_occurrence(materialization.occurrence);
         // A generate or block region names the same package objects as its
         // architecture (IEEE 1076-2019 14.4.2, 12.3): a composite package
         // constant is read from its design-wide storage there too.
@@ -238,7 +240,8 @@ bool HierarchyBuilder::lower_compiled_vhdl_generated_processes(
                 = architecture.compatibility_profile;
             canonicalize_process_operations(*lowered);
             specialization.processes.push_back(lowered->id);
-            design_.append_process_record(std::move(*lowered));
+            design_.append_process_record(
+                std::move(*lowered), generated_lowerer.occurrence());
             append_generated_vhdl_processes(
                 generated_lowerer, architecture, specialization);
         }
@@ -268,7 +271,8 @@ bool HierarchyBuilder::lower_compiled_vhdl_generated_processes(
                 = architecture.compatibility_profile;
             canonicalize_process_operations(*lowered);
             specialization.processes.push_back(lowered->id);
-            design_.append_process_record(std::move(*lowered));
+            design_.append_process_record(
+                std::move(*lowered), generated_lowerer.occurrence());
             append_generated_vhdl_processes(
                 generated_lowerer, architecture, specialization);
         }
@@ -326,7 +330,8 @@ bool HierarchyBuilder::lower_compiled_vhdl_generated_processes(
                 route.to, route.to_offset, route.width, false });
             canonicalize_process_operations(copy);
             specialization.processes.push_back(copy.id);
-            design_.append_process_record(std::move(copy));
+            design_.append_process_record(
+                std::move(copy), generated_lowerer.occurrence());
         }
         for (const auto statement_id :
             materialization.region->concurrent_statements) {
@@ -385,7 +390,8 @@ bool HierarchyBuilder::lower_compiled_vhdl_generated_processes(
                             instance.id, statement->vhdl->source);
                     }
                     design_.append_process_instance_record(
-                        std::move(occurrence->common), std::move(instance));
+                        std::move(occurrence->common), std::move(instance),
+                    generated_lowerer.occurrence());
                 } else {
                     auto& process_instance = *occurrence->process;
                     process_instance.language_standard = architecture.standard;
@@ -400,7 +406,7 @@ bool HierarchyBuilder::lower_compiled_vhdl_generated_processes(
                             process_instance.id, statement->vhdl->source);
                     }
                     design_.append_process_record(
-                        std::move(process_instance));
+                std::move(process_instance), generated_lowerer.occurrence());
                 }
                 append_generated_vhdl_processes(
                     generated_lowerer, architecture, specialization);
@@ -440,7 +446,8 @@ bool HierarchyBuilder::lower_compiled_vhdl_generated_processes(
                         = architecture.compatibility_profile;
                     canonicalize_process_operations(guard_process);
                     const auto guard_process_id = guard_process.id;
-                    design_.append_process_record(std::move(guard_process));
+                    design_.append_process_record(
+                std::move(guard_process), generated_lowerer.occurrence());
                     VhdlSignalResolver resolver { guard_process_id,
                         guard_program.program.input, guard_program.program.output, { } };
                     resolver.sources = std::move(guard_program.sources);
@@ -480,7 +487,8 @@ bool HierarchyBuilder::lower_compiled_vhdl_generated_processes(
                 specialization.statement_sources.emplace_back(
                     lowered->id, statement->vhdl->source);
             }
-            design_.append_process_record(std::move(*lowered));
+            design_.append_process_record(
+                std::move(*lowered), generated_lowerer.occurrence());
             append_generated_vhdl_processes(
                 generated_lowerer, architecture, specialization);
         }
@@ -526,7 +534,8 @@ bool HierarchyBuilder::lower_compiled_vhdl_generated_processes(
                 specialization.semantic_processes.emplace_back(
                     instance.id, process_id);
                 design_.append_process_instance_record(
-                    std::move(lowered->common), std::move(instance));
+                    std::move(lowered->common), std::move(instance),
+                    generated_lowerer.occurrence());
             } else {
                 auto& process_instance = *lowered->process;
                 if (anonymous_process) {
@@ -539,7 +548,8 @@ bool HierarchyBuilder::lower_compiled_vhdl_generated_processes(
                 specialization.processes.push_back(process_instance.id);
                 specialization.semantic_processes.emplace_back(
                     process_instance.id, process_id);
-                design_.append_process_record(std::move(process_instance));
+                design_.append_process_record(
+                std::move(process_instance), generated_lowerer.occurrence());
             }
             append_generated_vhdl_processes(
                 generated_lowerer, architecture, specialization);

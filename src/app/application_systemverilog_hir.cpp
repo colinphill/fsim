@@ -216,6 +216,55 @@ namespace systemverilog_hir_detail {
         return unique_systemverilog_type(candidates);
     }
 
+    semantic::TypeId find_enclosing_systemverilog_class_type(
+        const semantic::Model& model,
+        const sv::Hir& hir,
+        SystemVerilogModelSymbols& symbols,
+        const semantic::ScopeId scope,
+        const std::string_view spelling,
+        const std::unordered_map<std::uint32_t, support::SymbolId>*
+            class_bodies) noexcept
+    {
+        const auto written = systemverilog_type_name(spelling);
+        if (!written.qualifier.valid()) {
+            return { };
+        }
+        for (auto visible = std::optional { scope }; visible
+             && visible->valid() && visible->value() < model.scopes().size();
+             visible = model.scopes()[visible->value()].parent) {
+            if (class_bodies != nullptr) {
+                const auto body = class_bodies->find(visible->value());
+                if (body == class_bodies->end()
+                    || body->second != written.qualifier) {
+                    continue;
+                }
+                const auto member = symbols.named(*visible, written.simple);
+                return member.empty() ? semantic::TypeId { } : member.front();
+            }
+            const auto found = symbols.hir_class_by_scope(*visible);
+            if (found == SystemVerilogModelSymbols::npos
+                || hir.classes()[found].symbol != written.qualifier) {
+                continue;
+            }
+            // A type parameter's type is its formal's declared type; a
+            // typedef of the class is named in the class scope.
+            for (const auto& parameter : hir.classes()[found].parameters) {
+                if (!parameter.type_parameter
+                    || parameter.symbol != written.simple) {
+                    continue;
+                }
+                const auto* const formal
+                    = hir.find_declaration(parameter.declaration);
+                return formal != nullptr && formal->declared_type
+                    ? *formal->declared_type
+                    : semantic::TypeId { };
+            }
+            const auto member = symbols.named(*visible, written.simple);
+            return member.empty() ? semantic::TypeId { } : member.front();
+        }
+        return { };
+    }
+
     semantic::TypeId find_systemverilog_hir_type(
         const semantic::Model& model,
         const sv::Hir& hir,
@@ -728,12 +777,18 @@ namespace systemverilog_hir_detail {
         output.marker = input.marker;
         output.marker_argument = input.marker_argument;
         output.builtin_method = input.builtin_method;
+        if (input.kind == frontend::ExpressionKind::Index) {
+            output.hierarchical = systemverilog_hir_detail::
+                systemverilog_dotted_name(input, span);
+        }
         if (input.kind == frontend::ExpressionKind::Identifier
             || (input.kind == frontend::ExpressionKind::Call
                 && input.marker == support::ExpressionMarker::none)) {
             output.referenced_name = name(
                 input.text, input.span, scope,
                 input.systemverilog_source_order);
+            output.hierarchical = systemverilog_hir_detail::
+                systemverilog_dotted_name(input, span);
             // `C::T` in C: T itself (IEEE 1800-2023 8.25.1).
             if (!output.referenced_name->selected) {
                 if (const auto scoped = systemverilog_hir_detail::
@@ -2012,6 +2067,7 @@ semantic::sv::Hir build_systemverilog_hir(
     complete_systemverilog_executable_hir(
         parsed, semantics, result, builder);
     sv::intern_names(result);
+    sv::bind_hierarchical_names(result, semantics);
     return result;
 }
 

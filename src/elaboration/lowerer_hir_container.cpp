@@ -587,11 +587,16 @@ Lowerer::lower_hir_systemverilog_container_expression(
                 span);
             return invalid_result();
         }
-        if (source->type.element_kind != ContainerElementKind::Packed
-            && source->type.element_kind != ContainerElementKind::Scalar) {
+        // Reductions apply to unpacked arrays of integral values (IEEE
+        // 1800-2023 7.12.3): real, shortreal, realtime and chandle elements
+        // have no reduction.
+        if ((source->type.element_kind != ContainerElementKind::Packed
+                && source->type.element_kind != ContainerElementKind::Scalar)
+            || frontend::is_real_scalar_kind(source->type.scalar_kind)
+            || source->type.scalar_kind == frontend::SystemVerilogScalarKind::Chandle) {
             report(
                 "FSIM-ELAB-SVREDUCE-006",
-                "container reductions require packed integral elements",
+                "container reductions require integral elements",
                 span);
             return invalid_result();
         }
@@ -648,11 +653,31 @@ Lowerer::lower_hir_systemverilog_container_expression(
         if (transformed) {
             const auto transform_id = call.operands[explicit_iterator ? 2U : 1U];
             const auto diagnostic_count = diagnostics_.size();
-            const auto lowered = lower_hir_container_expression_graph(
-                transform_id,
-                iterator_name,
-                source->type,
-                HirContainerExpressionPurpose::reduction_transformation);
+            // The bounded graph reduces at the element's width; a with
+            // expression of another type accumulates in that type (7.12.3).
+            const auto transformation_type = hir_container_transformation_type(
+                source->type, iterator_name, transform_id);
+            const bool element_typed = transformation_type
+                && transformation_type->width == source->type.element_width
+                && transformation_type->is_signed == source->type.signed_elements;
+            const auto lowered = element_typed
+                ? lower_hir_container_expression_graph(
+                      transform_id,
+                      iterator_name,
+                      source->type,
+                      HirContainerExpressionPurpose::reduction_transformation)
+                : std::nullopt;
+            if (!lowered && !element_typed) {
+                if (const auto* invalid = hir_container_invalid_index_reference(
+                        transform_id, iterator_name)) {
+                    report("FSIM-ELAB-SVREDUCE-005",
+                        "container iterator '" + std::string { iterator_name }
+                            + "' supports only its direct value or direct "
+                              ".index leaf",
+                        hir_source_span(invalid->source));
+                    return invalid_result();
+                }
+            }
             if (!lowered) {
                 // A transformation beyond the bounded graph runs as an
                 // element loop; its result has the with expression's type
@@ -674,9 +699,17 @@ Lowerer::lower_hir_systemverilog_container_expression(
                               hir_expression_signed(expression_id)) }
                         : reduced;
                 }
-                diagnostics_.resize(diagnostic_count);
-                diagnostics_.insert(diagnostics_.end(),
-                    graph_diagnostics.begin(), graph_diagnostics.end());
+                // The graph's reasons when it was tried, else the loop's.
+                if (!graph_diagnostics.empty()) {
+                    diagnostics_.resize(diagnostic_count);
+                    diagnostics_.insert(diagnostics_.end(),
+                        graph_diagnostics.begin(), graph_diagnostics.end());
+                } else if (diagnostics_.size() == diagnostic_count) {
+                    report("FSIM-ELAB-SVREDUCE-004",
+                        "a reduction transformation must be an integral "
+                        "expression over the iterator",
+                        span);
+                }
                 return invalid_result();
             }
             transformation = std::move(*lowered);
@@ -1278,10 +1311,17 @@ void Lowerer::hir_bind_container_iterator(
     const runtime::simir::ContainerType& type,
     const std::optional<RegisterId> element,
     const std::optional<StringRegisterId> text,
-    const bool bind)
+    const bool bind,
+    const std::optional<RegisterId> index)
 {
     for (const auto& reference : references) {
         const auto id = reference.first;
+        if (bind && reference.second && index) {
+            // int (7.12.4).
+            hir_captured_update_indices_.insert_or_assign(id, *index);
+            hir_captured_signed_.insert(id);
+            continue;
+        }
         if (!bind) {
             hir_captured_update_indices_.erase(id);
             hir_captured_signed_.erase(id);
@@ -1306,7 +1346,8 @@ void Lowerer::hir_bind_container_iterator(
 std::optional<Lowerer::HirContainerKey> Lowerer::hir_container_key(
     const runtime::simir::ContainerType& type,
     const std::string_view iterator_name,
-    const std::optional<semantic::ExpressionId> expression)
+    const std::optional<semantic::ExpressionId> expression,
+    const bool allow_index)
 {
     HirContainerKey key;
     key.expression = expression;
@@ -1337,11 +1378,19 @@ std::optional<Lowerer::HirContainerKey> Lowerer::hir_container_key(
         return key;
     }
     // `item.index` names the element's original position, which a
-    // comparison of two elements does not carry.
-    if (std::ranges::any_of(key.references,
-            [](const auto& reference) { return reference.second; })) {
+    // comparison of two elements does not carry: only a caller that
+    // evaluates the key once per element in element order supplies it.
+    key.uses_index = std::ranges::any_of(key.references,
+        [](const auto& reference) { return reference.second; });
+    if (key.uses_index && !allow_index) {
         return std::nullopt;
     }
+    // `iterator.index` has the index type (7.12.4).
+    const auto index_probe = key.uses_index
+        ? std::optional { allocate_register(
+              type.index_width == 0U ? 32U : type.index_width,
+              frontend::ValueDomain::Bit2) }
+        : std::nullopt;
     std::optional<RegisterId> probe;
     std::optional<StringRegisterId> probe_text;
     if (text_elements) {
@@ -1351,7 +1400,8 @@ std::optional<Lowerer::HirContainerKey> Lowerer::hir_container_key(
             type.two_state ? frontend::ValueDomain::Bit2
                            : frontend::ValueDomain::Logic4);
     }
-    hir_bind_container_iterator(key.references, type, probe, probe_text, true);
+    hir_bind_container_iterator(
+        key.references, type, probe, probe_text, true, index_probe);
     bool valid = true;
     const auto scalar_kind = hir_systemverilog_scalar_kind(*expression);
     if (hir_expression_is_string(*expression, hir_process_scope_)) {
@@ -1379,12 +1429,17 @@ Lowerer::lower_hir_container_key_value(
     const HirContainerKey& key,
     const runtime::simir::ContainerType& type,
     const std::optional<RegisterId> element,
-    const std::optional<StringRegisterId> text)
+    const std::optional<StringRegisterId> text,
+    const std::optional<RegisterId> index)
 {
     if (!key.expression) {
         return HirContainerKeyValue { element, text };
     }
-    hir_bind_container_iterator(key.references, type, element, text, true);
+    if (key.uses_index && !index) {
+        return std::nullopt;
+    }
+    hir_bind_container_iterator(
+        key.references, type, element, text, true, index);
     HirContainerKeyValue result;
     bool valid = true;
     if (key.kind == HirContainerKey::Kind::text) {
@@ -1679,7 +1734,7 @@ bool Lowerer::lower_hir_container_keyed_order_loop(
     const std::optional<semantic::ExpressionId> expression)
 {
     using runtime::simir::BinaryOperator;
-    const auto key = hir_container_key(type, iterator_name, expression);
+    const auto key = hir_container_key(type, iterator_name, expression, true);
     if (!key) {
         return false;
     }
@@ -1798,8 +1853,24 @@ bool Lowerer::lower_hir_container_keyed_order_loop(
                 element->text });
         }
         if (stored_keys) {
+            // `iterator.index`: the position, or a fixed-size array's
+            // declared index (7.12.4).
+            auto index = fill_index;
+            if (key->uses_index && type.fixed) {
+                const auto left = load_constant(
+                    unsigned_value(static_cast<std::uint32_t>(type.index_left), 32U),
+                    frontend::ValueDomain::Bit2);
+                index = allocate_register(32U, frontend::ValueDomain::Bit2);
+                process_.operations.emplace_back(Binary {
+                    type.index_left <= type.index_right
+                        ? BinaryOperator::add_unsigned
+                        : BinaryOperator::subtract_unsigned,
+                    index,
+                    type.index_left <= type.index_right ? fill_index : left,
+                    type.index_left <= type.index_right ? left : fill_index });
+            }
             const auto value = lower_hir_container_key_value(
-                *key, type, element->value, element->text);
+                *key, type, element->value, element->text, index);
             if (!value || (!value->value && !value->text)) {
                 return false;
             }
@@ -2122,6 +2193,57 @@ Lowerer::lower_hir_container_locator_value(
     return HirStaticContainerValue { *result.local, type };
 }
 
+std::optional<Lowerer::HirContainerTransformationType>
+Lowerer::hir_container_transformation_type(
+    const runtime::simir::ContainerType& source_type,
+    const std::string_view iterator_name,
+    const semantic::ExpressionId transformation)
+{
+    const auto references = hir_container_iterator_references(
+        transformation, iterator_name);
+    const auto element = allocate_register(source_type.element_width,
+        source_type.two_state ? frontend::ValueDomain::Bit2
+                              : frontend::ValueDomain::Logic4);
+    // `iterator.index` has the index type: int for fixed-size arrays,
+    // queues and dynamic arrays (7.12.4).
+    const auto index = allocate_register(
+        source_type.index_width, frontend::ValueDomain::Bit2);
+    std::optional<ContainerType> row_type;
+    if (source_type.fixed && source_type.dimensions.size() > 1U) {
+        row_type = source_type;
+        row_type->dimensions.erase(row_type->dimensions.begin());
+        row_type->index_left = row_type->dimensions.front().first;
+        row_type->index_right = row_type->dimensions.front().second;
+    }
+    for (const auto& [id, is_index] : references) {
+        if (is_index) {
+            hir_captured_update_indices_.insert_or_assign(id, index);
+        } else if (row_type) {
+            hir_captured_containers_.insert_or_assign(id,
+                HirStaticContainerValue {
+                    allocate_container_register(*row_type), *row_type });
+        } else {
+            hir_captured_update_indices_.insert_or_assign(id, element);
+            if (source_type.signed_elements) {
+                hir_captured_signed_.insert(id);
+            }
+        }
+    }
+    const auto width = hir_expression_width(transformation, hir_process_scope_);
+    const bool is_signed = hir_expression_signed(transformation);
+    for (const auto& reference : references) {
+        hir_captured_update_indices_.erase(reference.first);
+        hir_captured_signed_.erase(reference.first);
+        hir_captured_containers_.erase(reference.first);
+    }
+    if (!width || *width == 0U
+        || *width > std::numeric_limits<std::uint32_t>::max()) {
+        return std::nullopt;
+    }
+    return HirContainerTransformationType {
+        static_cast<std::uint32_t>(*width), is_signed };
+}
+
 std::optional<RegisterId> Lowerer::lower_hir_container_reduction_loop(
     const support::BuiltinMethod method,
     const runtime::simir::ContainerRegisterId source,
@@ -2177,19 +2299,13 @@ std::optional<RegisterId> Lowerer::lower_hir_container_reduction_loop(
             hir_captured_containers_.erase(reference.first);
         }
     };
-    // The with expression's width, with the iterator at the element's.
-    const auto probe = allocate_register(
-        source_type.element_width, element_domain);
-    bind_iterator(probe, probe,
-        row_type ? std::optional { allocate_container_register(*row_type) }
-                 : std::nullopt);
-    const auto width = hir_expression_width(
-        transformation, hir_process_scope_);
-    const bool signed_transformation = hir_expression_signed(transformation);
-    unbind_iterator();
-    if (!width || *width == 0U) {
+    const auto transformation_type = hir_container_transformation_type(
+        source_type, iterator_name, transformation);
+    if (!transformation_type) {
         return std::nullopt;
     }
+    const std::optional<std::uint32_t> width { transformation_type->width };
+    const bool signed_transformation = transformation_type->is_signed;
     const auto accumulator_domain = frontend::ValueDomain::Logic4;
     const auto accumulator = allocate_register(*width, accumulator_domain);
     const bool product = method == support::BuiltinMethod::product;
@@ -2318,6 +2434,44 @@ Lowerer::hir_container_iterator_references(
             pending.end(), node.operands.begin(), node.operands.end());
     }
     return references;
+}
+
+const semantic::sv::Expression*
+Lowerer::hir_container_invalid_index_reference(
+    const semantic::ExpressionId expression,
+    const std::string_view iterator_name) const
+{
+    std::vector<semantic::ExpressionId> pending { expression };
+    std::unordered_set<std::uint32_t> visited;
+    while (!pending.empty()) {
+        const auto current = pending.back();
+        pending.pop_back();
+        if (!visited.insert(current.value()).second) {
+            continue;
+        }
+        const auto record = specialized_hir_unit_->find_expression(current);
+        if (!record || record->systemverilog == nullptr) {
+            continue;
+        }
+        const auto& node = *record->systemverilog;
+        if (node.kind == semantic::sv::ExpressionKind::name
+            && node.builtin_method == support::BuiltinMethod::index
+            && !semantic::sv::is_iterator_index_name(node, iterator_name, true)) {
+            return &node;
+        }
+        // A nested array method's with clause has its own iterator: only
+        // its receiver is this expression's (7.12.4).
+        if (node.kind == semantic::sv::ExpressionKind::call
+            && (is_container_reduction(semantic::sv::member_builtin_method(node))
+                || is_container_locator(semantic::sv::member_builtin_method(node)))
+            && node.operands.size() >= 2U) {
+            pending.push_back(node.operands.front());
+            continue;
+        }
+        pending.insert(
+            pending.end(), node.operands.begin(), node.operands.end());
+    }
+    return nullptr;
 }
 
 std::optional<semantic::sv::TypeReference>

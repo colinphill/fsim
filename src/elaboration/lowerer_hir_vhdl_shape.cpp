@@ -778,17 +778,47 @@ Lowerer::hir_vhdl_concatenation_subtype(
         }
     }
     if (!array) {
-        return std::nullopt;
-    }
-    arrays = static_cast<std::size_t>(std::ranges::count_if(operands,
-        [&](const ArrayOperand& operand) { return operand.root == root; }));
-    const auto context_operands = typed_operand
-        ? std::ranges::count_if(source.operands, context_typed)
-        : 0;
-    if (arrays == 0U
-        || operands.size() + static_cast<std::size_t>(context_operands)
-            < 2U) {
-        return std::nullopt;
+        // Only element operands (`5 & 6`): the array type typing gave the
+        // concatenation (9.2.5), whose element type each operand has.
+        if (!operands.empty() || source.operands.size() < 2U) {
+            return std::nullopt;
+        }
+        using IdentityKind = semantic::vhdl::TypeIdentity::Kind;
+        if (source.type.kind == IdentityKind::standard
+            && semantic::vhdl::standard_array_element(source.type.standard)
+                != support::StandardDeclaration::none) {
+            auto standard
+                = semantic::vhdl::standard_subtype(source.type.standard);
+            standard.unconstrained = true;
+            return standard;
+        }
+        const auto own_root = source.type.kind == IdentityKind::declared
+            ? semantic::vhdl_root_type(
+                  *specialized_hir_unit_, source.type.declared)
+            : semantic::TypeId { };
+        const auto own = own_root.valid()
+            ? specialized_hir_unit_->find_type(own_root)
+            : std::nullopt;
+        if (!own || own->vhdl == nullptr
+            || own->vhdl->form != semantic::vhdl::TypeForm::array
+            || own->vhdl->array_dimensions.size() != 1U) {
+            return std::nullopt;
+        }
+        array.emplace();
+        root = own_root;
+    } else {
+        arrays = static_cast<std::size_t>(std::ranges::count_if(operands,
+            [&](const ArrayOperand& operand) {
+                return operand.root == root;
+            }));
+        const auto context_operands = typed_operand
+            ? std::ranges::count_if(source.operands, context_typed)
+            : 0;
+        if (arrays == 0U
+            || operands.size() + static_cast<std::size_t>(context_operands)
+                < 2U) {
+            return std::nullopt;
+        }
     }
     array->type_mark.target = root;
     array->type_mark.spelling.clear();
@@ -1302,6 +1332,25 @@ std::optional<Lowerer::HirVhdlShape> Lowerer::compute_hir_vhdl_shape(
     if (result && result->ranges.size() == 1U && !result->ranges.front()) {
         result->ranges.front()
             = hir_expression_range(expression_id, hir_process_scope_);
+    }
+    // A concatenation of null arrays is its right operand (IEEE 1076-2008
+    // 9.2.5): of a chain, the last.
+    if (concatenation && result && result->ranges.size() == 1U
+        && !result->ranges.front()) {
+        std::optional<HirPackedRange> right;
+        const bool all_null = std::ranges::all_of(source.operands,
+            [&](const semantic::ExpressionId operand) {
+                const auto shape = hir_vhdl_shape(operand);
+                if (!shape || shape->ranges.size() != 1U
+                    || !shape->ranges.front() || !shape->null()) {
+                    return false;
+                }
+                right = shape->ranges.front();
+                return true;
+            });
+        if (all_null && right) {
+            result->ranges.front() = right;
+        }
     }
     // A literal or aggregate whose context leaves the range open starts at
     // the index subtype's 'LEFT (IEEE 1076-2008 9.3.2, 9.3.3.3), as does a

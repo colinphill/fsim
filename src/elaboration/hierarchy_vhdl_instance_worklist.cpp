@@ -10,7 +10,8 @@ HierarchyBuilder::collect_compiled_vhdl_instance_worklist(
     const SignalMap& signals,
     const ReadOnlySignalSet& read_only_signals,
     const std::string_view path,
-    const std::vector<VhdlHirMaterialization>& generated_materializations)
+    const std::vector<VhdlHirMaterialization>& generated_materializations,
+    const std::optional<OccurrenceId> occurrence)
 {
     std::vector<CompiledVhdlInstanceMaterialization> result;
     const auto append = [&](
@@ -19,7 +20,8 @@ HierarchyBuilder::collect_compiled_vhdl_instance_worklist(
                             const SignalMap& working_signals,
                             const ReadOnlySignalSet& working_read_only_signals,
                             const std::string_view working_path,
-                            const bool generated) {
+                            const bool generated,
+                            const std::optional<OccurrenceId> scope_occurrence) {
         if (const auto instance
             = working_specialization.find_instance(id)) {
             result.push_back({
@@ -29,20 +31,21 @@ HierarchyBuilder::collect_compiled_vhdl_instance_worklist(
                 &working_read_only_signals,
                 working_path,
                 generated,
+                scope_occurrence,
             });
         }
     };
 
     for (const auto instance : architecture.instances) {
         append(instance, specialization, signals, read_only_signals,
-            path, false);
+            path, false, occurrence);
     }
     for (const auto& materialization : generated_materializations) {
         for (const auto instance : materialization.region->instances) {
             append(instance, materialization.specialization,
                 materialization.signals,
                 materialization.read_only_signals,
-                materialization.path, true);
+                materialization.path, true, materialization.occurrence);
         }
     }
 

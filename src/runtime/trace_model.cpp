@@ -46,19 +46,26 @@ namespace {
         return Id { static_cast<std::uint64_t>(size + 1U) };
     }
 
-    struct TraceName {
+    // A name split at each '.' (the string forms of the builder).
+    struct SplitName {
         std::string_view path;
-        std::string_view scope;
+        std::vector<std::string_view> scopes;
         std::string_view reference;
+
+        [[nodiscard]] TraceHierarchicalName name() const noexcept
+        {
+            return { path, scopes, reference };
+        }
     };
 
-    [[nodiscard]] TraceName split_name(const std::string_view name)
+    [[nodiscard]] SplitName split_name(const std::string_view name)
     {
         if (name.empty()) {
             throw std::invalid_argument("trace declaration name cannot be empty");
         }
+        SplitName result { name, { }, { } };
         std::size_t component_start = 0;
-        while (component_start < name.size()) {
+        while (true) {
             const auto separator = name.find('.', component_start);
             const auto component_end
                 = separator == std::string_view::npos ? name.size() : separator;
@@ -66,25 +73,37 @@ namespace {
                 throw std::invalid_argument(
                     "trace declaration name has an empty component");
             }
+            const auto component
+                = name.substr(component_start, component_end - component_start);
             if (separator == std::string_view::npos) {
+                result.reference = component;
                 break;
             }
+            result.scopes.push_back(component);
             component_start = separator + 1U;
         }
-        const auto separator = name.find_last_of('.');
-        if (separator == name.size() - 1U) {
-            throw std::invalid_argument(
-                "trace declaration name has an empty component");
+        return result;
+    }
+
+    // A name given by its components: each non-empty, and `path` their
+    // '.'-joined text.
+    void require_name(const TraceHierarchicalName& name)
+    {
+        std::size_t offset = 0;
+        for (const auto component : name.scopes) {
+            if (component.empty()
+                || name.path.substr(offset, component.size()) != component
+                || offset + component.size() >= name.path.size()
+                || name.path[offset + component.size()] != '.') {
+                throw std::invalid_argument(
+                    "trace declaration name components do not form its path");
+            }
+            offset += component.size() + 1U;
         }
-        return {
-            name,
-            separator == std::string_view::npos
-                ? std::string_view { }
-                : name.substr(0, separator),
-            separator == std::string_view::npos
-                    ? name
-                    : name.substr(separator + 1U)
-        };
+        if (name.reference.empty() || name.path.substr(offset) != name.reference) {
+            throw std::invalid_argument(
+                "trace declaration name components do not form its path");
+        }
     }
 
     void require_source_metadata(const TraceSourceMetadata& source)
@@ -313,22 +332,18 @@ struct TraceDeclarationBuilder::Impl {
         return id;
     }
 
+    // The scopes of `name`, outermost first, each found by its path (the
+    // components up to it).
     [[nodiscard]] TraceScopeId add_scopes(
-        const std::string_view scope,
+        const TraceHierarchicalName& name,
         const TraceSourceId source)
     {
-        if (scope.empty()) {
-            return { };
-        }
         TraceScopeId parent;
         std::size_t component_start = 0;
-        while (component_start < scope.size()) {
-            const auto separator = scope.find('.', component_start);
-            const auto component_end
-                = separator == std::string_view::npos
-                ? scope.size()
-                : separator;
-            const auto reference = intern_path(scope.substr(0, component_end));
+        for (const auto component : name.scopes) {
+            const auto component_end = component_start + component.size();
+            const auto reference
+                = intern_path(name.path.substr(0, component_end));
             const auto path = path_view(reference);
             if (const auto found = scope_ids.find(path);
                 found != scope_ids.end()) {
@@ -339,9 +354,7 @@ struct TraceDeclarationBuilder::Impl {
                 model->scopes.push_back(TraceScopeDeclaration { id,
                     parent,
                     source,
-                    std::string {
-                        scope.substr(component_start,
-                            component_end - component_start) },
+                    std::string { component },
                     TracePathName { } });
                 try {
                     scope_paths.push_back(reference);
@@ -358,10 +371,7 @@ struct TraceDeclarationBuilder::Impl {
                 }
                 parent = id;
             }
-            if (separator == std::string_view::npos) {
-                break;
-            }
-            component_start = separator + 1U;
+            component_start = component_end + 1U;
         }
         return parent;
     }
@@ -544,6 +554,37 @@ TraceSignalId TraceDeclarationBuilder::add_typed_variable(
     if (!impl_) {
         throw std::logic_error("trace declaration builder was already frozen");
     }
+    const auto split = split_name(hierarchical_name);
+    return add_typed_variable(split.name(), type_kind, width, scalar_kind,
+        canonical_metadata, source_metadata);
+}
+
+TraceSignalId TraceDeclarationBuilder::add_variable(
+    const TraceHierarchicalName& name,
+    const std::size_t width,
+    const SystemVerilogScalarKind scalar_kind,
+    const TraceSourceKind source_kind)
+{
+    TraceSourceMetadata source;
+    source.kind = source_kind;
+    return add_typed_variable(name,
+        scalar_kind == SystemVerilogScalarKind::None
+            ? TraceTypeKind::Packed
+            : TraceTypeKind::SystemVerilogScalar,
+        width, scalar_kind, { }, source);
+}
+
+TraceSignalId TraceDeclarationBuilder::add_typed_variable(
+    const TraceHierarchicalName& name,
+    const TraceTypeKind type_kind,
+    const std::size_t width,
+    const SystemVerilogScalarKind scalar_kind,
+    const std::string_view canonical_metadata,
+    const TraceSourceMetadata& source_metadata)
+{
+    if (!impl_) {
+        throw std::logic_error("trace declaration builder was already frozen");
+    }
     if ((type_kind == TraceTypeKind::SystemVerilogString && width != 0)
         || (type_kind != TraceTypeKind::SystemVerilogString && width == 0)) {
         throw std::invalid_argument("trace variable has an invalid typed width");
@@ -565,13 +606,13 @@ TraceSignalId TraceDeclarationBuilder::add_typed_variable(
         throw std::invalid_argument("trace extended type lacks canonical metadata");
     }
     require_source_metadata(source_metadata);
-    const auto name = split_name(hierarchical_name);
+    require_name(name);
     require_source_ownership(source_metadata, name.path);
     const auto path = impl_->intern_path(name.path);
     const auto path_view = impl_->path_view(path);
     const auto id = impl_->add_signal_name(path_view);
     const auto source = impl_->add_source(source_metadata, path);
-    const auto scope = impl_->add_scopes(name.scope, source);
+    const auto scope = impl_->add_scopes(name, source);
     const auto type = impl_->add_type(
         width, scalar_kind, type_kind, canonical_metadata);
     impl_->model->variable_indices.emplace(
@@ -645,17 +686,39 @@ TraceSignalId TraceDeclarationBuilder::add_alias(
     if (!impl_) {
         throw std::logic_error("trace declaration builder was already frozen");
     }
+    const auto split = split_name(hierarchical_name);
+    return add_alias(split.name(), target, source_metadata);
+}
+
+TraceSignalId TraceDeclarationBuilder::add_alias(
+    const TraceHierarchicalName& name,
+    const TraceSignalId target,
+    const TraceSourceKind source_kind)
+{
+    TraceSourceMetadata source;
+    source.kind = source_kind;
+    return add_alias(name, target, source);
+}
+
+TraceSignalId TraceDeclarationBuilder::add_alias(
+    const TraceHierarchicalName& name,
+    const TraceSignalId target,
+    const TraceSourceMetadata& source_metadata)
+{
+    if (!impl_) {
+        throw std::logic_error("trace declaration builder was already frozen");
+    }
     if (!impl_->model->variable_indices.contains(target.value)) {
         throw std::invalid_argument("trace alias target is not a variable");
     }
     require_source_metadata(source_metadata);
-    const auto name = split_name(hierarchical_name);
+    require_name(name);
     require_source_ownership(source_metadata, name.path);
     const auto path = impl_->intern_path(name.path);
     const auto path_view = impl_->path_view(path);
     const auto id = impl_->add_signal_name(path_view);
     const auto source = impl_->add_source(source_metadata, path);
-    const auto scope = impl_->add_scopes(name.scope, source);
+    const auto scope = impl_->add_scopes(name, source);
     impl_->model->alias_indices.emplace(id.value, impl_->model->aliases.size());
     const auto target_kind = impl_->model->variables
         [impl_->model->variable_indices.at(target.value)].var_kind;

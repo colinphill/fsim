@@ -245,6 +245,16 @@ private:
     friend class TraceDeclarationBuilder;
 };
 
+/// A hierarchical name given by its components (gate BE H5): the names of
+/// its scopes, outermost first, and its own reference. `path` is the whole
+/// name, each component after the first preceded by '.'; a component may
+/// hold a '.' of its own (an escaped identifier, IEEE 1800-2023 5.6.1).
+struct TraceHierarchicalName {
+    std::string_view path;
+    std::span<const std::string_view> scopes;
+    std::string_view reference;
+};
+
 class TraceDeclarationBuilder final {
 public:
     TraceDeclarationBuilder();
@@ -280,6 +290,28 @@ public:
         TraceSourceKind source_kind = TraceSourceKind::Hdl);
     [[nodiscard]] TraceSignalId add_alias(
         std::string_view hierarchical_name,
+        TraceSignalId target,
+        const TraceSourceMetadata& source_metadata);
+    /// The declarations above for a name given by its components; the
+    /// string forms split their name at each '.'.
+    [[nodiscard]] TraceSignalId add_variable(
+        const TraceHierarchicalName& name,
+        std::size_t width,
+        SystemVerilogScalarKind scalar_kind = SystemVerilogScalarKind::None,
+        TraceSourceKind source_kind = TraceSourceKind::Hdl);
+    [[nodiscard]] TraceSignalId add_typed_variable(
+        const TraceHierarchicalName& name,
+        TraceTypeKind type_kind,
+        std::size_t width,
+        SystemVerilogScalarKind scalar_kind,
+        std::string_view canonical_metadata,
+        const TraceSourceMetadata& source_metadata);
+    [[nodiscard]] TraceSignalId add_alias(
+        const TraceHierarchicalName& name,
+        TraceSignalId target,
+        TraceSourceKind source_kind = TraceSourceKind::Hdl);
+    [[nodiscard]] TraceSignalId add_alias(
+        const TraceHierarchicalName& name,
         TraceSignalId target,
         const TraceSourceMetadata& source_metadata);
     /// The design's instance paths, in the builder's path table: a scope at

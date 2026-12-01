@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# IEEE 1850-2010 6.1.2: a is '1' at the final sample (15 ns); the strong
+# SERE {a; b}! needs a later cycle and fails at the end of the run
+# (run_compliance.cmake counts the lines). The weak forms (W1-W4) hold.
+error[FSIM-HDL-REPORT]: S1 failed

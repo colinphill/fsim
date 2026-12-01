@@ -294,6 +294,22 @@ struct SparseOrdinal {
     return { ordinal, DynFailure::none };
 }
 
+// The ordinal of a dense fixed-size string array's element: none for an
+// unknown or out-of-range index, which reads the empty string and writes
+// nothing (IEEE 1800-2023 7.4.6); an index that is not a 32-bit value (the
+// lowering's invalid-index sentinel) is the reference's error
+// (fixed_index_in_range, fixed_offset).
+[[nodiscard]] SparseOrdinal fixed_text_ordinal(const KInst& inst, const Word value,
+    const std::uint64_t count) noexcept
+{
+    const auto index = signed_index(value, inst.width);
+    if (index && (*index < std::numeric_limits<std::int32_t>::min()
+                     || *index > std::numeric_limits<std::int32_t>::max())) {
+        return sparse_ordinal(inst, value, count, true);
+    }
+    return sparse_ordinal(inst, value, count, false);
+}
+
 // The leaf ordinal of a flat aggregate's member read or write
 // (dyn_layout_aggregate) among the `size` leaves: of the element the index
 // selects as a dense fixed-size array's does (the reference's
@@ -1715,10 +1731,11 @@ DynFailure execute_text_dyn(const KInst& inst, StaticKernelDynamicContainer& con
     }
     case DynOp::text_read: {
         if ((inst.imm_a & dyn_layout_fixed) != 0U) {
-            // A dense fixed-size array: a declared index, an unknown or
-            // out-of-range one the reference's error (fixed_offset).
-            const auto ordinal = sparse_ordinal(inst, registers[inst.y], container.size, true);
+            // A dense fixed-size array: an unknown or out-of-range index
+            // reads the empty string (IEEE 1800-2023 7.4.6).
+            const auto ordinal = fixed_text_ordinal(inst, registers[inst.y], container.size);
             if (!ordinal.ordinal) {
+                strings[inst.offset] = std::string_view { };
                 return ordinal.failure;
             }
             strings[inst.offset] = text_of(dynamic_element(container, *ordinal.ordinal));
@@ -1733,7 +1750,8 @@ DynFailure execute_text_dyn(const KInst& inst, StaticKernelDynamicContainer& con
     }
     case DynOp::text_write: {
         if ((inst.imm_a & dyn_layout_fixed) != 0U) {
-            const auto ordinal = sparse_ordinal(inst, registers[inst.y], container.size, true);
+            // An unknown or out-of-range index writes nothing (7.4.6).
+            const auto ordinal = fixed_text_ordinal(inst, registers[inst.y], container.size);
             if (!ordinal.ordinal) {
                 return ordinal.failure;
             }

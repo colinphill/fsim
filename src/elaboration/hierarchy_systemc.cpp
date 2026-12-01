@@ -399,6 +399,7 @@ HierarchyBuilder::construct_systemc_instance(const std::string& path,
         const std::string& path,
         SignalMap aliases,
         ObjectMap objects,
+        const OccurrenceId occurrence,
         const bool native_child) {
         if (!instance_paths_.insert(path).second) {
             report(
@@ -426,6 +427,7 @@ HierarchyBuilder::construct_systemc_instance(const std::string& path,
         used_systemc_instances_.insert(path);
 
         const auto parent_separator = path.rfind('.');
+        ElaboratedDesign::record_owner(design_.systemc_object_owners_, design_.systemc_objects_.size(), occurrence); // gate BE H5
         design_.systemc_objects_.push_back({
             SystemCNamedObjectKind::module,
             instance.handle,
@@ -499,6 +501,8 @@ HierarchyBuilder::construct_systemc_instance(const std::string& path,
             info.enumeration_range = type.enumeration_range;
             info.is_port = is_port;
             info.direction = direction;
+            ElaboratedDesign::record_owner(design_.signal_owners_,
+                design_.signal_info_.size(), occurrence); // gate BE H5
             design_.signal_info_.push_back(std::move(info));
 
             auto initial = is_two_state_domain(type.domain)
@@ -549,7 +553,13 @@ HierarchyBuilder::construct_systemc_instance(const std::string& path,
                 if (signal) {
                     objects.emplace(port.handle, *signal);
                 }
-            } else if (!objects.contains(port.handle)) {
+                continue;
+            }
+            // A port bound to its actual names that signal within this
+            // instance (gate BE H5).
+            ElaboratedDesign::record_alias_owner(design_.alias_owners_,
+                path + "." + port.name, occurrence);
+            if (!objects.contains(port.handle)) {
                 objects.emplace(port.handle, aliases.at(port.name));
             }
         }
@@ -605,9 +615,11 @@ HierarchyBuilder::construct_systemc_instance(const std::string& path,
                 }
                 design_.signal_by_name_.emplace(
                     full_name, *bound_signal);
+                ElaboratedDesign::record_alias_owner(
+                    design_.alias_owners_, full_name, occurrence);
                 if (design_.roots_.size() == 1 && path == active_root_) {
-                    design_.signal_by_name_.emplace(
-                        signal.name, *bound_signal);
+                    note_root_relative_name(design_.signal_by_name_,
+                        signal.name, *bound_signal, false);
                 }
                 objects.emplace(signal.handle, *bound_signal);
                 if (use_internal_initial) {
@@ -713,9 +725,11 @@ HierarchyBuilder::construct_systemc_instance(const std::string& path,
                 continue;
             }
             design_.signal_by_name_.emplace(full_name, *signal);
+            ElaboratedDesign::record_alias_owner(
+                design_.alias_owners_, full_name, occurrence);
             if (design_.roots_.size() == 1 && path == active_root_) {
-                design_.signal_by_name_.emplace(
-                    export_object.name, *signal);
+                note_root_relative_name(design_.signal_by_name_,
+                    export_object.name, *signal, false);
             }
         }
 
@@ -725,7 +739,8 @@ HierarchyBuilder::construct_systemc_instance(const std::string& path,
                 const std::string_view local_name,
                 const std::string_view type_name,
                 const SignalId signal) {
-              design_.systemc_objects_.push_back({
+              ElaboratedDesign::record_owner(design_.systemc_object_owners_, design_.systemc_objects_.size(), occurrence); // gate BE H5
+        design_.systemc_objects_.push_back({
                   kind,
                   native_handle,
                   path + "." + std::string{local_name},
@@ -807,6 +822,7 @@ HierarchyBuilder::construct_systemc_instance(const std::string& path,
             }
         }
         design_.systemc_instances_.push_back(std::move(info));
+        design_.systemc_instance_occurrences_.push_back(occurrence);
 
         // The Accellera bridge's kernel process ($accellera_kernel) of a
         // SystemC root also wakes on the signals its HDL children drive
@@ -899,7 +915,8 @@ HierarchyBuilder::construct_systemc_instance(const std::string& path,
             }
             design_.systemc_processes_.push_back(
                 {process.id, external.handle});
-            design_.systemc_objects_.push_back({
+            ElaboratedDesign::record_owner(design_.systemc_object_owners_, design_.systemc_objects_.size(), occurrence); // gate BE H5
+        design_.systemc_objects_.push_back({
                 SystemCNamedObjectKind::process,
                 external.handle,
                 process.name,
@@ -908,7 +925,7 @@ HierarchyBuilder::construct_systemc_instance(const std::string& path,
                 std::nullopt,
                 process.id,
                 {}});
-            design_.append_process_record(std::move(process));
+            design_.append_process_record(std::move(process), occurrence);
         }
         };
         const auto has_hdl_child = [](const auto& self,
@@ -945,7 +962,7 @@ HierarchyBuilder::construct_systemc_instance(const std::string& path,
                 continue;
             }
             if (child.hdl) {
-                instantiate_systemc_hdl_child(child, objects);
+                instantiate_systemc_hdl_child(child, objects, occurrence);
                 continue;
             }
             SignalMap child_aliases;
@@ -1049,11 +1066,18 @@ HierarchyBuilder::construct_systemc_instance(const std::string& path,
                         });
                 }
             }
+            // The child is a scope of this instance, by its position among
+            // the native children (gate BE H5).
             instantiate_systemc(
                 child,
                 child.path,
                 std::move(child_aliases),
                 std::move(child_objects),
+                design_.occurrences_.add_local_scope(occurrence,
+                    OccurrenceKind::systemc_instance,
+                    static_cast<std::uint32_t>(
+                        &child - instance.native_children.data()),
+                    child.path),
                 true);
         }
         if (defer_processes) {

@@ -22,6 +22,7 @@
 #include <iostream>
 #include <map>
 #include <set>
+#include <unordered_set>
 
 namespace fsim::elaboration {
 namespace {
@@ -1064,6 +1065,97 @@ Lowerer::lower_hir_container_assignment_pattern(
     // Set while a fixed array's elements take a `default:` value that is
     // not itself a pattern (10.9.1).
     bool filling_default { };
+    // The value one packed or scalar element takes, in the element's width
+    // and domain.
+    const auto lower_leaf_value = [&](const semantic::ExpressionId value_id)
+        -> std::optional<RegisterId> {
+        const auto source = specialized_hir_unit_->find_expression(value_id);
+        const auto packed_pattern = element_type
+            && source && source->systemverilog != nullptr
+            && (source->systemverilog->kind
+                    == semantic::sv::ExpressionKind::assignment_pattern
+                || (source->systemverilog->kind
+                        == semantic::sv::ExpressionKind::call
+                    && source->systemverilog->marker
+                        == support::ExpressionMarker::sv_tagged));
+        const auto filled = filling_default && !packed_pattern
+            ? packed_default_value(value_id,
+                  target.type->element_nominal_type_id,
+                  target.type->element_width, target.type->two_state)
+            : std::nullopt;
+        auto value = filled ? filled
+            : packed_pattern
+            ? lower_hir_systemverilog_packed_pattern(
+                  value_id, *element_type, target.type->element_width)
+            : lower_hir_scalar_converted_value(
+                  value_id, target.type->element_width,
+                  target.type->scalar_kind);
+        if (!value) {
+            return std::nullopt;
+        }
+        if (register_width(*value) != target.type->element_width) {
+            value = resize_register(
+                *value, target.type->element_width,
+                hir_expression_signed(value_id));
+        }
+        if (register_domain(*value) != domain) {
+            const auto converted = allocate_register(
+                target.type->element_width, domain);
+            process_.operations.emplace_back(CopyRegister {
+                converted, *value });
+            value = converted;
+        }
+        return value;
+    };
+    // A run of `run` fixed-array elements from linear ordinal `first` that
+    // all take a `default:` value (10.9.1): one loop that evaluates the
+    // value for each element in order, as one write per element would,
+    // instead of code per element. Short runs keep one write per element.
+    const bool leaf_runs = target.type->fixed && !target.type->associative
+        && !aggregate_elements && !container_elements && !string_elements;
+    constexpr std::uint64_t minimum_run { 16U };
+    const auto emit_default_run = [&](const semantic::ExpressionId value_id,
+                                      const std::uint64_t first,
+                                      const std::uint64_t run) {
+        using runtime::simir::BinaryOperator;
+        const auto counter = allocate_register(
+            32U, frontend::ValueDomain::Bit2);
+        process_.operations.emplace_back(LoadConstant {
+            counter, unsigned_value(first, 32U) });
+        const auto end = load_constant(
+            unsigned_value(first + run, 32U), frontend::ValueDomain::Bit2);
+        const auto one = load_constant(
+            unsigned_value(1U, 32U), frontend::ValueDomain::Bit2);
+        const auto loop = static_cast<InstructionIndex>(
+            process_.operations.size());
+        const auto more = allocate_register(1U, frontend::ValueDomain::Bit2);
+        process_.operations.emplace_back(Binary {
+            BinaryOperator::less_unsigned, more, counter, end });
+        const auto enter = static_cast<InstructionIndex>(
+            process_.operations.size());
+        process_.operations.emplace_back(Branch { more, 0U, 0U });
+        const auto body = static_cast<InstructionIndex>(
+            process_.operations.size());
+        filling_default = true;
+        const auto value = lower_leaf_value(value_id);
+        filling_default = false;
+        if (!value) {
+            return false;
+        }
+        process_.operations.emplace_back(ContainerWrite {
+            destination, counter, *value, true, true, false, false });
+        const auto advanced = allocate_register(
+            32U, frontend::ValueDomain::Bit2);
+        process_.operations.emplace_back(Binary {
+            BinaryOperator::add_unsigned, advanced, counter, one });
+        process_.operations.emplace_back(CopyRegister { counter, advanced });
+        process_.operations.emplace_back(Jump { loop });
+        const auto done = static_cast<InstructionIndex>(
+            process_.operations.size());
+        process_.operations[enter] = Branch {
+            more, body, done, UnknownBranchPolicy::when_false };
+        return true;
+    };
     const auto emit_value = [&](const semantic::ExpressionId value_id,
                                 const std::int64_t declared_index,
                                 const std::uint64_t linear_index,
@@ -1138,41 +1230,9 @@ Lowerer::lower_hir_container_assignment_pattern(
             });
             return true;
         }
-        const auto source = specialized_hir_unit_->find_expression(value_id);
-        const auto packed_pattern = element_type
-            && source && source->systemverilog != nullptr
-            && (source->systemverilog->kind
-                    == semantic::sv::ExpressionKind::assignment_pattern
-                || (source->systemverilog->kind
-                        == semantic::sv::ExpressionKind::call
-                    && source->systemverilog->marker
-                        == support::ExpressionMarker::sv_tagged));
-        const auto filled = filling_default && !packed_pattern
-            ? packed_default_value(value_id,
-                  target.type->element_nominal_type_id,
-                  target.type->element_width, target.type->two_state)
-            : std::nullopt;
-        auto value = filled ? filled
-            : packed_pattern
-            ? lower_hir_systemverilog_packed_pattern(
-                  value_id, *element_type, target.type->element_width)
-            : lower_hir_scalar_converted_value(
-                  value_id, target.type->element_width,
-                  target.type->scalar_kind);
+        const auto value = lower_leaf_value(value_id);
         if (!value) {
             return false;
-        }
-        if (register_width(*value) != target.type->element_width) {
-            value = resize_register(
-                *value, target.type->element_width,
-                hir_expression_signed(value_id));
-        }
-        if (register_domain(*value) != domain) {
-            const auto converted = allocate_register(
-                target.type->element_width, domain);
-            process_.operations.emplace_back(CopyRegister {
-                converted, *value });
-            value = converted;
         }
         process_.operations.emplace_back(ContainerWrite {
             destination,
@@ -1447,6 +1507,12 @@ Lowerer::lower_hir_container_assignment_pattern(
                 }
                 return true;
             }
+            // A value that is no array fills the elements of the remaining
+            // dimensions, which are consecutive linear ordinals.
+            if (leaf_runs && !row_type && count * subarray >= minimum_run) {
+                return emit_default_run(
+                    pattern_id, base * count * subarray, count * subarray);
+            }
             for (std::uint64_t ordinal { }; ordinal < count; ++ordinal) {
                 const auto linear = base * count + ordinal;
                 if (dimension + 1U < dimensions.size()) {
@@ -1488,6 +1554,7 @@ Lowerer::lower_hir_container_assignment_pattern(
         std::optional<semantic::ExpressionId> default_value;
         std::vector<std::pair<std::int32_t, semantic::ExpressionId>>
             explicit_values;
+        std::unordered_set<std::int32_t> explicit_keys;
         for (const auto& association : source.associations) {
             if (association.positional()) {
                 positional = true;
@@ -1536,11 +1603,7 @@ Lowerer::lower_hir_container_assignment_pattern(
                 : std::nullopt;
             if (!normalized_key || *normalized_key < low
                 || *normalized_key > high
-                || std::ranges::any_of(
-                    explicit_values,
-                    [&](const auto& item) {
-                        return item.first == *normalized_key;
-                    })) {
+                || !explicit_keys.insert(*normalized_key).second) {
                 report(
                     "FSIM-ELAB-SVPATTERN-007",
                     "a static-array assignment-pattern key is duplicate or out of range",
@@ -1569,6 +1632,19 @@ Lowerer::lower_hir_container_assignment_pattern(
                 hir_source_span(source.source));
             return false;
         }
+        // The keyed members in element order, from the left bound.
+        std::vector<std::pair<std::uint64_t, semantic::ExpressionId>> keyed_values;
+        keyed_values.reserve(explicit_values.size());
+        for (const auto& [key, value] : explicit_values) {
+            keyed_values.emplace_back(
+                static_cast<std::uint64_t>(bounds.first >= bounds.second
+                        ? static_cast<std::int64_t>(bounds.first) - key
+                        : static_cast<std::int64_t>(key) - bounds.first),
+                value);
+        }
+        std::ranges::sort(keyed_values, { },
+            &std::pair<std::uint64_t, semantic::ExpressionId>::first);
+        std::size_t next_keyed { };
         for (std::uint64_t ordinal { }; ordinal < count; ++ordinal) {
             const auto declared = static_cast<std::int32_t>(
                 static_cast<std::int64_t>(bounds.first)
@@ -1576,22 +1652,32 @@ Lowerer::lower_hir_container_assignment_pattern(
                         ? -static_cast<std::int64_t>(ordinal)
                         : static_cast<std::int64_t>(ordinal)));
             std::optional<semantic::ExpressionId> value;
+            bool defaulted { };
             if (positional) {
                 value = source.associations[ordinal].value;
-            } else if (const auto found = std::ranges::find_if(
-                           explicit_values,
-                           [&](const auto& item) {
-                               return item.first == declared;
-                           });
-                found != explicit_values.end()) {
-                value = found->second;
+            } else if (next_keyed < keyed_values.size()
+                && keyed_values[next_keyed].first == ordinal) {
+                value = keyed_values[next_keyed++].second;
             } else {
                 value = default_value;
+                defaulted = true;
             }
             const auto linear = base * count + ordinal;
-            const bool defaulted = !positional && value == default_value;
             if (!value) {
                 return false;
+            }
+            // Defaulted elements up to the next keyed one are one run.
+            if (defaulted && leaf_runs && dimension + 1U == dimensions.size()) {
+                const auto run_end = next_keyed < keyed_values.size()
+                    ? keyed_values[next_keyed].first
+                    : count;
+                if (run_end - ordinal >= minimum_run) {
+                    if (!emit_default_run(*value, linear, run_end - ordinal)) {
+                        return false;
+                    }
+                    ordinal = run_end - 1U;
+                    continue;
+                }
             }
             if (dimension + 1U < dimensions.size()) {
                 if (!lower_dimension(
@@ -2982,7 +3068,7 @@ bool Lowerer::lower_hir_force_release(
             const auto& path = base_expression->systemverilog->text;
             auto signal = hir_named_signal(path, hir_process_scope_);
             if (!signal) {
-                signal = hir_hierarchical_signal(path);
+                signal = hir_hierarchical_signal(path, base);
             }
             // An element of a fixed unpacked array is a slice of the
             // array's packed storage, leftmost element most significant.
@@ -4326,7 +4412,7 @@ bool Lowerer::lower_hir_sensitivity_wait(
     const bool local_event = std::ranges::any_of(sensitivities,
         [&](const semantic::sv::Sensitivity& sensitivity) {
             return !sensitivity.expression
-                && !hir_named_signal(sensitivity.signal,
+                && !hir_sensitivity_signal(sensitivity,
                     hir_process_scope_, sensitivity.source_order)
                 && (hir_local_event_variable(sensitivity.signal,
                         hir_process_scope_, sensitivity.source_order)
@@ -10912,7 +10998,37 @@ bool Lowerer::lower_hir_statement_unsuspended(
                   };
             const auto element_real = real_kind(element_scalar_kind);
             const auto value_real = real_kind(value_scalar_kind);
-            auto lowered = packed_pattern
+            // `mq[0] = new` constructs a mailbox or semaphore of the
+            // array's element type (IEEE 1800-2023 7.4, 15.3, 15.4).
+            std::optional<RegisterId> synchronization_value;
+            if (value_expression && value_expression->systemverilog != nullptr
+                && value_expression->systemverilog->kind
+                    == semantic::sv::ExpressionKind::call
+                && value_expression->systemverilog->marker
+                    == support::ExpressionMarker::sv_sync_new) {
+                const auto array = specialized_hir_unit_->find_declaration(
+                    element->declaration);
+                if (array && array->systemverilog != nullptr
+                    && array->systemverilog->type) {
+                    auto leaf = *array->systemverilog->type;
+                    leaf.unpacked_dimensions.clear();
+                    if (leaf.container_form
+                        && leaf.container_element_types.size() == 1U) {
+                        leaf = leaf.container_element_types.front();
+                    }
+                    const auto synchronization
+                        = lower_hir_synchronization_expression(
+                            *value, element->width, &leaf);
+                    if (synchronization.handled) {
+                        if (!synchronization.succeeded) {
+                            return true;
+                        }
+                        synchronization_value = synchronization.value;
+                    }
+                }
+            }
+            auto lowered = synchronization_value ? synchronization_value
+                : packed_pattern
                 ? lower_hir_systemverilog_packed_pattern(
                       *value, *element_type, element->width)
                 : element_real && value_scalar_kind
@@ -11794,11 +11910,9 @@ bool Lowerer::lower_hir_statement_unsuspended(
                         || candidate.second >= design_.signal_info_.size()) {
                         continue;
                     }
-                    if (const auto drive = design_.signal_by_name_.find(
-                            design_.signal_info_[candidate.second].name
-                            + "$drive");
-                        drive != design_.signal_by_name_.end()) {
-                        candidate.second = drive->second;
+                    if (const auto drive = signal_companion(candidate.second,
+                            CompanionRole::clocking_drive, 0U, 0U, "$drive")) {
+                        candidate.second = *drive;
                     }
                 }
                 auto lowered = lower_hir_expression(*value, member->width);
@@ -13511,10 +13625,9 @@ bool Lowerer::lower_hir_statement_unsuspended(
         // its sampled copy (IEEE 1800-2017 14.16).
         if (binding && binding->signal && nonblocking
             && *binding->signal < design_.signal_info_.size()) {
-            if (const auto drive = design_.signal_by_name_.find(
-                    design_.signal_info_[*binding->signal].name + "$drive");
-                drive != design_.signal_by_name_.end()) {
-                binding->signal = drive->second;
+            if (const auto drive = signal_companion(*binding->signal,
+                    CompanionRole::clocking_drive, 0U, 0U, "$drive")) {
+                binding->signal = *drive;
             }
         }
         // Any write of an output clockvar's request is a synchronous drive
@@ -23989,6 +24102,13 @@ bool Lowerer::lower_hir_statement_unsuspended(
                            *user_task, arguments, span)
                     .has_value();
             }
+            // `u.mb.put(x);`, `u.sm.get(1);`: a method of a mailbox or
+            // semaphore another scope declares, written as a selected name
+            // (IEEE 1800-2023 15.3, 15.4, 23.6; F70).
+            if (const auto handled
+                = lower_hir_hierarchical_synchronization_task(input, span)) {
+                return *handled;
+            }
             if (input.task_marker == support::ExpressionMarker::none
                 && input.task_call_kind != semantic::sv::CallKind::system) {
                 if (const auto lowered = lower_hir_dpi_call_statement(
@@ -26110,7 +26230,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                 const auto& event = clocking_event->front();
                 const auto signal = event.expression
                     ? std::optional<SignalId> { }
-                    : hir_named_signal(event.signal, hir_process_scope_);
+                    : hir_sensitivity_signal(event, hir_process_scope_);
                 if (signal) {
                     const auto elapsed = allocate_register(
                         64U, frontend::ValueDomain::Bit2);
@@ -26400,7 +26520,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                     const auto& path = *target_path;
                     auto signal = hir_named_signal(path, hir_process_scope_);
                     if (!signal) {
-                        signal = hir_hierarchical_signal(path);
+                        signal = hir_hierarchical_signal(path, *input.target);
                     }
                     if (signal && *signal < design_.signal_info_.size()) {
                         hierarchical_reference_used_ = true;
@@ -26461,7 +26581,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                 }
                 // A hierarchical identifier (15.5.4), resolved as any
                 // hierarchical name (23.8).
-                const auto found = hir_named_signal(sensitivity.signal,
+                const auto found = hir_sensitivity_signal(sensitivity,
                     hir_process_scope_, sensitivity.source_order);
                 if (!found) {
                     if (hierarchical_reference_retry_
@@ -27699,17 +27819,26 @@ bool Lowerer::lower_hir_statement_unsuspended(
                     const auto root = element_loop
                         ? std::nullopt
                         : lower_key(key_expression_id);
-                    if (!root) {
+                    // The bounded key graph compares keys of the element
+                    // type; any other key (`item.index`, a comparison) is
+                    // computed per element and sorted by its own type
+                    // (IEEE 1800-2023 7.12.2).
+                    if (!root || key[*root].value_kind != ValueKind::element) {
+                        if (const auto* invalid
+                            = hir_container_invalid_index_reference(
+                                key_expression_id, iterator_name)) {
+                            diagnostics_.resize(key_diagnostics);
+                            report("FSIM-ELAB-SVORDER-007",
+                                "container iterator '"
+                                    + std::string { iterator_name }
+                                    + "' supports only its direct value or "
+                                      "direct .index leaf",
+                                hir_source_span(invalid->source));
+                            return true;
+                        }
                         key.clear();
                         general_key.emplace(
                             iterator_name, key_expression_id);
-                    } else if (key[*root].value_kind != ValueKind::element) {
-                        report(
-                            "FSIM-ELAB-SVORDER-008",
-                            "container ordering key root must have the receiver "
-                            "element type",
-                            key_span);
-                        return true;
                     }
                 }
 
@@ -29299,6 +29428,8 @@ std::optional<SignalId> Lowerer::hir_procedural_assign_owner(
     info.source_domain = frontend::ValueDomain::Bit2;
     info.origin = force ? support::GeneratedObjectOrigin::force_owner
                         : support::GeneratedObjectOrigin::procedural_assign_owner;
+    ElaboratedDesign::record_owner(design_.signal_owners_,
+        design_.signal_info_.size(), occurrence_); // gate BE H5
     design_.signal_info_.push_back(std::move(info));
     design_.signals_.push_back(Signal {
         name,
@@ -29337,11 +29468,15 @@ void Lowerer::materialize_hir_procedural_continuous_assignments()
             diagnostics_);
         driver_lowerer.set_specialized_hir_unit(specialized_hir_unit_);
         driver_lowerer.set_systemverilog_interface_tables(
-            systemverilog_interface_handles_, systemverilog_interface_types_,
-            systemverilog_instance_units_, systemverilog_interface_exports_,
+            systemverilog_interface_handles_.get(),
+            systemverilog_interface_types_.get(),
+            systemverilog_instance_units_.get(),
+            systemverilog_interface_exports_,
             nullptr);
         driver_lowerer.systemverilog_interface_handle_index_
             = systemverilog_interface_handle_index_;
+        driver_lowerer.occurrence_interface_tables_
+            = occurrence_interface_tables_;
         driver_lowerer.set_systemverilog_program_owner(
             systemverilog_program_owner_);
         driver_lowerer.vhdl_standard_ = vhdl_standard_;
@@ -29395,7 +29530,7 @@ void Lowerer::materialize_hir_procedural_continuous_assignments()
             continue;
         }
         driver->id = static_cast<ProcessId>(process_index);
-        generated_processes_.push_back(std::move(*driver));
+        generated_processes_.push_back({ std::move(*driver), occurrence_ });
     }
 }
 bool Lowerer::hir_local_event_waited(
@@ -29684,6 +29819,8 @@ std::optional<SignalId> Lowerer::hir_local_event_notifier(
         info.systemverilog_builtin = support::SystemVerilogBuiltinType::bit;
         info.source_domain = frontend::ValueDomain::Bit2;
         info.origin = support::GeneratedObjectOrigin::string_change;
+        ElaboratedDesign::record_owner(design_.signal_owners_,
+            design_.signal_info_.size(), occurrence_); // gate BE H5
         design_.signal_info_.push_back(std::move(info));
         design_.signals_.push_back(Signal {
             name,
@@ -29714,6 +29851,8 @@ std::optional<SignalId> Lowerer::hir_local_event_notifier(
     info.systemverilog_builtin = support::SystemVerilogBuiltinType::bit;
     info.source_domain = frontend::ValueDomain::Bit2;
     info.origin = support::GeneratedObjectOrigin::local_event;
+    ElaboratedDesign::record_owner(design_.signal_owners_,
+        design_.signal_info_.size(), occurrence_); // gate BE H5
     design_.signal_info_.push_back(std::move(info));
     design_.signals_.push_back(Signal {
         name,
@@ -30054,6 +30193,11 @@ std::optional<SignalId> Lowerer::hir_class_heap_notifier()
     info.type_name = "bit";
     info.systemverilog_builtin = support::SystemVerilogBuiltinType::bit;
     info.source_domain = frontend::ValueDomain::Bit2;
+    // An event made to notify the waits on class objects: it stands for no
+    // declaration and has no hierarchy scope (gate BE H5).
+    info.origin = support::GeneratedObjectOrigin::local_event;
+    ElaboratedDesign::record_owner(design_.signal_owners_,
+        design_.signal_info_.size(), std::optional<OccurrenceId> { }); // gate BE H5
     design_.signal_info_.push_back(std::move(info));
     design_.signals_.push_back(Signal {
         name,
@@ -30249,6 +30393,8 @@ std::optional<SignalId> Lowerer::hir_monitor_expression_signal(
         value_kind(domain),
     };
     signal.systemverilog_scalar = info.systemverilog_scalar;
+    ElaboratedDesign::record_owner(design_.signal_owners_,
+        design_.signal_info_.size(), occurrence_); // gate BE H5
     design_.signal_info_.push_back(std::move(info));
     design_.signals_.push_back(std::move(signal));
     design_.signal_by_name_.emplace(name, id);
@@ -30270,11 +30416,15 @@ void Lowerer::materialize_hir_monitor_drivers()
             diagnostics_);
         driver_lowerer.set_specialized_hir_unit(specialized_hir_unit_);
         driver_lowerer.set_systemverilog_interface_tables(
-            systemverilog_interface_handles_, systemverilog_interface_types_,
-            systemverilog_instance_units_, systemverilog_interface_exports_,
+            systemverilog_interface_handles_.get(),
+            systemverilog_interface_types_.get(),
+            systemverilog_instance_units_.get(),
+            systemverilog_interface_exports_,
             nullptr);
         driver_lowerer.systemverilog_interface_handle_index_
             = systemverilog_interface_handle_index_;
+        driver_lowerer.occurrence_interface_tables_
+            = occurrence_interface_tables_;
         driver_lowerer.set_systemverilog_program_owner(
             systemverilog_program_owner_);
         driver_lowerer.vhdl_standard_ = vhdl_standard_;
@@ -30310,7 +30460,7 @@ void Lowerer::materialize_hir_monitor_drivers()
         }
         driver->id = static_cast<ProcessId>(process_index);
         driver->origin = support::GeneratedObjectOrigin::monitor_driver;
-        generated_processes_.push_back(std::move(*driver));
+        generated_processes_.push_back({ std::move(*driver), occurrence_ });
     }
     pending_monitor_drivers_.clear();
 }
@@ -30416,10 +30566,9 @@ bool Lowerer::lower_hir_virtual_interface_select_write(
         // A synchronous drive of an element of an inout clockvar writes its
         // drive request, not the sample (IEEE 1800-2017 14.16).
         if (nonblocking && signal < design_.signal_info_.size()) {
-            if (const auto drive = design_.signal_by_name_.find(
-                    design_.signal_info_[signal].name + "$drive");
-                drive != design_.signal_by_name_.end()) {
-                signal = drive->second;
+            if (const auto drive = signal_companion(signal,
+                    CompanionRole::clocking_drive, 0U, 0U, "$drive")) {
+                signal = *drive;
             }
         }
         const auto constant = load_constant(
@@ -30523,15 +30672,15 @@ void Lowerer::emit_clocking_drive_pending(const SignalId request)
     if (request >= design_.signal_info_.size()) {
         return;
     }
-    const auto pending = design_.signal_by_name_.find(
-        design_.signal_info_[request].name + "$pending");
-    if (pending == design_.signal_by_name_.end()) {
+    const auto pending = signal_companion(
+        request, CompanionRole::clocking_pending, 0U, 0U, "$pending");
+    if (!pending) {
         return;
     }
     const auto one = load_constant(
         unsigned_value(1U, 1U), frontend::ValueDomain::Bit2);
     process_.operations.emplace_back(WriteUpdate {
-        pending->second, one, SignalUpdateDomain::systemverilog_nba });
+        *pending, one, SignalUpdateDomain::systemverilog_nba });
 }
 
 bool Lowerer::lower_hir_virtual_interface_write(

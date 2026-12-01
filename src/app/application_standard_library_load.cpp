@@ -217,27 +217,24 @@ UvmLibraryRequest uvm_library_request(const project::SystemVerilogUvmRelease rel
     diagnostic::Engine unavailable;
     const auto root = checked_uvm_library_root(request.release, unavailable);
     std::string error;
-    auto catalog = root ? uvm_library_catalog(*root, error) : std::nullopt;
-    if (root && !catalog) {
+    // Only the package names: the catalog itself joins a compile when a
+    // source names one of them or an object depends on the library.
+    auto packages = root
+        ? workspace::Store(*root, workspace::StandardLibraryStore { })
+              .read_library_unit_names(uvm_library_name, "systemverilog", "package", error)
+        : std::nullopt;
+    if (root && !packages) {
         unavailable.error("FSIM-UVM-LIBRARY-002",
             "the precompiled UVM library '" + support::path_to_utf8(*root)
                 + "' cannot be read: " + error);
     }
-    if (!catalog) {
+    if (!packages) {
         request.unavailable = unavailable.diagnostics();
         request.packages.emplace_back(uvm_standard_package);
         return request;
     }
     request.root = *root;
-    std::set<std::string> packages;
-    for (const auto& artifact : catalog->artifacts) {
-        for (const auto& owned : artifact.units) {
-            if (owned.unit.language == "systemverilog" && owned.unit.kind == "package") {
-                packages.insert(owned.unit.name);
-            }
-        }
-    }
-    request.packages.assign(packages.begin(), packages.end());
+    request.packages = std::move(*packages);
     request.identity = expected_uvm_library_artifact_key(request.release).sources_digest;
     return request;
 }

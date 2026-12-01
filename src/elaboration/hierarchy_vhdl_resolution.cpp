@@ -192,7 +192,10 @@ void HierarchyBuilder::lower_compiled_vhdl_resolvers(
             continue;
         }
         const auto process = program->process.id;
-        design_.append_process_record(std::move(program->process));
+        // Named in its signal's scope: the signal's owner (gate BE H5).
+        const auto resolver_owner = ElaboratedDesign::owner_of(design_.signal_owners_, signal);
+        design_.append_process_record(
+            std::move(program->process), resolver_owner);
         // A split formal keeps its effective-value program; its drivers'
         // function (and, guarded, the variants for fewer connected drivers)
         // give its driving value.
@@ -250,7 +253,8 @@ void HierarchyBuilder::lower_compiled_vhdl_resolvers(
                     break;
                 }
                 const auto variant_process = variant->process.id;
-                design_.append_process_record(std::move(variant->process));
+                design_.append_process_record(
+                    std::move(variant->process), resolver_owner);
                 resolver.variants.push_back(VhdlResolverVariant {
                     variant_process, variant->input, variant->output });
             }
@@ -292,7 +296,8 @@ void HierarchyBuilder::lower_compiled_vhdl_resolvers(
                     continue;
                 }
                 const auto variant_process = variant->process.id;
-                design_.append_process_record(std::move(variant->process));
+                design_.append_process_record(
+                    std::move(variant->process), resolver_owner);
                 resolver.variants.push_back(VhdlResolverVariant {
                     variant_process, variant->input, variant->output });
             }
@@ -302,7 +307,8 @@ void HierarchyBuilder::lower_compiled_vhdl_resolvers(
                 driver_regions, true);
             if (dynamic) {
                 const auto dynamic_process = dynamic->process.id;
-                design_.append_process_record(std::move(dynamic->process));
+                design_.append_process_record(
+                    std::move(dynamic->process), resolver_owner);
                 resolver.variants.push_back(VhdlResolverVariant {
                     dynamic_process, dynamic->input, dynamic->output });
             } else {
@@ -758,7 +764,8 @@ void HierarchyBuilder::compose_vhdl_output_routes()
         }
         program.operations.emplace_back(Halt { });
         program.initialize = false;
-        design_.append_process_record(std::move(program));
+        // Named in the routed signal's scope (gate BE H5).
+        design_.append_process_record(std::move(program), ElaboratedDesign::owner_of(design_.signal_owners_, signal));
         return result;
     };
     for (const auto& [signal, routes] : destinations) {
@@ -1008,6 +1015,8 @@ SignalId HierarchyBuilder::add_vhdl_formal_driving_mirror(
     signal.vhdl_resolver.reset();
     signal.vhdl_conversion_drivers.clear();
     design_.signal_by_name_.insert_or_assign(info.name, mirror);
+    ElaboratedDesign::record_owner(design_.signal_owners_,
+        design_.signal_info_.size(), ElaboratedDesign::owner_of(design_.signal_owners_, formal)); // gate BE H5
     design_.signal_info_.push_back(std::move(info));
     design_.signals_.push_back(std::move(signal));
     design_.signals_[formal].vhdl_resolver->driving_mirror = mirror;
@@ -1087,7 +1096,8 @@ bool HierarchyBuilder::lower_compiled_vhdl_formal_conversion(
         process.compatibility_profile = owner.compatibility_profile;
         canonicalize_process_operations(process);
         const auto process_id = process.id;
-        design_.append_process_record(std::move(process));
+        design_.append_process_record(
+            std::move(process), lowerer.occurrence());
         VhdlSignalResolver resolver {
             process_id, program.program.input, program.program.output, { } };
         resolver.sources = std::move(program.sources);
@@ -1098,7 +1108,7 @@ bool HierarchyBuilder::lower_compiled_vhdl_formal_conversion(
     install_compiled_vhdl_formal_conversion(
         std::move(program.program.process), program.program.input,
         program.program.output, std::move(program.sources), destination,
-        conversion->slice, resolved, owner);
+        conversion->slice, resolved, owner, lowerer.occurrence());
     return true;
 }
 
@@ -1143,14 +1153,15 @@ void HierarchyBuilder::install_compiled_vhdl_formal_conversion(
     Process&& process, const RegisterId input, const RegisterId output,
     std::vector<SignalId>&& sources, const SignalId destination,
     const std::optional<std::pair<std::uint32_t, std::uint32_t>>& slice,
-    const bool resolved, const semantic::vhdl::Unit& owner)
+    const bool resolved, const semantic::vhdl::Unit& owner,
+    const std::optional<OccurrenceId> occurrence)
 {
     process.language_standard = owner.standard;
     process.compatibility_profile = owner.compatibility_profile;
     read_vhdl_formal_driving_values(process, &sources);
     canonicalize_process_operations(process);
     const auto process_id = process.id;
-    design_.append_process_record(std::move(process));
+    design_.append_process_record(std::move(process), occurrence);
     if (resolved || slice) {
         // The converted value is one driver of the resolved actual, or of a
         // subelement of the actual: a halted stub owns that driver, and the
@@ -1173,7 +1184,9 @@ void HierarchyBuilder::install_compiled_vhdl_formal_conversion(
                       slice->second, false }
                 : Process::DriverRegion { destination, 0U, 0U, true });
         stub.operations.emplace_back(Halt { });
-        design_.append_process_record(std::move(stub));
+        // Named in the destination's scope (gate BE H5).
+        design_.append_process_record(std::move(stub),
+            ElaboratedDesign::owner_of(design_.signal_owners_, destination));
         VhdlConversionDriver driver { static_cast<ProcessId>(stub_index),
             process_id, output, std::move(sources) };
         if (slice) {
@@ -1289,6 +1302,7 @@ bool HierarchyBuilder::lower_compiled_vhdl_binding_formal_conversions(
                 diagnostics_,
             };
             lowerer.set_specialized_hir_unit(&specialization);
+            lowerer.set_occurrence(context.working_occurrence);
             lowerer.set_package_constant_signal(
                 [&](const semantic::DeclarationId constant) {
                     return compiled_vhdl_package_constant_signal(
@@ -1308,21 +1322,23 @@ bool HierarchyBuilder::lower_compiled_vhdl_binding_formal_conversions(
                     source_of(*association));
                 return false;
             }
-            for (auto& generated : lowerer.take_generated_processes()) {
+            for (auto& [generated, generated_owner] :
+                lowerer.take_generated_processes()) {
                 generated.language_standard = context.architecture.standard;
                 generated.compatibility_profile
                     = context.architecture.compatibility_profile;
                 canonicalize_process_operations(generated);
                 design_.specializations_[context.specialization_id]
                     .processes.push_back(generated.id);
-                design_.append_process_record(std::move(generated));
+                design_.append_process_record(
+                    std::move(generated), generated_owner);
             }
             install_compiled_vhdl_formal_conversion(
                 std::move(program->program.process), program->program.input,
                 program->program.output, std::move(program->sources),
                 destination->second, std::nullopt,
                 vhdl_conversion_destination_resolved(destination->second),
-                context.architecture);
+                context.architecture, lowerer.occurrence());
         }
     }
     return true;
@@ -1333,7 +1349,8 @@ bool HierarchyBuilder::install_compiled_vhdl_port_check(Lowerer& lowerer,
     const semantic::ExpressionId actual_expression, const SignalId actual,
     const frontend::IntegerRange& range, const std::string& path,
     const std::optional<semantic::vhdl::SubtypeIndication>& context,
-    const semantic::vhdl::Unit& owner)
+    const semantic::vhdl::Unit& owner,
+    const std::optional<OccurrenceId> object_owner)
 {
     if (actual >= design_.signals_.size() || actual >= design_.signal_info_.size()) {
         return false;
@@ -1371,6 +1388,8 @@ bool HierarchyBuilder::install_compiled_vhdl_port_check(Lowerer& lowerer,
         ResolutionKind::none, source.value_kind, std::nullopt,
         { StrengthRank::pull, StrengthRank::pull } };
     signal.vhdl_scalar_width = source.vhdl_scalar_width;
+    ElaboratedDesign::record_owner(design_.signal_owners_,
+        design_.signal_info_.size(), object_owner); // gate BE H5
     design_.signal_info_.push_back(std::move(info));
     design_.signals_.push_back(std::move(signal));
     vhdl_port_check_signals_.insert(id);
@@ -1415,7 +1434,7 @@ bool HierarchyBuilder::lower_compiled_vhdl_input_conversion(
     process.compatibility_profile = owner.compatibility_profile;
     canonicalize_process_operations(process);
     const auto process_id = process.id;
-    design_.append_process_record(std::move(process));
+    design_.append_process_record(std::move(process), lowerer.occurrence());
     VhdlSignalResolver resolver {
         process_id, program->program.input, program->program.output, { } };
     resolver.sources = std::move(program->sources);

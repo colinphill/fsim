@@ -14,6 +14,54 @@ namespace fsim::runtime {
 
 namespace {
 
+// The ends of the scope prefixes of a full name, in order (IEEE 1800-2023
+// 23.6, 37.10; gate BE H5): each '.' between components, each '[' opening a
+// select (its brackets skipped whole), each "::" of a class scope. An
+// escaped identifier runs to the white space ending it (5.6.1) and may hold
+// any of these characters.
+[[nodiscard]] std::vector<std::size_t> full_name_prefix_ends(
+    const std::string_view name)
+{
+    std::vector<std::size_t> ends;
+    std::size_t position { };
+    while (position < name.size()) {
+        if (name[position] == '\\') {
+            while (position < name.size()
+                && std::isspace(static_cast<unsigned char>(name[position]))
+                    == 0) {
+                ++position;
+            }
+            if (position < name.size()) {
+                ++position;
+            }
+            continue;
+        }
+        const auto character = name[position];
+        if (character == '.') {
+            ends.push_back(position);
+            ++position;
+        } else if (character == '[') {
+            ends.push_back(position);
+            std::size_t depth { };
+            for (; position < name.size(); ++position) {
+                if (name[position] == '[') {
+                    ++depth;
+                } else if (name[position] == ']' && --depth == 0U) {
+                    ++position;
+                    break;
+                }
+            }
+        } else if (character == ':' && position + 1U < name.size()
+            && name[position + 1U] == ':') {
+            ends.push_back(position);
+            position += 2U;
+        } else {
+            ++position;
+        }
+    }
+    return ends;
+}
+
 // A copy of the registered observers, taken under the registry lock so
 // they can be notified after it is released.
 template <typename Observer>
@@ -2508,16 +2556,11 @@ fsim_vpi_handle_v1 SystemVerilogVpiObjectRegistry::deferred_owner(
     // A deferred child's name is its parent's name with an index suffix or
     // a `.name` segment, or a `::name` one under a class (37.10). The
     // elements `name[i]` of an array are not its children but its siblings,
-    // so the search goes on past an array.
-    for (auto split = candidate.find_last_of("[.:"); split != std::string::npos
-         && split != 0U;
-         split = candidate.find_last_of("[.:", split - 1U)) {
-        if (candidate[split] == ':') {
-            if (candidate[split - 1U] != ':' || split < 2U) {
-                continue;
-            }
-            --split;
-        }
+    // so the search goes on past an array. The name is parsed once into its
+    // scope prefixes (gate BE H5).
+    const auto ends = full_name_prefix_ends(full_name);
+    for (auto end = ends.rbegin(); end != ends.rend() && *end != 0U; ++end) {
+        const auto split = *end;
         candidate.resize(split);
         const auto found = full_names_.find(candidate);
         if (found == full_names_.end()) {

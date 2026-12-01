@@ -2376,9 +2376,15 @@ std::optional<Statement> VerilogParser::parse_statement_unhoisted()
                 name += ')';
                 class_selection->spelling = name;
             }
+            // The name's identifiers, as analysis records a selected name
+            // (gate BE H3); none once an index or a specialization is in it.
+            support::RareVector<NameComponent> components;
+            bool indexed = class_selection != nullptr;
+            components.push_back({ std::string { start.text }, false });
             while (at(TokenKind::Scope) || at(TokenKind::Dot)
                 || skip_scope_index(0U)) {
                 if (at(TokenKind::LeftBracket)) {
+                    indexed = true;
                     std::size_t depth { };
                     do {
                         if (at(TokenKind::LeftBracket)) {
@@ -2392,12 +2398,18 @@ std::optional<Statement> VerilogParser::parse_statement_unhoisted()
                 }
                 const auto separator = advance();
                 name += separator.kind == TokenKind::Scope ? "::" : ".";
-                name += keyword("new")
+                const auto selected = keyword("new")
                     ? advance().text
                     : expect_identifier("selected task name").text;
+                name += selected;
+                components.push_back({ std::string { selected },
+                    separator.kind == TokenKind::Scope });
             }
             Statement statement;
             statement.kind = StatementKind::TaskCall;
+            if (!indexed && components.size() >= 2U) {
+                statement.task_name_components = std::move(components);
+            }
             if (name == "$assertcontrol") {
                 statement.assertion_control = SystemVerilogAssertionControlKind::Control;
             } else if (name == "$asserton") {
@@ -2424,6 +2436,7 @@ std::optional<Statement> VerilogParser::parse_statement_unhoisted()
                 statement.task_marker = start.marker;
                 statement.task_marker_argument = start.marker_argument;
                 name.clear();
+                statement.task_name_components.clear();
             }
             statement.task_name = std::move(name);
             statement.systemverilog_task_class_selection

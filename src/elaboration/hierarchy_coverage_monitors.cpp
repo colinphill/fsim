@@ -376,7 +376,10 @@ void HierarchyBuilder::append_toggle_coverage_monitors()
             specialization.coverage_toggle_objects.push_back({ candidate.source,
                 static_cast<std::uint32_t>(info.width), position,
                 std::string { }, candidate.name });
-            design_.append_process_record(std::move(monitor));
+            // Named in its specialization's instance (gate BE H5).
+            design_.append_process_record(std::move(monitor),
+                ElaboratedDesign::owner_of(
+                    design_.specialization_occurrences_, index));
         }
     }
 }
@@ -595,7 +598,12 @@ void HierarchyBuilder::append_fsm_coverage_monitors()
             canonicalize_process_operations(monitor);
             specialization.processes.push_back(monitor.id);
             specialization.coverage_fsm_machines.push_back(machine);
-            design_.append_process_record(std::move(monitor));
+            // Named in its specialization's instance (gate BE H5).
+            design_.append_process_record(std::move(monitor),
+                ElaboratedDesign::owner_of(
+                    design_.specialization_occurrences_,
+                    static_cast<std::size_t>(
+                        &specialization - design_.specializations_.data())));
         }
     }
 }

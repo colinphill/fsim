@@ -182,8 +182,15 @@ void SystemVerilogHirBuilder::apply_named_type_dimensions(
         ? input.spelling
         : input.named_type;
     sv::TypeReference output;
+    // `C::t` in C names t as though written inside C (8.25.1).
+    const auto class_scoped_member = !input.named_type.empty()
+            && input.systemverilog_class_parameter_actuals.empty()
+        ? find_enclosing_systemverilog_class_type(model_, hir_,
+              model_symbols_, scope, input.named_type, &class_body_symbols_)
+        : semantic::TypeId { };
     output.target = {
-        !input.named_type.empty() ? find_type(
+        class_scoped_member.valid() ? class_scoped_member
+        : !input.named_type.empty() ? find_type(
               scope, input.named_type, std::nullopt,
               input.systemverilog_source_order)
         : !input.enumeration_literals.empty()
@@ -197,7 +204,9 @@ void SystemVerilogHirBuilder::apply_named_type_dimensions(
                   std::nullopt, input.systemverilog_source_order)
             : semantic::TypeId { },
         source(input.named_type.empty() ? fallback : input.named_type_span),
-        spelling
+        class_scoped_member.valid()
+            ? spelling.substr(spelling.rfind("::") + 2U)
+            : spelling
     };
     output.source_order = input.systemverilog_source_order;
     output.implicit = input.implicit_type;
@@ -229,7 +238,9 @@ void SystemVerilogHirBuilder::apply_named_type_dimensions(
     output.virtual_interface = input.systemverilog_virtual_interface;
     output.interface_type = input.systemverilog_interface_type;
     output.interface_modport = input.systemverilog_interface_modport;
-    output.class_scope = input.systemverilog_type_scope;
+    output.class_scope = class_scoped_member.valid()
+        ? std::string { }
+        : input.systemverilog_type_scope;
     output.interface_parameter_actuals
         = systemverilog_class_parameter_actuals(input,
             [&](const auto& span) { return source(span); },

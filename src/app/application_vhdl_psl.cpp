@@ -144,12 +144,12 @@ namespace {
         return std::string(1U, leaf_mark) + std::to_string(leaf);
     }
 
-    // A property whose outermost operator is `weak` (IEEE 1850-2010 6.2.3);
-    // the PSL declarations are inlined at analysis.
-    [[nodiscard]] bool weak_property(const std::span<const std::string> tokens)
+    // A property whose outermost operator is `strong` (IEEE 1850-2010
+    // 6.2.3); the PSL declarations are inlined at analysis.
+    [[nodiscard]] bool strong_property(const std::span<const std::string> tokens)
     {
         const auto trimmed = trim(tokens);
-        return !trimmed.empty() && trimmed.front() == "weak";
+        return !trimmed.empty() && trimmed.front() == "strong";
     }
 
     class Evaluator {
@@ -175,10 +175,11 @@ namespace {
             if (!never) {
                 return property(operand, start, 1U);
             }
+            // A match the run cut off is no match (IEEE 1850-2010 4.4.5).
             const auto result = sequence(operand, start, 1U);
-            return !result.matches.empty() ? VhdlPslAttemptOutcome::failure
-                : result.pending           ? VhdlPslAttemptOutcome::pending
-                                           : VhdlPslAttemptOutcome::pass;
+            return !result.matches.empty()      ? VhdlPslAttemptOutcome::failure
+                : result.pending && !end_of_run_ ? VhdlPslAttemptOutcome::pending
+                                                 : VhdlPslAttemptOutcome::pass;
         }
 
         [[nodiscard]] VhdlPslAttemptOutcome property(
@@ -187,21 +188,29 @@ namespace {
         {
             work(tokens.size() + 1U);
             // A strong SERE `{...}!` holds when the SERE matches, and its match
-            // must complete (IEEE 1850-2010 6.1.2, 6.2.1.1); an attempt still
-            // pending when the run ends fails (VhdlPslAttemptEngine).
+            // must complete (IEEE 1850-2010 6.1.2, 6.2.1.1): a match the run
+            // cuts off fails.
             if (tokens.size() > 1U && tokens.back() == "!"
                 && braced_sere(tokens.first(tokens.size() - 1U))) {
-                return property(
+                const auto outer = strong_view_;
+                strong_view_ = true;
+                const auto outcome = property(
                     tokens.first(tokens.size() - 1U), start, depth + 1U);
+                strong_view_ = outer;
+                return outcome;
             }
             // A sequence used as a property, as a declaration inlined at
             // analysis leaves it: it holds when it matches, and fails when
-            // no match remains possible (IEEE 1850-2010 6.2.1.1).
+            // no match remains possible (IEEE 1850-2010 6.2.1.1). The weak
+            // form holds where the run cuts its match off (pending, recorded
+            // vacuous at the end; 4.4.5, F-BE-10).
             if (braced_sere(tokens)) {
                 const auto result = sequence(tokens, start, depth + 1U);
                 return !result.matches.empty() ? VhdlPslAttemptOutcome::pass
-                    : result.pending           ? VhdlPslAttemptOutcome::pending
-                                               : VhdlPslAttemptOutcome::failure;
+                    : !result.pending          ? VhdlPslAttemptOutcome::failure
+                    : end_of_run_ && strong_view_
+                    ? VhdlPslAttemptOutcome::failure
+                    : VhdlPslAttemptOutcome::pending;
             }
             tokens = trim(tokens);
             if (tokens.empty()) {
@@ -281,12 +290,14 @@ namespace {
             if (const auto implication = implication_at(tokens)) {
                 const auto antecedent = sequence(
                     tokens.first(implication->position), start, depth + 1U);
+                // An antecedent match the run cuts off adds no obligation
+                // (IEEE 1850-2010 4.4.5).
                 if (antecedent.matches.empty()) {
-                    return antecedent.pending
+                    return antecedent.pending && !end_of_run_
                         ? VhdlPslAttemptOutcome::pending
                         : VhdlPslAttemptOutcome::vacuous;
                 }
-                bool pending { antecedent.pending };
+                bool pending { antecedent.pending && !end_of_run_ };
                 for (const auto match : antecedent.matches) {
                     const auto consequent_start
                         = match + (implication->nonoverlapped ? 1U : 0U);
@@ -304,14 +315,22 @@ namespace {
                                : VhdlPslAttemptOutcome::pass;
             }
             const auto first = canonical(tokens.front());
+            // `strong p` fails, and `weak p` holds, where p needs a cycle
+            // after the end of the run (IEEE 1850-2010 6.2.3).
             if (first == "strong" || first == "weak") {
-                return property(tokens.subspan(1U), start, depth + 1U);
+                const auto outer = strong_view_;
+                strong_view_ = first == "strong";
+                const auto outcome
+                    = property(tokens.subspan(1U), start, depth + 1U);
+                strong_view_ = outer;
+                return outcome;
             }
             // `next!`, `next_a!`, `next_e!` and `eventually!` are the strong
             // forms (IEEE 1850-2010 6.2.1.3): the `!` follows the word.
             const auto operand_position = tokens.size() > 1U && tokens[1] == "!"
                 ? 2U
                 : 1U;
+            const bool strong_form = operand_position == 2U;
             if (first == "next" || first == "next_a" || first == "next_e") {
                 const auto [delay, operand]
                     = prefix_range(tokens, operand_position, depth);
@@ -341,8 +360,13 @@ namespace {
                             break;
                         }
                     }
+                    // A run that ends before the range does: the strong
+                    // forms fail, the weak ones hold (pending is recorded
+                    // vacuous at the end, IEEE 1850-2010 6.2.1.3).
                     if (pending) {
-                        return VhdlPslAttemptOutcome::pending;
+                        return end_of_run_ && (strong_form || strong_view_)
+                            ? VhdlPslAttemptOutcome::failure
+                            : VhdlPslAttemptOutcome::pending;
                     }
                     return first == "next_a" ? VhdlPslAttemptOutcome::pass
                                              : VhdlPslAttemptOutcome::failure;
@@ -350,6 +374,12 @@ namespace {
                 if (delay.first
                     > std::numeric_limits<std::size_t>::max() - start) {
                     return VhdlPslAttemptOutcome::pending;
+                }
+                // `next![i]` needs the i-th next cycle; on a run that ends
+                // first it fails, and the weak `next` holds (6.2.1.3).
+                if ((strong_form || strong_view_) && end_of_run_
+                    && start + delay.first >= samples_.size()) {
+                    return VhdlPslAttemptOutcome::failure;
                 }
                 return property(operand, start + delay.first, depth + 1U);
             }
@@ -477,8 +507,14 @@ namespace {
                     ? VhdlPslAttemptOutcome::pending
                     : VhdlPslAttemptOutcome::failure;
             }
+            // A Boolean at a cycle after the run ended is reached only
+            // through weak operators (`next!` decides above): it holds on
+            // the truncated run (pending, recorded vacuous at the end),
+            // except under `strong` (IEEE 1850-2010 4.4.5, 6.2.1.3, 6.2.3).
             if (start >= samples_.size()) {
-                return VhdlPslAttemptOutcome::pending;
+                return end_of_run_ && strong_view_
+                    ? VhdlPslAttemptOutcome::failure
+                    : VhdlPslAttemptOutcome::pending;
             }
             return boolean_at(tokens, start, depth + 1U)
                 ? VhdlPslAttemptOutcome::pass
@@ -734,8 +770,11 @@ namespace {
                         repetition->right - repetition->range_begin),
                     start, depth + 1U, repetition->kind);
             }
+            // A cycle after the last sample: the match may continue there;
+            // at the end of the run, the property decides what a match the
+            // run cut off means (F-BE-10).
             if (start >= samples_.size()) {
-                return { { }, !end_of_run_ };
+                return { { }, true };
             }
             return boolean_at(tokens, start, depth + 1U)
                 ? SequenceResult { { start }, false }
@@ -811,21 +850,18 @@ namespace {
                     }
                     result.pending |= match.pending;
                 }
-                if (!end_of_run_
-                    && kind == Repetition::Kind::nonconsecutive
+                if (kind == Repetition::Kind::nonconsecutive
                     && observed_count >= minimum
                     && observed_count <= requested_maximum) {
                     result.pending = true;
                 }
             }
-            if (!end_of_run_) {
-                if (kind == Repetition::Kind::consecutive) {
-                    result.pending |= consecutive_can_continue
-                        && maximum < requested_maximum;
-                } else {
-                    result.pending |= observed_count < minimum
-                        || observed_count < requested_maximum;
-                }
+            if (kind == Repetition::Kind::consecutive) {
+                result.pending |= consecutive_can_continue
+                    && maximum < requested_maximum;
+            } else {
+                result.pending |= observed_count < minimum
+                    || observed_count < requested_maximum;
             }
             std::ranges::sort(result.matches);
             result.matches.erase(
@@ -912,6 +948,8 @@ namespace {
         const VhdlPslSampleValues& current_;
         bool edge_ { };
         bool end_of_run_ { };
+        // Inside `strong` (IEEE 1850-2010 6.2.3).
+        mutable bool strong_view_ { };
         std::size_t maximum_work_steps_ { };
         mutable std::size_t work_steps_ { };
     };
@@ -1124,7 +1162,12 @@ struct VhdlPslExecution::Impl {
             }
             plan.attempt_every_tick = never.has_value()
                 || plan.directive_kind == runtime::VhdlPslDirectiveKind::cover;
-            plan.strong = !weak_property(never ? operand : structure);
+            // Only an attempt under `strong` fails for an obligation the run
+            // ended before; a weak one (the default for `next`, `next_a`,
+            // `next_e`) holds and is recorded vacuous (IEEE 1850-2010 4.4.5,
+            // 6.2.1.3, 6.2.3). Each operator's strength is decided in the
+            // evaluator; this keeps the outermost one (F-BE-07).
+            plan.strong = strong_property(never ? operand : structure);
             if (never) {
                 plan.evaluate = [operand = std::move(operand), never = *never](
                                     const runtime::VhdlPslEvaluationContext& context) {

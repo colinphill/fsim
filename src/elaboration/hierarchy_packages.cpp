@@ -16657,7 +16657,8 @@ HierarchyBuilder::connect_compiled_boundary_port(
     const SignalId actual,
     const std::string& path,
     const frontend::SourceSpan connection_source,
-    const Binding* const binding)
+    const Binding* const binding,
+    const std::optional<OccurrenceId> owner)
 {
     if (actual >= design_.signal_info_.size()
         || port.width == 0U
@@ -16897,6 +16898,8 @@ HierarchyBuilder::connect_compiled_boundary_port(
         info.is_port = true;
         info.direction = port.direction;
         info.declaration_span = port.declaration_source;
+        ElaboratedDesign::record_owner(design_.signal_owners_,
+            design_.signal_info_.size(), owner); // gate BE H5
         design_.signal_info_.push_back(std::move(info));
         design_.signals_.push_back(runtime::simir::Signal {
             formal_name,
@@ -17052,7 +17055,7 @@ HierarchyBuilder::connect_compiled_boundary_port(
             design_.specializations_.back().processes.push_back(
                 adapter.id);
         }
-        design_.append_process_record(std::move(adapter));
+        design_.append_process_record(std::move(adapter), owner);
     }
     // The aliased SystemVerilog net keeps a z source so that, undriven, the
     // resolved actual reads z rather than its VHDL default (IEEE 1800-2017
@@ -17081,7 +17084,7 @@ HierarchyBuilder::connect_compiled_boundary_port(
             design_.specializations_.back().processes.push_back(
                 undriven.id);
         }
-        design_.append_process_record(std::move(undriven));
+        design_.append_process_record(std::move(undriven), owner);
     }
 
     // A SystemVerilog net on a VHDL std_logic inout keeps its sources' nine
@@ -17665,8 +17668,21 @@ void HierarchyBuilder::materialize_systemverilog_clocking_blocks(
     SignalMap& signals,
     std::vector<Process>& clocking_processes,
     const std::function<std::optional<SignalId>(semantic::DeclarationId)>&
-        package_signal)
+        package_signal,
+    const std::optional<OccurrenceId> occurrence)
 {
+    // The signal a clockvar's name reads, by occurrence (gate BE H3).
+    const auto record_clockvar = [&](const semantic::sv::ClockingBlock& block,
+                                     const semantic::sv::ClockingSignal& member,
+                                     const SignalId signal) {
+        if (occurrence) {
+            design_.clockvar_signals_.insert_or_assign(
+                ClockvarKey { *occurrence,
+                    support::systemverilog_symbol(block.name),
+                    support::systemverilog_symbol(member.name.spelling) },
+                signal);
+        }
+    };
     const auto clocking_signal_name = [&](const semantic::sv::ClockingSignal& member)
         -> std::optional<std::string> {
         if (!member.expression) {
@@ -17703,7 +17719,9 @@ void HierarchyBuilder::materialize_systemverilog_clocking_blocks(
             : std::optional { expression->systemverilog->text };
     };
     const auto add_clocking_signal = [&](const std::string& local_name,
-                                         const SignalId model)
+                                         const SignalId model,
+                                         const std::optional<OccurrenceId>
+                                             owner)
         -> std::optional<SignalId> {
         if (model >= design_.signal_info_.size()
             || model >= design_.signals_.size()
@@ -17733,6 +17751,8 @@ void HierarchyBuilder::materialize_systemverilog_clocking_blocks(
             design_.signal_unpacked_element_members_.insert_or_assign(
                 id, std::move(copied));
         }
+        ElaboratedDesign::record_owner(design_.signal_owners_,
+            design_.signal_info_.size(), owner); // gate BE H5
         design_.signal_info_.push_back(std::move(info));
         design_.signals_.push_back(std::move(signal));
         design_.signal_by_name_.insert_or_assign(full_name, id);
@@ -17845,6 +17865,8 @@ void HierarchyBuilder::materialize_systemverilog_clocking_blocks(
         clocking_processes.push_back(std::move(process));
     };
     const auto add_clocking_flag = [&](const std::string& full_name,
+                                       const std::optional<OccurrenceId>
+                                           owner,
                                        const support::GeneratedObjectOrigin
                                            origin
                                        = support::GeneratedObjectOrigin::
@@ -17863,6 +17885,8 @@ void HierarchyBuilder::materialize_systemverilog_clocking_blocks(
         info.systemverilog_builtin = support::SystemVerilogBuiltinType::bit;
         info.source_domain = frontend::ValueDomain::Bit2;
         info.origin = origin;
+        ElaboratedDesign::record_owner(design_.signal_owners_,
+            design_.signal_info_.size(), owner); // gate BE H5
         design_.signal_info_.push_back(std::move(info));
         design_.signals_.emplace_back(full_name,
             PackedLogic4(1U, Logic4::zero),
@@ -17971,6 +17995,13 @@ void HierarchyBuilder::materialize_systemverilog_clocking_blocks(
     };
     if (!blocks.empty()) {
         for (const auto& block : blocks) {
+            // A clocking block is a scope of the occurrence; its clockvars
+            // are named in it (IEEE 1800-2023 14.3; gate BE H5).
+            const auto block_scope = occurrence
+                ? std::optional { design_.occurrences_.add_local_scope(
+                      *occurrence, OccurrenceKind::clocking_block,
+                      block.source.value(), path + "." + block.name) }
+                : std::nullopt;
             if (block.event.size() != 1U
                 || block.event.front().signal.empty()) {
                 report(
@@ -18067,6 +18098,9 @@ void HierarchyBuilder::materialize_systemverilog_clocking_blocks(
                     : block.default_output_skew
                     ? &*block.default_output_skew
                     : nullptr;
+                // An inout clockvar's drive request (IEEE 1800-2023
+                // 14.16), the companion of its sample (Block H2).
+                std::optional<SignalId> drive_request;
                 if (drives) {
                     const auto delay = clocking_delay(
                         output_skew, member_name);
@@ -18084,16 +18118,27 @@ void HierarchyBuilder::materialize_systemverilog_clocking_blocks(
                     // name reads its sample (14.16).
                     const auto request = add_clocking_signal(
                         samples ? member_name + "$drive" : member_name,
-                        actual->second);
+                        actual->second, block_scope);
                     const auto pending = request
                         ? add_clocking_flag(
                               design_.signal_info_[*request].name
                                   + "$pending",
+                              block_scope,
                               support::GeneratedObjectOrigin::
                                   clocking_pending)
                         : std::nullopt;
                     if (!request || !pending) {
                         continue;
+                    }
+                    design_.signal_companions_.insert_or_assign(
+                        CompanionKey { *request,
+                            CompanionRole::clocking_pending },
+                        *pending);
+                    if (!samples) {
+                        record_clockvar(block, member, *request);
+                    }
+                    if (samples) {
+                        drive_request = *request;
                     }
                     add_clocking_drive_process(
                         "$clocking$" + block.name + "$"
@@ -18132,7 +18177,7 @@ void HierarchyBuilder::materialize_systemverilog_clocking_blocks(
                     const auto skew_name = "$clocking$" + block.name
                         + "$" + member.name.spelling + "$skew";
                     const auto skew_signal = add_clocking_signal(
-                        skew_name, actual->second);
+                        skew_name, actual->second, occurrence);
                     if (!skew_signal) {
                         continue;
                     }
@@ -18150,9 +18195,16 @@ void HierarchyBuilder::materialize_systemverilog_clocking_blocks(
                     sample_source = *skew_signal;
                 }
                 const auto sampled = add_clocking_signal(
-                    member_name, actual->second);
+                    member_name, actual->second, block_scope);
                 if (!sampled) {
                     continue;
+                }
+                record_clockvar(block, member, *sampled);
+                if (drive_request) {
+                    design_.signal_companions_.insert_or_assign(
+                        CompanionKey { *sampled,
+                            CompanionRole::clocking_drive },
+                        *drive_request);
                 }
                 add_clocking_process(
                     "$clocking$" + block.name + "$"
@@ -18170,12 +18222,30 @@ void HierarchyBuilder::materialize_systemverilog_clocking_blocks(
             // 1800-2023 14.10, 14.13): an observed process toggles a hidden
             // flag at each clocking event, and `@(cb)` waits on the flag.
             const auto flag = add_clocking_flag(
-                path + ".$clocking$" + block.name + "$event");
+                path + ".$clocking$" + block.name + "$event", occurrence);
             if (!flag) {
                 continue;
             }
             signals.insert_or_assign(
                 "$clocking$" + block.name + "$event", *flag);
+            // The block's clocking event flag, by occurrence (gate BE H4):
+            // the clockvar key with no member.
+            if (occurrence) {
+                design_.clockvar_signals_.insert_or_assign(
+                    ClockvarKey { *occurrence,
+                        support::systemverilog_symbol(block.name),
+                        support::SymbolId { } },
+                    *flag);
+                // The flag is also the instance's member by the name its
+                // member map gives it, which an `@(vif.cb)` wait names
+                // through the handle (gate BE H4).
+                design_.clockvar_signals_.insert_or_assign(
+                    ClockvarKey { *occurrence,
+                        support::systemverilog_symbol(
+                            "$clocking$" + block.name + "$event"),
+                        support::SymbolId { } },
+                    *flag);
+            }
             Process process;
             process.name = path + ".$clocking$" + block.name + "$event";
             process.scheduling_domain
@@ -18614,6 +18684,40 @@ bool HierarchyBuilder::instantiate_compiled_systemverilog_unit_in_stack(
     }
     auto generate_occurrences
         = std::move(generate_collection.occurrences);
+    // The instance's occurrence (Block H1): a child of the scope that holds
+    // its instantiation, by the instance statement and element indices.
+    // Its name and scope (gate BE H3): the instance name, or the top-level
+    // module's name (IEEE 1800-2023 23.3.1). Made before the defparams are
+    // activated: their targets are named from it (gate BE H3b).
+    support::SymbolId occurrence_name;
+    if (source_instance) {
+        if (const auto instance = compiled_->find_instance(*source_instance);
+            instance && instance->systemverilog != nullptr) {
+            occurrence_name = systemverilog_occurrence_name(
+                instance->systemverilog->name);
+        }
+    } else {
+        occurrence_name = systemverilog_occurrence_name(unit.name);
+    }
+    const auto instance_occurrence
+        = context.parent_occurrence && source_instance
+        ? design_.occurrences_.add_instance(*context.parent_occurrence,
+              *source_instance, std::move(context.occurrence_indices), path,
+              occurrence_name, specialized->scope(),
+              systemverilog_occurrence_name(unit.name))
+        : design_.occurrences_.add_root(OccurrenceKind::root, path,
+              occurrence_name, specialized->scope(),
+              systemverilog_occurrence_name(unit.name),
+              context.enclosing_occurrence);
+    for (const auto process : context.port_processes) {
+        ElaboratedDesign::record_owner(
+            design_.process_owners_, process, instance_occurrence);
+    }
+    // Its specialization by occurrence, as by path above (an interface's
+    // reserved one stays, gate BE H2/H3).
+    occurrence_interface_tables_.specializations.try_emplace(instance_occurrence.value(),
+        std::shared_ptr<const semantic::SpecializedHirUnit>(
+            specialized_owner, &*specialized));
     // The instance's scopes, for the defparams of it and of its descendants
     // (IEEE 1800-2023 23.8, 23.10.1).
     CompiledHierarchyContainerGuard defparam_scope_guard {
@@ -18621,7 +18725,12 @@ bool HierarchyBuilder::instantiate_compiled_systemverilog_unit_in_stack(
     };
     defparam_scope_frames_.push_back({ path, &unit, &generate_occurrences,
         context.instantiating_scope, context.array_element,
-        context.top_level });
+        context.top_level, instance_occurrence, { } });
+    for (std::size_t position = 0U; position < generate_occurrences.size();
+         ++position) {
+        defparam_scope_frames_.back().generate_positions.try_emplace(
+            generate_occurrences[position].path, position);
+    }
     const auto packed_range_bounds_are_known = [&](
         const semantic::SpecializedHirUnit& specialization,
         const std::vector<semantic::DeclarationId>& declarations,
@@ -18816,6 +18925,7 @@ bool HierarchyBuilder::instantiate_compiled_systemverilog_unit_in_stack(
                 { },
             });
     auto& root_materialization = *root_materialization_owner;
+    root_materialization.occurrence = instance_occurrence;
     std::vector<PendingVirtualInterfaceInitializer>
         pending_virtual_interface_initializers;
     auto unconnected_drive = semantic::sv::UnconnectedDrive::none;
@@ -18855,6 +18965,15 @@ bool HierarchyBuilder::instantiate_compiled_systemverilog_unit_in_stack(
         const auto process_scope = process && process->systemverilog != nullptr
             ? process_static_scope(*process->systemverilog)
             : std::string { };
+        // A process body's static storage is a scope of its own (gate BE
+        // H5).
+        std::optional<LocalScopeOwner> process_owner;
+        if (process && process->systemverilog != nullptr
+            && !process_scope.empty()) {
+            process_owner.emplace(*this, root_materialization,
+                OccurrenceKind::block_scope,
+                process->systemverilog->scope.value(), process_scope);
+        }
         if (!process || process->systemverilog == nullptr
             || !materialize_compiled_systemverilog_static_storage(unit,
                 root_materialization, process->systemverilog->declarations,
@@ -18904,7 +19023,8 @@ bool HierarchyBuilder::instantiate_compiled_systemverilog_unit_in_stack(
           };
     materialize_systemverilog_clocking_blocks(
         unit, unit.clocking_blocks, *specialized, path, signals,
-        clocking_processes, clocking_package_signal);
+        clocking_processes, clocking_package_signal,
+        root_materialization.occurrence);
     std::vector<SystemVerilogHirMaterialization>
         generated_materializations;
     if (!materialize_compiled_systemverilog_generated_scopes(
@@ -18921,7 +19041,8 @@ bool HierarchyBuilder::instantiate_compiled_systemverilog_unit_in_stack(
     // handles for interface children now so retained HIR can name those
     // occurrences without depending on the later hierarchy walk.
     reserve_compiled_systemverilog_interface_occurrences(
-        unit, *specialized, path, generate_occurrences, generated_path);
+        unit, *specialized, path, generate_occurrences, generated_path,
+        root_materialization.occurrence, generated_materializations);
 
     Lowerer lowerer {
         design_,
@@ -18936,6 +19057,7 @@ bool HierarchyBuilder::instantiate_compiled_systemverilog_unit_in_stack(
     lowerer.set_vhdl_lowering_index(
         &vhdl_lowering_index_);
     lowerer.set_specialized_hir_unit(&*specialized);
+    lowerer.set_occurrence(root_materialization.occurrence);
     lowerer.set_ancestor_systemverilog_specializations(
         &root_materialization.type_owner_contexts);
     lowerer.set_package_constant_signal(
@@ -18961,6 +19083,8 @@ bool HierarchyBuilder::instantiate_compiled_systemverilog_unit_in_stack(
             &systemverilog_instance_specializations_,
             &systemverilog_interface_exports_,
             &systemverilog_design_element_instances_);
+    lowerer.set_occurrence_interface_tables(
+        &occurrence_interface_tables_);
     lowerer.set_hir_container_declaration_bindings(
         &root_materialization.container_declaration_bindings);
     {
@@ -18983,7 +19107,31 @@ bool HierarchyBuilder::instantiate_compiled_systemverilog_unit_in_stack(
     specialization.instance = path;
     specialization.source_unit = unit.id;
     specialization.source_instance = source_instance;
-    specialization.vpi_param_assigns = std::move(param_assigns);
+    // Each record's scopes (gate BE H5): an override sets the instance's
+    // parameter from the scope holding its instance statement; a
+    // defparam's are named by chains resolved once the hierarchy exists.
+    {
+        auto& owners = design_.param_assign_occurrences_;
+        if (owners.size() <= specialization_id) {
+            owners.resize(specialization_id + 1U);
+        }
+        owners[specialization_id].clear();
+        for (std::size_t index = 0U; index < param_assigns.size(); ++index) {
+            auto& assign = param_assigns[index];
+            ParamAssignOccurrences owner;
+            if (assign.record.defparam) {
+                pending_param_assign_chains_.push_back({ specialization_id,
+                    index, std::move(assign.parameter_chain),
+                    std::move(assign.holder_chain) });
+            } else {
+                owner.parameter = instance_occurrence;
+                owner.holder = assign.holder;
+            }
+            owners[specialization_id].push_back(owner);
+            specialization.vpi_param_assigns.push_back(
+                std::move(assign.record));
+        }
+    }
     const auto program_owner
         = unit.kind == semantic::sv::UnitKind::program
         ? std::optional<std::uint32_t> { specialization_id }
@@ -19217,6 +19365,8 @@ bool HierarchyBuilder::instantiate_compiled_systemverilog_unit_in_stack(
     std::vector<DeferredGeneratedSystemVerilogItem> deferred_generated;
     register_generated_class_specializations(
         path, specialized->unit(), generate_occurrences);
+    occurrence_interface_tables_.environment_occurrences.insert_or_assign(
+        path, instance_occurrence.value());
     // In a design with DPI exports the instance's processes wait for the
     // whole hierarchy (systemverilog_defers_process_lowering).
     const bool defer_process_lowering
@@ -19274,14 +19424,14 @@ bool HierarchyBuilder::instantiate_compiled_systemverilog_unit_in_stack(
     }
     add_systemverilog_alias_connections(
         root_materialization.alias_plan, path, signals,
-        specialization);
+        specialization, root_materialization.occurrence);
     for (const auto& materialization :
         generated_materializations) {
         add_systemverilog_alias_connections(
             materialization.alias_plan,
             materialization.path,
             materialization.signals,
-            specialization);
+            specialization, materialization.occurrence);
     }
     // The typespec of each formal and of the result of a task or function
     // whose type is named (IEEE 1800-2023 37.41), resolved where the
@@ -20129,6 +20279,14 @@ bool HierarchyBuilder::instantiate_compiled_systemverilog_unit_in_stack(
             }
         }
     }
+    specialization.occurrence = root_materialization.occurrence;
+    if (root_materialization.occurrence) {
+        occurrence_interface_tables_.specialization_positions.try_emplace(
+            root_materialization.occurrence->value(),
+            static_cast<std::uint32_t>(design_.specializations_.size()));
+    }
+    ElaboratedDesign::record_owner(design_.specialization_occurrences_,
+        design_.specializations_.size(), root_materialization.occurrence); // gate BE H5
     design_.specializations_.push_back(std::move(specialization));
 
     auto instance_worklist
@@ -20289,7 +20447,7 @@ bool HierarchyBuilder::instantiate_compiled_systemverilog_unit_in_stack(
             report(
                 "FSIM-ELAB-DEFPARAM-002",
                 "unknown defparam hierarchical target '"
-                    + defparam.target_path + "."
+                    + defparam.target_text + "."
                     + defparam.parameter + "'",
                 compiled_source_span(*compiled_, defparam.source));
         }
@@ -20315,7 +20473,9 @@ bool HierarchyBuilder::materialize_compiled_systemverilog_generated_scopes(
     const std::function<std::optional<SignalId>(semantic::DeclarationId)>&
         package_signal)
 {
-    generated_materializations.reserve(generate_occurrences.size());
+    // Occurrence n materializes as element first + n (parents first).
+    const auto first = generated_materializations.size();
+    generated_materializations.reserve(first + generate_occurrences.size());
     for (const auto& occurrence : generate_occurrences) {
         auto occurrence_alias_plan = build_systemverilog_alias_plan(
             *occurrence.specialization,
@@ -20324,18 +20484,13 @@ bool HierarchyBuilder::materialize_compiled_systemverilog_generated_scopes(
         if (!occurrence_alias_plan) {
             return false;
         }
+        // The enclosing generate block's scope, by the collection's parent
+        // position (Block H1; IEEE 1800-2023 27.5, 27.6), never by path.
         const SystemVerilogHirMaterialization* parent
-            = &root_materialization;
-        for (auto candidate = generated_materializations.rbegin();
-            candidate != generated_materializations.rend();
-            ++candidate) {
-            if (occurrence.path.size() > candidate->path.size()
-                && occurrence.path.starts_with(candidate->path)
-                && occurrence.path[candidate->path.size()] == '.') {
-                parent = &*candidate;
-                break;
-            }
-        }
+            = occurrence.parent
+                && first + *occurrence.parent < generated_materializations.size()
+            ? &generated_materializations[first + *occurrence.parent]
+            : &root_materialization;
         SystemVerilogHirMaterialization materialization {
             occurrence.specialization.get(),
             occurrence.path,
@@ -20353,6 +20508,25 @@ bool HierarchyBuilder::materialize_compiled_systemverilog_generated_scopes(
             root_materialization.type_owner_contexts,
             { },
         };
+        // The generate block's occurrence (Block H1): by its region and the
+        // iteration's genvar value (IEEE 1800-2023 27.4).
+        if (parent->occurrence) {
+            materialization.occurrence = design_.occurrences_.add_generate_block(
+                *parent->occurrence, occurrence.region->scope,
+                occurrence.region->kind == semantic::sv::GenerateKind::iterative
+                    ? std::vector<std::int64_t> { occurrence.genvar_value }
+                    : std::vector<std::int64_t> { },
+                occurrence.path, systemverilog_occurrence_name(occurrence.name),
+                occurrence.adds_scope);
+            occurrence_interface_tables_.generate_units.insert_or_assign(
+                materialization.occurrence->value(), occurrence.specialization);
+            auto region_declarations = occurrence.region->declarations;
+            std::ranges::sort(region_declarations, { },
+                &semantic::DeclarationId::value);
+            occurrence_interface_tables_.generate_declarations.insert_or_assign(
+                materialization.occurrence->value(),
+                std::move(region_declarations));
+        }
         for (const auto declaration_id :
             occurrence.region->declarations) {
             const auto declaration = occurrence.specialization
@@ -20382,6 +20556,15 @@ bool HierarchyBuilder::materialize_compiled_systemverilog_generated_scopes(
                 = process && process->systemverilog != nullptr
                 ? process_static_scope(*process->systemverilog)
                 : std::string { };
+            // A process body's static storage is a scope of its own (gate BE
+            // H5).
+            std::optional<LocalScopeOwner> process_owner;
+            if (process && process->systemverilog != nullptr
+                && !process_scope.empty()) {
+                process_owner.emplace(*this, materialization,
+                    OccurrenceKind::block_scope,
+                    process->systemverilog->scope.value(), process_scope);
+            }
             if (!process || process->systemverilog == nullptr
                 || !materialize_compiled_systemverilog_static_storage(unit,
                     materialization, process->systemverilog->declarations,
@@ -20397,12 +20580,20 @@ bool HierarchyBuilder::materialize_compiled_systemverilog_generated_scopes(
         materialize_systemverilog_clocking_blocks(unit,
             occurrence.region->clocking_blocks, *occurrence.specialization,
             occurrence.path, materialization.signals, clocking_processes,
-            package_signal);
+            package_signal, materialization.occurrence);
         generated_materializations.push_back(
             std::move(materialization));
     }
 
     return true;
+}
+
+void HierarchyBuilder::record_occurrence_interface(
+    const OccurrenceId occurrence, const std::uint64_t handle,
+    const SystemVerilogInterfaceInstanceType& type)
+{
+    occurrence_interface_tables_.handles.insert_or_assign(occurrence.value(), handle);
+    occurrence_interface_tables_.types.insert_or_assign(occurrence.value(), type);
 }
 
 void HierarchyBuilder::reserve_compiled_systemverilog_interface_occurrences(
@@ -20411,13 +20602,18 @@ void HierarchyBuilder::reserve_compiled_systemverilog_interface_occurrences(
     const std::string_view path,
     const std::vector<hierarchy_sv_generate_detail::Occurrence>&
         generate_occurrences,
-    std::string (*generated_path)(std::string_view, std::string_view))
+    std::string (*generated_path)(std::string_view, std::string_view),
+    const std::optional<OccurrenceId> instance_occurrence,
+    const std::vector<SystemVerilogHirMaterialization>&
+        generated_materializations)
 {
     const auto reserve_interface_occurrence = [&](
                                                   const semantic::InstanceId id,
                                                   const semantic::SpecializedHirUnit& owner,
                                                   const std::string_view owner_path,
-                                                  const bool generated) {
+                                                  const bool generated,
+                                                  const std::optional<OccurrenceId>
+                                                      owner_occurrence) {
         const auto instance = owner.find_instance(id);
         if (!instance || instance->systemverilog == nullptr) {
             return;
@@ -20444,9 +20640,15 @@ void HierarchyBuilder::reserve_compiled_systemverilog_interface_occurrences(
             callee;
         const auto& callee_unit = *occurrence->linked_target->systemverilog;
         {
+            // The instance as a defparam names it (gate BE H3b): the
+            // array as a whole, as its path above.
+            auto instance_scope = defparam_frame_scope_chain(
+                defparam_scope_frames_.size() - 1U, owner_path);
+            instance_scope.push_back(
+                { systemverilog_occurrence_name(record.name), { } });
             auto parameters = resolve_compiled_systemverilog_parameters(
                 *occurrence->linked_target, record, *instance,
-                occurrence_path, owner);
+                owner, instance_scope);
             if (parameters.status
                 == CompiledSystemVerilogParameterResult::Status::ready) {
                 callee = std::make_shared<
@@ -20455,7 +20657,8 @@ void HierarchyBuilder::reserve_compiled_systemverilog_interface_occurrences(
                         callee_unit.id, parameters.actuals, nullptr));
             }
         }
-        const auto reserve = [&](const std::string& child_path) {
+        const auto reserve = [&](const std::string& child_path,
+                                 std::vector<std::int64_t> indices) {
             auto [handle, inserted]
                 = systemverilog_interface_handles_.try_emplace(
                     child_path, 0U);
@@ -20463,22 +20666,41 @@ void HierarchyBuilder::reserve_compiled_systemverilog_interface_occurrences(
                 handle->second = next_systemverilog_interface_handle_++;
             }
             const auto reserved = handle->second;
-            systemverilog_interface_types_.insert_or_assign(child_path,
-                SystemVerilogInterfaceInstanceType {
-                    occurrence->linked_target->systemverilog->name,
-                    occurrence->linked_target->systemverilog->id });
+            const SystemVerilogInterfaceInstanceType type {
+                occurrence->linked_target->systemverilog->name,
+                occurrence->linked_target->systemverilog->id
+            };
+            systemverilog_interface_types_.insert_or_assign(child_path, type);
             if (callee && *callee) {
                 systemverilog_instance_specializations_.insert_or_assign(
                     child_path,
                     std::shared_ptr<const semantic::SpecializedHirUnit>(
                         callee, &**callee));
             }
+            // The interface instance's occurrence, made now as its
+            // instantiation makes it (same parent, statement, indices, path,
+            // name, scope and unit): the processes of the instantiating
+            // unit lower before it elaborates (gate BE H2/H3).
+            if (owner_occurrence) {
+                const auto child = design_.occurrences_.add_instance(
+                    *owner_occurrence, id, std::move(indices), child_path,
+                    systemverilog_occurrence_name(record.name),
+                    callee && *callee ? (*callee)->scope() : callee_unit.scope,
+                    systemverilog_occurrence_name(callee_unit.name));
+                record_occurrence_interface(child, reserved, type);
+                if (callee && *callee) {
+                    occurrence_interface_tables_.specializations.insert_or_assign(
+                        child.value(),
+                        std::shared_ptr<const semantic::SpecializedHirUnit>(
+                            callee, &**callee));
+                }
+            }
             return reserved;
         };
         const auto array_indices
             = compiled_instance_array_indices(record, owner);
         if (array_indices.empty()) {
-            reserve(occurrence_path);
+            reserve(occurrence_path, { });
             return;
         }
         // The array's elements in order, for the array named as a whole.
@@ -20495,7 +20717,7 @@ void HierarchyBuilder::reserve_compiled_systemverilog_interface_occurrences(
                 indices.push_back(index);
                 auto element_path
                     = prefix + "[" + std::to_string(index) + "]";
-                const auto handle = reserve(element_path);
+                const auto handle = reserve(element_path, indices);
                 elements.push_back({ std::move(indices), handle,
                     std::move(element_path) });
             }
@@ -20503,20 +20725,33 @@ void HierarchyBuilder::reserve_compiled_systemverilog_interface_occurrences(
     };
     for (const auto instance : unit.instances) {
         reserve_interface_occurrence(
-            instance, specialized, path, false);
+            instance, specialized, path, false, instance_occurrence);
     }
-    for (const auto& occurrence : generate_occurrences) {
+    for (std::size_t position = 0U; position < generate_occurrences.size();
+         ++position) {
+        const auto& occurrence = generate_occurrences[position];
+        // The generate block's occurrence: materialization n is occurrence
+        // n of the collection (materialize_compiled_systemverilog_generated_
+        // scopes).
+        const auto block_occurrence
+            = position < generated_materializations.size()
+            ? generated_materializations[position].occurrence
+            : std::nullopt;
         // A task or function of a loop-generate iteration reads its genvar
         // and localparams in that iteration (IEEE 1800-2017 27.4).
         if (occurrence.region->kind == semantic::sv::GenerateKind::iterative
             && occurrence.specialization) {
             systemverilog_instance_specializations_.try_emplace(
                 occurrence.path, occurrence.specialization);
+            if (block_occurrence) {
+                occurrence_interface_tables_.specializations.try_emplace(
+                    block_occurrence->value(), occurrence.specialization);
+            }
         }
         for (const auto instance : occurrence.region->instances) {
             reserve_interface_occurrence(
                 instance, *occurrence.specialization,
-                occurrence.path, true);
+                occurrence.path, true, block_occurrence);
         }
     }
 }
@@ -20899,6 +21134,7 @@ bool HierarchyBuilder::instantiate_compiled_systemverilog_instance_worklist(
                     .working_read_only_containers
                     = working_read_only_containers,
                     .external_binding = external_binding,
+                    .scope_occurrence = materialization.scope_occurrence,
                 });
         if (dispatch.status
             == CompiledSystemVerilogInstanceDispatchResult::Status::fatal) {
@@ -20935,6 +21171,7 @@ bool HierarchyBuilder::instantiate_compiled_systemverilog_instance_worklist(
                         = working_read_only_containers,
                         .source_language = source_language,
                         .concurrent_order = concurrent_order,
+                        .parent_occurrence = materialization.scope_occurrence,
                     })) {
                 return false;
             }
@@ -20949,8 +21186,23 @@ bool HierarchyBuilder::instantiate_compiled_systemverilog_instance_worklist(
                 compiled_source_span(*compiled_, record.source));
             return false;
         }
+        // The child as a defparam names it (gate BE H3b): its scope's
+        // names, its name and element indices.
+        auto child_scope = materialization.scope_occurrence
+            ? occurrence_name_chain(*materialization.scope_occurrence)
+            : DefparamChain { };
+        {
+            auto indices = materialization.outer_array_indices;
+            if (materialization.array_index) {
+                indices.push_back(*materialization.array_index);
+            }
+            child_scope.push_back({
+                systemverilog_occurrence_name(record.name),
+                std::move(indices) });
+        }
         auto parameter_result = resolve_compiled_systemverilog_parameters(
-            *child, record, instance, child_path, working_specialization);
+            *child, record, instance, working_specialization,
+            child_scope);
         for (const auto& diagnostic : parameter_result.diagnostics) {
             report(
                 diagnostic.code,
@@ -20963,15 +21215,11 @@ bool HierarchyBuilder::instantiate_compiled_systemverilog_instance_worklist(
         }
         auto child_actuals = std::move(parameter_result.actuals);
         // The overrides' actuals are seen from the scope the instance
-        // statement stands in (37.28 vpiRhs).
+        // statement stands in (37.28 vpiRhs; gate BE H5).
         auto child_param_assigns = std::move(parameter_result.param_assigns);
         for (auto& assign : child_param_assigns) {
-            if (!assign.defparam) {
-                assign.scope_path = materialization.generated
-                        || materialization.bound
-                    ? std::string { working_path }
-                    : compiled_instance_scope_path(*compiled_, unit.scope,
-                          record.scope, working_path);
+            if (!assign.record.defparam) {
+                assign.holder = materialization.scope_occurrence;
             }
         }
         // A type named through an interface port depends on the connected
@@ -21161,6 +21409,16 @@ bool HierarchyBuilder::instantiate_compiled_systemverilog_instance_worklist(
                   return compiled_specialization(
                       validated, interface_id, actuals, nullptr);
               };
+        // The child occurrence's indices (Block H1): the outer dimensions
+        // of an array of instances, then the element's index.
+        const auto child_occurrence_indices = [&] {
+            auto indices = materialization.outer_array_indices;
+            if (materialization.array_index) {
+                indices.push_back(*materialization.array_index);
+            }
+            return indices;
+        }();
+        MadePortObjects made_port_objects;
         if (!bind_compiled_systemverilog_ports(
                 CompiledSystemVerilogPortBindingContext {
                     .unit = unit,
@@ -21223,6 +21481,14 @@ bool HierarchyBuilder::instantiate_compiled_systemverilog_instance_worklist(
                             outer.size() * indices.size(),
                         };
                     }(),
+                    .child_key = materialization.scope_occurrence
+                            && dispatch.source_instance
+                        ? std::optional { OccurrenceChildKey {
+                              *materialization.scope_occurrence,
+                              OccurrenceKind::instance,
+                              dispatch.source_instance->value(),
+                              child_occurrence_indices } }
+                        : std::nullopt,
                     .package_signal = [&](const semantic::DeclarationId id) {
                         return compiled_systemverilog_package_variable_signal(
                             working_specialization, id, port_packed_type,
@@ -21240,6 +21506,7 @@ bool HierarchyBuilder::instantiate_compiled_systemverilog_instance_worklist(
                               working_specialization, id, port_packed_type,
                               port_packed_default, port_packed_fallback);
                       },
+                    .made_objects = &made_port_objects,
                 })) {
             return false;
         }
@@ -21349,7 +21616,18 @@ bool HierarchyBuilder::instantiate_compiled_systemverilog_instance_worklist(
                 .array_element = materialization.array_index.has_value()
                     || !materialization.outer_array_indices.empty(),
                 .top_level = false,
+                .parent_occurrence = materialization.scope_occurrence,
+                .occurrence_indices = child_occurrence_indices,
             });
+        // The child's occurrence owns the objects made for its ports.
+        if (materialization.scope_occurrence && dispatch.source_instance) {
+            record_made_port_owners(made_port_objects,
+                design_.occurrences_.child(OccurrenceChildKey {
+                    *materialization.scope_occurrence,
+                    OccurrenceKind::instance,
+                    dispatch.source_instance->value(),
+                    child_occurrence_indices }));
+        }
         active_compiled_systemverilog_configuration_
             = saved_configuration;
         active_compiled_systemverilog_configuration_root_
@@ -21359,10 +21637,44 @@ bool HierarchyBuilder::instantiate_compiled_systemverilog_instance_worklist(
         if (!instantiated) {
             return false;
         }
+        // The child's specialization record: by its occurrence (gate BE
+        // H3), else by its path index (the first entry, table order).
+        const auto child_occurrence
+            = materialization.scope_occurrence && dispatch.source_instance
+            ? design_.occurrences_.child(OccurrenceChildKey {
+                  *materialization.scope_occurrence, OccurrenceKind::instance,
+                  dispatch.source_instance->value(), child_occurrence_indices })
+            : std::nullopt;
+        const auto child_specialization_at = [&]() {
+            const auto by_path = [&]() {
+                const auto positions
+                    = design_.specialization_positions(child_path);
+                return positions.empty()
+                    ? design_.specializations_.end()
+                    : design_.specializations_.begin()
+                        + static_cast<std::ptrdiff_t>(positions.front());
+            };
+            const auto& positions
+                = occurrence_interface_tables_.specialization_positions;
+            const auto found = child_occurrence
+                ? positions.find(child_occurrence->value())
+                : positions.end();
+            if (found == positions.end()
+                || found->second >= design_.specializations_.size()) {
+                return by_path();
+            }
+            const auto keyed = design_.specializations_.begin()
+                + static_cast<std::ptrdiff_t>(found->second);
+            if (semantic::lookup_verify_enabled() && by_path() != keyed) {
+                std::fprintf(stderr,
+                    "child specialization by occurrence: '%s'\n",
+                    child_path.c_str());
+                semantic::lookup_mismatch("child specialization by occurrence");
+            }
+            return keyed;
+        };
         if (!child_boundary_processes.empty()) {
-            const auto child_specialization = std::ranges::find(
-                design_.specializations_, child_path,
-                &SpecializationInfo::instance);
+            const auto child_specialization = child_specialization_at();
             if (child_specialization
                 == design_.specializations_.end()) {
                 report(
@@ -21386,12 +21698,32 @@ bool HierarchyBuilder::instantiate_compiled_systemverilog_instance_worklist(
                 handle->second
                     = next_systemverilog_interface_handle_++;
             }
+            // The interface instance's occurrence by its handle (gate BE
+            // H3): what a port bound to the handle names.
+            if (materialization.scope_occurrence && dispatch.source_instance) {
+                if (const auto occurrence
+                    = design_.occurrences_.child(OccurrenceChildKey {
+                        *materialization.scope_occurrence,
+                        OccurrenceKind::instance,
+                        dispatch.source_instance->value(),
+                        child_occurrence_indices })) {
+                    if (design_.interface_handle_occurrences_
+                            .insert_or_assign(handle->second, *occurrence)
+                            .second) {
+                        design_.interface_handles_by_unit_[
+                            child->systemverilog->id.value()]
+                            .push_back(handle->second);
+                    }
+                    record_occurrence_interface(*occurrence, handle->second,
+                        SystemVerilogInterfaceInstanceType {
+                            child->systemverilog->name,
+                            child->systemverilog->id });
+                }
+            }
             systemverilog_interface_types_.insert_or_assign(child_path,
                 SystemVerilogInterfaceInstanceType {
                     child->systemverilog->name, child->systemverilog->id });
-            const auto child_specialization = std::ranges::find(
-                design_.specializations_, child_path,
-                &SpecializationInfo::instance);
+            const auto child_specialization = child_specialization_at();
             if (child_specialization
                 != design_.specializations_.end()) {
                 systemverilog_interface_parameter_identities_
@@ -22940,7 +23272,9 @@ HierarchyBuilder::materialize_compiled_vhdl_port_actual(
     const std::size_t specialization_id,
     std::size_t& concurrent_order,
     const VhdlDeclarationSignals* const component_port_signals,
-    const support::GeneratedObjectOrigin implicit_signal_origin)
+    const support::GeneratedObjectOrigin implicit_signal_origin,
+    const std::optional<OccurrenceId> owner,
+    const std::optional<OccurrenceId> working_occurrence)
 {
     const bool accepts_input = direction == frontend::PortDirection::Input
         || direction == frontend::PortDirection::Inout;
@@ -23578,7 +23912,7 @@ HierarchyBuilder::materialize_compiled_vhdl_port_actual(
             }
             if (produces_output) {
                 record_vhdl_port_source(*actual,
-                    VhdlPortSource { child_path, port_default });
+                    VhdlPortSource { child_path, port_default, owner });
             }
             if (!resolved_actual && port_default) {
                 design_.signals_[*actual].initial_value = *port_default;
@@ -23596,6 +23930,7 @@ HierarchyBuilder::materialize_compiled_vhdl_port_actual(
                     diagnostics_,
                 };
                 check_lowerer.set_specialized_hir_unit(&port_actual_specialization);
+                check_lowerer.set_occurrence(working_occurrence);
                 check_lowerer.set_hir_vhdl_declaration_signals(component_port_signals);
                 check_lowerer.set_package_constant_signal(
                     [&](const semantic::DeclarationId constant) {
@@ -23605,7 +23940,7 @@ HierarchyBuilder::materialize_compiled_vhdl_port_actual(
                 if (!install_compiled_vhdl_port_check(check_lowerer,
                         port_actual_specialization, *binding.expression, *actual,
                         *port_check_range, child_path + "." + formal_declaration.name,
-                        formal_declaration.subtype, architecture)) {
+                        formal_declaration.subtype, architecture, owner)) {
                     report("FSIM-ELAB-BIND-051",
                         "integer subtype ranges on boundary '" + child_path + "."
                             + formal_declaration.name
@@ -23613,12 +23948,14 @@ HierarchyBuilder::materialize_compiled_vhdl_port_actual(
                         compiled_source_span(*compiled_, binding.source));
                     return std::nullopt;
                 }
-                for (auto& generated : check_lowerer.take_generated_processes()) {
+                for (auto& [generated, generated_owner] :
+                    check_lowerer.take_generated_processes()) {
                     generated.language_standard = architecture.standard;
                     generated.compatibility_profile = architecture.compatibility_profile;
                     canonicalize_process_operations(generated);
                     design_.specializations_[specialization_id].processes.push_back(generated.id);
-                    design_.append_process_record(std::move(generated));
+                    design_.append_process_record(
+                        std::move(generated), generated_owner);
                 }
                 vhdl_checked_port_boundaries_.insert(
                     child_path + '\0' + std::to_string(formal_declaration.id.value()));
@@ -24204,6 +24541,8 @@ HierarchyBuilder::materialize_compiled_vhdl_port_actual(
             }
             info.declaration_span = compiled_source_span(
                 *compiled_, binding.source);
+            ElaboratedDesign::record_owner(design_.signal_owners_,
+                design_.signal_info_.size(), owner); // gate BE H5
             design_.signal_info_.push_back(std::move(info));
             if (produces_output) {
                 register_compiled_vhdl_formal_resolution(id,
@@ -24400,6 +24739,7 @@ HierarchyBuilder::materialize_compiled_vhdl_port_actual(
             };
             actual_lowerer.set_specialized_hir_unit(
                 &port_actual_specialization);
+            actual_lowerer.set_occurrence(working_occurrence);
             actual_lowerer.set_hir_vhdl_declaration_signals(
                 component_port_signals);
             actual_lowerer.set_package_constant_signal(
@@ -24424,7 +24764,7 @@ HierarchyBuilder::materialize_compiled_vhdl_port_actual(
                 design_.specializations_[specialization_id]
                     .processes.push_back(lowered->id);
                 design_.append_process_record(
-                    std::move(*lowered));
+                    std::move(*lowered), working_occurrence);
                 return true;
             };
             // A conversion function or type conversion of a signal actual
@@ -24434,14 +24774,16 @@ HierarchyBuilder::materialize_compiled_vhdl_port_actual(
             // The implicit signals a conversion program reads (an inertial
             // part's S'DELAYED) are driven by processes of their own.
             const auto append_generated = [&] {
-                for (auto& generated : actual_lowerer.take_generated_processes()) {
+                for (auto& [generated, generated_owner] :
+                    actual_lowerer.take_generated_processes()) {
                     generated.language_standard = architecture.standard;
                     generated.compatibility_profile
                         = architecture.compatibility_profile;
                     canonicalize_process_operations(generated);
                     design_.specializations_[specialization_id]
                         .processes.push_back(generated.id);
-                    design_.append_process_record(std::move(generated));
+                    design_.append_process_record(
+                        std::move(generated), generated_owner);
                 }
             };
             // An inout formal takes its effective value from its actual in
@@ -24602,7 +24944,10 @@ HierarchyBuilder::materialize_compiled_vhdl_port_actual(
                     install_compiled_vhdl_formal_conversion(std::move(program),
                         0U, 0U, { id }, driven_actual->signal,
                         driven_actual->slice, driven_actual->resolved,
-                        architecture);
+                        architecture,
+                        // Named after the formal (gate BE H5).
+                        ElaboratedDesign::owner_of(
+                            design_.signal_owners_, id));
                     output.reset();
                 }
                 if (output && split_inout) {
@@ -24917,7 +25262,8 @@ void HierarchyBuilder::register_compiled_vhdl_formal_resolution(
 std::optional<SignalId> HierarchyBuilder::add_compiled_vhdl_constant_signal(
     const semantic::SpecializedHirUnit& specialization,
     const semantic::vhdl::Declaration& declaration,
-    const std::string& name)
+    const std::string& name,
+    const std::optional<OccurrenceId> owner)
 {
     // A composite constant whose elements are not single logic values is
     // not folded at each use; it is materialized once as a read-only signal
@@ -24989,6 +25335,8 @@ std::optional<SignalId> HierarchyBuilder::add_compiled_vhdl_constant_signal(
         info.direction = frontend::PortDirection::Input;
         info.declaration_span = compiled_source_span(
             *compiled_, declaration.source);
+        ElaboratedDesign::record_owner(design_.signal_owners_,
+            design_.signal_info_.size(), owner); // gate BE H5
         design_.signal_info_.push_back(std::move(info));
         design_.signals_.push_back(runtime::simir::Signal {
             name,
@@ -25050,6 +25398,8 @@ std::optional<SignalId> HierarchyBuilder::add_compiled_vhdl_constant_signal(
     info.declaration_span = compiled_source_span(
         *compiled_, declaration.source);
     const auto runtime_domain = info.source_domain;
+    ElaboratedDesign::record_owner(design_.signal_owners_,
+        design_.signal_info_.size(), owner); // gate BE H5
     design_.signal_info_.push_back(std::move(info));
     design_.signals_.push_back(runtime::simir::Signal {
         name,
@@ -25070,6 +25420,7 @@ HierarchyBuilder::add_compiled_vhdl_external_constant_signal(
     const semantic::SpecializedHirUnit& specialization,
     const semantic::vhdl::Declaration& declaration,
     const std::string& name,
+    const std::optional<OccurrenceId> owner,
     const std::optional<semantic::ExpressionId> value_expression)
 {
     if (!compiled_vhdl_external_names_) {
@@ -25128,6 +25479,8 @@ HierarchyBuilder::add_compiled_vhdl_external_constant_signal(
     info.direction = frontend::PortDirection::Input;
     info.declaration_span = compiled_source_span(
         *compiled_, declaration.source);
+    ElaboratedDesign::record_owner(design_.signal_owners_,
+        design_.signal_info_.size(), owner); // gate BE H5
     design_.signal_info_.push_back(std::move(info));
     design_.signals_.push_back(runtime::simir::Signal {
         name,
@@ -25148,6 +25501,7 @@ HierarchyBuilder::add_compiled_vhdl_elaborated_scalar_constant_signal(
     const semantic::SpecializedHirUnit& specialization,
     const semantic::vhdl::Declaration& declaration,
     const std::string& name,
+    const std::optional<OccurrenceId> owner,
     const std::string& path,
     SignalMap& signals,
     ReadOnlySignalSet& read_only_signals,
@@ -25216,6 +25570,8 @@ HierarchyBuilder::add_compiled_vhdl_elaborated_scalar_constant_signal(
     info.direction = frontend::PortDirection::Input;
     info.declaration_span = compiled_source_span(
         *compiled_, declaration.source);
+    ElaboratedDesign::record_owner(design_.signal_owners_,
+        design_.signal_info_.size(), owner); // gate BE H5
     design_.signal_info_.push_back(std::move(info));
     design_.signals_.push_back(runtime::simir::Signal {
         name,
@@ -25236,6 +25592,7 @@ HierarchyBuilder::add_compiled_vhdl_evaluated_constant_signal(
     const semantic::SpecializedHirUnit& specialization,
     const semantic::vhdl::Declaration& declaration,
     const std::string& name,
+    const std::optional<OccurrenceId> owner,
     const std::string& path,
     SignalMap& signals,
     ReadOnlySignalSet& read_only_signals,
@@ -25316,7 +25673,8 @@ HierarchyBuilder::add_compiled_vhdl_evaluated_constant_signal(
         }
     }
     const auto id = add_compiled_vhdl_composite_value_signal(specialization,
-        *subtype, declaration.scope, declaration.source, name, std::nullopt,
+        *subtype, declaration.scope, declaration.source, name, owner,
+        std::nullopt,
         *declaration.initializer, path, signals, read_only_signals,
         container_objects);
     if (id) {
@@ -25426,6 +25784,7 @@ HierarchyBuilder::add_compiled_vhdl_composite_value_signal(
     const semantic::ScopeId scope,
     const semantic::SourceSpanId source,
     const std::string& name,
+    const std::optional<OccurrenceId> owner,
     const std::optional<PackedLogic4>& known,
     const std::optional<semantic::ExpressionId> expression,
     const std::string& path,
@@ -25468,6 +25827,8 @@ HierarchyBuilder::add_compiled_vhdl_composite_value_signal(
     info.direction = frontend::PortDirection::Input;
     info.declaration_span = compiled_source_span(*compiled_, source);
     const auto runtime_domain = info.source_domain;
+    ElaboratedDesign::record_owner(design_.signal_owners_,
+        design_.signal_info_.size(), owner); // gate BE H5
     design_.signal_info_.push_back(std::move(info));
     design_.signals_.push_back(runtime::simir::Signal {
         name,
@@ -25530,7 +25891,8 @@ HierarchyBuilder::evaluate_compiled_vhdl_composite_actual(
 {
     const auto id = add_compiled_vhdl_composite_value_signal(specialization,
         subtype, scope, semantic::SourceSpanId { }, path + ".$generic-actual",
-        std::nullopt, expression, path, signals, read_only_signals,
+        // An evaluation scratch signal: no scope holds it (gate BE H5).
+        std::nullopt, std::nullopt, expression, path, signals, read_only_signals,
         container_objects);
     if (!id) {
         return std::nullopt;
@@ -25617,8 +25979,11 @@ std::optional<SignalId> HierarchyBuilder::compiled_vhdl_package_constant_signal(
     }
     const auto name = unit->vhdl->library + "." + unit->vhdl->name + "."
         + declaration->vhdl->name;
+    // A package's objects belong to its occurrence (gate BE H5).
+    const std::optional<OccurrenceId> owner { package_occurrence(
+        scope->unit, unit->vhdl->library + "." + unit->vhdl->name) };
     result = add_compiled_vhdl_constant_signal(
-        specialization, constant, name);
+        specialization, constant, name, owner);
     // A value the static initializer folding cannot form, such as the
     // result of a function with loops, is the elaborated value of that call.
     if (!result && constant.initializer
@@ -25628,7 +25993,7 @@ std::optional<SignalId> HierarchyBuilder::compiled_vhdl_package_constant_signal(
         ReadOnlySignalSet read_only_signals;
         ContainerMap container_objects;
         result = add_compiled_vhdl_evaluated_constant_signal(
-            specialization, constant, name,
+            specialization, constant, name, owner,
             unit->vhdl->library + "." + unit->vhdl->name, signals,
             read_only_signals, container_objects);
     }
@@ -25844,6 +26209,7 @@ HierarchyBuilder::compiled_systemverilog_package_variable_signal(
         { },
         { },
     };
+    materialization.occurrence = package_occurrence(scope->unit, path);
     std::vector<PendingVirtualInterfaceInitializer> pending;
     // A string, container or unpacked aggregate variable whose initializer is
     // not an elaboration constant is initialized by a startup action (IEEE
@@ -26959,6 +27325,8 @@ bool HierarchyBuilder::materialize_compiled_systemverilog_package_initializers()
             &systemverilog_instance_specializations_,
             &systemverilog_interface_exports_,
             &systemverilog_design_element_instances_);
+        lowerer.set_occurrence_interface_tables(
+            &occurrence_interface_tables_);
         lowerer.set_hir_code_coverage_context(coverage_,
             source_language == frontend::Language::SystemVerilog2017,
             &coverage_fsm_drafts_);
@@ -27094,7 +27462,8 @@ bool HierarchyBuilder::materialize_compiled_systemverilog_package_initializers()
         lowered->compatibility_profile = owner_unit.compatibility_profile;
         canonicalize_process_operations(*lowered);
         const auto id = lowered->id;
-        design_.append_process_record(std::move(*lowered));
+        design_.append_process_record(
+            std::move(*lowered), lowerer.occurrence());
         return id;
     };
     for (const auto unit_id : dependency_first_units) {
@@ -27184,6 +27553,9 @@ bool HierarchyBuilder::materialize_compiled_systemverilog_package_initializers()
         const auto source_language = compiled_frontend_language(
             unit->language);
         configure_startup_lowerer(lowerer, *specialized, source_language);
+        // The package's processes belong to its occurrence (gate BE H5).
+        lowerer.set_occurrence(
+            package_occurrence(unit_id, unit->systemverilog->name));
 
         SpecializationInfo specialization;
         specialization.id = static_cast<SpecializationId>(
@@ -27499,7 +27871,8 @@ bool HierarchyBuilder::materialize_compiled_systemverilog_package_initializers()
                 = unit->systemverilog->compatibility_profile;
             canonicalize_process_operations(*lowered);
             specialization.processes.push_back(lowered->id);
-            design_.append_process_record(std::move(*lowered));
+            design_.append_process_record(
+                std::move(*lowered), lowerer.occurrence());
         }
         for (const auto& startup : class_static_startups) {
             if (startup.candidate->unit != unit_id) {
@@ -27522,6 +27895,9 @@ bool HierarchyBuilder::materialize_compiled_systemverilog_package_initializers()
             }
             specialization.processes.push_back(*process);
         }
+        ElaboratedDesign::record_owner(design_.specialization_occurrences_,
+            design_.specializations_.size(),
+            package_occurrence(unit_id, unit->systemverilog->name)); // gate BE H5
         design_.specializations_.push_back(std::move(specialization));
     }
 
@@ -27599,6 +27975,23 @@ bool HierarchyBuilder::materialize_compiled_systemverilog_package_initializers()
         sort_unique(writable.containers);
         sort_unique(writable.owners);
         for (const auto* startup : startups) {
+            // A class of a design element instance belongs to that
+            // instance's occurrence, by its environment identity (6.22);
+            // one of the compilation unit to the unit's (gate BE H5).
+            std::optional<OccurrenceId> startup_owner;
+            if (!startup->candidate->hierarchy.empty()) {
+                if (const auto found = occurrence_interface_tables_
+                        .environment_occurrences.find(
+                            startup->candidate->hierarchy);
+                    found != occurrence_interface_tables_
+                        .environment_occurrences.end()) {
+                    startup_owner = OccurrenceId::from_index(found->second);
+                }
+            } else {
+                startup_owner = package_occurrence(
+                    unit_id, unit->systemverilog->name);
+            }
+            lowerer.set_occurrence(startup_owner);
             if (!lower_class_static_startup(lowerer, *startup,
                     *unit->systemverilog,
                     startup->candidate->hierarchy.empty()
@@ -27686,10 +28079,27 @@ bool HierarchyBuilder::materialize_compiled_vhdl_instance_copy_declaration(
     const std::string_view compatibility_profile,
     const semantic::vhdl::Declaration& declaration)
 {
+    // Objects of a package instance copy are keyed by the instance, not by
+    // the region's occurrence (Block H2).
+    const OccurrenceSlotScope storage_occurrence_scope {
+        vhdl_storage_occurrence_, std::nullopt
+    };
     auto instance_path = path;
+    // The copies belong to the scope of the innermost package instance,
+    // inside the region's owner (gate BE H5).
+    auto copy_owner = vhdl_object_owner_;
     for (const auto* const instance : instances) {
-        instance_path += "." + compiled_vhdl_path_segment(*instance);
+        const auto segment = compiled_vhdl_path_segment(*instance);
+        instance_path += "." + segment;
+        if (copy_owner) {
+            copy_owner = design_.occurrences_.add_local_scope(*copy_owner,
+                OccurrenceKind::package_instance_scope, instance->id.value(),
+                design_.occurrences_.at(*copy_owner).path + "." + segment);
+        }
     }
+    const OccurrenceSlotScope object_owner_scope {
+        vhdl_object_owner_, copy_owner
+    };
     SignalMap own_signals;
     ReadOnlySignalSet read_only;
     std::unordered_set<std::string> declared;
@@ -27745,6 +28155,11 @@ bool HierarchyBuilder::bind_compiled_vhdl_package_objects(
     SignalMap& signals,
     ContainerMap& container_objects)
 {
+    // Package objects are keyed by their package instance, not by the
+    // region's occurrence (Block H2).
+    const OccurrenceSlotScope storage_occurrence_scope {
+        vhdl_storage_occurrence_, std::nullopt
+    };
     if (!vhdl_package_objects_) {
         auto& found = vhdl_package_objects_.emplace();
         for (const auto& unit : compiled_->vhdl_hir.units()) {
@@ -27796,6 +28211,10 @@ bool HierarchyBuilder::bind_compiled_vhdl_package_objects(
             std::unordered_set<std::string> declared;
             std::vector<std::pair<std::string, std::string>> shapes;
             const auto path = unit->vhdl->library + "." + unit->vhdl->name;
+            // A package's objects belong to its occurrence (gate BE H5).
+            const OccurrenceSlotScope object_owner_scope {
+                vhdl_object_owner_, package_occurrence(scope->unit, path)
+            };
             const auto instances = VhdlInstanceCopies { *compiled_, *unit->vhdl }
                                        .enclosing(declaration->vhdl->scope);
             if (!instances.empty()) {
@@ -27964,6 +28383,16 @@ bool HierarchyBuilder::materialize_compiled_vhdl_declaration(
     const std::string_view declaring_unit_compatibility_profile,
     const semantic::vhdl::Declaration& declaration)
 {
+    // The declaration's storage in the occurrence being elaborated (Block
+    // H2).
+    const auto record_signal = [&](const SignalId signal) {
+        if (vhdl_storage_occurrence_) {
+            design_.declaration_signals_.insert_or_assign(
+                DeclarationStorageKey { *vhdl_storage_occurrence_,
+                    declaration.id, StorageRole::value },
+                signal);
+        }
+    };
     const auto register_root_relative_signal = [&](
                                                    const std::string_view
                                                        signal_path,
@@ -28008,10 +28437,29 @@ bool HierarchyBuilder::materialize_compiled_vhdl_declaration(
     // 1076-2019 6.5.6.3): its name reaches that object's anchor.
     if (declaration.form == Form::port
         && declaration.object_class == semantic::vhdl::ObjectClass::variable) {
+        // By the port's occurrence and declaration (Block H2); the path
+        // key remains for an instance without an occurrence.
+        const auto by_formal = vhdl_storage_occurrence_
+            ? vhdl_variable_port_anchor_by_formal_.find(DeclarationStorageKey {
+                  *vhdl_storage_occurrence_, declaration.id,
+                  StorageRole::protected_object })
+            : vhdl_variable_port_anchor_by_formal_.end();
         auto key = working_path + "." + declaration.name;
         lowercase_ascii(key);
-        const auto actual = vhdl_variable_port_anchors_.find(key);
-        if (actual == vhdl_variable_port_anchors_.end()) {
+        auto actual = vhdl_variable_port_anchors_.find(key);
+        if (by_formal != vhdl_variable_port_anchor_by_formal_.end()) {
+            if (semantic::lookup_verify_enabled()
+                && (actual == vhdl_variable_port_anchors_.end()
+                    || actual->second != by_formal->second)) {
+                std::fprintf(stderr,
+                    "FSIM_VERIFY_LOOKUP_INDEXES: variable port '%s': "
+                    "occurrence key differs from path key\n",
+                    key.c_str());
+                semantic::lookup_mismatch("variable port anchor");
+            }
+        }
+        if (actual == vhdl_variable_port_anchors_.end()
+            && by_formal == vhdl_variable_port_anchor_by_formal_.end()) {
             report(
                 "FSIM-ELAB-VHPORT-007",
                 "VHDL variable port '" + declaration.name
@@ -28020,8 +28468,18 @@ bool HierarchyBuilder::materialize_compiled_vhdl_declaration(
                 compiled_source_span(*compiled_, declaration.source));
             return false;
         }
+        const auto anchor_id
+            = by_formal != vhdl_variable_port_anchor_by_formal_.end()
+            ? by_formal->second
+            : actual->second;
         container_objects.emplace(
-            declaration.name + ".@protected", actual->second);
+            declaration.name + ".@protected", anchor_id);
+        if (vhdl_storage_occurrence_) {
+            design_.declaration_containers_.insert_or_assign(
+                DeclarationStorageKey { *vhdl_storage_occurrence_,
+                    declaration.id, StorageRole::protected_object },
+                anchor_id);
+        }
         return true;
     }
     if (declaration.form == Form::alias) {
@@ -28189,6 +28647,11 @@ bool HierarchyBuilder::materialize_compiled_vhdl_declaration(
         }
         design_.signal_by_name_.insert_or_assign(
             full_alias, *target);
+        ElaboratedDesign::record_alias_owner(
+            design_.alias_owners_, full_alias, vhdl_object_owner_); // gate BE H5
+        if (!declaration.initializer) {
+            record_signal(*target);
+        }
         register_root_relative_signal(
             working_path, compiled_vhdl_path_segment(declaration), *target);
         return true;
@@ -28294,6 +28757,8 @@ bool HierarchyBuilder::materialize_compiled_vhdl_declaration(
                     "too many elaborated container objects");
             }
             const auto anchor_name = object.name + ".@protected";
+            ElaboratedDesign::record_owner(design_.container_owners_,
+                design_.container_object_info_.size(), vhdl_object_owner_); // gate BE H5
             design_.container_object_info_.push_back(ContainerObjectInfo {
                 storage_id,
                 anchor_name,
@@ -28312,6 +28777,17 @@ bool HierarchyBuilder::materialize_compiled_vhdl_declaration(
             });
             container_objects.emplace(
                 declaration.name + ".@protected", storage_id);
+            // The object of this occurrence (an iteration of a loop
+            // generate has its own, IEEE 1076-2019 14.5.3). A package
+            // instance copy's object is keyed by the instance
+            // (vhdl_package_object_key), never by the template's
+            // declaration, which every copy shares.
+            if (vhdl_storage_occurrence_) {
+                design_.declaration_containers_.insert_or_assign(
+                    DeclarationStorageKey { *vhdl_storage_occurrence_,
+                        declaration.id, StorageRole::protected_object },
+                    storage_id);
+            }
             container_objects.emplace(anchor_name, storage_id);
             design_.container_by_name_.emplace(anchor_name, storage_id);
             object.members.push_back(VhdlProtectedMemberInfo {
@@ -28389,7 +28865,7 @@ bool HierarchyBuilder::materialize_compiled_vhdl_declaration(
                 if (const auto id
                     = add_compiled_vhdl_evaluated_constant_signal(
                         working_specialization, declaration, generic_name,
-                        working_path, working_signals,
+                        vhdl_object_owner_, working_path, working_signals,
                         working_read_only_signals, container_objects)) {
                     working_declared_signal_names.insert(compiled_vhdl_path_segment(declaration));
                     working_signals.insert_or_assign(compiled_vhdl_path_segment(declaration), *id);
@@ -28409,6 +28885,7 @@ bool HierarchyBuilder::materialize_compiled_vhdl_declaration(
                     = add_compiled_vhdl_external_constant_signal(
                         working_specialization, declaration,
                         working_path + "." + compiled_vhdl_path_segment(declaration),
+                        vhdl_object_owner_,
                         actual != nullptr
                             ? actual->actual_expression
                             : std::nullopt)) {
@@ -28429,6 +28906,7 @@ bool HierarchyBuilder::materialize_compiled_vhdl_declaration(
         const auto id = subtype
             ? add_compiled_vhdl_composite_value_signal(working_specialization,
                   *subtype, declaration.scope, declaration.source, name,
+                  vhdl_object_owner_,
                   // Nine-state digits keep their STD_ULOGIC value.
                   actual->vhdl_elaborated_bits->find_first_not_of("01xzXZ")
                           == std::string::npos
@@ -28448,6 +28926,7 @@ bool HierarchyBuilder::materialize_compiled_vhdl_declaration(
             return false;
         }
         design_.signal_by_name_.emplace(name, *id);
+        record_signal(*id);
         working_declared_signal_names.insert(compiled_vhdl_path_segment(declaration));
         working_signals.insert_or_assign(compiled_vhdl_path_segment(declaration), *id);
         working_signals.assign_storage(vhdl_object_key(declaration.id), *id);
@@ -28480,17 +28959,18 @@ bool HierarchyBuilder::materialize_compiled_vhdl_declaration(
         auto id = unconstrained || impure
             ? add_compiled_vhdl_evaluated_constant_signal(
                   working_specialization, declaration, constant_name,
-                  working_path, working_signals, working_read_only_signals,
+                  vhdl_object_owner_, working_path, working_signals, working_read_only_signals,
                   container_objects)
             : std::nullopt;
         if (!id) {
             id = add_compiled_vhdl_constant_signal(
-                working_specialization, declaration, constant_name);
+                working_specialization, declaration, constant_name,
+                vhdl_object_owner_);
         }
         if (!id && !unconstrained) {
             id = add_compiled_vhdl_evaluated_constant_signal(
                 working_specialization, declaration, constant_name,
-                working_path, working_signals, working_read_only_signals,
+                vhdl_object_owner_, working_path, working_signals, working_read_only_signals,
                 container_objects);
         }
         const auto bind = [&](const SignalId bound) {
@@ -28508,13 +28988,14 @@ bool HierarchyBuilder::materialize_compiled_vhdl_declaration(
             bind(*id);
         } else if (const auto external
                    = add_compiled_vhdl_external_constant_signal(
-                       working_specialization, declaration, constant_name)) {
+                       working_specialization, declaration, constant_name,
+                       vhdl_object_owner_)) {
             // Reads inside this block keep folding the constant.
             working_read_only_signals.insert(*external);
         } else if (const auto elaborated
                    = add_compiled_vhdl_elaborated_scalar_constant_signal(
                        working_specialization, declaration, constant_name,
-                       working_path, working_signals,
+                       vhdl_object_owner_, working_path, working_signals,
                        working_read_only_signals, container_objects,
                        reported)) {
             if (reported) {
@@ -29604,6 +30085,9 @@ bool HierarchyBuilder::materialize_compiled_vhdl_declaration(
         working_signals.assign_storage(
             vhdl_object_key(declaration.id), *alias);
         design_.signal_by_name_.emplace(full_name, *alias);
+        ElaboratedDesign::record_alias_owner(
+            design_.alias_owners_, full_name, vhdl_object_owner_); // gate BE H5
+        record_signal(*alias);
         register_root_relative_signal(
             working_path, compiled_vhdl_path_segment(declaration), *alias);
         if (direction == frontend::PortDirection::Input) {
@@ -29637,6 +30121,7 @@ bool HierarchyBuilder::materialize_compiled_vhdl_declaration(
     working_signals.assign_storage(vhdl_object_key(declaration.id), id);
     working_signals.emplace(full_name, id);
     design_.signal_by_name_.emplace(full_name, id);
+    record_signal(id);
     register_root_relative_signal(
         working_path, compiled_vhdl_path_segment(declaration), id);
     SignalInfo info;
@@ -30094,6 +30579,8 @@ bool HierarchyBuilder::materialize_compiled_vhdl_declaration(
         }
     }
     const auto runtime_domain = info.source_domain;
+    ElaboratedDesign::record_owner(design_.signal_owners_,
+        design_.signal_info_.size(), vhdl_object_owner_); // gate BE H5
     design_.signal_info_.push_back(std::move(info));
     if (declaration.guarded_kind != 0U) {
         vhdl_guarded_signal_kinds_.insert_or_assign(
@@ -33374,6 +33861,7 @@ bool HierarchyBuilder::instantiate_compiled_vhdl_child(
             .prepared_specialization
             = std::move(context.prepared_specialization),
             .vhdl_types_validated = context.vhdl_types_validated,
+            .parent_occurrence = context.parent_occurrence,
         });
     active_compiled_vhdl_configuration_ = saved_configuration;
     active_compiled_vhdl_inline_configuration_
@@ -33764,8 +34252,11 @@ HierarchyBuilder::compiled_vhdl_formal_boundary_port(
 
 void HierarchyBuilder::instantiate_systemc_hdl_child(
     const SystemCInstanceDescription& child,
-    const ObjectMap& objects)
+    const ObjectMap& objects,
+    const OccurrenceId enclosing)
 {
+    // The processes made for the child's ports (gate BE H5).
+    std::vector<ProcessId> port_processes;
     const auto& hdl = *child.hdl;
     const auto where = "SystemC HDL instance '" + child.path + "' of '"
         + hdl.unit + "'";
@@ -33933,8 +34424,16 @@ void HierarchyBuilder::instantiate_systemc_hdl_child(
             valid = false;
             continue;
         }
+        const auto processes_before = design_.process_count();
         const auto formal_signal = connect_compiled_boundary_port(
-            *boundary, actual->second, child.path, { }, external.binding);
+            *boundary, actual->second, child.path, { }, external.binding,
+            // A formal of a SystemC module's HDL child: no occurrence yet;
+            // the processes made are passed to the child.
+            std::nullopt);
+        for (auto process = processes_before;
+             process < design_.process_count(); ++process) {
+            port_processes.push_back(static_cast<ProcessId>(process));
+        }
         if (!formal_signal) {
             valid = false;
             continue;
@@ -33971,6 +34470,8 @@ void HierarchyBuilder::instantiate_systemc_hdl_child(
                 .instantiating_scope = { },
                 .array_element = false,
                 .top_level = false,
+                .enclosing_occurrence = enclosing,
+                .port_processes = std::move(port_processes),
             }));
         return;
     }
@@ -33983,6 +34484,8 @@ void HierarchyBuilder::instantiate_systemc_hdl_child(
             .source_instance = std::nullopt,
             .prepared_specialization = std::move(specialization),
             .vhdl_types_validated = false,
+            .enclosing_occurrence = enclosing,
+            .port_processes = std::move(port_processes),
         }));
 }
 
@@ -33992,9 +34495,19 @@ bool HierarchyBuilder::instantiate_systemc_ports(
     const bool vhdl, const SignalMap& working_signals,
     const std::string_view working_path, const std::string& child_path,
     const Binding* external_binding,
-    const frontend::SourceSpan& instance_source)
+    const frontend::SourceSpan& instance_source,
+    const std::optional<OccurrenceId> parent_occurrence,
+    const semantic::InstanceId source_instance,
+    std::vector<std::int64_t> indices)
 {
     const auto diagnostics_before = diagnostics_.size();
+    // The SystemC instance is a scope of the instantiating occurrence, by
+    // its instance statement (gate BE H5).
+    const auto occurrence = parent_occurrence
+        ? design_.occurrences_.add_local_scope(*parent_occurrence,
+              OccurrenceKind::systemc_instance, source_instance.value(),
+              child_path, std::move(indices))
+        : design_.occurrences_.add_root(OccurrenceKind::root, child_path);
     SignalMap child_aliases;
     ObjectMap child_objects;
     std::vector<bool> connected(description.ports.size());
@@ -34114,7 +34627,8 @@ bool HierarchyBuilder::instantiate_systemc_ports(
             is_two_state_domain(port.domain) ? Logic4::zero : Logic4::x,
         };
         const auto formal = connect_compiled_boundary_port(
-            port, *actual, child_path, source, external_binding);
+            port, *actual, child_path, source, external_binding,
+            occurrence);
         if (!formal) {
             continue;
         }
@@ -34133,7 +34647,7 @@ bool HierarchyBuilder::instantiate_systemc_ports(
     }
     instantiate_systemc(
         description, child_path, std::move(child_aliases),
-        std::move(child_objects));
+        std::move(child_objects), occurrence);
     return true;
 }
 
@@ -34144,7 +34658,8 @@ bool HierarchyBuilder::instantiate_compiled_vhdl_systemc_child(
     std::string_view working_path,
     const std::string& selected_systemc_target,
     const Binding* external_binding,
-    const SignalMap& working_signals)
+    const SignalMap& working_signals,
+    const std::optional<OccurrenceId> parent_occurrence)
 {
     const auto* description = construct_systemc_description(
         effective_instance, working_specialization,
@@ -34187,7 +34702,8 @@ bool HierarchyBuilder::instantiate_compiled_vhdl_systemc_child(
     }
     return instantiate_systemc_ports(*description, associations, true,
         working_signals, working_path, child_path, external_binding,
-        compiled_source_span(*compiled_, effective_instance.source));
+        compiled_source_span(*compiled_, effective_instance.source),
+        parent_occurrence, effective_instance.id, { });
 }
 
 bool HierarchyBuilder::compiled_vhdl_component_subtype_compatible(
@@ -34909,6 +35425,7 @@ HierarchyBuilder::materialize_compiled_vhdl_systemverilog_port_mappings(
             }
             const auto full_name = context.child_path + "."
                 + formal_declaration.name;
+            result.made_containers.push_back(object);
             design_.container_object_info_.push_back(
                 ContainerObjectInfo {
                     object,
@@ -34959,12 +35476,20 @@ HierarchyBuilder::materialize_compiled_vhdl_systemverilog_port_mappings(
         if (!port) {
             return result;
         }
+        const auto processes_before = design_.process_count();
         const auto formal_signal = connect_compiled_boundary_port(
             *port,
             *actual,
             context.child_path,
             compiled_source_span(*compiled_, association.source),
-            context.external_binding);
+            context.external_binding, std::nullopt);
+        for (auto process = processes_before;
+             process < design_.process_count(); ++process) {
+            result.made_processes.push_back(static_cast<ProcessId>(process));
+        }
+        if (formal_signal && *formal_signal != *actual) {
+            result.made_signals.push_back(*formal_signal);
+        }
         if (!formal_signal) {
             boundary_ports_valid = false;
             continue;
@@ -35051,6 +35576,27 @@ bool HierarchyBuilder::instantiate_compiled_vhdl_unit_in_stack(
         return false;
     }
     CompiledHierarchyStackGuard stack_guard { stack_, stack_key };
+    // The instance's occurrence (Block H1): a child of the scope that holds
+    // its instantiation, by the instance statement (IEEE 1076-2019 14.5.4).
+    const auto instance_occurrence
+        = context.parent_occurrence && source_instance
+        ? design_.occurrences_.add_instance(
+              *context.parent_occurrence, *source_instance, { }, path)
+        : design_.occurrences_.add_root(OccurrenceKind::root, path, { }, { },
+              { }, context.enclosing_occurrence);
+    for (const auto process : context.port_processes) {
+        ElaboratedDesign::record_owner(
+            design_.process_owners_, process, instance_occurrence);
+    }
+    const OccurrenceSlotScope instance_occurrence_scope {
+        active_vhdl_instance_occurrence_, instance_occurrence
+    };
+    const OccurrenceSlotScope storage_occurrence_scope {
+        vhdl_storage_occurrence_, instance_occurrence
+    };
+    const OccurrenceSlotScope object_owner_scope {
+        vhdl_object_owner_, instance_occurrence
+    };
     const auto report_entity_interface_failure
         = [&](const bool ambiguous) {
         const bool component_target
@@ -35524,6 +36070,7 @@ bool HierarchyBuilder::instantiate_compiled_vhdl_unit_in_stack(
     };
     std::vector<const semantic::SpecializedVhdlGenerateOccurrence*>
         late_occurrences;
+    std::unordered_map<std::size_t, std::size_t> materialized_positions;
     for (const auto& occurrence : generate_result.occurrences) {
         if (!external_spans.empty() && occurrence.region != nullptr
             && (std::ranges::any_of(late_occurrences,
@@ -35554,6 +36101,9 @@ bool HierarchyBuilder::instantiate_compiled_vhdl_unit_in_stack(
                 .container_objects = container_objects,
                 .vhdl_port_shape_identities = vhdl_port_shape_identities,
                 .generated_materializations = generated_materializations,
+                .materialized_positions = materialized_positions,
+                .position = static_cast<std::size_t>(
+                    &occurrence - generate_result.occurrences.data()),
             });
         if (outcome
             == CompiledVhdlGeneratedOccurrenceStatus::failed) {
@@ -35572,6 +36122,7 @@ bool HierarchyBuilder::instantiate_compiled_vhdl_unit_in_stack(
         diagnostics_,
     };
     lowerer.set_specialized_hir_unit(&*specialized);
+    lowerer.set_occurrence(instance_occurrence);
     lowerer.set_vhdl_lowering_index(
         &vhdl_lowering_index_);
     lowerer.set_package_constant_signal(
@@ -35703,8 +36254,8 @@ bool HierarchyBuilder::instantiate_compiled_vhdl_unit_in_stack(
             specialization, concurrent_order, &deferred_regions)) {
         return false;
     }
-    append_vhdl_foreign_architecture_process(
-        *entity, architecture, *specialized, signals, path, specialization);
+    append_vhdl_foreign_architecture_process(*entity, architecture,
+        *specialized, signals, path, specialization, lowerer.occurrence());
     record_vhdl_toggle_coverage_signals(
         design_.specializations_.size(), *entity, architecture, signals);
     // The ports its parent associated just before are this instance's, and
@@ -35718,6 +36269,8 @@ bool HierarchyBuilder::instantiate_compiled_vhdl_unit_in_stack(
         = vhdl_instantiation_stack_.empty()
         ? std::numeric_limits<SpecializationId>::max()
         : vhdl_instantiation_stack_.back();
+    ElaboratedDesign::record_owner(design_.specialization_occurrences_,
+        design_.specializations_.size(), instance_occurrence); // gate BE H5
     design_.specializations_.push_back(std::move(specialization));
     vhdl_instantiation_stack_.push_back(specialization_id);
     struct InstantiationScope {
@@ -35734,7 +36287,7 @@ bool HierarchyBuilder::instantiate_compiled_vhdl_unit_in_stack(
     auto instance_materializations
         = collect_compiled_vhdl_instance_worklist(
             architecture, *specialized, signals, read_only_signals, path,
-            generated_materializations);
+            generated_materializations, instance_occurrence);
 
     for (const auto& materialization : instance_materializations) {
         const auto instance = materialization.instance;
@@ -35925,7 +36478,8 @@ bool HierarchyBuilder::instantiate_compiled_vhdl_unit_in_stack(
             if (!instantiate_compiled_vhdl_systemc_child(
                     effective_instance, working_specialization, child_path,
                     working_path, *selected_systemc_target,
-                    external_binding, working_signals)) {
+                    external_binding, working_signals,
+                    materialization.scope_occurrence)) {
                 return false;
             }
             continue;
@@ -36023,8 +36577,28 @@ bool HierarchyBuilder::instantiate_compiled_vhdl_unit_in_stack(
                         .instantiating_scope = { },
                         .array_element = false,
                         .top_level = false,
+                        .parent_occurrence = materialization.scope_occurrence,
                     })) {
                 return false;
+            }
+            // The objects made for its ports belong to the child's
+            // occurrence, made by its instantiation (gate BE H5).
+            if (materialization.scope_occurrence) {
+                const auto child_occurrence = design_.occurrences_.child(
+                    OccurrenceChildKey { *materialization.scope_occurrence,
+                        OccurrenceKind::instance, record.id.value(), { } });
+                for (const auto signal : port_mapping.made_signals) {
+                    ElaboratedDesign::record_owner(
+                        design_.signal_owners_, signal, child_occurrence);
+                }
+                for (const auto object : port_mapping.made_containers) {
+                    ElaboratedDesign::record_owner(
+                        design_.container_owners_, object, child_occurrence);
+                }
+                for (const auto process : port_mapping.made_processes) {
+                    ElaboratedDesign::record_owner(
+                        design_.process_owners_, process, child_occurrence);
+                }
             }
             continue;
         }
@@ -36095,6 +36669,12 @@ bool HierarchyBuilder::instantiate_compiled_vhdl_unit_in_stack(
                         .read_only_containers = read_only_containers,
                         .specialization_id = specialization_id,
                         .concurrent_order = concurrent_order,
+                        .child_occurrence = materialization.scope_occurrence
+                            ? std::optional { design_.occurrences_.add_instance(
+                                  *materialization.scope_occurrence, record.id,
+                                  { }, child_path) }
+                            : std::nullopt,
+                        .working_occurrence = materialization.scope_occurrence,
                     },
                     failed);
                 if (failed) {
@@ -36344,6 +36924,7 @@ bool HierarchyBuilder::instantiate_compiled_vhdl_unit_in_stack(
                     .concurrent_order = concurrent_order,
                     .child_aliases = child_aliases,
                     .component_port_signals = &component_port_signals,
+                    .parent_occurrence = materialization.scope_occurrence,
                 })) {
             return false;
         }
@@ -36366,6 +36947,7 @@ bool HierarchyBuilder::instantiate_compiled_vhdl_unit_in_stack(
                     .component_source = child_component_source,
                     .component_declaration_source
                         = child_component_declaration_source,
+                    .parent_occurrence = materialization.scope_occurrence,
                 })) {
             return false;
         }
@@ -36377,6 +36959,7 @@ bool HierarchyBuilder::instantiate_compiled_vhdl_unit_in_stack(
                     .component_port_signals = component_port_signals,
                     .child_path = child_path,
                     .working_path = working_path,
+                    .working_occurrence = materialization.scope_occurrence,
                     .architecture = architecture,
                     .working_specialization = working_specialization,
                     .working_signals = working_signals,
@@ -36405,6 +36988,9 @@ bool HierarchyBuilder::instantiate_compiled_vhdl_unit_in_stack(
                 .container_objects = container_objects,
                 .vhdl_port_shape_identities = vhdl_port_shape_identities,
                 .generated_materializations = generated_materializations,
+                .materialized_positions = materialized_positions,
+                .position = static_cast<std::size_t>(
+                    occurrence - generate_result.occurrences.data()),
             });
         if (outcome
             == CompiledVhdlGeneratedOccurrenceStatus::failed) {
@@ -36683,7 +37269,7 @@ bool HierarchyBuilder::lower_compiled_vhdl_unit_processes(
                       record_statement(instance.id);
                       design_.append_process_instance_record(
                           std::move(lowered->common),
-                          std::move(instance));
+                          std::move(instance), lowerer.occurrence());
                   } else {
                       auto& process_instance = *lowered->process;
                       process_instance.language_standard = owner.standard;
@@ -36694,7 +37280,7 @@ bool HierarchyBuilder::lower_compiled_vhdl_unit_processes(
                           process_instance.id);
                       record_statement(process_instance.id);
                       design_.append_process_record(
-                          std::move(process_instance));
+                          std::move(process_instance), lowerer.occurrence());
                   }
                   append_generated_vhdl_processes(
                       lowerer, owner, specialization);
@@ -36759,7 +37345,8 @@ bool HierarchyBuilder::lower_compiled_vhdl_unit_processes(
                 specialization.semantic_processes.emplace_back(
                     instance.id, process_id);
                 design_.append_process_instance_record(
-                    std::move(lowered->common), std::move(instance));
+                    std::move(lowered->common), std::move(instance),
+                    lowerer.occurrence());
             } else {
                 auto& process_instance = *lowered->process;
                 process_instance.language_standard = owner.standard;
@@ -36770,7 +37357,7 @@ bool HierarchyBuilder::lower_compiled_vhdl_unit_processes(
                 specialization.semantic_processes.emplace_back(
                     process_instance.id, process_id);
                 design_.append_process_record(
-                    std::move(process_instance));
+                    std::move(process_instance), lowerer.occurrence());
             }
             append_generated_vhdl_processes(lowerer, owner, specialization);
         }
@@ -37019,12 +37606,33 @@ bool HierarchyBuilder::materialize_compiled_vhdl_port_associations(
                 ? port_actual_specialization.find_declaration(
                       *actual->vhdl->referenced_name->selected)
                 : std::nullopt;
+            // The actual's anchor, by the declaration analysis resolved
+            // the actual to (gate BE H-PO).
+            const auto* const keyed_anchor = actual_declaration
+                    && actual_declaration->vhdl != nullptr
+                ? find_occurrence_storage(design_.occurrences_,
+                      design_.declaration_containers_,
+                      context.parent_occurrence,
+                      actual_declaration->vhdl->id,
+                      StorageRole::protected_object)
+                : nullptr;
             const auto anchor = actual_declaration
                     && actual_declaration->vhdl != nullptr
                 ? container_objects.find(
                       actual_declaration->vhdl->name + ".@protected")
                 : container_objects.end();
-            if (anchor == container_objects.end()) {
+            if (keyed_anchor != nullptr && semantic::lookup_verify_enabled()
+                && anchor != container_objects.end()
+                && anchor->second != *keyed_anchor) {
+                std::fprintf(stderr,
+                    "FSIM_VERIFY_LOOKUP_INDEXES: variable port actual '%s': "
+                    "declaration key %u, name %u\n",
+                    actual_declaration->vhdl->name.c_str(),
+                    static_cast<unsigned>(*keyed_anchor),
+                    static_cast<unsigned>(anchor->second));
+                semantic::lookup_mismatch("variable port actual anchor");
+            }
+            if (keyed_anchor == nullptr && anchor == container_objects.end()) {
                 report(
                     "FSIM-ELAB-VHPORT-007",
                     "VHDL variable port '" + formal_declaration.name
@@ -37033,10 +37641,23 @@ bool HierarchyBuilder::materialize_compiled_vhdl_port_associations(
                     compiled_source_span(*compiled_, binding.source));
                 return false;
             }
+            const auto anchor_id = keyed_anchor != nullptr
+                ? *keyed_anchor
+                : anchor->second;
             auto key = child_path + "." + formal_declaration.name;
             lowercase_ascii(key);
             vhdl_variable_port_anchors_.insert_or_assign(
-                std::move(key), anchor->second);
+                std::move(key), anchor_id);
+            // The child's occurrence: the instance entry finds the same one
+            // by (parent, instance statement).
+            if (context.parent_occurrence) {
+                const auto child_occurrence = design_.occurrences_.add_instance(
+                    *context.parent_occurrence, record.id, { }, child_path);
+                vhdl_variable_port_anchor_by_formal_.insert_or_assign(
+                    DeclarationStorageKey { child_occurrence,
+                        formal_declaration.id, StorageRole::protected_object },
+                    anchor_id);
+            }
             continue;
         }
         // An alias of a signal element or slice denotes that element
@@ -37304,7 +37925,14 @@ bool HierarchyBuilder::materialize_compiled_vhdl_port_associations(
             working_read_only_signals, string_objects,
             read_only_strings, container_objects,
             read_only_containers, specialization_id,
-            concurrent_order, component_port_signals);
+            concurrent_order, component_port_signals,
+            support::GeneratedObjectOrigin::actual_adapter,
+            context.parent_occurrence
+                ? std::optional { design_.occurrences_.add_instance(
+                      *context.parent_occurrence, record.id, { },
+                      child_path) }
+                : std::nullopt,
+            context.parent_occurrence);
         if (!port_actual) {
             return false;
         }
@@ -38265,11 +38893,59 @@ void HierarchyBuilder::add_root(
     std::string path)
 {
     active_root_ = std::move(path);
-    instantiate_systemc(root, active_root_, { }, { });
+    instantiate_systemc(root, active_root_, { }, { },
+        design_.occurrences_.add_root(OccurrenceKind::root, active_root_));
+}
+
+std::optional<OccurrenceId> HierarchyBuilder::chain_occurrence(
+    const DefparamChain& chain, std::size_t* const resolved) const
+{
+    if (chain.empty() || !chain.front().indices.empty()) {
+        return std::nullopt;
+    }
+    auto occurrence = design_.occurrences_.root_named(chain.front().name);
+    std::size_t step = 1U;
+    for (; occurrence && step < chain.size(); ++step) {
+        const auto child = design_.occurrences_.named_child(
+            *occurrence, chain[step].name, chain[step].indices);
+        if (!child) {
+            break;
+        }
+        occurrence = child;
+    }
+    if (resolved != nullptr) {
+        *resolved = step;
+    } else if (step != chain.size()) {
+        return std::nullopt;
+    }
+    return occurrence;
 }
 
 void HierarchyBuilder::finalize()
 {
+    // The defparams' scopes, now that every occurrence exists (gate BE H5).
+    for (auto& pending : pending_param_assign_chains_) {
+        auto& owners = design_.param_assign_occurrences_;
+        if (pending.specialization < owners.size()
+            && pending.index < owners[pending.specialization].size()) {
+            auto& owner = owners[pending.specialization][pending.index];
+            // A defparam may set a named block's parameter (23.10.1): the
+            // steps past the last occurrence name those blocks.
+            std::size_t resolved { };
+            owner.parameter = chain_occurrence(pending.parameter, &resolved);
+            for (std::size_t step = resolved;
+                 owner.parameter && step < pending.parameter.size(); ++step) {
+                if (!pending.parameter[step].indices.empty()) {
+                    owner.parameter.reset();
+                    owner.parameter_blocks.clear();
+                    break;
+                }
+                owner.parameter_blocks.push_back(pending.parameter[step].name);
+            }
+            owner.holder = chain_occurrence(pending.holder);
+        }
+    }
+    pending_param_assign_chains_.clear();
     {
         const support::ScopedPhaseProfile phase {
             "elaboration_forward_deferred" };
@@ -38496,7 +39172,8 @@ HierarchyBuilder::dispatch_compiled_systemverilog_instance(
                 working_read_only_strings,
                 working_containers,
                 working_read_only_containers,
-                external_binding)) {
+                external_binding,
+                materialization.scope_occurrence)) {
             return Result {};
         }
         Result result;
@@ -38803,7 +39480,11 @@ HierarchyBuilder::dispatch_compiled_systemverilog_instance(
         }
         if (!instantiate_systemc_ports(*description, associations, false,
                 working_signals, working_path, child_path, external_binding,
-                compiled_source_span(*compiled_, record.source))) {
+                compiled_source_span(*compiled_, record.source),
+                context.scope_occurrence, record.id,
+                context.array_index
+                    ? std::vector<std::int64_t> { *context.array_index }
+                    : std::vector<std::int64_t> { })) {
             return Result {};
         }
         Result result;
@@ -38831,6 +39512,16 @@ bool HierarchyBuilder::instantiate_compiled_systemverilog_vhdl_child(
     const auto& working_specialization = context.working_specialization;
     const auto& working_signals = context.working_signals;
     const auto* const external_binding = context.external_binding;
+    // A VHDL child's occurrence (keyed by its parent and instance
+    // statement, made unnamed as instantiate_compiled_vhdl_unit_in_stack
+    // makes it): it owns the adapters of the child's ports (gate BE H5).
+    const auto vhdl_child_occurrence = [&]() -> std::optional<OccurrenceId> {
+        if (!context.parent_occurrence || !source_instance) {
+            return std::nullopt;
+        }
+        return design_.occurrences_.add_instance(*context.parent_occurrence,
+            *source_instance, { }, child_path);
+    };
 
     if (child && child->vhdl != nullptr
         && child->systemverilog == nullptr) {
@@ -39077,6 +39768,8 @@ bool HierarchyBuilder::instantiate_compiled_systemverilog_vhdl_child(
                     info.declaration_span = compiled_source_span(
                         *compiled_, binding.source);
                     info.origin = support::GeneratedObjectOrigin::actual_adapter;
+                    ElaboratedDesign::record_owner(design_.signal_owners_,
+                        design_.signal_info_.size(), vhdl_child_occurrence()); // gate BE H5
                     design_.signal_info_.push_back(std::move(info));
                     design_.signals_.push_back(Signal {
                         adapter_name,
@@ -39150,6 +39843,8 @@ bool HierarchyBuilder::instantiate_compiled_systemverilog_vhdl_child(
                 info.declaration_span = compiled_source_span(
                     *compiled_, binding.source);
                 info.origin = support::GeneratedObjectOrigin::actual_adapter;
+                ElaboratedDesign::record_owner(design_.signal_owners_,
+                    design_.signal_info_.size(), vhdl_child_occurrence()); // gate BE H5
                 design_.signal_info_.push_back(std::move(info));
                 design_.signals_.push_back(Signal {
                     adapter_name,
@@ -39175,12 +39870,17 @@ bool HierarchyBuilder::instantiate_compiled_systemverilog_vhdl_child(
                 };
                 actual_lowerer.set_specialized_hir_unit(
                     &working_specialization);
+                // Actuals are lowered in the instantiating occurrence (gate
+                // BE H3).
+                actual_lowerer.set_occurrence(context.parent_occurrence);
                 actual_lowerer.set_systemverilog_interface_handles(
                     &systemverilog_interface_handles_,
                     &systemverilog_interface_types_,
                     &systemverilog_instance_specializations_,
                     &systemverilog_interface_exports_,
                     &systemverilog_design_element_instances_);
+                actual_lowerer.set_occurrence_interface_tables(
+                    &occurrence_interface_tables_);
                 auto lowered
                     = direction == frontend::PortDirection::Input
                     ? actual_lowerer.lower_hir_input_actual(
@@ -39203,7 +39903,8 @@ bool HierarchyBuilder::instantiate_compiled_systemverilog_vhdl_child(
                     = context.unit.compatibility_profile;
                 canonicalize_process_operations(*lowered);
                 boundary_processes.push_back(lowered->id);
-                design_.append_process_record(std::move(*lowered));
+                design_.append_process_record(
+                    std::move(*lowered), actual_lowerer.occurrence());
                 actual_signal = id;
             }
             if (!actual_signal) {
@@ -39220,7 +39921,7 @@ bool HierarchyBuilder::instantiate_compiled_systemverilog_vhdl_child(
                 *actual_signal,
                 child_path,
                 compiled_source_span(*compiled_, binding.source),
-                external_binding);
+                external_binding, vhdl_child_occurrence());
             if (!formal_signal) {
                 return false;
             }
@@ -39256,7 +39957,8 @@ bool HierarchyBuilder::instantiate_compiled_systemverilog_vhdl_child(
                         : runtime::collapse_to_logic4(*port_default);
                 }
                 record_vhdl_port_source(*actual_signal,
-                    VhdlPortSource { child_path, std::move(port_default) });
+                    VhdlPortSource { child_path, std::move(port_default),
+                        vhdl_child_occurrence() });
             }
             child_aliases.emplace(declaration.name, *formal_signal);
             child_aliases.emplace_storage(
@@ -39271,6 +39973,7 @@ bool HierarchyBuilder::instantiate_compiled_systemverilog_vhdl_child(
                     .source_instance = source_instance,
                     .prepared_specialization
                     = std::move(child_specialization),
+                    .parent_occurrence = context.parent_occurrence,
                 })) {
             return false;
         }
@@ -39311,19 +40014,36 @@ HierarchyBuilder::process_compiled_vhdl_generated_occurrence(
     std::span<const semantic::DeclarationId> ancestor_signal_declarations;
     const semantic::SpecializedHirUnit* parent_specialization
         = &specialized;
-    for (auto candidate = generated_materializations.rbegin();
-        candidate != generated_materializations.rend(); ++candidate) {
-        if (occurrence_path.size() > candidate->path.size()
-            && occurrence_path.starts_with(candidate->path)
-            && occurrence_path[candidate->path.size()] == '.') {
+    auto parent_occurrence = active_vhdl_instance_occurrence_;
+    // The enclosing generate statement body's materialization, by the
+    // specializer's parent position (Block H1), never by path.
+    if (occurrence.parent) {
+        const auto found
+            = context.materialized_positions.find(*occurrence.parent);
+        const auto* const candidate
+            = found != context.materialized_positions.end()
+                && found->second < generated_materializations.size()
+            ? &generated_materializations[found->second]
+            : nullptr;
+        if (candidate != nullptr) {
             parent_signals = &candidate->signals;
             parent_read_only = &candidate->read_only_signals;
             ancestor_signal_declarations
                 = candidate->signal_declarations;
             parent_specialization = &candidate->specialization;
-            break;
+            parent_occurrence = candidate->occurrence;
         }
     }
+    // The block's occurrence (Block H1): by its region and the generate
+    // parameter's value of an iteration (IEEE 1076-2019 14.5.3).
+    const auto block_occurrence = parent_occurrence
+        ? std::optional { design_.occurrences_.add_generate_block(
+              *parent_occurrence, occurrence.region->scope,
+              occurrence.iteration
+                  ? std::vector<std::int64_t> { *occurrence.iteration }
+                  : std::vector<std::int64_t> { },
+              occurrence_path) }
+        : std::nullopt;
     auto working_specialization
         = parent_specialization->with_hierarchy_identities(
             occurrence.hierarchy_identities);
@@ -39402,6 +40122,7 @@ HierarchyBuilder::process_compiled_vhdl_generated_occurrence(
             parent_read_only, &context.container_objects)) {
         return CompiledVhdlGeneratedOccurrenceStatus::skipped;
     }
+    const auto materializations_before = generated_materializations.size();
     if (!materialize_compiled_vhdl_generated_block(
             VhdlGeneratedBlockMaterializationContext {
                 .region = *occurrence.region,
@@ -39420,8 +40141,13 @@ HierarchyBuilder::process_compiled_vhdl_generated_occurrence(
                 .generated_materializations = generated_materializations,
                 .ancestor_signal_declarations
                 = ancestor_signal_declarations,
+                .occurrence = block_occurrence,
             })) {
         return CompiledVhdlGeneratedOccurrenceStatus::failed;
+    }
+    if (generated_materializations.size() == materializations_before + 1U) {
+        context.materialized_positions.insert_or_assign(
+            context.position, materializations_before);
     }
     return CompiledVhdlGeneratedOccurrenceStatus::materialized;
 }
@@ -39429,6 +40155,12 @@ HierarchyBuilder::process_compiled_vhdl_generated_occurrence(
 bool HierarchyBuilder::materialize_compiled_vhdl_generated_block(
     VhdlGeneratedBlockMaterializationContext context)
 {
+    const OccurrenceSlotScope storage_occurrence_scope {
+        vhdl_storage_occurrence_, context.occurrence
+    };
+    const OccurrenceSlotScope object_owner_scope {
+        vhdl_object_owner_, context.occurrence
+    };
     const auto& region = context.region;
     const auto& occurrence_path = context.occurrence_path;
     const auto& path = context.root_path;
@@ -39557,6 +40289,7 @@ bool HierarchyBuilder::materialize_compiled_vhdl_generated_block(
         { },
         { },
     };
+    materialization.occurrence = context.occurrence;
     // Retain the generated labels and indices while excluding the owning
     // entity-instance path, so the same loop iteration can replay across
     // instances without sharing a template between different iterations.
@@ -40509,6 +41242,92 @@ bool HierarchyBuilder::materialize_compiled_vhdl_generated_block(
     generated_materializations.push_back(
         std::move(materialization));
     return true;
+}
+
+} // namespace fsim::elaboration
+
+namespace fsim::elaboration {
+
+void HierarchyBuilder::record_made_port_owners(
+    const MadePortObjects& made, const std::optional<OccurrenceId> owner)
+{
+    for (const auto signal : made.signals) {
+        ElaboratedDesign::record_owner(design_.signal_owners_, signal, owner);
+    }
+    for (const auto object : made.strings) {
+        ElaboratedDesign::record_owner(design_.string_owners_, object, owner);
+    }
+    for (const auto object : made.containers) {
+        ElaboratedDesign::record_owner(
+            design_.container_owners_, object, owner);
+    }
+    if (!owner) {
+        return;
+    }
+    // An interface port is a scope of the child; the members named through
+    // it belong to the bound instance's scopes seen through it.
+    for (const auto& forwarded : made.interface_names) {
+        const auto port = design_.occurrences_.add_local_scope(*owner,
+            OccurrenceKind::interface_port_scope, forwarded.formal.value(),
+            design_.occurrences_.at(*owner).path + "." + forwarded.segment,
+            forwarded.indices);
+        for (const auto& named : forwarded.names) {
+            ElaboratedDesign::record_alias_owner(design_.alias_owners_,
+                named.name,
+                named.expression_port ? std::optional { port }
+                    : forwarded.instance
+                    ? interface_port_view_scope(
+                          port, *forwarded.instance, named.source_owner)
+                    : std::nullopt);
+        }
+    }
+}
+
+std::optional<OccurrenceId> HierarchyBuilder::interface_port_view_scope(
+    const OccurrenceId port, const OccurrenceId instance,
+    const std::optional<OccurrenceId> member)
+{
+    if (!member) {
+        return std::nullopt;
+    }
+    if (*member == instance) {
+        return port;
+    }
+    const auto& occurrence = design_.occurrences_.at(*member);
+    if (!occurrence.parent) {
+        return std::nullopt;
+    }
+    const auto parent
+        = interface_port_view_scope(port, instance, occurrence.parent);
+    if (!parent) {
+        return std::nullopt;
+    }
+    // The member scope's name within its parent: its path below the
+    // parent's (each occurrence's path extends its parent's).
+    const auto& parent_path = design_.occurrences_.at(*occurrence.parent).path;
+    if (occurrence.path.size() <= parent_path.size() + 1U
+        || !occurrence.path.starts_with(parent_path)
+        || occurrence.path[parent_path.size()] != '.') {
+        return std::nullopt;
+    }
+    return design_.occurrences_.add_local_scope(*parent,
+        OccurrenceKind::interface_port_scope, member->value(),
+        design_.occurrences_.at(*parent).path + "."
+            + occurrence.path.substr(parent_path.size() + 1U),
+        occurrence.indices);
+}
+
+OccurrenceId HierarchyBuilder::package_occurrence(
+    const semantic::UnitId unit, const std::string_view path)
+{
+    if (const auto found = package_occurrences_.find(unit.value());
+        found != package_occurrences_.end()) {
+        return found->second;
+    }
+    const auto occurrence = design_.occurrences_.add_root(
+        OccurrenceKind::package, std::string { path });
+    package_occurrences_.emplace(unit.value(), occurrence);
+    return occurrence;
 }
 
 } // namespace fsim::elaboration

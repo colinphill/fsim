@@ -423,6 +423,64 @@ struct Name {
     ScopeQualifier qualifier { };
 };
 
+/// One component of a hierarchical name as the parser read it (IEEE
+/// 1800-2023 23.6): its identifier and, for an element of an array of
+/// instances or an iteration of a loop generate (`u[1]`, `g[2]`), the
+/// constant index expressions.
+struct HierarchicalComponent {
+    Name name;
+    std::vector<ExpressionId> indices;
+};
+
+/// Where the first component of a hierarchical name is found (23.8),
+/// decided by analysis from the lexical scope of the reference.
+enum class HierarchicalStart : std::uint8_t {
+    /// Not a name of the reference's scopes: searched upward through the
+    /// elaborated instance tree, then from the top (23.8).
+    upward,
+    /// `$root.` (23.3.1): from the top only; `$root` is not a component.
+    root,
+    /// An instance statement of an enclosing scope: `instance`.
+    instance,
+    /// A generate block of an enclosing scope: `declaration` is its
+    /// generated declaration.
+    generate_block,
+    /// A task, function or named block of an enclosing scope (13.3, 9.3.4):
+    /// `scope` is the scope it opens.
+    scope,
+    /// An interface port of the enclosing unit (25.5): `declaration`.
+    interface_port,
+    /// A clocking block of an enclosing scope (14.3): `scope` is the scope
+    /// that declares it; the next component is a clockvar.
+    clocking_block,
+    /// A virtual interface variable of an enclosing scope (25.9):
+    /// `declaration`; the next component is a member of the interface its
+    /// value designates, chosen at run time.
+    virtual_interface,
+    /// A data object of an enclosing scope (`s.f`, `a[1].m`, 7.2, 7.4,
+    /// 8.4): `declaration`, the first component; the later components
+    /// select its members, not hierarchy (23.7).
+    data_object,
+};
+
+[[nodiscard]] constexpr bool hierarchical_start_valid(
+    const HierarchicalStart start) noexcept
+{
+    return start <= HierarchicalStart::data_object;
+}
+
+/// A hierarchical name (23.6-23.8), recorded by analysis on the expression
+/// that denotes the object it names: a dotted name (`u.x`), or the topmost
+/// select of a chain of selects and indices over one (`g[1].e`). The
+/// components that follow the object's own name are member selects of it.
+struct HierarchicalName {
+    HierarchicalStart start { HierarchicalStart::upward };
+    std::vector<HierarchicalComponent> components;
+    InstanceId instance;
+    DeclarationId declaration;
+    ScopeId scope;
+};
+
 struct Import {
     Name package;
     std::optional<Name> member;
@@ -466,6 +524,8 @@ struct Expression {
     SourceSpanId source;
     OriginId origin;
     std::optional<Name> referenced_name;
+    /// A hierarchical name this expression denotes (gate BE H3).
+    std::optional<HierarchicalName> hierarchical;
     std::vector<ExpressionId> operands;
     std::vector<std::string> argument_names;
     std::vector<CallAssociation> call_arguments;
@@ -658,6 +718,10 @@ struct Sensitivity {
     /// The `iff` guard of this event in a multi-event control (IEEE 1800-2023
     /// 9.4.2.3): the wake tests the guard of the event that fired.
     std::optional<ExpressionId> guard { };
+    /// A direct identifier written as a selected name (`@(posedge dif.clk)`):
+    /// `signal` as a name expression of the parser's components, so analysis
+    /// records it as a hierarchical name (IEEE 1800-2023 23.6, gate BE H3).
+    std::optional<ExpressionId> signal_name { };
 };
 
 struct TaskAssociation {
@@ -868,6 +932,11 @@ struct Statement {
     // `casez`/`casex ... matches`: the comparison of constant patterns
     // (IEEE 1800-2017 12.6.1).
     CaseMatchKind matches_wildcard { CaseMatchKind::exact };
+    // A user task call written with a selected name (`u.t;`, `ifc.t;`,
+    // `m1.a.t;`; IEEE 1800-2023 23.8, 25.7): the name as an expression with
+    // the components the parser read, so analysis records it as it records
+    // a hierarchical name (gate BE H3). None for a simple or scoped name.
+    std::optional<ExpressionId> task_callee;
 };
 
 struct Process {
@@ -3360,5 +3429,13 @@ struct TopLevelHirView {
 /// Sets Name::symbol and Declaration::symbol wherever one is missing
 /// (owner 11-19: identifiers are interned once; lookup compares symbols).
 void intern_names(Hir& hir);
+
+/// Records the hierarchical names of `hir` (IEEE 1800-2023 23.6-23.8, gate
+/// BE H3): the chains of selects and indices over a dotted name, and where
+/// each name's first component is found from the reference's scope. A name
+/// whose first component is a data object of those scopes is a member
+/// select (7.2), not a hierarchical name, and keeps no record. Call after
+/// intern_names.
+void bind_hierarchical_names(Hir& hir, const Model& model);
 
 } // namespace fsim::semantic::sv

@@ -791,6 +791,9 @@ Expression VerilogParser::parse_postfix(Expression expression)
                     std::move(operands),
                     cover(receiver_span, previous().span)
                 };
+                // The method's name: the last component of the name the
+                // receiver begins (`u.f()`, 23.8), as analysis records it.
+                expression.name_components.push_back({ member.text, false });
                 expression.call_argument_names = std::move(argument_names);
                 // Resolved once against the LRM member lists; the
                 // receiver's type tells which list applies.

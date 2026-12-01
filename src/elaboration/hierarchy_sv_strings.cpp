@@ -19,8 +19,16 @@ bool HierarchyBuilder::materialize_compiled_systemverilog_string_declaration(
     ReadOnlyStringSet& read_only_strings,
     const frontend::PortDirection direction,
     const frontend::SourceSpan& declaration_span,
-    const bool procedural_initializer)
+    const bool procedural_initializer,
+    const std::optional<DeclarationStorageKey> storage,
+    const std::optional<OccurrenceId> owner)
 {
+    // The declaration's storage in its occurrence (Block H2).
+    const auto record = [&](const runtime::simir::StringObjectId object) {
+        if (storage) {
+            design_.declaration_strings_.insert_or_assign(*storage, object);
+        }
+    };
     const auto full_name = materialized_path + "." + declaration.name;
     // A port is another name for the object its association bound
     // (23.3.3); any other declaration is an object of its own, which hides
@@ -41,6 +49,9 @@ bool HierarchyBuilder::materialize_compiled_systemverilog_string_declaration(
         }
         string_objects.insert_or_assign(full_name, alias->second);
         design_.string_by_name_.insert_or_assign(full_name, alias->second);
+        ElaboratedDesign::record_alias_owner(
+            design_.alias_owners_, full_name, owner); // gate BE H5
+        record(alias->second);
         if (design_.roots_.size() == 1U
             && materialized_path == active_root_) {
             note_root_relative_name(
@@ -192,6 +203,8 @@ bool HierarchyBuilder::materialize_compiled_systemverilog_string_declaration(
     if (static_cast<std::size_t>(id) != index) {
         throw std::length_error("too many elaborated string objects");
     }
+    ElaboratedDesign::record_owner(design_.string_owners_,
+        design_.string_object_info_.size(), owner); // gate BE H5
     design_.string_object_info_.push_back(StringObjectInfo {
         id,
         full_name,
@@ -206,6 +219,7 @@ bool HierarchyBuilder::materialize_compiled_systemverilog_string_declaration(
     string_objects.insert_or_assign(declaration.name, id);
     string_objects.insert_or_assign(full_name, id);
     design_.string_by_name_.emplace(full_name, id);
+    record(id);
     if (design_.roots_.size() == 1U
         && materialized_path == active_root_) {
         note_root_relative_name(

@@ -67,6 +67,11 @@ enum class CatalogAccess {
 
 [[nodiscard]] std::optional<LibraryCatalog> load_catalog(
     const LibraryLocation&, bool create, CatalogAccess, std::string& error);
+// The names of the units of one language and kind the library at
+// `location` holds, sorted; the catalog's records are not read.
+[[nodiscard]] std::optional<std::vector<std::string>> load_unit_names(
+    const LibraryLocation&, std::string_view language, std::string_view kind,
+    std::string& error);
 [[nodiscard]] bool save_catalog(const LibraryCatalog&, std::string& error);
 [[nodiscard]] bool merge_records(LibraryCatalog&,
     const std::vector<ArtifactRecord>& replacements,

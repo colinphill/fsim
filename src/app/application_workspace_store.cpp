@@ -354,6 +354,21 @@ std::optional<LibraryCatalog> Store::read_library(
     return detail::load_catalog(*location, false, detail::CatalogAccess::read_only, error);
 }
 
+std::optional<std::vector<std::string>> Store::read_library_unit_names(
+    const std::string_view name, const std::string_view language,
+    const std::string_view kind, std::string& error) const
+{
+    error.clear();
+    if (!valid_name(name)) {
+        error = "invalid logical library name";
+        return std::nullopt;
+    }
+    const auto location = detail::locate_library(*this, name, false, error);
+    if (!location)
+        return std::nullopt;
+    return detail::load_unit_names(*location, language, kind, error);
+}
+
 std::optional<std::filesystem::path> Store::artifact_path(
     const LibraryLocation& location, const ArtifactRecord& record,
     std::string& error) const

@@ -812,19 +812,27 @@ static int workspace_compile(const cli::Invocation& invocation, const project::C
     // D2-Q9): its catalog joins the workspace's, so objects compiled against
     // it are current; its objects join the environment only when a source
     // names one of its packages or an environment object depends on it.
+    // The library's catalog is read only when it joins: when an
+    // environment object depends on it now, or when the check finds a
+    // source naming one of its packages (the loop below).
     auto uvm_library = bootstrap_standard || uvm_library_build
         ? std::nullopt : uvm_library_request(config);
     bool load_uvm = false;
-    if (uvm_library && !uvm_library->root.empty()
+    const bool join_uvm_catalog = uvm_library && !uvm_library->root.empty()
         && std::ranges::none_of(*catalogs, [](const workspace::LibraryCatalog& catalog) {
                return catalog.location.name == uvm_library_name;
-           })) {
+           });
+    const auto read_uvm_catalog = [&]() {
         std::string uvm_error;
         auto catalog = uvm_library_catalog(uvm_library->root, uvm_error);
         if (!catalog) {
             workspace_error(diagnostics, std::move(uvm_error));
-            return 1;
+            return false;
         }
+        catalogs->push_back(std::move(*catalog));
+        return true;
+    };
+    if (join_uvm_catalog) {
         load_uvm = std::ranges::any_of(*catalogs, [](const workspace::LibraryCatalog& other) {
             return std::ranges::any_of(other.artifacts, [](const workspace::ArtifactRecord& artifact) {
                 return std::ranges::any_of(artifact.dependencies,
@@ -833,7 +841,9 @@ static int workspace_compile(const cli::Invocation& invocation, const project::C
                     });
             });
         });
-        catalogs->push_back(std::move(*catalog));
+        if (load_uvm && !read_uvm_catalog()) {
+            return 1;
+        }
     } else {
         append_dependent_uvm_library_catalog(*catalogs);
         load_uvm = !uvm_library;
@@ -917,6 +927,9 @@ static int workspace_compile(const cli::Invocation& invocation, const project::C
             available_units, bootstrap_standard, &*uvm_library);
         if (uvm_library->needed) {
             load_uvm = true;
+            if (join_uvm_catalog && !read_uvm_catalog()) {
+                return 1;
+            }
             continue;
         }
         for (const auto& diagnostic : pass.diagnostics()) {

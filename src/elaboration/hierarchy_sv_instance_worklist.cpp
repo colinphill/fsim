@@ -284,7 +284,8 @@ HierarchyBuilder::collect_compiled_systemverilog_instance_materializations(
                                      const ReadOnlyContainerSet& working_read_only_containers,
                                      const std::string_view working_path,
                                      const bool generated,
-                                     const bool bound) {
+                                     const bool bound,
+                                     const std::optional<OccurrenceId> scope_occurrence) {
         if (const auto instance
             = working_specialization.find_instance(id)) {
             auto type_owner_contexts
@@ -317,6 +318,7 @@ HierarchyBuilder::collect_compiled_systemverilog_instance_materializations(
                         index,
                         outer,
                         type_owner_contexts,
+                        scope_occurrence,
                     });
                 }
                 }
@@ -337,6 +339,7 @@ HierarchyBuilder::collect_compiled_systemverilog_instance_materializations(
                     std::nullopt,
                     { },
                     type_owner_contexts,
+                    scope_occurrence,
                 });
             }
         }
@@ -353,7 +356,8 @@ HierarchyBuilder::collect_compiled_systemverilog_instance_materializations(
             root_materialization.read_only_containers,
             path,
             false,
-            false);
+            false,
+            root_materialization.occurrence);
     }
     for (std::size_t index = 0U;
         index < generate_occurrences.size(); ++index) {
@@ -371,7 +375,8 @@ HierarchyBuilder::collect_compiled_systemverilog_instance_materializations(
                 materialization.read_only_containers,
                 occurrence.path,
                 true,
-                false);
+                false,
+                materialization.occurrence);
         }
     }
     auto bound_instances
@@ -413,6 +418,7 @@ HierarchyBuilder::collect_compiled_systemverilog_instance_materializations(
                 occurrence,
                 { },
                 type_owner_contexts,
+                root_materialization.occurrence,
             });
         }
     }

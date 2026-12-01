@@ -4055,12 +4055,92 @@ std::optional<SignalId> Lowerer::existing_vhdl_delayed_signal(
     if (source >= design_.signal_info_.size()) {
         return std::nullopt;
     }
-    const auto found = design_.signal_by_name_.find(
-        design_.signal_info_[source].name + "'delayed("
-        + std::to_string(duration) + ")");
-    return found == design_.signal_by_name_.end()
+    return signal_companion(source, CompanionRole::vhdl_delayed, duration,
+        0U, "'delayed(" + std::to_string(duration) + ")");
+}
+
+namespace {
+
+// The companion role of an implicit signal attribute kind (the fixed set
+// vhdl_implicit_signal_attribute makes).
+std::optional<CompanionRole> implicit_signal_role(
+    const std::string_view attribute)
+{
+    static constexpr std::array<std::pair<std::string_view, CompanionRole>, 8U>
+        roles { {
+            { "delayed", CompanionRole::vhdl_delayed },
+            { "stable", CompanionRole::vhdl_stable },
+            { "quiet", CompanionRole::vhdl_quiet },
+            { "transaction", CompanionRole::vhdl_transaction },
+            { "stable_timer", CompanionRole::vhdl_stable_timer },
+            { "quiet_timer", CompanionRole::vhdl_quiet_timer },
+            { "stable_settle", CompanionRole::vhdl_stable_settle },
+            { "quiet_settle", CompanionRole::vhdl_quiet_settle },
+        } };
+    for (const auto& [kind, role] : roles) {
+        if (kind == attribute) {
+            return role;
+        }
+    }
+    return std::nullopt;
+}
+
+} // namespace
+
+const ContainerObjectInfo* Lowerer::container_object_info(
+    const ContainerObjectId id) const
+{
+    const auto position = static_cast<std::size_t>(id);
+    const auto* const info = position < design_.container_object_info_.size()
+            && design_.container_object_info_[position].id == id
+        ? &design_.container_object_info_[position]
+        : nullptr;
+    if (semantic::lookup_verify_enabled()) {
+        const auto searched = std::ranges::find_if(
+            design_.container_object_info_.rbegin(),
+            design_.container_object_info_.rend(),
+            [&](const ContainerObjectInfo& candidate) {
+                return candidate.id == id;
+            });
+        const auto* const expected
+            = searched == design_.container_object_info_.rend()
+            ? nullptr
+            : &*searched;
+        if (expected != info) {
+            semantic::lookup_mismatch("container_object_info");
+        }
+    }
+    return info;
+}
+
+std::optional<SignalId> Lowerer::signal_companion(const SignalId signal,
+    const CompanionRole role, const std::uint64_t parameter,
+    const std::uint64_t element, const std::string_view verify_suffix) const
+{
+    const auto found = design_.signal_companions_.find(
+        CompanionKey { signal, role, parameter, element });
+    const auto result = found == design_.signal_companions_.end()
         ? std::nullopt
         : std::optional<SignalId> { found->second };
+    if (semantic::lookup_verify_enabled()
+        && signal < design_.signal_info_.size()) {
+        const auto named = design_.signal_by_name_.find(
+            design_.signal_info_[signal].name + std::string { verify_suffix });
+        const auto old = named == design_.signal_by_name_.end()
+            ? std::nullopt
+            : std::optional<SignalId> { named->second };
+        if (old != result) {
+            std::fprintf(stderr,
+                "FSIM_VERIFY_LOOKUP_INDEXES: companion '%s%.*s': key %d, "
+                "name %d\n",
+                design_.signal_info_[signal].name.c_str(),
+                static_cast<int>(verify_suffix.size()), verify_suffix.data(),
+                result ? static_cast<int>(*result) : -1,
+                old ? static_cast<int>(*old) : -1);
+            semantic::lookup_mismatch("signal_companion");
+        }
+    }
+    return result;
 }
 
 std::optional<Lowerer::HirVhdlSignalAttributeProfile>
@@ -4140,10 +4220,21 @@ std::optional<SignalId> Lowerer::vhdl_implicit_signal_attribute(
         + (element ? "[" + std::to_string(element->offset) + "+"
                     + std::to_string(element->width) + "]"
                    : std::string { });
-    if (const auto existing = design_.signal_by_name_.find(name);
-        existing != design_.signal_by_name_.end()) {
-        record_implicit_signal_dependency(existing->second);
-        return existing->second;
+    // The implicit signal is found by its prefix signal, attribute, T and
+    // element (Block H2); `name` is its display name.
+    const auto role = implicit_signal_role(attribute);
+    if (!role) {
+        report("FSIM-ELAB-VHATTR-004",
+            "unknown implicit VHDL signal attribute", span);
+        return std::nullopt;
+    }
+    const CompanionKey implicit_key { source, *role, duration,
+        element ? ((element->offset << 32U) | element->width) + 1U : 0U };
+    if (const auto existing = signal_companion(source, *role, duration,
+            implicit_key.element, std::string_view { name }.substr(
+                source_info.name.size()))) {
+        record_implicit_signal_dependency(*existing);
+        return *existing;
     }
     if (design_.signals_.size()
         > std::numeric_limits<SignalId>::max()) {
@@ -4219,6 +4310,8 @@ std::optional<SignalId> Lowerer::vhdl_implicit_signal_attribute(
         info.enumeration_range = source_info.enumeration_range;
     }
     info.declaration_span = span;
+    ElaboratedDesign::record_owner(design_.signal_owners_,
+        design_.signal_info_.size(), ElaboratedDesign::owner_of(design_.signal_owners_, source)); // gate BE H5
     design_.signal_info_.push_back(std::move(info));
 
     auto signal = boolean
@@ -4268,7 +4361,10 @@ std::optional<SignalId> Lowerer::vhdl_implicit_signal_attribute(
         signal.vhdl_resolver = std::move(resolver);
         design_.signals_.push_back(std::move(signal));
         design_.signal_by_name_.emplace(name, derived);
-        generated_processes_.push_back(std::move(program));
+        design_.signal_companions_.insert_or_assign(implicit_key, derived);
+        // The implicit signal's: named after it (gate BE H5).
+        generated_processes_.push_back({ std::move(program),
+            ElaboratedDesign::owner_of(design_.signal_owners_, derived) });
         record_implicit_signal_dependency(derived);
         return derived;
     }
@@ -4304,12 +4400,16 @@ std::optional<SignalId> Lowerer::vhdl_implicit_signal_attribute(
         signal.vhdl_resolver = std::move(resolver);
         design_.signals_.push_back(std::move(signal));
         design_.signal_by_name_.emplace(name, derived);
-        generated_processes_.push_back(std::move(program));
+        design_.signal_companions_.insert_or_assign(implicit_key, derived);
+        // The implicit signal's: named after it (gate BE H5).
+        generated_processes_.push_back({ std::move(program),
+            ElaboratedDesign::owner_of(design_.signal_owners_, derived) });
         record_implicit_signal_dependency(derived);
         return derived;
     }
     design_.signals_.push_back(std::move(signal));
     design_.signal_by_name_.emplace(name, derived);
+        design_.signal_companions_.insert_or_assign(implicit_key, derived);
 
     Process driver;
     driver.scheduling_domain
@@ -4375,7 +4475,8 @@ std::optional<SignalId> Lowerer::vhdl_implicit_signal_attribute(
     }
     driver.operations.emplace_back(WaitSensitivity { });
     driver.operations.emplace_back(Jump { 0U });
-    generated_processes_.push_back(std::move(driver));
+    generated_processes_.push_back({ std::move(driver),
+        ElaboratedDesign::owner_of(design_.signal_owners_, derived) });
     record_implicit_signal_dependency(derived);
     return derived;
 }
@@ -14827,6 +14928,9 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_untraced(
         }
     }
     if (const auto member = hir_class_property_member(expression_id)) {
+        if (report_assertion_class_property(member->profile, expression_id)) {
+            return std::nullopt;
+        }
         return lower_hir_class_property_member(*member);
     }
     // A member of an unpacked structure parameter is its pattern item
@@ -15014,7 +15118,7 @@ Lowerer::hir_hierarchical_parameter(
         || (selected_name.empty()
             && hir_referenced_declaration(expression_id))
         || signals_.contains(std::string { name })
-        || hir_hierarchical_signal(name)) {
+        || hir_hierarchical_signal(name, expression_id)) {
         return std::nullopt;
     }
     const bool rooted = name.starts_with("$root.");
@@ -15029,8 +15133,12 @@ Lowerer::hir_hierarchical_parameter(
     const std::remove_cvref_t<
         decltype(design_.specializations_)>::value_type*
         matched_specialization = nullptr;
+    // `only`: the one specialization (by position) to read, found by
+    // occurrence (gate BE H3); else those of the instance at `path`.
     const auto lookup_parameter = [&](const std::string& path,
-                                      const std::string& parameter)
+                                      const std::string& parameter,
+                                      const std::optional<std::size_t> only
+                                      = std::nullopt)
         -> std::optional<HirHierarchicalParameter> {
         // An interface port or array element names the interface instance
         // with the same handle (25.5).
@@ -15039,7 +15147,7 @@ Lowerer::hir_hierarchical_parameter(
         // (`io.types.P`): the port's handle names the connected instance,
         // whose nested instance has the rest of the path.
         std::string through_port;
-        if (systemverilog_interface_handles_ != nullptr) {
+        if (!only && systemverilog_interface_handles_ != nullptr) {
             if (const auto found = systemverilog_interface_handles_->find(path);
                 found != systemverilog_interface_handles_->end()) {
                 handle = found->second;
@@ -15119,6 +15227,10 @@ Lowerer::hir_hierarchical_parameter(
         // mode).
         const auto specialization_matches
             = [&](const auto& specialization) {
+                  if (only) {
+                      return &specialization
+                          == &design_.specializations_[*only];
+                  }
                   return specialization.instance == path
                       || (!through_port.empty()
                           && specialization.instance == through_port)
@@ -15133,8 +15245,8 @@ Lowerer::hir_hierarchical_parameter(
                                      && found->second == *handle;
                              }());
               };
-        std::size_t first_specialization = 0U;
-        {
+        std::size_t first_specialization = only ? *only : 0U;
+        if (!only) {
             std::size_t indexed_first = design_.specializations_.size();
             const auto consider = [&](const std::string& instance_path) {
                 const auto positions
@@ -15245,7 +15357,7 @@ Lowerer::hir_hierarchical_parameter(
         return lookup_parameter(path, parameter);
     };
     // Resolve from the innermost enclosing scope outward (23.8).
-    {
+    const auto text_walk = [&] {
         std::optional<HirHierarchicalParameter> found;
         hir_walk_hierarchical_name(
             (rooted ? std::string { "$root." } : std::string { })
@@ -15254,132 +15366,470 @@ Lowerer::hir_hierarchical_parameter(
                 found = lookup(candidate);
                 return found.has_value();
             });
-        if (found) {
+        return found;
+    };
+    // The rest by the expression's path text: the verify oracle of the
+    // record route below and the route for what it does not decide.
+    const auto text_cascade = [&]() -> std::optional<HirHierarchicalParameter> {
+        if (const auto found = text_walk()) {
             hierarchical_reference_used_ = true;
             return found;
         }
-    }
-    // A constant of a generate block of another instance (`u.blk.P`) is
-    // published by that instance as `blk.P`.
-    if (published_prefix.empty() && selected_name.empty()) {
-        for (auto dot = instance.find_last_of('.');
-             dot != std::string_view::npos && dot != 0U;
-             dot = instance.find_last_of('.', dot - 1U)) {
-            const auto owner = std::string { instance.substr(0U, dot) };
-            const auto local = std::string { name.substr(dot + 1U) };
-            std::optional<HirHierarchicalParameter> found;
-            hir_walk_hierarchical_name(
-                (rooted ? std::string { "$root." } : std::string { }) + owner,
-                [&](const std::string& candidate) {
-                    found = lookup_parameter(candidate, local);
-                    return found.has_value();
-                });
-            if (found) {
-                hierarchical_reference_used_ = true;
-                return found;
+        // A constant of a generate block of another instance (`u.blk.P`) is
+        // published by that instance as `blk.P`.
+        if (published_prefix.empty() && selected_name.empty()) {
+            for (auto dot = instance.find_last_of('.');
+                 dot != std::string_view::npos && dot != 0U;
+                 dot = instance.find_last_of('.', dot - 1U)) {
+                const auto owner = std::string { instance.substr(0U, dot) };
+                const auto local = std::string { name.substr(dot + 1U) };
+                std::optional<HirHierarchicalParameter> found;
+                hir_walk_hierarchical_name(
+                    (rooted ? std::string { "$root." } : std::string { }) + owner,
+                    [&](const std::string& candidate) {
+                        found = lookup_parameter(candidate, local);
+                        return found.has_value();
+                    });
+                if (found) {
+                    hierarchical_reference_used_ = true;
+                    return found;
+                }
+                if (dot == 0U) {
+                    break;
+                }
             }
-            if (dot == 0U) {
+        }
+        if (published_prefix.empty()) {
+            if (auto local = hir_generate_block_parameter(name)) {
+                return local;
+            }
+            // A member of another instance's structure parameter (`i.FOO.A`,
+            // IEEE 1800-2017 7.2.1, 23.6).
+            // The formal is the segment after a dot outside brackets; the rest
+            // (`.m`, `[n]`) selects in its value.
+            std::vector<std::size_t> dots;
+            std::size_t depth { };
+            for (std::size_t position = 0; position < name.size(); ++position) {
+                if (name[position] == '[') {
+                    ++depth;
+                } else if (name[position] == ']' && depth != 0U) {
+                    --depth;
+                } else if (name[position] == '.' && depth == 0U) {
+                    dots.push_back(position);
+                }
+            }
+            for (std::size_t split = dots.size(); split-- > 0U;) {
+                const auto segment_end = split + 1U < dots.size()
+                    ? dots[split + 1U] : name.size();
+                const auto segment = name.substr(
+                    dots[split] + 1U, segment_end - dots[split] - 1U);
+                const auto bracket = segment.find('[');
+                const auto formal = std::string { segment.substr(0U, bracket) };
+                const auto member_path
+                    = (bracket == std::string_view::npos
+                              ? std::string { }
+                              : std::string { segment.substr(bracket) })
+                    + std::string { name.substr(segment_end) };
+                if (member_path.empty() || formal.empty()) {
+                    continue;
+                }
+                const auto member_instance
+                    = std::string { name.substr(0U, dots[split]) };
+                matched_specialization = nullptr;
+                std::optional<HirHierarchicalParameter> whole;
+                for (std::string_view outer = hierarchy_;
+                     !whole && !outer.empty();) {
+                    whole = lookup_parameter(
+                        std::string { outer } + "." + member_instance, formal);
+                    const auto dot = outer.find_last_of('.');
+                    outer = dot == std::string_view::npos
+                        ? std::string_view { }
+                        : outer.substr(0U, dot);
+                }
+                if (!whole) {
+                    whole = lookup_parameter(member_instance, formal);
+                }
+                if (support::trace_enabled(
+                        support::TraceChannel::elab_parameters)) {
+                    support::trace(support::TraceChannel::elab_parameters,
+                        "hierarchical parameter read " + std::string { member_instance }
+                            + " formal=" + std::string { formal } + " path="
+                            + std::string { member_path } + " whole="
+                            + (whole ? "1" : "0") + " matched="
+                            + (matched_specialization != nullptr ? "1" : "0")
+                            + " source_unit="
+                            + (matched_specialization != nullptr
+                                    && matched_specialization->source_unit
+                                ? "1"
+                                : "0"));
+                }
+                if (!whole || matched_specialization == nullptr
+                    || !matched_specialization->source_unit) {
+                    continue;
+                }
+                if (auto member = hir_parameter_member_slice(*whole,
+                        matched_specialization->occurrence,
+                        matched_specialization->instance,
+                        *matched_specialization->source_unit, formal,
+                        member_path)) {
+                    hierarchical_reference_used_ = true;
+                    return member;
+                }
+            }
+        }
+        // An element select that names no parameter is an ordinary index.
+        if (!element_select) {
+            hierarchical_reference_missed_ = true;
+        }
+        return std::nullopt;
+    };
+    // By the analysis record (gate BE H3): the instance the components
+    // reach, and the parameter, generate-block constant (`u.blk.P`) or
+    // member of a structure parameter (`u.S.m`, `a.ARR[0]`) named after it
+    // (IEEE 1800-2023 6.20, 7.2.1, 23.6, 27.6). Nullopt when the record
+    // decides nothing; an inner nullopt when it names no parameter.
+    // Whether the keyed answer came from a generate iteration's unit, which
+    // the text cascade never publishes (no oracle exists for it).
+    bool generate_unit_answer { };
+    // Set when the keyed route found the name to denote a declaration that
+    // is no parameter (a variable, net, port or callable): no parameter, and
+    // nothing missed (the signal routes take it).
+    bool not_a_parameter { };
+    const auto keyed = [&]()
+        -> std::optional<std::optional<HirHierarchicalParameter>> {
+        using Start = semantic::sv::HierarchicalStart;
+        const auto* recorded = expression->systemverilog->hierarchical
+            ? &*expression->systemverilog->hierarchical
+            : nullptr;
+        // An element of a hierarchically named object (`s.p[1]`): the
+        // name's record decides only whether it names a parameter at all.
+        bool element_only { };
+        if (recorded == nullptr
+            && expression->systemverilog->kind
+                == semantic::sv::ExpressionKind::index
+            && !expression->systemverilog->operands.empty()) {
+            if (const auto operand = specialized_hir_unit_->find_expression(
+                    expression->systemverilog->operands.front());
+                operand && operand->systemverilog != nullptr
+                && operand->systemverilog->hierarchical) {
+                recorded = &*operand->systemverilog->hierarchical;
+                element_only = true;
+            }
+        }
+        if (recorded == nullptr || recorded->components.size() < 2U
+            || occurrence_interface_tables_ == nullptr) {
+            return std::nullopt;
+        }
+        const std::optional<HirHierarchicalParameter> none;
+        switch (recorded->start) {
+        case Start::data_object:
+        case Start::virtual_interface:
+        case Start::clocking_block:
+        case Start::scope:
+            // A member of a data object, clockvar or local scope.
+            return none;
+        default:
+            // An interface port start (`io.P`, `io.sub.P`) reaches the
+            // instance the port is bound to (25.5; gate BE R3 port half).
+            break;
+        }
+        const auto& components = recorded->components;
+        const auto indices = hir_hierarchical_component_indices(*recorded);
+        if (!indices) {
+            return std::nullopt;
+        }
+        // The deepest occurrence the leading components name.
+        std::optional<OccurrenceId> deepest;
+        std::size_t count { };
+        for (std::size_t length = components.size() - 1U; length != 0U;
+             --length) {
+            if (const auto found = hir_hierarchical_prefix_occurrence(
+                    *recorded, length, *indices)) {
+                deepest = found;
+                count = length;
                 break;
             }
         }
+        if (!deepest) {
+            // Nothing the name reaches is elaborated (yet): no parameter;
+            // the process is retried once it is.
+            return none;
+        }
+        // The instance holding it, and the named generate blocks between.
+        auto holder = *deepest;
+        std::size_t generate_levels { };
+        while (design_.occurrences_.at(holder).kind
+            == OccurrenceKind::generate_block) {
+            const auto& block = design_.occurrences_.at(holder);
+            if (block.adds_scope) {
+                ++generate_levels;
+            }
+            if (!block.parent) {
+                return std::nullopt;
+            }
+            holder = *block.parent;
+        }
+        if (generate_levels > count) {
+            return std::nullopt;
+        }
+        const auto instance_count = count - generate_levels;
+        const auto& positions
+            = occurrence_interface_tables_->specialization_positions;
+        const auto position = positions.find(holder.value());
+        if (position == positions.end()
+            || position->second >= design_.specializations_.size()) {
+            return std::nullopt;
+        }
+        const auto& owner = design_.specializations_[position->second];
+        const auto spelled = [&](const std::size_t component) {
+            auto text = components[component].name.spelling;
+            for (const auto index : (*indices)[component]) {
+                text += "[" + std::to_string(index) + "]";
+            }
+            return text;
+        };
+        std::string blocks;
+        for (auto component = instance_count; component < count;
+             ++component) {
+            blocks += spelled(component) + ".";
+        }
+        const auto formal = count;
+        // The declarations the formal component names in the scope the
+        // deepest occurrence elaborates: none of them a parameter (6.20) ->
+        // no parameter.
+        if (published_prefix.empty()) {
+            const auto named = specialized_hir_unit_->design()
+                                   .systemverilog_declarations_named_in_scope(
+                                       design_.occurrences_.at(*deepest).scope,
+                                       components[formal].name.spelling);
+            using Form = semantic::sv::DeclarationForm;
+            if (named && !named->empty()
+                && std::ranges::none_of(*named, [&](const auto id) {
+                       const auto* const declaration
+                           = specialized_hir_unit_->design()
+                                 .systemverilog_hir.find_declaration(id);
+                       return declaration == nullptr
+                           || declaration->form == Form::parameter
+                           || declaration->form == Form::local_parameter
+                           || declaration->form == Form::type_parameter
+                           || declaration->form == Form::enumeration_literal
+                           || declaration->form == Form::typedef_declaration
+                           || declaration->form == Form::generated
+                           // A callable's scope may declare a local
+                           // parameter (`a.tsk.P`).
+                           || (formal + 1U < components.size()
+                               && (declaration->form == Form::function
+                                   || declaration->form == Form::task));
+                   })) {
+                not_a_parameter = true;
+                return none;
+            }
+        }
+        if (element_only) {
+            return std::nullopt;
+        }
+        if (formal + 1U == components.size()
+            && (*indices)[formal].empty()) {
+            if (!blocks.empty() && !published_prefix.empty()) {
+                return std::nullopt;
+            }
+            auto found = lookup_parameter(owner.instance,
+                blocks + std::string { published_prefix }
+                    + components[formal].name.spelling,
+                position->second);
+            // A parameter of a loop generate iteration (`u.g[1].R`) is not
+            // published by name: the iteration's own unit (its genvar
+            // bound, 27.4) evaluates it (F119).
+            if (!found && published_prefix.empty() && !blocks.empty()) {
+                found = hir_generate_block_parameter_value(
+                    *deepest, components[formal].name.spelling);
+                generate_unit_answer = found.has_value();
+            }
+            if (!found) {
+                return std::nullopt;
+            }
+            return std::optional { std::move(found) };
+        }
+        // A member or element of a structure or array parameter.
+        if (!published_prefix.empty() || !blocks.empty()
+            || !owner.source_unit) {
+            return std::nullopt;
+        }
+        const auto whole = lookup_parameter(owner.instance,
+            components[formal].name.spelling, position->second);
+        if (!whole) {
+            return std::nullopt;
+        }
+        std::string member_path;
+        for (const auto index : (*indices)[formal]) {
+            member_path += "[" + std::to_string(index) + "]";
+        }
+        for (auto component = formal + 1U; component < components.size();
+             ++component) {
+            member_path += "." + spelled(component);
+        }
+        auto member = hir_parameter_member_slice(*whole, owner.occurrence,
+            owner.instance, *owner.source_unit,
+            components[formal].name.spelling, member_path);
+        if (!member) {
+            return std::nullopt;
+        }
+        return std::optional { std::move(member) };
+    };
+    if (const auto decided = keyed()) {
+        if (semantic::lookup_verify_enabled()) {
+            const auto saved_used = hierarchical_reference_used_;
+            const auto saved_missed = hierarchical_reference_missed_;
+            const auto old = text_cascade();
+            hierarchical_reference_used_ = saved_used;
+            hierarchical_reference_missed_ = saved_missed;
+            if ((old.has_value() != decided->has_value()
+                    && !(generate_unit_answer && !old))
+                || (old
+                    && (old->value != (*decided)->value
+                        || old->signed_value != (*decided)->signed_value
+                        || old->scalar_kind != (*decided)->scalar_kind))) {
+                std::fprintf(stderr,
+                    "hir_hierarchical_parameter: '%.*s' from '%s' (keyed %s, "
+                    "text %s)\n",
+                    static_cast<int>(name.size()), name.data(),
+                    hierarchy_.c_str(), *decided ? "found" : "none",
+                    old ? "found" : "none");
+                semantic::lookup_mismatch("hir_hierarchical_parameter");
+            }
+        }
+        if (*decided) {
+            hierarchical_reference_used_ = true;
+        } else if (!element_select && !not_a_parameter) {
+            hierarchical_reference_missed_ = true;
+        }
+        return *decided;
     }
-    if (published_prefix.empty()) {
-        if (auto local = hir_generate_block_parameter(name)) {
-            return local;
-        }
-        // A member of another instance's structure parameter (`i.FOO.A`,
-        // IEEE 1800-2017 7.2.1, 23.6).
-        // The formal is the segment after a dot outside brackets; the rest
-        // (`.m`, `[n]`) selects in its value.
-        std::vector<std::size_t> dots;
-        std::size_t depth { };
-        for (std::size_t position = 0; position < name.size(); ++position) {
-            if (name[position] == '[') {
-                ++depth;
-            } else if (name[position] == ']' && depth != 0U) {
-                --depth;
-            } else if (name[position] == '.' && depth == 0U) {
-                dots.push_back(position);
-            }
-        }
-        for (std::size_t split = dots.size(); split-- > 0U;) {
-            const auto segment_end = split + 1U < dots.size()
-                ? dots[split + 1U] : name.size();
-            const auto segment = name.substr(
-                dots[split] + 1U, segment_end - dots[split] - 1U);
-            const auto bracket = segment.find('[');
-            const auto formal = std::string { segment.substr(0U, bracket) };
-            const auto member_path
-                = (bracket == std::string_view::npos
-                          ? std::string { }
-                          : std::string { segment.substr(bracket) })
-                + std::string { name.substr(segment_end) };
-            if (member_path.empty() || formal.empty()) {
-                continue;
-            }
-            const auto member_instance
-                = std::string { name.substr(0U, dots[split]) };
-            matched_specialization = nullptr;
-            std::optional<HirHierarchicalParameter> whole;
-            for (std::string_view outer = hierarchy_;
-                 !whole && !outer.empty();) {
-                whole = lookup_parameter(
-                    std::string { outer } + "." + member_instance, formal);
-                const auto dot = outer.find_last_of('.');
-                outer = dot == std::string_view::npos
-                    ? std::string_view { }
-                    : outer.substr(0U, dot);
-            }
-            if (!whole) {
-                whole = lookup_parameter(member_instance, formal);
-            }
-            if (support::trace_enabled(
-                    support::TraceChannel::elab_parameters)) {
-                support::trace(support::TraceChannel::elab_parameters,
-                    "hierarchical parameter read " + std::string { member_instance }
-                        + " formal=" + std::string { formal } + " path="
-                        + std::string { member_path } + " whole="
-                        + (whole ? "1" : "0") + " matched="
-                        + (matched_specialization != nullptr ? "1" : "0")
-                        + " source_unit="
-                        + (matched_specialization != nullptr
-                                && matched_specialization->source_unit
-                            ? "1"
-                            : "0"));
-            }
-            if (!whole || matched_specialization == nullptr
-                || !matched_specialization->source_unit) {
-                continue;
-            }
-            if (auto member = hir_parameter_member_slice(*whole,
-                    matched_specialization->instance,
-                    *matched_specialization->source_unit, formal,
-                    member_path)) {
-                hierarchical_reference_used_ = true;
-                return member;
-            }
-        }
+    if (support::trace_enabled(support::TraceChannel::hir_hierarchical)) {
+        const auto& recorded = expression->systemverilog->hierarchical;
+        support::trace(support::TraceChannel::hir_hierarchical,
+            "parameter by text: '" + std::string { name } + "' from '"
+                + hierarchy_ + "': "
+                + (!recorded ? "no analysis record"
+                        : "record start "
+                            + std::to_string(static_cast<unsigned>(
+                                recorded->start))
+                            + " undecided"));
     }
-    // An element select that names no parameter is an ordinary index.
-    if (!element_select) {
-        hierarchical_reference_missed_ = true;
+    return text_cascade();
+}
+
+std::optional<Lowerer::HirHierarchicalParameter>
+Lowerer::hir_generate_block_parameter_value(const OccurrenceId occurrence,
+    const std::string_view name) const
+{
+    if (occurrence_interface_tables_ == nullptr) {
+        return std::nullopt;
+    }
+    const auto& units = occurrence_interface_tables_->generate_units;
+    const auto found = units.find(occurrence.value());
+    if (found == units.end() || !found->second) {
+        return std::nullopt;
+    }
+    const auto& unit = *found->second;
+    const auto scope = design_.occurrences_.at(occurrence).scope;
+    const auto named = unit.design().systemverilog_declarations_named_in_scope(
+        scope, name);
+    if (!named) {
+        return std::nullopt;
+    }
+    using Form = semantic::sv::DeclarationForm;
+    for (const auto id : *named) {
+        const auto declaration = unit.find_declaration(id);
+        if (!declaration || declaration->systemverilog == nullptr) {
+            continue;
+        }
+        const auto& record = *declaration->systemverilog;
+        if (record.form != Form::parameter
+            && record.form != Form::local_parameter
+            && record.form != Form::enumeration_literal) {
+            continue;
+        }
+        // As a conditional generate block's parameters are published
+        // (hierarchy_packages.cpp publish_regions): the initializer in the
+        // block's unit, converted to an explicit integral type.
+        std::string error;
+        std::optional<HirSystemVerilogConstant> constant;
+        if (record.initializer) {
+            constant = evaluate_hir_systemverilog_constant(
+                unit, *record.initializer, error);
+        }
+        if (!constant && record.form == Form::enumeration_literal) {
+            if (const auto value = unit.evaluate_integral_declaration(id)) {
+                HirSystemVerilogConstant ordinal;
+                ordinal.packed = PackedLogic4::from_aval_bval(32U,
+                    static_cast<std::uint64_t>(*value) & 0xffffffffU, 0U);
+                ordinal.width = 32U;
+                ordinal.signed_value = true;
+                ordinal.domain = frontend::ValueDomain::Integer;
+                constant = std::move(ordinal);
+            }
+        }
+        if (constant && record.type
+            && hir_systemverilog_explicit_integral_type(*record.type)) {
+            constant = convert_hir_systemverilog_constant(
+                std::move(*constant), *record.type, error, &unit);
+        }
+        if (!constant) {
+            return std::nullopt;
+        }
+        const auto decoded
+            = decode_hir_systemverilog_constant(constant->canonical());
+        if (!decoded) {
+            return std::nullopt;
+        }
+        return HirHierarchicalParameter { decoded->packed,
+            decoded->signed_value };
     }
     return std::nullopt;
 }
 
 std::optional<Lowerer::HirHierarchicalParameter>
 Lowerer::hir_parameter_member_slice(const HirHierarchicalParameter& whole,
+    const std::optional<OccurrenceId> owner_occurrence,
     const std::string_view owner_instance,
     const semantic::UnitId unit_id, const std::string_view formal,
     std::string_view path) const
 {
     // The owning instance lays its parameter's value out (IEEE 1800-2017
-    // 6.24.3, 7.2.1, 7.4).
-    if (systemverilog_instance_units_ != nullptr) {
-        const auto owner = systemverilog_instance_units_->find(
+    // 6.24.3, 7.2.1, 7.4): its specialization by occurrence (gate BE H3).
+    const auto text_owner = [&]() -> const semantic::SpecializedHirUnit* {
+        if (systemverilog_instance_units_ == nullptr) {
+            return nullptr;
+        }
+        const auto found = systemverilog_instance_units_->find(
             std::string { owner_instance });
-        if (owner != systemverilog_instance_units_->end() && owner->second) {
-            const auto& unit_hir = *owner->second;
+        return found == systemverilog_instance_units_->end()
+            ? nullptr
+            : found->second.get();
+    };
+    const semantic::SpecializedHirUnit* owner_unit = nullptr;
+    bool keyed { };
+    if (owner_occurrence && occurrence_interface_tables_ != nullptr) {
+        const auto& units = occurrence_interface_tables_->specializations;
+        if (const auto found = units.find(owner_occurrence->value());
+            found != units.end()) {
+            owner_unit = found->second.get();
+            keyed = true;
+            if (semantic::lookup_verify_enabled() && text_owner() != owner_unit) {
+                std::fprintf(stderr, "hir_parameter_member_slice: '%.*s'\n",
+                    static_cast<int>(owner_instance.size()),
+                    owner_instance.data());
+                semantic::lookup_mismatch("hir_parameter_member_slice");
+            }
+        }
+    }
+    if (!keyed) {
+        owner_unit = text_owner();
+    }
+    if (owner_unit != nullptr) {
+        {
+            const auto& unit_hir = *owner_unit;
             const auto source_unit = unit_hir.design().find_unit(unit_id);
             if (source_unit && source_unit->systemverilog != nullptr) {
                 for (const auto id : source_unit->systemverilog->declarations) {
@@ -16008,7 +16458,118 @@ std::optional<SignalId> Lowerer::hir_vhdl_external_signal(
 }
 
 std::optional<Lowerer::HirHierarchicalSignalMember>
-Lowerer::hir_hierarchical_signal_member(
+Lowerer::hir_hierarchical_member_of(const SignalId signal,
+    std::vector<std::int64_t> element_indices,
+    const std::span<const std::string_view> member_names) const
+{
+    // An element of a packed array of structures (`u.arr[1].a`, IEEE
+    // 1800-2017 7.4.1) selects that element before its members; of an
+    // unpacked array signal (`u.v[1][2].a`, 7.4, 23.6), outermost first.
+    std::optional<std::int64_t> element_index;
+    if (element_indices.size() == 1U
+        && !design_.signal_unpacked_shape_.contains(signal)) {
+        element_index = element_indices.front();
+        element_indices.clear();
+    }
+    const auto& info = design_.signal_info_[signal];
+    const std::vector<PackedMemberMetadata>* members
+        = &info.packed_members;
+    HirHierarchicalSignalMember result { signal, 0U, info.width,
+        info.is_signed };
+    if (!element_indices.empty()) {
+        // The bridge of a fixed unpacked array holds equally wide
+        // elements, the leftmost in the most significant bits.
+        const auto shape = design_.signal_unpacked_shape_.find(signal);
+        const auto element_members
+            = design_.signal_unpacked_element_members_.find(signal);
+        if (shape == design_.signal_unpacked_shape_.end()
+            || shape->second.size() != element_indices.size()
+            || element_members
+                == design_.signal_unpacked_element_members_.end()) {
+            return std::nullopt;
+        }
+        members = &element_members->second;
+        std::uint64_t count = 1U;
+        std::uint64_t position { };
+        for (std::size_t dimension { }; dimension < shape->second.size();
+             ++dimension) {
+            const auto [left, right] = shape->second[dimension];
+            const auto index = element_indices[dimension];
+            if (index < std::min(left, right)
+                || index > std::max(left, right)) {
+                return std::nullopt;
+            }
+            const auto extent = index_distance(left, right) + 1U;
+            position = position * extent + index_distance(index, right);
+            count *= extent;
+        }
+        if (count == 0U || info.width % count != 0U) {
+            return std::nullopt;
+        }
+        result.width = static_cast<std::size_t>(info.width / count);
+        result.offset = static_cast<std::size_t>(position * result.width);
+        result.signed_value = false;
+    } else if (element_index) {
+        // The element range is the declared outer packed dimension;
+        // the signal's packed range is its flattened bit range. Its
+        // element is the structure when that dimension counts
+        // structure-wide elements.
+        const auto shape = design_.signal_packed_shape_.find(signal);
+        if (shape == design_.signal_packed_shape_.end()
+            || info.packed_members.empty()
+            || design_.signal_unpacked_shape_.contains(signal)) {
+            return std::nullopt;
+        }
+        std::uint64_t structure_width { };
+        for (const auto& member : info.packed_members) {
+            const auto width = member.width();
+            if (!width) {
+                return std::nullopt;
+            }
+            structure_width = std::max(
+                structure_width, member.lsb_offset + *width);
+        }
+        const auto [left, right] = shape->second.front();
+        const auto count = index_distance(left, right) + 1U;
+        if (*element_index < std::min(left, right)
+            || *element_index > std::max(left, right)
+            || count * structure_width != info.width) {
+            return std::nullopt;
+        }
+        const auto element_width
+            = static_cast<std::size_t>(structure_width);
+        result.width = element_width;
+        result.offset = index_distance(*element_index, right)
+            * result.width;
+        result.signed_value = false;
+    }
+    for (const auto segment : member_names) {
+        const auto member = members == nullptr
+            ? std::vector<PackedMemberMetadata>::const_iterator { }
+            : std::ranges::find(
+                  *members, segment, &PackedMemberMetadata::name);
+        if (members == nullptr || member == members->end()) {
+            return std::nullopt;
+        }
+        const auto width = member->width();
+        if (!width) {
+            return std::nullopt;
+        }
+        result.offset += member->lsb_offset;
+        result.width = *width;
+        result.signed_value = member->is_signed;
+        members = member->nested_types.empty()
+            ? nullptr
+            : &member->nested_types.front().packed_members;
+    }
+    if (result.width == 0U || result.offset + result.width > info.width) {
+        return std::nullopt;
+    }
+    return result;
+}
+
+std::optional<Lowerer::HirHierarchicalSignalMember>
+Lowerer::hir_hierarchical_signal_member_by_text(
     const semantic::ExpressionId expression_id) const
 {
     const auto record = specialized_hir_unit_ != nullptr
@@ -16051,7 +16612,7 @@ Lowerer::hir_hierarchical_signal_member(
     }
     if (indexed_path.empty()) {
         if (const auto declaration = hir_referenced_declaration(expression_id)) {
-            if (!hir_is_interface_hierarchical_path(source.text)
+            if (!hir_is_interface_hierarchical_path(source.text, expression_id)
                 || hir_interface_path_has_lexical_root_binding(
                     expression_id)) {
                 return std::nullopt;
@@ -16068,9 +16629,6 @@ Lowerer::hir_hierarchical_signal_member(
          dot = name.find_last_of('.', dot - 1U)) {
         const auto base = name.substr(0U, dot);
         auto signal = hir_hierarchical_signal(base);
-        // An element of a packed array of structures (`u.arr[1].a`, IEEE
-        // 1800-2017 7.4.1) selects that element before its members.
-        std::optional<std::int64_t> element_index;
         // The constant indices of an element of an unpacked array signal
         // (`u.v[1][2].a`, IEEE 1800-2017 7.4, 23.6), outermost first.
         std::vector<std::int64_t> element_indices;
@@ -16099,119 +16657,130 @@ Lowerer::hir_hierarchical_signal_member(
             }
             if (!signal) {
                 element_indices.clear();
-            } else if (element_indices.size() == 1U
-                && !design_.signal_unpacked_shape_.contains(*signal)) {
-                element_index = element_indices.front();
-                element_indices.clear();
             }
         }
         if (!signal) {
             continue;
         }
-        const auto& info = design_.signal_info_[*signal];
-        const std::vector<PackedMemberMetadata>* members
-            = &info.packed_members;
-        HirHierarchicalSignalMember result { *signal, 0U, info.width,
-            info.is_signed };
-        if (!element_indices.empty()) {
-            // The bridge of a fixed unpacked array holds equally wide
-            // elements, the leftmost in the most significant bits.
-            const auto shape = design_.signal_unpacked_shape_.find(*signal);
-            const auto element_members
-                = design_.signal_unpacked_element_members_.find(*signal);
-            if (shape == design_.signal_unpacked_shape_.end()
-                || shape->second.size() != element_indices.size()
-                || element_members
-                    == design_.signal_unpacked_element_members_.end()) {
-                return std::nullopt;
-            }
-            members = &element_members->second;
-            std::uint64_t count = 1U;
-            std::uint64_t position { };
-            for (std::size_t dimension { }; dimension < shape->second.size();
-                 ++dimension) {
-                const auto [left, right] = shape->second[dimension];
-                const auto index = element_indices[dimension];
-                if (index < std::min(left, right)
-                    || index > std::max(left, right)) {
-                    return std::nullopt;
-                }
-                const auto extent = index_distance(left, right) + 1U;
-                position = position * extent + index_distance(index, right);
-                count *= extent;
-            }
-            if (count == 0U || info.width % count != 0U) {
-                return std::nullopt;
-            }
-            result.width = static_cast<std::size_t>(info.width / count);
-            result.offset = static_cast<std::size_t>(position * result.width);
-            result.signed_value = false;
-        } else if (element_index) {
-            // The element range is the declared outer packed dimension;
-            // the signal's packed range is its flattened bit range. Its
-            // element is the structure when that dimension counts
-            // structure-wide elements.
-            const auto shape = design_.signal_packed_shape_.find(*signal);
-            if (shape == design_.signal_packed_shape_.end()
-                || info.packed_members.empty()
-                || design_.signal_unpacked_shape_.contains(*signal)) {
-                return std::nullopt;
-            }
-            std::uint64_t structure_width { };
-            for (const auto& member : info.packed_members) {
-                const auto width = member.width();
-                if (!width) {
-                    return std::nullopt;
-                }
-                structure_width = std::max(
-                    structure_width, member.lsb_offset + *width);
-            }
-            const auto [left, right] = shape->second.front();
-            const auto count = index_distance(left, right) + 1U;
-            if (*element_index < std::min(left, right)
-                || *element_index > std::max(left, right)
-                || count * structure_width != info.width) {
-                return std::nullopt;
-            }
-            const auto element_width
-                = static_cast<std::size_t>(structure_width);
-            result.width = element_width;
-            result.offset = index_distance(*element_index, right)
-                * result.width;
-            result.signed_value = false;
-        }
-        auto remaining = name.substr(dot + 1U);
-        while (!remaining.empty()) {
+        std::vector<std::string_view> member_names;
+        for (auto remaining = name.substr(dot + 1U); !remaining.empty();) {
             const auto separator = remaining.find('.');
-            const auto segment = remaining.substr(0U, separator);
-            const auto member = members == nullptr
-                ? std::vector<PackedMemberMetadata>::const_iterator { }
-                : std::ranges::find(
-                      *members, segment, &PackedMemberMetadata::name);
-            if (members == nullptr || member == members->end()) {
-                return std::nullopt;
-            }
-            const auto width = member->width();
-            if (!width) {
-                return std::nullopt;
-            }
-            result.offset += member->lsb_offset;
-            result.width = *width;
-            result.signed_value = member->is_signed;
-            members = member->nested_types.empty()
-                ? nullptr
-                : &member->nested_types.front().packed_members;
-            if (separator == std::string_view::npos) {
-                break;
-            }
-            remaining = remaining.substr(separator + 1U);
+            member_names.push_back(remaining.substr(0U, separator));
+            remaining = separator == std::string_view::npos
+                ? std::string_view { }
+                : remaining.substr(separator + 1U);
         }
-        if (result.width == 0U || result.offset + result.width > info.width) {
-            return std::nullopt;
-        }
-        return result;
+        return hir_hierarchical_member_of(
+            *signal, std::move(element_indices), member_names);
     }
     return std::nullopt;
+}
+
+std::optional<Lowerer::HirHierarchicalSignalMember>
+Lowerer::hir_hierarchical_signal_member(
+    const semantic::ExpressionId expression_id) const
+{
+    // The object the analysis record names through occurrences (gate BE
+    // H3), then its element indices and members (7.2, 7.4); the text walk
+    // for the forms the occurrence walk does not take yet.
+    const auto record = specialized_hir_unit_ != nullptr
+        ? specialized_hir_unit_->find_expression(expression_id)
+        : std::nullopt;
+    const auto* const reference = record && record->systemverilog != nullptr
+            && record->systemverilog->hierarchical
+            && record->systemverilog->hierarchical->components.size() >= 2U
+        ? &*record->systemverilog->hierarchical
+        : nullptr;
+    if (reference == nullptr) {
+        return hir_hierarchical_signal_member_by_text(expression_id);
+    }
+    // A member select of a local data object the name is bound to lowers
+    // as an ordinary member select (7.2), not through a hierarchical path.
+    if (reference->start == semantic::sv::HierarchicalStart::data_object
+        && hir_referenced_declaration(expression_id)) {
+        if (semantic::lookup_verify_enabled()) {
+            const auto saved_verifying = hierarchical_verifying_;
+            hierarchical_verifying_ = true;
+            const auto old = hir_hierarchical_signal_member_by_text(expression_id);
+            hierarchical_verifying_ = saved_verifying;
+            if (old) {
+                semantic::lookup_mismatch("hir_hierarchical_signal_member");
+            }
+        }
+        return std::nullopt;
+    }
+    std::optional<HirHierarchicalSignalMember> keyed;
+    bool whole { };
+    // Whether the walk reached the object's storage: then its answer is
+    // final, a member or none (`e.name` of an enum, 6.19.5.5).
+    bool reached { };
+    // Whether a member after the object is selected by index: left to the
+    // select lowering, as the text walk leaves it.
+    bool member_element { };
+    (void)hir_walk_occurrence_hierarchical_name(*reference,
+        [&](const OccurrenceId occurrence,
+            const semantic::DeclarationId declaration, const std::string&,
+            const std::size_t object,
+            const std::vector<std::int64_t>& object_indices,
+            const std::optional<SignalId> direct) {
+            const auto found
+                = hir_walk_object_signal(occurrence, declaration, direct);
+            if (!found) {
+                return false;
+            }
+            reached = true;
+            // The name denotes the whole object: no member select.
+            if (object + 1U == reference->components.size()
+                && object_indices.empty()) {
+                whole = true;
+                return true;
+            }
+            std::vector<std::string_view> members;
+            for (auto position = object + 1U;
+                 position < reference->components.size(); ++position) {
+                // An element of a member (`main.sub_list[0].sub_local`):
+                // member names alone do not place it (7.4.1).
+                if (!reference->components[position].indices.empty()) {
+                    member_element = true;
+                    return true;
+                }
+                members.push_back(
+                    reference->components[position].name.spelling);
+            }
+            keyed = hir_hierarchical_member_of(
+                *found, object_indices, members);
+            return true;
+        },
+        true);
+    if (!reached || member_element) {
+        return hir_hierarchical_signal_member_by_text(expression_id);
+    }
+    if (semantic::lookup_verify_enabled()) {
+        const auto saved_verifying = hierarchical_verifying_;
+        hierarchical_verifying_ = true;
+        const auto old = hir_hierarchical_signal_member_by_text(expression_id);
+        hierarchical_verifying_ = saved_verifying;
+        if (old.has_value() != keyed.has_value()
+            || (old
+                && (old->signal != keyed->signal
+                    || old->offset != keyed->offset
+                    || old->width != keyed->width
+                    || old->signed_value != keyed->signed_value))) {
+            std::fprintf(stderr,
+                "FSIM_VERIFY_LOOKUP_INDEXES: member '%s' in '%s' (start %u): "
+                "keyed %d %llu+%llu, text %d %llu+%llu\n",
+                record->systemverilog->text.c_str(), hierarchy_.c_str(),
+                static_cast<unsigned>(reference->start),
+                keyed ? static_cast<int>(keyed->signal) : -1,
+                keyed ? static_cast<unsigned long long>(keyed->offset) : 0ULL,
+                keyed ? static_cast<unsigned long long>(keyed->width) : 0ULL,
+                old ? static_cast<int>(old->signal) : -1,
+                old ? static_cast<unsigned long long>(old->offset) : 0ULL,
+                old ? static_cast<unsigned long long>(old->width) : 0ULL);
+            semantic::lookup_mismatch("hir_hierarchical_signal_member");
+        }
+    }
+    return keyed;
 }
 
 // An array (an unpacked array, queue or associative array of packed
@@ -18004,6 +18573,10 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
         if (const auto lowered = lower_qualified_record_aggregate(true)) {
             return lowered;
         }
+        if (const auto value = hir_vhdl_qualified_operand_value(
+                expression_id)) {
+            return lower_hir_expression(*value, expected_width);
+        }
         // T'("...") of a one-dimensional array type T of a character type
         // (a user array of CHARACTER, `type chars is array (positive range
         // <>) of character`): the string literal is the value of T whose
@@ -19619,179 +20192,80 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
         // The sampled value of an object's property is the value it has in
         // the Preponed region of the time slot, read through the objects
         // the chain's handles hold there, and at time 0 its default sampled
-        // value, its type's default (IEEE 1800-2023 16.5.1). A generated
-        // signal samples the whole expression at the start of each time
-        // slot (Signal::sampled_property); its top bit is 1 when every
-        // handle of the chain held an object there. A read through a null
-        // handle fails as the property read does (8.4).
-        if (const auto property
-            = source.system_tf == support::SystemTf::sampled && !global
-                && sampled_source.kind
-                    == semantic::sv::ExpressionKind::class_property
-            ? hir_class_property_profile(*arguments.front())
-            : std::nullopt;
-            property && !property->static_storage && !property->event
-            && !property->constant && property->width != 0U) {
-            // The chain, outermost handle first: a static variable's handle
-            // or a static property's, then the properties it selects.
-            runtime::simir::SampledPropertyChain chain;
-            chain.properties.push_back(property->identity);
-            auto receiver = property->receiver;
-            bool rooted { };
-            while (receiver) {
-                if (const auto root = hir_direct_signal(*receiver);
-                    root && *root < design_.signal_info_.size()
-                    && design_.signal_info_[*root].width == 64U) {
-                    chain.receiver = *root;
-                    rooted = true;
-                    break;
-                }
-                const auto outer = hir_class_property_profile(*receiver);
-                const bool handle = outer
-                    && (outer->type.value_form
-                            == semantic::sv::TypeForm::class_handle
-                        || !outer->type.class_identity.empty());
-                if (!outer || !handle || outer->event || outer->constant
-                    || outer->width != 64U) {
-                    break;
-                }
-                chain.properties.insert(
-                    chain.properties.begin(), outer->identity);
-                if (outer->static_storage) {
-                    rooted = true;
-                    break;
-                }
-                receiver = outer->receiver;
-            }
-            if (!rooted) {
-                // A chain through an automatic handle or `this` reads the
-                // Preponed value of the object the handle holds now (16.5.1:
-                // an automatic variable's sampled value is its current
-                // value), which the run does not keep yet: the default
-                // sampled value at time 0, and after it the run stops.
-                const auto now = allocate_register(
-                    64U, frontend::ValueDomain::Bit2);
-                process_.operations.emplace_back(ReadSimulationTime { now });
-                const auto zero = load_constant(
-                    unsigned_value(0U, 64U), frontend::ValueDomain::Bit2);
-                const auto at_zero = allocate_register(
-                    1U, frontend::ValueDomain::Bit2);
-                process_.operations.emplace_back(Binary {
-                    BinaryOperator::case_equal, at_zero, now, zero });
-                const auto branch = static_cast<InstructionIndex>(
-                    process_.operations.size());
-                process_.operations.emplace_back(Branch {
-                    at_zero, branch + 1U, 0U, UnknownBranchPolicy::when_false });
-                const auto sampled_default = load_constant(
-                    PackedLogic4(property->width,
-                        property->domain == frontend::ValueDomain::Bit2
-                            ? Logic4::zero
-                            : Logic4::x),
-                    property->domain == frontend::ValueDomain::Bit2
-                        ? frontend::ValueDomain::Bit2
-                        : frontend::ValueDomain::Logic4);
-                const auto done = static_cast<InstructionIndex>(
-                    process_.operations.size());
-                process_.operations.emplace_back(Jump { });
-                process_.operations[branch] = Branch { at_zero, branch + 1U,
-                    static_cast<InstructionIndex>(process_.operations.size()),
-                    UnknownBranchPolicy::when_false };
-                process_.operations.emplace_back(Report {
-                    "$sampled of an object's property through an automatic "
-                    "handle or `this` after time 0 needs the Preponed value "
-                    "of the object the handle holds, which the run does not "
-                    "keep (IEEE 1800-2023 16.5.1)",
-                    AssertionSeverity::failure,
-                    runtime_source_location(hir_source_span(source.source)) });
-                process_.operations.emplace_back(Halt { false });
-                process_.operations[done] = Jump {
-                    static_cast<InstructionIndex>(process_.operations.size()) };
-                return expected_width != 0U
-                        && register_width(sampled_default) != expected_width
-                    ? resize_register(sampled_default, expected_width,
-                          property->signed_value)
-                    : sampled_default;
-            }
-            if (property->width
-                    >= std::numeric_limits<std::uint32_t>::max()
-                || design_.signals_.size()
-                    >= std::numeric_limits<SignalId>::max()) {
-                report(
-                    "FSIM-ELAB-SVSAMPLE-001",
-                    "$sampled of an object's property needs a generated "
-                    "signal the design has no room for",
-                    argument_span(0U));
+        // value, its type's default (IEEE 1800-2023 16.5.1): a generated
+        // signal samples it (hir_sampled_class_property). The value change
+        // functions and $past compare and keep those samples (16.9.3).
+        std::optional<HirSampledProperty> sampled_property;
+        if (!global) {
+            sampled_property = hir_sampled_class_property(*arguments.front());
+            if (sampled_property
+                && (sampled_property->failed
+                    || report_assertion_class_property(
+                        sampled_property->property, *arguments.front()))) {
                 return std::nullopt;
             }
-            const auto value_width
-                = static_cast<std::uint32_t>(property->width);
-            chain.width = value_width;
-            const bool two_state
-                = property->domain == frontend::ValueDomain::Bit2;
-            const auto domain = two_state ? frontend::ValueDomain::Bit2
-                                          : frontend::ValueDomain::Logic4;
-            guard_design_write();
-            const auto id = static_cast<SignalId>(design_.signals_.size());
-            const auto name
-                = (process_.name.empty() ? hierarchy_ : process_.name)
-                + ".$sampled_" + std::to_string(id);
-            SignalInfo info;
-            info.id = id;
-            info.name = name;
-            info.width = value_width + 1U;
-            info.type_name = two_state ? "bit" : "logic";
-            info.systemverilog_builtin = two_state
-                ? support::SystemVerilogBuiltinType::bit
-                : support::SystemVerilogBuiltinType::logic;
-            info.source_domain = domain;
-            info.origin = support::GeneratedObjectOrigin::monitored_value;
-            // Before the first time slot after 0: the default sampled value
-            // (16.5.1), with every handle present.
-            PackedLogic4 initial(value_width + 1U,
-                two_state ? Logic4::zero : Logic4::x);
-            initial.set(value_width, Logic4::one);
-            Signal signal {
-                name,
-                std::move(initial),
-                ResolutionKind::none,
-                value_kind(domain),
-            };
-            signal.sampled_property = std::move(chain);
-            design_.signal_info_.push_back(std::move(info));
-            design_.signals_.push_back(std::move(signal));
-            design_.signal_by_name_.emplace(name, id);
-            const auto sampled_word
-                = allocate_register(value_width + 1U, domain);
-            process_.operations.emplace_back(ReadSignal {
-                sampled_word, id, SignalReadKind::sampled });
-            const auto present = allocate_register(
+        }
+        if (sampled_property && source.system_tf == support::SystemTf::sampled) {
+            const auto* const property = &sampled_property->property;
+            if (sampled_property->signal) {
+                return lower_hir_sampled_class_property_read(
+                    *sampled_property, expected_width);
+            }
+            // A chain through an automatic handle or `this` reads the
+            // Preponed value of the object the handle holds now (16.5.1:
+            // an automatic variable's sampled value is its current
+            // value), which the run does not keep yet: the default
+            // sampled value at time 0, and after it the run stops.
+            const auto now = allocate_register(
+                64U, frontend::ValueDomain::Bit2);
+            process_.operations.emplace_back(ReadSimulationTime { now });
+            const auto zero = load_constant(
+                unsigned_value(0U, 64U), frontend::ValueDomain::Bit2);
+            const auto at_zero = allocate_register(
                 1U, frontend::ValueDomain::Bit2);
-            process_.operations.emplace_back(
-                Extract { present, sampled_word, value_width, 1U });
+            process_.operations.emplace_back(Binary {
+                BinaryOperator::case_equal, at_zero, now, zero });
             const auto branch = static_cast<InstructionIndex>(
                 process_.operations.size());
             process_.operations.emplace_back(Branch {
-                present, 0U, branch + 1U, UnknownBranchPolicy::when_false });
-            // A null handle in the chain: the read through it fails.
-            const auto null_handle = load_constant(
-                unsigned_value(0U, 64U), frontend::ValueDomain::Bit2);
-            const auto discarded = allocate_register(
-                property->width, property->domain);
-            process_.operations.emplace_back(ClassPropertyRead {
-                discarded, null_handle, property->identity, value_width });
-            process_.operations[branch] = Branch { present,
+                at_zero, branch + 1U, 0U, UnknownBranchPolicy::when_false });
+            const auto sampled_default = load_constant(
+                PackedLogic4(property->width,
+                    property->domain == frontend::ValueDomain::Bit2
+                        ? Logic4::zero
+                        : Logic4::x),
+                property->domain == frontend::ValueDomain::Bit2
+                    ? frontend::ValueDomain::Bit2
+                    : frontend::ValueDomain::Logic4);
+            const auto done = static_cast<InstructionIndex>(
+                process_.operations.size());
+            process_.operations.emplace_back(Jump { });
+            process_.operations[branch] = Branch { at_zero, branch + 1U,
                 static_cast<InstructionIndex>(process_.operations.size()),
-                branch + 1U, UnknownBranchPolicy::when_false };
-            const auto value = allocate_register(
-                property->width, property->domain);
-            process_.operations.emplace_back(
-                Extract { value, sampled_word, 0U, value_width });
-            return expected_width != 0U && expected_width != property->width
-                ? resize_register(
-                      value, expected_width, property->signed_value)
-                : value;
+                UnknownBranchPolicy::when_false };
+            process_.operations.emplace_back(Report {
+                "$sampled of an object's property through an automatic "
+                "handle or `this` after time 0 needs the Preponed value "
+                "of the object the handle holds, which the run does not "
+                "keep (IEEE 1800-2023 16.5.1)",
+                AssertionSeverity::failure,
+                runtime_source_location(hir_source_span(source.source)) });
+            process_.operations.emplace_back(Halt { false });
+            process_.operations[done] = Jump {
+                static_cast<InstructionIndex>(process_.operations.size()) };
+            return expected_width != 0U
+                    && register_width(sampled_default) != expected_width
+                ? resize_register(sampled_default, expected_width,
+                      property->signed_value)
+                : sampled_default;
         }
-        auto signal = hir_direct_signal(*arguments.front());
+        // Without a rooted chain the edge functions read the expression as
+        // any other (below).
+        if (sampled_property && !sampled_property->signal) {
+            sampled_property.reset();
+        }
+        auto signal = sampled_property ? sampled_property->signal
+                                       : hir_direct_signal(*arguments.front());
         // Any other expression is sampled through a generated net that
         // follows its value (IEEE 1800-2017 16.5.1, 16.9.3).
         if (!signal
@@ -20030,6 +20504,30 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
             clock_edge,
             gate,
         });
+        if (sampled_property) {
+            // The samples carry the presence bit above the value: a sample
+            // read through a null handle fails as the property read does
+            // (8.4), and $past gives the value bits.
+            const auto value_width = sampled_property->property.width;
+            if (kind == SignalReadKind::past) {
+                emit_sampled_property_presence_check(
+                    *sampled_property, destination);
+                const auto value = allocate_register(
+                    value_width, sampled_property->property.domain);
+                process_.operations.emplace_back(Extract { value,
+                    destination, 0U,
+                    static_cast<std::uint32_t>(value_width) });
+                return expected_width != 0U && expected_width != value_width
+                    ? resize_register(value, expected_width,
+                          sampled_property->property.signed_value)
+                    : value;
+            }
+            const auto current = allocate_register(
+                value_width + 1U, result_domain);
+            process_.operations.emplace_back(ReadSignal {
+                current, *signal, SignalReadKind::sampled });
+            emit_sampled_property_presence_check(*sampled_property, current);
+        }
         return destination;
     }
     const auto streaming = expression->systemverilog != nullptr
@@ -22740,6 +23238,9 @@ std::optional<RegisterId> Lowerer::lower_hir_expression_impl(
             : std::optional { destination };
     } else if (const auto property
         = hir_class_property_profile(expression_id)) {
+        if (report_assertion_class_property(*property, expression_id)) {
+            return std::nullopt;
+        }
         // A class parameter folds in the specialization it belongs to
         // (IEEE 1800-2017 8.25).
         if (property->constant && property->constant_specialization) {
@@ -39860,6 +40361,268 @@ void Lowerer::warn_hir_vhdl_numeric_result_truncation(
         AssertionSeverity::warning,
         runtime_source_location(hir_source_span(source.source)),
     });
+}
+
+// The generated signal that samples an object's property in the Preponed
+// region of each time slot (IEEE 1800-2023 16.5.1; Signal::sampled_property):
+// the property's value bits and, above them, a bit that is 1 when every
+// handle of the chain held an object there. The chain starts at a static
+// variable's handle or a static property's; one through an automatic handle
+// or `this` has no signal. Each chain has one signal.
+std::optional<Lowerer::HirSampledProperty> Lowerer::hir_sampled_class_property(
+    const semantic::ExpressionId expression)
+{
+    const auto record = specialized_hir_unit_->find_expression(expression);
+    if (!record || record->systemverilog == nullptr
+        || record->systemverilog->kind
+            != semantic::sv::ExpressionKind::class_property) {
+        return std::nullopt;
+    }
+    const auto property = hir_class_property_profile(expression);
+    if (!property || property->static_storage || property->event
+        || property->constant || property->width == 0U) {
+        return std::nullopt;
+    }
+    HirSampledProperty result { *property, std::nullopt, false };
+    // The chain, outermost handle first: a static variable's handle or a
+    // static property's, then the properties it selects.
+    runtime::simir::SampledPropertyChain chain;
+    chain.properties.push_back(property->identity);
+    auto receiver = property->receiver;
+    bool rooted { };
+    // The static variable or static property the chain starts at.
+    std::optional<semantic::ExpressionId> root_expression;
+    while (receiver) {
+        if (const auto root = hir_direct_signal(*receiver);
+            root && *root < design_.signal_info_.size()
+            && design_.signal_info_[*root].width == 64U) {
+            chain.receiver = *root;
+            root_expression = receiver;
+            rooted = true;
+            break;
+        }
+        const auto outer = hir_class_property_profile(*receiver);
+        const bool handle = outer
+            && (outer->type.value_form == semantic::sv::TypeForm::class_handle
+                || !outer->type.class_identity.empty());
+        if (!outer || !handle || outer->event || outer->constant
+            || outer->width != 64U) {
+            break;
+        }
+        chain.properties.insert(chain.properties.begin(), outer->identity);
+        if (outer->static_storage) {
+            root_expression = receiver;
+            rooted = true;
+            break;
+        }
+        receiver = outer->receiver;
+    }
+    if (!rooted) {
+        return result;
+    }
+    if (property->width >= std::numeric_limits<std::uint32_t>::max()
+        || design_.signals_.size() >= std::numeric_limits<SignalId>::max()) {
+        report("FSIM-ELAB-SVSAMPLE-001",
+            "the sampled value of an object's property needs a generated "
+            "signal the design has no room for",
+            hir_source_span(record->systemverilog->source));
+        result.failed = true;
+        return result;
+    }
+    const auto value_width = static_cast<std::uint32_t>(property->width);
+    chain.width = value_width;
+    const bool two_state = property->domain == frontend::ValueDomain::Bit2;
+    if (const auto known = sampled_property_signals_.find(
+            { chain.receiver.value_or(std::numeric_limits<SignalId>::max()),
+                chain.properties, value_width, two_state });
+        known != sampled_property_signals_.end()) {
+        result.signal = known->second;
+        return result;
+    }
+    const auto domain = two_state ? frontend::ValueDomain::Bit2
+                                  : frontend::ValueDomain::Logic4;
+    guard_design_write();
+    const auto id = static_cast<SignalId>(design_.signals_.size());
+    const auto name = (process_.name.empty() ? hierarchy_ : process_.name)
+        + ".$sampled_" + std::to_string(id);
+    SignalInfo info;
+    info.id = id;
+    info.name = name;
+    info.width = value_width + 1U;
+    info.type_name = two_state ? "bit" : "logic";
+    info.systemverilog_builtin = two_state
+        ? support::SystemVerilogBuiltinType::bit
+        : support::SystemVerilogBuiltinType::logic;
+    info.source_domain = domain;
+    info.origin = support::GeneratedObjectOrigin::monitored_value;
+    // At time 0 the sample is the default sampled value (16.5.1): each
+    // variable's, evaluated through the chain. The root's is the value its
+    // declaration assigns (null without one); a property's is its type's
+    // default, so a handle property in the chain is null there. The chain
+    // holds an object at time 0 only when the root's declaration assigns a
+    // non-null value and one property follows it; the property's value is
+    // then its type's default.
+    bool present_at_zero
+        = chain.properties.size() == (chain.receiver ? 1U : 2U);
+    if (present_at_zero) {
+        const auto selected = root_expression
+            ? hir_referenced_declaration(*root_expression)
+            : std::nullopt;
+        const auto declared = selected
+            ? specialized_hir_unit_->find_declaration(*selected)
+            : std::nullopt;
+        // A variable's initializer that is not a constant is its
+        // declaration initializer process's assignment (6.8).
+        const auto assigned = !declared || declared->systemverilog == nullptr
+            ? std::optional<semantic::ExpressionId> { }
+            : declared->systemverilog->initializer
+            ? declared->systemverilog->initializer
+            : hir_declaration_initializer_value(*selected);
+        const auto initializer = assigned
+            ? specialized_hir_unit_->find_expression(*assigned)
+            : std::nullopt;
+        present_at_zero = initializer && initializer->systemverilog != nullptr
+            && initializer->systemverilog->kind
+                != semantic::sv::ExpressionKind::class_null;
+    }
+    PackedLogic4 initial(value_width + 1U, two_state ? Logic4::zero : Logic4::x);
+    initial.set(value_width, present_at_zero ? Logic4::one : Logic4::zero);
+    Signal signal {
+        name,
+        std::move(initial),
+        ResolutionKind::none,
+        value_kind(domain),
+    };
+    sampled_property_signals_.emplace(
+        SampledPropertyKey { chain.receiver.value_or(
+                                 std::numeric_limits<SignalId>::max()),
+            chain.properties, value_width, two_state },
+        id);
+    signal.sampled_property = std::move(chain);
+    ElaboratedDesign::record_owner(design_.signal_owners_,
+        design_.signal_info_.size(), occurrence_); // gate BE H5
+    design_.signal_info_.push_back(std::move(info));
+    design_.signals_.push_back(std::move(signal));
+    design_.signal_by_name_.emplace(name, id);
+    result.signal = id;
+    return result;
+}
+
+// An expression of a concurrent assertion shall not reference a non-static
+// class property (IEEE 1800-2023 16.6); its action blocks may. True when
+// `property`, read in one, was reported.
+bool Lowerer::report_assertion_class_property(
+    const HirClassPropertyProfile& property,
+    const semantic::ExpressionId expression)
+{
+    if (!sample_concurrent_assertion_reads_ || property.static_storage
+        || property.constant) {
+        return false;
+    }
+    const auto record = specialized_hir_unit_->find_expression(expression);
+    report("FSIM-ELAB-SVA-003",
+        "a concurrent assertion expression references the non-static class "
+        "property '" + property.identity.substr(
+            property.identity.rfind("::") == std::string::npos
+                ? 0U
+                : property.identity.rfind("::") + 2U)
+            + "', which assertion expressions shall not reference (IEEE "
+              "1800-2023 16.6)",
+        record && record->systemverilog != nullptr
+            ? hir_source_span(record->systemverilog->source)
+            : frontend::SourceSpan { });
+    return true;
+}
+
+// The value a declaration initializer process of the unit assigns to
+// `declaration` (IEEE 1800-2023 6.8): the generated process whose one
+// assignment's target resolves to it. Indexed once per unit.
+std::optional<semantic::ExpressionId> Lowerer::hir_declaration_initializer_value(
+    const semantic::DeclarationId declaration)
+{
+    const auto [cached, fresh] = declaration_initializer_values_.try_emplace(
+        specialized_hir_unit_->unit().value());
+    auto& index = cached->second;
+    if (fresh) {
+        const auto& design = specialized_hir_unit_->design();
+        const auto unit = design.find_unit(specialized_hir_unit_->unit());
+        if (unit && unit->systemverilog != nullptr) {
+            for (const auto process_id : unit->systemverilog->processes) {
+                const auto process = design.find_process(process_id);
+                if (!process || process->systemverilog == nullptr
+                    || !process->systemverilog->declaration_initializer
+                    || process->systemverilog->statements.size() != 1U) {
+                    continue;
+                }
+                const auto statement = design.find_statement(
+                    process->systemverilog->statements.front());
+                if (!statement || statement->systemverilog == nullptr
+                    || !statement->systemverilog->target
+                    || !statement->systemverilog->value) {
+                    continue;
+                }
+                const auto target = design.find_expression(
+                    *statement->systemverilog->target);
+                if (target && target->systemverilog != nullptr
+                    && target->systemverilog->referenced_name
+                    && target->systemverilog->referenced_name->selected) {
+                    index.try_emplace(
+                        target->systemverilog->referenced_name->selected
+                            ->value(),
+                        *statement->systemverilog->value);
+                }
+            }
+        }
+    }
+    const auto found = index.find(declaration.value());
+    return found == index.end()
+        ? std::nullopt
+        : std::optional { found->second };
+}
+
+// A sample whose presence bit is 0 was taken through a null handle: the read
+// fails as the property read does (IEEE 1800-2023 8.4).
+void Lowerer::emit_sampled_property_presence_check(
+    const HirSampledProperty& sampled, const RegisterId sample)
+{
+    const auto& property = sampled.property;
+    const auto value_width = static_cast<std::uint32_t>(property.width);
+    const auto present = allocate_register(1U, frontend::ValueDomain::Bit2);
+    process_.operations.emplace_back(
+        Extract { present, sample, value_width, 1U });
+    const auto branch
+        = static_cast<InstructionIndex>(process_.operations.size());
+    process_.operations.emplace_back(
+        Branch { present, 0U, branch + 1U, UnknownBranchPolicy::when_false });
+    const auto null_handle = load_constant(
+        unsigned_value(0U, 64U), frontend::ValueDomain::Bit2);
+    const auto discarded = allocate_register(property.width, property.domain);
+    process_.operations.emplace_back(ClassPropertyRead {
+        discarded, null_handle, property.identity, value_width });
+    process_.operations[branch] = Branch { present,
+        static_cast<InstructionIndex>(process_.operations.size()),
+        branch + 1U, UnknownBranchPolicy::when_false };
+}
+
+// The sampled value of an object's property (16.5.1): its signal's sample.
+RegisterId Lowerer::lower_hir_sampled_class_property_read(
+    const HirSampledProperty& sampled, const std::size_t expected_width)
+{
+    const auto& property = sampled.property;
+    const auto value_width = static_cast<std::uint32_t>(property.width);
+    const auto domain = property.domain == frontend::ValueDomain::Bit2
+        ? frontend::ValueDomain::Bit2
+        : frontend::ValueDomain::Logic4;
+    const auto sampled_word = allocate_register(value_width + 1U, domain);
+    process_.operations.emplace_back(
+        ReadSignal { sampled_word, *sampled.signal, SignalReadKind::sampled });
+    emit_sampled_property_presence_check(sampled, sampled_word);
+    const auto value = allocate_register(property.width, property.domain);
+    process_.operations.emplace_back(
+        Extract { value, sampled_word, 0U, value_width });
+    return expected_width != 0U && expected_width != property.width
+        ? resize_register(value, expected_width, property.signed_value)
+        : value;
 }
 
 } // namespace fsim::elaboration

@@ -283,7 +283,7 @@ void Lowerer::record_vpi_callee(const bool statement, const std::uint32_t id,
             statement, id, declaration, std::move(instance), dpi });
 }
 
-std::vector<Process> Lowerer::take_generated_processes()
+std::vector<Lowerer::GeneratedProcess> Lowerer::take_generated_processes()
 {
     return std::exchange(generated_processes_, { });
 }
@@ -3854,12 +3854,14 @@ std::optional<Process> Lowerer::lower_hir_process(
         // An upward or downward hierarchical name (`t.clk`, IEEE 1800-2017
         // 23.6, 23.8), resolved against each enclosing instance in turn.
         const auto hierarchical_sensitivity
-            = [&](const std::string& name) -> std::optional<SignalId> {
+            = [&](const std::string& name,
+                  const std::optional<semantic::ExpressionId> reference
+                  = std::nullopt) -> std::optional<SignalId> {
             if (name.find('.') == std::string::npos) {
                 return std::nullopt;
             }
             hierarchical_last_found_ = false;
-            auto signal = hir_hierarchical_signal(name);
+            auto signal = hir_hierarchical_signal(name, reference);
             for (auto lexical = hierarchy;
                  !signal && !lexical.empty();) {
                 signal = hir_named_signal(
@@ -3914,7 +3916,7 @@ std::optional<Process> Lowerer::lower_hir_process(
                 }
                 const auto& node = *record->systemverilog;
                 if (node.kind == semantic::sv::ExpressionKind::name) {
-                    return hierarchical_sensitivity(node.text);
+                    return hierarchical_sensitivity(node.text, current);
                 }
                 if ((node.kind != semantic::sv::ExpressionKind::index
                         && node.kind != semantic::sv::ExpressionKind::slice)
@@ -4153,7 +4155,7 @@ std::optional<Process> Lowerer::lower_hir_process(
                 }
             }
             if (!signal) {
-                signal = hir_named_signal(sensitivity.signal, input.scope);
+                signal = hir_sensitivity_signal(sensitivity, input.scope);
                 if (signal) {
                     // Marks a load port's hierarchical name (see above).
                     (void)hierarchical_sensitivity(sensitivity.signal);

@@ -1120,6 +1120,11 @@ namespace codec_detail {
         } else if constexpr (std::same_as<T, fsim::semantic::DeclarationKind>) {
             return value >= fsim::semantic::DeclarationKind::type
                 && value <= fsim::semantic::DeclarationKind::package;
+        } else if constexpr (std::same_as<T,
+                                 fsim::semantic::design::HierarchyScopeKind>) {
+            return value >= fsim::semantic::design::HierarchyScopeKind::root
+                && value <= fsim::semantic::design::HierarchyScopeKind::
+                    clocking_block;
         } else if constexpr (std::same_as<T, fsim::semantic::design::BoundaryKind>) {
             return value >= fsim::semantic::design::BoundaryKind::language_conversion
                 && value <= fsim::semantic::design::BoundaryKind::systemc_process;
@@ -1342,6 +1347,9 @@ namespace codec_detail {
                                  fsim::semantic::SystemVerilogForeachForm>) {
             return value >= fsim::semantic::SystemVerilogForeachForm::bounded
                 && value <= fsim::semantic::SystemVerilogForeachForm::skipped;
+        } else if constexpr (std::same_as<T,
+                                 fsim::semantic::sv::HierarchicalStart>) {
+            return fsim::semantic::sv::hierarchical_start_valid(value);
         } else {
             // Every enumeration a saved record holds has its range checked
             // when it is read back: one without a branch fails the build.
@@ -3808,6 +3816,7 @@ namespace codec_detail {
         std::vector<semantic::design::Transaction> transactions;
         std::vector<semantic::design::Conversion> conversions;
         std::vector<semantic::design::Boundary> boundaries;
+        std::vector<semantic::design::HierarchyScope> scopes;
     };
 #endif
 

@@ -176,15 +176,6 @@ namespace {
         return text;
     }
 
-    [[nodiscard]] std::string_view parent_path(
-        const std::string_view path) noexcept
-    {
-        const auto separator = path.rfind('.');
-        return separator == std::string_view::npos
-            ? std::string_view { }
-            : path.substr(0U, separator);
-    }
-
 } // namespace
 
 std::string Simulation::Impl::current_interactive_scope() const
@@ -260,15 +251,40 @@ void Simulation::Impl::run_scope_task(
     const auto calling_path = std::string { built.design_ir.path(
         built.design_ir.instances().at(specialization.instance.value()).path) };
 
-    const bool inside_instance = lexical == calling_path
-        || (lexical.size() > calling_path.size()
-            && lexical.starts_with(calling_path)
-            && lexical[calling_path.size()] == '.');
-    const auto lexical_path
-        = inside_instance ? std::string { lexical } : calling_path;
-
     auto catalog = scope_catalog();
     auto& registry = *catalog.registry;
+    const auto find = [&](const std::string& path)
+        -> std::optional<ObjectInfo> {
+        const auto found = registry.find(path);
+        return found ? found.value : std::nullopt;
+    };
+    const auto parent_of = [&](const ObjectInfo& object)
+        -> std::optional<ObjectInfo> {
+        if (object.parent == 0U) {
+            return std::nullopt;
+        }
+        const auto found = registry.lookup(object.parent);
+        return found ? found.value : std::nullopt;
+    };
+
+    // The calling task or named block, when it lies in the calling
+    // instance; else the instance itself (gate BE H5: by the published
+    // scopes' parents, not by the names' text).
+    const auto calling_scope = find(calling_path);
+    auto lexical_scope = find(std::string { lexical });
+    for (auto ancestor = lexical_scope; lexical_scope;
+         ancestor = parent_of(*ancestor)) {
+        if (!ancestor) {
+            lexical_scope.reset();
+            break;
+        }
+        if (calling_scope && ancestor->handle == calling_scope->handle) {
+            break;
+        }
+    }
+    if (!lexical_scope) {
+        lexical_scope = calling_scope;
+    }
 
     // The object a hierarchical name denotes: found from the calling scope
     // outward, then as an absolute name from a top-level module, and for
@@ -281,19 +297,14 @@ void Simulation::Impl::run_scope_task(
         if (rooted) {
             name.remove_prefix(root_prefix.size());
         }
-        const auto find = [&](const std::string& path)
-            -> std::optional<ObjectInfo> {
-            const auto found = registry.find(path);
-            return found ? found.value : std::nullopt;
-        };
         if (!rooted) {
             // From the calling task or named block outward (23.8).
-            auto prefix = lexical_path;
-            while (!prefix.empty()) {
-                if (auto found = find(prefix + "." + std::string { name })) {
+            for (auto scope = lexical_scope;
+                 scope && !scope->full_name.empty(); scope = parent_of(*scope)) {
+                if (auto found
+                    = find(scope->full_name + "." + std::string { name })) {
                     return found;
                 }
-                prefix = std::string { parent_path(prefix) };
             }
         }
         if (auto found = find(std::string { name })) {

@@ -742,7 +742,8 @@ package uvm_type_surface;
   function uvm_wrapper::this_type uvm_wrapper::get();
     return singleton;
   endfunction : get
-  function T uvm_wrapper::convert(input U value);
+  // The return type is outside the class scope (IEEE 1800-2023 8.24).
+  function uvm_wrapper::T uvm_wrapper::convert(input U value);
     return value;
   endfunction : convert
   task uvm_wrapper::run(const ref T values[]);

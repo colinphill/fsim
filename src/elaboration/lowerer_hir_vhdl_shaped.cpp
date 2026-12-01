@@ -2385,6 +2385,91 @@ void Lowerer::check_hir_vhdl_shaped_string_bounds(
     });
 }
 
+void Lowerer::check_hir_vhdl_shaped_index_subtype(
+    const ContainerRegisterId value,
+    const semantic::vhdl::SubtypeIndication& designated,
+    const semantic::ScopeId scope, const frontend::SourceSpan& span)
+{
+    using frontend::ValueDomain;
+    using Builtin = semantic::vhdl::BuiltinTypeIdentity;
+    std::optional<HirPackedRange> index;
+    switch (hir_vhdl_standard_array_builtin_type(
+        designated, scope, hir_resolver())) {
+    case Builtin::std_standard_bit_vector:
+    case Builtin::std_standard_boolean_vector:
+    case Builtin::std_standard_integer_vector:
+    case Builtin::std_standard_real_vector:
+    case Builtin::std_standard_time_vector:
+        index = HirPackedRange { 0,
+            vhdl_wide_integer_
+                ? std::numeric_limits<std::int64_t>::max()
+                : std::int64_t { std::numeric_limits<std::int32_t>::max() },
+            false };
+        break;
+    default: {
+        const auto* array = designated.type_mark.target.valid()
+            ? semantic::vhdl_base_type_definition(
+                  *specialized_hir_unit_, designated.type_mark.target)
+            : nullptr;
+        if (array != nullptr
+            && array->form == semantic::vhdl::TypeForm::array
+            && array->array_dimensions.size() == 1U
+            && !array->array_dimensions.front().implied_index_subtype) {
+            index = hir_vhdl_index_subtype_range(
+                array->array_dimensions.front().index_subtype);
+        }
+        break;
+    }
+    }
+    if (!index) {
+        return;
+    }
+    const auto low = std::min(index->left, index->right);
+    const auto high = std::max(index->left, index->right);
+    const auto query = [&](const VhdlShapedAttribute attribute) {
+        const auto destination = allocate_register(64U, ValueDomain::Integer);
+        process_.operations.emplace_back(VhdlShaped {
+            VhdlShapedOperation::query,
+            { },
+            value,
+            destination,
+            { },
+            { },
+            { },
+            0U,
+            attribute,
+            64U,
+            { },
+        });
+        return destination;
+    };
+    const auto binary = [&](const BinaryOperator operation,
+                            const RegisterId lhs, const RegisterId rhs) {
+        const auto destination = allocate_register(1U, ValueDomain::Boolean);
+        process_.operations.emplace_back(
+            Binary { operation, destination, lhs, rhs });
+        return destination;
+    };
+    const auto null_range = binary(BinaryOperator::equal,
+        query(VhdlShapedAttribute::length),
+        load_integer(0, 64U, ValueDomain::Integer));
+    const auto inside = binary(BinaryOperator::bit_and,
+        binary(BinaryOperator::greater_equal_signed,
+            query(VhdlShapedAttribute::low),
+            load_integer(low, 64U, ValueDomain::Integer)),
+        binary(BinaryOperator::less_equal_signed,
+            query(VhdlShapedAttribute::high),
+            load_integer(high, 64U, ValueDomain::Integer)));
+    process_.operations.emplace_back(Assert {
+        binary(BinaryOperator::bit_or, null_range, inside),
+        "VHDL array index range is outside its index subtype (IEEE "
+        "1076-2008 5.3.2.2)",
+        AssertionSeverity::failure,
+        runtime_source_location(span),
+        runtime::simir::RunTimeCheck::index_range,
+    });
+}
+
 std::optional<std::optional<ContainerRegisterId>>
 Lowerer::lower_hir_vhdl_shaped_string_value(
     const HirVhdlShapedProfile& profile, const semantic::ExpressionId value_id,
@@ -4340,6 +4425,9 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_shaped_allocator(
         create(std::move(bounds), std::move(directions));
         if (profile.element_domain == frontend::ValueDomain::String) {
             check_hir_vhdl_shaped_string_bounds(container, span);
+        } else if (constraints.size() == 1U) {
+            check_hir_vhdl_shaped_index_subtype(container,
+                heap.designated_subtype, hir_process_scope_, span);
         }
     } else if (constraints.size() == 1U && profile.constraints.size() == 1U
         && profile.element_domain != frontend::ValueDomain::String) {
@@ -4538,6 +4626,49 @@ std::optional<RegisterId> Lowerer::lower_hir_vhdl_shaped_allocator(
             &proven_width);
         if (proven_width != 0U) {
             width = proven_width;
+        }
+        // `new T'("")`: a string literal of no characters, whose context
+        // leaves its range open, is a null array from the index subtype's
+        // 'LEFT in its direction (IEEE 1076-2008 9.3.2, 9.3.3.3).
+        const auto empty_literal = [&] {
+            auto literal = value_source;
+            if (literal && literal->vhdl != nullptr
+                && literal->vhdl->kind == semantic::vhdl::ExpressionKind::call
+                && literal->vhdl->marker
+                    == support::ExpressionMarker::vhdl_qualified
+                && literal->vhdl->operands.size() == 1U) {
+                literal = specialized_hir_unit_->find_expression(
+                    literal->vhdl->operands.front());
+            }
+            return literal && literal->vhdl != nullptr
+                && literal->vhdl->kind
+                    == semantic::vhdl::ExpressionKind::string_literal
+                && literal->vhdl->decoded_string
+                && literal->vhdl->decoded_string->empty();
+        }();
+        if (empty_literal && inner.empty()) {
+            const auto open = hir_vhdl_open_array_range(
+                heap.designated_subtype, inferred_value.scope,
+                hir_process_scope_, 1U, 0U);
+            if (!open) {
+                return (shaped_rejected("allocator null range"), std::nullopt);
+            }
+            const auto left = open->range.left;
+            if (left == (open->range.descending
+                        ? std::numeric_limits<std::int64_t>::max()
+                        : std::numeric_limits<std::int64_t>::min())) {
+                return (shaped_rejected("allocator null range"), std::nullopt);
+            }
+            create({ load_integer(left, 64U, frontend::ValueDomain::Integer),
+                       load_integer(open->range.descending ? left + 1 : left - 1,
+                           64U, frontend::ValueDomain::Integer) },
+                { open->range.descending ? std::uint8_t { 1U }
+                                         : std::uint8_t { 0U } });
+            return issue_hir_vhdl_access_handle(
+                heap, span, [&](const RegisterId handle) {
+                    process_.operations.emplace_back(ContainerElementWrite {
+                        heap.objects, handle, container, false, { } });
+                });
         }
         if (!range || !width || *width == 0U
             || *width % profile.element_width != 0U) {

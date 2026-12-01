@@ -200,6 +200,8 @@ std::vector<Sensitivity> VerilogParser::parse_sensitivity() {
       if (expression.kind == ExpressionKind::Identifier) {
         rising.signal = expression.text;
         falling.signal = expression.text;
+        rising.signal_components = expression.name_components;
+        falling.signal_components = expression.name_components;
       } else {
         rising.expression = expression;
         falling.expression = std::move(expression);
@@ -222,6 +224,7 @@ std::vector<Sensitivity> VerilogParser::parse_sensitivity() {
     sensitivity.guard = std::move(guard);
     if (expression.kind == ExpressionKind::Identifier) {
       sensitivity.signal = expression.text;
+      sensitivity.signal_components = expression.name_components;
       // A package-scoped event is not an implicit module net. Keep escaped
       // identifiers opaque even if their spelling contains a double colon.
       const bool has_package_scope =
