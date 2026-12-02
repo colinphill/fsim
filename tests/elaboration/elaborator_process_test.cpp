@@ -451,12 +451,13 @@ endmodule
         R"(
 module invalid_force;
   logic [3:0] four_state;
+  wire [3:0] driven = four_state;
   bit [3:0] two_state;
   logic signed [31:0] index;
   initial begin
     automatic logic [3:0] local_value;
     force local_value = 4'h1;
-    force four_state[index] = 1'b1;
+    force driven[index] = 1'b1;
     force two_state = four_state;
   end
 endmodule
@@ -470,6 +471,60 @@ endmodule
     assert(has_diagnostic(rejected_force, "FSIM-ELAB-SVFORCE-001"));
     assert(has_diagnostic(rejected_force, "FSIM-ELAB-SVFORCE-002"));
     // A four-state value forced onto a two-state target converts.
+
+    // IEEE 1800-2023 10.6.1, 10.6.2: no force, release, assign or deassign
+    // of a bit- or part-select of a variable (owner 12-02); a net's
+    // constant selects, an unpacked element and a packed member are legal.
+    const auto variable_selects = fsim::frontend::parse_text(
+        "variable_selects.sv",
+        R"(
+typedef struct packed { logic [3:0] a; logic [3:0] b; } pair_t;
+module variable_selects;
+  logic [3:0] v;
+  logic [3:0] u [2];
+  pair_t s;
+  initial begin
+    force v[1] = 1'b1;
+    release v[2:1];
+    force u[1][2] = 1'b1;
+    force s.a[0] = 1'b1;
+    assign v[0] = 1'b1;
+    deassign {v[3], v[2]};
+  end
+endmodule
+)",
+        fsim::frontend::Language::SystemVerilog2017);
+    assert(variable_selects.ok());
+    const auto rejected_selects = compile_and_elaborate(
+        variable_selects.design, "variable_selects");
+    assert(!rejected_selects.ok());
+    const auto count_code = [&](const std::string_view code) {
+        return std::ranges::count_if(rejected_selects.diagnostics,
+            [&](const auto& diagnostic) { return diagnostic.code == code; });
+    };
+    assert(count_code("FSIM-ELAB-SVFORCE-003") == 4);
+    assert(count_code("FSIM-ELAB-SVPROCASSIGN-001") == 2);
+    const auto legal_selects = fsim::frontend::parse_text(
+        "legal_selects.sv",
+        R"(
+typedef struct packed { logic [3:0] a; logic [3:0] b; } pair_t;
+module legal_selects;
+  logic [3:0] source;
+  wire [3:0] n = source;
+  logic [3:0] u [2];
+  pair_t s;
+  initial begin
+    force n[1] = 1'b1;
+    force n[3:2] = 2'b01;
+    force u[1] = 4'h3;
+    force s.a = 4'h5;
+    release n[1];
+  end
+endmodule
+)",
+        fsim::frontend::Language::SystemVerilog2017);
+    assert(legal_selects.ok());
+    assert(compile_and_elaborate(legal_selects.design, "legal_selects").ok());
 
     // A static variable of an unnamed block is a signal (IEEE 1800-2023
     // 6.21; owner 11-14), so it can be forced (10.6.2): the later
@@ -529,7 +584,8 @@ endmodule
         "dynamic_force.sv",
         R"(
 module dynamic_force;
-  logic [3:0] value;
+  logic [3:0] source;
+  wire [3:0] value = source;
   logic signed [31:0] index;
   initial begin
     force value[index] = 1'b1;

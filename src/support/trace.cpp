@@ -189,4 +189,32 @@ void trace(const TraceChannel channel, const std::string_view message)
     trace(channel, TraceLocation { }, message);
 }
 
+void append_lookup_mismatch_log(const char* const site) noexcept
+{
+    try {
+        const auto log = environment_variable("FSIM_VERIFY_MISMATCH_LOG");
+        if (!log || log->empty()) {
+            return;
+        }
+        auto out = native_fs::open_ofstream(
+            std::filesystem::path { *log }, std::ios::app);
+        if (!out) {
+            return;
+        }
+        out << site << '\t';
+#if defined(__linux__)
+        if (auto command = native_fs::open_ifstream(
+                std::filesystem::path { "/proc/self/cmdline" },
+                std::ios::in | std::ios::binary)) {
+            for (char c { }; command.get(c);) {
+                out.put(c == '\0' ? ' ' : c);
+            }
+        }
+#endif
+        out << '\n';
+    } catch (...) {
+        // The log is a sweep aid; verify mode reported the mismatch already.
+    }
+}
+
 } // namespace fsim::support

@@ -927,7 +927,8 @@ HierarchyBuilder::compiled_vhdl_component_port_signals(
                 context.architecture, no_defaults, working_signals,
                 context.working_read_only_signals, context.string_objects,
                 context.read_only_strings, context.container_objects,
-                context.read_only_containers, context.specialization_id,
+                context.read_only_containers,
+                design_.specializations_[context.specialization_id].processes,
                 context.concurrent_order, nullptr,
                 support::GeneratedObjectOrigin::local_signal,
                 context.child_occurrence, context.working_occurrence);

@@ -135,14 +135,14 @@ VhdlParser::parse_vhdl_component_configuration(
   auto component =
       expect_identifier(
           "component name in configuration");
-  auto component_name = vhdl_name(component.text);
+  auto component_name = vhdl_selected_part(component.text);
   // A component declared in a package may be named by a selected name
   // (IEEE 1076-2008 7.3.2.1).
   while (at(TokenKind::Dot) && at(TokenKind::Identifier, 1)) {
     (void)advance();
     component = advance();
     component_name += '.';
-    component_name += vhdl_name(component.text);
+    component_name += vhdl_selected_part(component.text);
   }
   result.component_name = std::move(component_name);
   // With maps but without `use`, the binding is incremental and relies on a
@@ -280,6 +280,7 @@ VhdlParser::parse_vhdl_block_configuration(
 
 DesignUnit VhdlParser::parse_vhdl_configuration(
     const Token& start) {
+  ExternalAliasUnit external_aliases{*this};
   DesignUnit unit;
   const VhdlDeclarationIndexes::Frame unit_declarations{
       declaration_indexes_, unit};

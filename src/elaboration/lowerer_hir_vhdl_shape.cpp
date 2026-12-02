@@ -5,12 +5,15 @@
 // elements and record elements below it. A shape is composed from the object
 // an expression names (its declared subtype, the actual a formal or port takes
 // its bounds from, an alias's object) and the selections applied to it.
+#include "fsim/semantic/lookup_verify.hpp"
 #include "fsim/semantic/vhdl_subtype_marks.hpp"
+#include "fsim/support/vhdl_identifier.hpp"
 #include "fsim/support/trace.hpp"
 #include "lowerer_internal.hpp"
 
 #include <limits>
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <iostream>
 #include <new>
@@ -1023,27 +1026,42 @@ std::optional<Lowerer::HirVhdlShape> Lowerer::compute_hir_vhdl_shape(
                     }
                 }
             }
-            // `obj.m1.m2`: the members of a record object, selected by name
-            // (IEEE 1076-2008 8.3).
-            if (source.text.find('.') != std::string::npos && declared
-                && declared->vhdl != nullptr && declared->vhdl->subtype) {
-                std::vector<std::string_view> segments;
-                for (std::string_view rest { source.text };;) {
-                    const auto separator = rest.find('.');
-                    segments.push_back(rest.substr(0U, separator));
-                    if (separator == std::string_view::npos) {
-                        break;
+            // `obj.m1.m2`: the members of a record object a selected name
+            // selects (IEEE 1076-2008 8.3), walked by the suffixes typing
+            // stored (Name::element_positions, all_suffixes), never by the
+            // name's text (gate BE H6). An expanded name of the whole object
+            // (`pkg.obj`) stores none and keeps the object's facts. The
+            // value: the new facts, or none to keep them.
+            if (declared && declared->vhdl != nullptr
+                && declared->vhdl->subtype) {
+                const auto keyed = [&]()
+                    -> std::optional<std::optional<HirVhdlShape>> {
+                    const auto steps = hir_vhdl_stored_suffixes(source);
+                    // A method of the object (`obj.m`, a mirror's `v.image`,
+                    // 5.6.2, 16.12) selects no element: its value has none
+                    // of the object's facts.
+                    const bool method = source.interpretation
+                            == semantic::vhdl::Interpretation::function_call
+                        && [&] {
+                               // The prefix is an object (6.4.2.1), not
+                               // the function itself (`pkg.f`).
+                               switch (declared->vhdl->form) {
+                               case Form::generic_constant:
+                               case Form::port:
+                               case Form::signal:
+                               case Form::constant:
+                               case Form::variable:
+                               case Form::file:
+                               case Form::alias:
+                                   return true;
+                               default:
+                                   return false;
+                               }
+                           }();
+                    if (steps.empty() && !method) {
+                        return std::nullopt;
                     }
-                    rest.remove_prefix(separator + 1U);
-                }
-                const auto root = std::ranges::find_if(segments,
-                    [&](const std::string_view segment) {
-                        return same_hir_identifier(
-                            segment, declared->vhdl->name, true);
-                    });
-                std::optional<HirVhdlShape> member;
-                if (root != segments.end() && std::next(root) != segments.end()) {
-                    member = hir_vhdl_subtype_shape(
+                    auto member = hir_vhdl_subtype_shape(
                         *declared->vhdl->subtype, scope);
                     if (member && facts) {
                         complete_shape(*member, *facts);
@@ -1052,58 +1070,31 @@ std::optional<Lowerer::HirVhdlShape> Lowerer::compute_hir_vhdl_shape(
                         // the shape to the object's facts.
                         member = facts;
                     }
-                    // The element each suffix selects: the position typing
-                    // stored (Name::element_positions, F-K-V111e; the
-                    // reserved word `all` has none), found among the
-                    // element constraints by the element's lexical
-                    // identifier (15.4.3), never by the suffix's spelling.
-                    const auto is_all = [](const std::string_view step) {
-                        return support::equal_ignoring_ascii_case(step, "all");
-                    };
-                    std::size_t suffixes { };
-                    for (auto step = std::next(root); step != segments.end();
-                         ++step) {
-                        suffixes += is_all(*step) ? 0U : 1U;
+                    if (method) {
+                        return member ? std::optional { std::optional {
+                                            HirVhdlShape { } } }
+                                      : std::optional {
+                                            std::optional<HirVhdlShape> { } };
                     }
-                    // Only an object of a record type has element suffixes
-                    // (8.3); the suffix of another object (a method of a
-                    // mirror object, 16.2.3, `v.image`) selects no element.
-                    const auto* const root_type
-                        = declared->vhdl->subtype->type_mark.target.valid()
-                        ? semantic::vhdl_base_type_definition(
-                              *specialized_hir_unit_,
-                              declared->vhdl->subtype->type_mark.target)
-                        : nullptr;
-                    const bool record_root = root_type != nullptr
-                        && root_type->form == semantic::vhdl::TypeForm::record;
-                    static const std::vector<std::uint32_t> no_positions;
-                    const auto& positions = source.referenced_name
-                            && record_root
-                        ? semantic::vhdl::stored_element_positions(
-                              *source.referenced_name, suffixes,
-                              "lowerer_hir_vhdl_shape.cpp: hir_vhdl_shape "
-                              "record member walk")
-                        : no_positions;
-                    auto next_position = positions.size() >= suffixes
-                        ? positions.size() - suffixes
-                        : positions.size();
                     const semantic::vhdl::SubtypeIndication* level
                         = &*declared->vhdl->subtype;
-                    for (auto step = std::next(root);
-                        member && step != segments.end(); ++step) {
+                    for (const auto& step : steps) {
+                        if (!member) {
+                            break;
+                        }
                         const semantic::vhdl::RecordElement* selected { };
-                        if (!is_all(*step) && level != nullptr
-                            && next_position < positions.size()) {
+                        if (!step.all && level != nullptr) {
                             const auto* const record
                                 = level->type_mark.target.valid()
                                 ? semantic::vhdl_base_type_definition(
                                       *specialized_hir_unit_,
                                       level->type_mark.target)
                                 : nullptr;
-                            const auto position = positions[next_position++];
                             if (record != nullptr
-                                && position < record->record_elements.size()) {
-                                selected = &record->record_elements[position];
+                                && step.position
+                                    < record->record_elements.size()) {
+                                selected
+                                    = &record->record_elements[step.position];
                             }
                         }
                         level = selected != nullptr ? &selected->subtype
@@ -1134,12 +1125,155 @@ std::optional<Lowerer::HirVhdlShape> Lowerer::compute_hir_vhdl_shape(
                         }
                         member = std::move(element);
                     }
+                    return std::optional { std::move(member) };
+                };
+                // The written spelling split outside extended identifiers
+                // (`s.\A.b\` has two parts, `\s.t\` one; 15.4.3).
+                const auto written_segments = [&] {
+                    return support::split_vhdl_selected_name(
+                        source.referenced_name
+                                && !source.referenced_name->spelling.empty()
+                            ? std::string_view {
+                                  source.referenced_name->spelling }
+                            : std::string_view { source.text });
+                };
+                const auto by_text = [&]()
+                    -> std::optional<std::optional<HirVhdlShape>> {
+                    const auto segments = written_segments();
+                    const auto root = std::ranges::find_if(segments,
+                        [&](const std::string_view segment) {
+                            // An extended identifier by its decoded
+                            // identity, exactly (15.4.3).
+                            return support::is_extended_vhdl_identifier(
+                                       segment)
+                                ? support::decode_vhdl_identifier(segment)
+                                    == declared->vhdl->name
+                                : same_hir_identifier(
+                                    segment, declared->vhdl->name, true);
+                        });
+                    std::optional<HirVhdlShape> member;
+                    if (root != segments.end() && std::next(root) != segments.end()) {
+                        member = hir_vhdl_subtype_shape(
+                            *declared->vhdl->subtype, scope);
+                        if (member && facts) {
+                            complete_shape(*member, *facts);
+                        } else if (!member) {
+                            // An open subtype (a contextual result's) leaves
+                            // the shape to the object's facts.
+                            member = facts;
+                        }
+                        // The element each suffix selects: the position typing
+                        // stored (Name::element_positions, F-K-V111e; the
+                        // reserved word `all` has none), found among the
+                        // element constraints by the element's lexical
+                        // identifier (15.4.3), never by the suffix's spelling.
+                        const auto is_all = [](const std::string_view step) {
+                            return support::equal_ignoring_ascii_case(step, "all");
+                        };
+                        std::size_t suffixes { };
+                        for (auto step = std::next(root); step != segments.end();
+                             ++step) {
+                            suffixes += is_all(*step) ? 0U : 1U;
+                        }
+                        // Only an object of a record type has element suffixes
+                        // (8.3); the suffix of another object (a method of a
+                        // mirror object, 16.2.3, `v.image`) selects no element.
+                        const auto* const root_type
+                            = declared->vhdl->subtype->type_mark.target.valid()
+                            ? semantic::vhdl_base_type_definition(
+                                  *specialized_hir_unit_,
+                                  declared->vhdl->subtype->type_mark.target)
+                            : nullptr;
+                        const bool record_root = root_type != nullptr
+                            && root_type->form == semantic::vhdl::TypeForm::record;
+                        static const std::vector<std::uint32_t> no_positions;
+                        const auto& positions = source.referenced_name
+                                && record_root
+                            ? semantic::vhdl::stored_element_positions(
+                                  *source.referenced_name, suffixes,
+                                  "lowerer_hir_vhdl_shape.cpp: hir_vhdl_shape "
+                                  "record member walk")
+                            : no_positions;
+                        auto next_position = positions.size() >= suffixes
+                            ? positions.size() - suffixes
+                            : positions.size();
+                        const semantic::vhdl::SubtypeIndication* level
+                            = &*declared->vhdl->subtype;
+                        for (auto step = std::next(root);
+                            member && step != segments.end(); ++step) {
+                            const semantic::vhdl::RecordElement* selected { };
+                            if (!is_all(*step) && level != nullptr
+                                && next_position < positions.size()) {
+                                const auto* const record
+                                    = level->type_mark.target.valid()
+                                    ? semantic::vhdl_base_type_definition(
+                                          *specialized_hir_unit_,
+                                          level->type_mark.target)
+                                    : nullptr;
+                                const auto position = positions[next_position++];
+                                if (record != nullptr
+                                    && position < record->record_elements.size()) {
+                                    selected = &record->record_elements[position];
+                                }
+                            }
+                            level = selected != nullptr ? &selected->subtype
+                                                        : nullptr;
+                            HirVhdlShape element;
+                            for (const auto& constraint : selected == nullptr
+                                     ? std::vector<ElementConstraint> { }
+                                     : constraints_below(
+                                           member->element_constraints,
+                                           semantic::vhdl::
+                                               record_element_identifier(
+                                                   *selected))) {
+                                if (constraint.path.empty()) {
+                                    for (const auto& range :
+                                        constraint.constraints) {
+                                        if (range.kind == RangeKind::array_index
+                                            && range.left && range.right) {
+                                            element.ranges.push_back(
+                                                HirPackedRange { *range.left,
+                                                    *range.right,
+                                                    range.descending });
+                                        }
+                                    }
+                                } else {
+                                    element.element_constraints.push_back(
+                                        constraint);
+                                }
+                            }
+                            member = std::move(element);
+                        }
+                    }
+                    // The old route (verify only).
+                    if (root == segments.end()
+                        || std::next(root) != segments.end()) {
+                        return std::optional { std::move(member) };
+                    }
+                    return std::nullopt;
+                };
+                auto result_facts = keyed();
+                if (semantic::lookup_verify_enabled()) {
+                    const auto old = written_segments().size() > 1U
+                        ? by_text()
+                        : std::nullopt;
+                    const auto summary = [](const auto& value) {
+                        return !value ? -2
+                            : !*value ? -1
+                                      : static_cast<int>((*value)->ranges.size()
+                                            * 1000U
+                                            + (*value)->element_constraints.size());
+                    };
+                    if (summary(old) != summary(result_facts)) {
+                        std::fprintf(stderr,
+                            "hir_vhdl_shape member walk: '%s' keyed %d text %d\n",
+                            source.text.c_str(), summary(result_facts),
+                            summary(old));
+                        semantic::lookup_mismatch("hir_vhdl_shape member walk");
+                    }
                 }
-                // A selected name ending at the object itself (`pkg.obj`)
-                // keeps the object's facts.
-                if (root == segments.end()
-                    || std::next(root) != segments.end()) {
-                    facts = std::move(member);
+                if (result_facts) {
+                    facts = std::move(*result_facts);
                 }
             }
         }

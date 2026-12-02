@@ -43,10 +43,10 @@ void ApplicationTestFixture::test_artifact_phase_semantics()
     static_assert(app::kSemanticStateSchema == 9);
     static_assert(app::kDesignIrStateSchema == 24);
     static_assert(app::kCompiledHirBundleSchema == 15);
-    static_assert(app::kSystemVerilogConstraintHirStateSchema == 53);
+    static_assert(app::kSystemVerilogConstraintHirStateSchema == 55);
     static_assert(app::kSystemVerilogCoverageStateSchema == 10);
     static_assert(app::kSystemVerilogUvmStateSchema == 3);
-    static_assert(app::kVhdlHirStateSchema == 36);
+    static_assert(app::kVhdlHirStateSchema == 38);
     const auto copy_artifact_tree = [](
                                         const std::filesystem::path& source_root,
                                         const std::filesystem::path& destination) {

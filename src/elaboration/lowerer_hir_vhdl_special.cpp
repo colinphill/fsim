@@ -1970,10 +1970,22 @@ std::vector<Lowerer::HirVhdlGlobalFile> Lowerer::bind_hir_vhdl_global_files(
             + (package ? std::string { "package" } : hierarchy_) + "@"
             + std::to_string(declaration_id->value()) + "."
             + declaration->name;
+        // By the occurrence and the declaration (gate BE H6); the name only
+        // names the storage.
+        if (!package && !occurrence_ && semantic::lookup_verify_enabled()) {
+            semantic::lookup_mismatch("VHDL file storage without occurrence");
+        }
         const auto storage_for = [&](const std::string& name,
-                                     const std::uint32_t width) {
-            auto found = design_.container_by_name_.find(name);
-            if (found == design_.container_by_name_.end()) {
+                                     const std::uint32_t width,
+                                     const std::uint8_t role) {
+            const auto storage_key = std::tuple { package
+                    ? ~std::uint64_t { }
+                    : static_cast<std::uint64_t>(
+                          occurrence_.value_or(OccurrenceId { }).value()),
+                std::vector<std::uint64_t> { },
+                static_cast<std::uint64_t>(declaration_id->value()), role };
+            auto found = design_.vhdl_support_storage_.find(storage_key);
+            if (found == design_.vhdl_support_storage_.end()) {
                 ContainerType type;
                 type.element_width = width;
                 type.two_state = true;
@@ -1993,13 +2005,15 @@ std::vector<Lowerer::HirVhdlGlobalFile> Lowerer::bind_hir_vhdl_global_files(
                     = support::GeneratedObjectOrigin::vhdl_support_storage;
                 design_.container_objects_.push_back(ContainerObject {
                     name, default_container_value(type), std::nullopt });
-                found = design_.container_by_name_.emplace(name, storage)
+                design_.container_by_name_.emplace(name, storage);
+                found = design_.vhdl_support_storage_
+                            .emplace(storage_key, storage)
                             .first;
             }
             return found->second;
         };
-        const auto flag_storage = storage_for(key + ".@opened", 1U);
-        const auto handle_storage = storage_for(key + ".@handle", 32U);
+        const auto flag_storage = storage_for(key + ".@opened", 1U, 0U);
+        const auto handle_storage = storage_for(key + ".@handle", 32U, 1U);
         const auto zero = load_integer(0, 32U, frontend::ValueDomain::Integer);
         const auto flag_container = allocate_container_register(
             design_.container_object_info_[flag_storage].type);
@@ -2127,8 +2141,25 @@ bool Lowerer::materialize_hir_vhdl_global_constant(
     const auto value_name = key + ".@value";
     const auto zero = load_integer(0, 32U, frontend::ValueDomain::Integer);
 
-    auto flag = design_.container_by_name_.find(flag_name);
-    if (flag == design_.container_by_name_.end()) {
+    // By the occurrence, instance path and declaration (gate BE H6); the
+    // names only name the storage.
+    if (!package && !occurrence_ && semantic::lookup_verify_enabled()) {
+        semantic::lookup_mismatch("VHDL constant storage without occurrence");
+    }
+    std::vector<std::uint64_t> instance_ids;
+    for (const auto instance : instance_path) {
+        instance_ids.push_back(static_cast<std::uint64_t>(instance.value()));
+    }
+    const auto storage_key = [&](const std::uint8_t role) {
+        return std::tuple { package
+                ? ~std::uint64_t { }
+                : static_cast<std::uint64_t>(
+                      occurrence_.value_or(OccurrenceId { }).value()),
+            instance_ids, static_cast<std::uint64_t>(declaration_id.value()),
+            role };
+    };
+    auto flag = design_.vhdl_support_storage_.find(storage_key(2U));
+    if (flag == design_.vhdl_support_storage_.end()) {
         ContainerType type;
         type.element_width = 1U;
         type.two_state = true;
@@ -2148,7 +2179,9 @@ bool Lowerer::materialize_hir_vhdl_global_constant(
             = support::GeneratedObjectOrigin::vhdl_support_storage;
         design_.container_objects_.push_back(ContainerObject {
             flag_name, default_container_value(type), std::nullopt });
-        flag = design_.container_by_name_.emplace(flag_name, storage).first;
+        design_.container_by_name_.emplace(flag_name, storage);
+        flag = design_.vhdl_support_storage_.emplace(storage_key(2U), storage)
+                   .first;
     }
     const auto flag_storage = flag->second;
     const auto flag_container = allocate_container_register(
@@ -2176,8 +2209,8 @@ bool Lowerer::materialize_hir_vhdl_global_constant(
         return false;
     }
     const auto value = local->second;
-    auto stored = design_.container_by_name_.find(value_name);
-    if (stored == design_.container_by_name_.end()) {
+    auto stored = design_.vhdl_support_storage_.find(storage_key(3U));
+    if (stored == design_.vhdl_support_storage_.end()) {
         ContainerType type;
         type.element_width
             = static_cast<std::uint32_t>(register_width(value));
@@ -2198,7 +2231,9 @@ bool Lowerer::materialize_hir_vhdl_global_constant(
             = support::GeneratedObjectOrigin::vhdl_support_storage;
         design_.container_objects_.push_back(ContainerObject {
             value_name, default_container_value(type), std::nullopt });
-        stored = design_.container_by_name_.emplace(value_name, storage).first;
+        design_.container_by_name_.emplace(value_name, storage);
+        stored = design_.vhdl_support_storage_.emplace(storage_key(3U), storage)
+                     .first;
     }
     const auto value_storage = stored->second;
     if (design_.container_object_info_[value_storage].type.element_width

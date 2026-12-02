@@ -4,6 +4,9 @@
 #include "fsim/support/trace.hpp"
 #include "fsim/frontend/systemverilog_standard_package.hpp"
 #include "lowerer_internal.hpp"
+#include "fsim/semantic/lookup_verify.hpp"
+
+#include <cstdio>
 #include "fsim/semantic/systemverilog_structure_image.hpp"
 
 namespace fsim::elaboration {
@@ -2565,81 +2568,155 @@ Lowerer::hir_systemverilog_value_type(
     if (source.kind != semantic::sv::ExpressionKind::name) {
         return std::nullopt;
     }
-    // A caller may drop trailing segments, such as a method name.
-    auto text = std::string_view { source.text };
-    for (std::size_t dropped { }; dropped < trailing_segments; ++dropped) {
-        const auto last = text.rfind('.');
-        if (last == std::string_view::npos) {
-            return std::nullopt;
+    // The type the name's text walks to: verify mode only (gate BE H6).
+    const auto by_text = [&]() -> std::optional<semantic::sv::TypeReference> {
+        // A caller may drop trailing segments, such as a method name.
+        auto text = std::string_view { source.text };
+        for (std::size_t dropped { }; dropped < trailing_segments; ++dropped) {
+            const auto last = text.rfind('.');
+            if (last == std::string_view::npos) {
+                return std::nullopt;
+            }
+            text = text.substr(0U, last);
         }
-        text = text.substr(0U, last);
-    }
-    const auto name_separator = text.find('.');
-    auto declaration_id = hir_referenced_declaration(expression_id);
-    if (!declaration_id && name_separator != std::string::npos) {
-        declaration_id = resolver.resolve_systemverilog(
-            text.substr(0U, name_separator),
-            source.scope,
-            [](const semantic::CompiledDeclarationView& candidate) {
-                return candidate.systemverilog != nullptr
-                    && candidate.systemverilog->type.has_value();
-            },
-            false).unique();
-    }
-    const auto declaration = declaration_id
-        ? specialized_hir_unit_->find_declaration(*declaration_id)
-        : std::nullopt;
-    if (!declaration || declaration->systemverilog == nullptr
-        || !declaration->systemverilog->type) {
-        return std::nullopt;
-    }
-    auto current = *declaration->systemverilog->type;
-    if (name_separator == std::string::npos) {
-        return current;
-    }
-    if (text.substr(0U, name_separator)
-        != declaration->systemverilog->name) {
-        return std::nullopt;
-    }
-    auto remaining = text.substr(name_separator + 1U);
-    while (!remaining.empty()) {
-        if (!current.target.target.valid()) {
-            current = resolver.effective_systemverilog_type(
-                current, declaration->systemverilog->scope)
-                          .value_or(current);
+        const auto name_separator = text.find('.');
+        auto declaration_id = hir_referenced_declaration(expression_id);
+        if (!declaration_id && name_separator != std::string::npos) {
+            declaration_id = resolver.resolve_systemverilog(
+                text.substr(0U, name_separator),
+                source.scope,
+                [](const semantic::CompiledDeclarationView& candidate) {
+                    return candidate.systemverilog != nullptr
+                        && candidate.systemverilog->type.has_value();
+                },
+                false).unique();
         }
-        auto definition = current.target.target.valid()
-            ? specialized_hir_unit_->find_type(current.target.target)
+        const auto declaration = declaration_id
+            ? specialized_hir_unit_->find_declaration(*declaration_id)
             : std::nullopt;
-        std::unordered_set<std::uint32_t> aliases;
-        while (definition && definition->systemverilog != nullptr
-            && definition->systemverilog->form
-                == semantic::sv::TypeForm::alias
-            && definition->systemverilog->base.target.target.valid()
-            && aliases.insert(definition->systemverilog->base.target
-                                  .target.value()).second) {
-            definition = specialized_hir_unit_->find_type(
-                definition->systemverilog->base.target.target);
-        }
-        if (!definition || definition->systemverilog == nullptr) {
+        if (!declaration || declaration->systemverilog == nullptr
+            || !declaration->systemverilog->type) {
             return std::nullopt;
         }
-        const auto separator = remaining.find('.');
-        const auto segment = remaining.substr(0U, separator);
-        const auto member = std::ranges::find(
-            definition->systemverilog->members, segment,
-            &semantic::sv::PackedMember::name);
-        if (member == definition->systemverilog->members.end()) {
+        auto current = *declaration->systemverilog->type;
+        if (name_separator == std::string::npos) {
+            return current;
+        }
+        if (text.substr(0U, name_separator)
+            != declaration->systemverilog->name) {
             return std::nullopt;
         }
-        current = *semantic::SystemVerilogMemberType {
-            current, member->type };
-        if (separator == std::string_view::npos) {
-            break;
+        auto remaining = text.substr(name_separator + 1U);
+        while (!remaining.empty()) {
+            if (!current.target.target.valid()) {
+                current = resolver.effective_systemverilog_type(
+                    current, declaration->systemverilog->scope)
+                              .value_or(current);
+            }
+            auto definition = current.target.target.valid()
+                ? specialized_hir_unit_->find_type(current.target.target)
+                : std::nullopt;
+            std::unordered_set<std::uint32_t> aliases;
+            while (definition && definition->systemverilog != nullptr
+                && definition->systemverilog->form
+                    == semantic::sv::TypeForm::alias
+                && definition->systemverilog->base.target.target.valid()
+                && aliases.insert(definition->systemverilog->base.target
+                                      .target.value()).second) {
+                definition = specialized_hir_unit_->find_type(
+                    definition->systemverilog->base.target.target);
+            }
+            if (!definition || definition->systemverilog == nullptr) {
+                return std::nullopt;
+            }
+            const auto separator = remaining.find('.');
+            const auto segment = remaining.substr(0U, separator);
+            const auto member = std::ranges::find(
+                definition->systemverilog->members, segment,
+                &semantic::sv::PackedMember::name);
+            if (member == definition->systemverilog->members.end()) {
+                return std::nullopt;
+            }
+            current = *semantic::SystemVerilogMemberType {
+                current, member->type };
+            if (separator == std::string_view::npos) {
+                break;
+            }
+            remaining.remove_prefix(separator + 1U);
         }
-        remaining.remove_prefix(separator + 1U);
+        return current;
+    };
+    // The object and members analysis recorded (gate BE H6): a selected
+    // name's data object (or scoped item, or function result, 13.4.1) and
+    // its member components; a simple name's own declaration. Components a
+    // caller drops (a method name) are not members.
+    std::optional<semantic::DeclarationId> declaration_id;
+    std::vector<std::string_view> members;
+    if (auto path = hir_data_object_path(source)) {
+        declaration_id = path->declaration;
+        members = std::move(path->members);
+    } else if (!source.member_select
+        && (!source.hierarchical
+            || source.hierarchical->components.size() < 2U)) {
+        declaration_id = hir_referenced_declaration(expression_id);
     }
-    return current;
+    const auto keyed = [&]() -> std::optional<semantic::sv::TypeReference> {
+        if (!declaration_id || members.size() < trailing_segments) {
+            return std::nullopt;
+        }
+        members.resize(members.size() - trailing_segments);
+        const auto declaration
+            = specialized_hir_unit_->find_declaration(*declaration_id);
+        if (!declaration || declaration->systemverilog == nullptr
+            || !declaration->systemverilog->type) {
+            return std::nullopt;
+        }
+        auto current = *declaration->systemverilog->type;
+        for (const auto segment : members) {
+            if (!current.target.target.valid()) {
+                current = resolver.effective_systemverilog_type(
+                    current, declaration->systemverilog->scope)
+                              .value_or(current);
+            }
+            auto definition = current.target.target.valid()
+                ? specialized_hir_unit_->find_type(current.target.target)
+                : std::nullopt;
+            std::unordered_set<std::uint32_t> aliases;
+            while (definition && definition->systemverilog != nullptr
+                && definition->systemverilog->form
+                    == semantic::sv::TypeForm::alias
+                && definition->systemverilog->base.target.target.valid()
+                && aliases.insert(definition->systemverilog->base.target
+                                      .target.value()).second) {
+                definition = specialized_hir_unit_->find_type(
+                    definition->systemverilog->base.target.target);
+            }
+            if (!definition || definition->systemverilog == nullptr) {
+                return std::nullopt;
+            }
+            const auto member = std::ranges::find(
+                definition->systemverilog->members, segment,
+                &semantic::sv::PackedMember::name);
+            if (member == definition->systemverilog->members.end()) {
+                return std::nullopt;
+            }
+            current = *semantic::SystemVerilogMemberType {
+                current, member->type };
+        }
+        return current;
+    }();
+    if (semantic::lookup_verify_enabled()) {
+        const auto old = by_text();
+        if (old.has_value() != keyed.has_value()
+            || (old && keyed && old->target.target != keyed->target.target)) {
+            std::fprintf(stderr,
+                "hir_systemverilog_value_type: '%s' keyed %s, text %s\n",
+                source.text.c_str(), keyed ? "type" : "none",
+                old ? "type" : "none");
+            semantic::lookup_mismatch("hir_systemverilog_value_type");
+        }
+    }
+    return keyed;
 }
 
 std::optional<Lowerer::HirEnumerationMethod>
@@ -2756,76 +2833,143 @@ Lowerer::hir_systemverilog_enumeration_method(
         }
         declaration_id = hir_referenced_declaration(source.operands.front());
     } else if (source.kind == semantic::sv::ExpressionKind::name) {
-        const auto separator = source.text.rfind('.');
-        const auto named = separator == std::string::npos
-            ? support::BuiltinMethod::none
-            : support::builtin_method_named(
-                  std::string_view { source.text }.substr(separator + 1U));
-        if (!enumeration_method(named)) {
-            return std::nullopt;
-        }
-        result.method = named;
-        declaration_id = hir_referenced_declaration(expression_id);
-        if (!declaration_id) {
-            const semantic::CompiledDeclarationPredicate object
-                = [](const semantic::CompiledDeclarationView& candidate) {
-                      return candidate.systemverilog != nullptr
-                          && candidate.systemverilog->type.has_value()
-                          && (candidate.systemverilog->form
-                                  == semantic::sv::DeclarationForm::variable
-                              || candidate.systemverilog->form
-                                  == semantic::sv::DeclarationForm::net
-                              || candidate.systemverilog->form
-                                  == semantic::sv::DeclarationForm::port);
-                  };
-            auto prefix = std::string_view { source.text }.substr(
-                0U, separator);
-            if (const auto scope = prefix.rfind("::");
-                prefix.find('.') != std::string_view::npos
-                && (scope == std::string_view::npos
-                    || scope < prefix.find('.'))) {
-                prefix = prefix.substr(0U, prefix.find('.'));
-            }
-            declaration_id = hir_resolver().resolve_systemverilog(
-                 prefix, source.scope, object, false)
-                                 .unique();
-        }
-        const auto declaration = declaration_id
-            ? specialized_hir_unit_->find_declaration(*declaration_id)
-            : std::nullopt;
-        // Only a direct `variable.method`, or `P::variable.method` for a
-        // package variable, or an enumeration member of a packed structure
-        // variable (`s.m.name`, IEEE 1800-2017 6.19.5, 7.2).
-        auto root = std::string_view { source.text }.substr(0U, separator);
-        if (const auto scope = root.rfind("::");
-            scope != std::string_view::npos) {
-            root.remove_prefix(scope + 2U);
-        }
-        if (const auto member_separator = root.find('.');
-            member_separator != std::string_view::npos) {
-            if (!declaration || declaration->systemverilog == nullptr
-                || declaration->systemverilog->name
-                    != root.substr(0U, member_separator)) {
+        // The receiver by the name's text: a package variable
+        // (`P::v.name`, no record until the scoped-name rework, R5) and
+        // the verify oracle (gate BE H6).
+        auto by_text = [&, result]() mutable
+            -> std::optional<HirEnumerationMethod> {
+            std::optional<semantic::DeclarationId> declaration_id;
+            const auto separator = source.text.rfind('.');
+            const auto named = separator == std::string::npos
+                ? support::BuiltinMethod::none
+                : support::builtin_method_named(
+                      std::string_view { source.text }.substr(separator + 1U));
+            if (!enumeration_method(named)) {
                 return std::nullopt;
             }
-            auto member = hir_systemverilog_member_path(
-                *declaration_id, root.substr(member_separator + 1U));
+            result.method = named;
+            declaration_id = hir_referenced_declaration(expression_id);
+            if (!declaration_id) {
+                const semantic::CompiledDeclarationPredicate object
+                    = [](const semantic::CompiledDeclarationView& candidate) {
+                          return candidate.systemverilog != nullptr
+                              && candidate.systemverilog->type.has_value()
+                              && (candidate.systemverilog->form
+                                      == semantic::sv::DeclarationForm::variable
+                                  || candidate.systemverilog->form
+                                      == semantic::sv::DeclarationForm::net
+                                  || candidate.systemverilog->form
+                                      == semantic::sv::DeclarationForm::port);
+                      };
+                auto prefix = std::string_view { source.text }.substr(
+                    0U, separator);
+                if (const auto scope = prefix.rfind("::");
+                    prefix.find('.') != std::string_view::npos
+                    && (scope == std::string_view::npos
+                        || scope < prefix.find('.'))) {
+                    prefix = prefix.substr(0U, prefix.find('.'));
+                }
+                declaration_id = hir_resolver().resolve_systemverilog(
+                     prefix, source.scope, object, false)
+                                     .unique();
+            }
+            const auto declaration = declaration_id
+                ? specialized_hir_unit_->find_declaration(*declaration_id)
+                : std::nullopt;
+            // Only a direct `variable.method`, or `P::variable.method` for a
+            // package variable, or an enumeration member of a packed structure
+            // variable (`s.m.name`, IEEE 1800-2017 6.19.5, 7.2).
+            auto root = std::string_view { source.text }.substr(0U, separator);
+            if (const auto scope = root.rfind("::");
+                scope != std::string_view::npos) {
+                root.remove_prefix(scope + 2U);
+            }
+            if (const auto member_separator = root.find('.');
+                member_separator != std::string_view::npos) {
+                if (!declaration || declaration->systemverilog == nullptr
+                    || declaration->systemverilog->name
+                        != root.substr(0U, member_separator)) {
+                    return std::nullopt;
+                }
+                auto member = hir_systemverilog_member_path(
+                    *declaration_id, root.substr(member_separator + 1U));
+                const auto type = member
+                    ? hir_systemverilog_value_type(expression_id, 1U)
+                    : std::nullopt;
+                if (!type) {
+                    return std::nullopt;
+                }
+                result.receiver_declaration = *declaration_id;
+                result.member = std::move(member);
+                return hir_systemverilog_enumeration_type_profile(
+                    std::move(result), *type,
+                    declaration->systemverilog->scope);
+            }
+            if (!declaration || declaration->systemverilog == nullptr
+                || declaration->systemverilog->name != root) {
+                return std::nullopt;
+            }
+            if (!declaration_id) {
+                return std::nullopt;
+            }
+            return hir_systemverilog_enumeration_profile(
+                std::move(result), *declaration_id);
+        };
+        if (source.text.find("::") != std::string::npos) {
+            return by_text();
+        }
+        // The data object and members analysis recorded (`e.name`,
+        // `s.m.name`, IEEE 1800-2023 6.19.5, 7.2): the last component is
+        // the method, the ones between are packed structure members.
+        const auto keyed = [&, result]() mutable
+            -> std::optional<HirEnumerationMethod> {
+            const auto path = hir_data_object_path(source);
+            if (!path || path->members.empty()) {
+                return std::nullopt;
+            }
+            result.method
+                = support::builtin_method_named(path->members.back());
+            if (!enumeration_method(result.method)) {
+                return std::nullopt;
+            }
+            if (path->members.size() == 1U) {
+                return hir_systemverilog_enumeration_profile(
+                    std::move(result), path->declaration);
+            }
+            auto member = hir_systemverilog_member_path(path->declaration,
+                path->components.subspan(1U, path->components.size() - 2U));
             const auto type = member
                 ? hir_systemverilog_value_type(expression_id, 1U)
                 : std::nullopt;
-            if (!type) {
+            const auto declaration
+                = specialized_hir_unit_->find_declaration(path->declaration);
+            if (!type || !declaration || declaration->systemverilog == nullptr) {
                 return std::nullopt;
             }
-            result.receiver_declaration = *declaration_id;
+            result.receiver_declaration = path->declaration;
             result.member = std::move(member);
             return hir_systemverilog_enumeration_type_profile(
-                std::move(result), *type,
-                declaration->systemverilog->scope);
+                std::move(result), *type, declaration->systemverilog->scope);
+        }();
+        if (semantic::lookup_verify_enabled()) {
+            const auto old = by_text();
+            if (old.has_value() != keyed.has_value()
+                || (old && keyed
+                    && (old->method != keyed->method
+                        || old->receiver_declaration
+                            != keyed->receiver_declaration
+                        || old->member.has_value() != keyed->member.has_value()
+                        || old->names != keyed->names))) {
+                std::fprintf(stderr,
+                    "hir_systemverilog_enumeration_method: '%s' keyed %s, "
+                    "text %s\n",
+                    source.text.c_str(), keyed ? "found" : "none",
+                    old ? "found" : "none");
+                semantic::lookup_mismatch(
+                    "hir_systemverilog_enumeration_method");
+            }
         }
-        if (!declaration || declaration->systemverilog == nullptr
-            || declaration->systemverilog->name != root) {
-            return std::nullopt;
-        }
+        return keyed;
     } else {
         return std::nullopt;
     }

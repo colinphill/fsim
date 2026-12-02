@@ -777,6 +777,8 @@ namespace systemverilog_hir_detail {
         output.marker = input.marker;
         output.marker_argument = input.marker_argument;
         output.builtin_method = input.builtin_method;
+        output.member_call
+            = systemverilog_hir_detail::systemverilog_member_call(input, span);
         if (input.kind == frontend::ExpressionKind::Index) {
             output.hierarchical = systemverilog_hir_detail::
                 systemverilog_dotted_name(input, span);
@@ -789,6 +791,22 @@ namespace systemverilog_hir_detail {
                 input.systemverilog_source_order);
             output.hierarchical = systemverilog_hir_detail::
                 systemverilog_dotted_name(input, span);
+            output.item_member = systemverilog_hir_detail::
+                systemverilog_scoped_item_member(input, span);
+            output.member_select = output.item_member.has_value();
+            // The item of `pkg::obj.m`: its name's selection, which the
+            // linker keeps through library objects (gate BE H6).
+            if (const auto item_spelling = output.item_member
+                        && !output.item_member->components.empty()
+                    ? systemverilog_hir_detail::
+                          systemverilog_scoped_item_spelling(input)
+                    : std::nullopt) {
+                auto item = name(*item_spelling, input.span, scope,
+                    input.systemverilog_source_order);
+                auto& target = output.item_member->components.front().name;
+                target.selected = item.selected;
+                target.overloads = std::move(item.overloads);
+            }
             // `C::T` in C: T itself (IEEE 1800-2023 8.25.1).
             if (!output.referenced_name->selected) {
                 if (const auto scoped = systemverilog_hir_detail::
@@ -814,6 +832,23 @@ namespace systemverilog_hir_detail {
                     output.referenced_name->overloads.assign(1U, *parameter);
                     output.referenced_name->selected = *parameter;
                     output.referenced_name->class_scoped = true;
+                }
+            }
+        }
+        // The constant selects of a dotted name's components (`a[1]` in
+        // `u.a[1].m`, IEEE 1800-2023 23.6; gate BE H6).
+        if (output.hierarchical
+            && output.hierarchical->components.size()
+                == input.name_components.size()) {
+            for (std::size_t position { };
+                 position < input.name_components.size(); ++position) {
+                for (const auto& index :
+                    input.name_components[position].indices) {
+                    if (const auto index_id
+                        = expression(index, scope, expression_origin)) {
+                        output.hierarchical->components[position]
+                            .indices.push_back(*index_id);
+                    }
                 }
             }
         }
@@ -1946,7 +1981,11 @@ namespace systemverilog_hir_detail {
                     name(input_member.name, input_member.span, output.scope),
                     direction(input_member.direction),
                     source(input_member.span),
-                    input_member.alias });
+                    input_member.alias,
+                    input_member.expression
+                        ? expression(*input_member.expression, output.scope,
+                              modport.origin)
+                        : std::nullopt });
             }
             output.modports.push_back(std::move(modport));
         }

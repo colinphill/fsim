@@ -38,10 +38,16 @@ std::vector<Sensitivity> VerilogParser::parse_sensitivity() {
     const auto source_order = systemverilog_source_order();
     const auto signal = advance();
     std::string signal_name = signal.text;
+    // Its components, so analysis records a hierarchical name
+    // (`@top.e`, IEEE 1800-2023 9.4.2, 23.6; gate BE H6).
+    support::RareVector<NameComponent> components;
+    components.push_back({signal.text, false});
     while (match(TokenKind::Dot)) {
+      const auto component
+          = expect_identifier("selected sensitivity signal");
       signal_name += '.';
-      signal_name +=
-          expect_identifier("selected sensitivity signal").text;
+      signal_name += component.text;
+      components.push_back({component.text, false});
     }
     if (signal_name.find('.') == std::string::npos) {
       // An event control may name a sequence (`@seq`), resolved later.
@@ -49,10 +55,12 @@ std::vector<Sensitivity> VerilogParser::parse_sensitivity() {
       note_implicit_net_reference(signal);
       implicit_net_context_ = saved_context;
     }
-    sensitivities.push_back(
-        Sensitivity{
-            EdgeKind::Any, std::move(signal_name), signal.span, {},
-            source_order});
+    Sensitivity sensitivity{
+        EdgeKind::Any, std::move(signal_name), signal.span, {}, source_order};
+    if (components.size() > 1U) {
+      sensitivity.signal_components = std::move(components);
+    }
+    sensitivities.push_back(std::move(sensitivity));
     return sensitivities;
   }
   expect(TokenKind::LeftParen, "'(' after '@'", "FSIM-SV-PARSE-014");

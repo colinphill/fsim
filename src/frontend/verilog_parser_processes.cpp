@@ -2377,23 +2377,23 @@ std::optional<Statement> VerilogParser::parse_statement_unhoisted()
                 class_selection->spelling = name;
             }
             // The name's identifiers, as analysis records a selected name
-            // (gate BE H3); none once an index or a specialization is in it.
+            // (gate BE H3), each with its literal index (`g[1].t`, an
+            // element of a generate loop or instance array, 23.6; gate BE
+            // H6); none once a specialization is in it.
             support::RareVector<NameComponent> components;
-            bool indexed = class_selection != nullptr;
+            const bool indexed = class_selection != nullptr;
             components.push_back({ std::string { start.text }, false });
             while (at(TokenKind::Scope) || at(TokenKind::Dot)
                 || skip_scope_index(0U)) {
                 if (at(TokenKind::LeftBracket)) {
-                    indexed = true;
-                    std::size_t depth { };
-                    do {
-                        if (at(TokenKind::LeftBracket)) {
-                            ++depth;
-                        } else if (at(TokenKind::RightBracket)) {
-                            --depth;
-                        }
-                        name += advance().text;
-                    } while (depth != 0U && !at_end());
+                    // skip_scope_index admits only `[number]`.
+                    name += advance().text;
+                    const auto index = advance();
+                    name += index.text;
+                    components.back().indices.push_back(Expression {
+                        ExpressionKind::IntegerLiteral, index.text, { },
+                        index.span });
+                    name += advance().text;
                     continue;
                 }
                 const auto separator = advance();

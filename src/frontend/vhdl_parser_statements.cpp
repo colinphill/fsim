@@ -808,10 +808,10 @@ VhdlParser::parse_vhdl_procedure_call() {
   }
   const auto start_position = position();
   const auto start = advance();
-  std::string name = vhdl_name(start.text);
+  std::string name = vhdl_selected_part(start.text);
   while (match(TokenKind::Dot)) {
     name += '.';
-    name += vhdl_name(
+    name += vhdl_selected_part(
         expect_identifier("selected procedure name").text);
   }
 
@@ -862,7 +862,7 @@ VhdlParser::parse_vhdl_procedure_call() {
             && at(TokenKind::Arrow, 1)) {
           saw_named = true;
           association.formal =
-              vhdl_name(advance().text);
+              vhdl_selected_part(advance().text);
           advance();
           association.value = parse_expression();
         } else {

@@ -12,6 +12,7 @@
 #include "fsim/semantic/compiled_design_specialization.hpp"
 #include "fsim/semantic/compiled_design_vhdl_analysis_stamp.hpp"
 #include "fsim/semantic/model.hpp"
+#include "fsim/support/vhdl_identifier.hpp"
 #include "fsim/semantic/systemverilog_hir.hpp"
 #include "fsim/semantic/vhdl_hir.hpp"
 
@@ -256,6 +257,7 @@ ElaborationResult elaborate_impl(
                     return std::isgraph(character) != 0;
                 });
         if (!escaped_alias
+            && !support::vhdl_extended_target_alias(root.target, root.alias)
             && (root.alias.empty()
                 || (std::isalpha(
                         static_cast<unsigned char>(root.alias.front())) == 0

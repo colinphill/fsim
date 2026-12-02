@@ -6,6 +6,7 @@
 #include "fsim/frontend/coverage_source_control.hpp"
 
 #include <algorithm>
+#include <cstdio>
 #include <cctype>
 #include <map>
 #include <optional>
@@ -96,6 +97,9 @@ namespace {
         semantic::SourceSpanId source;
         std::optional<SignalId> signal;
         bool memory { };
+        // The declaration, whose storage in the instance occurrence is the
+        // signal when `signal` is unset (gate BE H6).
+        std::optional<semantic::DeclarationId> declaration { };
     };
 
     bool toggle_domain(const frontend::ValueDomain domain) noexcept
@@ -213,9 +217,18 @@ void HierarchyBuilder::record_vhdl_toggle_coverage_signals(
     visit_vhdl_toggle_declarations(*compiled_, entity, architecture,
         [&](const semantic::vhdl::Declaration& declaration) {
             const auto name = lower_ascii(declaration.name);
-            const auto found = signals.find(name);
-            if (found != signals.end()) {
-                recorded.emplace(name, found->second);
+            // The object by its declaration (gate BE H6).
+            const auto* const keyed
+                = signals.find_storage(vhdl_object_key(declaration.id));
+            if (semantic::lookup_verify_enabled()) {
+                const auto found = signals.find(name);
+                if (found != signals.end()
+                    && (keyed == nullptr || *keyed != found->second)) {
+                    semantic::lookup_mismatch("VHDL toggle coverage signal");
+                }
+            }
+            if (keyed != nullptr) {
+                recorded.emplace(name, *keyed);
             }
         });
 }
@@ -263,7 +276,8 @@ void HierarchyBuilder::append_toggle_coverage_monitors()
                 candidates.push_back({ declaration.name, declaration.source,
                     std::nullopt,
                     declaration.type
-                        && !declaration.type->unpacked_dimensions.empty() });
+                        && !declaration.type->unpacked_dimensions.empty(),
+                    id });
             }
         } else if (specialization.language == frontend::Language::Vhdl2008
             && unit->vhdl != nullptr
@@ -312,11 +326,29 @@ void HierarchyBuilder::append_toggle_coverage_monitors()
                 continue;
             }
             auto signal = candidate.signal;
-            if (!signal) {
-                const auto named = design_.signal_by_name_.find(
-                    specialization.instance + "." + candidate.name);
-                if (named != design_.signal_by_name_.end()) {
-                    signal = named->second;
+            if (!signal && candidate.declaration) {
+                // The declaration's storage in the instance (gate BE H6).
+                if (const auto* const found = specialization.occurrence
+                        ? find_occurrence_storage(design_.occurrences_,
+                              design_.declaration_signals_,
+                              specialization.occurrence,
+                              *candidate.declaration, StorageRole::value)
+                        : nullptr) {
+                    signal = *found;
+                }
+                if (semantic::lookup_verify_enabled()) {
+                    const auto named = design_.signal_by_name_.find(
+                        specialization.instance + "." + candidate.name);
+                    if (named != design_.signal_by_name_.end()
+                        && named->second != signal) {
+                        std::fprintf(stderr,
+                            "toggle coverage '%s.%s': keyed %d, path %u\n",
+                            specialization.instance.c_str(),
+                            candidate.name.c_str(),
+                            signal ? static_cast<int>(*signal) : -1,
+                            static_cast<unsigned>(named->second));
+                        semantic::lookup_mismatch("toggle coverage signal");
+                    }
                 }
             }
             if (!signal || *signal >= design_.signal_info_.size()) {

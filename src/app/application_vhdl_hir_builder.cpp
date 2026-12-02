@@ -434,8 +434,15 @@ void VhdlHirBuilder::add_interface_type_parts(vh::SubtypeIndication& owner,
             output.target.spelling += input.vhdl_architecture_name_spelling;
             output.target.spelling += ')';
         }
+        // The canonical text from the written spelling (a basic identifier
+        // folded, an extended one as written, 15.4.3), as written_name
+        // gives it: the decoded unit_name loses `\a.b\` (gate BE H6 risk
+        // probe v09).
+        output.target.canonical
+            = support::canonical_vhdl_spelling(output.target.spelling);
     }
     output.name = input.name;
+    output.spelling = input.vhdl_name_spelling;
     output.generic_map = associations(
         input.parameter_overrides, scope, instance_origin);
     output.port_map = associations(
@@ -483,7 +490,8 @@ void VhdlHirBuilder::add_interface_type_parts(vh::SubtypeIndication& owner,
     const std::string_view scope_name,
     const semantic::SourceSpanId span,
     const semantic::OriginId scope_origin,
-    const semantic::ScopeRole role)
+    const semantic::ScopeRole role,
+    const std::string_view spelling)
 {
     return model_.add_scope(
         scope_unit(parent_scope),
@@ -491,7 +499,8 @@ void VhdlHirBuilder::add_interface_type_parts(vh::SubtypeIndication& owner,
         std::string { scope_name },
         span,
         scope_origin,
-        role);
+        role,
+        std::string { spelling });
 }
 
 [[nodiscard]] semantic::DeclarationId VhdlHirBuilder::add_function_argument(
@@ -1157,7 +1166,8 @@ void VhdlHirBuilder::add_generate_body(
     const auto process_scope = nested_scope(
         parent_scope, process_name, process_source, process_origin,
         input.name.empty() ? semantic::ScopeRole::unnamed_process
-                           : semantic::ScopeRole::named);
+                           : semantic::ScopeRole::named,
+        input.vhdl_label_spelling);
     const auto id = model_.add_process_identity(
         process_scope,
         process_name,
@@ -1218,7 +1228,8 @@ void VhdlHirBuilder::add_generate_body(
     vh::GenerateRegion output;
     output.declaration = declaration_id;
     output.scope = nested_scope(
-        parent_scope, label, declaration_source, declaration_origin);
+        parent_scope, label, declaration_source, declaration_origin,
+        semantic::ScopeRole::named, input.vhdl_label_spelling);
     switch (input.kind) {
     case frontend::GenerateKind::StaticBlock:
         output.kind = vh::GenerateKind::block;
@@ -1247,10 +1258,15 @@ void VhdlHirBuilder::add_generate_body(
         input.condition, output.scope, declaration_origin);
     output.iteration = expression(
         input.iteration, output.scope, declaration_origin);
+    // A block header's actuals are evaluated in the context of the
+    // enclosing declarative region (IEEE 1076-2008 11.2): an actual of its
+    // port map never denotes a formal of the same block (11.2 NOTE 2), so
+    // `port map (s => s)` names the enclosing `s`. The formals are the
+    // block's by analysis (resolve_block_formals), not by this scope.
     output.generic_map = associations(
         input.block_generic_map, parent_scope, declaration_origin);
     output.port_map = associations(
-        input.block_port_map, output.scope, declaration_origin);
+        input.block_port_map, parent_scope, declaration_origin);
     output.source = declaration_source;
     output.origin = declaration_origin;
     declaration(declaration_id).nested_scope = output.scope;

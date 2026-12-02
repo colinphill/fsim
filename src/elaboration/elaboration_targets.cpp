@@ -853,12 +853,19 @@ std::vector<UnitResolutionCandidate> resolve_unit_candidates(
     }
     // BD2 E1 R1b: architectures are named by primary_name, configurations
     // by name; merge the two supersets into table order (each unit once),
-    // then the old predicate unchanged.
+    // then the predicate. The units store decoded names with an extended
+    // flag, so the indexes take the decoded spelling and the predicate
+    // compares identities: an extended identifier is case-sensitive and
+    // distinct from every basic one (IEEE 1076-2008 15.4.3; gate BE H6
+    // risk probe v10).
+    const auto decoded = support::is_extended_vhdl_identifier(name)
+        ? support::decode_vhdl_identifier(name)
+        : std::string { name };
     std::vector<std::uint32_t> vhdl_positions(
-        compiled.vhdl_units_with_primary_name_ignoring_case(name).begin(),
-        compiled.vhdl_units_with_primary_name_ignoring_case(name).end());
+        compiled.vhdl_units_with_primary_name_ignoring_case(decoded).begin(),
+        compiled.vhdl_units_with_primary_name_ignoring_case(decoded).end());
     if (include_vhdl_configurations) {
-        const auto named = compiled.vhdl_units_named_ignoring_case(name);
+        const auto named = compiled.vhdl_units_named_ignoring_case(decoded);
         vhdl_positions.insert(
             vhdl_positions.end(), named.begin(), named.end());
     }
@@ -875,11 +882,13 @@ std::vector<UnitResolutionCandidate> resolve_unit_candidates(
             }
             const bool vhdl_architecture =
                 unit.kind == semantic::vhdl::UnitKind::architecture
-                && equal_ignoring_ascii_case(unit.primary_name, name);
+                && support::vhdl_name_matches_spelling(
+                    unit.primary_name, unit.extended_primary_name, name);
             const bool vhdl_configuration =
                 include_vhdl_configurations
                 && unit.kind == semantic::vhdl::UnitKind::configuration
-                && equal_ignoring_ascii_case(unit.name, name);
+                && support::vhdl_name_matches_spelling(
+                    unit.name, unit.extended_name, name);
             return vhdl_architecture || vhdl_configuration;
         },
         "elaboration_targets.cpp:resolve_unit_candidates: vhdl units");
@@ -967,69 +976,6 @@ std::string format_resolution_candidates(
         output << candidates[index].identity;
     }
     return output.str();
-}
-
-std::optional<semantic::CompiledUnitView> choose_same_language_instance(
-    const semantic::CompiledDesign& compiled,
-    const semantic::CompiledUnitView parent,
-    const std::string_view name) {
-    if (parent.vhdl != nullptr) {
-        auto primary = name;
-        std::optional<std::string_view> architecture;
-        if (const auto open = primary.find('(');
-            open != std::string_view::npos && primary.back() == ')') {
-            architecture = primary.substr(
-                open + 1, primary.size() - open - 2);
-            primary = primary.substr(0, open);
-        }
-        std::optional<std::string_view> selected_library;
-        if (const auto dot = primary.rfind('.');
-            dot != std::string_view::npos) {
-            selected_library = primary.substr(0, dot);
-            primary.remove_prefix(dot + 1);
-        }
-        const auto desired_library = selected_library.value_or(
-            std::string_view{parent.vhdl->library});
-        // BD2 E1 R1b: the units of this primary name ignoring ASCII case
-        // (table order), then the predicate.
-        for (const auto position : passing_positions(
-                 compiled.vhdl_units().size(),
-                 compiled.vhdl_units_with_primary_name_ignoring_case(primary),
-                 [&](const std::size_t position) {
-                     const auto& unit = compiled.vhdl_units()[position];
-                     return unit.kind == semantic::vhdl::UnitKind::architecture
-                         && equal_ignoring_ascii_case(
-                             unit.primary_name, primary)
-                         && (desired_library.empty() || unit.library.empty()
-                             || equal_ignoring_ascii_case(
-                                 unit.library, desired_library))
-                         && (!architecture
-                             || equal_ignoring_ascii_case(
-                                 unit.name, *architecture));
-                 },
-                 "elaboration_targets.cpp:choose_same_language_instance: "
-                 "architectures")) {
-            return unit_view(compiled, compiled.vhdl_units()[position]);
-        }
-        return std::nullopt;
-    }
-    if (parent.systemverilog == nullptr) {
-        return std::nullopt;
-    }
-    static constexpr std::array instance_kinds {
-        semantic::sv::UnitKind::module,
-        semantic::sv::UnitKind::interface,
-        semantic::sv::UnitKind::program,
-    };
-    for (const auto view : systemverilog_unit_candidates(
-             compiled, name, instance_kinds, false,
-             SystemVerilogLibraryMatch::empty_is_wildcard,
-             parent.systemverilog->library)) {
-        if (view.language == parent.language) {
-            return view;
-        }
-    }
-    return std::nullopt;
 }
 
 std::string unit_identity(const semantic::CompiledUnitView unit) {

@@ -133,7 +133,7 @@ Capture run_once(
       == fsim::runtime::SystemVerilogVpiIteratorError::None);
   assert(saw_procedural_driver && saw_disambiguated_driver);
 
-  constexpr std::array<std::string_view, 73> names {
+  constexpr std::array<std::string_view, 66> names {
       "procedural_assignments.delayed_nba",
       "procedural_assignments.delayed_blocking",
       "procedural_assignments.event_blocking",
@@ -187,10 +187,6 @@ Capture run_once(
       "procedural_assignments.proc_still_replaced",
       "procedural_assignments.proc_deassigned",
       "procedural_assignments.proc_active",
-      "procedural_assignments.proc_selected",
-      "procedural_assignments.proc_selected_initial",
-      "procedural_assignments.proc_selected_reactive",
-      "procedural_assignments.proc_selected_after",
       "procedural_assignments.concat_blocking",
       "procedural_assignments.concat_forced",
       "procedural_assignments.concat_released",
@@ -203,20 +199,14 @@ Capture run_once(
       "procedural_assignments.wide_proc_reactive_high",
       "procedural_assignments.wide_proc_reactive_low",
       "procedural_assignments.wide_proc_deassigned_high",
-      "procedural_assignments.wide_proc_deassigned_low",
-      "procedural_assignments.wide_selected_initial",
-      "procedural_assignments.wide_selected_reactive",
-      "procedural_assignments.wide_selected_deassigned"
+      "procedural_assignments.wide_proc_deassigned_low"
   };
   constexpr std::array<std::uint32_t, names.size()> widths {
       1, 1, 1, 1, 1, 1, 4, 4, 1, 1, 8, 8, 8, 8, 1,
-      16, 16, 16, 16, 16, 32,
-      8, 8, 8, 1, 32,
-      4, 4, 4, 4, 4, 4, 4, 4, 8, 4, 4, 4,
-      1, 3, 4, 4, 4, 1, 1, 2,
-      4, 4, 4, 4, 4, 4, 4, 8, 8, 8, 8,
-      8, 8, 8, 8, 8, 8, 3,
-      64, 64, 64, 64, 64, 64, 64, 64, 64
+      16, 16, 16, 16, 16, 32, 8, 8, 8, 1, 32, 4, 4, 4, 4,
+      4, 4, 4, 4, 8, 4, 4, 4, 1, 3, 4, 4, 4, 1, 1,
+      2, 4, 4, 4, 4, 4, 4, 4, 8, 8, 8, 8, 8, 8, 3,
+      64, 64, 64, 64, 64, 64
   };
   std::array<fsim::runtime::simir::SignalId, names.size()> signals{};
   std::array<fsim::runtime::VcdSignal, names.size()> vcd_signals{};
@@ -409,11 +399,11 @@ void verify_reference(const Capture& capture) {
          == "00000000000000000000000000000001");
   assert(final_value("procedural_assignments.force_first") == "1110");
   assert(final_value("procedural_assignments.force_masked") == "0111");
-  // A released variable keeps its forced value until the next procedural
-  // assignment (IEEE 1800-2023 10.6.2).
-  assert(final_value("procedural_assignments.force_partial") == "0111");
-  assert(final_value("procedural_assignments.force_released") == "0111");
-  assert(final_value("procedural_assignments.forced_selected") == "0111");
+  // A released net bit takes its driver's value again (IEEE 1800-2023
+  // 10.6.2; values verified on xsim).
+  assert(final_value("procedural_assignments.force_partial") == "0011");
+  assert(final_value("procedural_assignments.force_released") == "0001");
+  assert(final_value("procedural_assignments.forced_selected") == "0001");
   assert(final_value("procedural_assignments.whole_masked") == "1010");
   assert(final_value("procedural_assignments.whole_released") == "1010");
   assert(final_value("procedural_assignments.forced_whole") == "1010");
@@ -422,11 +412,11 @@ void verify_reference(const Capture& capture) {
   assert(final_value("procedural_assignments.delayed_compound") == "0010");
   // event_compound and event_vector use `+= @(...)`, which the
   // operator_assignment grammar does not allow (A.6.2); not asserted.
-  assert(final_value("procedural_assignments.dynamic_forced") == "0101");
+  assert(final_value("procedural_assignments.dynamic_forced") == "0001");
   assert(
       final_value("procedural_assignments.dynamic_force_masked") == "0101");
   assert(
-      final_value("procedural_assignments.dynamic_force_released") == "0101");
+      final_value("procedural_assignments.dynamic_force_released") == "0001");
   assert(final_value("procedural_assignments.edge_positive") == "1");
   assert(final_value("procedural_assignments.edge_negative") == "1");
   assert(final_value("procedural_assignments.edge_mixed_state") == "11");
@@ -438,16 +428,6 @@ void verify_reference(const Capture& capture) {
       final_value("procedural_assignments.proc_still_replaced") == "0101");
   assert(final_value("procedural_assignments.proc_deassigned") == "0101");
   assert(final_value("procedural_assignments.proc_active") == "1011");
-  assert(final_value("procedural_assignments.proc_selected") == "00101000");
-  assert(
-      final_value("procedural_assignments.proc_selected_initial")
-      == "11010111");
-  assert(
-      final_value("procedural_assignments.proc_selected_reactive")
-      == "11101011");
-  assert(
-      final_value("procedural_assignments.proc_selected_after")
-      == "00101000");
   assert(final_value("procedural_assignments.concat_blocking") == "10101011");
   assert(final_value("procedural_assignments.concat_forced") == "00111100");
   assert(final_value("procedural_assignments.concat_released") == "00111100");
@@ -467,12 +447,6 @@ void verify_reference(const Capture& capture) {
       == final_value("procedural_assignments.wide_proc_reactive_high"));
   assert(final_value("procedural_assignments.wide_proc_deassigned_low")
       == final_value("procedural_assignments.wide_proc_reactive_low"));
-  assert(final_value("procedural_assignments.wide_selected_initial")
-      == "0000000100100011010001010110011110001001101010111100110111101111");
-  assert(final_value("procedural_assignments.wide_selected_reactive")
-      == "1111111011011100101110101001100001110110010101000011001000010000");
-  assert(final_value("procedural_assignments.wide_selected_deassigned")
-      == final_value("procedural_assignments.wide_selected_reactive"));
   assert(
       capture.debugger.find(
           "procedural_assignments.dynamic_partial = 1001001000110100")
@@ -483,7 +457,7 @@ void verify_reference(const Capture& capture) {
       != std::string::npos);
   assert(
       capture.debugger.find(
-          "procedural_assignments.force_partial = 0111")
+          "procedural_assignments.force_partial = 0011")
       != std::string::npos);
   assert(
       capture.debugger.find(
@@ -574,7 +548,10 @@ module procedural_assignments;
   logic [7:0] pre_result;
   logic selected_post_result;
   logic signed [31:0] expr_calls;
-  logic [3:0] forced_selected;
+  // Bit and part forces act on nets (IEEE 1800-2023 10.6.2: never on a
+  // select of a variable).
+  logic [3:0] forced_source;
+  wire [3:0] forced_selected = forced_source;
   logic [3:0] force_first;
   logic [3:0] force_masked;
   logic [3:0] force_partial;
@@ -588,7 +565,8 @@ module procedural_assignments;
   logic [3:0] event_vector;
   logic cross_slot;
   logic [2:0] inactive_nba;
-  logic [3:0] dynamic_forced;
+  logic [3:0] dynamic_source;
+  wire [3:0] dynamic_forced = dynamic_source;
   logic [3:0] dynamic_force_masked;
   logic [3:0] dynamic_force_released;
   logic signed [31:0] force_index;
@@ -606,11 +584,6 @@ module procedural_assignments;
   logic [3:0] proc_still_replaced;
   logic [3:0] proc_deassigned;
   logic [3:0] proc_active;
-  logic [3:0] proc_selected_source;
-  logic [7:0] proc_selected;
-  logic [7:0] proc_selected_initial;
-  logic [7:0] proc_selected_reactive;
-  logic [7:0] proc_selected_after;
   logic [3:0] concat_left;
   logic [3:0] concat_right;
   logic [7:0] concat_source;
@@ -635,9 +608,6 @@ module procedural_assignments;
   logic [63:0] wide_proc_reactive_low;
   logic [63:0] wide_proc_deassigned_high;
   logic [63:0] wide_proc_deassigned_low;
-  logic [63:0] wide_selected_initial;
-  logic [63:0] wide_selected_reactive;
-  logic [63:0] wide_selected_deassigned;
   logic [3:0] compound_rhs;
   logic signed [31:0] event_index;
 
@@ -722,31 +692,36 @@ module procedural_assignments;
     pre_result = ++expr_value;
     expr_calls = 0;
     selected_post_result = expr_value[next_expr_index()]++;
-    forced_selected = 4'b1010;
-    force forced_selected[2:1] = 2'b11;
-    force_first = forced_selected;
-    forced_selected = 4'b0001;
-    force_masked = forced_selected;
-    release forced_selected[2];
-    force_partial = forced_selected;
-    release forced_selected[1];
-    force_released = forced_selected;
     forced_whole = 4'b1111;
     force forced_whole = 4'b1010;
     forced_whole = 4'b0101;
     whole_masked = forced_whole;
     release forced_whole;
     whole_released = forced_whole;
-    dynamic_forced = 4'b1010;
-    force_index = 2;
-    force dynamic_forced[2] = 1'b1;
-    dynamic_forced = 4'b0001;
-    dynamic_force_masked = dynamic_forced;
-    release dynamic_forced[2];
-    dynamic_force_released = dynamic_forced;
     chained_target = 8'h00;
     chained_target[7:2][3:1] = 3'b101;
     chained_target[7:2][3:1] += 3'b001;
+  end
+
+  // A net follows its driver again once a bit is released (10.6.2); each
+  // read waits for the continuous assignment (#0).
+  initial begin
+    forced_source = 4'b1010;
+    #0 force forced_selected[2:1] = 2'b11;
+    #0 force_first = forced_selected;
+    forced_source = 4'b0001;
+    #0 force_masked = forced_selected;
+    release forced_selected[2];
+    #0 force_partial = forced_selected;
+    release forced_selected[1];
+    #0 force_released = forced_selected;
+    dynamic_source = 4'b1010;
+    force_index = 2;
+    #0 force dynamic_forced[2] = 1'b1;
+    dynamic_source = 4'b0001;
+    #0 dynamic_force_masked = dynamic_forced;
+    release dynamic_forced[2];
+    #0 dynamic_force_released = dynamic_forced;
   end
 
   initial begin
@@ -772,17 +747,9 @@ module procedural_assignments;
     proc_source_a = 4'hb;
   end
 
+  // A procedural assign of a bit- or part-select of a variable is an error
+  // (IEEE 1800-2023 10.6.1; owner 12-02), covered by elaborator tests.
   initial begin
-    proc_selected = 8'hc3;
-    proc_selected_source = 4'h5;
-    assign proc_selected[5:2] = proc_selected_source;
-    #1ps proc_selected_initial = proc_selected;
-    proc_selected_source = 4'ha;
-    #1ps proc_selected_reactive = proc_selected;
-    proc_selected = 8'h00;
-    deassign proc_selected[5:2];
-    proc_selected_after = proc_selected;
-
     {concat_left, concat_right} = 8'hab;
     concat_blocking = {concat_left, concat_right};
     force {concat_left, concat_right} = 8'h3c;
@@ -842,16 +809,6 @@ module procedural_assignments;
     deassign wide_target;
     wide_proc_deassigned_high = wide_target[255:192];
     wide_proc_deassigned_low = wide_target[63:0];
-
-    wide_target = '0;
-    wide_selected_source = 129'h1_0123456789abcdef_0123456789abcdef;
-    assign wide_target[200:72] = wide_selected_source;
-    #1ps wide_selected_initial = wide_target[135:72];
-    wide_selected_source = 129'h0_fedcba9876543210_fedcba9876543210;
-    #1ps wide_selected_reactive = wide_target[135:72];
-    wide_target = '0;
-    deassign wide_target[200:72];
-    wide_selected_deassigned = wide_target[135:72];
   end
   initial begin
     edge_positive = 1'b0;

@@ -190,18 +190,33 @@ std::optional<Lowerer::HirSvValuePath> Lowerer::hir_sv_value_path(
             continue;
         }
         if (source.kind == semantic::sv::ExpressionKind::index
-            && (source.text == "index" || source.text.starts_with("index."))
+            && (source.text == "index" || semantic::sv::index_selects_members(source))
             && source.operands.size() >= 2U) {
-            // `a[i].x.y` keeps its member suffix in the index text.
-            if (source.text.size() > 6U
+            // `a[i].x.y`: the members analysis kept on the index (gate BE
+            // H6); the text only verifies them.
+            if (semantic::lookup_verify_enabled()) {
+                const auto members = source.text.size() > 6U
+                    ? dotted_names(std::string_view { source.text }.substr(6U))
+                    : std::vector<std::string_view> { };
+                if (!std::ranges::equal(members, source.index_members,
+                        std::ranges::equal_to { }, { },
+                        [](const semantic::sv::HierarchicalComponent& part) {
+                            return std::string_view { part.name.spelling };
+                        })) {
+                    std::fprintf(stderr,
+                        "hir_sv_value_path: index '%s' members differ\n",
+                        source.text.c_str());
+                    semantic::lookup_mismatch("hir_sv_value_path index members");
+                }
+            }
+            if (!source.index_members.empty()
                 && !(hir_value_path_event_element_
                     && current == expression_id
                     && semantic::sv::is_triggered_event_element(source))) {
-                auto members = dotted_names(
-                    std::string_view { source.text }.substr(6U));
-                for (auto member = members.rbegin();
-                    member != members.rend(); ++member) {
-                    pending.push_back(PendingStep { *member, { } });
+                for (auto member = source.index_members.rbegin();
+                    member != source.index_members.rend(); ++member) {
+                    pending.push_back(PendingStep {
+                        std::string_view { member->name.spelling }, { } });
                 }
             }
             pending.push_back(PendingStep {
@@ -269,41 +284,28 @@ std::optional<Lowerer::HirSvValuePath> Lowerer::hir_sv_value_path(
             }
             if (!root) {
                 // `s.a.b` names an unpacked structure and its members, of
-                // a variable or of a net (IEEE 1800-2023 6.7.1, 6.7.2).
-                const auto names = dotted_names(source.text);
-                if (names.size() < 2U) {
-                    return rejected(__LINE__);
-                }
-                const semantic::CompiledDeclarationPredicate object
-                    = [](const semantic::CompiledDeclarationView& candidate) {
-                          return candidate.systemverilog != nullptr
-                              && candidate.systemverilog->type.has_value()
-                              && (candidate.systemverilog->form
-                                      == semantic::sv::DeclarationForm::
-                                          variable
-                                  || candidate.systemverilog->form
-                                      == semantic::sv::DeclarationForm::port
-                                  || candidate.systemverilog->form
-                                      == semantic::sv::DeclarationForm::net);
-                      };
-                auto declaration
-                    = hir_resolver()
-                          .resolve_systemverilog(names.front(), source.scope,
-                              object, false)
-                          .unique();
-                // The implicit result variable of the function being
-                // lowered (IEEE 1800-2023 13.4.1).
-                if (!declaration) {
-                    declaration = hir_function_result_variable(
-                        names.front(), source.scope);
-                }
+                // a variable or of a net (IEEE 1800-2023 6.7.1, 6.7.2): the
+                // object analysis found the first component to be and the
+                // members after it (gate BE H6); the text only verifies.
+                // `pkg::s.a` (26.3): the scoped item analysis selected.
+                const auto path = (source.hierarchical
+                                      && source.hierarchical->components.size()
+                                          >= 2U)
+                        || (source.member_select && source.item_member)
+                    ? hir_data_object_path(source)
+                    : std::nullopt;
+                const auto declaration = path
+                    ? std::optional { path->declaration }
+                    : std::nullopt;
+                const auto members = path ? path->members
+                                          : std::vector<std::string_view> { };
                 if (!declaration) {
                     return rejected(__LINE__);
                 }
                 root = hir_container_object_binding_for_declaration(
                     *declaration);
-                for (auto member = names.rbegin();
-                    member + 1 != names.rend(); ++member) {
+                for (auto member = members.rbegin();
+                    member != members.rend(); ++member) {
                     pending.push_back(PendingStep { *member, { } });
                 }
             }

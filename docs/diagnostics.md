@@ -2026,7 +2026,6 @@ scheduler.
 | `FSIM-ELAB-CTX-003` | error | Reusable VHDL context visibility contains a dependency cycle. |
 | `FSIM-ELAB-SVPKG-001` | error | A SystemVerilog package named by an import or scoped item was not found in the owning library. |
 | `FSIM-ELAB-SVPKG-002` | error | A selected or scoped item does not exist in the resolved SystemVerilog package. |
-| `FSIM-ELAB-SVPKG-003` | error | The same direct constant name is imported from multiple SystemVerilog packages. |
 | `FSIM-ELAB-SVPKG-004` | error | Recursive SystemVerilog package imports contain a visibility cycle. |
 | `FSIM-ELAB-SVPKG-005` | error | A package-scoped item is not exactly `package::name`. |
 | `FSIM-ELAB-SVPKG-006` | error | A SystemVerilog package constant default cannot be evaluated in declaration order. |
@@ -2044,7 +2043,6 @@ scheduler.
 | `FSIM-ELAB-SVALIAS-002` | error | A SystemVerilog alias terminal does not name a packed net in its declaration region. |
 | `FSIM-ELAB-SVALIAS-003` | error | SystemVerilog alias terminals have different bit lengths or incompatible net/data types. |
 | `FSIM-ELAB-SVTYPE-001` | error | A SystemVerilog user-defined type is not visible in the unit where it is used. |
-| `FSIM-ELAB-SVTYPE-002` | error | The same direct type name is imported from multiple SystemVerilog packages. |
 | `FSIM-ELAB-SVTYPE-003` | error | Bounded SystemVerilog typedef aliases contain a cycle. |
 | `FSIM-ELAB-SVTYPE-004` | error | A SystemVerilog packed struct, union, or enum assignment-like context does not use the same nominal type, a matching explicit cast, or a legal contextual pattern; or an enumeration variable is updated by a compound assignment or increment. |
 | `FSIM-ELAB-SVTYPE-005` | error | SystemVerilog equality compares packed struct, union, or enum values with different or missing nominal types. |
@@ -2433,6 +2431,7 @@ scheduler.
 | `FSIM-ELAB-SVEXPR-010` | error | A streaming concatenation is wider than the target it is assigned to (IEEE 1800-2017 11.4.14.1). |
 | `FSIM-ELAB-SVFORCE-001` | error | A procedural force or release target is not a supported signal, static bit-select, static part-select, or packed member. |
 | `FSIM-ELAB-SVFORCE-002` | error | A procedural force or release target is not a visible packed signal with an executable layout. |
+| `FSIM-ELAB-SVFORCE-003` | error | A procedural force or release target is a bit-select or part-select of a variable or of a net of a user-defined nettype (IEEE 1800-2023 10.6.2). |
 | `FSIM-ELAB-VHFORCE-001` | error | A VHDL force or release target is not a supported signal, static index, or static slice. |
 | `FSIM-ELAB-VHFORCE-002` | error | A VHDL force or release target is not a visible packed signal with an executable layout. |
 | `FSIM-ELAB-VHFORCE-003` | error | A four- or nine-state VHDL value is forced onto a two-state target without explicit conversion. |
@@ -2564,7 +2563,7 @@ scheduler.
 | `FSIM-ELAB-SVPORT-011` | error | A mutable string input port is written directly or through a descendant output/inout port. |
 | `FSIM-ELAB-SVPORT-012` | error | Sibling output/inout mutable string ports drive the same object. |
 | `FSIM-ELAB-SVPORT-013` | error | A Verilog output or inout port is connected to a variable; IEEE 1364-2005 12.3.9.2 requires a net expression. |
-| `FSIM-ELAB-SVPROCASSIGN-001` | error | A procedural continuous assignment cannot allocate its activation state or does not target a visible process-external packed variable as a whole; an array element is not a valid target, while bit- and part-selects of a packed variable are accepted (IEEE 1800-2017 10.6.1). |
+| `FSIM-ELAB-SVPROCASSIGN-001` | error | A procedural continuous assignment cannot allocate its activation state or does not target a visible process-external packed variable as a whole: an array element, or a bit- or part-select of a variable, is not a valid target (IEEE 1800-2023 10.6.1). |
 | `FSIM-ELAB-SVPROCASSIGN-002` | error | A procedural continuous assignment cannot allocate its generated reactive driver process. |
 | `FSIM-ELAB-SVSCALAR-001` | error | A contextual SystemVerilog scalar literal cannot be converted to its required scalar kind. |
 | `FSIM-ELAB-SVSCALAR-002` | error | A runtime real/time/chandle expression uses an operator outside the executable arithmetic/comparison subset. |

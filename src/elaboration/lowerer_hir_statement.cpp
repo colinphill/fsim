@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+#include "fsim/semantic/lookup_verify.hpp"
 #include "fsim/semantic/vhdl_subtype_marks.hpp"
 #include "lowerer_internal.hpp"
 #include "fsim/support/process_method.hpp"
@@ -17,6 +18,7 @@
 #include "fsim/semantic/systemverilog_type_descriptor.hpp"
 #include "fsim/support/vhdl_standard_enumeration.hpp"
 
+#include <cstdio>
 #include <array>
 #include <cstdlib>
 #include <iostream>
@@ -2591,12 +2593,18 @@ bool Lowerer::lower_hir_statements(
         const auto diagnostics_before = diagnostics_.size();
         if (!lower_hir_statement(statement)) {
             valid = false;
+            // A statement whose lowering reported its error (every lowerer
+            // diagnostic is an error) needs no FSIM-ELAB-HIR-001 after it:
+            // that was a cascade of the real diagnostic (F-K-V160).
+            if (!hir_unlowered_expression_ && !hir_lowering_rejection_
+                && diagnostics_.size() != diagnostics_before) {
+                hir_unresolved_system_call_.reset();
+                continue;
+            }
             const auto detail = hir_unlowered_expression_
                 ? "; unsupported " + *hir_unlowered_expression_
                 : hir_lowering_rejection_
                 ? "; rejected " + *hir_lowering_rejection_
-                : diagnostics_.size() != diagnostics_before
-                ? std::string { "; an enclosed statement was reported" }
                 : std::string { };
             auto system_call = hir_unlowered_expression_
                 ? std::move(hir_unresolved_system_call_)
@@ -2648,6 +2656,132 @@ bool Lowerer::lower_hir_statements(
         }
     }
     return valid;
+}
+
+bool Lowerer::hir_force_selects_variable_bits(
+    const semantic::ExpressionId target) const
+{
+    using semantic::sv::ExpressionKind;
+    if (specialized_hir_unit_ == nullptr) {
+        return false;
+    }
+    // A concatenation target is checked operand by operand (10.6.1,
+    // 10.6.2 allow one of the permitted forms).
+    if (const auto written = specialized_hir_unit_->find_expression(target);
+        written && written->systemverilog != nullptr
+        && written->systemverilog->kind == ExpressionKind::concatenation) {
+        return std::ranges::any_of(written->systemverilog->operands,
+            [&](const semantic::ExpressionId operand) {
+                return hir_force_selects_variable_bits(operand);
+            });
+    }
+    // The selects from the target down to the selected object, counted;
+    // an index that selects members of an element (`a[i].m`) ends them.
+    auto root = target;
+    std::size_t levels { };
+    bool outer_slice { };
+    for (;;) {
+        const auto nested = specialized_hir_unit_->find_expression(root);
+        if (!nested || nested->systemverilog == nullptr) {
+            return false;
+        }
+        const auto& select = *nested->systemverilog;
+        const bool index = select.kind == ExpressionKind::index
+            && select.operands.size() == 2U
+            && !semantic::sv::index_selects_members(select);
+        const bool slice = select.kind == ExpressionKind::slice
+            && select.operands.size() == 3U;
+        if (!index && !slice) {
+            if (select.kind != ExpressionKind::name) {
+                return false;
+            }
+            break;
+        }
+        if (levels == 0U) {
+            outer_slice = slice;
+        }
+        root = select.operands.front();
+        ++levels;
+    }
+    if (levels == 0U) {
+        return false;
+    }
+    const auto& name = *specialized_hir_unit_->find_expression(root)
+                            ->systemverilog;
+    // The object the name denotes and the members it then selects.
+    std::optional<semantic::DeclarationId> object;
+    std::span<const semantic::sv::HierarchicalComponent> members;
+    const auto& reference = name.hierarchical;
+    if (reference && reference->components.size() >= 2U
+        && reference->start == semantic::sv::HierarchicalStart::data_object) {
+        object = reference->declaration;
+        members = std::span { reference->components }.subspan(1U);
+    } else if (reference && reference->components.size() >= 2U) {
+        // An instance path (23.6): the object the occurrence walk reaches.
+        std::size_t position { };
+        const auto walked = hir_walk_occurrence_hierarchical_name(*reference,
+            [&](const OccurrenceId, const semantic::DeclarationId declaration,
+                const std::string&, const std::size_t component,
+                const std::vector<std::int64_t>&,
+                const std::optional<SignalId>) {
+                if (!declaration.valid()) {
+                    return false;
+                }
+                object = declaration;
+                position = component;
+                return true;
+            },
+            true);
+        if (!walked || !*walked || !object
+            || position >= reference->components.size()) {
+            return false;
+        }
+        members = std::span { reference->components }.subspan(position + 1U);
+    } else {
+        object = hir_resolver().resolve_systemverilog_target(root).unique();
+    }
+    if (!object || !object->valid()) {
+        return false;
+    }
+    const auto& design = specialized_hir_unit_->design();
+    const auto view = design.find_declaration(*object);
+    const auto* declaration = view ? view->systemverilog : nullptr;
+    if (declaration == nullptr || !declaration->type) {
+        return false;
+    }
+    using Form = semantic::sv::DeclarationForm;
+    // A variable, or a port or net of no built-in net type: a variable
+    // port or a net of a user-defined nettype (6.6.7).
+    const bool forbidden_owner = declaration->form == Form::variable
+        || ((declaration->form == Form::port
+                || declaration->form == Form::net)
+            && declaration->type->net_kind
+                == support::SystemVerilogNetKind::none);
+    if (!forbidden_owner) {
+        return false;
+    }
+    // The type the selects apply to: each member by its interned name.
+    const semantic::sv::TypeReference* type = &*declaration->type;
+    for (const auto& member : members) {
+        if (!member.indices.empty() || !type->target.target.valid()) {
+            return false;
+        }
+        const auto owner = design.find_type(type->target.target);
+        if (!owner || owner->systemverilog == nullptr) {
+            return false;
+        }
+        const auto& fields = owner->systemverilog->members;
+        const auto found = std::ranges::find(fields, member.name.symbol,
+            &semantic::sv::PackedMember::symbol);
+        if (!member.name.symbol.valid() || found == fields.end()) {
+            return false;
+        }
+        type = &found->type;
+    }
+    const auto unpacked = type->unpacked_dimensions.size();
+    // An index past the unpacked dimensions is a bit-select (7.4.5); a
+    // slice whose operand is a packed value is a part-select.
+    return outer_slice ? levels - 1U >= unpacked : levels > unpacked;
 }
 
 bool Lowerer::lower_hir_force_release(
@@ -3066,10 +3200,8 @@ bool Lowerer::lower_hir_force_release(
             && base_expression->systemverilog->text.find('.')
                 != std::string::npos) {
             const auto& path = base_expression->systemverilog->text;
-            auto signal = hir_named_signal(path, hir_process_scope_);
-            if (!signal) {
-                signal = hir_hierarchical_signal(path, base);
-            }
+            // By the name's analysis record (gate BE H6).
+            auto signal = hir_hierarchical_signal(path, base);
             // An element of a fixed unpacked array is a slice of the
             // array's packed storage, leftmost element most significant.
             if (signal && !element_indices.empty()) {
@@ -3138,6 +3270,18 @@ bool Lowerer::lower_hir_force_release(
     if ((index && target_expression.operands.size() != 2U)
         || (slice && target_expression.operands.size() != 3U)) {
         return false;
+    }
+    // IEEE 1800-2023 10.6.2: a force or release target "shall not be a
+    // bit-select or a part-select of a variable or of a net with a
+    // user-defined nettype".
+    if (hir_force_selects_variable_bits(target)) {
+        report(
+            "FSIM-ELAB-SVFORCE-003",
+            std::string { force ? "force" : "release" }
+                + " target is a bit-select or part-select of a variable or "
+                  "of a net of a user-defined nettype",
+            span);
+        return true;
     }
     const auto selected = index || slice;
     const auto member = placed
@@ -3352,11 +3496,16 @@ bool Lowerer::lower_hir_force_release(
         };
         const bool variable_target = released.systemverilog_net_type.empty()
             && !released.is_port && !continuously_assigned();
-        std::optional<RegisterId> held;
+        // A released variable keeps the forced value until its next
+        // procedural assignment (IEEE 1800-2023 10.6.2): the value is stored
+        // while the force still hides it, so the release changes no value
+        // and resumes no event control (9.4.2).
         if (variable_target) {
-            held = allocate_register(binding->width, binding->domain);
+            const auto held = allocate_register(binding->width, binding->domain);
             process_.operations.emplace_back(ReadSignal {
-                *held, *binding->signal, SignalReadKind::current });
+                held, *binding->signal, SignalReadKind::current });
+            process_.operations.emplace_back(
+                WriteBlocking { *binding->signal, held });
         }
         process_.operations.emplace_back(ReleaseSignalSlice {
             *binding->signal,
@@ -3366,10 +3515,6 @@ bool Lowerer::lower_hir_force_release(
             false,
             port_segment,
         });
-        if (held) {
-            process_.operations.emplace_back(
-                WriteBlocking { *binding->signal, *held });
-        }
         record_readonly_vhdl_output_write(*binding);
         return true;
     }
@@ -3802,8 +3947,209 @@ bool Lowerer::lower_hir_statement(
     return notify(lowered);
 }
 
+std::optional<Lowerer::HirClockingEvent> Lowerer::hir_named_clocking_event(
+    const std::span<const semantic::sv::Sensitivity> sensitivities,
+    const semantic::ScopeId scope) const
+{
+    if (sensitivities.size() != 1U
+        || sensitivities.front().edge != semantic::sv::EdgeKind::any
+        || specialized_hir_unit_ == nullptr) {
+        return std::nullopt;
+    }
+    // The flag event a clocking block's wait installed is the wait's own
+    // event (14.10, 14.13), never a block named again (gate BE H6).
+    if (&sensitivities.front() == clocking_flag_event_) {
+        return std::nullopt;
+    }
+    const auto by_text = [&]() -> std::optional<HirClockingEvent> {
+        auto events = hir_named_clocking_event_by_text(sensitivities, scope);
+        return events ? std::optional { HirClockingEvent { std::move(*events),
+                            std::nullopt } }
+                      : std::nullopt;
+    };
+    if (hierarchical_verifying_) {
+        return by_text();
+    }
+    const auto& front = sensitivities.front();
+    // The flag of block `name` in `occurrence`: the clockvar key with no
+    // member (gate BE H4).
+    const auto flag_in = [&](const OccurrenceId occurrence,
+                             const std::string_view name)
+        -> std::optional<SignalId> {
+        const auto found = design_.clockvar_signals_.find(ClockvarKey {
+            occurrence, support::systemverilog_symbol(name),
+            support::SymbolId { } });
+        return found == design_.clockvar_signals_.end()
+            ? std::nullopt
+            : std::optional { found->second };
+    };
+    const auto flag_event = [&](const SignalId flag) {
+        auto event = front;
+        event.edge = semantic::sv::EdgeKind::any;
+        event.expression.reset();
+        event.signal_name.reset();
+        return HirClockingEvent { { std::move(event) }, flag };
+    };
+    std::optional<HirClockingEvent> keyed;
+    // Whether the keyed route decided; else the handle route below.
+    bool decided { };
+    // A selected identifier (`@(u.cb)`) carries its name expression
+    // (SystemVerilog HIR schema 53): without one the event names a block
+    // directly (gate BE H6, owner 12-01: never the text).
+    // Verify mode; a flag the lowering made (`h.$clocking$cb$event`, no
+    // source identifier begins with `$`, 5.6) has no record to check.
+    if (semantic::lookup_verify_enabled() && !front.expression
+        && !front.signal_name && !front.signal.starts_with('\\')
+        && front.signal.find('.') != std::string::npos
+        && !front.signal.substr(front.signal.rfind('.') + 1U)
+                .starts_with('$')) {
+        std::fprintf(stderr,
+            "clocking event '%s' in '%s': dotted text, no name record\n",
+            front.signal.c_str(), hierarchy_.c_str());
+        semantic::lookup_mismatch("clocking event dotted record");
+    }
+    if (!front.expression && !front.signal_name) {
+        // `@(cb)`: the innermost scope declaring the block keeps its flag,
+        // a generate block's hiding the unit's (14.3, 27.3); a callable run
+        // on an instance (`u.t()`, 23.8) waits on that instance's.
+        decided = true;
+        std::optional<OccurrenceId> start = occurrence_;
+        if (hir_receiver_frame()) {
+            start = hir_callable_frames_[*active_hir_callable_]
+                        .interface_receiver.occurrence;
+        }
+        for (auto occurrence = start; occurrence;) {
+            if (const auto flag = flag_in(*occurrence, front.signal)) {
+                keyed = flag_event(*flag);
+                break;
+            }
+            const auto& record = design_.occurrences_.at(*occurrence);
+            if (record.kind != OccurrenceKind::generate_block) {
+                break;
+            }
+            occurrence = record.parent;
+        }
+        if (!keyed) {
+            // A block of the unit declaring the statement without a flag
+            // (an interface task run through a virtual interface keeps its
+            // own, 25.9): its own event.
+            const auto* scope_record
+                = specialized_hir_unit_->design().find_scope(scope);
+            const auto unit = specialized_hir_unit_->design().find_unit(
+                scope_record != nullptr ? scope_record->unit
+                                        : specialized_hir_unit_->unit());
+            if (unit && unit->systemverilog != nullptr) {
+                const auto& blocks = unit->systemverilog->clocking_blocks;
+                const auto block = std::ranges::find(blocks, front.signal,
+                    &semantic::sv::ClockingBlock::name);
+                if (block != blocks.end() && !block->event.empty()) {
+                    keyed = HirClockingEvent { block->event, std::nullopt };
+                }
+            }
+        }
+    } else {
+        // `@(u.cb)`, `@(buses[1].cb)`, `@(b.cb)` through an interface port:
+        // the block of the occurrence the name's record reaches (14.3,
+        // 23.6, 25.5).
+        std::optional<OccurrenceId> occurrence;
+        std::string_view block_name;
+        std::optional<semantic::sv::HierarchicalStart> start;
+        if (front.expression) {
+            const auto expression
+                = specialized_hir_unit_->find_expression(*front.expression);
+            const auto* const node = expression ? expression->systemverilog
+                                                : nullptr;
+            if (node != nullptr
+                && node->kind == semantic::sv::ExpressionKind::call
+                && node->marker == support::ExpressionMarker::sv_select
+                && node->operands.size() == 1U) {
+                occurrence = hir_name_record_occurrence(
+                    node->operands.front(), 0U);
+                block_name = node->marker_argument;
+                const auto operand = specialized_hir_unit_->find_expression(
+                    node->operands.front());
+                start = operand && operand->systemverilog != nullptr
+                        && operand->systemverilog->hierarchical
+                    ? std::optional {
+                          operand->systemverilog->hierarchical->start }
+                    : std::nullopt;
+            } else if (node != nullptr && node->hierarchical
+                && !node->hierarchical->components.empty()) {
+                occurrence
+                    = hir_name_record_occurrence(*front.expression, 1U);
+                block_name = node->hierarchical->components.back()
+                                 .name.spelling;
+                start = node->hierarchical->start;
+            }
+        } else if (front.signal_name) {
+            const auto expression
+                = specialized_hir_unit_->find_expression(*front.signal_name);
+            if (expression && expression->systemverilog != nullptr
+                && expression->systemverilog->hierarchical
+                && !expression->systemverilog->hierarchical->components
+                        .empty()) {
+                occurrence
+                    = hir_name_record_occurrence(*front.signal_name, 1U);
+                block_name = expression->systemverilog->hierarchical
+                                 ->components.back()
+                                 .name.spelling;
+                start = expression->systemverilog->hierarchical->start;
+            }
+        }
+        // A name starting at a virtual interface handle or a data object
+        // takes the handle route; any other names an occurrence, which may
+        // be elaborated later (the second pass).
+        if (start && *start != semantic::sv::HierarchicalStart::virtual_interface
+            && *start != semantic::sv::HierarchicalStart::data_object
+            && !block_name.empty()) {
+            decided = true;
+            if (occurrence) {
+                if (const auto flag = flag_in(*occurrence, block_name)) {
+                    keyed = flag_event(*flag);
+                }
+            } else if (hierarchical_reference_retry_) {
+                hierarchical_reference_missed_ = true;
+            }
+        }
+    }
+    if (!decided) {
+        // Through a virtual interface handle: a member of whichever
+        // instance the handle holds (25.9), named through the handle.
+        return by_text();
+    }
+    if (semantic::lookup_verify_enabled()) {
+        const auto saved_used = hierarchical_reference_used_;
+        const auto saved_missed = hierarchical_reference_missed_;
+        hierarchical_verifying_ = true;
+        const auto old = hir_named_clocking_event_by_text(sensitivities, scope);
+        hierarchical_verifying_ = false;
+        hierarchical_reference_used_ = saved_used;
+        hierarchical_reference_missed_ = saved_missed;
+        const auto old_flag = old && old->size() == 1U
+            && old->front().signal.find("$clocking$") != std::string::npos;
+        // Reviewed (gate BE H6): the text route gave a block reached by an
+        // absolute name (`top.ifc.cb`) its own events where the same block
+        // named relatively (`ifc.cb`) gave none; the keyed route gives none
+        // for both and the event control waits on the block's event
+        // through the expression route, with the same result.
+        const bool text_quirk = !keyed && old && !old_flag
+            && front.signal_name.has_value();
+        if (!text_quirk
+            && (old.has_value() != keyed.has_value()
+                || (keyed && keyed->flag.has_value() != old_flag))) {
+            std::fprintf(stderr,
+                "hir_named_clocking_event: '%s' in '%s': keyed %s, text %s\n",
+                front.signal.c_str(), hierarchy_.c_str(),
+                !keyed ? "none" : keyed->flag ? "flag" : "events",
+                !old ? "none" : old_flag ? "flag" : "events");
+            semantic::lookup_mismatch("hir_named_clocking_event");
+        }
+    }
+    return keyed;
+}
+
 std::optional<std::vector<semantic::sv::Sensitivity>>
-Lowerer::hir_named_clocking_event(
+Lowerer::hir_named_clocking_event_by_text(
     const std::span<const semantic::sv::Sensitivity> sensitivities,
     const semantic::ScopeId scope) const
 {
@@ -3824,7 +4170,7 @@ Lowerer::hir_named_clocking_event(
         indexed_member = selected && selected->systemverilog != nullptr
             && selected->systemverilog->kind
                 == semantic::sv::ExpressionKind::index
-            && selected->systemverilog->text.starts_with("index.");
+            && semantic::sv::index_selects_members(*selected->systemverilog);
         auto resolved = hir_systemverilog_constant_path(
             *sensitivities.front().expression);
         if (!resolved || resolved->find('.') == std::string::npos) {
@@ -3861,6 +4207,10 @@ Lowerer::hir_named_clocking_event(
         event.signal = std::move(signal);
         event.edge = semantic::sv::EdgeKind::any;
         event.expression.reset();
+        // The flag is a signal the lowering made: no name analysis
+        // recorded for the copied event denotes it (gate BE H6).
+        event.simple_name.reset();
+        event.signal_name.reset();
         event.source_order = sensitivities.front().source_order;
         return std::vector<semantic::sv::Sensitivity> { std::move(event) };
     };
@@ -4214,16 +4564,20 @@ bool Lowerer::lower_hir_sensitivity_wait(
     // 14.3).
     if (const auto clocking = hir_named_clocking_event(
             sensitivities, hir_process_scope_)) {
+        const HirClockingFlagScope flag { *this, clocking };
         return lower_hir_sensitivity_wait(
-            *clocking, wildcard_expression, wildcard_statements, span);
+            clocking->events, wildcard_expression, wildcard_statements, span);
     }
     // `@e` of an automatic or callable event waits on its event
     // object (IEEE 1800-2017 15.5.2).
     if (sensitivities.size() == 1U
         && sensitivities.front().edge == semantic::sv::EdgeKind::any) {
+        const auto& waited = sensitivities.front();
         if (const auto handle = hir_systemverilog_event_handle(
-                sensitivities.front().signal, hir_process_scope_,
-                sensitivities.front().expression)) {
+                waited.signal, hir_process_scope_, waited.expression,
+                waited.expression ? std::nullopt
+                : waited.simple_name ? waited.simple_name
+                                     : waited.signal_name)) {
             process_.operations.emplace_back(DynamicEvent {
                 DynamicEventOperation::wait, 0U, *handle, false });
             return true;
@@ -4260,15 +4614,18 @@ bool Lowerer::lower_hir_sensitivity_wait(
     // handles (7.4).
     if (sensitivities.size() == 1U
         && (sensitivities.front().expression
-            || (sensitivities.front().signal.find('.') != std::string::npos
-                && !hir_named_signal(
-                    sensitivities.front().signal, hir_process_scope_,
+            || (sensitivities.front().signal_name.has_value()
+                && !hir_sensitivity_signal(
+                    sensitivities.front(), hir_process_scope_,
                     sensitivities.front().source_order)))) {
-        if (const auto member = sensitivities.front().expression
-                ? hir_virtual_interface_member(
-                      *sensitivities.front().expression)
+        // By the name's analysis record when it has one (gate BE H6).
+        const auto& front = sensitivities.front();
+        if (const auto member = front.expression
+                ? hir_virtual_interface_member(*front.expression)
+                : front.signal_name
+                ? hir_virtual_interface_member(*front.signal_name)
                 : hir_virtual_interface_member(
-                      sensitivities.front().signal, hir_process_scope_)) {
+                      front.signal, hir_process_scope_)) {
             const auto edge = sensitivities.front().edge;
             if (edge != semantic::sv::EdgeKind::any && member->width != 1U) {
                 return false;
@@ -4414,12 +4771,11 @@ bool Lowerer::lower_hir_sensitivity_wait(
             return !sensitivity.expression
                 && !hir_sensitivity_signal(sensitivity,
                     hir_process_scope_, sensitivity.source_order)
-                && (hir_local_event_variable(sensitivity.signal,
-                        hir_process_scope_, sensitivity.source_order)
-                    || hir_named_class_property(sensitivity.signal,
-                        hir_process_scope_, sensitivity.source_order)
-                    || hir_local_string_event(sensitivity.signal,
-                        hir_process_scope_, sensitivity.source_order));
+                && (hir_local_event_variable(sensitivity, hir_process_scope_)
+                    || hir_sensitivity_class_property(sensitivity,
+                        hir_process_scope_)
+                    || hir_local_string_event(sensitivity,
+                        hir_process_scope_));
         });
     if (general == sensitivities.end() && !local_event && !guarded_events) {
         std::vector<SignalId> signals;
@@ -4430,12 +4786,14 @@ bool Lowerer::lower_hir_sensitivity_wait(
         // on that member of whichever instance the handle names when
         // the wait begins (IEEE 1800-2017 25.9).
         if (sensitivities.size() == 1U
-            && !hir_named_signal(
-                sensitivities.front().signal, hir_process_scope_,
+            && !hir_sensitivity_signal(
+                sensitivities.front(), hir_process_scope_,
                 sensitivities.front().source_order)) {
             const auto& sensitivity = sensitivities.front();
-            const auto member = hir_virtual_interface_member(
-                sensitivity.signal, hir_process_scope_);
+            const auto member = sensitivity.signal_name
+                ? hir_virtual_interface_member(*sensitivity.signal_name)
+                : hir_virtual_interface_member(
+                      sensitivity.signal, hir_process_scope_);
             if (!member && hierarchical_reference_missed_) {
                 // Interface instances are bound in the retry pass.
                 return false;
@@ -4489,12 +4847,11 @@ bool Lowerer::lower_hir_sensitivity_wait(
             }
         }
         for (const auto& sensitivity : sensitivities) {
-            auto found = hir_named_signal(
-                sensitivity.signal, hir_process_scope_,
+            auto found = hir_sensitivity_signal(
+                sensitivity, hir_process_scope_,
                 sensitivity.source_order);
             if (!found && sensitivity.edge == semantic::sv::EdgeKind::any) {
-                found = hir_change_notifier(sensitivity.signal,
-                    hir_process_scope_, sensitivity.source_order);
+                found = hir_change_notifier(sensitivity, hir_process_scope_);
             }
             if (!found) {
                 report(
@@ -4556,15 +4913,14 @@ bool Lowerer::lower_hir_sensitivity_wait(
                 expression_dependencies.begin(),
                 expression_dependencies.end());
             hir_local_event_notifiers(*state.expression, dependencies);
-        } else if (const auto found = hir_named_signal(
-                       sensitivity.signal, hir_process_scope_,
+        } else if (const auto found = hir_sensitivity_signal(
+                       sensitivity, hir_process_scope_,
                        sensitivity.source_order)) {
             state.signal = *found;
             width = design_.signal_info_[*found].width;
             dependencies.push_back(*found);
-        } else if (const auto property = hir_named_class_property(
-                       sensitivity.signal, hir_process_scope_,
-                       sensitivity.source_order)) {
+        } else if (const auto property = hir_sensitivity_class_property(
+                       sensitivity, hir_process_scope_)) {
             const auto notifier = hir_class_heap_notifier();
             if (!notifier) {
                 return false;
@@ -4573,8 +4929,7 @@ bool Lowerer::lower_hir_sensitivity_wait(
             width = property->width;
             dependencies.push_back(*notifier);
         } else if (const auto text = hir_local_string_event(
-                       sensitivity.signal, hir_process_scope_,
-                       sensitivity.source_order);
+                       sensitivity, hir_process_scope_);
             text && sensitivity.edge == semantic::sv::EdgeKind::any) {
             const auto notifier = hir_local_event_notifier(text->first);
             if (!notifier) {
@@ -4585,16 +4940,14 @@ bool Lowerer::lower_hir_sensitivity_wait(
             width = 1U;
             dependencies.push_back(*notifier);
         } else if (const auto change = hir_change_notifier(
-                       sensitivity.signal, hir_process_scope_,
-                       sensitivity.source_order);
+                       sensitivity, hir_process_scope_);
             change
             && sensitivity.edge == semantic::sv::EdgeKind::any) {
             state.signal = *change;
             width = 1U;
             dependencies.push_back(*change);
         } else if (const auto local = hir_local_event_variable(
-                       sensitivity.signal, hir_process_scope_,
-                       sensitivity.source_order)) {
+                       sensitivity, hir_process_scope_)) {
             state.local = local->second;
             width = register_width(local->second);
             if (const auto notifier = hir_local_event_notifier(
@@ -5337,7 +5690,14 @@ bool Lowerer::lower_hir_statement_unsuspended(
         return true;
     };
 
-    const auto lower_named_packed = [&](const std::string_view name)
+    // A name's value: the declaration analysis selected for it (gate BE
+    // H6), else a property of the object a method runs on. The text resolves
+    // the name again only to verify the selection.
+    const auto lower_named_packed = [&](const std::string_view name,
+                                        const std::optional<semantic::DeclarationId>
+                                            selected,
+                                        const semantic::sv::HierarchicalName*
+                                            reference)
         -> std::optional<RegisterId> {
         const auto read_binding = [&](const HirRuntimeBinding& binding)
             -> std::optional<RegisterId> {
@@ -5359,11 +5719,21 @@ bool Lowerer::lower_hir_statement_unsuspended(
             record_implicit_signal_dependency(*binding.signal);
             return destination;
         };
-        const auto declaration
-            = hir_resolver()
-                  .resolve_systemverilog(
-                      name, hir_process_scope_, { }, true)
-                  .unique();
+        const auto declaration = selected;
+        if (semantic::lookup_verify_enabled()) {
+            if (const auto old = hir_resolver()
+                    .resolve_systemverilog(
+                        name, hir_process_scope_, { }, true)
+                    .unique();
+                old != declaration) {
+                std::fprintf(stderr,
+                    "lower_named_packed: '%.*s' selected %d, text %d\n",
+                    static_cast<int>(name.size()), name.data(),
+                    declaration ? static_cast<int>(declaration->value()) : -1,
+                    old ? static_cast<int>(old->value()) : -1);
+                semantic::lookup_mismatch("lower_named_packed");
+            }
+        }
         if (declaration) {
             if (const auto binding = hir_runtime_binding(
                     *declaration, hir_process_scope_, true)) {
@@ -5374,17 +5744,43 @@ bool Lowerer::lower_hir_statement_unsuspended(
         }
         // A property of the object a method runs on.
         if (const auto property
-            = hir_named_class_property(name, hir_process_scope_, 0U)) {
+            = hir_named_class_property(selected, reference,
+                reference != nullptr ? reference->components.size() : 0U,
+                name, hir_process_scope_, 0U)) {
             return lower_hir_named_class_property(*property);
         }
+        // A name its declaration does not bind names no signal (gate BE
+        // H6): the name map only verifies that.
+        if (!semantic::lookup_verify_enabled() && !hierarchical_verifying_) {
+            return std::nullopt;
+        }
         auto signal = signals_.find(std::string { name });
-        if (signal == signals_.end()) {
+        if (signal != signals_.end() && !hierarchical_verifying_) {
+            std::fprintf(stderr,
+                "lower_named_packed: '%.*s' in '%s': no declaration binding,"
+                " name %u\n",
+                static_cast<int>(name.size()), name.data(),
+                hierarchy_.c_str(), static_cast<unsigned>(signal->second));
+            semantic::lookup_mismatch("lower_named_packed");
+        }
+        // A binding whose name merely ends with this one is no binding of
+        // it (gate BE H6, no linear scans): the suffix scan only verifies
+        // that none was ever the answer.
+        if (signal == signals_.end() && semantic::lookup_verify_enabled()) {
             const auto suffix = "." + std::string { name };
-            signal = std::ranges::find_if(
-                signals_,
-                [&](const auto& candidate) {
-                    return candidate.first.ends_with(suffix);
-                });
+            if (const auto scanned = std::ranges::find_if(
+                    signals_,
+                    [&](const auto& candidate) {
+                        return candidate.first.ends_with(suffix);
+                    });
+                scanned != signals_.end()) {
+                std::fprintf(stderr,
+                    "lower_named_packed: '%.*s' in '%s': suffix binding "
+                    "'%s'\n",
+                    static_cast<int>(name.size()), name.data(),
+                    hierarchy_.c_str(), scanned->first.c_str());
+                semantic::lookup_mismatch("lower_named_packed");
+            }
         }
         if (signal == signals_.end()
             || signal->second >= design_.signal_info_.size()) {
@@ -5403,6 +5799,15 @@ bool Lowerer::lower_hir_statement_unsuspended(
         record_implicit_signal_dependency(signal->second);
         return destination;
     };
+    // The declaration analysis selected for a simple name (none for a
+    // hierarchical name, whose own routes lower it).
+    const auto simple_name_selection
+        = [](const semantic::sv::Expression& name)
+        -> std::optional<semantic::DeclarationId> {
+        return !name.hierarchical && name.referenced_name
+            ? name.referenced_name->selected
+            : std::nullopt;
+    };
     const auto lower_statement_packed_expression
         = [&](const semantic::ExpressionId expression_id,
               const std::size_t expected_width,
@@ -5420,7 +5825,8 @@ bool Lowerer::lower_hir_statement_unsuspended(
         }
         const auto& input = *expression->systemverilog;
         if (input.kind == semantic::sv::ExpressionKind::name) {
-            return lower_named_packed(input.text);
+            return lower_named_packed(input.text, simple_name_selection(input),
+                input.hierarchical ? &*input.hierarchical : nullptr);
         }
         if (input.kind != semantic::sv::ExpressionKind::call) {
             return std::nullopt;
@@ -5443,8 +5849,11 @@ bool Lowerer::lower_hir_statement_unsuspended(
                 && receiver_expression->systemverilog != nullptr
                 && receiver_expression->systemverilog->kind
                     == semantic::sv::ExpressionKind::name
-            ? lower_named_packed(
-                  receiver_expression->systemverilog->text)
+            ? lower_named_packed(receiver_expression->systemverilog->text,
+                  simple_name_selection(*receiver_expression->systemverilog),
+                  receiver_expression->systemverilog->hierarchical
+                      ? &*receiver_expression->systemverilog->hierarchical
+                      : nullptr)
             : lower_hir_expression(input.operands.front(), 64U);
         if (!receiver || register_width(*receiver) != 64U) {
             report(
@@ -5480,8 +5889,11 @@ bool Lowerer::lower_hir_statement_unsuspended(
                 && receiver_expression->systemverilog != nullptr
                 && receiver_expression->systemverilog->kind
                     == semantic::sv::ExpressionKind::name
-            ? lower_named_packed(
-                  receiver_expression->systemverilog->text)
+            ? lower_named_packed(receiver_expression->systemverilog->text,
+                  simple_name_selection(*receiver_expression->systemverilog),
+                  receiver_expression->systemverilog->hierarchical
+                      ? &*receiver_expression->systemverilog->hierarchical
+                      : nullptr)
             : lower_hir_expression(input.operands.front(), 64U);
         if (!receiver || register_width(*receiver) != 64U) {
             report(
@@ -11174,8 +11586,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                     if (item && item->systemverilog != nullptr
                         && item->systemverilog->kind
                             == semantic::sv::ExpressionKind::name
-                        && item->systemverilog->text.find('.')
-                            != std::string::npos) {
+                        && elaboration_detail::systemverilog_selected_name(*item->systemverilog)) {
                         hierarchical_reference_missed_ = true;
                     }
                 }
@@ -11822,7 +12233,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                         && view->systemverilog->kind
                             != semantic::sv::ExpressionKind::slice)
                     || view->systemverilog->operands.empty()
-                    || view->systemverilog->text.starts_with("index.")
+                    || semantic::sv::index_selects_members(*view->systemverilog)
                     || view->systemverilog->marker
                         == support::ExpressionMarker::sv_select) {
                     break;
@@ -11837,7 +12248,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
             // is not a signal vector here.
             const bool selected_member_root = root_view
                 && root_view->systemverilog != nullptr
-                && (root_view->systemverilog->text.starts_with("index.")
+                && (semantic::sv::index_selects_members(*root_view->systemverilog)
                     || root_view->systemverilog->marker
                         == support::ExpressionMarker::sv_select)
                 && [&] {
@@ -11859,8 +12270,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                 || (!selected_member_root
                     && (root_view->systemverilog->kind
                             != semantic::sv::ExpressionKind::name
-                        || root_view->systemverilog->text.find('.')
-                            == std::string::npos))) {
+                        || !elaboration_detail::systemverilog_selected_name(*root_view->systemverilog)))) {
                 return std::nullopt;
             }
             if (const auto root_declaration = hir_target_declaration(root);
@@ -13767,7 +14177,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
             index = selection_expression.kind
                     == semantic::sv::ExpressionKind::index
                 && !(direct_binding
-                    && selection_expression.text.starts_with("index."));
+                    && semantic::sv::index_selects_members(selection_expression));
             slice = selection_expression.kind
                 == semantic::sv::ExpressionKind::slice;
         } else {
@@ -14648,7 +15058,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                             == semantic::sv::ExpressionKind::index
                         || prefix->systemverilog->kind
                             == semantic::sv::ExpressionKind::slice)
-                    && !prefix->systemverilog->text.starts_with("index.")
+                    && !semantic::sv::index_selects_members(*prefix->systemverilog)
                     && hir_systemverilog_packed_shape(target_operands[0])
                             .size()
                         <= 1U) {
@@ -21986,122 +22396,12 @@ bool Lowerer::lower_hir_statement_unsuspended(
                                                 loop_statement.scope);
                                         if (value_range) {
                                             apply_range(*value_range);
-                                        } else if (value_declaration.subtype
-                                            && value_declaration.subtype->constraints.empty()
-                                            && array_definition != nullptr
-                                            && array_definition->array_dimensions.size()
-                                                == 1U
-                                            && array_definition->array_dimensions.front()
-                                                .unconstrained) {
-                                            const auto& dimension
-                                                = array_definition->array_dimensions.front();
-                                            const auto standard_integer_index = [&] {
-                                                const auto& index_subtype
-                                                    = dimension.index_subtype;
-                                                auto index
-                                                    = std::string_view {
-                                                        index_subtype.spelling.empty()
-                                                        ? index_subtype.canonical
-                                                        : index_subtype.spelling
-                                                    };
-                                                const auto separator
-                                                    = index.find_last_of(".:");
-                                                const auto qualifier
-                                                    = separator == std::string_view::npos
-                                                    ? std::string_view { }
-                                                    : index.substr(0U, separator);
-                                                const bool standard_qualified_index
-                                                    = separator == std::string_view::npos
-                                                    || equal_ignoring_ascii_case(
-                                                        qualifier, "standard")
-                                                    || equal_ignoring_ascii_case(
-                                                        qualifier, "std.standard")
-                                                    || equal_ignoring_ascii_case(
-                                                        qualifier, "std:standard");
-                                                if (separator != std::string_view::npos) {
-                                                    index.remove_prefix(separator + 1U);
-                                                }
-                                                if (!standard_qualified_index
-                                                    || !equal_ignoring_ascii_case(
-                                                        index, "integer")) {
-                                                    return false;
-                                                }
-                                                if (!index_subtype.selected) {
-                                                    // A missing selected ID is safe only when the design has no
-                                                    // user declaration capable of shadowing predefined INTEGER.
-                                                    const auto declarations
-                                                        = specialized_hir_unit_->design()
-                                                              .vhdl_type_declarations_named(
-                                                                  "integer");
-                                                    return declarations
-                                                        && declarations->empty();
-                                                }
-                                                const auto index_declaration
-                                                    = specialized_hir_unit_->find_declaration(
-                                                        *index_subtype.selected);
-                                                if (!index_declaration
-                                                    || index_declaration->vhdl == nullptr) {
-                                                    return false;
-                                                }
-                                                return specialized_hir_unit_->design().vhdl_scope_in_standard_package(
-                                                    index_declaration->vhdl->scope)
-                                                    && equal_ignoring_ascii_case(
-                                                        index_declaration->vhdl
-                                                            ->name,
-                                                        "integer");
-                                            }();
-                                            const auto initializer_expression
-                                                = specialized_hir_unit_->find_expression(
-                                                    *value_declaration.initializer);
-                                            const bool positional_aggregate
-                                                = initializer_expression
-                                                && initializer_expression->vhdl
-                                                    != nullptr
-                                                && initializer_expression->vhdl
-                                                        ->kind
-                                                    == semantic::vhdl::
-                                                        ExpressionKind::
-                                                            aggregate
-                                                && semantic::vhdl::
-                                                    positional_aggregate(
-                                                        *initializer_expression
-                                                            ->vhdl);
-                                            const auto integer_width
-                                                = frontend::vhdl_predefined_integer_storage_width(
-                                                    vhdl_integer_standard());
-                                            if (standard_integer_index
-                                                && positional_aggregate
-                                                && integer_width != 0U
-                                                && integer_width <= 64U) {
-                                                const auto count
-                                                    = initializer_expression->vhdl
-                                                          ->associations.size();
-                                                if (count - 1U
-                                                    <= static_cast<std::size_t>(
-                                                        std::numeric_limits<std::int64_t>::max())) {
-                                                    const auto left
-                                                        = integer_width == 64U
-                                                        ? std::numeric_limits<std::int64_t>::min()
-                                                        : -(std::int64_t { 1 }
-                                                              << (integer_width - 1U));
-                                                    const auto upper
-                                                        = integer_width == 64U
-                                                        ? std::numeric_limits<std::int64_t>::max()
-                                                        : (std::int64_t { 1 }
-                                                              << (integer_width - 1U))
-                                                            - 1;
-                                                    const auto offset
-                                                        = static_cast<std::int64_t>(
-                                                            count - 1U);
-                                                    if (left <= upper - offset) {
-                                                        apply_range(HirPackedRange {
-                                                            left,
-                                                            left + offset,
-                                                            false });
-                                                    }
-                                                }
-                                            }
                                         }
+                                        // An unconstrained constant's range is the keyed
+                                        // hir_vhdl_unconstrained_constant_range above (an
+                                        // INTEGER index from INTEGER'LEFT, 5.3.2.2): the
+                                        // spelled `standard.integer` fallback that stood here
+                                        // never ran (gate BE H6 close-out, F-BE-STDNAME).
                                     }
                                 }
                             }
@@ -24133,20 +24433,31 @@ bool Lowerer::lower_hir_statement_unsuspended(
                 = input.task_system_tf == support::SystemTf::set_coverage_db_name
                 || input.task_system_tf == support::SystemTf::load_coverage_db;
             // A process control method of a named handle (IEEE 1800-2023
-            // 9.7): a variable of the process class selecting one of its
-            // methods.
+            // 9.7): a variable of the process class (the data object the
+            // callee's first component is, gate BE H6), or a process property
+            // through a class handle (`h.p.kill()`, 8.4), selecting one of
+            // its methods (the callee's last component).
+            const auto callee = input.task_callee
+                ? specialized_hir_unit_->find_expression(*input.task_callee)
+                : std::nullopt;
+            const auto* const callee_reference = callee
+                    && callee->systemverilog != nullptr
+                    && callee->systemverilog->hierarchical
+                    && callee->systemverilog->hierarchical->components.size()
+                        >= 2U
+                ? &*callee->systemverilog->hierarchical
+                : nullptr;
             const auto process_method_separator
                 = input.task.spelling.rfind('.');
-            const auto receiver_name = process_method_separator
-                    == std::string::npos
+            const auto receiver_name = callee_reference == nullptr
+                    || process_method_separator == std::string::npos
                 ? std::string_view { }
                 : std::string_view { input.task.spelling }.substr(
                       0U, process_method_separator);
-            const auto process_method = receiver_name.empty()
+            const auto process_method = callee_reference == nullptr
                 ? std::nullopt
                 : support::process_method(
-                      std::string_view { input.task.spelling }.substr(
-                          process_method_separator + 1U));
+                      callee_reference->components.back().name.spelling);
             const auto process_method_one_argument = process_method
                 && (*process_method == support::ProcessMethod::set_randstate
                     || *process_method == support::ProcessMethod::srandom);
@@ -24155,9 +24466,27 @@ bool Lowerer::lower_hir_statement_unsuspended(
                     || *process_method == support::ProcessMethod::kill
                     || *process_method == support::ProcessMethod::suspend
                     || *process_method == support::ProcessMethod::resume);
-            if ((process_method_no_argument || process_method_one_argument)
-                && hir_process_handle_name(receiver_name)) {
-                auto receiver = lower_named_packed(receiver_name);
+            const auto process_handle
+                = (process_method_no_argument || process_method_one_argument)
+                    && callee_reference->components.size() == 2U
+                ? hir_process_handle_receiver(callee->systemverilog->hierarchical,
+                      receiver_name)
+                : std::nullopt;
+            const auto process_property
+                = (process_method_no_argument || process_method_one_argument)
+                    && !process_handle
+                    && callee_reference->components.size() > 2U
+                ? hir_named_class_property(std::nullopt, callee_reference,
+                      callee_reference->components.size() - 1U,
+                      receiver_name, hir_process_scope_, 0U)
+                : std::nullopt;
+            if (process_handle
+                || (process_property && process_property->type != nullptr
+                    && process_property->type->standard_class
+                        == support::SystemVerilogStandardClass::process)) {
+                auto receiver = process_handle
+                    ? lower_named_packed(receiver_name, process_handle, nullptr)
+                    : lower_hir_named_class_property(*process_property);
                 if (!receiver || register_width(*receiver) != 64U
                     || input.task_arguments.size()
                         != (process_method_one_argument ? 1U : 0U)
@@ -26218,8 +26547,10 @@ bool Lowerer::lower_hir_statement_unsuspended(
             // 1800-2017 14.3).
             const auto named_clocking_event = hir_named_clocking_event(
                 input.sensitivities, input.scope);
+            const HirClockingFlagScope clocking_flag {
+                *this, named_clocking_event };
             const auto& sensitivities = named_clocking_event
-                ? *named_clocking_event
+                ? named_clocking_event->events
                 : input.sensitivities;
             // `##0` waits for the clocking event only when it has not yet
             // occurred in the current time step (IEEE 1800-2023 14.11).
@@ -26340,19 +26671,26 @@ bool Lowerer::lower_hir_statement_unsuspended(
                     = wait_source.kind == semantic::sv::ExpressionKind::name
                     && wait_source.builtin_method
                         == support::BuiltinMethod::triggered;
-                if ((element
+                const auto event_property
+                    = hir_dependent_triggered_receiver(*input.condition);
+                if (event_property
+                    || (element
                         && !hir_systemverilog_event_array_selection(
                             *input.condition, hir_process_scope_))
                     || (named
                         && !hir_systemverilog_event_signal(
                             *input.condition, hir_process_scope_))) {
-                    const auto handle = element
+                    const auto handle = event_property
+                        ? hir_systemverilog_event_handle(
+                              { }, hir_process_scope_, *event_property)
+                        : element
                         ? hir_systemverilog_event_handle(
                               { }, hir_process_scope_, *input.condition)
                         : hir_systemverilog_event_handle(
                               semantic::sv::selected_receiver_text(
                                   wait_source),
-                              wait_source.scope);
+                              wait_source.scope, std::nullopt,
+                              *input.condition, true);
                     if (handle) {
                         const auto triggered = allocate_register(
                             1U, frontend::ValueDomain::Bit2);
@@ -26518,10 +26856,8 @@ bool Lowerer::lower_hir_statement_unsuspended(
                     = hir_systemverilog_constant_path(*input.target);
                 if (target_path && target_path->find('.') != std::string::npos) {
                     const auto& path = *target_path;
-                    auto signal = hir_named_signal(path, hir_process_scope_);
-                    if (!signal) {
-                        signal = hir_hierarchical_signal(path, *input.target);
-                    }
+                    // By the name's analysis record (gate BE H6).
+                    auto signal = hir_hierarchical_signal(path, *input.target);
                     if (signal && *signal < design_.signal_info_.size()) {
                         hierarchical_reference_used_ = true;
                         HirRuntimeBinding hierarchical;
@@ -26699,7 +27035,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
             // `inner.f(...);` with `inner` of a class type parameter: a
             // method of the bound class, its result discarded (IEEE
             // 1800-2023 8.25, 13.4.1).
-            if (call->systemverilog->text.starts_with('.')
+            if (call->systemverilog->member_call
                 && hir_type_parameter_class_method(*call->systemverilog)) {
                 const auto width = hir_expression_width(
                     *input.value, hir_process_scope_);
@@ -26726,7 +27062,7 @@ bool Lowerer::lower_hir_statement_unsuspended(
                     && instance_expression->systemverilog->kind
                         == semantic::sv::ExpressionKind::call
                     && !instance_expression->systemverilog->operands.empty()
-                    && instance_expression->systemverilog->text.starts_with('.')
+                    && instance_expression->systemverilog->member_call
                     && hir_interface_function_profile(
                         instance_call, hir_process_scope_)) {
                     discarding_call_result_ = instance_call == *input.value;
@@ -26741,9 +27077,8 @@ bool Lowerer::lower_hir_statement_unsuspended(
             // 1800-2017 9.7).
             {
                 const auto& method_call = *call->systemverilog;
-                const auto method = method_call.text.starts_with('.')
-                    ? support::process_method(
-                          std::string_view { method_call.text }.substr(1U))
+                const auto method = method_call.member_call
+                    ? support::process_method(method_call.member_call->spelling)
                     : std::nullopt;
                 const bool one_argument
                     = method == support::ProcessMethod::srandom;
@@ -28930,8 +29265,11 @@ void Lowerer::prepare_hir_procedural_continuous_assignments(
                 assignment.statement_key = statement_key;
                 assignment.target_key
                     = hir_procedural_target_key(*source.target);
+                // A select of a variable is no target (10.6.1, 10.6.2): the
+                // statement reports it and no driver is built.
                 assignment.valid = hir_procedural_target_is_visible(
-                    *source.target, force);
+                                       *source.target, force)
+                    && !hir_force_selects_variable_bits(*source.target);
                 const auto index
                     = procedural_continuous_assignments_.size();
                 assignment.owner = statement_id.value() + 1U;
@@ -29285,6 +29623,16 @@ bool Lowerer::lower_hir_procedural_continuous_assignment(
     }
     const auto& source = *statement->systemverilog;
     const auto target = *source.target;
+    // IEEE 1800-2023 10.6.1: the target "shall not be a bit-select or a
+    // part-select of a variable".
+    if (hir_force_selects_variable_bits(target)) {
+        report(
+            "FSIM-ELAB-SVPROCASSIGN-001",
+            "procedural assign/deassign target is a bit-select or "
+            "part-select of a variable",
+            hir_source_span(source.source));
+        return true;
+    }
     const auto owner = hir_procedural_target_is_visible(target)
         ? hir_procedural_assign_owner(target)
         : std::nullopt;
@@ -29378,9 +29726,11 @@ std::optional<SignalId> Lowerer::hir_procedural_assign_owner(
     if (specialized_hir_unit_ == nullptr) {
         return std::nullopt;
     }
-    // The owner is keyed by the target signals' names, so processes of
-    // other instances or lowered in any order share it.
+    // The owner is keyed by the target signals, so processes of other
+    // instances or lowered in any order share it (gate BE H6); their names
+    // only name it.
     std::string key;
+    std::vector<SignalId> targets;
     const auto collect = [&](const auto& self,
                              const semantic::ExpressionId expression_id)
         -> bool {
@@ -29403,6 +29753,7 @@ std::optional<SignalId> Lowerer::hir_procedural_assign_owner(
         }
         key += (key.empty() ? "" : "|")
             + design_.signal_info_.at(*binding->signal).name;
+        targets.push_back(*binding->signal);
         return true;
     };
     if (!collect(collect, target) || key.empty()) {
@@ -29410,8 +29761,9 @@ std::optional<SignalId> Lowerer::hir_procedural_assign_owner(
     }
     const auto name = key
         + (force ? ".$force_owner" : ".$procedural_assign_owner");
-    if (const auto found = design_.signal_by_name_.find(name);
-        found != design_.signal_by_name_.end()) {
+    if (const auto found = design_.procedural_assign_owners_.find(
+            std::pair { targets, force });
+        found != design_.procedural_assign_owners_.end()) {
         return found->second;
     }
     if (design_.signals_.size() >= std::numeric_limits<SignalId>::max()) {
@@ -29438,6 +29790,8 @@ std::optional<SignalId> Lowerer::hir_procedural_assign_owner(
         ValueKind::logic4,
     });
     design_.signal_by_name_.emplace(name, id);
+    design_.procedural_assign_owners_.emplace(
+        std::pair { std::move(targets), force }, id);
     return id;
 }
 
@@ -29481,6 +29835,8 @@ void Lowerer::materialize_hir_procedural_continuous_assignments()
             systemverilog_program_owner_);
         driver_lowerer.vhdl_standard_ = vhdl_standard_;
         driver_lowerer.vhdl_wide_integer_ = vhdl_wide_integer_;
+        // The driver lowers in this scope's occurrence (gate BE H6).
+        driver_lowerer.occurrence_ = occurrence_;
         HirProcessDescription description;
         description.source = assignment.source;
         const auto statement = specialized_hir_unit_->find_statement(
@@ -29541,14 +29897,6 @@ bool Lowerer::hir_local_event_waited(
     }
     if (!waited_local_declarations_) {
         auto& waited = waited_local_declarations_.emplace();
-        const auto resolver = hir_resolver();
-        const auto variable = [](const semantic::CompiledDeclarationView& view) {
-            return view.systemverilog != nullptr
-                && (view.systemverilog->form
-                        == semantic::sv::DeclarationForm::variable
-                    || view.systemverilog->form
-                        == semantic::sv::DeclarationForm::port);
-        };
         const auto walk = [&](const semantic::ExpressionId root) {
             std::vector<semantic::ExpressionId> pending { root };
             for (std::size_t visited { };
@@ -29567,6 +29915,15 @@ bool Lowerer::hir_local_event_waited(
                 }
             }
         };
+        // An event named without an expression of its own (`@(s)`, `@e`):
+        // the variable its name record selects (gate BE H6).
+        const auto named = [&](const semantic::sv::Sensitivity& sensitivity,
+                               const semantic::ScopeId scope) {
+            if (const auto found
+                = hir_sensitivity_variable(sensitivity, scope)) {
+                waited.insert(found->value());
+            }
+        };
         const auto scan = [&](const semantic::sv::Statement& statement) {
             if (statement.kind == semantic::sv::StatementKind::wait_statement
                 && statement.condition) {
@@ -29574,12 +29931,7 @@ bool Lowerer::hir_local_event_waited(
             }
             for (const auto& sensitivity : statement.sensitivities) {
                 if (!sensitivity.expression) {
-                    if (const auto found = resolver.resolve_systemverilog(
-                            sensitivity.signal, statement.scope, variable,
-                            false, std::nullopt, sensitivity.source_order)
-                            .unique()) {
-                        waited.insert(found->value());
-                    }
+                    named(sensitivity, statement.scope);
                     continue;
                 }
                 walk(*sensitivity.expression);
@@ -29600,11 +29952,8 @@ bool Lowerer::hir_local_event_waited(
             for (const auto& sensitivity : process.sensitivities) {
                 if (sensitivity.expression) {
                     walk(*sensitivity.expression);
-                } else if (const auto found = resolver.resolve_systemverilog(
-                               sensitivity.signal, process.scope, variable,
-                               false, std::nullopt, sensitivity.source_order)
-                               .unique()) {
-                    waited.insert(found->value());
+                } else {
+                    named(sensitivity, process.scope);
                 }
             }
         }
@@ -29615,21 +29964,39 @@ bool Lowerer::hir_local_event_waited(
 std::optional<RegisterId> Lowerer::hir_systemverilog_event_handle(
     const std::string_view name,
     const semantic::ScopeId scope,
-    const std::optional<semantic::ExpressionId> expression)
+    const std::optional<semantic::ExpressionId> expression,
+    const std::optional<semantic::ExpressionId> name_expression,
+    const bool triggered)
 {
     if (specialized_hir_unit_ == nullptr) {
         return std::nullopt;
     }
-    auto declaration = expression
+    // The event's declaration as analysis recorded it (gate BE H6): the
+    // expression's, else the naming record's (for `ev.triggered` its
+    // receiver's, 15.5.3). The text resolves a simple name again only to
+    // verify.
+    const auto declaration = expression
         ? hir_referenced_declaration(*expression)
-        : std::nullopt;
-    if (!declaration && !name.empty() && name.find('.') == std::string_view::npos) {
-        declaration = hir_resolver().resolve_systemverilog(name, scope,
+        : !name_expression ? std::nullopt
+        : triggered ? hir_triggered_receiver_declaration(*name_expression)
+                    : hir_referenced_declaration(*name_expression);
+    if (semantic::lookup_verify_enabled() && !name.empty()
+        && name.find('.') == std::string_view::npos) {
+        const auto old = hir_resolver().resolve_systemverilog(name, scope,
             [](const semantic::CompiledDeclarationView& candidate) {
                 return candidate.systemverilog != nullptr
                     && candidate.systemverilog->type.has_value();
             }, false).unique();
+        if (old != declaration) {
+            std::fprintf(stderr,
+                "hir_systemverilog_event_handle: '%.*s' keyed %d, text %d\n",
+                static_cast<int>(name.size()), name.data(),
+                declaration ? static_cast<int>(declaration->value()) : -1,
+                old ? static_cast<int>(old->value()) : -1);
+            semantic::lookup_mismatch("hir_systemverilog_event_handle");
+        }
     }
+
     const auto record = declaration
         ? specialized_hir_unit_->find_declaration(*declaration)
         : std::nullopt;
@@ -29736,8 +30103,32 @@ std::optional<RegisterId> Lowerer::hir_systemverilog_event_handle(
         : expression ? hir_systemverilog_constant_path(*expression)
                            .value_or(std::string { })
                      : std::string { };
+    // The class property the records name (gate BE H6): a simple name's
+    // selection, or the receiver `h.e` of the hierarchical record.
+    const auto named = name_expression ? name_expression : expression;
+    const auto named_record = named
+        ? specialized_hir_unit_->find_expression(*named)
+        : std::nullopt;
+    const auto* const named_source = named_record
+            && named_record->systemverilog != nullptr
+        ? named_record->systemverilog
+        : nullptr;
+    const auto* const property_reference = named_source != nullptr
+            && named_source->hierarchical
+        ? &*named_source->hierarchical
+        : nullptr;
+    const auto property_selected = property_reference != nullptr
+        ? std::nullopt
+        : triggered ? declaration
+        : named_source != nullptr && named_source->referenced_name
+        ? named_source->referenced_name->selected
+        : std::nullopt;
+    const auto property_components = property_reference != nullptr
+        ? property_reference->components.size() - (triggered ? 1U : 0U)
+        : 0U;
     if (const auto property = text.empty() ? std::nullopt
-            : hir_named_class_property(text, scope, 0U);
+            : hir_named_class_property(property_selected, property_reference,
+                property_components, text, scope, 0U);
         property && property->event) {
         const auto receiver = property->static_storage ? std::nullopt
             : property->object
@@ -29834,8 +30225,13 @@ std::optional<SignalId> Lowerer::hir_local_event_notifier(
     }
     const auto name = hierarchy_ + ".$local_event_"
         + std::to_string(declaration.value());
-    if (const auto found = design_.signal_by_name_.find(name);
-        found != design_.signal_by_name_.end()) {
+    // By the declaration in this occurrence (gate BE H6); the name only
+    // names it.
+    const DeclarationStorageKey notifier_key {
+        occurrence_.value_or(OccurrenceId { }), declaration,
+        StorageRole::local_event };
+    if (const auto found = design_.declaration_signals_.find(notifier_key);
+        found != design_.declaration_signals_.end()) {
         return found->second;
     }
     if (design_.signals_.size() >= std::numeric_limits<SignalId>::max()) {
@@ -29861,13 +30257,13 @@ std::optional<SignalId> Lowerer::hir_local_event_notifier(
         value_kind(frontend::ValueDomain::Bit2),
     });
     design_.signal_by_name_.emplace(name, id);
+    design_.declaration_signals_.emplace(notifier_key, id);
     return id;
 }
 
-std::optional<std::pair<semantic::DeclarationId, RegisterId>>
-Lowerer::hir_local_event_variable(
-    const std::string_view name, const semantic::ScopeId scope,
-    const std::uint64_t source_order) const
+std::optional<semantic::DeclarationId> Lowerer::hir_sensitivity_variable(
+    const semantic::sv::Sensitivity& sensitivity,
+    const semantic::ScopeId scope) const
 {
     const auto variable = [](const semantic::CompiledDeclarationView& view) {
         return view.systemverilog != nullptr
@@ -29876,8 +30272,55 @@ Lowerer::hir_local_event_variable(
                 || view.systemverilog->form
                     == semantic::sv::DeclarationForm::port);
     };
-    const auto declaration = hir_resolver().resolve_systemverilog(
-        name, scope, variable, false, std::nullopt, source_order).unique();
+    const auto by_text = [&] {
+        return hir_resolver().resolve_systemverilog(sensitivity.signal, scope,
+            variable, false, std::nullopt, sensitivity.source_order).unique();
+    };
+    if (specialized_hir_unit_ == nullptr) {
+        return std::nullopt;
+    }
+    // Without a simple-name record: a scoped name (`@(pkg::s)`) has none
+    // until the scoped-name rework (R5) and resolves by its text; a selected
+    // name (`bus.clk`) or `*` names no variable of the process's scopes (the
+    // resolver selects no dotted spelling, so its text never did either).
+    if (!sensitivity.simple_name) {
+        return sensitivity.signal.find("::") != std::string::npos
+            ? by_text()
+            : std::nullopt;
+    }
+    std::optional<semantic::DeclarationId> keyed;
+    if (const auto record
+        = specialized_hir_unit_->find_expression(*sensitivity.simple_name);
+        record && record->systemverilog != nullptr
+        && !record->systemverilog->hierarchical
+        && record->systemverilog->referenced_name
+        && record->systemverilog->referenced_name->selected) {
+        const auto selected = *record->systemverilog->referenced_name->selected;
+        if (const auto declaration
+            = specialized_hir_unit_->find_declaration(selected);
+            declaration && variable(*declaration)) {
+            keyed = selected;
+        }
+    }
+    if (semantic::lookup_verify_enabled()) {
+        if (const auto old = by_text(); old != keyed) {
+            std::fprintf(stderr,
+                "hir_sensitivity_variable: '%s' keyed %d, text %d\n",
+                sensitivity.signal.c_str(),
+                keyed ? static_cast<int>(keyed->value()) : -1,
+                old ? static_cast<int>(old->value()) : -1);
+            semantic::lookup_mismatch("hir_sensitivity_variable");
+        }
+    }
+    return keyed;
+}
+
+std::optional<std::pair<semantic::DeclarationId, RegisterId>>
+Lowerer::hir_local_event_variable(
+    const semantic::sv::Sensitivity& sensitivity,
+    const semantic::ScopeId scope) const
+{
+    const auto declaration = hir_sensitivity_variable(sensitivity, scope);
     if (!declaration || !hir_local_event_waited(*declaration)) {
         return std::nullopt;
     }
@@ -29902,18 +30345,10 @@ bool Lowerer::hir_change_notified_storage(
 
 std::optional<std::pair<semantic::DeclarationId, StringRegisterId>>
 Lowerer::hir_local_string_event(
-    const std::string_view name, const semantic::ScopeId scope,
-    const std::uint64_t source_order) const
+    const semantic::sv::Sensitivity& sensitivity,
+    const semantic::ScopeId scope) const
 {
-    const auto variable = [](const semantic::CompiledDeclarationView& view) {
-        return view.systemverilog != nullptr
-            && (view.systemverilog->form
-                    == semantic::sv::DeclarationForm::variable
-                || view.systemverilog->form
-                    == semantic::sv::DeclarationForm::port);
-    };
-    const auto declaration = hir_resolver().resolve_systemverilog(
-        name, scope, variable, false, std::nullopt, source_order).unique();
+    const auto declaration = hir_sensitivity_variable(sensitivity, scope);
     if (!declaration || !hir_local_event_waited(*declaration)) {
         return std::nullopt;
     }
@@ -29925,18 +30360,10 @@ Lowerer::hir_local_string_event(
 }
 
 std::optional<SignalId> Lowerer::hir_change_notifier(
-    const std::string_view name, const semantic::ScopeId scope,
-    const std::uint64_t source_order)
+    const semantic::sv::Sensitivity& sensitivity,
+    const semantic::ScopeId scope)
 {
-    const auto variable = [](const semantic::CompiledDeclarationView& view) {
-        return view.systemverilog != nullptr
-            && (view.systemverilog->form
-                    == semantic::sv::DeclarationForm::variable
-                || view.systemverilog->form
-                    == semantic::sv::DeclarationForm::port);
-    };
-    const auto declaration = hir_resolver().resolve_systemverilog(
-        name, scope, variable, false, std::nullopt, source_order).unique();
+    const auto declaration = hir_sensitivity_variable(sensitivity, scope);
     // A string or container: its notification signal toggles on each
     // change, so waiting on that signal is waiting on a change.
     if (!declaration || !hir_local_event_waited(*declaration)
@@ -29947,8 +30374,51 @@ std::optional<SignalId> Lowerer::hir_change_notifier(
     return hir_local_event_notifier(*declaration);
 }
 
+// The value shape of a class property a name denotes: an event, mailbox or
+// semaphore property holds its object's handle; else a packed value of at
+// most 64 bits.
 std::optional<Lowerer::HirNamedClassProperty>
-Lowerer::hir_named_class_property(const std::string_view name,
+Lowerer::hir_named_class_property_describe(
+    const semantic::sv::ClassProperty& property,
+    const std::optional<semantic::DeclarationId> object) const
+{
+    // An event property holds its event object's handle (IEEE
+    // 1800-2017 15.5).
+    if (hir_class_property_is_event(property)
+        && !property.type.container_form) {
+        return HirNamedClassProperty { property.canonical_identity, object,
+            property.static_storage, 64U, frontend::ValueDomain::Bit2,
+            true, &property.type };
+    }
+    // A mailbox or semaphore property holds its object's handle (IEEE
+    // 1800-2017 15.3, 15.4).
+    if ((property.type.standard_class
+                == support::SystemVerilogStandardClass::mailbox
+            || property.type.standard_class
+                == support::SystemVerilogStandardClass::semaphore)
+        && !property.type.container_form) {
+        return HirNamedClassProperty { property.canonical_identity, object,
+            property.static_storage, 64U, frontend::ValueDomain::Bit2,
+            false, &property.type };
+    }
+    const auto width = hir_systemverilog_type_width(property.type);
+    if (!width || *width == 0U || *width > 64U
+        || property.type.container_form
+        || property.type.virtual_interface
+        || property.type.value_form
+            == semantic::sv::TypeForm::string) {
+        return std::nullopt;
+    }
+    return HirNamedClassProperty { property.canonical_identity, object,
+        property.static_storage, *width,
+        hir_systemverilog_type_four_state(property.type)
+            ? frontend::ValueDomain::Logic4
+            : frontend::ValueDomain::Bit2,
+        false, &property.type };
+}
+
+std::optional<Lowerer::HirNamedClassProperty>
+Lowerer::hir_named_class_property_by_text(const std::string_view name,
     const semantic::ScopeId scope, const std::uint64_t source_order) const
 {
     if (specialized_hir_unit_ == nullptr || name.empty()) {
@@ -29958,41 +30428,8 @@ Lowerer::hir_named_class_property(const std::string_view name,
         = specialized_hir_unit_->design().systemverilog_hir.classes();
     const auto describe = [&](const semantic::sv::ClassProperty& property,
                               const std::optional<semantic::DeclarationId>
-                                  object)
-        -> std::optional<HirNamedClassProperty> {
-        // An event property holds its event object's handle (IEEE
-        // 1800-2017 15.5).
-        if (hir_class_property_is_event(property)
-            && !property.type.container_form) {
-            return HirNamedClassProperty { property.canonical_identity, object,
-                property.static_storage, 64U, frontend::ValueDomain::Bit2,
-                true, &property.type };
-        }
-        // A mailbox or semaphore property holds its object's handle (IEEE
-        // 1800-2017 15.3, 15.4).
-        if ((property.type.standard_class
-                    == support::SystemVerilogStandardClass::mailbox
-                || property.type.standard_class
-                    == support::SystemVerilogStandardClass::semaphore)
-            && !property.type.container_form) {
-            return HirNamedClassProperty { property.canonical_identity, object,
-                property.static_storage, 64U, frontend::ValueDomain::Bit2,
-                false, &property.type };
-        }
-        const auto width = hir_systemverilog_type_width(property.type);
-        if (!width || *width == 0U || *width > 64U
-            || property.type.container_form
-            || property.type.virtual_interface
-            || property.type.value_form
-                == semantic::sv::TypeForm::string) {
-            return std::nullopt;
-        }
-        return HirNamedClassProperty { property.canonical_identity, object,
-            property.static_storage, *width,
-            hir_systemverilog_type_four_state(property.type)
-                ? frontend::ValueDomain::Logic4
-                : frontend::ValueDomain::Bit2,
-            false, &property.type };
+                                  object) {
+        return hir_named_class_property_describe(property, object);
     };
     const auto separator = name.find('.');
     if (separator == std::string_view::npos) {
@@ -30089,6 +30526,124 @@ Lowerer::hir_named_class_property(const std::string_view name,
     return std::nullopt;
 }
 
+// A class property a name denotes (IEEE 1800-2023 8.4, 8.23), as analysis
+// recorded it (gate BE H6): a simple name's selected property of the class
+// whose method this is; `obj.p` (`reference_components` == 2) through the
+// class handle data object the record starts at, the property its second
+// component names in that class. `C::e` stays on its text (the scoped-name
+// rework); the text route verifies the rest.
+std::optional<Lowerer::HirNamedClassProperty>
+Lowerer::hir_named_class_property(
+    const std::optional<semantic::DeclarationId> selected,
+    const semantic::sv::HierarchicalName* const reference,
+    const std::size_t reference_components, const std::string_view name,
+    const semantic::ScopeId scope, const std::uint64_t source_order) const
+{
+    if (specialized_hir_unit_ == nullptr) {
+        return std::nullopt;
+    }
+    if (name.find("::") != std::string_view::npos) {
+        return hir_named_class_property_by_text(name, scope, source_order);
+    }
+    const auto& classes
+        = specialized_hir_unit_->design().systemverilog_hir.classes();
+    std::optional<HirNamedClassProperty> keyed;
+    if (reference != nullptr) {
+        if (reference_components == 2U
+            && reference->components.size() >= 2U
+            && reference->start == semantic::sv::HierarchicalStart::data_object
+            && reference->declaration.valid()
+            && reference->components[0U].indices.empty()
+            && reference->components[1U].indices.empty()) {
+            const auto object
+                = specialized_hir_unit_->find_declaration(
+                    reference->declaration);
+            if (object && object->systemverilog != nullptr
+                && object->systemverilog->type
+                && !object->systemverilog->type->class_identity.empty()) {
+                const auto& member = reference->components[1U].name.spelling;
+                for (const auto candidate_position :
+                    specialized_hir_unit_->design()
+                        .systemverilog_classes_with_declaration_identity(
+                            object->systemverilog->type->class_identity)) {
+                    const auto& candidate = classes[candidate_position];
+                    const auto property = std::ranges::find(
+                        candidate.properties, member,
+                        &semantic::sv::ClassProperty::name);
+                    if (property != candidate.properties.end()) {
+                        keyed = hir_named_class_property_describe(
+                            *property, reference->declaration);
+                        break;
+                    }
+                }
+            }
+        }
+    } else if (selected) {
+        for (const auto& holder : specialized_hir_unit_->design()
+                                      .systemverilog_classes_holding_member(
+                                          *selected)) {
+            const auto& candidate = classes[holder.class_position];
+            const auto property = std::ranges::find(candidate.properties,
+                *selected, &semantic::sv::ClassProperty::declaration);
+            if (property == candidate.properties.end()) {
+                continue;
+            }
+            if (property->static_storage || hir_class_receiver_register_) {
+                keyed = hir_named_class_property_describe(
+                    *property, std::nullopt);
+            }
+            break;
+        }
+    }
+    if (semantic::lookup_verify_enabled()) {
+        const auto old
+            = hir_named_class_property_by_text(name, scope, source_order);
+        if (old.has_value() != keyed.has_value()
+            || (old && keyed
+                && (old->identity != keyed->identity
+                    || old->object != keyed->object))) {
+            std::fprintf(stderr,
+                "hir_named_class_property: '%.*s' keyed %s, text %s\n",
+                static_cast<int>(name.size()), name.data(),
+                keyed ? keyed->identity.c_str() : "none",
+                old ? old->identity.c_str() : "none");
+            semantic::lookup_mismatch("hir_named_class_property");
+        }
+    }
+    return keyed;
+}
+
+// The class property a sensitivity names (`@e` in a method, `@(h.e)`): its
+// simple-name or hierarchical record (gate BE H6).
+std::optional<Lowerer::HirNamedClassProperty>
+Lowerer::hir_sensitivity_class_property(
+    const semantic::sv::Sensitivity& sensitivity,
+    const semantic::ScopeId scope) const
+{
+    const auto record = [&](const std::optional<semantic::ExpressionId> id)
+        -> const semantic::sv::Expression* {
+        if (!id || specialized_hir_unit_ == nullptr) {
+            return nullptr;
+        }
+        const auto found = specialized_hir_unit_->find_expression(*id);
+        return found && found->systemverilog != nullptr
+            ? found->systemverilog
+            : nullptr;
+    };
+    const auto* const simple = record(sensitivity.simple_name);
+    const auto* const dotted = record(sensitivity.signal_name);
+    const auto selected = simple != nullptr && !simple->hierarchical
+            && simple->referenced_name
+        ? simple->referenced_name->selected
+        : std::nullopt;
+    const auto* const reference = dotted != nullptr && dotted->hierarchical
+        ? &*dotted->hierarchical
+        : nullptr;
+    return hir_named_class_property(selected, reference,
+        reference != nullptr ? reference->components.size() : 0U,
+        sensitivity.signal, scope, sensitivity.source_order);
+}
+
 std::optional<RegisterId> Lowerer::lower_hir_named_class_property(
     const HirNamedClassProperty& property)
 {
@@ -30177,9 +30732,9 @@ bool Lowerer::lower_hir_named_class_property_write(
 std::optional<SignalId> Lowerer::hir_class_heap_notifier()
 {
     const std::string name { "$sv_class_heap_change" };
-    if (const auto found = design_.signal_by_name_.find(name);
-        found != design_.signal_by_name_.end()) {
-        return found->second;
+    // One per design (gate BE H6); the name only names it.
+    if (design_.class_heap_notifier_) {
+        return design_.class_heap_notifier_;
     }
     if (design_.signals_.size() >= std::numeric_limits<SignalId>::max()) {
         return std::nullopt;
@@ -30206,6 +30761,7 @@ std::optional<SignalId> Lowerer::hir_class_heap_notifier()
         value_kind(frontend::ValueDomain::Bit2),
     });
     design_.signal_by_name_.emplace(name, id);
+    design_.class_heap_notifier_ = id;
     return id;
 }
 
@@ -30429,6 +30985,8 @@ void Lowerer::materialize_hir_monitor_drivers()
             systemverilog_program_owner_);
         driver_lowerer.vhdl_standard_ = vhdl_standard_;
         driver_lowerer.vhdl_wide_integer_ = vhdl_wide_integer_;
+        // The driver lowers in this scope's occurrence (gate BE H6).
+        driver_lowerer.occurrence_ = occurrence_;
         const auto source = specialized_hir_unit_->find_expression(
             pending.expression);
         HirProcessDescription description;

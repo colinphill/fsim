@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "elaborator_internal.hpp"
+#include "fsim/semantic/lookup_verify.hpp"
+#include "fsim/semantic/systemverilog_hir.hpp"
+#include "fsim/semantic/vhdl_hir.hpp"
 
 #include <algorithm>
 #include <charconv>
+#include <cstdio>
 #include <limits>
 
 namespace fsim::elaboration::elaboration_detail {
@@ -184,6 +188,83 @@ frontend::SourceSpan compiled_source_span(
     }
     std::ranges::reverse(result.expansion_stack);
     return result;
+}
+
+namespace {
+
+// Verify mode: whether SystemVerilog text writes a '.' outside escaped
+// identifiers (an escaped identifier runs from '\\' to white space, 5.6.1).
+bool systemverilog_text_dotted(const std::string_view text)
+{
+    for (std::size_t index { }; index < text.size(); ++index) {
+        if (text[index] == '\\') {
+            while (index < text.size() && text[index] != ' '
+                && text[index] != '\t' && text[index] != '\n') {
+                ++index;
+            }
+        } else if (text[index] == '.') {
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace
+
+bool systemverilog_selected_name(const semantic::sv::Expression& expression)
+{
+    // A member select names the item and at least one member (7.2, 8.11);
+    // `this`, or an item analysis marked alone (`UVM_PORT`), selects none.
+    const bool keyed = (expression.hierarchical
+                           && expression.hierarchical->components.size() >= 2U)
+        || (expression.member_select
+            && (!expression.item_member
+                || expression.item_member->components.size() >= 2U));
+    // A literal or operator is no name (keyed: none); a name the compiler
+    // made has no text to check.
+    if (semantic::lookup_verify_enabled()
+        && expression.kind == semantic::sv::ExpressionKind::name
+        && !expression.text.empty()) {
+        const bool spelled = systemverilog_text_dotted(expression.text);
+        if (spelled != keyed) {
+            std::fprintf(stderr,
+                "systemverilog_selected_name: '%s' keyed %d, text %d\n",
+                expression.text.c_str(), keyed ? 1 : 0, spelled ? 1 : 0);
+            semantic::lookup_mismatch("systemverilog_selected_name");
+        }
+    }
+    return keyed;
+}
+
+bool vhdl_selected_object_name(const semantic::vhdl::Expression& expression)
+{
+    // A dotted name typing read otherwise (a method call `obj.m`, a type
+    // mark `std.standard.time`) is no object name: callers verify their own
+    // result against the spelling.
+    return expression.referenced_name
+        && expression.referenced_name->part_count >= 2U;
+}
+
+bool vhdl_selects_subelement(const semantic::vhdl::Expression& expression)
+{
+    const auto* const name = expression.referenced_name
+        ? &*expression.referenced_name
+        : nullptr;
+    const bool keyed = name != nullptr
+        && (!name->element_positions.empty() || name->all_suffixes != 0U);
+    if (semantic::lookup_verify_enabled()) {
+        const bool spelled = !expression.text.starts_with('\\')
+            && expression.text.find('.') != std::string::npos;
+        const bool whole_object = name != nullptr && name->part_count >= 2U
+            && name->object_parts == name->part_count;
+        if (spelled != keyed && !(spelled && whole_object)) {
+            std::fprintf(stderr,
+                "vhdl_selects_subelement: '%s' keyed %d, text %d\n",
+                expression.text.c_str(), keyed ? 1 : 0, spelled ? 1 : 0);
+            semantic::lookup_mismatch("vhdl_selects_subelement");
+        }
+    }
+    return keyed;
 }
 
 } // namespace fsim::elaboration::elaboration_detail

@@ -203,9 +203,13 @@ HierarchyBuilder::compile_verilog_specify_expression(
             return compiled_literal_width(source.text, 1U);
         }
         if (source.kind == Kind::name) {
-            const auto signal = signals.find(source.text);
-            if (signal != signals.end()) {
-                return design_.signal_info_.at(signal->second).width;
+            // By the declaration the name is bound to (gate BE H6).
+            const auto signal = bound_systemverilog_object(signals,
+                source.referenced_name ? source.referenced_name->selected
+                                       : std::nullopt,
+                source.text, "specify expression width");
+            if (signal) {
+                return design_.signal_info_.at(*signal).width;
             }
             if (source.referenced_name
                 && source.referenced_name->selected) {
@@ -242,12 +246,15 @@ HierarchyBuilder::compile_verilog_specify_expression(
             }
             const auto base_view = specialization.find_expression(base);
             if (base_view && base_view->systemverilog != nullptr) {
-                const auto signal = signals.find(
-                    base_view->systemverilog->text);
-                if (signal != signals.end()) {
+                const auto& base_name = *base_view->systemverilog;
+                const auto signal = bound_systemverilog_object(signals,
+                    base_name.referenced_name
+                        ? base_name.referenced_name->selected
+                        : std::nullopt,
+                    base_name.text, "specify expression slice");
+                if (signal) {
                     const auto selection = resolve_verilog_specify_selection(
-                        id, signal->second,
-                        design_.signal_info_.at(signal->second),
+                        id, *signal, design_.signal_info_.at(*signal),
                         specialization);
                     if (selection) {
                         return selection->width;
@@ -323,9 +330,11 @@ HierarchyBuilder::compile_verilog_specify_expression(
             return compiled_literal_signed(source.text);
         }
         if (source.kind == Kind::name) {
-            if (const auto signal = signals.find(source.text);
-                signal != signals.end()) {
-                return design_.signal_info_.at(signal->second).is_signed;
+            if (const auto signal = bound_systemverilog_object(signals,
+                    source.referenced_name ? source.referenced_name->selected
+                                           : std::nullopt,
+                    source.text, "specify expression signedness")) {
+                return design_.signal_info_.at(*signal).is_signed;
             }
             if (source.referenced_name
                 && source.referenced_name->selected) {
@@ -402,12 +411,14 @@ HierarchyBuilder::compile_verilog_specify_expression(
         const auto base_view = specialization.find_expression(base);
         if (base_view && base_view->systemverilog != nullptr
             && base_view->systemverilog->kind == Kind::name) {
-            const auto signal = signals.find(
-                base_view->systemverilog->text);
-            if (signal != signals.end()) {
+            const auto& base_name = *base_view->systemverilog;
+            const auto signal = bound_systemverilog_object(signals,
+                base_name.referenced_name ? base_name.referenced_name->selected
+                                          : std::nullopt,
+                base_name.text, "specify expression terminal");
+            if (signal) {
                 const auto terminal = resolve_verilog_specify_selection(
-                    id, signal->second,
-                    design_.signal_info_.at(signal->second),
+                    id, *signal, design_.signal_info_.at(*signal),
                     specialization);
                 if (terminal) {
                     ModulePathExpressionNode node;
@@ -417,7 +428,7 @@ HierarchyBuilder::compile_verilog_specify_expression(
                     };
                     node.width = terminal->width;
                     node.is_signed
-                        = design_.signal_info_.at(signal->second).is_signed;
+                        = design_.signal_info_.at(*signal).is_signed;
                     return append(std::move(node));
                 }
             }

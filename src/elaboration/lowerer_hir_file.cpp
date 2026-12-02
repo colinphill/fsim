@@ -11,6 +11,7 @@
 #include "fsim/support/vhdl_identifier.hpp"
 #include "fsim/support/vhdl_standard_enumeration.hpp"
 #include "fsim/support/stack_growth.hpp"
+#include <cstdio>
 
 #include <algorithm>
 #include <array>
@@ -607,7 +608,9 @@ Lowerer::hir_vhdl_standard_enumeration_literal(
     const auto& source = *expression->vhdl;
     const auto name = vhdl_simple_name(source.text);
     // Typing decided the literal's STANDARD type (12.5, 16.3): its position
-    // among that type's literals.
+    // among that type's literals. Typing decides alone (gate BE H6
+    // close-out, F-BE-STDNAME); the spelled route below only verifies it.
+    std::optional<std::uint64_t> keyed;
     if (source.interpretation
             == semantic::vhdl::Interpretation::enumeration_literal
         && source.type.kind == semantic::vhdl::TypeIdentity::Kind::standard) {
@@ -616,105 +619,124 @@ Lowerer::hir_vhdl_standard_enumeration_literal(
             if (const auto position
                 = support::vhdl_standard_enumeration_position(
                     *enumeration, name)) {
-                return static_cast<std::uint64_t>(*position);
+                keyed = static_cast<std::uint64_t>(*position);
             }
         }
     }
-    const auto predefined_type = name == "open_ok"
-            || name == "status_error" || name == "name_error"
-            || name == "mode_error"
-        ? std::string_view { "file_open_status" }
-        : name == "read_mode" || name == "write_mode"
-                || name == "append_mode" || name == "read_write_mode"
-        ? std::string_view { "file_open_kind" }
-        : name == "file_origin_begin" || name == "file_origin_current"
-                || name == "file_origin_end"
-        ? std::string_view { "file_origin_kind" }
-        : name == "state_open" || name == "state_closed"
-        ? std::string_view { "file_open_state" }
-        : name == "note" || name == "warning" || name == "error"
-                || name == "failure"
-        ? std::string_view { "severity_level" }
-        : std::string_view { };
-    if (source.referenced_name && source.referenced_name->selected) {
-        if (predefined_type.empty()) {
+    if (!semantic::lookup_verify_enabled()) {
+        return keyed;
+    }
+    // The old spelled route (verify only): the STD.STANDARD literal by its
+    // name and the owner type's spelling.
+    const auto by_spelling = [&]() -> std::optional<std::uint64_t> {
+        const auto predefined_type = name == "open_ok"
+                || name == "status_error" || name == "name_error"
+                || name == "mode_error"
+            ? std::string_view { "file_open_status" }
+            : name == "read_mode" || name == "write_mode"
+                    || name == "append_mode" || name == "read_write_mode"
+            ? std::string_view { "file_open_kind" }
+            : name == "file_origin_begin" || name == "file_origin_current"
+                    || name == "file_origin_end"
+            ? std::string_view { "file_origin_kind" }
+            : name == "state_open" || name == "state_closed"
+            ? std::string_view { "file_open_state" }
+            : name == "note" || name == "warning" || name == "error"
+                    || name == "failure"
+            ? std::string_view { "severity_level" }
+            : std::string_view { };
+        if (source.referenced_name && source.referenced_name->selected) {
+            if (predefined_type.empty()) {
+                return std::nullopt;
+            }
+            const auto selected = *source.referenced_name->selected;
+            std::optional<std::uint64_t> selected_ordinal;
+            bool conflicting_owner { };
+            for (const auto& member :
+                specialized_hir_unit_->vhdl_enumeration_literals_declared_by(
+                    selected)) {
+                const auto& type = *member.type;
+                const auto* literal = &type.enumeration_literals[member.position];
+                const auto declaration
+                    = specialized_hir_unit_->find_declaration(
+                        type.declaration);
+                const auto owner = declaration
+                        && declaration->vhdl != nullptr
+                    ? vhdl_simple_name(declaration->vhdl->name)
+                    : std::string_view { };
+                if (owner != predefined_type) {
+                    conflicting_owner = true;
+                    continue;
+                }
+                if (selected_ordinal
+                    && *selected_ordinal != literal->ordinal) {
+                    conflicting_owner = true;
+                    continue;
+                }
+                selected_ordinal = literal->ordinal;
+            }
+            if (conflicting_owner || !selected_ordinal) {
+                return std::nullopt;
+            }
+            return selected_ordinal;
+        } else if (source.referenced_name
+            && !source.referenced_name->overloads.empty()) {
             return std::nullopt;
         }
-        const auto selected = *source.referenced_name->selected;
-        std::optional<std::uint64_t> selected_ordinal;
-        bool conflicting_owner { };
-        for (const auto& member :
-            specialized_hir_unit_->vhdl_enumeration_literals_declared_by(
-                selected)) {
-            const auto& type = *member.type;
-            const auto* literal = &type.enumeration_literals[member.position];
-            const auto declaration
-                = specialized_hir_unit_->find_declaration(
-                    type.declaration);
-            const auto owner = declaration
-                    && declaration->vhdl != nullptr
-                ? vhdl_simple_name(declaration->vhdl->name)
-                : std::string_view { };
-            if (owner != predefined_type) {
-                conflicting_owner = true;
-                continue;
+        // A selected name that is not a package prefix of STD.STANDARD selects
+        // an element of a record object, not one of its literals (IEEE
+        // 1076-2008 8.3).
+        if (const auto dot = std::string_view { source.text }.rfind('.');
+            dot != std::string_view::npos) {
+            auto prefix = std::string { std::string_view { source.text }
+                                            .substr(0U, dot) };
+            std::ranges::transform(prefix, prefix.begin(), [](const char c) {
+                return static_cast<char>(
+                    std::tolower(static_cast<unsigned char>(c)));
+            });
+            const auto package = std::string_view { prefix }.substr(
+                prefix.rfind('.') == std::string::npos ? 0U
+                                                       : prefix.rfind('.') + 1U);
+            if (package != "standard") {
+                return std::nullopt;
             }
-            if (selected_ordinal
-                && *selected_ordinal != literal->ordinal) {
-                conflicting_owner = true;
-                continue;
-            }
-            selected_ordinal = literal->ordinal;
         }
-        if (conflicting_owner || !selected_ordinal) {
-            return std::nullopt;
+        // These predefined enumeration literals are represented without an
+        // owning declaration when their standard-package profile is implicit.
+        // Keep their language-defined ordinals available to all HIR lowering,
+        // including severity_level variables used by report/assert statements.
+        if (name == "open_ok" || name == "read_mode" || name == "note"
+            || name == "file_origin_begin"
+            || name == "state_open") {
+            return 0U;
         }
-        return selected_ordinal;
-    } else if (source.referenced_name
-        && !source.referenced_name->overloads.empty()) {
+        if (name == "status_error" || name == "write_mode"
+            || name == "warning"
+            || name == "file_origin_current" || name == "state_closed") {
+            return 1U;
+        }
+        if (name == "name_error" || name == "append_mode"
+            || name == "error" || name == "file_origin_end") {
+            return 2U;
+        }
+        if (name == "mode_error" || name == "failure"
+            || name == "read_write_mode") {
+            return 3U;
+        }
         return std::nullopt;
+    };
+    // The spelled route never knew 2019 RANGE_DIRECTION: it verifies only
+    // the literals it answers.
+    if (const auto old = by_spelling(); old && old != keyed) {
+        std::fprintf(stderr,
+            "hir_vhdl_standard_enumeration_literal: '%s': keyed %lld, "
+            "spelled %lld\n",
+            source.text.c_str(),
+            keyed ? static_cast<long long>(*keyed) : -1LL,
+            old ? static_cast<long long>(*old) : -1LL);
+        semantic::lookup_mismatch("hir_vhdl_standard_enumeration_literal");
     }
-    // A selected name that is not a package prefix of STD.STANDARD selects
-    // an element of a record object, not one of its literals (IEEE
-    // 1076-2008 8.3).
-    if (const auto dot = std::string_view { source.text }.rfind('.');
-        dot != std::string_view::npos) {
-        auto prefix = std::string { std::string_view { source.text }
-                                        .substr(0U, dot) };
-        std::ranges::transform(prefix, prefix.begin(), [](const char c) {
-            return static_cast<char>(
-                std::tolower(static_cast<unsigned char>(c)));
-        });
-        const auto package = std::string_view { prefix }.substr(
-            prefix.rfind('.') == std::string::npos ? 0U
-                                                   : prefix.rfind('.') + 1U);
-        if (package != "standard") {
-            return std::nullopt;
-        }
-    }
-    // These predefined enumeration literals are represented without an
-    // owning declaration when their standard-package profile is implicit.
-    // Keep their language-defined ordinals available to all HIR lowering,
-    // including severity_level variables used by report/assert statements.
-    if (name == "open_ok" || name == "read_mode" || name == "note"
-        || name == "file_origin_begin"
-        || name == "state_open") {
-        return 0U;
-    }
-    if (name == "status_error" || name == "write_mode"
-        || name == "warning"
-        || name == "file_origin_current" || name == "state_closed") {
-        return 1U;
-    }
-    if (name == "name_error" || name == "append_mode"
-        || name == "error" || name == "file_origin_end") {
-        return 2U;
-    }
-    if (name == "mode_error" || name == "failure"
-        || name == "read_write_mode") {
-        return 3U;
-    }
-    return std::nullopt;
+    return keyed;
 }
 
 std::optional<std::uint64_t> Lowerer::hir_vhdl_reflection_class_literal(
@@ -1973,18 +1995,14 @@ void Lowerer::diagnose_hir_systemverilog_file_process(
         };
     const auto writable_container_target = [&]
         (const semantic::ExpressionId expression) {
-            const auto name = hir_name(expression);
-            const auto object = name
-                ? container_objects_.find(*name)
-                : container_objects_.end();
-            if (object == container_objects_.end()
-                || read_only_container_objects_.contains(*name)
-                || static_cast<std::size_t>(object->second)
+            const auto object = hir_file_container_target(expression);
+            if (!object || object->read_only
+                || static_cast<std::size_t>(object->object)
                     >= design_.container_object_info_.size()) {
                 return false;
             }
             const auto& type
-                = design_.container_object_info_[object->second].type;
+                = design_.container_object_info_[object->object].type;
             const auto width = container_packed_element_width(type);
             return type.fixed && width
                 && *width <= std::numeric_limits<std::uint32_t>::max();
@@ -2326,7 +2344,7 @@ void Lowerer::diagnose_hir_systemverilog_file_process(
                     while (expression && expression->systemverilog != nullptr
                         && expression->systemverilog->kind
                             == semantic::sv::ExpressionKind::call
-                        && expression->systemverilog->text.starts_with('.')
+                        && expression->systemverilog->member_call
                         && !expression->systemverilog->operands.empty()) {
                         value = expression->systemverilog->operands.front();
                         expression
@@ -2337,8 +2355,7 @@ void Lowerer::diagnose_hir_systemverilog_file_process(
                             != semantic::sv::ExpressionKind::call
                         && expression->systemverilog->kind
                             != semantic::sv::ExpressionKind::class_method_call
-                        && expression->systemverilog->text.find('.')
-                            != std::string::npos
+                        && elaboration_detail::systemverilog_selected_name(*expression->systemverilog)
                         && !hir_referenced_declaration(value);
                 };
                 const auto format = call.operands.empty()
@@ -2677,12 +2694,9 @@ void Lowerer::diagnose_hir_systemverilog_file_process(
                     "file output handle must be an integer expression");
             } else if (source.kind
                 == semantic::sv::StatementKind::memory_transfer) {
-                const auto name = source.target
-                    ? hir_name(*source.target)
+                const auto object = source.target
+                    ? hir_file_container_target(*source.target)
                     : std::nullopt;
-                const auto object = name
-                    ? container_objects_.find(*name)
-                    : container_objects_.end();
                 // A memory is an unpacked array; a dynamic array, queue or
                 // integral-indexed associative array holds packed elements
                 // (IEEE 1800-2017 21.4.1).
@@ -2712,15 +2726,13 @@ void Lowerer::diagnose_hir_systemverilog_file_process(
                 };
                 const auto valid_object = source.value && source.target
                     && hir_filename_operand(*source.value, source.scope)
-                    && ((object != container_objects_.end()
-                            && (source.memory_write
-                                || !read_only_container_objects_.contains(
-                                    *name))
-                            && static_cast<std::size_t>(object->second)
+                    && ((object
+                            && (source.memory_write || !object->read_only)
+                            && static_cast<std::size_t>(object->object)
                                 < design_.container_object_info_.size()
                             && memory_type(design_.container_object_info_
-                                    [object->second].type))
-                        || (object == container_objects_.end()
+                                    [object->object].type))
+                        || (!object
                             && declared_fixed_local()));
                 if (!valid_object) {
                     statement_fail("FSIM-ELAB-SVMEMORY-003",
@@ -3501,16 +3513,12 @@ std::optional<RegisterId> Lowerer::lower_hir_systemverilog_file_call(
         }
         FileBinaryRead operation;
         const auto target_id = call.operands.front();
-        const auto target_name = hir_name(target_id);
-        const auto object = target_name
-            ? container_objects_.find(*target_name)
-            : container_objects_.end();
-        if (object != container_objects_.end()
-            && !read_only_container_objects_.contains(*target_name)
-            && static_cast<std::size_t>(object->second)
+        const auto object = hir_file_container_target(target_id);
+        if (object && !object->read_only
+            && static_cast<std::size_t>(object->object)
                 < design_.container_object_info_.size()) {
             const auto& type
-                = design_.container_object_info_[object->second].type;
+                = design_.container_object_info_[object->object].type;
             const auto width = container_packed_element_width(type);
             if (!type.fixed || !width
                 || *width > std::numeric_limits<std::uint32_t>::max()) {
@@ -3518,7 +3526,7 @@ std::optional<RegisterId> Lowerer::lower_hir_systemverilog_file_call(
                     "$fread memory target must have fixed packed elements");
             }
             operation.target_kind = FileBinaryTargetKind::container_object;
-            operation.target = object->second;
+            operation.target = object->object;
             operation.width = static_cast<std::uint32_t>(*width);
             operation.two_state = type.two_state;
             operation.scalar_kind = type.scalar_kind;
@@ -5967,6 +5975,37 @@ bool Lowerer::hir_text_operand(
     return width && *width != 0U
         && !frontend::is_real_scalar_kind(
             hir_systemverilog_scalar_kind(expression));
+}
+
+std::optional<Lowerer::HirFileContainerTarget>
+Lowerer::hir_file_container_target(const semantic::ExpressionId expression) const
+{
+    std::optional<HirFileContainerTarget> keyed;
+    if (const auto binding = hir_container_object_binding(expression);
+        binding && !binding->local) {
+        keyed = HirFileContainerTarget { binding->object, binding->read_only };
+    }
+    if (semantic::lookup_verify_enabled() && !hierarchical_verifying_) {
+        const auto name = hir_name(expression);
+        const auto object = name ? container_objects_.find(*name)
+                                 : container_objects_.end();
+        const auto old = object == container_objects_.end()
+            ? std::nullopt
+            : std::optional { HirFileContainerTarget { object->second,
+                  read_only_container_objects_.contains(object->second) } };
+        if (old.has_value() != keyed.has_value()
+            || (old
+                && (old->object != keyed->object
+                    || old->read_only != keyed->read_only))) {
+            std::fprintf(stderr,
+                "hir_file_container_target: '%s' in '%s': keyed %d, name %d\n",
+                name ? name->c_str() : "?", hierarchy_.c_str(),
+                keyed ? static_cast<int>(keyed->object) : -1,
+                old ? static_cast<int>(old->object) : -1);
+            semantic::lookup_mismatch("hir_file_container_target");
+        }
+    }
+    return keyed;
 }
 
 } // namespace fsim::elaboration

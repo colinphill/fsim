@@ -122,6 +122,11 @@ std::optional<PackedLogic4> HierarchyBuilder::evaluate_compiled_vhdl_value(
     lowerer.set_specialized_hir_unit(&specialization);
     lowerer.set_vhdl_lowering_index(
         &vhdl_lowering_index_);
+    // The design entity instance (or region) being elaborated, whose
+    // constants the expression reads (gate BE H6).
+    lowerer.set_occurrence(active_vhdl_instance_occurrence_
+            ? active_vhdl_instance_occurrence_
+            : vhdl_storage_occurrence_);
     lowerer.set_package_constant_signal(
         [&](const semantic::DeclarationId constant) {
             return compiled_vhdl_package_constant_signal(
@@ -680,6 +685,9 @@ std::optional<std::string> HierarchyBuilder::evaluate_compiled_vhdl_string(
     lowerer.set_specialized_hir_unit(&specialization);
     lowerer.set_vhdl_lowering_index(
         &vhdl_lowering_index_);
+    lowerer.set_occurrence(active_vhdl_instance_occurrence_ // gate BE H6
+            ? active_vhdl_instance_occurrence_
+            : vhdl_storage_occurrence_);
     lowerer.set_package_constant_signal(
         [&](const semantic::DeclarationId constant) {
             return compiled_vhdl_package_constant_signal(
@@ -739,6 +747,9 @@ HierarchyBuilder::compiled_vhdl_initialized_object_subtype(
     lowerer.set_specialized_hir_unit(&specialization);
     lowerer.set_vhdl_lowering_index(
         &vhdl_lowering_index_);
+    lowerer.set_occurrence(active_vhdl_instance_occurrence_ // gate BE H6
+            ? active_vhdl_instance_occurrence_
+            : vhdl_storage_occurrence_);
     lowerer.set_package_constant_signal(
         [&](const semantic::DeclarationId constant) {
             return compiled_vhdl_package_constant_signal(

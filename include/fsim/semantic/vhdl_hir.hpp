@@ -509,6 +509,20 @@ struct Name {
     /// when every such suffix selects an element; empty otherwise. Left
     /// out of equality, like `symbol`.
     std::vector<std::uint32_t> element_positions { };
+    /// With element_positions: bit i set when the i-th suffix after the
+    /// object's leading parts is the reserved word `all` (8.3: the object an
+    /// access value designates), so the suffixes are walked in order as an
+    /// `all` or the next stored element position, never by the name's text
+    /// (VHDL HIR schema 38; gate BE H6). Left out of equality.
+    std::uint64_t all_suffixes { };
+    /// A selected name typing read as an object (8.3): its number of parts,
+    /// and how many leading parts denote the object (the rest are the
+    /// suffixes above); 0 parts when typing read it otherwise. Elaboration
+    /// tells a selected name from a simple one, and an expanded name of the
+    /// object from an element selection, by these, never by the text
+    /// (schema 38). Left out of equality.
+    std::uint8_t part_count { };
+    std::uint8_t object_parts { };
 
     /// The canonical text, or the source spelling when there is none.
     [[nodiscard]] std::string_view text() const noexcept
@@ -780,6 +794,28 @@ struct AggregateAssociation {
 
 struct AliasSignature;
 
+/// One pathname element of an external name (IEEE 1076-2008 8.7): the
+/// canonical identifier of a design entity instance, block or generate
+/// statement label, or of the object; a for-generate label's index is an
+/// integer literal or an operand of the path node (a globally static
+/// expression, evaluated at elaboration).
+struct ExternalPathElement {
+    std::string name;
+    std::optional<std::int64_t> literal_index;
+    std::optional<std::uint32_t> operand_index;
+};
+
+/// The pathname of an external name, recorded by analysis on the path node
+/// of a vhdl_external call (gate BE H6): absolute (from the root) or
+/// relative (from the innermost enclosing design entity or block), the
+/// number of `^.` levels it goes up, and its elements, the object last.
+/// Elaboration walks the occurrences by these and never reads the text.
+struct ExternalPathname {
+    bool absolute { };
+    std::uint32_t up_levels { };
+    std::vector<ExternalPathElement> elements;
+};
+
 struct Expression {
     ExpressionId id;
     ScopeId scope;
@@ -825,6 +861,8 @@ struct Expression {
     // subtype; width 0 when the subtype has no static width.
     std::uint32_t external_width { };
     std::uint8_t external_domain { };
+    // The path node of an external name (8.7): its pathname as components.
+    std::optional<ExternalPathname> external_pathname;
     // VHDL-2019 unspecified interface types are inferred from associated
     // typed actuals. These identities are populated only when exactly one
     // callable profile yields one consistent type per implicit formal.
@@ -1111,6 +1149,11 @@ struct SubtypeIndication {
     ValueDomain domain { ValueDomain::unknown };
     std::optional<std::uint64_t> executable_width;
     Name resolution_function;
+    /// The element level the resolution function resolves (6.3): 0 for
+    /// `f T`, 1 for an element resolution `(f) T`, 2 for `((f)) T`; the
+    /// name's spelling keeps the parentheses for display only (VHDL HIR
+    /// schema 38; gate BE H6).
+    std::uint8_t resolution_depth { };
     std::optional<PredefinedAttribute> predefined_attribute;
     std::optional<ExpressionId> predefined_attribute_dimension;
     std::vector<RangeConstraint> constraints;
@@ -1356,6 +1399,9 @@ struct Instance {
     ScopeId scope;
     Name target;
     std::string name;
+    // The label as written when it is not `name`, else empty (15.4): the
+    // path element of 'PATH_NAME / 'INSTANCE_NAME (16.2.5; gate BE H6).
+    std::string spelling {};
     std::vector<Association> generic_map;
     std::vector<Association> port_map;
     bool component { };

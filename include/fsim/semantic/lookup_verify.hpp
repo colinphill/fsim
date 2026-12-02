@@ -8,6 +8,12 @@
 #include <functional>
 #include <utility>
 
+namespace fsim::support {
+/// Appends `site` and the command line to $FSIM_VERIFY_MISMATCH_LOG, when
+/// set (native file I/O, support/trace.cpp).
+void append_lookup_mismatch_log(const char* site) noexcept;
+} // namespace fsim::support
+
 namespace fsim::semantic {
 
 // Verify mode of the scan-free lookups (FSIM_VERIFY_LOOKUP_INDEXES=1, owner
@@ -29,12 +35,33 @@ namespace fsim::semantic {
     return enabled;
 }
 
-/// Aborts, naming the site whose index disagrees with a fresh search.
-[[noreturn]] inline void lookup_mismatch(const char* site) noexcept
+/// Whether FSIM_VERIFY_KEEP_GOING=1 (read once): a mismatch is reported
+/// and the run goes on, so one run lists every mismatch (gate BE R4).
+[[nodiscard]] inline bool lookup_keep_going() noexcept
+{
+    static const bool enabled = [] {
+        const char* value = std::getenv("FSIM_VERIFY_KEEP_GOING");
+        return value != nullptr && value[0] == '1';
+    }();
+    return enabled;
+}
+
+/// Names the site whose index disagrees with a fresh search and aborts,
+/// or, with FSIM_VERIFY_KEEP_GOING=1, returns to the caller, which goes on
+/// with its production answer.
+inline void lookup_mismatch(const char* site) noexcept
 {
     std::fprintf(stderr,
         "FSIM_VERIFY_LOOKUP_INDEXES: %s disagrees with a fresh search\n",
         site);
+    if (lookup_keep_going()) {
+        // Tests that run fsim through a script keep its output only when
+        // they fail, and a reported mismatch no longer fails them: the
+        // mismatch also goes to $FSIM_VERIFY_MISMATCH_LOG with the command
+        // line, so a sweep's log lists it.
+        support::append_lookup_mismatch_log(site);
+        return;
+    }
     std::abort();
 }
 

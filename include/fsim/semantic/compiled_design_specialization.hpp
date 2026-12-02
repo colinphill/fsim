@@ -214,6 +214,11 @@ struct SpecializedHirAssociationBinding {
     // Whether a named association gave the actual (IEEE 1800-2023 23.10.2.2,
     // 37.28 vpiConnByName).
     bool named { };
+    // A `.*` association (IEEE 1800-2023 23.3.2.4): the actual is the
+    // formal's own name, an object (actual_declaration) or, for an
+    // interface port without one, the interface instance of that name
+    // elaboration finds by occurrence (23.9).
+    bool wildcard { };
 
     friend bool operator==(const SpecializedHirAssociationBinding&,
         const SpecializedHirAssociationBinding&) = default;

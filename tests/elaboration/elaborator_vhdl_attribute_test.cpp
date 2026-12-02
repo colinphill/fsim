@@ -1112,6 +1112,50 @@ end;
         && has_diagnostic(rejected, "FSIM-ELAB-VHATTR-011"));
   }
 
+  // F-K-V160 (gate BE R4): an error the lowerer reports is the only error
+  // for its statement. The enclosing if/loop statements, the process and a
+  // conditional signal assignment add no FSIM-ELAB-HIR-001 behind it.
+  constexpr std::array<std::string_view, 2U> nested_scalar_length_sources{
+      R"(
+entity Nested_Scalar_Attribute is end;
+architecture rtl of Nested_Scalar_Attribute is
+  subtype Count_T is integer range 0 to 3;
+  signal S : bit;
+begin
+  process
+  begin
+    if S = '0' then
+      for I in 0 to 1 loop
+        assert Count_T'length = 4 report "len" severity note;
+      end loop;
+    end if;
+    wait;
+  end process;
+end;
+)",
+      R"(
+entity Nested_Scalar_Attribute is end;
+architecture rtl of Nested_Scalar_Attribute is
+  subtype Count_T is integer range 0 to 3;
+  signal B : bit;
+begin
+  B <= '1' when Count_T'length = 4 else '0';
+end;
+)"};
+  for (const auto source : nested_scalar_length_sources) {
+    const auto nested = fsim::frontend::parse_text(
+        "vhdl-nested-scalar-length.vhd", source,
+        fsim::frontend::Language::Vhdl2008,
+        fsim::frontend::VhdlStandard::Vhdl2008);
+    assert(nested.ok());
+    const auto rejected = compile_and_elaborate(
+        nested.design, "vhdl:work.nested_scalar_attribute(rtl)");
+    assert(
+        !rejected.ok()
+        && has_diagnostic(rejected, "FSIM-ELAB-VHATTR-011")
+        && !has_diagnostic(rejected, "FSIM-ELAB-HIR-001"));
+  }
+
   const auto recovered = fsim::frontend::parse_text(
       "vhdl2008-recovered-object-shorthand.vhd", R"(
 entity Recovered is end entity;

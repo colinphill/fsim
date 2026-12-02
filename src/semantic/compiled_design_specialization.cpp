@@ -1143,6 +1143,22 @@ std::uint64_t next_vhdl_initializer_profile_id() noexcept
     return next_id.fetch_add(1U, std::memory_order_relaxed);
 }
 
+// A later replacement of a record already replaced supersedes it: each
+// completion of a VHDL object's subtype (an element constraint, then index
+// ranges from its actual, IEEE 1076-2019 6.5.6.3) builds on the one before
+// (gate BE R4 V28).
+template <typename Record>
+void upsert_replacement(std::vector<Record>& records, Record replacement)
+{
+    const auto found = std::ranges::lower_bound(
+        records, replacement.id, { }, &Record::id);
+    if (found != records.end() && found->id == replacement.id) {
+        *found = std::move(replacement);
+        return;
+    }
+    records.insert(found, std::move(replacement));
+}
+
 template <typename Record>
 bool insert_replacement(std::vector<Record>& records, Record replacement)
 {
@@ -8283,15 +8299,43 @@ private:
                 return value;
             }
         }
-        if (std::ranges::any_of(expression.argument_names,
-                [](const std::string& argument) {
-                    return !argument.empty();
-                })) {
-            // This bounded evaluator accepts positional pure-call actuals.
-            // Named associations require overload/profile binding first.
+        // Named actuals bind by the formal positions typing decided
+        // (vhdl_call_actuals_by_formal).
+        return evaluate_vhdl_callable(expression);
+    }
+
+    /// The actual of each formal of a VHDL subprogram call, in the
+    /// callee's formal order. Positional and named association alike bind
+    /// by the formal position typing decided for each operand
+    /// (resolved_formals; IEEE 1076-2008 6.5.7.1, 4.2.2.1), never by the
+    /// written formal name: `h(y => 1, a => 2)` gives a the 2 (found
+    /// F-BE-15). No value when a formal has no actual (a default is not
+    /// evaluated here) or one formal has two.
+    [[nodiscard]] static std::optional<std::vector<ExpressionId>>
+    vhdl_call_actuals_by_formal(
+        const vhdl::Expression& call, const std::size_t formal_count)
+    {
+        if (call.operands.size() != formal_count) {
             return std::nullopt;
         }
-        return evaluate_vhdl_callable(expression);
+        const bool named = std::ranges::any_of(call.argument_names,
+            [](const std::string& argument) { return !argument.empty(); });
+        if (call.resolved_formals.size() != call.operands.size()) {
+            if (named) {
+                return std::nullopt;
+            }
+            return call.operands;
+        }
+        std::vector<ExpressionId> actuals(formal_count);
+        for (std::size_t index { }; index < call.operands.size(); ++index) {
+            const auto position = call.resolved_formals[index];
+            if (position == vhdl::no_formal || position >= formal_count
+                || actuals[position].valid()) {
+                return std::nullopt;
+            }
+            actuals[position] = call.operands[index];
+        }
+        return actuals;
     }
 
     [[nodiscard]] std::optional<VhdlConstantValue>
@@ -8338,14 +8382,14 @@ private:
         // the one elaboration computes (IEEE 1076-2008 4.2.1, 14.4.2.1).
         const auto& declaration = *callable->vhdl;
         const auto& formals = declaration.callable->formals;
-        if (expression.operands.size() != formals.size()) {
+        const auto actuals
+            = vhdl_call_actuals_by_formal(expression, formals.size());
+        if (!actuals) {
             return std::nullopt;
         }
         std::vector<VhdlConstantValue> actual_values;
         actual_values.reserve(formals.size());
-        for (std::size_t index { };
-            index < expression.operands.size(); ++index) {
-            const auto actual = expression.operands[index];
+        for (const auto actual : *actuals) {
             const auto value = evaluate_vhdl_value(actual);
             if (!value) {
                 return std::nullopt;
@@ -13002,16 +13046,17 @@ private:
         }
         const auto& declaration = *callable->vhdl;
         const auto& formals = declaration.callable->formals;
-        if (expression.operands.size() != formals.size()) {
+        const auto actuals
+            = vhdl_call_actuals_by_formal(expression, formals.size());
+        if (!actuals) {
             return std::nullopt;
         }
         CallFrame frame;
         frame.callable = *callable_id;
         for (std::size_t index { }; index < formals.size(); ++index) {
-            frame.values.emplace(
-                formals[index], evaluate(expression.operands[index]));
+            frame.values.emplace(formals[index], evaluate((*actuals)[index]));
             frame.string_values.emplace(
-                formals[index], evaluate_string(expression.operands[index]));
+                formals[index], evaluate_string((*actuals)[index]));
         }
         // As evaluate_vhdl_callable: package functions depend only on their
         // arguments.
@@ -20236,6 +20281,31 @@ SpecializedHirAssociationResult resolve_specialized_hir_associations_impl(
             }
             const auto formal_declaration = design.find_declaration(
                 formal.declaration);
+            // A bind instance's port actual is a name of the bind target's
+            // scope (IEEE 1800-2023 23.11), which analysis of the bind
+            // directive's unit leaves unselected: resolved here in the
+            // target's specialization, so elaboration reads a declaration
+            // (gate BE H6).
+            if (!binding.actual_declaration
+                && surface == SpecializedHirAssociationSurface::ports
+                && instance.systemverilog != nullptr && parent != nullptr
+                && instance.systemverilog->scope.valid()
+                && instance.systemverilog->scope.value()
+                    < design.semantics.scopes().size()
+                && design.semantics.scopes()[
+                       instance.systemverilog->scope.value()].unit
+                    != parent->unit()) {
+                if (const auto record = design.find_expression(
+                        *actual.expression);
+                    record && record->systemverilog != nullptr
+                    && !record->systemverilog->hierarchical
+                    && record->systemverilog->referenced_name
+                    && !record->systemverilog->referenced_name->selected) {
+                    binding.actual_declaration = systemverilog_wildcard_actual(
+                        design, *parent, parent->scope(),
+                        record->systemverilog->referenced_name->spelling);
+                }
+            }
             // A record generic whose actual names a constant or generic has
             // that object's value (IEEE 1076-2008 6.5.6.2); the instance's
             // evaluator reads its elements (`params.scale`) through it.
@@ -20475,10 +20545,33 @@ SpecializedHirAssociationResult resolve_specialized_hir_associations_impl(
                     design, *parent, instance.systemverilog->scope,
                     formals[index].name);
                 if (!actual) {
-                    // `.*` requires a same-named object for each port
-                    // without a default (IEEE 1800-2017 23.3.2.4).
                     const auto formal = design.find_declaration(
                         formals[index].declaration);
+                    // An interface port takes the interface instance of
+                    // its name, which is no object of this lookup:
+                    // elaboration finds it by occurrence (23.3.2.4, 23.9;
+                    // found F-BE-16: the port was left unbound).
+                    if (formal && formal->systemverilog != nullptr
+                        && formal->systemverilog->form
+                            == sv::DeclarationForm::port
+                        && (!formal->systemverilog->interface_type.empty()
+                            || (formal->systemverilog->type
+                                && formal->systemverilog->type->target
+                                        .spelling
+                                    == "interface"))) {
+                        bound[index] = true;
+                        SpecializedHirAssociationBinding binding;
+                        binding.formal = formals[index].declaration;
+                        binding.kind
+                            = SpecializedHirAssociationKind::expression;
+                        binding.wildcard = true;
+                        binding.identity = "wildcard-interface-v1";
+                        binding.source = *systemverilog_wildcard_source;
+                        result.bindings.push_back(std::move(binding));
+                        continue;
+                    }
+                    // `.*` requires a same-named object for each port
+                    // without a default (IEEE 1800-2017 23.3.2.4).
                     if (formal && formal->systemverilog != nullptr
                         && formal->systemverilog->form
                             == sv::DeclarationForm::port
@@ -20505,6 +20598,7 @@ SpecializedHirAssociationResult resolve_specialized_hir_associations_impl(
                 binding.formal = formals[index].declaration;
                 binding.kind = SpecializedHirAssociationKind::expression;
                 binding.actual_declaration = *actual;
+                binding.wildcard = true;
                 binding.identity = "declaration-v1;"
                     + std::to_string(actual->value());
                 binding.source = *systemverilog_wildcard_source;
@@ -22195,8 +22289,8 @@ bool SpecializedHirUnit::replace(vhdl::Declaration replacement)
         != nullptr) {
         return false;
     }
-    return insert_replacement(
-        vhdl_declarations_.mutate(), std::move(replacement));
+    upsert_replacement(vhdl_declarations_.mutate(), std::move(replacement));
+    return true;
 }
 
 bool SpecializedHirUnit::replace(sv::TypeDefinition replacement)

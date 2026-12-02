@@ -4,6 +4,7 @@
 #include "fsim/support/parallel_for.hpp"
 #include "fsim/runtime/logic.hpp"
 #include "fsim/semantic/compiled_design_resolver.hpp"
+#include "fsim/semantic/lookup_verify.hpp"
 #include "fsim/support/phase_profile.hpp"
 #include "fsim/support/trace.hpp"
 #include "fsim/support/systemverilog_builtin_type.hpp"
@@ -28,6 +29,7 @@
 #include "fsim/semantic/vhdl_hir.hpp"
 #include "scoped_bindings.hpp"
 
+#include <cstdio>
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
@@ -1960,8 +1962,6 @@ void HierarchyBuilder::finish()
                   << systemverilog_clocking_process_occurrences_
                   << " systemverilog_lowerer_generated_processes="
                   << systemverilog_lowerer_generated_processes_
-                  << " uncached_vhdl_generated_input_actual_occurrences="
-                  << vhdl_generated_input_actual_occurrences_
                   << " uncached_vhdl_port_input_actual_occurrences="
                   << vhdl_port_input_actual_occurrences_
                   << " uncached_vhdl_port_output_actual_occurrences="
@@ -2420,9 +2420,40 @@ HierarchyBuilder::systemverilog_nettype_function(
                           == semantic::sv::DeclarationForm::function
                       && !candidate.systemverilog->statements.empty();
               };
-        const auto resolution = resolver.resolve_systemverilog(
-            type->resolution_function, declaration->scope,
-            executable_function, false);
+        // The function analysis selected for the nettype's `with` name
+        // (6.6.7; gate BE H6). A scoped name (`with C::f`, `with $unit::f`)
+        // resolves by its text until the scoped-name rework (R5).
+        const auto by_text = [&] {
+            return resolver.resolve_systemverilog(
+                type->resolution_function, declaration->scope,
+                executable_function, false);
+        };
+        semantic::CompiledDeclarationResolution resolution;
+        if (type->resolution_function.find("::") != std::string::npos) {
+            resolution = by_text();
+        } else {
+            const auto function_name = type->resolution_function_name
+                ? compiled_->find_expression(*type->resolution_function_name)
+                : std::nullopt;
+            if (function_name && function_name->systemverilog != nullptr
+                && function_name->systemverilog->referenced_name
+                && function_name->systemverilog->referenced_name->selected) {
+                const auto selected = *function_name->systemverilog
+                                           ->referenced_name->selected;
+                if (const auto view = compiled_->find_declaration(selected);
+                    view && executable_function(*view)) {
+                    resolution.candidates.push_back(selected);
+                }
+            }
+            if (semantic::lookup_verify_enabled()
+                && by_text().candidates != resolution.candidates) {
+                std::fprintf(stderr,
+                    "nettype resolution function: '%s' keyed %zu\n",
+                    type->resolution_function.c_str(),
+                    resolution.candidates.size());
+                semantic::lookup_mismatch("nettype resolution function");
+            }
+        }
         if (resolution.candidates.size() == 1U) {
             result.function = resolution.candidates.front();
             break;

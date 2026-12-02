@@ -242,12 +242,12 @@ std::string VhdlParser::parse_vhdl_selected_name(
     const std::string_view description,
     std::string* const source_spelling) {
   const auto first = expect_identifier(description);
-  std::string result = vhdl_name(first.text);
+  std::string result = vhdl_selected_part(first.text);
   std::string spelling = first.text;
   while (match(TokenKind::Dot)) {
     const auto part = expect_identifier(description);
     result += '.';
-    result += vhdl_name(part.text);
+    result += vhdl_selected_part(part.text);
     spelling += '.';
     spelling += part.text;
   }
@@ -533,6 +533,7 @@ DesignUnit VhdlParser::parse_vhdl_library_package_instance(
   // of any source file or library.
   vhdl_named_types_.clear();
   vhdl_named_type_kinds_.clear();
+  ExternalAliasUnit external_aliases{*this};
   DesignUnit unit;
   const VhdlDeclarationIndexes::Frame unit_declarations{
       declaration_indexes_, unit};

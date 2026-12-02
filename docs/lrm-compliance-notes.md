@@ -219,8 +219,13 @@ gives fsim's result in each case checked.
   region of that time step (10.4.2), after the reading statement.
 - ivtest marks bit- and part-select targets of a procedural `assign`
   (`assign bus[0] = ...`) as legal, while 10.6.1 restricts the target to a
-  whole variable. fsim keeps accepting packed selects and rejects array
-  elements, which ivtest also expects to fail.
+  whole variable. Since gate BE (owner 12-02) fsim follows 10.6.1 and
+  10.6.2: a procedural assign or deassign, and a force or release, of a
+  bit- or part-select of a variable (or of a net of a user-defined nettype,
+  10.6.2) is an elaboration error (FSIM-ELAB-SVPROCASSIGN-001,
+  FSIM-ELAB-SVFORCE-003), as in xsim; the ivtest cases that rely on it are
+  excluded. An element of an unpacked array and a packed structure member
+  are no bit- or part-selects (7.4, 7.2) and stay accepted.
 - Packed structures of different types are assignment compatible as
   integral values (6.22.3), so fsim no longer rejects passing one where
   another is expected.

@@ -2657,7 +2657,9 @@ private:
         const auto resolved = resolver.analyze_systemverilog_name(
             name, scope, { }, false);
         if (resolved.status == semantic::CompiledResolutionStatus::ambiguous) {
-            if (report) {
+            // One report per written name: the HIR can hold several
+            // expressions of one source name (a $display argument).
+            if (report && reported_ambiguous_.insert(name.source.value()).second) {
                 diagnostics_.error("FSIM-SV-PACKAGE-003", "name '" + name.spelling
                     + "' is ambiguous in package import scope", source_span(name.source));
             }
@@ -2964,14 +2966,34 @@ private:
         // has no target until a specialization binds the parameter (IEEE
         // 1800-2023 6.20.3, 8.25.1): its stored qualifier is the result,
         // never the default's typedef.
+        // A type name two imports make visible (explicit imports of one
+        // identifier from two packages, or wildcard imports a use makes
+        // ambiguous, IEEE 1800-2023 26.3, 26.5; a typedef and a class of one
+        // name): checked even when the HIR builder already chose a target.
+        if (type.names_type() && !sv::names_builtin_type(type)
+            && !type.qualifier.type_parameter) {
+            const auto resolved = resolver.resolve_systemverilog_named_type(
+                type.target.spelling, scope, false, type.source_order);
+            const auto classes = resolver.resolve_systemverilog_class(
+                type.target.spelling, scope, false, type.source_order);
+            if (resolved.status == semantic::CompiledResolutionStatus::ambiguous
+                || classes.status == semantic::CompiledResolutionStatus::ambiguous
+                || (!resolved.candidates.empty() && !classes.candidates.empty())) {
+                if (reported_ambiguous_.insert(type.target.source.value()).second) {
+                    diagnostics_.error("FSIM-SV-PACKAGE-003", "type '"
+                            + type.target.spelling
+                            + "' is ambiguous in package import scope",
+                        source_span(type.target.source));
+                }
+            }
+        }
         if (!type.target.target.valid() && type.names_type()
             && !sv::names_builtin_type(type)
             && !type.qualifier.type_parameter) {
             const auto resolved = resolver.resolve_systemverilog_named_type(type.target.spelling, scope, false,
                 type.source_order);
             if (resolved.status == semantic::CompiledResolutionStatus::ambiguous) {
-                diagnostics_.error("FSIM-SV-PACKAGE-003", "type '" + type.target.spelling
-                    + "' is ambiguous in package import scope", source_span(type.target.source));
+                // Reported above.
             } else if (const auto id = resolved.unique()) {
                 const auto declaration = design_.find_declaration(*id);
                 if (declaration && declaration->systemverilog != nullptr
@@ -3336,6 +3358,8 @@ private:
     semantic::CompiledDesign& design_;
     diagnostic::Engine& diagnostics_;
     std::unique_ptr<NameCensus> census_;
+    // The sources of the ambiguous names and types already reported.
+    std::unordered_set<std::uint32_t> reported_ambiguous_;
     std::vector<semantic::ExpressionId> type_operators_;
     std::unordered_map<std::uint32_t, semantic::ScopeId> semantic_type_scopes_;
 };

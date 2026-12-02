@@ -175,12 +175,10 @@ endmodule
 )",
       fsim::frontend::Language::SystemVerilog2017);
   assert(ambiguous_type.ok());
-  const auto ambiguous_type_result = compile_and_elaborate(
-      ambiguous_type.design, "sv:work.ambiguous_type_top");
-  assert(
-      !ambiguous_type_result.ok()
-          && has_diagnostic(
-              ambiguous_type_result, "FSIM-ELAB-SVTYPE-002"));
+  // Two explicit imports of one identifier (IEEE 1800-2023 26.3): an
+  // analysis error.
+  assert(has_compile_code(compile_diagnostics(ambiguous_type.design),
+      "FSIM-SV-PACKAGE-003"));
 
   // FSIM-CONFORMANCE CF-SV-IFACE-N02 source=SRC-SURELOG expectation=reject
   const auto wrong_interface = fsim::frontend::parse_text(

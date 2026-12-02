@@ -1867,6 +1867,29 @@ if(FSIM_PERFORMANCE_PYTHON_EXECUTABLE)
     fsim.vhdl-native-spelling-ratchet-self-test
     PROPERTIES LABELS "fast;structure;vhdl;python;positive"
   )
+  # Gate BE H6: elaboration decides names from stored records, not by
+  # splitting or comparing name text; the per-file counts of the text
+  # matching sites left (verify oracles, output, backlog) only go down.
+  add_test(
+    NAME fsim.elaboration-text-matching-ratchet
+    COMMAND "${FSIM_PERFORMANCE_PYTHON_EXECUTABLE}" -I
+      "${PROJECT_SOURCE_DIR}/scripts/check_elaboration_text_matching.py"
+      --root "${PROJECT_SOURCE_DIR}"
+  )
+  set_tests_properties(
+    fsim.elaboration-text-matching-ratchet
+    PROPERTIES LABELS "fast;structure;python;positive"
+  )
+  add_test(
+    NAME fsim.elaboration-text-matching-ratchet-self-test
+    COMMAND "${FSIM_PERFORMANCE_PYTHON_EXECUTABLE}" -I
+      "${PROJECT_SOURCE_DIR}/scripts/check_elaboration_text_matching.py"
+      --self-test
+  )
+  set_tests_properties(
+    fsim.elaboration-text-matching-ratchet-self-test
+    PROPERTIES LABELS "fast;structure;python;positive"
+  )
   # Gate BD2 E7: what a VHDL operator does is decided from its stored
   # identity (Expression::operator_symbol) and typing's result
   # (applied_operator); the per-file counts of operator spelling compares

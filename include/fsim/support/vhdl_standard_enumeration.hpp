@@ -23,6 +23,12 @@ struct VhdlStandardEnumeration {
     std::span<const std::string_view> literals;
     // The edition of IEEE 1076 that predefines the type.
     int since { };
+    // Literals a later edition appends (IEEE 1076-2019 16.3: READ_WRITE_MODE
+    // is FILE_OPEN_KIND's fourth literal; IEEE 1076-2008 16.3 has three),
+    // positions after `literals`. A design of an earlier edition cannot name
+    // them; `literals` stays the type of the edition that predefines it.
+    std::span<const std::string_view> later_literals { };
+    int later_since { };
 };
 
 namespace vhdl_standard_enumeration_detail {
@@ -32,6 +38,9 @@ inline constexpr std::array<std::string_view, 4U> severity_level {
 };
 inline constexpr std::array<std::string_view, 3U> file_open_kind {
     "read_mode", "write_mode", "append_mode"
+};
+inline constexpr std::array<std::string_view, 1U> file_open_kind_2019 {
+    "read_write_mode"
 };
 inline constexpr std::array<std::string_view, 4U> file_open_status {
     "open_ok", "status_error", "name_error", "mode_error"
@@ -43,7 +52,7 @@ inline constexpr std::array<std::string_view, 2U> range_direction {
 
 inline constexpr std::array<VhdlStandardEnumeration, 4U> types { {
     { "severity_level", severity_level, 1987 },
-    { "file_open_kind", file_open_kind, 1993 },
+    { "file_open_kind", file_open_kind, 1993, file_open_kind_2019, 2019 },
     { "file_open_status", file_open_status, 1993 },
     { "range_direction", range_direction, 2019 },
 } };
@@ -122,6 +131,11 @@ vhdl_standard_enumeration_position(
     for (std::size_t index { }; index < type.literals.size(); ++index) {
         if (equal_ignoring_ascii_case(literal, type.literals[index])) {
             return static_cast<std::int64_t>(index);
+        }
+    }
+    for (std::size_t index { }; index < type.later_literals.size(); ++index) {
+        if (equal_ignoring_ascii_case(literal, type.later_literals[index])) {
+            return static_cast<std::int64_t>(type.literals.size() + index);
         }
     }
     return std::nullopt;

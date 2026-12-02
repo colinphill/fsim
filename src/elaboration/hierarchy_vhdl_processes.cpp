@@ -185,154 +185,12 @@ bool HierarchyBuilder::lower_compiled_vhdl_generated_processes(
                 *materialization.region->condition)) {
             return false;
         }
-        // An inout block port associated by subelements has both an input
-        // and an output adapter (materialize_compiled_vhdl_generated_block):
-        // it is split as an instance's inout formal is, its effective value
-        // the conversion of its actuals and its driving value its own
-        // drivers' (the mirror), which the output adapter reads (IEEE
-        // 1076-2019 6.5.7.1, 14.7.3.2-3).
-        std::unordered_set<SignalId> split_block_ports;
-        for (const auto& adapter : materialization.block_output_adapters) {
-            split_block_ports.insert(adapter.port);
-        }
-        for (const auto& adapter :
-            materialization.block_input_adapters) {
-            record_lowering_census(
-                vhdl_generated_input_actual_occurrences_);
-            const bool split = split_block_ports.contains(adapter.destination);
-            if (lower_compiled_vhdl_input_conversion(generated_lowerer,
-                    materialization.specialization, adapter.expression,
-                    adapter.destination, materialization.path,
-                    adapter.subtype, architecture)) {
-                append_generated_vhdl_processes(
-                    generated_lowerer, architecture, specialization);
-                if (split) {
-                    add_vhdl_formal_driving_mirror(adapter.destination);
-                }
-                continue;
-            }
-            if (split) {
-                report(
-                    "FSIM-ELAB-VHBLOCK-002",
-                    "inout block port associated by subelements requires "
-                    "each part's actual to be a signal name, a conversion "
-                    "of one, or a literal",
-                    compiled_source_span(*compiled_, adapter.source));
-                return false;
-            }
-            auto lowered = generated_lowerer.lower_hir_input_actual(
-                adapter.expression,
-                adapter.destination,
-                frontend::Language::Vhdl2008,
-                materialization.path,
-                concurrent_order++,
-                adapter.subtype);
-            if (!lowered) {
-                report(
-                    "FSIM-ELAB-HIR-001",
-                    "compiled VHDL block input default could not be "
-                    "lowered from HIR",
-                    compiled_source_span(*compiled_, adapter.source));
-                return false;
-            }
-            lowered->language_standard = architecture.standard;
-            lowered->compatibility_profile
-                = architecture.compatibility_profile;
-            canonicalize_process_operations(*lowered);
-            specialization.processes.push_back(lowered->id);
-            design_.append_process_record(
-                std::move(*lowered), generated_lowerer.occurrence());
-            append_generated_vhdl_processes(
-                generated_lowerer, architecture, specialization);
-        }
-        for (const auto& adapter :
-            materialization.block_output_adapters) {
-            record_lowering_census(vhdl_port_output_actual_occurrences_);
-            auto lowered = generated_lowerer.lower_hir_output_actual(
-                adapter.port,
-                adapter.expression,
-                frontend::Language::Vhdl2008,
-                materialization.path,
-                concurrent_order++);
-            if (!lowered) {
-                report(
-                    "FSIM-ELAB-HIR-001",
-                    "compiled VHDL block output port actual could not be "
-                    "lowered from HIR",
-                    compiled_source_span(*compiled_, adapter.source));
-                return false;
-            }
-            // The out side of a split inout port reads its driving value.
-            if (vhdl_formal_driving_mirrors_.contains(adapter.port)) {
-                read_vhdl_formal_driving_values(*lowered);
-            }
-            lowered->language_standard = architecture.standard;
-            lowered->compatibility_profile
-                = architecture.compatibility_profile;
-            canonicalize_process_operations(*lowered);
-            specialization.processes.push_back(lowered->id);
-            design_.append_process_record(
-                std::move(*lowered), generated_lowerer.occurrence());
-            append_generated_vhdl_processes(
-                generated_lowerer, architecture, specialization);
-        }
-        // Each scalar part of a mode-view port copies one way: an input
-        // part follows its actual signal, an output part drives it (IEEE
-        // 1076-2019 6.5.2, 6.5.7.1).
-        for (const auto& route : materialization.block_view_routes) {
-            if (route.from >= design_.signals_.size()
-                || route.to >= design_.signals_.size()
-                || route.width == 0U) {
-                report(
-                    "FSIM-ELAB-HIR-001",
-                    "compiled VHDL mode-view block port route names an "
-                    "invalid signal",
-                    compiled_source_span(*compiled_,
-                        materialization.region->source));
-                return false;
-            }
-            Process copy;
-            copy.id = static_cast<ProcessId>(design_.process_count());
-            copy.name = materialization.path + ".port_view_"
-                + std::to_string(copy.id);
-            copy.language_standard = architecture.standard;
-            copy.compatibility_profile = architecture.compatibility_profile;
-            // A part of a record of mixed kinds (an INTEGER element of a
-            // record held as STD_ULOGIC values) is converted to the value
-            // kind of the signal it drives (IEEE 1076-2019 6.5.7.1).
-            const auto from_kind = design_.signals_[route.from].value_kind;
-            const auto to_kind = design_.signals_[route.to].value_kind;
-            const bool convert = from_kind != to_kind;
-            copy.register_count = convert ? 3U : 2U;
-            copy.register_value_kinds.assign(2U, from_kind);
-            if (convert) {
-                copy.register_value_kinds.push_back(to_kind);
-            }
-            const auto source_width = design_.signals_[route.from]
-                                          .initial_value.width();
-            copy.static_sensitivity.push_back(Sensitivity {
-                route.from, EdgeKind::any,
-                route.from_offset == 0U && route.width == source_width
-                    ? 0U : route.from_offset,
-                route.from_offset == 0U && route.width == source_width
-                    ? 0U : route.width });
-            copy.operations.emplace_back(ReadSignal { 0U, route.from });
-            copy.operations.emplace_back(Extract {
-                1U, 0U, route.from_offset, route.width });
-            if (convert) {
-                copy.operations.emplace_back(CopyRegister { 2U, 1U });
-            }
-            copy.operations.emplace_back(WriteUpdateSlice {
-                route.to, convert ? 2U : 1U, route.to_offset });
-            copy.operations.emplace_back(WaitSensitivity { });
-            copy.operations.emplace_back(Jump { 0U });
-            copy.driver_regions.push_back(Process::DriverRegion {
-                route.to, route.to_offset, route.width, false });
-            canonicalize_process_operations(copy);
-            specialization.processes.push_back(copy.id);
-            design_.append_process_record(
-                std::move(copy), generated_lowerer.occurrence());
-        }
+        // The processes of the block's port map (its ports' actual
+        // adapters, made with the port map: one port model, gate BE R4
+        // V28) join the unit's specialization with the block's own.
+        specialization.processes.insert(specialization.processes.end(),
+            materialization.port_processes.begin(),
+            materialization.port_processes.end());
         for (const auto statement_id :
             materialization.region->concurrent_statements) {
             const auto statement
@@ -360,6 +218,7 @@ bool HierarchyBuilder::lower_compiled_vhdl_generated_processes(
             if (!guard) {
                 // Instances with equal specializations repeat these
                 // statements; the template cache replays them.
+                const auto diagnostics_before = diagnostics_.size();
                 auto occurrence = lower_cached_vhdl_occurrence(
                     entity, architecture, materialization.specialization,
                     generated_lowerer, statement_id, materialization.path,
@@ -368,12 +227,10 @@ bool HierarchyBuilder::lower_compiled_vhdl_generated_processes(
                     architecture.declarations,
                     materialization.signal_declarations);
                 if (!occurrence) {
-                    report("FSIM-ELAB-HIR-001",
-                        std::string {
-                            "compiled generated VHDL concurrent statement "
-                            "could not be lowered from HIR" }
-                            + hir_lowering_rejection_detail(
-                                generated_lowerer),
+                    report_hir_lowering_failure(diagnostics_before,
+                        "compiled generated VHDL concurrent statement "
+                        "could not be lowered from HIR",
+                        hir_lowering_rejection_detail(generated_lowerer),
                         compiled_source_span(
                             *compiled_, statement_source));
                     return false;
@@ -459,6 +316,7 @@ bool HierarchyBuilder::lower_compiled_vhdl_generated_processes(
                     continue;
                 }
             }
+            const auto diagnostics_before = diagnostics_.size();
             auto lowered = generated_lowerer
                                .lower_hir_concurrent_statement(
                                    statement_id,
@@ -467,11 +325,10 @@ bool HierarchyBuilder::lower_compiled_vhdl_generated_processes(
                                    concurrent_order++,
                                    guard);
             if (!lowered) {
-                report("FSIM-ELAB-HIR-001",
-                    std::string {
-                        "compiled generated VHDL concurrent statement "
-                        "could not be lowered from HIR" }
-                        + hir_lowering_rejection_detail(generated_lowerer),
+                report_hir_lowering_failure(diagnostics_before,
+                    "compiled generated VHDL concurrent statement "
+                    "could not be lowered from HIR",
+                    hir_lowering_rejection_detail(generated_lowerer),
                     compiled_source_span(
                         *compiled_, statement_source));
                 return false;
@@ -506,6 +363,7 @@ bool HierarchyBuilder::lower_compiled_vhdl_generated_processes(
                 return false;
             }
             record_lowering_census(vhdl_generated_process_lower_requests_);
+            const auto diagnostics_before = diagnostics_.size();
             auto lowered = lower_cached_vhdl_occurrence(
                 entity, architecture, materialization.specialization,
                 generated_lowerer, semantic::StatementId { },
@@ -514,9 +372,10 @@ bool HierarchyBuilder::lower_compiled_vhdl_generated_processes(
                 architecture.declarations,
                 materialization.signal_declarations);
             if (!lowered) {
-                report("FSIM-ELAB-HIR-001",
+                report_hir_lowering_failure(diagnostics_before,
                     "compiled generated VHDL process could not be "
                     "lowered from HIR",
+                    hir_lowering_rejection_detail(generated_lowerer),
                     compiled_source_span(*compiled_, process_source));
                 return false;
             }

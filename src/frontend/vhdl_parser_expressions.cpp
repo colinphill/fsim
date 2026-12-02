@@ -1100,13 +1100,20 @@ Expression VhdlParser::parse_primary()
         // with `^.`; a generate statement label takes its literal index
         // (IEEE 1076-2008 8.7).
         std::string target;
+        // The pathname as components for analysis (gate BE H6): an empty
+        // name marks an absolute pathname, each `^` one level up, then the
+        // pathname elements, each with its generate index (an integer
+        // literal, or an Invalid placeholder for the next index operand).
+        support::RareVector<NameComponent> components;
         if (match(TokenKind::Dot)) {
             target = ".";
+            components.push_back({ std::string { }, false, { } });
         }
         while (at(TokenKind::Caret) && at(TokenKind::Dot, 1U)) {
             advance();
             advance();
             target += "^.";
+            components.push_back({ std::string { "^" }, false, { } });
         }
         const auto first = expect_identifier("external signal path");
         // A generate index that is not a literal (`g(N)`) is a globally
@@ -1115,19 +1122,29 @@ Expression VhdlParser::parse_primary()
         std::vector<Expression> path_indices;
         const auto path_element = [&](const Token& part) {
             target += vhdl_name(part.text);
+            NameComponent component { vhdl_name(part.text), false, { } };
             if (at(TokenKind::LeftParen) && at(TokenKind::Number, 1U)
                 && at(TokenKind::RightParen, 2U)) {
                 advance();
-                target += "(" + advance().text + ")";
+                const auto literal = advance();
+                target += "(" + literal.text + ")";
+                component.indices.push_back(Expression {
+                    ExpressionKind::IntegerLiteral, literal.text, { },
+                    literal.span });
                 advance();
             } else if (at(TokenKind::LeftParen)) {
                 advance();
                 target += "(#" + std::to_string(path_indices.size()) + ")";
                 path_indices.push_back(parse_expression(0, false));
+                // A placeholder: the index is the path node's next operand.
+                component.indices.push_back(Expression {
+                    ExpressionKind::Invalid, { }, { },
+                    path_indices.back().span });
                 expect(TokenKind::RightParen,
                     "')' after external path generate index",
                     "FSIM-VHDL-PARSE-277");
             }
+            components.push_back(std::move(component));
         };
         path_element(first);
         while (match(TokenKind::Dot)) {
@@ -1168,6 +1185,7 @@ Expression VhdlParser::parse_primary()
         Expression path { ExpressionKind::Identifier, target,
             std::move(path_indices), first.span };
         path.vhdl_not_a_name = true;
+        path.name_components = std::move(components);
         auto external = marked_expression(
             support::ExpressionMarker::vhdl_external, { },
             { std::move(path), std::move(subtype) },
@@ -1849,7 +1867,7 @@ Expression VhdlParser::parse_primary()
                     }
                     if (at(TokenKind::Identifier) && at(TokenKind::Arrow, 1)) {
                         saw_named = true;
-                        argument_name = vhdl_name(advance().text);
+                        argument_name = vhdl_selected_part(advance().text);
                         advance();
                     } else if (saw_named) {
                         error(current(), "FSIM-VHDL-SEM-073",

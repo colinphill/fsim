@@ -112,12 +112,16 @@ enum class ExpressionKind {
 struct Type;
 struct VhdlAliasSignature;
 
+struct Expression;
+
 // One identifier of a selected or scoped name as the parser read it
 // (`a.b.c`, `p::c::f`; IEEE 1800-2023 8.23, 23.6, 23.7): `scoped` when `::`
-// precedes it, rather than `.`.
+// precedes it, rather than `.`. `indices` are the constant selects written
+// after it (`a[1]` in `u.a[1].m`, 23.6), outermost first.
 struct NameComponent {
     std::string name;
     bool scoped { };
+    support::RareVector<Expression> indices { };
 };
 
 struct Expression {
@@ -1853,6 +1857,8 @@ struct Instance {
     bool vhdl_extended_unit_name { };
     bool vhdl_extended_architecture_name { };
     std::string name;
+    // VHDL: the written label when it is not `name`, else empty (15.4).
+    std::string vhdl_name_spelling { };
     // Verilog UDPs permit an omitted instance name. The parser assigns a
     // deterministic internal hierarchy name while retaining this distinction;
     // ordinary module instances reject the form after target resolution.
@@ -2496,6 +2502,9 @@ struct SystemVerilogProcedureClockCandidate {
 struct Process {
     ProcessKind kind { ProcessKind::VhdlProcess };
     bool vhdl_postponed { };
+    // VHDL: the written label when it is not its decoded name, else empty
+    // (15.4).
+    std::string vhdl_label_spelling { };
     // Resolver-generated concurrent assertions sample through the pre-slot
     // signal snapshot and execute their property automata in Observed.
     bool systemverilog_concurrent_assertion { };

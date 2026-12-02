@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "lowerer_driver_regions.hpp"
 #include "lowerer_internal.hpp"
+#include "fsim/semantic/lookup_verify.hpp"
 #include "fsim/semantic/systemverilog_class_specialization.hpp"
 #include "fsim/semantic/vhdl_native_identity.hpp"
 #include "fsim/support/stack_growth.hpp"
@@ -9,6 +10,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstdio>
 #include <functional>
 #include <cstdlib>
 #include <iostream>
@@ -895,6 +897,21 @@ std::vector<SignalId> Lowerer::hir_signal_dependencies(
         if (const auto signal = hir_vhdl_external_signal_lookup(current)) {
             dependencies.push_back(*signal);
         }
+        // `ev.triggered` (IEEE 1800-2023 15.5.3): triggering the event
+        // changes its triggered state, so the event is in the set.
+        if (const auto record = specialized_hir_unit_ != nullptr
+                ? specialized_hir_unit_->find_expression(current)
+                : std::nullopt;
+            record && record->systemverilog != nullptr
+            && record->systemverilog->kind
+                == semantic::sv::ExpressionKind::name
+            && record->systemverilog->builtin_method
+                == support::BuiltinMethod::triggered) {
+            if (const auto event
+                = hir_systemverilog_event_signal(current, process_scope)) {
+                dependencies.push_back(*event);
+            }
+        }
         if (const auto declaration = hir_referenced_declaration(current)) {
             const auto binding = hir_runtime_binding(
                 *declaration, process_scope, false);
@@ -919,8 +936,18 @@ std::vector<SignalId> Lowerer::hir_signal_dependencies(
                 dependencies.push_back(*binding->signal);
             }
         }
-        if (const auto container = hir_container_object_binding(current);
-            container && !container->local) {
+        // A whole container, or a member of an unpacked structure variable
+        // (`s.a`, 7.2) read through it: the container's signals (gate BE
+        // H6).
+        auto container = hir_container_object_binding(current);
+        if (!container) {
+            if (const auto member = hir_container_aggregate_selection(current);
+                member && !member->element.local) {
+                container = hir_container_object_binding_for_declaration(
+                    member->element.declaration);
+            }
+        }
+        if (container && !container->local) {
             bool element_alias = false;
             for (const auto position :
                 design_.container_element_alias_positions(container->object)) {
@@ -954,23 +981,33 @@ std::vector<SignalId> Lowerer::hir_signal_dependencies(
         if (!record) {
             return false;
         }
-        // A member of an unpacked structure (`u.a`) is stored as its own
-        // signal.
-        if (record->systemverilog != nullptr
+        // A member of an unpacked structure (`u.a`) is its own signal, which
+        // the keyed routes above add (gate BE H6); its spelling only
+        // verifies them.
+        if (semantic::lookup_verify_enabled() && !hierarchical_verifying_
+            && record->systemverilog != nullptr
             && record->systemverilog->kind
                 == semantic::sv::ExpressionKind::name
             && record->systemverilog->text.find('.') != std::string::npos) {
+            std::optional<SignalId> old;
             if (const auto found = signals_.find(record->systemverilog->text);
                 found != signals_.end()) {
-                dependencies.push_back(found->second);
+                old = found->second;
             } else if (const auto root = signals_.find(
                            record->systemverilog->text.substr(0U,
                                record->systemverilog->text.find_first_of(
                                    ".[")));
                 root != signals_.end()) {
-                // A member of a bridged unpacked structure changes with the
-                // structure's bridge signal.
-                dependencies.push_back(root->second);
+                old = root->second;
+            }
+            if (old && std::ranges::find(dependencies, *old)
+                    == dependencies.end()) {
+                std::fprintf(stderr,
+                    "hir_signal_dependencies: '%s' in '%s': text %u not "
+                    "keyed\n",
+                    record->systemverilog->text.c_str(), hierarchy_.c_str(),
+                    static_cast<unsigned>(*old));
+                semantic::lookup_mismatch("hir_signal_dependencies");
             }
         }
         std::span<const semantic::ExpressionId> operands;
@@ -2480,7 +2517,7 @@ bool Lowerer::initialize_hir_declarations(
                 };
                 if (constructor != nullptr
                     && constructor->kind == semantic::sv::ExpressionKind::call
-                    && constructor->text.starts_with('.')
+                    && constructor->member_call
                     && lower_hir_container_locator_assignment(
                         semantic::ExpressionId { }, *input.initializer,
                         &declared)) {
@@ -3862,14 +3899,41 @@ std::optional<Process> Lowerer::lower_hir_process(
             }
             hierarchical_last_found_ = false;
             auto signal = hir_hierarchical_signal(name, reference);
-            for (auto lexical = hierarchy;
-                 !signal && !lexical.empty();) {
-                signal = hir_named_signal(
-                    std::string { lexical } + "." + name, input.scope);
-                const auto dot = lexical.rfind('.');
-                lexical = dot == std::string_view::npos
-                    ? std::string_view { }
-                    : lexical.substr(0U, dot);
+            // The name below each enclosing instance by its path text, to
+            // verify the record's answer (gate BE H6).
+            const auto lexical_walk = [&] {
+                std::optional<SignalId> found;
+                for (auto lexical = hierarchy;
+                     !found && !lexical.empty();) {
+                    found = hir_named_signal(
+                        std::string { lexical } + "." + name, input.scope);
+                    const auto dot = lexical.rfind('.');
+                    lexical = dot == std::string_view::npos
+                        ? std::string_view { }
+                        : lexical.substr(0U, dot);
+                }
+                return found;
+            };
+            // The record decides; the walk only verifies (gate BE H6
+            // close-out: it never decided over ctest, UVM and the corpora).
+            if (!signal && semantic::lookup_verify_enabled()) {
+                const auto saved_used = hierarchical_reference_used_;
+                const auto saved_missed = hierarchical_reference_missed_;
+                const auto saved_verifying = hierarchical_verifying_;
+                hierarchical_verifying_ = true;
+                const auto old = lexical_walk();
+                hierarchical_verifying_ = saved_verifying;
+                hierarchical_reference_used_ = saved_used;
+                hierarchical_reference_missed_ = saved_missed;
+                hierarchical_last_found_ = false;
+                if (old) {
+                    std::fprintf(stderr,
+                        "hierarchical_sensitivity: '%s' from '%s': keyed none,"
+                        " lexical text %u\n",
+                        name.c_str(), hierarchy_.c_str(),
+                        static_cast<unsigned>(*old));
+                    semantic::lookup_mismatch("hierarchical_sensitivity");
+                }
             }
             if (signal) {
                 hierarchical_reference_used_ = true;
@@ -3891,8 +3955,10 @@ std::optional<Process> Lowerer::lower_hir_process(
         // change of a signal of that name.
         const auto named_clocking_event
             = hir_named_clocking_event(input.sensitivities, input.scope);
+        const HirClockingFlagScope clocking_flag {
+            *this, named_clocking_event };
         const std::vector<semantic::sv::Sensitivity>& sensitivities
-            = named_clocking_event ? *named_clocking_event
+            = named_clocking_event ? named_clocking_event->events
                                    : input.sensitivities;
         // An event with its own `iff` guard (IEEE 1800-2023 9.4.2.3) is
         // waited for by the process body's leading event control, which
@@ -4084,7 +4150,7 @@ std::optional<Process> Lowerer::lower_hir_process(
                     && named->systemverilog->kind
                         == semantic::sv::ExpressionKind::name) {
                     signal = hierarchical_sensitivity(
-                        named->systemverilog->text);
+                        named->systemverilog->text, *sensitivity.expression);
                 }
                 if (!signal && declaration
                     && sensitivity.edge == semantic::sv::EdgeKind::any
@@ -4156,19 +4222,21 @@ std::optional<Process> Lowerer::lower_hir_process(
             }
             if (!signal) {
                 signal = hir_sensitivity_signal(sensitivity, input.scope);
-                if (signal) {
-                    // Marks a load port's hierarchical name (see above).
-                    (void)hierarchical_sensitivity(sensitivity.signal);
+                // Marks a load port's hierarchical name (see above); a
+                // clocking block's flag is no name read.
+                if (signal && &sensitivity != clocking_flag_event_) {
+                    (void)hierarchical_sensitivity(
+                        sensitivity.signal, sensitivity.signal_name);
                 }
             }
             if (!signal) {
-                signal = hierarchical_sensitivity(sensitivity.signal);
+                signal = hierarchical_sensitivity(
+                    sensitivity.signal, sensitivity.signal_name);
             }
             // A string or container changes through its notification
             // signal (IEEE 1800-2017 9.4.2).
             if (!signal && sensitivity.edge == semantic::sv::EdgeKind::any) {
-                signal = hir_change_notifier(sensitivity.signal, input.scope,
-                    sensitivity.source_order);
+                signal = hir_change_notifier(sensitivity, input.scope);
             }
             // A constant (a parameter or enumeration literal) never
             // changes, so it adds no event.
@@ -5669,7 +5737,8 @@ std::optional<Process> Lowerer::lower_hir_output_actual(
     const frontend::Language language,
     const std::string_view hierarchy,
     const std::size_t order,
-    const std::optional<std::pair<std::uint32_t, std::uint32_t>> actual_slice)
+    const std::optional<std::pair<std::uint32_t, std::uint32_t>> actual_slice,
+    const semantic::vhdl::ModeViewInterfaceProfile* const view)
 {
     [[maybe_unused]] const ScopedLoweringEntryProfile entry_profile {
         ScopedLoweringEntryProfile::Kind::actual, *this
@@ -5691,6 +5760,11 @@ std::optional<Process> Lowerer::lower_hir_output_actual(
     description.name = "port_result_" + std::to_string(order);
     description.output_actual_source = source;
     description.output_actual = expression;
+    description.output_actual_view = view != nullptr
+            && view->composition
+                == semantic::vhdl::ModeViewCompositionState::complete
+        ? view
+        : nullptr;
     description.actual_slice = actual_slice;
     description.kind = language == frontend::Language::Vhdl2008
         ? frontend::ProcessKind::VhdlProcess
@@ -5887,9 +5961,10 @@ bool Lowerer::lower_hir_output_actual_write(
     // (`.dout(dif.dout)`, IEEE 1800-2017 23.3.3).
     if (expression && !binding && expression->systemverilog != nullptr
         && expression->systemverilog->kind == semantic::sv::ExpressionKind::name
-        && expression->systemverilog->text.find('.') != std::string::npos) {
-        const auto signal = hir_named_signal(
-            expression->systemverilog->text, hir_process_scope_);
+        && elaboration_detail::systemverilog_selected_name(*expression->systemverilog)) {
+        // By the name's analysis record (gate BE H6).
+        const auto signal = hir_hierarchical_signal(
+            expression->systemverilog->text, target);
         if (!signal || *signal >= design_.signals_.size()) {
             return write_value_path();
         }
@@ -7735,9 +7810,173 @@ std::optional<Process> Lowerer::lower_hir_process_body_once(
                 return PartPlace { static_cast<std::uint32_t>(offset),
                     static_cast<std::uint32_t>(width) };
             };
+            using ViewElements = std::vector<semantic::vhdl::ModeViewElement>;
+            // The view element of each record element (by its position,
+            // ModeViewElement::record_element), of one record view.
+            const auto view_by_element = [](const ViewElements& elements,
+                                             const std::size_t count) {
+                std::vector<const semantic::vhdl::ModeViewElement*> by_element(
+                    count);
+                for (const auto& element : elements) {
+                    if (element.record_element && *element.record_element < count) {
+                        by_element[*element.record_element] = &element;
+                    }
+                }
+                return by_element;
+            };
+            // The places (offset, width within the record `members`) of the
+            // scalar parts a formal drives through the record view
+            // `elements`: those of its out, inout and buffer elements (IEEE
+            // 1076-2019 6.5.2); nullopt when an element is no record element
+            // or an array view of mixed modes.
+            struct DrivenPart {
+                std::uint64_t offset { };
+                std::uint64_t width { };
+            };
+            const auto driven_parts = [&](const auto& self,
+                                          const ViewElements& elements,
+                                          const std::vector<PackedMemberMetadata>&
+                                              members,
+                                          const std::uint64_t base,
+                                          std::vector<DrivenPart>& driven,
+                                          bool& any_input,
+                                          const std::size_t depth) -> bool {
+                if (depth > 64U) {
+                    return false;
+                }
+                for (const auto& element : elements) {
+                    if (!element.record_element
+                        || *element.record_element >= members.size()) {
+                        return false;
+                    }
+                    const auto& member = members[*element.record_element];
+                    const auto width = member.width();
+                    if (!width) {
+                        return false;
+                    }
+                    const auto offset = base + member.lsb_offset;
+                    if (element.form
+                            == semantic::vhdl::ModeViewElementForm::record_view
+                        && !element.elements.empty()) {
+                        if (member.nested_types.size() != 1U
+                            || !self(self, element.elements,
+                                member.nested_types.front().packed_members,
+                                offset, driven, any_input, depth + 1U)) {
+                            return false;
+                        }
+                        continue;
+                    }
+                    if (element.form
+                        == semantic::vhdl::ModeViewElementForm::array_view) {
+                        // Each element of the array has the element view's
+                        // modes: one mode for all of them is one part.
+                        bool reads { };
+                        bool writes { };
+                        const auto visit = [&](const auto& again,
+                                               const ViewElements& nested) -> void {
+                            for (const auto& leaf : nested) {
+                                if (!leaf.elements.empty()) {
+                                    again(again, leaf.elements);
+                                } else if (leaf.direction
+                                    == semantic::vhdl::Direction::input) {
+                                    reads = true;
+                                } else {
+                                    writes = true;
+                                }
+                            }
+                        };
+                        visit(visit, element.elements);
+                        if (reads && writes) {
+                            return false;
+                        }
+                        any_input = any_input || reads;
+                        if (writes) {
+                            driven.push_back({ offset, *width });
+                        }
+                        continue;
+                    }
+                    if (element.direction == semantic::vhdl::Direction::input) {
+                        any_input = true;
+                        continue;
+                    }
+                    driven.push_back({ offset, *width });
+                }
+                return true;
+            };
+            // Writes the part `part` (a record of `members`) to the actual
+            // `value` through the record view `elements`: only the parts of
+            // its out, inout and buffer elements (IEEE 1076-2019 6.5.2,
+            // 6.5.7.1); none when all are inputs. A record of mixed modes
+            // writes each driven part into the place of the actual the
+            // whole part's write names.
+            const auto write_view_part = [&](
+                const semantic::ExpressionId value, const RegisterId part,
+                const std::vector<PackedMemberMetadata>& members,
+                const ViewElements& elements) -> bool {
+                std::vector<DrivenPart> driven;
+                bool any_input { };
+                if (!driven_parts(driven_parts, elements, members, 0U, driven,
+                        any_input, 0U)) {
+                    return false;
+                }
+                if (driven.empty()) {
+                    return true;
+                }
+                const auto before = process_.operations.size();
+                if (!lower_hir_output_actual_write(value, part)) {
+                    return false;
+                }
+                if (!any_input) {
+                    return true;
+                }
+                // The whole part's write: one write of `part` to one place
+                // of one signal.
+                if (process_.operations.size() != before + 1U) {
+                    return false;
+                }
+                std::optional<std::pair<SignalId, std::uint64_t>> place;
+                auto domain = SignalUpdateDomain::generic;
+                if (const auto* write = operation_get_if<WriteUpdateSlice>(
+                        &process_.operations.back());
+                    write != nullptr && write->source == part) {
+                    place = std::pair { write->signal,
+                        static_cast<std::uint64_t>(write->offset) };
+                    domain = write->domain;
+                } else if (const auto* whole = operation_get_if<WriteUpdate>(
+                               &process_.operations.back());
+                    whole != nullptr && whole->source == part) {
+                    place = std::pair { whole->signal, std::uint64_t { } };
+                    domain = whole->domain;
+                }
+                if (!place) {
+                    return false;
+                }
+                process_.operations.resize(before);
+                for (const auto& driven_part : driven) {
+                    if (place->second + driven_part.offset
+                        > std::numeric_limits<std::uint32_t>::max()) {
+                        return false;
+                    }
+                    const auto field = allocate_register(
+                        static_cast<std::uint32_t>(driven_part.width),
+                        register_domain(part));
+                    process_.operations.emplace_back(Extract { field, part,
+                        static_cast<std::uint32_t>(driven_part.offset),
+                        static_cast<std::uint32_t>(driven_part.width) });
+                    process_.operations.emplace_back(WriteUpdateSlice {
+                        place->first, field,
+                        static_cast<std::uint32_t>(
+                            place->second + driven_part.offset),
+                        domain });
+                }
+                return true;
+            };
             // Each part of the group, in `source` (the formal's value or a
             // nested group's element of it); a nested group (`bo.n.x =>
             // a`, 6.5.7.1) delivers the parts of its element in turn.
+            // `view`: the record view of the group's record (the formal's
+            // or a nested group's element's), or, for the parts of an array
+            // formal, its elements' view; null without a mode view.
             const auto deliver = [&](const auto& self,
                                      const semantic::vhdl::Expression& group,
                                      const RegisterId source,
@@ -7745,7 +7984,11 @@ std::optional<Process> Lowerer::lower_hir_process_body_once(
                                          members,
                                      const std::uint64_t limit,
                                      const bool nested,
-                                     const std::size_t depth) -> bool {
+                                     const std::size_t depth,
+                                     const ViewElements* const view) -> bool {
+                const auto view_elements = view != nullptr
+                    ? view_by_element(*view, members.size())
+                    : std::vector<const semantic::vhdl::ModeViewElement*> { };
                 for (const auto& association : group.associations) {
                     // An OPEN part is left unassociated (6.5.7.1).
                     const auto actual = specialized_hir_unit_->find_expression(
@@ -7758,6 +8001,26 @@ std::optional<Process> Lowerer::lower_hir_process_body_once(
                         = part_place(association, members, limit, nested);
                     if (!place) {
                         return false;
+                    }
+                    // The view element of a record element part (6.5.2).
+                    const auto* const view_element = view != nullptr
+                            && association.record_element
+                            && *association.record_element
+                                < view_elements.size()
+                        ? view_elements[*association.record_element]
+                        : nullptr;
+                    if (view != nullptr && association.record_element
+                        && view_element == nullptr) {
+                        return false;
+                    }
+                    // An input element's part takes its value from its
+                    // actual and drives nothing (6.5.2, 6.5.7.1).
+                    if (view_element != nullptr
+                        && view_element->form
+                            == semantic::vhdl::ModeViewElementForm::direction
+                        && view_element->direction
+                            == semantic::vhdl::Direction::input) {
+                        continue;
                     }
                     // A null array element has no scalar subelements to
                     // deliver (5.3.2.2).
@@ -7787,12 +8050,55 @@ std::optional<Process> Lowerer::lower_hir_process_body_once(
                         const auto& element_type
                             = members[*association.record_element]
                                   .nested_types.front();
+                        const auto* const nested_view = view_element != nullptr
+                                && view_element->form
+                                    == semantic::vhdl::ModeViewElementForm::
+                                        record_view
+                            ? &view_element->elements
+                            : nullptr;
+                        if (view_element != nullptr && nested_view == nullptr) {
+                            return false;
+                        }
                         if (element_type.packed_members.empty()
                             || !support::with_stack([&] {
                                    return self(self, *actual->vhdl, part,
                                        element_type.packed_members,
-                                       place->width, true, depth + 1U);
+                                       place->width, true, depth + 1U,
+                                       nested_view);
                                })) {
+                            return false;
+                        }
+                        continue;
+                    }
+                    // A whole record part of a mode view: its element's
+                    // record view, or, for an element of an array formal,
+                    // the array's element view (6.5.2).
+                    if (view_element != nullptr
+                        && view_element->form
+                            != semantic::vhdl::ModeViewElementForm::direction) {
+                        if (!association.record_element
+                            || members[*association.record_element]
+                                    .nested_types.size()
+                                != 1U
+                            || view_element->form
+                                != semantic::vhdl::ModeViewElementForm::
+                                    record_view
+                            || !write_view_part(association.value, part,
+                                members[*association.record_element]
+                                    .nested_types.front()
+                                    .packed_members,
+                                view_element->elements)) {
+                            return false;
+                        }
+                        continue;
+                    }
+                    if (view != nullptr && !association.record_element) {
+                        if (!signal.vhdl_array
+                            || signal.vhdl_array->element_types.size() != 1U
+                            || !write_view_part(association.value, part,
+                                signal.vhdl_array->element_types.front()
+                                    .packed_members,
+                                *view)) {
                             return false;
                         }
                         continue;
@@ -7803,8 +8109,10 @@ std::optional<Process> Lowerer::lower_hir_process_body_once(
                 }
                 return true;
             };
+            const auto* const view = description.output_actual_view;
             if (!deliver(deliver, *subelements->vhdl, value,
-                    signal.packed_members, signal.width, false, 0U)) {
+                    signal.packed_members, signal.width, false, 0U,
+                    view != nullptr ? &view->elements : nullptr)) {
                 process_ = { };
                 return std::nullopt;
             }

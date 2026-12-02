@@ -314,8 +314,15 @@ namespace {
                 return std::nullopt;
             }
         }
-        if (result.language == "vhdl"
-            || support::is_extended_vhdl_identifier(target)) {
+        // Without a language, a target whose unit is a closed extended
+        // identifier is a VHDL target (`\a.b\`, `work.\a.b\(arch)`,
+        // IEEE 1076-2008 15.4.3); an unclosed Verilog escaped identifier
+        // (`\esc.mod`) does not split so and stays a Verilog name.
+        support::VhdlTargetSpelling vhdl_spelling;
+        const bool vhdl_extended_target
+            = support::split_vhdl_target(target, vhdl_spelling)
+            && support::is_extended_vhdl_identifier(vhdl_spelling.unit);
+        if (result.language == "vhdl" || vhdl_extended_target) {
             if (result.language.empty()) {
                 result.language = "vhdl";
             }

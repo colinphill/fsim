@@ -1002,9 +1002,9 @@ module invalid_systemverilog_package_user;
 endmodule
 )";
     // `fsim compile` rejects the source: a package no library holds
-    // (FSIM-SV-PACKAGE-002) and a constant two wildcard imports make
-    // ambiguous (FSIM-SV-PACKAGE-003) are analysis errors (IEEE 1800-2023
-    // 26.2, 26.3).
+    // (FSIM-SV-PACKAGE-002) and a constant and a type two wildcard imports
+    // make ambiguous (FSIM-SV-PACKAGE-003) are analysis errors (IEEE
+    // 1800-2023 26.2, 26.3, 26.5).
     const auto invalid_systemverilog_packages = fsim::frontend::parse_text(
         "invalid_systemverilog_packages.sv",
         invalid_systemverilog_package_source,
@@ -1020,9 +1020,11 @@ endmodule
     // ambiguous use) has the elaboration-time rules.
     const auto analyzable_systemverilog_packages = fsim::frontend::parse_text(
         "invalid_systemverilog_packages.sv",
-        without_text(without_text(invalid_systemverilog_package_source,
+        without_text(without_text(without_text(
+                         invalid_systemverilog_package_source,
                          "import missing_values::*;\n"),
-            "  initial value = SHARED;\n"),
+                         "  initial value = SHARED;\n"),
+            "  shared_t ambiguous_value;\n"),
         fsim::frontend::Language::SystemVerilog2017);
     assert(analyzable_systemverilog_packages.ok());
     assert(compile_diagnostics(analyzable_systemverilog_packages.design)
@@ -1039,7 +1041,6 @@ endmodule
              "FSIM-ELAB-SVPKG-007",
              "FSIM-ELAB-SVPKG-008",
              "FSIM-ELAB-SVTYPE-001",
-             "FSIM-ELAB-SVTYPE-002",
              "FSIM-ELAB-SVTYPE-003",
              "FSIM-ELAB-SVTYPE-007",
              "FSIM-ELAB-SVENUM-001",

@@ -1153,6 +1153,11 @@ void VerilogParser::parse_modport(
         // The expression may name a signal of a nested interface instance
         // (`.r(inner.val)`).
         bool hierarchical_member = false;
+        // Its components as written (`inner.val`, `ch[0].val`; 23.6), so
+        // analysis records the name (gate BE H6).
+        const auto member_source_order = systemverilog_source_order();
+        support::RareVector<NameComponent> member_components;
+        member_components.push_back({member.text, false});
         // An element of an interface instance array (`.r(ch[0].val)`).
         const auto constant_index = [&] {
           while (alias_token && at(TokenKind::LeftBracket)
@@ -1160,16 +1165,28 @@ void VerilogParser::parse_modport(
               && at(TokenKind::RightBracket, 2U)
               && at(TokenKind::Dot, 3U)) {
             advance();
-            member.text += "[" + advance().text + "]";
+            const auto index = advance();
+            member.text += "[" + index.text + "]";
+            member_components.back().indices.push_back(Expression{
+                ExpressionKind::IntegerLiteral, index.text, {}, index.span});
             advance();
           }
         };
         constant_index();
         while (alias_token && at(TokenKind::Dot)) {
           advance();
-          member.text += "." + expect_identifier("modport member name").text;
+          const auto component = expect_identifier("modport member name");
+          member.text += "." + component.text;
+          member_components.push_back({component.text, false});
           hierarchical_member = true;
           constant_index();
+        }
+        std::optional<Expression> member_expression;
+        if (member_components.size() > 1U) {
+          member_expression = Expression{
+              ExpressionKind::Identifier, member.text, {}, member.span};
+          member_expression->systemverilog_source_order = member_source_order;
+          member_expression->name_components = std::move(member_components);
         }
         if (alias_token) {
           expect(TokenKind::RightParen,
@@ -1261,8 +1278,8 @@ void VerilogParser::parse_modport(
                 ? SystemVerilogModportMemberKind::TaskImport
                 : SystemVerilogModportMemberKind::TaskExport;
           }
-          declaration.members.push_back({
-              member.text, direction, member.span, kind, alias});
+          declaration.members.push_back({member.text, direction, member.span,
+              kind, alias, std::move(member_expression)});
         }
       }
       if (!match(TokenKind::Comma)) {

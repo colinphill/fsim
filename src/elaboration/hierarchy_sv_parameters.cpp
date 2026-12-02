@@ -844,16 +844,33 @@ void HierarchyBuilder::append_systemverilog_type_actual_context(
                                    .unique();
                 }
                 // A member of a structure parameter (`cfg.NumIds`) depends
-                // on the parameter.
-                if (const auto dot = record.referenced_name->spelling.find('.');
-                    !selected && dot != std::string::npos) {
-                    selected = resolver
-                                   .resolve_systemverilog(
-                                       std::string_view {
-                                           record.referenced_name->spelling }
-                                           .substr(0U, dot),
-                                       record.scope)
-                                   .unique();
+                // on the parameter: the item analysis found for the member
+                // select's first component (7.2; gate BE H6).
+                if (!selected) {
+                    std::optional<semantic::DeclarationId> keyed;
+                    if (record.item_member
+                        && record.item_member->declaration.valid()) {
+                        keyed = record.item_member->declaration;
+                    }
+                    if (semantic::lookup_verify_enabled()) {
+                        const auto& spelling = record.referenced_name->spelling;
+                        const auto dot = spelling.find('.');
+                        const auto old = dot == std::string::npos
+                            ? std::optional<semantic::DeclarationId> { }
+                            : resolver
+                                  .resolve_systemverilog(
+                                      std::string_view { spelling }.substr(0U, dot),
+                                      record.scope)
+                                  .unique();
+                        if (old && old != keyed) {
+                            std::fprintf(stderr,
+                                "type actual context member root: '%s'\n",
+                                spelling.c_str());
+                            semantic::lookup_mismatch(
+                                "type actual context member root");
+                        }
+                    }
+                    selected = keyed;
                 }
                 if (selected) {
                     declaration(*selected);

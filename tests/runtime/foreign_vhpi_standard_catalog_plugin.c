@@ -42,6 +42,17 @@ static uint32_t hash_text(uint32_t hash, const char* text)
     return hash;
 }
 
+// Whether two names are equal ignoring ASCII case (VHPI names are upper).
+static int same_ignoring_case(const char* left, const char* right)
+{
+    while (*left != '\0' && *right != '\0'
+        && tolower((unsigned char)*left) == tolower((unsigned char)*right)) {
+        ++left;
+        ++right;
+    }
+    return *left == '\0' && *right == '\0';
+}
+
 // The signature `name(type;type)>result` of a function, hashed (FNV-1a).
 static uint32_t hash_function(uint32_t hash, vhpiHandleT function)
 {
@@ -91,6 +102,9 @@ static void start(const vhpiCbDataT* data)
     int impure = 0;
     int attributes = 0;
     int visible = 0;
+    // FILE_OPEN_KIND's literals: three through 1076-2008, READ_WRITE_MODE
+    // fourth from 1076-2019 (16.3; found F-BE-19); -1 without the type.
+    int open_kind_literals = -1;
     (void)data;
     while (libraries != NULL && (library = vhpi_scan(libraries)) != NULL) {
         if (strcmp(text_property(library, vhpiLibLogicalNameP), "std") == 0) {
@@ -112,11 +126,23 @@ static void start(const vhpiCbDataT* data)
             ++records;
         } else {
             ++types;
+            if (kind == vhpiEnumTypeDeclK
+                && same_ignoring_case(
+                    text_property(item, vhpiNameP), "file_open_kind")) {
+                vhpiHandleT literals = vhpi_iterator(vhpiEnumLiterals, item);
+                open_kind_literals = 0;
+                while (literals != NULL && vhpi_scan(literals) != NULL) {
+                    ++open_kind_literals;
+                }
+            }
         }
     }
     printf("#c standard types=%d records=%d functions=%d impure=%d "
            "attributes=%d checksum=%08x\n",
         types, records, functions, impure, attributes, (unsigned)hash);
+    if (open_kind_literals >= 0) {
+        printf("#c standard file_open_kind literals=%d\n", open_kind_literals);
+    }
     // The architecture body sees all of them through the implicit use clause.
     arch = vhpi_handle(vhpiDesignUnit, vhpi_handle(vhpiRootInst, NULL));
     uses = vhpi_iterator(vhpiUses, arch);

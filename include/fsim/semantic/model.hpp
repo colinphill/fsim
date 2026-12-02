@@ -500,6 +500,12 @@ struct Scope {
     SourceSpanId source;
     OriginId origin;
     ScopeRole role{ScopeRole::named};
+    // VHDL: the label as written when it is not `name` (an extended
+    // identifier with its backslashes, or a basic one in another case),
+    // else empty (IEEE 1076-2019 15.4): a path element of 'PATH_NAME and
+    // 'INSTANCE_NAME is the label as written, folded only when basic
+    // (16.2.5; gate BE H6 risk probe v11).
+    std::string spelling {};
 };
 
 struct Unit {
@@ -615,7 +621,8 @@ public:
         std::string name,
         SourceSpanId source,
         OriginId origin,
-        ScopeRole role = ScopeRole::named);
+        ScopeRole role = ScopeRole::named,
+        std::string spelling = {});
     [[nodiscard]] TypeId add_type(
         ScopeId scope,
         TypeKind kind,

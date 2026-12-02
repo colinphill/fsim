@@ -323,9 +323,9 @@ HierarchyBuilder::UvmApiEmission HierarchyBuilder::emit_uvm_api_process(
     }
     uvm_api_process_deferred_path_.reset();
     if (!lowered) {
-        report("FSIM-ELAB-HIR-001",
-            "the UVM dispatch process could not be lowered from HIR"
-                + hir_lowering_rejection_detail(source),
+        report_hir_lowering_failure(diagnostics_before,
+            "the UVM dispatch process could not be lowered from HIR",
+            hir_lowering_rejection_detail(source),
             compiled_source_span(*compiled_, unit.source));
         return UvmApiEmission::failed;
     }
@@ -406,15 +406,16 @@ bool HierarchyBuilder::lower_compiled_systemverilog_processes(
               for (const auto declaration_id : declarations) {
                   source.reset_hierarchical_reference_state();
                   source.set_hir_code_coverage_active(false);
+                  const auto diagnostics_before = diagnostics_.size();
                   auto lowered = source.lower_hir_declaration_initializer(
                       declaration_id, source_language, scope_path);
                   if (!lowered) {
                       const auto declaration
                           = owner.find_declaration(declaration_id);
-                      report("FSIM-ELAB-HIR-001",
+                      report_hir_lowering_failure(diagnostics_before,
                           "static variable declaration initializer could "
-                          "not be lowered from HIR"
-                              + hir_lowering_rejection_detail(source),
+                          "not be lowered from HIR",
+                          hir_lowering_rejection_detail(source),
                           compiled_source_span(*compiled_,
                               declaration && declaration->systemverilog
                                   ? declaration->systemverilog->source
@@ -475,11 +476,10 @@ bool HierarchyBuilder::lower_compiled_systemverilog_processes(
             continue;
         }
         if (!lowered) {
-            report(
-                "FSIM-ELAB-HIR-001",
+            report_hir_lowering_failure(diagnostics_before,
                 "compiled concurrent statement could not be lowered "
-                "from HIR"
-                    + hir_lowering_rejection_detail(lowerer),
+                "from HIR",
+                hir_lowering_rejection_detail(lowerer),
                 compiled_source_span(*compiled_, statement_source));
             return false;
         }
@@ -586,10 +586,9 @@ bool HierarchyBuilder::lower_compiled_systemverilog_processes(
             continue;
         }
         if (!lowered) {
-            report(
-                "FSIM-ELAB-HIR-001",
-                "compiled process could not be lowered from HIR"
-                    + hir_lowering_rejection_detail(lowerer),
+            report_hir_lowering_failure(diagnostics_before,
+                "compiled process could not be lowered from HIR",
+                hir_lowering_rejection_detail(lowerer),
                 compiled_source_span(*compiled_, process_source));
             return false;
         }
@@ -759,9 +758,10 @@ bool HierarchyBuilder::lower_compiled_systemverilog_processes(
                     systemverilog_generated_concurrent_replays_);
             }
             if (!lowered) {
-                report("FSIM-ELAB-HIR-001",
+                report_hir_lowering_failure(diagnostics_before,
                     "compiled generated concurrent statement could not "
                     "be lowered from HIR",
+                    hir_lowering_rejection_detail(generated_lowerer),
                     compiled_source_span(
                         *compiled_, statement_source));
                 return false;
@@ -887,10 +887,10 @@ bool HierarchyBuilder::lower_compiled_systemverilog_processes(
                 }
             }
             if (!lowered) {
-                report("FSIM-ELAB-HIR-001",
+                report_hir_lowering_failure(diagnostics_before,
                     "compiled generated process could not be lowered "
-                    "from HIR"
-                        + hir_lowering_rejection_detail(generated_lowerer),
+                    "from HIR",
+                    hir_lowering_rejection_detail(generated_lowerer),
                     compiled_source_span(
                         *compiled_, process_source));
                 return false;
@@ -1044,12 +1044,13 @@ bool HierarchyBuilder::lower_deferred_generated_systemverilog(
         }
         const auto process = occurrence.specialization->find_process(
             *item.process);
+        const auto diagnostics_before = diagnostics_.size();
         auto lowered = generated_lowerer.lower_hir_process(
             *item.process, source_language, occurrence.path);
         if (!lowered) {
-            report("FSIM-ELAB-HIR-001",
-                "compiled generated process could not be lowered from HIR"
-                    + hir_lowering_rejection_detail(generated_lowerer),
+            report_hir_lowering_failure(diagnostics_before,
+                "compiled generated process could not be lowered from HIR",
+                hir_lowering_rejection_detail(generated_lowerer),
                 compiled_source_span(*compiled_,
                     process && process->systemverilog != nullptr
                         ? process->systemverilog->source
@@ -1105,11 +1106,10 @@ bool HierarchyBuilder::lower_deferred_systemverilog_processes(
             continue;
         }
         if (!lowered) {
-            report(
-                "FSIM-ELAB-HIR-001",
+            report_hir_lowering_failure(diagnostics_before,
                 "compiled concurrent statement could not be lowered "
-                "from HIR"
-                    + hir_lowering_rejection_detail(lowerer),
+                "from HIR",
+                hir_lowering_rejection_detail(lowerer),
                 compiled_source_span(*compiled_, statement_source));
             return false;
         }
@@ -1143,10 +1143,9 @@ bool HierarchyBuilder::lower_deferred_systemverilog_processes(
             continue;
         }
         if (!lowered) {
-            report(
-                "FSIM-ELAB-HIR-001",
-                "compiled process could not be lowered from HIR"
-                    + hir_lowering_rejection_detail(lowerer),
+            report_hir_lowering_failure(diagnostics_before,
+                "compiled process could not be lowered from HIR",
+                hir_lowering_rejection_detail(lowerer),
                 compiled_source_span(*compiled_, process_source));
             return false;
         }

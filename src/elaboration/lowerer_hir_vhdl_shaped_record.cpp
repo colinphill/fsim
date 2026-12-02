@@ -174,18 +174,30 @@ Lowerer::hir_vhdl_shaped_record_name_path(
     if (!root || root->members.empty()) {
         return std::nullopt;
     }
-    // The element names follow the object's own name (8.3, 8.1).
-    const auto parts = support::split_vhdl_selected_name(text);
-    std::size_t first { parts.size() };
-    for (std::size_t part { }; part + 1U < parts.size(); ++part) {
-        if (same_hir_identifier(parts[part], declaration->vhdl->name, true)) {
-            first = part + 1U;
-            break;
-        }
-    }
-    if (first >= parts.size()) {
+    const auto expression = specialized_hir_unit_->find_expression(
+        expression_id);
+    if (!expression || expression->vhdl == nullptr) {
         return std::nullopt;
     }
+    // The suffixes after the object's own name (8.3, 8.1), as analysis
+    // stored them (VHDL HIR schema 38; gate BE H6): `p.all.e` and `p.e` of
+    // an access object both select e of the designated record.
+    verify_hir_vhdl_stored_suffixes(*expression->vhdl,
+        "hir_vhdl_shaped_record_name_path");
+    auto suffixes = hir_vhdl_stored_suffixes(*expression->vhdl);
+    std::size_t first { };
+    if (!record_object && !suffixes.empty() && suffixes.front().all) {
+        first = 1U;
+    }
+    if (first >= suffixes.size()) {
+        return std::nullopt;
+    }
+    // Verify mode: the spelled element names the stored positions check.
+    const auto parts = semantic::lookup_verify_enabled()
+        ? support::split_vhdl_selected_name(text)
+        : std::vector<std::string_view> { };
+    const auto object_parts = static_cast<std::size_t>(
+        expression->vhdl->referenced_name->object_parts);
     HirVhdlShapedRecordPath path;
     if (record_object) {
         path.record = object->second.container;
@@ -195,28 +207,24 @@ Lowerer::hir_vhdl_shaped_record_name_path(
     path.access_type = access;
     path.shaped = std::make_shared<const HirVhdlShapedProfile>(
         std::move(*root));
-    const auto expression = specialized_hir_unit_->find_expression(
-        expression_id);
-    if (!expression || expression->vhdl == nullptr) {
-        return std::nullopt;
-    }
-    for (auto part = first; part < parts.size(); ++part) {
+    for (auto suffix = first; suffix < suffixes.size(); ++suffix) {
         // The element the suffix selects: the position typing stored
-        // (F-K-V111e, 8.3).
-        const auto suffixes = text.substr(
-            static_cast<std::size_t>(parts[part].data() - text.data()));
-        const auto stored = hir_vhdl_stored_suffix_position(
-            *expression->vhdl, suffixes);
-        const auto position = path.shaped && stored
-                && *stored < path.shaped->members.size()
-            ? std::optional<std::size_t> { *stored }
+        // (F-K-V111e, 8.3); a later `all` leaves the shaped record.
+        if (suffixes[suffix].all) {
+            return std::nullopt;
+        }
+        const auto stored = suffixes[suffix].position;
+        const auto position = path.shaped
+                && stored < path.shaped->members.size()
+            ? std::optional<std::size_t> { stored }
             : std::nullopt;
-        if (path.shaped) {
+        if (path.shaped && semantic::lookup_verify_enabled()
+            && object_parts + suffix < parts.size()) {
             verify_hir_vhdl_element_position(path.shaped->members,
                 [](const HirVhdlShapedMember& member) -> std::string_view {
                     return member.name;
                 },
-                parts[part], position,
+                parts[object_parts + suffix], position,
                 "lowerer_hir_vhdl_shaped_record.cpp: "
                 "hir_vhdl_shaped_record_name_path");
         }
@@ -240,8 +248,10 @@ Lowerer::hir_vhdl_shaped_record_path(
         return std::nullopt;
     }
     const auto& source = *expression->vhdl;
+    // A selected name typing read as an object (8.3; Name::part_count).
     if (source.kind == semantic::vhdl::ExpressionKind::name
-        && source.text.find('.') != std::string::npos) {
+        && source.referenced_name
+        && source.referenced_name->part_count > 1U) {
         return hir_vhdl_shaped_record_name_path(expression_id, source.text);
     }
     if (source.kind != semantic::vhdl::ExpressionKind::call

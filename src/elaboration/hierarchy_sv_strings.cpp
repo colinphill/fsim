@@ -24,7 +24,10 @@ bool HierarchyBuilder::materialize_compiled_systemverilog_string_declaration(
     const std::optional<OccurrenceId> owner)
 {
     // The declaration's storage in its occurrence (Block H2).
+    // The scope binds it by its declaration too (gate BE H6).
     const auto record = [&](const runtime::simir::StringObjectId object) {
+        string_objects.assign_storage(
+            systemverilog_object_key(declaration.id), object);
         if (storage) {
             design_.declaration_strings_.insert_or_assign(*storage, object);
         }
@@ -33,12 +36,14 @@ bool HierarchyBuilder::materialize_compiled_systemverilog_string_declaration(
     // A port is another name for the object its association bound
     // (23.3.3); any other declaration is an object of its own, which hides
     // one of an enclosing scope (27.3).
+    // By the declaration the port association bound (gate BE H6).
     if (const auto alias
         = declaration.form == semantic::sv::DeclarationForm::port
-            ? string_objects.find(declaration.name)
-            : string_objects.end();
-        alias != string_objects.end()) {
-        if (static_cast<std::size_t>(alias->second)
+            ? bound_systemverilog_object(string_objects, declaration.id,
+                  declaration.name, "string port alias")
+            : std::nullopt;
+        alias) {
+        if (static_cast<std::size_t>(*alias)
             >= design_.string_objects_.size()) {
             report(
                 "FSIM-ELAB-HIR-001",
@@ -47,20 +52,20 @@ bool HierarchyBuilder::materialize_compiled_systemverilog_string_declaration(
                 declaration_span);
             return false;
         }
-        string_objects.insert_or_assign(full_name, alias->second);
-        design_.string_by_name_.insert_or_assign(full_name, alias->second);
+        string_objects.insert_or_assign(full_name, *alias);
+        design_.string_by_name_.insert_or_assign(full_name, *alias);
         ElaboratedDesign::record_alias_owner(
             design_.alias_owners_, full_name, owner); // gate BE H5
-        record(alias->second);
+        record(*alias);
         if (design_.roots_.size() == 1U
             && materialized_path == active_root_) {
             note_root_relative_name(
-                design_.string_by_name_, declaration.name, alias->second);
+                design_.string_by_name_, declaration.name, *alias);
         }
         // The connected object keeps its own record; the port is another
         // name for it.
         if (direction == frontend::PortDirection::Input) {
-            read_only_strings.insert(alias->second);
+            read_only_strings.insert(*alias);
         }
         return true;
     }

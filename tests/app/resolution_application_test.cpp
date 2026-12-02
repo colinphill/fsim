@@ -1152,9 +1152,13 @@ endmodule
         == std::array<std::string, 4> { "0", "Z", "1", "Z" }));
     assert(has_change(active.controlled_changes, "target_a", "1", 1000)
         && has_change(active.controlled_changes, "target_a", "Z", 2000)
-        && has_change(active.controlled_changes, "target_a", "1", 4000)
         && has_change(active.controlled_changes, "target_a", "X", 5000)
         && has_change(active.controlled_changes, "target_a", "Z", 7000));
+    // The release at 4 ns leaves control_a at its forced 0 (IEEE 1800-2023
+    // 10.6.2: the 3 ns assignment under the force is not restored), so
+    // neither the control nor the switch target changes then.
+    assert(std::ranges::none_of(active.controlled_changes,
+        [](const auto& entry) { return entry.second.time == 4000; }));
     assert(has_change(active.controlled_changes, "control_a", "X", 5000)
         && has_change(active.controlled_changes, "control_a", "Z", 6000));
     assert(!has_change(

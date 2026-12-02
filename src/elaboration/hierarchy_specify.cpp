@@ -1274,9 +1274,13 @@ void HierarchyBuilder::validate_verilog_specify(
             return std::nullopt;
         }
         const auto& name = base->systemverilog->text;
-        const auto signal = signals.find(name);
         const auto* declared = declaration(name);
-        if (signal == signals.end() || declared == nullptr) {
+        // The terminal's signal by its declaration (gate BE H6).
+        const auto signal = bound_systemverilog_object(signals,
+            declared != nullptr ? std::optional { declared->id }
+                                : std::nullopt,
+            name, "specify terminal");
+        if (!signal || declared == nullptr) {
             report("FSIM-ELAB-SVSPEC-002",
                 "specify " + std::string { role } + " '" + name
                     + "' was not found in module instance '" + path + "'",
@@ -1300,8 +1304,8 @@ void HierarchyBuilder::validate_verilog_specify(
             return std::nullopt;
         }
         const auto selection = resolve_verilog_specify_selection(
-            expression, signal->second,
-            design_.signal_info_.at(signal->second), working);
+            expression, *signal,
+            design_.signal_info_.at(*signal), working);
         if (!selection) {
             report("FSIM-ELAB-SVSPEC-004",
                 "specify " + std::string { role } + " '" + name
@@ -1726,16 +1730,25 @@ void HierarchyBuilder::validate_verilog_specify(
                         source(specparam.source));
                     continue;
                 }
-                const auto input = specparam.path_pulse_input.empty()
-                    ? signals.end()
-                    : signals.find(specparam.path_pulse_input);
-                const auto output = specparam.path_pulse_output.empty()
-                    ? signals.end()
-                    : signals.find(specparam.path_pulse_output);
-                if ((!specparam.path_pulse_input.empty()
-                        && input == signals.end())
-                    || (!specparam.path_pulse_output.empty()
-                        && output == signals.end())) {
+                // The terminals the PATHPULSE$ name spells (30.7.2), by
+                // their declarations (gate BE H6).
+                const auto terminal_signal = [&](const std::string& terminal)
+                    -> std::optional<SignalId> {
+                    if (terminal.empty()) {
+                        return std::nullopt;
+                    }
+                    const auto* const declared = declaration(terminal);
+                    return bound_systemverilog_object(signals,
+                        declared != nullptr ? std::optional { declared->id }
+                                            : std::nullopt,
+                        terminal, "specify PATHPULSE terminal");
+                };
+                const auto input
+                    = terminal_signal(specparam.path_pulse_input);
+                const auto output
+                    = terminal_signal(specparam.path_pulse_output);
+                if ((!specparam.path_pulse_input.empty() && !input)
+                    || (!specparam.path_pulse_output.empty() && !output)) {
                     report("FSIM-ELAB-SVSPEC-013",
                         "PATHPULSE terminal selector at '" + path
                             + "' does not name module signals",
@@ -1745,17 +1758,17 @@ void HierarchyBuilder::validate_verilog_specify(
                 for (auto& path_info : std::span {
                          design_.verilog_specify_paths_ }
                          .subspan(block_path_begin)) {
-                    if (input != signals.end()
+                    if (input.has_value()
                         && std::ranges::none_of(path_info.sources,
                             [&](const VerilogSpecifyTerminalInfo& terminal) {
-                                return terminal.signal == input->second;
+                                return terminal.signal == *input;
                             })) {
                         continue;
                     }
-                    if (output != signals.end()
+                    if (output.has_value()
                         && std::ranges::none_of(path_info.destinations,
                             [&](const VerilogSpecifyTerminalInfo& terminal) {
-                                return terminal.signal == output->second;
+                                return terminal.signal == *output;
                             })) {
                         continue;
                     }
@@ -1959,13 +1972,16 @@ void HierarchyBuilder::validate_verilog_specify(
                         != semantic::sv::ExpressionKind::name) {
                     return std::nullopt;
                 }
-                const auto found = signals.find(
-                    view->systemverilog->text);
-                return found == signals.end()
-                        || design_.signal_info_.at(found->second).width != 1U
+                const auto* const declared
+                    = declaration(view->systemverilog->text);
+                const auto found = bound_systemverilog_object(signals,
+                    declared != nullptr ? std::optional { declared->id }
+                                        : std::nullopt,
+                    view->systemverilog->text, "specify notifier");
+                return !found
+                        || design_.signal_info_.at(*found).width != 1U
                     ? std::nullopt
-                    : std::optional<runtime::simir::SignalId> {
-                          found->second };
+                    : found;
             };
             if (check.notifier) {
                 normalized.notifier = optional_signal(check.notifier);

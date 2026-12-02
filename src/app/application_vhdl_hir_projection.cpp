@@ -26,6 +26,56 @@
 
 namespace fsim::app::application_detail {
 
+std::optional<semantic::vhdl::ExternalPathname>
+vhdl_external_pathname(const frontend::Expression& path)
+{
+    semantic::vhdl::ExternalPathname result;
+    std::uint32_t operand { };
+    bool elements_started { };
+    for (const auto& component : path.name_components) {
+        if (!elements_started && component.name.empty()
+            && !result.absolute && result.up_levels == 0U) {
+            result.absolute = true;
+            continue;
+        }
+        if (!elements_started && component.name == "^") {
+            ++result.up_levels;
+            continue;
+        }
+        elements_started = true;
+        semantic::vhdl::ExternalPathElement element { component.name, { },
+            { } };
+        if (!component.indices.empty()) {
+            const auto& index = component.indices.front();
+            if (index.kind == frontend::ExpressionKind::Invalid) {
+                element.operand_index = operand++;
+            } else {
+                // An integer literal (15.5.2): its digits without the
+                // separating underscores.
+                std::string digits;
+                for (const char character : index.text) {
+                    if (character != '_') {
+                        digits += character;
+                    }
+                }
+                std::int64_t value { };
+                const auto parsed = std::from_chars(
+                    digits.data(), digits.data() + digits.size(), value);
+                if (parsed.ec != std::errc { }
+                    || parsed.ptr != digits.data() + digits.size()) {
+                    return std::nullopt;
+                }
+                element.literal_index = value;
+            }
+        }
+        result.elements.push_back(std::move(element));
+    }
+    if (result.elements.empty()) {
+        return std::nullopt;
+    }
+    return result;
+}
+
 namespace {
 
 // BD2 E2 shadow (verify only): the positions of `table` (in order) whose
@@ -386,6 +436,9 @@ void VhdlHirBuilder::catch_up_hir_declarations() const
     if (value.vhdl_attribute_signature) {
         output.attribute_signature = signature(
             *value.vhdl_attribute_signature, value.span, scope, expression_origin);
+    }
+    if (value.vhdl_not_a_name && !value.name_components.empty()) {
+        output.external_pathname = vhdl_external_pathname(value);
     }
     if (value.kind == frontend::ExpressionKind::Call
         && value.marker == support::ExpressionMarker::vhdl_external
@@ -1499,10 +1552,13 @@ predefined_subtype_attribute(
         // An element resolution `(f)` names `f`; its spelling keeps the
         // parentheses that select the element level (IEEE 1076-2008 6.3).
         auto designator = std::string_view { type.vhdl_resolution_function };
+        std::uint8_t depth { };
         while (designator.size() > 2U && designator.front() == '('
             && designator.back() == ')') {
             designator = designator.substr(1U, designator.size() - 2U);
+            ++depth;
         }
+        result.resolution_depth = depth;
         result.resolution_function = name(
             std::string { designator }, fallback, scope);
         result.resolution_function.spelling = type.vhdl_resolution_function;

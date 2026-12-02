@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "fsim/semantic/systemverilog_type_descriptor.hpp"
+#include "fsim/semantic/lookup_verify.hpp"
 #include "hierarchy_sv_constant_evaluator.hpp"
 #include "fsim/support/stack_growth.hpp"
 #include "fsim/semantic/systemverilog_constant_array.hpp"
@@ -5238,39 +5239,48 @@ private:
         // Inside a function body its name also denotes the result
         // variable; a call names the function itself (IEEE 1800-2017
         // 13.4.1), so a recursive call resolves to the function.
+        // The function a call names is the one analysis selected (above;
+        // gate BE H6); a call analysis found no declaration for is
+        // unresolved. The name lookup only verifies that.
         if (record.call_kind != semantic::sv::CallKind::system
             && record.marker == support::ExpressionMarker::none) {
-            const semantic::CompiledDeclarationPredicate function
-                = [](const semantic::CompiledDeclarationView& candidate) {
-                      return candidate.systemverilog != nullptr
-                          && candidate.systemverilog->form
-                              == semantic::sv::DeclarationForm::function
-                          && candidate.systemverilog->callable
-                          && candidate.systemverilog->callable->function;
-                  };
-            const auto resolved = semantic::CompiledDesignResolver {
-                specialization_ }
-                                      .resolve_systemverilog(record.text,
-                                          record.scope, function, false);
-            const auto selected = resolved.unique();
-            const auto declaration = selected
-                ? specialization_.find_declaration(*selected)
-                : std::nullopt;
-            if (declaration && declaration->systemverilog != nullptr) {
-                return evaluate_callable(*declaration->systemverilog, record);
-            }
-            const auto visible_name
-                = semantic::CompiledDesignResolver { specialization_ }
-                      .resolve_systemverilog(
-                          record.text, record.scope, { }, false);
             const bool class_member_call
                 = !record.class_identity.empty()
                 || !record.class_member_identity.empty();
-            if (!selected && !class_member_call
-                && resolved.status
-                    == semantic::CompiledResolutionStatus::not_found
-                && visible_name.status
-                    == semantic::CompiledResolutionStatus::not_found) {
+            const bool unselected = !record.referenced_name
+                || !record.referenced_name->selected;
+            if (semantic::lookup_verify_enabled()) {
+                const semantic::CompiledDeclarationPredicate function
+                    = [](const semantic::CompiledDeclarationView& candidate) {
+                          return candidate.systemverilog != nullptr
+                              && candidate.systemverilog->form
+                                  == semantic::sv::DeclarationForm::function
+                              && candidate.systemverilog->callable
+                              && candidate.systemverilog->callable->function;
+                      };
+                const semantic::CompiledDesignResolver resolver {
+                    specialization_ };
+                const auto resolved = resolver.resolve_systemverilog(
+                    record.text, record.scope, function, false);
+                const auto visible_name = resolver.resolve_systemverilog(
+                    record.text, record.scope, { }, false);
+                const bool old_function = resolved.unique().has_value();
+                const bool old_unresolved = !old_function
+                    && !class_member_call
+                    && resolved.status
+                        == semantic::CompiledResolutionStatus::not_found
+                    && visible_name.status
+                        == semantic::CompiledResolutionStatus::not_found;
+                if (old_function
+                    || old_unresolved != (unselected && !class_member_call)) {
+                    std::fprintf(stderr,
+                        "constant evaluate_call: '%s' text %s\n",
+                        record.text.c_str(),
+                        old_function ? "function" : "unresolved");
+                    semantic::lookup_mismatch("sv constant evaluate_call");
+                }
+            }
+            if (unselected && !class_member_call) {
                 error_ = "unresolved SystemVerilog function call '"
                     + record.text + "'";
                 return std::nullopt;
@@ -10196,10 +10206,11 @@ private:
             || record.marker != support::ExpressionMarker::none) {
             return false;
         }
+        // The function analysis selected for the call (gate BE H6).
         std::optional<semantic::DeclarationId> selected;
         if (record.referenced_name && record.referenced_name->selected) {
             selected = record.referenced_name->selected;
-        } else {
+        } else if (semantic::lookup_verify_enabled()) {
             const semantic::CompiledDeclarationPredicate function
                 = [](const semantic::CompiledDeclarationView& candidate) {
                       return candidate.systemverilog != nullptr
@@ -10208,10 +10219,16 @@ private:
                           && candidate.systemverilog->callable
                           && candidate.systemverilog->callable->function;
                   };
-            selected = semantic::CompiledDesignResolver { specialization_ }
-                           .resolve_systemverilog(
-                               record.text, record.scope, function, false)
-                           .unique();
+            if (semantic::CompiledDesignResolver { specialization_ }
+                    .resolve_systemverilog(
+                        record.text, record.scope, function, false)
+                    .unique()) {
+                std::fprintf(stderr,
+                    "user_function_returns_real: '%s' unselected, text "
+                    "finds a function\n",
+                    record.text.c_str());
+                semantic::lookup_mismatch("sv user_function_returns_real");
+            }
         }
         const auto declaration = selected
             ? specialization_.find_declaration(*selected)

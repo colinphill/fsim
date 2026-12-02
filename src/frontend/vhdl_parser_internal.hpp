@@ -28,6 +28,17 @@ using detail::vhdl_name;
 // decoded name (an extended identifier, or a basic identifier written in
 // another case), else empty: a declaration's vhdl_spelling (IEEE 1076-2019
 // 15.4; gate BD2 m44, F-K-V152).
+// A part of a selected name in the text the front end keeps for it (IEEE
+// 1076-2008 8.3, 15.4.3): an extended identifier as written, so a '.' inside
+// it is never read as a separator (`\a.b\` is one part) and it stays
+// distinct from every basic identifier; a basic identifier decoded (gate BE
+// H6 risk probes q01-q06).
+[[nodiscard]] inline std::string vhdl_selected_part(const std::string_view text)
+{
+    return support::is_extended_vhdl_identifier(text) ? std::string { text }
+                                                      : vhdl_name(text);
+}
+
 [[nodiscard]] inline std::string vhdl_written_spelling(const Token& name)
 {
     return name.text == vhdl_name(name.text) ? std::string { }
@@ -750,8 +761,81 @@ private:
   std::unordered_map<std::string, std::unordered_set<std::string>>
       vhdl_pending_deferred_constants_;
   // Aliases of external names (IEEE 1076-2008 6.6.2, 8.7): each use of the
-  // alias denotes the external name.
+  // alias denotes the external name. Only the aliases of the regions that
+  // enclose the text being parsed (12.1): see ExternalAliasRegion.
   std::unordered_map<std::string, Expression> vhdl_external_aliases_;
+  // The external-name aliases each entity or package of this file declares,
+  // which its architectures or body see (12.1).
+  std::unordered_map<std::string, std::unordered_map<std::string, Expression>>
+      vhdl_primary_external_aliases_;
+  // Design units open around the text being parsed (a local package is
+  // parsed as a unit inside its enclosing unit).
+  std::size_t vhdl_external_alias_units_{};
+  // The external-name aliases the context clause being parsed makes visible
+  // to the design unit that follows it (12.4).
+  std::unordered_map<std::string, Expression> vhdl_context_external_aliases_;
+  // A use clause's selected names make the external-name aliases of a
+  // package of this file visible (IEEE 1076-2008 12.4): in the region being
+  // parsed, or after a context clause, in the next design unit.
+  void use_vhdl_external_aliases(const VhdlContextItem &item);
+  // An alias is visible from its declaration to the end of the declarative
+  // region that declares it (IEEE 1076-2008 12.1): a region restores the
+  // enclosing region's external-name aliases when it ends.
+  class ExternalAliasRegion {
+  public:
+    explicit ExternalAliasRegion(VhdlParser &parser)
+        : parser_(parser), saved_(parser.vhdl_external_aliases_) {}
+    ExternalAliasRegion(const ExternalAliasRegion &) = delete;
+    ExternalAliasRegion &operator=(const ExternalAliasRegion &) = delete;
+    ~ExternalAliasRegion() {
+      parser_.vhdl_external_aliases_ = std::move(saved_);
+    }
+
+  private:
+    VhdlParser &parser_;
+    std::unordered_map<std::string, Expression> saved_;
+  };
+  // A design unit sees no alias of the units parsed before it, except that
+  // an architecture or package body sees those of its entity or package,
+  // whose declarative region extends into it (12.1). A local package is a
+  // region inside its enclosing unit and sees that unit's aliases.
+  class ExternalAliasUnit {
+  public:
+    explicit ExternalAliasUnit(VhdlParser &parser)
+        : region_(parser), parser_(parser) {
+      if (parser.vhdl_external_alias_units_++ == 0U) {
+        parser.vhdl_external_aliases_
+            = std::move(parser.vhdl_context_external_aliases_);
+        parser.vhdl_context_external_aliases_.clear();
+      }
+    }
+    ExternalAliasUnit(const ExternalAliasUnit &) = delete;
+    ExternalAliasUnit &operator=(const ExternalAliasUnit &) = delete;
+    ~ExternalAliasUnit() {
+      --parser_.vhdl_external_alias_units_;
+      if (!primary_.empty()) {
+        parser_.vhdl_primary_external_aliases_.insert_or_assign(
+            primary_, parser_.vhdl_external_aliases_);
+      }
+    }
+    // A secondary unit of `primary`.
+    void secondary_of(const std::string &primary) {
+      const auto found = parser_.vhdl_primary_external_aliases_.find(primary);
+      if (found != parser_.vhdl_primary_external_aliases_.end()) {
+        for (const auto &[name, expression] : found->second) {
+          parser_.vhdl_external_aliases_.insert_or_assign(name, expression);
+        }
+      }
+    }
+    // The primary unit `name`: its aliases at its end are its secondary
+    // units' starting set.
+    void primary(std::string name) { primary_ = std::move(name); }
+
+  private:
+    ExternalAliasRegion region_;
+    VhdlParser &parser_;
+    std::string primary_;
+  };
   // Object alias name -> simple name of the whole object it denotes, so a
   // user-defined attribute of the object applies through the alias (IEEE
   // 1076-2008 6.6.2).

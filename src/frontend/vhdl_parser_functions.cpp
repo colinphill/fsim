@@ -766,12 +766,12 @@ ParameterDeclaration VhdlParser::parse_vhdl_interface_function(
     } else if (at(TokenKind::Identifier)) {
       const auto default_start = advance();
       std::string default_name =
-          vhdl_name(default_start.text);
+          vhdl_selected_part(default_start.text);
       while (match(TokenKind::Dot)) {
         const auto selected =
             expect_identifier("selected default function name");
         default_name += '.';
-        default_name += vhdl_name(selected.text);
+        default_name += vhdl_selected_part(selected.text);
       }
       profile.default_name = std::move(default_name);
       profile.span = span_from(start, previous());
@@ -823,10 +823,10 @@ ParameterDeclaration VhdlParser::parse_vhdl_interface_procedure(
     } else if (at(TokenKind::Identifier)) {
       const auto default_start = advance();
       std::string default_name =
-          vhdl_name(default_start.text);
+          vhdl_selected_part(default_start.text);
       while (match(TokenKind::Dot)) {
         default_name += '.';
-        default_name += vhdl_name(
+        default_name += vhdl_selected_part(
             expect_identifier(
                 "selected default procedure name").text);
       }
@@ -852,6 +852,7 @@ FunctionDeclaration VhdlParser::parse_vhdl_function(
   FunctionDeclaration function;
   const VhdlDeclarationIndexes::Frame function_declarations{
       declaration_indexes_, function};
+  const ExternalAliasRegion external_alias_region{*this};
   function.language = Language::Vhdl2008;
   function.pure = pure;
   function.automatic = true;
@@ -1259,6 +1260,7 @@ ProcedureDeclaration VhdlParser::parse_vhdl_procedure(
   ProcedureDeclaration procedure;
   const VhdlDeclarationIndexes::Frame procedure_declarations{
       declaration_indexes_, procedure};
+  const ExternalAliasRegion external_alias_region{*this};
   procedure.language = Language::Vhdl2008;
   const auto specification_start = position();
 

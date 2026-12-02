@@ -167,11 +167,6 @@ bool has_logical_library(
 std::string format_resolution_candidates(
     std::span<const UnitResolutionCandidate> candidates);
 
-std::optional<semantic::CompiledUnitView> choose_same_language_instance(
-    const semantic::CompiledDesign& compiled,
-    semantic::CompiledUnitView parent,
-    std::string_view name);
-
 std::string unit_identity(semantic::CompiledUnitView unit);
 
 } // namespace fsim::elaboration::elaboration_detail

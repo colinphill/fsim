@@ -12,15 +12,18 @@
 
 #include "fsim/elaboration/elaborator.hpp"
 #include "fsim/semantic/compiled_design_resolver.hpp"
+#include "fsim/semantic/lookup_verify.hpp"
 #include "fsim/semantic/vhdl_native_identity.hpp"
 #include "fsim/semantic/vhdl_standard_declaration.hpp"
 #include "fsim/project/project.hpp"
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <charconv>
 #include <cctype>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <functional>
 #include <iostream>
@@ -2949,17 +2952,24 @@ private:
         // IEEE 1076-2008 4.6: a resolution function returns a value of the
         // resolved subtype's type.
         if (type.form == TypeForm::subtype && !type.base.resolution_function.spelling.empty()) {
-            const semantic::CompiledDesignResolver resolver { specialization_ };
             const auto declaration = specialization_.find_declaration(type.declaration);
             const auto candidates = declaration && declaration->vhdl != nullptr
-                ? resolver.resolve_vhdl(type.base.resolution_function,
-                      declaration->vhdl->scope).candidates
+                ? visible_declarations(type.base.resolution_function,
+                      declaration->vhdl->scope, "vhdl resolution function")
                 : std::vector<semantic::DeclarationId> { };
             auto resolved = type.base;
             resolved.resolution_function = { };
-            // `(f) T` resolves T's elements, `((f)) T` their elements.
-            const auto& spelling = type.base.resolution_function.spelling;
-            const auto levels = spelling.find_first_not_of('(');
+            // `(f) T` resolves T's elements, `((f)) T` their elements: the
+            // depth analysis recorded (gate BE H6).
+            const std::size_t levels = type.base.resolution_depth;
+            if (semantic::lookup_verify_enabled()
+                && type.base.resolution_function.spelling.find_first_not_of('(')
+                    != levels) {
+                std::fprintf(stderr,
+                    "validate_type_definition: '%s' recorded depth %zu\n",
+                    type.base.resolution_function.spelling.c_str(), levels);
+                semantic::lookup_mismatch("vhdl resolution depth");
+            }
             for (std::size_t level { }; level < levels; ++level) {
                 const auto* definition = root_definition(resolved);
                 if (definition == nullptr || definition->form != TypeForm::array
@@ -3674,7 +3684,152 @@ private:
         return std::nullopt;
     }
 
+    // The subtype of the object a name denotes, by analysis's record (gate
+    // BE H6): the object name analysis selected (12.3, 8.3), then each
+    // stored suffix of the selected name in order, a record element by its
+    // position (schema 38). Decided for every name analysis resolved; the
+    // text walk below only verifies it, and answers a name analysis left
+    // unresolved.
+    struct KeyedNameObjectSubtype {
+        bool decided { };
+        std::optional<SubtypeIndication> subtype;
+    };
+    KeyedNameObjectSubtype keyed_name_object_subtype(
+        const semantic::vhdl::Expression& value) const
+    {
+        if (value.kind != semantic::vhdl::ExpressionKind::name
+            || !value.referenced_name || !value.referenced_name->analyzed) {
+            return { value.kind != semantic::vhdl::ExpressionKind::name,
+                std::nullopt };
+        }
+        const auto& name = *value.referenced_name;
+        if (value.predefined_attribute || !name.selected) {
+            return { true, std::nullopt };
+        }
+        // The stored object is only a prefix (`pt.method`, 8.3, 4.5.1) and
+        // typing did not read the whole name as an object: no object.
+        if (name.selected_parts != 0U && name.part_count == 0U) {
+            return { true, std::nullopt };
+        }
+        auto subtype = object_declaration_subtype(*name.selected, value.scope);
+        if (!subtype || name.part_count == 0U) {
+            return { true, subtype };
+        }
+        const auto suffix_count = name.element_positions.size()
+            + static_cast<std::size_t>(std::popcount(name.all_suffixes));
+        std::size_t element { };
+        for (std::size_t index { }; index < suffix_count && index < 64U;
+             ++index) {
+            // A designated object (`p.all`) is not walked here.
+            if ((name.all_suffixes >> index) & 1U) {
+                return { true, std::nullopt };
+            }
+            const auto* record = root_definition(*subtype);
+            if (record == nullptr || record->form != TypeForm::record
+                || element >= name.element_positions.size()
+                || name.element_positions[element]
+                    >= record->record_elements.size()) {
+                return { true, std::nullopt };
+            }
+            subtype = record_member_subtype(*subtype,
+                record->record_elements[name.element_positions[element++]]);
+        }
+        return { true, subtype };
+    }
+
+    // The subtype of a value object, alias or file declaration (6.4.2):
+    // its subtype indication, or its declared type; a constant's object
+    // subtype (5.3.2.2).
+    std::optional<SubtypeIndication> object_declaration_subtype(
+        const semantic::DeclarationId selected_object,
+        const semantic::ScopeId scope) const
+    {
+        using Form = semantic::vhdl::DeclarationForm;
+        const auto declaration = specialization_.find_declaration(
+            selected_object);
+        if (!declaration || declaration->vhdl == nullptr) {
+            return std::nullopt;
+        }
+        const auto form = declaration->vhdl->form;
+        if (form != Form::variable && form != Form::signal
+            && form != Form::constant && form != Form::port
+            && form != Form::alias && form != Form::generic_constant
+            && form != Form::file) {
+            return std::nullopt;
+        }
+        std::optional<SubtypeIndication> subtype;
+        if (declaration->vhdl->subtype) {
+            subtype = specialized_subtype(*declaration->vhdl->subtype);
+        } else if (declaration->vhdl->declared_type) {
+            const auto* definition = type_definition(
+                *declaration->vhdl->declared_type);
+            if (definition == nullptr) {
+                return std::nullopt;
+            }
+            auto declared_subtype = definition->base;
+            declared_subtype.type_mark.target = definition->id;
+            if (declared_subtype.type_mark.spelling.empty()) {
+                declared_subtype.type_mark.spelling = definition->name;
+            }
+            // The base's written mark denotes the base, not this type.
+            declared_subtype.written_type_mark.reset();
+            if (definition->declaration.valid()) {
+                semantic::vhdl::set_declared_mark(declared_subtype, definition->declaration);
+            }
+            subtype = specialized_subtype(std::move(declared_subtype));
+        }
+        if (!subtype) {
+            return std::nullopt;
+        }
+        if (form == Form::constant) {
+            const auto resolver = semantic::CompiledDesignResolver {
+                specialization_ };
+            if (const auto object_subtype
+                = resolver.effective_vhdl_constant_object_subtype(
+                    selected_object, scope)) {
+                subtype = *object_subtype;
+            }
+        }
+        return subtype;
+    }
+
     std::optional<SubtypeIndication> name_object_subtype(
+        const semantic::vhdl::Expression& value) const
+    {
+        const auto keyed = keyed_name_object_subtype(value);
+        // The keyed record decides; the text only verifies (gate BE H6
+        // close-out: the text never decided over ctest, UVM and the
+        // corpora).
+        if (!keyed.decided) {
+            return std::nullopt;
+        }
+        // The text oracle reads the decoded name, which loses the
+        // boundaries of an extended identifier (one identifier, IEEE
+        // 1076-2008 15.4.3): no oracle for a name written with one.
+        const bool written_extended = value.referenced_name
+            && value.referenced_name->spelling.find('\\') != std::string::npos;
+        // A name analysis resolved the text search declines by design (it
+        // searches only names analysis left unresolved, 12.3): its "none"
+        // there is no answer to compare.
+        const bool text_declines = value.referenced_name
+            && value.referenced_name->analyzed;
+        if (semantic::lookup_verify_enabled() && !written_extended) {
+            const auto old = name_object_subtype_by_text(value);
+            if (!(text_declines && !old)
+                && (old.has_value() != keyed.subtype.has_value()
+                    || (old && old->type_mark.target
+                            != keyed.subtype->type_mark.target))) {
+                std::fprintf(stderr,
+                    "name_object_subtype: '%s': keyed %s, text %s\n",
+                    value.text.c_str(), keyed.subtype ? "subtype" : "none",
+                    old ? "subtype" : "none");
+                semantic::lookup_mismatch("vhdl name_object_subtype");
+            }
+        }
+        return keyed.subtype;
+    }
+
+    std::optional<SubtypeIndication> name_object_subtype_by_text(
         const semantic::vhdl::Expression& value) const
     {
         if (value.kind != semantic::vhdl::ExpressionKind::name
@@ -4067,33 +4222,11 @@ private:
             return specialized_subtype(std::move(subtype));
         }
         if (value.kind != semantic::vhdl::ExpressionKind::name) {
-            // A selected element name (`v.f`) whose object the reference did not
-            // select: resolve the object by the name's prefix.
+            // The object the reference selected (a selected name's prefix
+            // is not resolved again here by its text: gate BE H6 close-out).
             auto selected_object = value.referenced_name
                 ? value.referenced_name->selected
                 : std::nullopt;
-            if (!selected_object && value.kind == semantic::vhdl::ExpressionKind::name
-                && value.text.find('.') != std::string::npos
-                && value.text.find('\'') == std::string::npos
-                && !(value.referenced_name && value.referenced_name->analyzed)) {
-                semantic::vhdl::Name prefix;
-                prefix.spelling = value.text.substr(0U, value.text.find('.'));
-                prefix.canonical = prefix.spelling;
-                // A selected name stores no resolution of its prefix.
-                semantic::note_vhdl_unstored_reference(
-                    "Validator::selected_prefix_object", prefix.spelling,
-                    value.scope);
-                const semantic::CompiledDeclarationPredicate object
-                    = [](const semantic::CompiledDeclarationView& candidate) {
-                          return candidate.vhdl != nullptr
-                              && semantic::vhdl::is_value_object_form(
-                                  candidate.vhdl->form);
-                      };
-                selected_object = semantic::CompiledDesignResolver {
-                    specialization_ }
-                                      .resolve_vhdl(prefix, value.scope, object)
-                                      .unique();
-            }
             if (selected_object) {
                 const auto declaration = specialization_.find_declaration(
                     *selected_object);
@@ -4115,40 +4248,14 @@ private:
                     const auto object
                         = semantic::vhdl::is_value_object_form(form)
                         || form == Form::alias;
-                    // The text decodes an extended identifier; the
-                    // reference's spelling keeps it as written (15.4.3).
-                    auto remaining = value.referenced_name
-                            && value.referenced_name->spelling.find('\\')
-                                != std::string::npos
-                        ? std::string_view { value.referenced_name->spelling }
-                        : std::string_view { value.text };
-                    const auto separator = remaining.find('.');
-                    if (!object || separator == std::string_view::npos) {
+                    // An element selected from the object (`v.f`) is the
+                    // member form's (vhdl_member marker, above); its text is
+                    // not walked here (gate BE H6 close-out: never reached).
+                    if (!object
+                        || value.text.find('.') == std::string::npos) {
                         return subtype;
                     }
-                    remaining.remove_prefix(separator + 1U);
-                    while (!remaining.empty()) {
-                        const auto* record = root_definition(subtype);
-                        if (record == nullptr
-                            || record->form != TypeForm::record) {
-                            return std::nullopt;
-                        }
-                        const auto member_separator = remaining.find('.');
-                        const auto member_name = remaining.substr(
-                            0U, member_separator);
-                        // By the suffix's lexical identity (15.4.3).
-                        const auto* const member
-                            = record_elements_.find(*record, member_name);
-                        if (member == nullptr) {
-                            return std::nullopt;
-                        }
-                        subtype = record_member_subtype(subtype, *member);
-                        if (member_separator == std::string_view::npos) {
-                            return subtype;
-                        }
-                        remaining.remove_prefix(member_separator + 1U);
-                    }
-                    return subtype;
+                    return std::nullopt;
                 }
                 if (declaration && declaration->vhdl != nullptr
                     && declaration->vhdl->declared_type) {
@@ -6207,29 +6314,30 @@ private:
         if (!prefix || prefix->vhdl == nullptr || !prefix->vhdl->referenced_name) {
             return false;
         }
-        const semantic::CompiledDesignResolver resolver { specialization_ };
+        // A port is a name analysis selected (12.3, 12.4): a port is never
+        // overloadable, so a name left with an overload set or none names
+        // no port (gate BE H6). The spelling only verifies that.
         const auto& name = *prefix->vhdl->referenced_name;
-        std::optional<semantic::DeclarationId> selected = name.selected;
-        if (!selected) {
-            if (!name.analyzed && name.overloads.empty()) {
-                // An operator or predefined attribute
-                // carries its stored result on the expression (12.5): it
-                // names no port.
-                if (prefix->vhdl->predefined_operation
-                        != semantic::vhdl::PredefinedOperation::none
-                    || prefix->vhdl->predefined_attribute
-                    || prefix->vhdl->resolved_declaration
-                    || prefix->vhdl->kind == semantic::vhdl::ExpressionKind::unary
-                    || prefix->vhdl->kind == semantic::vhdl::ExpressionKind::binary) {
-                    return false;
-                }
-                // A name analysis left to its context (a choice, a formal
-                // designator, a record element name, an enumeration or
-                // character literal: 12.3, 15.8) denotes no port: a port
-                // reference is a name analysis resolved (12.3, 12.4).
-                return false;
+        const std::optional<semantic::DeclarationId> selected = name.selected;
+        if (!selected && semantic::lookup_verify_enabled()
+            && (name.analyzed || !name.overloads.empty())
+            && prefix->vhdl->predefined_operation
+                == semantic::vhdl::PredefinedOperation::none
+            && !prefix->vhdl->predefined_attribute
+            && !prefix->vhdl->resolved_declaration
+            && prefix->vhdl->kind != semantic::vhdl::ExpressionKind::unary
+            && prefix->vhdl->kind != semantic::vhdl::ExpressionKind::binary) {
+            const semantic::CompiledDesignResolver resolver { specialization_ };
+            const auto old
+                = resolver.resolve_vhdl(name, prefix->vhdl->scope).unique();
+            const auto view = old ? specialization_.find_declaration(*old)
+                                  : std::nullopt;
+            if (view && view->vhdl != nullptr
+                && view->vhdl->form == semantic::vhdl::DeclarationForm::port) {
+                std::fprintf(stderr, "port_name: '%s' text selects a port\n",
+                    name.spelling.c_str());
+                semantic::lookup_mismatch("vhdl port_name");
             }
-            selected = resolver.resolve_vhdl(name, prefix->vhdl->scope).unique();
         }
         const auto declaration = selected
             ? specialization_.find_declaration(*selected)
@@ -6730,6 +6838,44 @@ private:
         }
     }
 
+    // The declarations visible for a name: analysis's complete result
+    // (12.3, 12.4; gate BE H6), the name lookup only for a name analysis
+    // did not resolve, and in verify mode to cross-check it.
+    // With `decision`, verify mode compares only what the caller decides
+    // from the set (a name lookup stopping at the innermost region misses
+    // overloads that are visible, 12.3).
+    [[nodiscard]] std::vector<semantic::DeclarationId> visible_declarations(
+        const semantic::vhdl::Name& name, const semantic::ScopeId scope,
+        const char* const site,
+        const std::function<bool(const std::vector<semantic::DeclarationId>&)>&
+            decision = { }) const
+    {
+        std::vector<semantic::DeclarationId> visible;
+        if (name.analyzed) {
+            visible = name.overloads;
+            if (visible.empty() && name.selected) {
+                visible.push_back(*name.selected);
+            }
+        }
+        if (name.analyzed && !semantic::lookup_verify_enabled()) {
+            return visible;
+        }
+        const semantic::CompiledDesignResolver resolver { specialization_ };
+        auto old = resolver.resolve_vhdl(name, scope).candidates;
+        if (!name.analyzed) {
+            return old;
+        }
+        auto keyed = visible;
+        std::ranges::sort(keyed);
+        std::ranges::sort(old);
+        if (decision ? decision(keyed) != decision(old) : keyed != old) {
+            std::fprintf(stderr, "%s: '%s' keyed %zu, text %zu\n", site,
+                name.spelling.c_str(), keyed.size(), old.size());
+            semantic::lookup_mismatch(site);
+        }
+        return visible;
+    }
+
     void validate_call_arity(const semantic::vhdl::Expression& expression)
     {
         if (expression.kind != semantic::vhdl::ExpressionKind::call
@@ -6739,7 +6885,6 @@ private:
             || expression.operands.empty()) {
             return;
         }
-        const semantic::CompiledDesignResolver resolver { specialization_ };
         // A call the typing resolved to an implicitly declared STANDARD
         // function (RISING_EDGE on BIT or BOOLEAN, 2008 16.3; 12.5) matches
         // no declared callable, so the visible declared set (here IEEE's
@@ -6749,17 +6894,22 @@ private:
             && !expression.resolved_declaration) {
             return;
         }
-        const auto visible = resolver.resolve_vhdl(
-            *expression.referenced_name, expression.scope);
         // IEEE 1076-2008 4.2: a procedure call is a statement, never an
         // expression.
-        if (!visible.candidates.empty()
-            && std::ranges::all_of(visible.candidates, [&](const auto id) {
-                   const auto declaration = specialization_.find_declaration(id);
-                   return declaration && declaration->vhdl != nullptr
-                       && declaration->vhdl->callable
-                       && !declaration->vhdl->callable->function;
-               })) {
+        const auto only_procedures
+            = [&](const std::vector<semantic::DeclarationId>& candidates) {
+                  return !candidates.empty()
+                      && std::ranges::all_of(candidates, [&](const auto id) {
+                             const auto declaration
+                                 = specialization_.find_declaration(id);
+                             return declaration && declaration->vhdl != nullptr
+                                 && declaration->vhdl->callable
+                                 && !declaration->vhdl->callable->function;
+                         });
+              };
+        const auto visible = visible_declarations(*expression.referenced_name,
+            expression.scope, "vhdl validate_call_arity", only_procedures);
+        if (only_procedures(visible)) {
             report("FSIM-ELAB-VHCALL-004",
                 "a VHDL procedure cannot be called in an expression",
                 expression.source);

@@ -440,13 +440,16 @@ HierarchyBuilder::construct_systemc_instance(const std::string& path,
             std::nullopt,
             {}});
 
+        // An object of the SystemC model, found by its handle (gate BE
+        // H6); its name only names the signal.
         const auto add_external_signal = [&](
             const std::string& name,
+            const std::uint64_t handle,
             const PackedTypeMetadata& type,
             const frontend::PortDirection direction,
             const bool is_port) -> std::optional<SignalId> {
-            if (const auto existing = aliases.find(name);
-                existing != aliases.end()) {
+            if (const auto existing = objects.find(handle);
+                existing != objects.end()) {
                 return existing->second;
             }
             const auto width = type.width();
@@ -547,9 +550,15 @@ HierarchyBuilder::construct_systemc_instance(const std::string& path,
         }
 
         for (const auto& port : instance.ports) {
-            if (!aliases.contains(port.name)) {
+            // A port the instantiation bound has its actual under its handle
+            // (gate BE H6).
+            if (!objects.contains(port.handle)) {
+                if (semantic::lookup_verify_enabled()
+                    && aliases.contains(port.name)) {
+                    semantic::lookup_mismatch("SystemC port binding");
+                }
                 const auto signal = add_external_signal(
-                    port.name, port.type, port.direction, true);
+                    port.name, port.handle, port.type, port.direction, true);
                 if (signal) {
                     objects.emplace(port.handle, *signal);
                 }
@@ -559,9 +568,6 @@ HierarchyBuilder::construct_systemc_instance(const std::string& path,
             // instance (gate BE H5).
             ElaboratedDesign::record_alias_owner(design_.alias_owners_,
                 path + "." + port.name, occurrence);
-            if (!objects.contains(port.handle)) {
-                objects.emplace(port.handle, aliases.at(port.name));
-            }
         }
         for (const auto& signal : instance.internal_signals) {
             std::optional<SignalId> bound_signal;
@@ -629,7 +635,7 @@ HierarchyBuilder::construct_systemc_instance(const std::string& path,
                 continue;
             }
             const auto runtime_signal = add_external_signal(
-                signal.name, signal.type,
+                signal.name, signal.handle, signal.type,
                 frontend::PortDirection::Unknown, false);
             if (runtime_signal) {
                 design_.signals_.at(*runtime_signal).initial_value =
@@ -762,8 +768,8 @@ HierarchyBuilder::construct_systemc_instance(const std::string& path,
         info.construction_identity_values =
             instance.construction_identity_values;
         for (const auto& port : instance.ports) {
-            if (const auto signal = aliases.find(port.name);
-                signal != aliases.end()) {
+            if (const auto signal = objects.find(port.handle);
+                signal != objects.end()) {
                 info.ports.push_back(
                     {port.name, port.handle, signal->second});
                 std::string_view type_name = "sc_port";
@@ -1100,6 +1106,18 @@ HierarchyBuilder::construct_systemc_instance(const std::string& path,
         frontend::SourceSpan source) {
         diagnostics_.push_back(
             {std::move(code), std::move(message), std::move(source)});
+    }
+
+    void HierarchyBuilder::report_hir_lowering_failure(
+        const std::size_t diagnostics_before,
+        std::string message,
+        const std::string& detail,
+        frontend::SourceSpan source) {
+        if (detail.empty() && diagnostics_.size() > diagnostics_before) {
+            return;
+        }
+        report("FSIM-ELAB-HIR-001", std::move(message) + detail,
+            std::move(source));
     }
 
 } // namespace fsim::elaboration

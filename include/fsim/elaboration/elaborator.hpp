@@ -1111,6 +1111,7 @@ public:
         return Base::at(key);
     }
 
+
     /// The keys (pointers into this table) whose handle is `handle`.
     [[nodiscard]] std::vector<const std::string*> paths_with_handle(
         std::uint64_t handle) const;
@@ -1222,6 +1223,7 @@ public:
         }
         return result;
     }
+
     void clear() noexcept
     {
         Base::clear();
@@ -2767,9 +2769,42 @@ private:
     std::unordered_map<InterfacePortAliasKey, semantic::DeclarationId,
         InterfacePortAliasKeyHash>
         interface_port_aliases_;
+    // The name each modport expression alias of a bound interface port
+    // gives when it names an object of a nested interface instance
+    // (`.w(inner.val)`, 25.5.4), resolved from the port's actual (23.6).
+    std::unordered_map<InterfacePortAliasKey, semantic::ExpressionId,
+        InterfacePortAliasKeyHash>
+        interface_port_alias_paths_;
     // The signal each clockvar's name reads (14.3), by occurrence.
     std::unordered_map<ClockvarKey, runtime::simir::SignalId, ClockvarKeyHash>
         clockvar_signals_;
+    // Objects lowering makes on demand, by what they serve (gate BE H6),
+    // never by a generated name: the change notifier of the class heap
+    // (15.5, 8.4); the owner of the procedural assign or force of a target,
+    // by its target signals and whether it forces (10.6).
+    std::optional<runtime::simir::SignalId> class_heap_notifier_;
+    // The design-level storage of class statics (IEEE 1800-2023 6.21,
+    // 8.25): by the class or specialization identity that holds it,
+    // compared whole, and the declaration of the property or static local
+    // (gate BE H6). Its names only name the objects.
+    struct ClassStaticStorage {
+        std::optional<runtime::simir::SignalId> signal;
+        std::optional<runtime::simir::StringObjectId> string;
+        std::optional<runtime::simir::ContainerObjectId> container;
+    };
+    std::map<std::pair<std::string, std::uint32_t>, ClassStaticStorage>
+        class_static_storage_;
+    // The support storage of VHDL shared file objects and global constants
+    // (IEEE 1076-2008 6.4.2.5, 14.4.2.1), by the occurrence (all ones for a
+    // package), the instance path of the declaration, the declaration and
+    // the storage's role (gate BE H6).
+    std::map<std::tuple<std::uint64_t, std::vector<std::uint64_t>,
+                 std::uint64_t, std::uint8_t>,
+        runtime::simir::ContainerObjectId>
+        vhdl_support_storage_;
+    std::map<std::pair<std::vector<runtime::simir::SignalId>, bool>,
+        runtime::simir::SignalId>
+        procedural_assign_owners_;
     // Construction drafts. Cleared before the design is published.
     PrefixIndexedNameMap<runtime::simir::SignalId> signal_by_name_;
     PrefixIndexedNameMap<runtime::simir::StringObjectId> string_by_name_;

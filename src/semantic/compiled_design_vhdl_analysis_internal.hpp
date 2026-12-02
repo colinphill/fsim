@@ -19,6 +19,7 @@
 #include "fsim/semantic/compiled_design_vhdl_analysis.hpp"
 #include "fsim/semantic/vhdl_hir.hpp"
 #include "fsim/support/symbol.hpp"
+#include "fsim/support/vhdl_identifier.hpp"
 #include "fsim/support/vhdl_reflection_declarations.hpp"
 #include "fsim/support/vhdl_standard_declaration.hpp"
 
@@ -32,6 +33,33 @@
 #include <vector>
 
 namespace fsim::semantic::vhdl_names {
+
+/// The identifier a named scope's label is (IEEE 1076-2008 15.4.3): the
+/// label as written when the scope keeps it (Scope::spelling: an extended
+/// identifier with its reverse solidi), else the decoded name, which is the
+/// identifier of a basic label (gate BE H6 risk probes s04/s07).
+[[nodiscard]] inline support::SymbolId scope_label_symbol(const Scope& scope)
+{
+    return support::vhdl_symbol(
+        scope.spelling.empty() ? scope.name : scope.spelling);
+}
+
+/// The identifier of a design unit's name (decoded, with its extended flag).
+[[nodiscard]] inline support::SymbolId unit_name_symbol(
+    const std::string_view name, const bool extended)
+{
+    return support::vhdl_symbol(
+        extended ? support::encode_vhdl_identifier(name, true)
+                 : std::string { name });
+}
+
+/// The identifier of an instance label (Instance::spelling as Scope's).
+[[nodiscard]] inline support::SymbolId instance_label_symbol(
+    const vhdl::Instance& instance)
+{
+    return support::vhdl_symbol(
+        instance.spelling.empty() ? instance.name : instance.spelling);
+}
 
 /// A point of the source text the visibility rules order: a declaration is
 /// visible only after its end (12.3), a use clause makes names visible after

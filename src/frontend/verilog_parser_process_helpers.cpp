@@ -800,6 +800,21 @@ Statement VerilogParser::parse_procedural_foreach_statement(
         if (at(TokenKind::Dot) || at(TokenKind::Scope)) {
             const auto separator = advance();
             const auto member = expect_identifier("selected foreach collection");
+            // The name's components as any selected name records them
+            // (IEEE 1800-2023 23.6; parse_lvalue): analysis reads them,
+            // never the text (gate BE H6).
+            const bool scoped = separator.kind == TokenKind::Scope;
+            if (collection_expression.kind == ExpressionKind::Identifier) {
+                if (collection_expression.name_components.empty()) {
+                    collection_expression.name_components.push_back(
+                        { collection_expression.text, false });
+                }
+                collection_expression.name_components.push_back(
+                    { member.text, scoped });
+            } else if (collection_expression.kind == ExpressionKind::Index) {
+                collection_expression.name_components.push_back(
+                    { member.text, scoped });
+            }
             collection_expression.text += separator.kind == TokenKind::Scope ? "::" : ".";
             collection_expression.text += member.text;
             collection_expression.span = cover(collection_expression.span, member.span);

@@ -161,6 +161,223 @@ vhdl_character_control_literal_code(const std::string_view name)
         { declaration.value() }, { } };
 }
 
+// The object a VHDL external name's pathname denotes (IEEE 1076-2008 8.7;
+// gate BE H6): the occurrence of the design entity, block or generate
+// statement that declares it and its declaration. A relative pathname
+// starts at the innermost enclosing design entity or block of `from`, each
+// `^.` goes up one level; an absolute one starts at the root design entity
+// its first element names. `operand_value` evaluates the k-th index
+// operand of the path node. O(path length).
+struct VhdlExternalObject {
+    OccurrenceId occurrence;
+    semantic::DeclarationId declaration;
+};
+template <typename OperandValue>
+[[nodiscard]] std::optional<VhdlExternalObject> vhdl_external_object(
+    const OccurrenceTable& occurrences, const semantic::CompiledDesign& compiled,
+    std::optional<OccurrenceId> from,
+    const semantic::vhdl::ExternalPathname& pathname,
+    const OperandValue& operand_value)
+{
+    const auto& elements = pathname.elements;
+    if (elements.empty()) {
+        return std::nullopt;
+    }
+    const auto index_of = [&](const semantic::vhdl::ExternalPathElement& element)
+        -> std::optional<std::vector<std::int64_t>> {
+        if (element.literal_index) {
+            return std::vector<std::int64_t> { *element.literal_index };
+        }
+        if (element.operand_index) {
+            const std::optional<std::int64_t> value
+                = operand_value(*element.operand_index);
+            return value ? std::optional { std::vector<std::int64_t> { *value } }
+                         : std::nullopt;
+        }
+        return std::vector<std::int64_t> { };
+    };
+    std::optional<OccurrenceId> region;
+    std::size_t first = 0U;
+    if (pathname.absolute) {
+        // The root design entity its first element names (14.2).
+        region = occurrences.root_named(support::vhdl_symbol(elements.front().name));
+        first = 1U;
+    } else {
+        region = from;
+        // The innermost enclosing design entity or block.
+        while (region) {
+            const auto kind = occurrences.at(*region).kind;
+            if (kind == OccurrenceKind::root || kind == OccurrenceKind::instance
+                || kind == OccurrenceKind::generate_block) {
+                break;
+            }
+            region = occurrences.at(*region).parent;
+        }
+        for (std::uint32_t level = 0U; region && level < pathname.up_levels;
+             ++level) {
+            region = occurrences.at(*region).parent;
+        }
+    }
+    if (!region || elements.size() < first + 1U) {
+        return std::nullopt;
+    }
+    for (std::size_t position = first; position + 1U < elements.size();
+         ++position) {
+        const auto indices = index_of(elements[position]);
+        if (!indices) {
+            return std::nullopt;
+        }
+        region = occurrences.named_child(*region,
+            support::vhdl_symbol(elements[position].name), *indices);
+        if (!region) {
+            return std::nullopt;
+        }
+    }
+    // The object in the region's declarative part: a block's or generate
+    // statement's, or an architecture's and then its entity's (3.3.1).
+    const auto& holder = occurrences.at(*region);
+    if (!holder.scope.valid() || elements.back().literal_index
+        || elements.back().operand_index) {
+        return std::nullopt;
+    }
+    // An architecture's region, then its entity's (ports, generics and
+    // entity declarations, 3.2, 3.3.1).
+    const auto& scopes = compiled.semantics.scopes();
+    std::array<semantic::ScopeId, 2U> regions { holder.scope, { } };
+    if (holder.kind != OccurrenceKind::generate_block
+        && holder.scope.value() < scopes.size()) {
+        if (const auto unit
+            = compiled.find_unit(scopes[holder.scope.value()].unit);
+            unit && unit->vhdl != nullptr) {
+            if (const auto primary = compiled.vhdl_primary_unit(*unit->vhdl);
+                primary && *primary != nullptr) {
+                regions[1] = (*primary)->scope;
+            }
+        }
+    }
+    for (const auto scope : regions) {
+        if (!scope.valid()) {
+            continue;
+        }
+        const auto declarations = compiled.vhdl_declarations_named_in_scope(
+            scope, elements.back().name);
+        if (declarations && declarations->size() == 1U) {
+            return VhdlExternalObject { *region, declarations->front() };
+        }
+        if (declarations && declarations->size() > 1U) {
+            return std::nullopt;
+        }
+    }
+    return std::nullopt;
+}
+
+// The occurrence the first `count` components of the hierarchical name
+// `reference` reach from `base` and its enclosing scopes (IEEE 1800-2023
+// 23.6, 23.8, 25.5), `indices` holding each component's evaluated selects
+// (gate BE H3/H6). `port_actual(holder, formal, element)` gives the interface
+// instance an interface port (or port array element) of the instance
+// occurrence `holder` is bound to; `scope_interface_port(occurrence,
+// spelling)` the interface port declaration of that name the occurrence's
+// scope declares. Shared by the lowering and the builder.
+template <typename PortActual, typename ScopeInterfacePort>
+[[nodiscard]] std::optional<OccurrenceId> hierarchical_prefix_occurrence(
+    const OccurrenceTable& occurrences, const OccurrenceId base,
+    const semantic::sv::HierarchicalName& reference, const std::size_t count,
+    const std::vector<std::vector<std::int64_t>>& indices,
+    const PortActual& port_actual,
+    const ScopeInterfacePort& scope_interface_port)
+{
+    using Start = semantic::sv::HierarchicalStart;
+    const auto& components = reference.components;
+    if (count == 0U || count > components.size()
+        || indices.size() != components.size()) {
+        return std::nullopt;
+    }
+    std::optional<OccurrenceId> current;
+    switch (reference.start) {
+    case Start::root:
+        if (indices.front().empty()) {
+            current = occurrences.root_named(components.front().name.symbol);
+        }
+        break;
+    case Start::instance:
+    case Start::generate_block: {
+        const auto kind = reference.start == Start::instance
+            ? OccurrenceKind::instance
+            : OccurrenceKind::generate_block;
+        const auto identity = reference.start == Start::instance
+            ? reference.instance.value()
+            : reference.scope.value();
+        if (reference.start == Start::generate_block
+            && !reference.scope.valid()) {
+            return std::nullopt;
+        }
+        for (std::optional<OccurrenceId> outer = base; outer && !current;
+             outer = occurrences.at(*outer).parent) {
+            current = occurrences.child(OccurrenceChildKey {
+                *outer, kind, identity, indices.front() });
+        }
+        break;
+    }
+    case Start::upward:
+        for (std::optional<OccurrenceId> outer = base; outer && !current;
+             outer = occurrences.at(*outer).parent) {
+            current = occurrences.named_child(*outer,
+                components.front().name.symbol, indices.front());
+        }
+        if (!current && indices.front().empty()) {
+            current = occurrences.root_named(components.front().name.symbol);
+        }
+        break;
+    case Start::interface_port:
+        for (std::optional<OccurrenceId> outer = base; outer && !current;
+             outer = occurrences.at(*outer).parent) {
+            if (occurrences.at(*outer).kind == OccurrenceKind::generate_block) {
+                continue;
+            }
+            current = port_actual(
+                *outer, reference.declaration, indices.front());
+            if (!current) {
+                return std::nullopt;
+            }
+        }
+        break;
+    default:
+        return std::nullopt;
+    }
+    if (!current) {
+        return std::nullopt;
+    }
+    for (std::size_t position = 1U; position < count; ++position) {
+        if (const auto child = occurrences.named_child(*current,
+                components[position].name.symbol, indices[position])) {
+            current = *child;
+            continue;
+        }
+        // An interface port of the instance, or an element of an interface
+        // port array (25.5).
+        const auto formal = scope_interface_port(
+            *current, components[position].name.spelling);
+        const auto actual = formal
+            ? port_actual(*current, *formal, indices[position])
+            : std::nullopt;
+        if (!actual) {
+            return std::nullopt;
+        }
+        current = actual;
+    }
+    return current;
+}
+
+// The binding key of a SystemVerilog object of a scope: its declaration (see
+// StorageKey::Kind::systemverilog_object).
+[[nodiscard]] inline StorageKey systemverilog_object_key(
+    const semantic::DeclarationId declaration)
+{
+    return StorageKey { StorageKey::Kind::systemverilog_object,
+        { declaration.value() }, { } };
+}
+
 // The storage `declaration` has in `from` or the generate block or design
 // entity instance that encloses it, nearest first (gate BE, Block H2): a
 // name in a generate block denotes the object of that block's own
@@ -179,8 +396,16 @@ template <typename Map>
             found != storage.end()) {
             return &found->second;
         }
+        // A generate block, a block, a callable's statics, a primitive
+        // instance or a clocking block lies inside its design element:
+        // the element's declarations are visible there (IEEE 1800-2023
+        // 23.9; gate BE H6).
         const auto& occurrence = occurrences.at(*from);
-        if (occurrence.kind != OccurrenceKind::generate_block) {
+        if (occurrence.kind != OccurrenceKind::generate_block
+            && occurrence.kind != OccurrenceKind::block_scope
+            && occurrence.kind != OccurrenceKind::callable_scope
+            && occurrence.kind != OccurrenceKind::primitive_instance
+            && occurrence.kind != OccurrenceKind::clocking_block) {
             return nullptr;
         }
         from = occurrence.parent;
@@ -323,6 +548,30 @@ template <typename Map>
 
 // A SystemVerilog port declared without a direction is inout when it is an
 // interface port.
+// Whether analysis recorded a SystemVerilog name expression as a selected
+// name: a hierarchical name of two or more components (IEEE 1800-2023 23.6),
+// or a member selection of an item (`P.m`, `this.x`, `pkg::s.m`, 7.2, 8.11),
+// never by a '.' in its spelling (an escaped identifier may hold one, 5.6.1;
+// gate BE H6). In verify mode the spelling cross-checks it.
+[[nodiscard]] bool systemverilog_selected_name(
+    const semantic::sv::Expression& expression);
+
+// Whether typing read a VHDL name as a selected name of an object (IEEE
+// 1076-2008 8.3: `r.f`, `pkg.c`, `p.all.e`): Name::part_count of two or
+// more, never by a '.' in its spelling (gate BE H6). A dotted name typing
+// read otherwise (`obj.m`, a type mark) is none; callers verify their result.
+[[nodiscard]] bool vhdl_selected_object_name(
+    const semantic::vhdl::Expression& expression);
+
+// Whether a VHDL selected name selects an element of the object its leading
+// parts denote, or dereferences it (8.3: `r.f`, `p.all`), as typing stored
+// the suffixes (Name::element_positions, all_suffixes): an expanded name of
+// a whole object (`pkg.s`, `work.pkg.s`, 8.3) selects none (gate BE H6).
+// In verify mode a dotted spelling with no stored suffix that typing did
+// not read as an expanded name of the whole object is reported.
+[[nodiscard]] bool vhdl_selects_subelement(
+    const semantic::vhdl::Expression& expression);
+
 [[nodiscard]] inline frontend::PortDirection compiled_port_direction(
     const semantic::sv::Declaration& declaration) noexcept
 {

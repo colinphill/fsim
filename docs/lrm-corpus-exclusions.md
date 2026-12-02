@@ -12,7 +12,7 @@ Exclusions never count as closures.
 |---|---:|---:|
 | sv-tests | 0 | 39 |
 | verilator | 63 | 300 |
-| ivtest | 7 | 318 |
+| ivtest | 7 | 324 |
 | vests | 6 | 0 |
 | nvc | 230 | 0 |
 | vhdl-compliance | 9 | 0 |
@@ -444,6 +444,8 @@ Exclusions never count as closures.
 | `array_lval_select5` | out of scope | Icarus syntax extension |
 | `array_lval_select6` | out of scope | depends on Icarus's process order within a time step |
 | `array_word_check` | out of scope | compares array-word VCD output with Icarus |
+| `assign3.2E` | out of scope | applies a procedural assign or deassign to a bit- or part-select of a variable; its target shall be a whole variable (IEEE 1800-2023 10.6.1) |
+| `assign_deassign_pv` | out of scope | applies a procedural assign or deassign to a bit- or part-select of a variable; its target shall be a whole variable (IEEE 1800-2023 10.6.1) |
 | `attrib_expr` | out of scope | uses `" or `__LINE__ in Verilog-2005 mode |
 | `automatic_error4` | out of scope | uses SystemVerilog constructs in Verilog-2005 mode |
 | `big_int` | out of scope | expects Icarus's width for unsized literals over 32 bits |
@@ -532,6 +534,8 @@ Exclusions never count as closures.
 | `fdisplay_fail_fd` | out of scope | Icarus diagnostic in gold output |
 | `fdisplay_fail_mcd` | out of scope | Icarus diagnostic in gold output |
 | `fileio` | out of scope | Icarus system task extension |
+| `force_lval_part` | out of scope | forces or releases a bit- or part-select of a variable; a force or release target shall not be one (IEEE 1800-2023 10.6.2) |
+| `force_release_reg_pv` | out of scope | forces or releases a bit- or part-select of a variable; a force or release target shall not be one (IEEE 1800-2023 10.6.2) |
 | `fork3.19A` | out of scope | depends on Icarus's process order within a time step |
 | `fork3.19B` | out of scope | depends on Icarus's process order within a time step |
 | `format` | out of scope | Icarus diagnostic in gold output |
@@ -594,6 +598,7 @@ Exclusions never count as closures.
 | `pr1792152` | out of scope | Icarus diagnostic in gold output |
 | `pr1819452` | out of scope | Icarus diagnostic in gold output |
 | `pr1830834` | out of scope | Icarus diagnostic in gold output |
+| `pr1832097b` | out of scope | forces or releases a bit- or part-select of a variable; a force or release target shall not be one (IEEE 1800-2023 10.6.2) |
 | `pr1841300` | out of scope | Icarus diagnostic in gold output |
 | `pr1861212b` | out of scope | depends on Icarus's process order within a time step |
 | `pr1861212c` | out of scope | Icarus syntax extension |
@@ -636,6 +641,7 @@ Exclusions never count as closures.
 | `pr2834340` | out of scope | uses multiple output terminals in one pullup/pulldown instance (non-standard; Annex A.3.1) |
 | `pr2834340b` | out of scope | uses multiple output terminals in one pullup instance |
 | `pr2859628` | out of scope | compares array-word VCD output with Icarus |
+| `pr2943394` | out of scope | forces or releases a bit- or part-select of a variable; a force or release target shall not be one (IEEE 1800-2023 10.6.2) |
 | `pr2972866` | out of scope | SDF file without the required SDFVERSION header (IEEE 1497-2001 5.2) |
 | `pr2976242` | out of scope | Icarus syntax extension |
 | `pr2976242b` | out of scope | Icarus syntax extension |

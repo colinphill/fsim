@@ -533,6 +533,12 @@ void SystemVerilogHirBuilder::apply_named_type_dimensions(
     output.name = input.name;
     output.base = base;
     output.resolution_function = input.systemverilog_resolution_function;
+    if (!input.systemverilog_resolution_function.empty()) {
+        frontend::Expression function { frontend::ExpressionKind::Identifier,
+            input.systemverilog_resolution_function, { }, input.span };
+        output.resolution_function_name
+            = expression(function, scope, declaration_origin);
+    }
     output.source = declaration(id).source;
     output.origin = declaration_origin;
     add_type_payload(input, output, scope, declaration_origin);
@@ -651,6 +657,7 @@ void SystemVerilogHirBuilder::add_packed_members(
                 scope, member.spelling);
         }
         output.members.push_back({ member.name,
+            support::SymbolId { },
             std::move(converted),
             member.lsb_offset,
             source(member.span),
@@ -1843,13 +1850,33 @@ template <typename Input>
     output.source = source(input.span);
     output.origin = origin(output.source, parent, input.name);
     for (const auto& input_event : input.event) {
-        output.event.push_back({ edge_kind(input_event.edge),
+        auto& event = output.event.emplace_back(sv::Sensitivity {
+            edge_kind(input_event.edge),
             input_event.signal,
             expression(input_event.expression, scope, output.origin),
             source(input_event.span), input_event.systemverilog_source_order,
             input_event.guard
                 ? std::optional { expression(*input_event.guard, scope, output.origin) }
                 : std::nullopt });
+        // The event's name as an expression, so analysis selects it (a
+        // simple name) or records it as a hierarchical name (`dif.clk`),
+        // as for any event control (gate BE H6).
+        frontend::Expression name { frontend::ExpressionKind::Identifier,
+            input_event.signal, { }, input_event.span };
+        name.systemverilog_source_order = input_event.systemverilog_source_order;
+        bool scoped { };
+        for (const auto& component : input_event.signal_components) {
+            scoped = scoped || component.scoped;
+        }
+        if (!event.expression && input_event.signal_components.size() < 2U
+            && !input_event.signal.empty() && input_event.signal != "*"
+            && !scoped) {
+            event.simple_name = expression(name, scope, output.origin);
+        }
+        if (input_event.signal_components.size() >= 2U && !scoped) {
+            name.name_components = input_event.signal_components;
+            event.signal_name = expression(name, scope, output.origin);
+        }
     }
     if (input.default_input_skew) {
         output.default_input_skew = clocking_skew(

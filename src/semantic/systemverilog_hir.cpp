@@ -1889,6 +1889,57 @@ void index_generate_regions(const std::vector<GenerateRegion>& regions,
 
 } // namespace
 
+bool index_selects_members(const Expression& expression)
+{
+    verify_index_members(expression, "index_selects_members");
+    return expression.kind == ExpressionKind::index
+        && !expression.index_members.empty();
+}
+
+std::string index_member_path(const Expression& expression)
+{
+    verify_index_members(expression, "index_member_path");
+    std::string path;
+    for (const auto& member : expression.index_members) {
+        if (!path.empty()) {
+            path += '.';
+        }
+        path += member.name.spelling;
+    }
+    return path;
+}
+
+void verify_index_members(const Expression& expression, const char* const site)
+{
+    if (!lookup_verify_enabled() || expression.kind != ExpressionKind::index) {
+        return;
+    }
+    constexpr std::string_view prefix { "index." };
+    std::vector<std::string_view> spelled;
+    if (expression.text.starts_with(prefix)) {
+        for (std::string_view rest = std::string_view { expression.text }
+                 .substr(prefix.size());
+             ;) {
+            const auto separator = rest.find('.');
+            spelled.push_back(rest.substr(0U, separator));
+            if (separator == std::string_view::npos) {
+                break;
+            }
+            rest.remove_prefix(separator + 1U);
+        }
+    }
+    const bool same = std::ranges::equal(spelled, expression.index_members,
+        std::ranges::equal_to { }, { },
+        [](const HierarchicalComponent& member) {
+            return std::string_view { member.name.spelling };
+        });
+    if (!same) {
+        std::fprintf(stderr, "%s: index '%s' has %zu recorded members\n",
+            site, expression.text.c_str(), expression.index_members.size());
+        lookup_mismatch(site);
+    }
+}
+
 void bind_hierarchical_names(Hir& hir, const Model& model)
 {
     std::unordered_map<std::uint32_t, std::size_t> positions;
@@ -1918,8 +1969,14 @@ void bind_hierarchical_names(Hir& hir, const Model& model)
         }
     }
     // An index's member list (from the parser) is no name on its own: only
-    // the chain it ends stays.
+    // the chain it ends stays, and the index keeps its members.
     for (auto& expression : hir.mutable_expressions()) {
+        if (expression.kind == ExpressionKind::index
+            && expression.text.starts_with("index.")
+            && expression.hierarchical) {
+            expression.index_members
+                = std::move(expression.hierarchical->components);
+        }
         if (expression.kind == ExpressionKind::index
             || (expression.kind == ExpressionKind::call
                 && expression.text.starts_with('.'))) {
@@ -1935,6 +1992,7 @@ void bind_hierarchical_names(Hir& hir, const Model& model)
     // it names one (gate BE H3). A name analysis bound to another
     // declaration names no instance.
     std::vector<std::size_t> single;
+    std::vector<std::pair<std::size_t, HierarchicalName>> singles;
     const auto names_instance_candidate = [&](const Expression& name) {
         if (name.kind != ExpressionKind::name || name.hierarchical
             || !name.referenced_name || !name.referenced_name->symbol.valid()
@@ -1970,9 +2028,14 @@ void bind_hierarchical_names(Hir& hir, const Model& model)
         }
         if (auto chain = hierarchical_chain(hir, positions, expression.id);
             chain && chain->components.size() == 1U) {
-            hir.mutable_expressions()[index].hierarchical = std::move(chain);
-            single.push_back(index);
+            singles.emplace_back(index, std::move(*chain));
         }
+    }
+    // Assigned after the scan: a name's own record must not hide it as the
+    // base of an index over it (`link` in `link[0]`), whichever comes first.
+    for (auto& [index, chain] : singles) {
+        hir.mutable_expressions()[index].hierarchical = std::move(chain);
+        single.push_back(index);
     }
     bool any { };
     for (const auto& expression : hir.expressions()) {
@@ -2079,11 +2142,16 @@ void bind_hierarchical_names(Hir& hir, const Model& model)
         // `this.m` and `super.m` select class members (8.11, 8.15).
         if (const auto& first = name.components.front().name.spelling;
             first == "this" || first == "super") {
+            expression.item_member = std::move(*expression.hierarchical);
+            expression.item_member->declaration = DeclarationId { };
             expression.hierarchical.reset();
+            expression.member_select = true;
             continue;
         }
         const auto symbol = name.components.front().name.symbol;
         bool member_select { };
+        // The item a member select selects from (gate BE H6).
+        DeclarationId item;
         // The first component from the reference's scope outward (23.8):
         // a declaration, an instance, a named scope of an enclosing scope.
         for (std::optional<ScopeId> scope = expression.scope;
@@ -2129,6 +2197,7 @@ void bind_hierarchical_names(Hir& hir, const Model& model)
                 } else {
                     // A type, parameter or other item of the scope.
                     member_select = true;
+                    item = declaration.id;
                 }
                 continue;
             }
@@ -2149,7 +2218,10 @@ void bind_hierarchical_names(Hir& hir, const Model& model)
             }
         }
         if (member_select) {
+            expression.item_member = std::move(*expression.hierarchical);
+            expression.item_member->declaration = item;
             expression.hierarchical.reset();
+            expression.member_select = true;
         }
     }
     for (const auto index : single) {

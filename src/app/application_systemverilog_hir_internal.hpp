@@ -994,6 +994,89 @@ systemverilog_dotted_name(
     return result;
 }
 
+// The members a name selects of an item a scoped name denotes (`pkg::obj.m`,
+// `C::s.m`; IEEE 1800-2023 7.2, 8.23, 26.3): a component written after `.`
+// follows one written after `::`. The components from the item on (the item
+// first); the item is the name's own selection (Expression::referenced_name),
+// so `declaration` is none. Not a hierarchical name (23.7): elaboration
+// reads Expression::member_select and item_member, never the text (gate BE
+// H6).
+[[nodiscard]] inline std::optional<sv::HierarchicalName>
+systemverilog_scoped_item_member(
+    const frontend::Expression& input, const semantic::SourceSpanId source)
+{
+    if (input.kind != frontend::ExpressionKind::Identifier) {
+        return std::nullopt;
+    }
+    const auto& components = input.name_components;
+    std::optional<std::size_t> item;
+    bool selects { };
+    for (std::size_t position { }; position < components.size(); ++position) {
+        if (components[position].scoped) {
+            item = position;
+            selects = false;
+        } else if (item) {
+            selects = true;
+        }
+    }
+    if (!item || !selects) {
+        return std::nullopt;
+    }
+    sv::HierarchicalName result;
+    for (auto position = *item; position < components.size(); ++position) {
+        result.components.push_back(
+            { systemverilog_name(components[position].name, source), { } });
+    }
+    return result;
+}
+
+// A method call on a receiver: the frontend writes `obj.m()` and a method of
+// the calling object as a call whose text is `.m` with the receiver as its
+// first operand (class_expression_resolution_calls). The method's name, so
+// elaboration never reads that text (Expression::member_call, gate BE H6).
+[[nodiscard]] inline std::optional<sv::Name> systemverilog_member_call(
+    const frontend::Expression& input, const semantic::SourceSpanId source)
+{
+    if (input.kind != frontend::ExpressionKind::Call
+        || input.text.size() < 2U || input.text.front() != '.') {
+        return std::nullopt;
+    }
+    return systemverilog_name(input.text.substr(1U), source);
+}
+
+// The scoped name of the item systemverilog_scoped_item_member selects from
+// (`pkg::obj` of `pkg::obj.m`), spelled from the parser's components, so the
+// builder selects it as it selects any scoped name (26.3, gate BE H6).
+[[nodiscard]] inline std::optional<std::string>
+systemverilog_scoped_item_spelling(const frontend::Expression& input)
+{
+    if (input.kind != frontend::ExpressionKind::Identifier) {
+        return std::nullopt;
+    }
+    const auto& components = input.name_components;
+    std::optional<std::size_t> item;
+    bool selects { };
+    for (std::size_t position { }; position < components.size(); ++position) {
+        if (components[position].scoped) {
+            item = position;
+            selects = false;
+        } else if (item) {
+            selects = true;
+        }
+    }
+    if (!item || !selects) {
+        return std::nullopt;
+    }
+    std::string spelling;
+    for (std::size_t position { }; position <= *item; ++position) {
+        if (position != 0U) {
+            spelling += components[position].scoped ? "::" : ".";
+        }
+        spelling += components[position].name;
+    }
+    return spelling;
+}
+
 // The symbol a scope lookup of `name` compares (IEEE 1800-2023 5.6, 5.6.1,
 // 23.6): only a name written as one identifier is looked up by symbol. An
 // escaped identifier `\bot.r ` is the identifier "bot.r", which the

@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -46,6 +47,16 @@ struct InterfacePortElementKeyHash {
 /// By occurrence (OccurrenceId value, gate BE H2/H3): each interface
 /// instance's handle and type, made when the handle is reserved, and each
 /// instance's and loop-generate iteration's specialization.
+// The module instance that defines a subroutine a modport exports (IEEE
+// 1800-2023 25.7.3): its occurrence (gate BE H6) and its path, the name the
+// call's frame is reported under.
+struct InterfaceExport {
+    std::string path;
+    std::optional<OccurrenceId> occurrence;
+};
+// Keyed "<interface handle>:<subroutine name>[#n]".
+using InterfaceExportMap = std::unordered_map<std::string, InterfaceExport>;
+
 struct OccurrenceInterfaceTables {
     std::unordered_map<std::uint32_t, std::uint64_t> handles;
     std::unordered_map<std::uint32_t, SystemVerilogInterfaceInstanceType> types;

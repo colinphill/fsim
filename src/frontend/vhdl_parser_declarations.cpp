@@ -18,6 +18,7 @@ std::shared_ptr<VhdlProtectedInfo> VhdlParser::parse_vhdl_protected_type(
   DesignUnit protected_region;
   const VhdlDeclarationIndexes::Frame protected_region_declarations{
       declaration_indexes_, protected_region};
+  const ExternalAliasRegion external_alias_region{*this};
   protected_region.language = Language::Vhdl2008;
 
   if (!body && match_keyword("generic", true)) {
@@ -1944,7 +1945,7 @@ void VhdlParser::parse_vhdl_object_alias(
       expect_keyword("is", true, "FSIM-VHDL-PARSE-236");
       std::string target;
       while (at(TokenKind::Identifier) && at(TokenKind::Dot, 1)) {
-        target += vhdl_name(advance().text);
+        target += vhdl_selected_part(advance().text);
         target += '.';
         advance();
       }
@@ -2001,7 +2002,7 @@ void VhdlParser::parse_vhdl_object_alias(
       expect_keyword("is", true, "FSIM-VHDL-PARSE-236");
       std::string target;
       while (at(TokenKind::Identifier) && at(TokenKind::Dot, 1)) {
-        target += vhdl_name(advance().text);
+        target += vhdl_selected_part(advance().text);
         target += '.';
         advance();
       }
@@ -2194,7 +2195,8 @@ void VhdlParser::parse_vhdl_object_alias(
   if (indexed_target) {
     rewind(target_start);
     actual_expression = parse_expression();
-  } else if (actual.find('.') != std::string::npos
+  } else if (support::find_outside_vhdl_extended_identifier(actual, '.')
+          != std::string::npos
       && !at(TokenKind::LeftBracket)) {
     rewind(target_start);
     actual_expression = parse_expression();
@@ -2202,10 +2204,14 @@ void VhdlParser::parse_vhdl_object_alias(
   // The front end's user-attribute values (7.2) follow an alias of a
   // named object to that object's simple name.
   if (!indexed_target) {
-    const auto separator = actual.find_last_of('.');
+    // The simple name, decoded as the attribute owners are (the last part,
+    // split outside extended identifiers).
+    const auto separator
+        = support::rfind_outside_vhdl_extended_identifier(actual, '.');
     vhdl_object_alias_targets_.insert_or_assign(vhdl_name(name.text),
-        separator == std::string::npos ? actual
-                                       : actual.substr(separator + 1U));
+        vhdl_name(separator == std::string::npos
+                ? std::string_view { actual }
+                : std::string_view { actual }.substr(separator + 1U)));
   }
   std::optional<VhdlAliasSignature> signature;
   if (match(TokenKind::LeftBracket)) {

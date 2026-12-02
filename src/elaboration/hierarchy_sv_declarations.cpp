@@ -1074,11 +1074,14 @@ std::shared_ptr<const runtime::SystemVerilogVpiTypespec> vpi_typespec(
         const std::string& name, const std::string& path,
         const semantic::DeclarationId declaration)
     {
-        const auto found = local.find(name);
-        if (found == local.end()) {
+        // The storage the declaration was just materialized as, by its key
+        // (gate BE H6).
+        const auto found = bound_systemverilog_object(
+            local, declaration, name, "static storage alias", true);
+        if (!found) {
             return false;
         }
-        const auto id = found->second;
+        const auto id = *found;
         // The key finds the storage; it names no variable (6.21).
         local.emplace_storage(callable_static_storage_key(declaration), id);
         global.emplace(callable_static_storage_key(declaration, path), id);
@@ -1444,18 +1447,25 @@ bool HierarchyBuilder::materialize_compiled_systemverilog_declaration(
             *materialization.occurrence, declaration_id, StorageRole::value
         };
     };
+    // The scope binds it by its declaration too (gate BE H6).
     const auto record_signal = [&](const SignalId signal) {
+        materialization.signals.assign_storage(
+            systemverilog_object_key(declaration_id), signal);
         if (materialization.occurrence) {
             design_.declaration_signals_.insert_or_assign(storage_key(), signal);
         }
     };
     const auto record_container = [&](
                                       const runtime::simir::ContainerObjectId container) {
+        materialization.container_objects.assign_storage(
+            systemverilog_object_key(declaration_id), container);
         if (materialization.occurrence) {
             design_.declaration_containers_.insert_or_assign(
                 storage_key(), container);
         }
     };
+    // The net a port association or an alias bound the declaration to,
+    // by declarations (gate BE H6).
     const auto whole_alias_signal = [&](
                                         const SystemVerilogHirMaterialization& value,
                                         const std::string_view name) -> std::optional<SignalId> {
@@ -1463,23 +1473,20 @@ bool HierarchyBuilder::materialize_compiled_systemverilog_declaration(
         // A generate block's own declaration may share the name of an
         // enclosing scope's object without denoting it (IEEE 1800-2017
         // 27.4).
-        if (const auto direct = signals.find_local(std::string { name });
-            direct != signals.end()) {
-            return direct->second;
+        if (const auto direct = bound_systemverilog_object(signals,
+                declaration_id, name, "whole alias signal", true)) {
+            return direct;
         }
-        const auto group = std::ranges::find_if(
-            value.alias_plan.whole_groups,
-            [&](const auto& candidate) {
-                return std::ranges::find(candidate, name)
-                    != candidate.end();
-            });
-        if (group == value.alias_plan.whole_groups.end()) {
+        const auto group
+            = value.alias_plan.group_of.find(declaration_id.value());
+        if (group == value.alias_plan.group_of.end()) {
             return std::nullopt;
         }
-        for (const auto& alias : *group) {
-            if (const auto found = signals.find(alias);
-                found != signals.end()) {
-                return found->second;
+        for (const auto& alias :
+            value.alias_plan.whole_groups[group->second]) {
+            if (const auto found = bound_systemverilog_object(signals,
+                    alias.declaration, alias.name, "whole alias group")) {
+                return found;
             }
         }
         return std::nullopt;
@@ -2197,12 +2204,14 @@ bool HierarchyBuilder::materialize_compiled_systemverilog_declaration(
         const auto full_name
             = materialized_path + "." + declaration.name;
         if (declaration.form == Form::port) {
-            const auto alias = container_objects.find(
-                declaration.name);
-            if (alias != container_objects.end()) {
+            // The object the port association bound the formal to, by its
+            // declaration (gate BE H6).
+            const auto alias = bound_systemverilog_object(container_objects,
+                declaration_id, declaration.name, "container port alias");
+            if (alias) {
                 // BD2 E1 R2: object ids are info-table positions.
                 const auto* const info
-                    = container_object_info_for(alias->second);
+                    = container_object_info_for(*alias);
                 if (info == nullptr) {
                     report(
                         "FSIM-ELAB-HIR-001",
@@ -2216,7 +2225,7 @@ bool HierarchyBuilder::materialize_compiled_systemverilog_declaration(
                 container_declaration_bindings.insert_or_assign(
                     declaration_id.value(),
                     ContainerDeclarationBinding {
-                        alias->second,
+                        *alias,
                         compiled_port_direction(declaration)
                             == frontend::PortDirection::Input,
                         materialization.specialization == nullptr
@@ -2225,22 +2234,20 @@ bool HierarchyBuilder::materialize_compiled_systemverilog_declaration(
                                    ->specialization(),
                     });
                 container_objects.insert_or_assign(
-                    full_name, alias->second);
+                    full_name, *alias);
                 design_.container_by_name_.insert_or_assign(
-                    full_name, alias->second);
+                    full_name, *alias);
                 ElaboratedDesign::record_alias_owner(design_.alias_owners_,
                     full_name, materialization_owner(materialization)); // gate BE H5
-                record_container(alias->second);
+                record_container(*alias);
                 if (design_.roots_.size() == 1U
                     && materialized_path == active_root_) {
                     note_root_relative_name(design_.container_by_name_,
-                        declaration.name, alias->second);
+                        declaration.name, *alias);
                 }
                 if (compiled_port_direction(declaration)
                     == frontend::PortDirection::Input) {
-                    read_only_containers.emplace(
-                        declaration.name);
-                    read_only_containers.emplace(full_name);
+                    read_only_containers.emplace(*alias);
                 }
                 return true;
             }
@@ -2732,9 +2739,7 @@ bool HierarchyBuilder::materialize_compiled_systemverilog_declaration(
         }
         if (compiled_port_direction(declaration)
             == frontend::PortDirection::Input) {
-            materialization.read_only_containers.emplace(
-                declaration.name);
-            materialization.read_only_containers.emplace(full_name);
+            materialization.read_only_containers.emplace(id);
         }
         return true;
     }
@@ -2828,8 +2833,20 @@ bool HierarchyBuilder::materialize_compiled_systemverilog_declaration(
     }
     const auto id = static_cast<SignalId>(
         design_.signals_.size());
-    if (materialized_path == path
-        && signals.contains(declaration.name)) {
+    // The declaration already materialized in this scope (gate BE H6); an
+    // enclosing scope's object of the name is hidden (27.3).
+    const bool already_materialized
+        = signals.find_storage(systemverilog_object_key(declaration_id))
+        != nullptr;
+    if (semantic::lookup_verify_enabled() && materialized_path == path
+        && already_materialized != signals.contains(declaration.name)) {
+        std::fprintf(stderr,
+            "duplicate declaration check '%s' in '%s': key %d\n",
+            declaration.name.c_str(), path.c_str(),
+            already_materialized ? 1 : 0);
+        semantic::lookup_mismatch("sv declaration duplicate check");
+    }
+    if (materialized_path == path && already_materialized) {
         report(
             "FSIM-ELAB-HIR-001",
             "duplicate compiled signal declaration '"
@@ -3068,6 +3085,13 @@ bool HierarchyBuilder::materialize_compiled_systemverilog_declaration(
                     std::move(source_type),
                     declaration.source,
                     &working_specialization,
+                    materialization.occurrence,
+                    declaration.initializer,
+                    expression && expression->systemverilog != nullptr
+                            && expression->systemverilog->referenced_name
+                        ? expression->systemverilog->referenced_name
+                              ->selected
+                        : std::nullopt,
                 });
                 initial_value = PackedLogic4::from_aval_bval(
                     width, 0U, 0U);

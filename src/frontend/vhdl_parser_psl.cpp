@@ -440,6 +440,7 @@ bool VhdlParser::parse_vhdl_psl_directive(
 DesignUnit VhdlParser::parse_vhdl_psl_verification_unit(
     const Token& start, const bool comment_embedded)
 {
+    ExternalAliasUnit external_aliases { *this };
     DesignUnit unit;
     const VhdlDeclarationIndexes::Frame unit_declarations{
         declaration_indexes_, unit};

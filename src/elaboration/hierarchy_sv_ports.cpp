@@ -100,9 +100,10 @@ PortActualResult normalize_port_actual(
                 actual_name = *base + "[" + std::to_string(*index) + "]";
                 // `ifc[i].mp` selects a modport of the element; the
                 // instance is the element (IEEE 1800-2017 25.5.3).
-                const auto& text = actual_expression.text;
-                if (text.starts_with("index.")) {
-                    actual_name += text.substr(5U);
+                semantic::sv::verify_index_members(
+                    actual_expression, "interface port element member");
+                for (const auto& member : actual_expression.index_members) {
+                    actual_name += "." + member.name.spelling;
                 }
             }
         }
@@ -207,6 +208,11 @@ PortActualResult normalize_port_actual(
                 + "' requires a simple signal-name actual");
         }
         actual_name = declaration->systemverilog->name;
+    } else if (binding.wildcard) {
+        // A `.*` interface port: the interface instance of the formal's
+        // own name (23.3.2.4), found by occurrence; the name is the text
+        // the verify walk reads.
+        actual_name = formal.name;
     } else {
         return fatal(
             "compiled port '" + formal.name
@@ -272,6 +278,496 @@ bool hierarchy_sv_ports_detail::is_simple_variable_output_port(
             == frontend::SystemVerilogScalarKind::None;
 }
 
+std::optional<OccurrenceId> HierarchyBuilder::bound_interface_port_occurrence(
+    const OccurrenceId holder, const semantic::DeclarationId formal,
+    const std::vector<std::int64_t>& element) const
+{
+    const auto& instance = design_.occurrences_.at(holder);
+    if (instance.kind != OccurrenceKind::instance || !instance.parent) {
+        return std::nullopt;
+    }
+    const InterfacePortKey key { OccurrenceChildKey { *instance.parent,
+                                     OccurrenceKind::instance,
+                                     instance.instance.value(),
+                                     instance.indices },
+        formal };
+    std::optional<std::uint64_t> bound;
+    if (element.empty()) {
+        if (const auto handle = design_.interface_port_handles_.find(key);
+            handle != design_.interface_port_handles_.end()) {
+            bound = handle->second;
+        }
+    } else if (const auto handle
+               = occurrence_interface_tables_.port_element_handles.find(
+                   InterfacePortElementKey { key, element });
+               handle
+               != occurrence_interface_tables_.port_element_handles.end()) {
+        bound = handle->second;
+    }
+    if (!bound) {
+        return std::nullopt;
+    }
+    const auto actual = design_.interface_handle_occurrences_.find(*bound);
+    return actual == design_.interface_handle_occurrences_.end()
+        ? std::nullopt
+        : std::optional { actual->second };
+}
+
+std::optional<OccurrenceId> HierarchyBuilder::systemverilog_prefix_occurrence(
+    const semantic::SpecializedHirUnit& specialization,
+    const semantic::sv::HierarchicalName& reference, const std::size_t count,
+    const OccurrenceId base) const
+{
+    std::vector<std::vector<std::int64_t>> indices(reference.components.size());
+    for (std::size_t position { }; position < reference.components.size();
+         ++position) {
+        for (const auto index : reference.components[position].indices) {
+            const auto value = specialization.evaluate_integral_expression(index);
+            if (!value) {
+                return std::nullopt;
+            }
+            indices[position].push_back(*value);
+        }
+    }
+    return hierarchical_prefix_occurrence(design_.occurrences_, base,
+        reference, count, indices,
+        [&](const OccurrenceId holder, const semantic::DeclarationId formal,
+            const std::vector<std::int64_t>& element) {
+            return bound_interface_port_occurrence(holder, formal, element);
+        },
+        [&](const OccurrenceId occurrence, const std::string_view spelling)
+            -> std::optional<semantic::DeclarationId> {
+            const auto declarations
+                = compiled_->systemverilog_declarations_named_in_scope(
+                    design_.occurrences_.at(occurrence).scope, spelling);
+            if (declarations) {
+                for (const auto id : *declarations) {
+                    const auto declaration = compiled_->find_declaration(id);
+                    if (declaration && declaration->systemverilog != nullptr
+                        && declaration->systemverilog->form
+                            == semantic::sv::DeclarationForm::port
+                        && !declaration->systemverilog->interface_type
+                                .empty()) {
+                        return id;
+                    }
+                }
+            }
+            return std::nullopt;
+        });
+}
+
+std::optional<SignalId> HierarchyBuilder::systemverilog_named_signal(
+    const semantic::SpecializedHirUnit& specialization,
+    const std::optional<semantic::ExpressionId> expression,
+    const SignalMap& working, const std::optional<OccurrenceId> base,
+    const std::string_view name, const char* const site,
+    const std::optional<semantic::DeclarationId> associated) const
+{
+    const auto record = expression ? specialization.find_expression(*expression)
+                                   : std::nullopt;
+    const auto* const node = record ? record->systemverilog : nullptr;
+    if (node != nullptr && node->hierarchical
+        && node->hierarchical->components.size() >= 2U) {
+        // `u.x`, `bus.data`, `g[1].v`: the declaration named last in the
+        // occurrence the components before it reach.
+        const auto& reference = *node->hierarchical;
+        std::optional<SignalId> keyed;
+        const auto prefix = base
+            ? systemverilog_prefix_occurrence(specialization, reference,
+                  reference.components.size() - 1U, *base)
+            : std::nullopt;
+        if (prefix) {
+            const auto declarations
+                = compiled_->systemverilog_declarations_named_in_scope(
+                    design_.occurrences_.at(*prefix).scope,
+                    reference.components.back().name.spelling);
+            if (declarations && declarations->size() == 1U) {
+                if (const auto* const found = find_occurrence_storage(
+                        design_.occurrences_, design_.declaration_signals_,
+                        prefix, declarations->front(), StorageRole::value)) {
+                    keyed = *found;
+                }
+            }
+        }
+        if (semantic::lookup_verify_enabled() && !name.empty()) {
+            const auto found = working.find(std::string { name });
+            if (found != working.end() && found->second != keyed) {
+                std::fprintf(stderr,
+                    "%s: hierarchical '%.*s': keyed %d, name %u\n", site,
+                    static_cast<int>(name.size()), name.data(),
+                    keyed ? static_cast<int>(*keyed) : -1,
+                    static_cast<unsigned>(found->second));
+                semantic::lookup_mismatch(site);
+            }
+        }
+        return keyed;
+    }
+    // A simple name by its selected declaration; a `.*` actual (IEEE
+    // 1800-2023 23.3.2.4) or a bind instance's actual (23.11) by the
+    // declaration the association's specialization resolved (gate BE H6).
+    // Only a name denotes an object: a call or operator actual merely
+    // references declarations (its callee), so it names no signal.
+    const bool name_actual = node == nullptr
+        || (node->kind == semantic::sv::ExpressionKind::name
+            && !node->hierarchical);
+    if (!name_actual) {
+        return std::nullopt;
+    }
+    auto declaration = node != nullptr && node->referenced_name
+        ? node->referenced_name->selected
+        : std::nullopt;
+    if (!declaration) {
+        declaration = associated;
+    }
+    return bound_systemverilog_object(working, declaration, name, site);
+}
+
+std::optional<HierarchyBuilder::InterfaceActual>
+HierarchyBuilder::interface_actual_occurrence(
+    const semantic::SpecializedHirUnit& specialization,
+    const semantic::ExpressionId expression, const OccurrenceId base) const
+{
+    const auto record = specialization.find_expression(expression);
+    if (!record || record->systemverilog == nullptr) {
+        return std::nullopt;
+    }
+    const auto& node = *record->systemverilog;
+    const auto& handles = occurrence_interface_tables_.handles;
+    const auto interface_instance = [&](const std::optional<OccurrenceId> id)
+        -> std::optional<OccurrenceId> {
+        return id && handles.contains(id->value()) ? id : std::nullopt;
+    };
+    // `bus.mp`, `ifc[1].mp`: the modport of the instance its operand names.
+    if (node.kind == semantic::sv::ExpressionKind::call
+        && node.marker == support::ExpressionMarker::sv_select
+        && node.operands.size() == 1U) {
+        auto instance = interface_actual_occurrence(
+            specialization, node.operands.front(), base);
+        if (instance && instance->modport.empty()) {
+            instance->modport = node.marker_argument;
+            return instance;
+        }
+        return std::nullopt;
+    }
+    // A hierarchical name (`top.bus`, `g[1].bus`), or one whose last
+    // component is a modport of the instance before it.
+    if (node.hierarchical && node.hierarchical->components.size() >= 2U) {
+        const auto& reference = *node.hierarchical;
+        if (const auto whole = interface_instance(
+                systemverilog_prefix_occurrence(specialization, reference,
+                    reference.components.size(), base))) {
+            return InterfaceActual { *whole, { }, { } };
+        }
+        if (reference.components.back().indices.empty()) {
+            if (const auto instance = interface_instance(
+                    systemverilog_prefix_occurrence(specialization,
+                        reference, reference.components.size() - 1U, base))) {
+                return InterfaceActual { *instance,
+                    reference.components.back().name.spelling, { } };
+            }
+        }
+        return std::nullopt;
+    }
+    // A simple name or an element of an instance array (`bus`, `ifc[1]`,
+    // `ifc[1][0]`): an interface port of the instantiating instance, else
+    // the instance of that name in the scope or an enclosing one (23.9).
+    std::vector<std::int64_t> indices;
+    auto name_id = expression;
+    for (;;) {
+        const auto part = specialization.find_expression(name_id);
+        if (!part || part->systemverilog == nullptr) {
+            return std::nullopt;
+        }
+        const auto& current = *part->systemverilog;
+        if (current.kind == semantic::sv::ExpressionKind::name) {
+            break;
+        }
+        if (current.kind != semantic::sv::ExpressionKind::index
+            || current.operands.size() != 2U
+            || semantic::sv::index_selects_members(current)) {
+            return std::nullopt;
+        }
+        const auto index = specialization.evaluate_integral_expression(
+            current.operands.back());
+        if (!index) {
+            return std::nullopt;
+        }
+        indices.insert(indices.begin(), *index);
+        name_id = current.operands.front();
+    }
+    const auto name_record = specialization.find_expression(name_id);
+    const auto& name = *name_record->systemverilog;
+    return interface_actual_named(
+        name.referenced_name ? name.referenced_name->selected : std::nullopt,
+        support::systemverilog_symbol(
+            name.referenced_name ? name.referenced_name->spelling : name.text),
+        indices, base);
+}
+
+std::optional<HierarchyBuilder::InterfaceActual>
+HierarchyBuilder::interface_actual_named(
+    const std::optional<semantic::DeclarationId> selected,
+    const support::SymbolId symbol, const std::vector<std::int64_t>& indices,
+    const OccurrenceId base) const
+{
+    const auto& handles = occurrence_interface_tables_.handles;
+    const auto interface_instance = [&](const std::optional<OccurrenceId> id)
+        -> std::optional<OccurrenceId> {
+        return id && handles.contains(id->value()) ? id : std::nullopt;
+    };
+    if (selected) {
+        const auto declaration
+            = compiled_->find_declaration(*selected);
+        if (declaration && declaration->systemverilog != nullptr
+            && declaration->systemverilog->form
+                == semantic::sv::DeclarationForm::port) {
+            // The instance the port of the module instance enclosing `base`
+            // is bound to (25.5).
+            for (std::optional<OccurrenceId> outer = base; outer;
+                 outer = design_.occurrences_.at(*outer).parent) {
+                if (design_.occurrences_.at(*outer).kind
+                    == OccurrenceKind::generate_block) {
+                    continue;
+                }
+                if (const auto bound = interface_instance(
+                        bound_interface_port_occurrence(*outer,
+                            *selected, indices))) {
+                    const auto& instance = design_.occurrences_.at(*outer);
+                    const auto view = interface_port_views_.find(
+                        InterfacePortKey { OccurrenceChildKey {
+                                               *instance.parent,
+                                               OccurrenceKind::instance,
+                                               instance.instance.value(),
+                                               instance.indices },
+                            *selected });
+                    return InterfaceActual { *bound, { },
+                        view == interface_port_views_.end() ? std::string { }
+                                                            : view->second };
+                }
+                return std::nullopt;
+            }
+            return std::nullopt;
+        }
+    }
+    // A name analysis bound is an instance of the enclosing design element
+    // (through its generate blocks); an unbound one is searched upward
+    // (23.9).
+    const bool bound = selected.has_value();
+    for (std::optional<OccurrenceId> outer = base; outer;
+         outer = design_.occurrences_.at(*outer).parent) {
+        if (const auto child = interface_instance(
+                design_.occurrences_.named_child(*outer, symbol, indices))) {
+            return InterfaceActual { *child, { }, { } };
+        }
+        if (bound
+            && design_.occurrences_.at(*outer).kind
+                != OccurrenceKind::generate_block) {
+            break;
+        }
+    }
+    return std::nullopt;
+}
+
+std::optional<std::vector<std::pair<std::vector<std::int64_t>, OccurrenceId>>>
+HierarchyBuilder::interface_array_named_elements(
+    const std::optional<semantic::DeclarationId> selected,
+    const support::SymbolId symbol, const OccurrenceId base,
+    std::string* const restriction) const
+{
+    std::vector<std::pair<std::vector<std::int64_t>, OccurrenceId>> elements;
+    bool found { };
+    const auto declaration
+        = selected ? compiled_->find_declaration(*selected) : std::nullopt;
+    if (declaration && declaration->systemverilog != nullptr
+        && declaration->systemverilog->form
+            == semantic::sv::DeclarationForm::port) {
+        // An interface port array of the instance enclosing `base` (25.5).
+        std::optional<OccurrenceId> holder = base;
+        while (holder
+            && design_.occurrences_.at(*holder).kind
+                == OccurrenceKind::generate_block) {
+            holder = design_.occurrences_.at(*holder).parent;
+        }
+        if (!holder) {
+            return std::nullopt;
+        }
+        const auto& instance = design_.occurrences_.at(*holder);
+        if (instance.kind != OccurrenceKind::instance || !instance.parent) {
+            return std::nullopt;
+        }
+        const InterfacePortKey port_key { OccurrenceChildKey {
+                                              *instance.parent,
+                                              OccurrenceKind::instance,
+                                              instance.instance.value(),
+                                              instance.indices },
+            *selected };
+        const auto indices = interface_port_array_indices_.find(port_key);
+        if (indices == interface_port_array_indices_.end()) {
+            return std::nullopt;
+        }
+        if (const auto view = interface_port_views_.find(port_key);
+            restriction != nullptr && view != interface_port_views_.end()) {
+            *restriction = view->second;
+        }
+        for (const auto& element : indices->second) {
+            const auto actual
+                = bound_interface_port_occurrence(*holder, *selected, element);
+            if (!actual) {
+                return std::nullopt;
+            }
+            elements.emplace_back(element, *actual);
+        }
+        found = true;
+    } else {
+        // An instance array of the scope or, for a name analysis did not
+        // bind, an enclosing one (23.9).
+        for (std::optional<OccurrenceId> outer = base; outer;
+             outer = design_.occurrences_.at(*outer).parent) {
+            if (const auto array = interface_array_elements_.find(
+                    OccurrenceNameKey { *outer, symbol, { } });
+                array != interface_array_elements_.end()) {
+                for (const auto element : array->second) {
+                    elements.emplace_back(
+                        design_.occurrences_.at(element).indices, element);
+                }
+                found = true;
+                break;
+            }
+            if (selected
+                && design_.occurrences_.at(*outer).kind
+                    != OccurrenceKind::generate_block) {
+                break;
+            }
+        }
+    }
+    if (!found) {
+        return std::nullopt;
+    }
+    return elements;
+}
+
+std::optional<std::vector<OccurrenceId>>
+HierarchyBuilder::interface_array_actual_occurrences(
+    const semantic::SpecializedHirUnit& specialization,
+    const semantic::ExpressionId expression, const OccurrenceId base,
+    std::string* const restriction) const
+{
+    using Kind = semantic::sv::ExpressionKind;
+    // A trailing slice.
+    struct Slice {
+        std::int64_t first;
+        std::int64_t second;
+        std::string_view operation;
+    };
+    std::optional<Slice> slice;
+    auto current = expression;
+    if (const auto view = specialization.find_expression(current);
+        view && view->systemverilog != nullptr
+        && view->systemverilog->kind == Kind::slice
+        && view->systemverilog->operands.size() == 3U) {
+        const auto& node = *view->systemverilog;
+        const auto first
+            = specialization.evaluate_integral_expression(node.operands[1]);
+        const auto second
+            = specialization.evaluate_integral_expression(node.operands[2]);
+        if (!first || !second) {
+            return std::nullopt;
+        }
+        slice = Slice { *first, *second, node.text };
+        current = node.operands.front();
+    }
+    // Leading constant selects, outermost first.
+    std::vector<std::int64_t> leading;
+    for (;;) {
+        const auto view = specialization.find_expression(current);
+        if (!view || view->systemverilog == nullptr) {
+            return std::nullopt;
+        }
+        const auto& node = *view->systemverilog;
+        if (node.kind == Kind::name) {
+            break;
+        }
+        if (node.kind != Kind::index || node.operands.size() != 2U
+            || semantic::sv::index_selects_members(node)) {
+            return std::nullopt;
+        }
+        const auto index
+            = specialization.evaluate_integral_expression(node.operands[1]);
+        if (!index) {
+            return std::nullopt;
+        }
+        leading.insert(leading.begin(), *index);
+        current = node.operands.front();
+    }
+    const auto& name = *specialization.find_expression(current)->systemverilog;
+    auto whole = interface_array_named_elements(
+        name.referenced_name ? name.referenced_name->selected : std::nullopt,
+        support::systemverilog_symbol(
+            name.referenced_name ? name.referenced_name->spelling : name.text),
+        base, restriction);
+    if (!whole) {
+        return std::nullopt;
+    }
+    auto elements = std::move(*whole);
+    // Leading selects choose a subarray: its elements keep the remaining
+    // indices.
+    if (!leading.empty()) {
+        std::erase_if(elements, [&](const auto& element) {
+            return element.first.size() <= leading.size()
+                || !std::equal(leading.begin(), leading.end(),
+                    element.first.begin());
+        });
+        for (auto& element : elements) {
+            element.first.erase(element.first.begin(),
+                element.first.begin()
+                    + static_cast<std::ptrdiff_t>(leading.size()));
+        }
+    }
+    std::vector<OccurrenceId> result;
+    if (!slice) {
+        result.reserve(elements.size());
+        for (const auto& element : elements) {
+            result.push_back(element.second);
+        }
+        return result;
+    }
+    // A slice of a one-dimensional (sub)array.
+    auto range = std::pair { slice->first, slice->second };
+    if (slice->operation == "+:" || slice->operation == "-:") {
+        if (elements.empty() || slice->second <= 0
+            || elements.front().first.size() != 1U) {
+            return result;
+        }
+        // The declared direction: whether the leftmost element has the
+        // larger index.
+        const bool descending = elements.front().first.back()
+            > elements.back().first.back();
+        const auto width = slice->second;
+        const auto low = slice->operation == "+:" ? slice->first
+                                                  : slice->first - width + 1;
+        const auto high = low + width - 1;
+        range = descending ? std::pair { high, low } : std::pair { low, high };
+    }
+    std::unordered_map<std::int64_t, OccurrenceId> by_index;
+    for (const auto& element : elements) {
+        if (element.first.size() == 1U) {
+            by_index.emplace(element.first.front(), element.second);
+        }
+    }
+    const auto step = range.first <= range.second ? 1 : -1;
+    for (auto index = range.first;; index += step) {
+        const auto element = by_index.find(index);
+        if (element == by_index.end()) {
+            return std::vector<OccurrenceId> { };
+        }
+        result.push_back(element->second);
+        if (index == range.second) {
+            break;
+        }
+    }
+    return result;
+}
+
 bool HierarchyBuilder::bind_compiled_systemverilog_ports(
     const CompiledSystemVerilogPortBindingContext& context)
 {
@@ -327,7 +823,13 @@ bool HierarchyBuilder::bind_compiled_systemverilog_ports(
                                             const semantic::sv::Declaration& formal,
                                             const std::string& source_path,
                                             std::vector<std::int64_t> indices
-                                            = { }) -> bool {
+                                            = { },
+                                            const std::optional<OccurrenceId>
+                                                source_occurrence
+                                            = std::nullopt,
+                                            const std::string*
+                                                source_restriction
+                                            = nullptr) -> bool {
         // The names the port gives the instance's members (gate BE H5).
         ForwardedInterfaceNames names { formal.id, std::move(indices),
             formal.name, std::nullopt, { } };
@@ -345,7 +847,8 @@ bool HierarchyBuilder::bind_compiled_systemverilog_ports(
                 *child_interface_specialization,
                 source_path, child_path, diagnostics,
                 specialize_interface,
-                child_aliases, port_key ? &*port_key : nullptr);
+                child_aliases, port_key ? &*port_key : nullptr,
+                source_occurrence, source_restriction);
         forwarded_interface_names_ = saved_names;
         if (context.made_objects != nullptr && !names.names.empty()) {
             context.made_objects->interface_names.push_back(std::move(names));
@@ -447,6 +950,30 @@ bool HierarchyBuilder::bind_compiled_systemverilog_ports(
         const auto& formal_declaration = *formal->systemverilog;
         const auto direction = compiled_port_direction(
             formal_declaration);
+        // The declaration a simple-name actual is bound to (gate BE H6).
+        const auto actual_declaration = [&]()
+            -> std::optional<semantic::DeclarationId> {
+            const auto record = binding.expression
+                ? working_specialization.find_expression(*binding.expression)
+                : std::nullopt;
+            // A name actual's declaration: its selected one, or for a `.*`
+            // actual (no expression) or a bind instance's name actual the
+            // association's. Another actual (a call, an operator) is no
+            // object, though it references declarations (its callee).
+            const bool name_actual = !record
+                || (record->systemverilog != nullptr
+                    && record->systemverilog->kind
+                        == semantic::sv::ExpressionKind::name
+                    && !record->systemverilog->hierarchical);
+            if (!name_actual) {
+                return std::nullopt;
+            }
+            const auto selected = record && record->systemverilog != nullptr
+                    && record->systemverilog->referenced_name
+                ? record->systemverilog->referenced_name->selected
+                : std::nullopt;
+            return selected ? selected : binding.actual_declaration;
+        }();
         const auto port_actual = hierarchy_sv_ports_detail::normalize_port_actual(
             binding, formal_declaration,
             working_specialization, child_path);
@@ -555,13 +1082,18 @@ bool HierarchyBuilder::bind_compiled_systemverilog_ports(
                             = declaration->systemverilog->name;
                     }
                 }
-                const auto actual = working_containers.find(
-                    actual_name);
+                // The object the actual's declaration binds (gate BE H6).
+                const auto bound_actual = bound_systemverilog_object(
+                    working_containers,
+                    base_expression->systemverilog->referenced_name
+                        ? base_expression->systemverilog->referenced_name
+                              ->selected
+                        : std::nullopt,
+                    actual_name, "port container actual");
                 // A package or `$unit` object is connected directly
                 // (IEEE 1800-2017 23.3.3, 26.3).
                 std::optional<ContainerObjectId> package_object;
-                if (actual == working_containers.end()
-                    && context.package_container) {
+                if (!bound_actual && context.package_container) {
                     const auto& reference
                         = base_expression->systemverilog->referenced_name;
                     const auto declaration = reference && reference->selected
@@ -575,7 +1107,7 @@ bool HierarchyBuilder::bind_compiled_systemverilog_ports(
                             = context.package_container(*declaration);
                     }
                 }
-                if (actual == working_containers.end() && !package_object) {
+                if (!bound_actual && !package_object) {
                     report(
                         "FSIM-ELAB-SVPORT-006",
                         "unknown container connection object '"
@@ -586,7 +1118,7 @@ bool HierarchyBuilder::bind_compiled_systemverilog_ports(
                     return false;
                 }
                 const auto actual_object = package_object
-                    ? *package_object : actual->second;
+                    ? *package_object : *bound_actual;
                 // BD2 E1 R2: object ids are info-table positions.
                 const auto* const actual_info
                     = container_object_info_for(actual_object);
@@ -787,10 +1319,8 @@ bool HierarchyBuilder::bind_compiled_systemverilog_ports(
                     = direction == frontend::PortDirection::Output
                     || direction == frontend::PortDirection::Inout;
                 if (writable
-                    && (working_read_only_containers.contains(
-                            actual_name)
-                        || working_read_only_containers.contains(
-                            actual_info_name))) {
+                    && working_read_only_containers.contains(
+                        actual_object)) {
                     report(
                         "FSIM-ELAB-SVPORT-009",
                         "an input container port cannot be connected to a descendant output or inout port",
@@ -872,6 +1402,10 @@ bool HierarchyBuilder::bind_compiled_systemverilog_ports(
                     drivers.push_back(ContainerBoundaryDriver {
                         child_path, driver_interval });
                 }
+                // The formal is found by its declaration (gate BE H6).
+                child_container_aliases.assign_storage(
+                    systemverilog_object_key(formal_declaration.id),
+                    connected_object);
                 if (!child_container_aliases.emplace(
                                                 formal_declaration.name,
                                                 connected_object)
@@ -896,20 +1430,24 @@ bool HierarchyBuilder::bind_compiled_systemverilog_ports(
             && compiled_systemverilog_string_declaration(
                 *child_interface_specialization, formal_declaration);
         if (string_port) {
-            auto actual = working_strings.find(actual_name);
+            const auto actual_string = bound_systemverilog_object(
+                working_strings, actual_declaration, actual_name,
+                "port string actual");
             // An instance array's string port connected to a fixed string
             // array takes one element per instance, row-major and leftmost
             // first (IEEE 1800-2023 23.3.3.5): the port's object is that
             // element's storage.
             std::optional<StringObjectId> element_object;
-            if (actual == working_strings.end() && context.array_position) {
-                const auto container = working_containers.find(actual_name);
+            if (!actual_string && context.array_position) {
+                const auto container = bound_systemverilog_object(
+                    working_containers, actual_declaration, actual_name,
+                    "port string array actual");
                 const auto [ordinal, instance_count]
                     = *context.array_position;
-                if (container != working_containers.end()
-                    && container->second < design_.container_objects_.size()) {
+                if (container
+                    && *container < design_.container_objects_.size()) {
                     const auto& value
-                        = design_.container_objects_[container->second]
+                        = design_.container_objects_[*container]
                               .initial_value;
                     const bool writable_port
                         = direction == frontend::PortDirection::Output
@@ -921,11 +1459,11 @@ bool HierarchyBuilder::bind_compiled_systemverilog_ports(
                             == ContainerElementKind::String
                         && value.string_elements.size() == instance_count
                         && ordinal < instance_count
-                        && !design_.container_objects_[container->second]
+                        && !design_.container_objects_[*container]
                                 .slice_alias) {
                         if (writable_port
                             && working_read_only_containers.contains(
-                                actual_name)) {
+                                *container)) {
                             report(
                                 "FSIM-ELAB-SVPORT-011",
                                 "an input mutable string port cannot be "
@@ -958,7 +1496,7 @@ bool HierarchyBuilder::bind_compiled_systemverilog_ports(
                             });
                         StringObject object { full_name, { } };
                         object.element_alias = StringElementAlias {
-                            container->second,
+                            *container,
                             static_cast<std::uint32_t>(ordinal) };
                         design_.string_objects_.push_back(std::move(object));
                         element_object = id;
@@ -966,6 +1504,9 @@ bool HierarchyBuilder::bind_compiled_systemverilog_ports(
                 }
             }
             if (element_object) {
+                child_string_aliases.assign_storage(
+                    systemverilog_object_key(formal_declaration.id),
+                    *element_object);
                 if (!child_string_aliases.emplace(
                                              formal_declaration.name,
                                              *element_object)
@@ -980,7 +1521,7 @@ bool HierarchyBuilder::bind_compiled_systemverilog_ports(
                 }
                 continue;
             }
-            if (actual == working_strings.end()) {
+            if (!actual_string) {
                 report(
                     "FSIM-ELAB-SVPORT-010",
                     "unknown mutable string port actual '"
@@ -995,7 +1536,7 @@ bool HierarchyBuilder::bind_compiled_systemverilog_ports(
                 || direction == frontend::PortDirection::Inout;
             if (writable
                 && working_read_only_strings.contains(
-                    actual->second)) {
+                    *actual_string)) {
                 report(
                     "FSIM-ELAB-SVPORT-011",
                     "an input mutable string port cannot be "
@@ -1007,7 +1548,7 @@ bool HierarchyBuilder::bind_compiled_systemverilog_ports(
             }
             if (writable) {
                 auto& drivers
-                    = string_boundary_driver_paths_[actual->second];
+                    = string_boundary_driver_paths_[*actual_string];
                 const auto nested_with = [](
                                              const std::string_view left,
                                              const std::string_view right) {
@@ -1036,9 +1577,12 @@ bool HierarchyBuilder::bind_compiled_systemverilog_ports(
                     drivers.push_back(child_path);
                 }
             }
+            child_string_aliases.assign_storage(
+                systemverilog_object_key(formal_declaration.id),
+                *actual_string);
             if (!child_string_aliases.emplace(
                                          formal_declaration.name,
-                                         actual->second)
+                                         *actual_string)
                     .second) {
                 report(
                     "FSIM-ELAB-HIR-001",
@@ -1129,89 +1673,103 @@ bool HierarchyBuilder::bind_compiled_systemverilog_ports(
             // The actual's elements: an interface instance array of this
             // unit, or an interface port array forwarded into it, or a
             // slice `a[l:r]` of either.
-            std::optional<std::pair<std::int64_t, std::int64_t>> slice;
-            // `+:`/`-:` count from a base in the array's own direction.
-            std::optional<std::pair<std::int64_t, std::int64_t>> part_select;
-            bool part_up { };
-            if (const auto open = actual_name.rfind('[');
-                open != std::string::npos && actual_name.ends_with(']')) {
-                const auto colon = actual_name.find(':', open);
-                if (colon != std::string::npos) {
-                    const bool indexed = colon > open + 1U
-                        && (actual_name[colon - 1U] == '+'
-                            || actual_name[colon - 1U] == '-');
-                    std::int64_t left { };
-                    std::int64_t right { };
-                    const auto* const text = actual_name.data();
-                    const auto parsed_left = std::from_chars(
-                        text + open + 1U,
-                        text + colon - (indexed ? 1U : 0U), left);
-                    const auto parsed_right = std::from_chars(
-                        text + colon + 1U, text + actual_name.size() - 1U,
-                        right);
-                    if (parsed_left.ec == std::errc { }
-                        && parsed_right.ec == std::errc { }) {
-                        if (indexed) {
-                            part_select = std::pair { left, right };
-                            part_up = actual_name[colon - 1U] == '+';
-                        } else {
-                            slice = std::pair { left, right };
+            // The elements by occurrences (gate BE H6); the element paths
+            // below only verify them.
+            std::string keyed_restriction;
+            auto keyed_elements = binding.expression && context.child_key
+                ? interface_array_actual_occurrences(working_specialization,
+                      *binding.expression, context.child_key->parent,
+                      &keyed_restriction)
+                : std::nullopt;
+            const bool keyed_decides = binding.expression
+                && context.child_key.has_value();
+            std::optional<std::vector<std::string>> actual_suffixes;
+            std::string actual_base;
+            if (!keyed_decides || semantic::lookup_verify_enabled()) {
+                std::optional<std::pair<std::int64_t, std::int64_t>> slice;
+                // `+:`/`-:` count from a base in the array's own direction.
+                std::optional<std::pair<std::int64_t, std::int64_t>> part_select;
+                bool part_up { };
+                if (const auto open = actual_name.rfind('[');
+                    open != std::string::npos && actual_name.ends_with(']')) {
+                    const auto colon = actual_name.find(':', open);
+                    if (colon != std::string::npos) {
+                        const bool indexed = colon > open + 1U
+                            && (actual_name[colon - 1U] == '+'
+                                || actual_name[colon - 1U] == '-');
+                        std::int64_t left { };
+                        std::int64_t right { };
+                        const auto* const text = actual_name.data();
+                        const auto parsed_left = std::from_chars(
+                            text + open + 1U,
+                            text + colon - (indexed ? 1U : 0U), left);
+                        const auto parsed_right = std::from_chars(
+                            text + colon + 1U, text + actual_name.size() - 1U,
+                            right);
+                        if (parsed_left.ec == std::errc { }
+                            && parsed_right.ec == std::errc { }) {
+                            if (indexed) {
+                                part_select = std::pair { left, right };
+                                part_up = actual_name[colon - 1U] == '+';
+                            } else {
+                                slice = std::pair { left, right };
+                            }
+                            actual_name.resize(open);
                         }
-                        actual_name.resize(open);
                     }
                 }
-            }
-            // Leading constant selects, `irow[1]` of `irow[1:0][0:2]`,
-            // choose a subarray: its elements keep the remaining suffixes.
-            std::string selected_prefix;
-            if (const auto open = actual_name.find('[');
-                open != std::string::npos) {
-                selected_prefix = actual_name.substr(open);
-                actual_name.resize(open);
-            }
-            auto [actual_suffixes, actual_base]
-                = interface_array_elements(actual_name, selected_prefix);
-            if (part_select && actual_suffixes
-                && !actual_suffixes->empty() && part_select->second > 0) {
-                // The declared direction: whether the leftmost element has
-                // the larger index.
-                std::int64_t first { };
-                std::int64_t last { };
-                const auto parse = [](const std::string& suffix,
-                                       std::int64_t& value) {
-                    const auto* const text = suffix.data();
-                    return suffix.size() > 2U
-                        && std::from_chars(text + suffix.rfind('[') + 1U,
-                               text + suffix.size() - 1U, value)
-                            .ec == std::errc { };
-                };
-                if (parse(actual_suffixes->front(), first)
-                    && parse(actual_suffixes->back(), last)) {
-                    const bool descending = first > last;
-                    const auto width = part_select->second;
-                    const auto low = part_up ? part_select->first
-                                             : part_select->first - width + 1;
-                    const auto high = low + width - 1;
-                    slice = descending ? std::pair { high, low }
-                                       : std::pair { low, high };
+                // Leading constant selects, `irow[1]` of `irow[1:0][0:2]`,
+                // choose a subarray: its elements keep the remaining suffixes.
+                std::string selected_prefix;
+                if (const auto open = actual_name.find('[');
+                    open != std::string::npos) {
+                    selected_prefix = actual_name.substr(open);
+                    actual_name.resize(open);
                 }
-            }
-            if (slice && actual_suffixes) {
-                std::vector<std::string> selected;
-                const auto step = slice->first <= slice->second ? 1 : -1;
-                for (auto index = slice->first;; index += step) {
-                    auto suffix = "[" + std::to_string(index) + "]";
-                    if (std::ranges::find(*actual_suffixes, suffix)
-                        == actual_suffixes->end()) {
-                        selected.clear();
-                        break;
-                    }
-                    selected.push_back(std::move(suffix));
-                    if (index == slice->second) {
-                        break;
+                std::tie(actual_suffixes, actual_base)
+                    = interface_array_elements(actual_name, selected_prefix);
+                if (part_select && actual_suffixes
+                    && !actual_suffixes->empty() && part_select->second > 0) {
+                    // The declared direction: whether the leftmost element has
+                    // the larger index.
+                    std::int64_t first { };
+                    std::int64_t last { };
+                    const auto parse = [](const std::string& suffix,
+                                           std::int64_t& value) {
+                        const auto* const text = suffix.data();
+                        return suffix.size() > 2U
+                            && std::from_chars(text + suffix.rfind('[') + 1U,
+                                   text + suffix.size() - 1U, value)
+                                .ec == std::errc { };
+                    };
+                    if (parse(actual_suffixes->front(), first)
+                        && parse(actual_suffixes->back(), last)) {
+                        const bool descending = first > last;
+                        const auto width = part_select->second;
+                        const auto low = part_up ? part_select->first
+                                                 : part_select->first - width + 1;
+                        const auto high = low + width - 1;
+                        slice = descending ? std::pair { high, low }
+                                           : std::pair { low, high };
                     }
                 }
-                actual_suffixes = std::move(selected);
+                if (slice && actual_suffixes) {
+                    std::vector<std::string> selected;
+                    const auto step = slice->first <= slice->second ? 1 : -1;
+                    for (auto index = slice->first;; index += step) {
+                        auto suffix = "[" + std::to_string(index) + "]";
+                        if (std::ranges::find(*actual_suffixes, suffix)
+                            == actual_suffixes->end()) {
+                            selected.clear();
+                            break;
+                        }
+                        selected.push_back(std::move(suffix));
+                        if (index == slice->second) {
+                            break;
+                        }
+                    }
+                    actual_suffixes = std::move(selected);
+                }
             }
             // An instance array whose actual has one formal's worth of
             // elements per instance connects each instance to its own
@@ -1230,9 +1788,46 @@ bool HierarchyBuilder::bind_compiled_systemverilog_ports(
                         + static_cast<std::ptrdiff_t>(
                             formal_suffixes.size()) };
             }
-            if (formal_suffixes.empty() || !actual_suffixes
-                || actual_base.empty()
-                || actual_suffixes->size() != formal_suffixes.size()) {
+            if (keyed_elements && context.array_position
+                && !formal_suffixes.empty()
+                && context.array_position->second > 1U
+                && keyed_elements->size()
+                    == formal_suffixes.size()
+                        * context.array_position->second) {
+                const auto first = static_cast<std::ptrdiff_t>(
+                    context.array_position->first * formal_suffixes.size());
+                keyed_elements = std::vector<OccurrenceId> {
+                    keyed_elements->begin() + first,
+                    keyed_elements->begin() + first
+                        + static_cast<std::ptrdiff_t>(
+                            formal_suffixes.size()) };
+            }
+            const bool text_valid = actual_suffixes && !actual_base.empty()
+                && actual_suffixes->size() == formal_suffixes.size();
+            const bool keyed_valid = keyed_elements
+                && keyed_elements->size() == formal_suffixes.size();
+            if (keyed_decides && semantic::lookup_verify_enabled()) {
+                bool same = text_valid == keyed_valid;
+                for (std::size_t position = 0U;
+                     same && keyed_valid && position < keyed_elements->size();
+                     ++position) {
+                    same = design_.occurrences_
+                               .at((*keyed_elements)[position])
+                               .path
+                        == actual_base + (*actual_suffixes)[position];
+                }
+                if (!same) {
+                    std::fprintf(stderr,
+                        "interface port array actual '%s' of '%s': keyed "
+                        "%zu elements, text %zu\n",
+                        actual_name.c_str(), child_path.c_str(),
+                        keyed_elements ? keyed_elements->size() : 0U,
+                        actual_suffixes ? actual_suffixes->size() : 0U);
+                    semantic::lookup_mismatch("interface port array actual");
+                }
+            }
+            if (formal_suffixes.empty()
+                || !(keyed_decides ? keyed_valid : text_valid)) {
                 report(
                     "FSIM-ELAB-SVIFACE-002",
                     "interface port array '" + formal_declaration.name
@@ -1247,15 +1842,46 @@ bool HierarchyBuilder::bind_compiled_systemverilog_ports(
                 position < formal_suffixes.size(); ++position) {
                 auto element = formal_declaration;
                 element.name += formal_suffixes[position];
-                const auto element_actual
-                    = actual_base + (*actual_suffixes)[position];
+                const auto keyed_element = keyed_decides
+                    ? std::optional { (*keyed_elements)[position] }
+                    : std::nullopt;
+                const auto element_actual = keyed_element
+                    ? design_.occurrences_.at(*keyed_element).path
+                    : actual_base + (*actual_suffixes)[position];
+                std::optional<std::uint64_t> handle;
+                if (keyed_element) {
+                    if (const auto found
+                        = occurrence_interface_tables_.handles.find(
+                            keyed_element->value());
+                        found != occurrence_interface_tables_.handles.end()) {
+                        handle = found->second;
+                    }
+                } else if (const auto found
+                           = systemverilog_interface_handles_.find(
+                               element_actual);
+                           found != systemverilog_interface_handles_.end()) {
+                    handle = found->second;
+                }
+                if (semantic::lookup_verify_enabled() && keyed_element) {
+                    const auto text_view
+                        = systemverilog_interface_modport_views_.find(
+                            actual_base + (*actual_suffixes)[position]);
+                    if ((text_view
+                                == systemverilog_interface_modport_views_
+                                       .end()
+                            ? std::string { }
+                            : text_view->second)
+                        != keyed_restriction) {
+                        semantic::lookup_mismatch(
+                            "interface port array restriction");
+                    }
+                }
                 if (!forward_interface_port(element, element_actual,
-                        { static_cast<std::int64_t>(position) })) {
+                        { static_cast<std::int64_t>(position) },
+                        keyed_element,
+                        keyed_element ? &keyed_restriction : nullptr)) {
                     child_ports_valid = false;
-                } else if (const auto handle
-                    = systemverilog_interface_handles_.find(element_actual);
-                    context.child_key
-                    && handle != systemverilog_interface_handles_.end()) {
+                } else if (context.child_key && handle) {
                     // Each element's binding by the port and the element's
                     // indices (gate BE R3 port half, 25.5).
                     occurrence_interface_tables_.port_element_handles
@@ -1264,22 +1890,96 @@ bool HierarchyBuilder::bind_compiled_systemverilog_ports(
                                 InterfacePortKey { *context.child_key,
                                     formal_declaration.id },
                                 formal_indices[position] },
-                            handle->second);
+                            *handle);
                 }
+            }
+            if (context.child_key) {
+                // The port array's elements in order, for an actual that
+                // names it (gate BE H6).
+                interface_port_array_indices_.insert_or_assign(
+                    InterfacePortKey { *context.child_key,
+                        formal_declaration.id },
+                    formal_indices);
             }
             systemverilog_interface_array_indices_.insert_or_assign(
                 child_path + "." + formal_declaration.name,
                 std::move(formal_suffixes));
             continue;
         }
+        // The interface instance the actual names, by occurrences (gate BE
+        // H6); the path text walks below only verify it.
+        // A `.*` actual names the formal's own name (23.3.2.4): the port
+        // of that name the association resolved, or the interface instance
+        // of that name (found F-BE-16).
+        const bool wildcard_interface = interface_port && binding.wildcard
+            && !binding.expression && context.child_key.has_value();
+        auto keyed_interface = interface_port && binding.expression
+                && context.child_key
+            ? interface_actual_occurrence(working_specialization,
+                  *binding.expression, context.child_key->parent)
+            : wildcard_interface
+            ? interface_actual_named(binding.actual_declaration,
+                  support::systemverilog_symbol(formal_declaration.name),
+                  { }, context.child_key->parent)
+            : std::nullopt;
+        // An instance array's interface port connected to an interface
+        // array of as many elements takes its own element, row-major and
+        // leftmost first (IEEE 1800-2017 23.3.3.5).
+        // Whether the key answered a form the path text has none for: a
+        // subarray `bb[1]` of a multidimensional instance array (found
+        // F-BE-17) or a `.*` instance array (found F-BE-16).
+        bool keyed_without_text_form { };
+        if (!keyed_interface && wildcard_interface && context.array_position) {
+            const auto [ordinal, count] = *context.array_position;
+            std::string restriction;
+            if (const auto elements = interface_array_named_elements(
+                    binding.actual_declaration,
+                    support::systemverilog_symbol(formal_declaration.name),
+                    context.child_key->parent, &restriction);
+                elements && elements->size() == count && ordinal < count) {
+                keyed_interface = InterfaceActual {
+                    (*elements)[ordinal].second, { }, std::move(restriction) };
+                keyed_without_text_form = true;
+            }
+        }
+        if (!keyed_interface && interface_port && binding.expression
+            && context.child_key && context.array_position) {
+            const auto view
+                = working_specialization.find_expression(*binding.expression);
+            const auto [ordinal, count] = *context.array_position;
+            // The whole array, a slice of it, or a subarray its leading
+            // selects choose (23.3.3.5; found F-BE-17: a subarray was
+            // refused).
+            if (view && view->systemverilog != nullptr) {
+                const bool whole_name = view->systemverilog->kind
+                    == semantic::sv::ExpressionKind::name;
+                std::string restriction;
+                if (const auto elements = interface_array_actual_occurrences(
+                        working_specialization, *binding.expression,
+                        context.child_key->parent, &restriction);
+                    elements && elements->size() == count
+                    && ordinal < count) {
+                    keyed_interface = InterfaceActual { (*elements)[ordinal],
+                        { }, std::move(restriction) };
+                    keyed_without_text_form = !whole_name;
+                }
+            }
+        }
+        // The key decides where the actual has one.
+        const bool keyed_decides = (interface_port && binding.expression
+                                       && context.child_key.has_value())
+            || wildcard_interface;
+        const bool text_interface = interface_port
+            && ((!keyed_interface && !keyed_decides)
+                || semantic::lookup_verify_enabled());
         auto interface_path
-            = interface_port
+            = text_interface
             ? resolved_interface_path(actual_name)
             : std::nullopt;
         // An actual may select a modport of an interface instance
         // (`.port(bus.initiator)`, IEEE 1800-2017 25.5).
         auto viewed_formal = formal_declaration;
-        if (interface_port && !interface_path) {
+        if (text_interface && !interface_path) {
             const std::string_view actual_view { actual_name };
             const auto dot = actual_view.rfind('.');
             if (dot != std::string_view::npos) {
@@ -1298,7 +1998,7 @@ bool HierarchyBuilder::bind_compiled_systemverilog_ports(
         // An instance array's interface port connected to an interface
         // array of as many elements takes its own element, row-major and
         // leftmost first (IEEE 1800-2017 23.3.3.5).
-        if (interface_port && !interface_path && context.array_position
+        if (text_interface && !interface_path && context.array_position
             && actual_name.find_first_of(".[") == std::string::npos) {
             const auto [suffixes, base]
                 = interface_array_elements(actual_name, { });
@@ -1307,6 +2007,58 @@ bool HierarchyBuilder::bind_compiled_systemverilog_ports(
                 && ordinal < count) {
                 interface_path = base + (*suffixes)[ordinal];
             }
+        }
+        if (keyed_interface) {
+            const auto& keyed_path
+                = design_.occurrences_.at(keyed_interface->occurrence).path;
+            if (semantic::lookup_verify_enabled()
+                && !(keyed_without_text_form && !interface_path)) {
+                // A port's path names the instance it is bound to: compare
+                // the handles, the selected modport and the restriction.
+                const auto keyed_handle
+                    = occurrence_interface_tables_.handles.find(
+                        keyed_interface->occurrence.value());
+                const auto text_handle = interface_path
+                    ? systemverilog_interface_handles_.find(*interface_path)
+                    : systemverilog_interface_handles_.end();
+                const auto text_view = interface_path
+                    ? systemverilog_interface_modport_views_.find(
+                          *interface_path)
+                    : systemverilog_interface_modport_views_.end();
+                const auto text_restriction
+                    = text_view == systemverilog_interface_modport_views_.end()
+                    ? std::string { }
+                    : text_view->second;
+                if (keyed_handle == occurrence_interface_tables_.handles.end()
+                    || text_handle == systemverilog_interface_handles_.end()
+                    || keyed_handle->second != text_handle->second
+                    || (!keyed_interface->modport.empty()
+                        && viewed_formal.modport
+                            != keyed_interface->modport)
+                    || text_restriction != keyed_interface->restriction) {
+                    std::fprintf(stderr,
+                        "interface port actual '%s' of '%s': keyed '%s' "
+                        "modport '%s' restriction '%s', text '%s' "
+                        "restriction '%s'\n",
+                        actual_name.c_str(), child_path.c_str(),
+                        keyed_path.c_str(), keyed_interface->modport.c_str(),
+                        keyed_interface->restriction.c_str(),
+                        interface_path ? interface_path->c_str() : "none",
+                        text_restriction.c_str());
+                    semantic::lookup_mismatch("interface port actual");
+                }
+            }
+            interface_path = keyed_path;
+            viewed_formal = formal_declaration;
+            if (!keyed_interface->modport.empty()) {
+                viewed_formal.modport = keyed_interface->modport;
+            }
+        } else if (keyed_decides && interface_path) {
+            std::fprintf(stderr,
+                "interface port actual '%s' of '%s': keyed none, text '%s'\n",
+                actual_name.c_str(), child_path.c_str(),
+                interface_path->c_str());
+            semantic::lookup_mismatch("interface port actual");
         }
         if (interface_port && !interface_path) {
             report(
@@ -1318,21 +2070,39 @@ bool HierarchyBuilder::bind_compiled_systemverilog_ports(
             continue;
         }
         if (interface_path
-            && !forward_interface_port(
-                viewed_formal, *interface_path)) {
+            && !forward_interface_port(viewed_formal, *interface_path, { },
+                keyed_interface ? std::optional { keyed_interface->occurrence }
+                                : std::nullopt,
+                keyed_interface ? &keyed_interface->restriction : nullptr)) {
             child_ports_valid = false;
             continue;
         }
-        const auto actual = working_signals.find(actual_name);
+        // The signal the actual names, by its declaration or the
+        // occurrences its record reaches (gate BE H6).
+        const auto named_actual = systemverilog_named_signal(
+            working_specialization, binding.expression, working_signals,
+            context.child_key ? std::optional { context.child_key->parent }
+                              : std::nullopt,
+            actual_name, "port signal actual", binding.actual_declaration);
         std::optional<SignalId> actual_signal;
         std::optional<SignalId> variable_output_actual_net;
-        if (actual != working_signals.end()) {
-            actual_signal = actual->second;
+        if (named_actual) {
+            actual_signal = named_actual;
         } else if (interface_path) {
-            auto handle = systemverilog_interface_handles_.find(
-                *interface_path);
+            // The instance's handle, by its occurrence (gate BE H6).
+            std::optional<std::uint64_t> handle;
+            if (keyed_interface) {
+                if (const auto found = occurrence_interface_tables_.handles.find(
+                        keyed_interface->occurrence.value());
+                    found != occurrence_interface_tables_.handles.end()) {
+                    handle = found->second;
+                }
+            } else if (const auto found
+                       = systemverilog_interface_handles_.find(*interface_path);
+                       found != systemverilog_interface_handles_.end()) {
+                handle = found->second;
+            }
             if (handle
-                    != systemverilog_interface_handles_.end()
                 && design_.signals_.size()
                     <= std::numeric_limits<SignalId>::max()) {
                 const auto id = static_cast<SignalId>(
@@ -1363,7 +2133,7 @@ bool HierarchyBuilder::bind_compiled_systemverilog_ports(
                     runtime::simir::Signal {
                         full_name,
                         PackedLogic4::from_aval_bval(
-                            64U, handle->second, 0U),
+                            64U, *handle, 0U),
                         ResolutionKind::none,
                         ValueKind::logic4,
                         std::nullopt,
@@ -1479,14 +2249,15 @@ bool HierarchyBuilder::bind_compiled_systemverilog_ports(
             && direct_name_actual
             && context.array_position
             && formal_declaration.type && !formal_container_type) {
-            const auto actual_container
-                = working_containers.find(actual_name);
-            if (actual_container != working_containers.end()) {
+            const auto actual_container = bound_systemverilog_object(
+                working_containers, actual_declaration, actual_name,
+                "port scalar array output actual");
+            if (actual_container) {
                 // BD2 E1 R2: object ids are info-table positions.
                 const auto* const actual_info
-                    = container_object_info_for(actual_container->second);
+                    = container_object_info_for(*actual_container);
                 if (actual_info == nullptr
-                    || actual_container->second
+                    || *actual_container
                         >= design_.container_objects_.size()) {
                     report(
                         "FSIM-ELAB-SVPORT-006",
@@ -1496,9 +2267,8 @@ bool HierarchyBuilder::bind_compiled_systemverilog_ports(
                             *compiled_, binding.source));
                     return false;
                 }
-                if (working_read_only_containers.contains(actual_name)
-                    || working_read_only_containers.contains(
-                        actual_info->name)) {
+                if (working_read_only_containers.contains(
+                        *actual_container)) {
                     report(
                         "FSIM-ELAB-SVPORT-009",
                         "an input container port cannot be connected to a "
@@ -1509,7 +2279,7 @@ bool HierarchyBuilder::bind_compiled_systemverilog_ports(
                 }
                 const auto& actual_type = actual_info->type;
                 const auto& actual_object
-                    = design_.container_objects_[actual_container->second];
+                    = design_.container_objects_[*actual_container];
                 // Every element of every dimension: an instance array of
                 // any shape connects in row-major order, leftmost first
                 // (IEEE 1800-2023 23.3.3.5).
@@ -1644,7 +2414,7 @@ bool HierarchyBuilder::bind_compiled_systemverilog_ports(
                     return false;
                 }
                 const auto has_signal_backing = [&] {
-                    auto object = actual_container->second;
+                    auto object = *actual_container;
                     for (std::size_t depth = 0U;
                         depth < design_.container_objects_.size();
                         ++depth) {
@@ -1722,7 +2492,7 @@ bool HierarchyBuilder::bind_compiled_systemverilog_ports(
                     }
                     scalar_array_output_element
                         = ScalarArrayOutputElement {
-                            actual_container->second,
+                            *actual_container,
                             static_cast<std::int32_t>(index),
                             linear,
                         };
@@ -2256,10 +3026,10 @@ bool HierarchyBuilder::bind_compiled_systemverilog_ports(
                 return false;
             }
         }
-        const auto parent_signal = working_signals.find(actual_name);
+        const auto& parent_signal = named_actual;
         if (!interface_port && variable_output_actual_net
-            && parent_signal != working_signals.end()
-            && parent_signal->second == *variable_output_actual_net) {
+            && parent_signal
+            && *parent_signal == *variable_output_actual_net) {
             note_boundary_driver(
                 *variable_output_actual_net,
                 external_binding,
@@ -2268,8 +3038,8 @@ bool HierarchyBuilder::bind_compiled_systemverilog_ports(
         } else if (!interface_port
             && (direction == frontend::PortDirection::Output
                 || direction == frontend::PortDirection::Inout)
-            && parent_signal != working_signals.end()
-            && parent_signal->second == *actual_signal) {
+            && parent_signal
+            && *parent_signal == *actual_signal) {
             note_boundary_driver(
                 *actual_signal,
                 external_binding,
@@ -2369,6 +3139,8 @@ bool HierarchyBuilder::bind_compiled_systemverilog_ports(
                 merged.initial_value = std::move(initial);
             }
         }
+        child_aliases.assign_storage(
+            systemverilog_object_key(formal_declaration.id), *actual_signal);
         if (!child_aliases.emplace(
                               formal_declaration.name, *actual_signal)
                 .second) {

@@ -404,6 +404,28 @@ namespace {
             return result;
         }
 
+        // The item of a scoped member select (`pkg::obj.m`): its name's
+        // selection, which the linker keeps through library objects (gate BE
+        // H6; the dotted referenced name selects nothing).
+        void select_scoped_item(sv::Expression& output,
+            const frontend::Expression& input, const semantic::ScopeId scope)
+        {
+            if (!output.item_member || output.item_member->components.empty()) {
+                return;
+            }
+            const auto spelling
+                = systemverilog_hir_detail::systemverilog_scoped_item_spelling(
+                    input);
+            if (!spelling) {
+                return;
+            }
+            auto item = name(*spelling, input.span, scope,
+                input.systemverilog_source_order);
+            auto& target = output.item_member->components.front().name;
+            target.selected = item.selected;
+            target.overloads = std::move(item.overloads);
+        }
+
         [[nodiscard]] sv::ExpressionKind expression_kind(
             const frontend::Expression& expression) const noexcept
         {
@@ -1117,6 +1139,8 @@ namespace {
             output.marker = input.marker;
             output.marker_argument = input.marker_argument;
             output.builtin_method = input.builtin_method;
+            output.member_call = systemverilog_hir_detail::
+                systemverilog_member_call(input, expression_source);
             if (input.kind == frontend::ExpressionKind::Index) {
                 output.hierarchical = systemverilog_hir_detail::
                     systemverilog_dotted_name(input, expression_source);
@@ -1168,6 +1192,11 @@ namespace {
                 } else {
                     output.hierarchical = systemverilog_hir_detail::
                         systemverilog_dotted_name(input, expression_source);
+                    output.item_member = systemverilog_hir_detail::
+                        systemverilog_scoped_item_member(
+                            input, expression_source);
+                    output.member_select = output.item_member.has_value();
+                    select_scoped_item(output, input, scope);
                 }
             } else if (input.kind == frontend::ExpressionKind::Call
                 && input.marker == support::ExpressionMarker::sv_cast
@@ -1204,6 +1233,23 @@ namespace {
                     }
                     if (!inside) {
                         output.kind = sv::ExpressionKind::call;
+                    }
+                }
+            }
+            // The constant selects of a dotted name's components (`a[1]` in
+            // `u.a[1].m`, IEEE 1800-2023 23.6; gate BE H6).
+            if (output.hierarchical
+                && output.hierarchical->components.size()
+                    == input.name_components.size()) {
+                for (std::size_t position { };
+                     position < input.name_components.size(); ++position) {
+                    for (const auto& index :
+                        input.name_components[position].indices) {
+                        if (const auto index_id
+                            = expression(index, scope, expression_origin)) {
+                            output.hierarchical->components[position]
+                                .indices.push_back(*index_id);
+                        }
                     }
                 }
             }
@@ -1400,21 +1446,34 @@ namespace {
                     ? expression(*input.guard, scope, parent)
                     : std::optional<semantic::ExpressionId> { }
             };
-            // `dif.clk`: the name as an expression of the parser's
-            // components (gate BE H3).
+            // `dif.clk`, `u[0].cb`: the name as an expression of the
+            // parser's components (gate BE H3), also when the parser
+            // rewrote the event's text (`vif.cb` waits on the block's
+            // event member; gate BE H6: elaboration never reads the text).
+            // A simple name with no expression of its own (`@(s)`): the
+            // name as an expression too, so analysis selects its
+            // declaration (gate BE H6).
+            if (!output.expression && input.signal_components.size() < 2U
+                && !input.signal.empty() && input.signal != "*"
+                && (input.signal_components.empty()
+                    || !input.signal_components.front().scoped)) {
+                frontend::Expression name { frontend::ExpressionKind::Identifier,
+                    input.signal, { }, input.span };
+                name.systemverilog_source_order
+                    = input.systemverilog_source_order;
+                output.simple_name = expression(name, scope, parent);
+            }
             if (input.signal_components.size() >= 2U) {
                 frontend::Expression name { frontend::ExpressionKind::Identifier,
                     input.signal, { }, input.span };
                 name.systemverilog_source_order
                     = input.systemverilog_source_order;
-                std::string spelled;
                 bool scoped { };
                 for (const auto& component : input.signal_components) {
                     scoped = scoped || component.scoped;
-                    spelled += (spelled.empty() ? "" : ".") + component.name;
                     name.name_components.push_back(component);
                 }
-                if (!scoped && spelled == input.signal) {
+                if (!scoped) {
                     output.signal_name = expression(name, scope, parent);
                 }
             }
@@ -1898,6 +1957,7 @@ namespace {
                             scope, member.spelling);
                     }
                     definition.members.push_back({ member.name,
+                        support::SymbolId { },
                         std::move(converted),
                         member.lsb_offset,
                         source(member.span),
@@ -2340,6 +2400,9 @@ namespace {
                 for (const auto& component : input.task_name_components) {
                     scoped = scoped || component.scoped;
                     spelled += (spelled.empty() ? "" : ".") + component.name;
+                    for (const auto& index : component.indices) {
+                        spelled += "[" + index.text + "]";
+                    }
                     callee.name_components.push_back(component);
                 }
                 if (!scoped && spelled == input.task_name) {

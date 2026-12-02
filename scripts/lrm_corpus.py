@@ -571,6 +571,17 @@ ICARUS_EXTENSION_SYNTAX = re.compile(
 # semantics and options.
 _ICARUS_RACE = "depends on Icarus's process order within a time step"
 ICARUS_NONSTANDARD = {
+    # Owner 12-02 (F-BE-H6-FORCESEL): a force, release, assign or deassign
+    # target is never a bit- or part-select of a variable; xsim agrees
+    # (VRFC 10-3149).
+    **{name: "forces or releases a bit- or part-select of a variable; a "
+       "force or release target shall not be one (IEEE 1800-2023 10.6.2)"
+       for name in ("force_lval_part", "force_release_reg_pv", "pr1832097b",
+                    "pr2943394")},
+    **{name: "applies a procedural assign or deassign to a bit- or "
+       "part-select of a variable; its target shall be a whole variable "
+       "(IEEE 1800-2023 10.6.1)"
+       for name in ("assign_deassign_pv", "assign3.2E")},
     # Its own comment notes the form is not Verilog (IEEE 1364-2005 6.2.1:
     # no declaration assignment in a task); in SystemVerilog it needs the
     # explicit lifetime 6.21 requires (FSIM-SV-SEM-480).

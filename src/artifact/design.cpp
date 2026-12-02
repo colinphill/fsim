@@ -9,6 +9,7 @@
 #include "fsim/support/path.hpp"
 #include "fsim/support/payload_checksum.hpp"
 #include "fsim/support/sha256.hpp"
+#include "fsim/support/vhdl_identifier.hpp"
 
 #include <algorithm>
 #include <array>
@@ -499,7 +500,9 @@ bool validate(
   }
   std::set<std::string> aliases;
   for (const auto& root : metadata.roots) {
-    if (!safe_root_alias(root.alias) || root.target.empty()
+    if ((!safe_root_alias(root.alias)
+            && !support::vhdl_extended_target_alias(root.target, root.alias))
+        || root.target.empty()
         || root.selected_identity.empty()
         || !aliases.insert(root.alias).second) {
       report(

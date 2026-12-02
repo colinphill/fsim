@@ -1087,7 +1087,7 @@ Lowerer::hir_vhdl_shaped_element_selectors(
             }
         }
         // `p.e(i)`: an array element of a designated record.
-        if (local == nullptr && source.text.find('.') != std::string::npos) {
+        if (local == nullptr && !hir_vhdl_stored_suffixes(source).empty()) {
             if (const auto path = hir_vhdl_shaped_record_name_path(
                     expression_id, source.text)) {
                 local = hir_vhdl_shaped_member_view(expression_id, *path);
@@ -1299,7 +1299,7 @@ std::optional<Lowerer::HirVhdlShapedAccess> Lowerer::hir_vhdl_shaped_row(
         local = hir_vhdl_shaped_prefix(source.operands.front());
         selectors = std::span { source.operands }.subspan(1U);
     } else if (source.kind == semantic::vhdl::ExpressionKind::call
-        && source.text.find('.') != std::string::npos
+        && !hir_vhdl_stored_suffixes(source).empty()
         && std::ranges::all_of(source.argument_names,
             [](const std::string& name) { return name.empty(); })) {
         // `p.e(i)` parsed as a call.

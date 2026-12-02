@@ -30,6 +30,7 @@ GenerateRegion VhdlParser::parse_vhdl_conditional_generate(
     }
   };
   const auto parse_branch = [&](GenerateBody& body) {
+    const ExternalAliasRegion external_alias_region{*this};
     const bool declarations = parse_vhdl_generate_declarations(
         body, VhdlComponentDeclarationRegion::Generate);
     if (declarations) {
@@ -106,6 +107,7 @@ GenerateRegion VhdlParser::parse_vhdl_iterative_generate(
   const Token& label,
   const Token& start) {
   GenerateRegion result;
+  const ExternalAliasRegion external_alias_region{*this};
   result.kind = GenerateKind::Iterative;
   result.then_scope = vhdl_name(label.text);
   result.vhdl_label_spelling = vhdl_written_spelling(label);
@@ -290,6 +292,7 @@ GenerateRegion VhdlParser::parse_vhdl_selection_generate(
         TokenKind::Arrow,
         "'=>' after case-generate choices",
         "FSIM-VHDL-PARSE-073");
+    const ExternalAliasRegion external_alias_region{*this};
     const bool has_declarations = parse_vhdl_generate_declarations(
         alternative.body,
         VhdlComponentDeclarationRegion::Generate);
@@ -338,6 +341,7 @@ GenerateRegion VhdlParser::parse_vhdl_static_block(
   const Token& label,
   const Token& start) {
   GenerateRegion result;
+  const ExternalAliasRegion external_alias_region{*this};
   result.kind = GenerateKind::StaticBlock;
   result.then_scope = vhdl_name(label.text);
   result.vhdl_label_spelling = vhdl_written_spelling(label);
@@ -1056,6 +1060,7 @@ void VhdlParser::parse_vhdl_generate_branch(
 Instance VhdlParser::parse_vhdl_instance(const Token& label) {
   Instance instance;
   instance.name = vhdl_name(label.text);
+  instance.vhdl_name_spelling = vhdl_written_spelling(label);
 
   if (match_keyword("entity", true)) {
       (void)require_vhdl_standard(
@@ -1735,9 +1740,12 @@ Process VhdlParser::parse_process(
   Process process;
   const VhdlDeclarationIndexes::Frame process_declarations{
       declaration_indexes_, process};
+  const ExternalAliasRegion external_alias_region{*this};
   process.kind = ProcessKind::VhdlProcess;
   process.vhdl_postponed = postponed;
   process.name = label ? vhdl_name(label->text) : std::string{};
+  process.vhdl_label_spelling =
+      label ? vhdl_written_spelling(*label) : std::string{};
   // Implicit instances made by calls inside this process belong to it
   // (IEEE 1076-2019 9.3.4).
   auto enclosing_function_instances =

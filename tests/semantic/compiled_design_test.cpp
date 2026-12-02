@@ -6163,7 +6163,18 @@ void test_specialized_hir_unit()
     assert(std::ranges::is_sorted(
         specialized_vhdl->vhdl_declarations(), { },
         &vhdl::Declaration::id));
-    assert(!specialized_vhdl->replace(specialized_vhdl_entity));
+    // A later replacement of the same declaration supersedes the earlier
+    // one, once (gate BE R4 V28: each completion of a subtype builds on the
+    // one before).
+    const auto replaced_count = specialized_vhdl->vhdl_declarations().size();
+    auto superseding_vhdl_entity = specialized_vhdl_entity;
+    superseding_vhdl_entity.name = "superseding_entity_payload";
+    assert(specialized_vhdl->replace(superseding_vhdl_entity));
+    assert(specialized_vhdl->vhdl_declarations().size() == replaced_count);
+    assert(specialized_vhdl->find_declaration(superseding_vhdl_entity.id)
+               ->vhdl->name
+        == "superseding_entity_payload");
+    assert(specialized_vhdl->replace(specialized_vhdl_entity));
 
     auto specialized_vhdl_type = vhdl_entity_type;
     specialized_vhdl_type.name = "specialized_entity_payload_t";

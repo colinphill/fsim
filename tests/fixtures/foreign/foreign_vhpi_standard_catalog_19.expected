@@ -1,2 +1,3 @@
 #c standard types=21 records=14 functions=351 impure=1 attributes=1 checksum=5ca6d7a0
+#c standard file_open_kind literals=4
 #c uses standard=387

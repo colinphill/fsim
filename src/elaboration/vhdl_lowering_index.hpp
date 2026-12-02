@@ -106,6 +106,10 @@ struct VhdlLoweringIndex {
     std::optional<std::unordered_map<std::uint32_t,
         std::vector<semantic::DeclarationId>>>
         callables_by_nested_scope;
+    /// The regions enclosing a generic subprogram's own region: a
+    /// template's generic clause region and a subprogram instance's region
+    /// (IEEE 1076-2008 4.2.1, 4.4); the subprogram is one path element.
+    std::optional<std::unordered_set<std::uint32_t>> generic_subprogram_regions;
     /// Positions in the HIR declarations of the shared variables with a
     /// declared subtype (IEEE 1076-2008 6.4.2.4).
     std::optional<std::vector<std::size_t>> shared_variables;

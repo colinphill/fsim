@@ -526,6 +526,32 @@ struct Expression {
     std::optional<Name> referenced_name;
     /// A hierarchical name this expression denotes (gate BE H3).
     std::optional<HierarchicalName> hierarchical;
+    /// A dotted name whose first component analysis found to be a type,
+    /// parameter or other item of a scope, or `this`/`super` (IEEE
+    /// 1800-2023 7.2, 8.11, 8.15): a member select, not a hierarchical
+    /// name, so `hierarchical` is empty (SystemVerilog HIR schema 55; gate
+    /// BE H6). Elaboration tells a dotted name from a simple one by these
+    /// two fields, never by the text.
+    bool member_select { };
+    /// With member_select for an item of a scope or `this`/`super`: the
+    /// name's components as the parser read them, the first the item
+    /// (`declaration` the item analysis found lexically; none for
+    /// `this`/`super`), the rest the members selected in turn, by symbol
+    /// (SystemVerilog HIR schema 55; gate BE H6): elaboration walks them,
+    /// never the text.
+    std::optional<HierarchicalName> item_member;
+    /// An index that also selects members of the element (`a[i].x.y`, the
+    /// parser's `index.x.y` form; IEEE 1800-2023 7.2, 7.4): the members in
+    /// turn, by symbol (SystemVerilog HIR schema 55; gate BE H6), whether or
+    /// not the select ends a hierarchical name. Elaboration walks them,
+    /// never the text.
+    std::vector<HierarchicalComponent> index_members;
+    /// A method call on a receiver (`obj.m()`, a method of the calling
+    /// object; IEEE 1800-2023 8.4, 13.4): the method's name as written,
+    /// interned, with the receiver as operand 0 (SystemVerilog HIR schema 55;
+    /// gate BE H6). Elaboration tells a member call by this field and finds
+    /// the method by its symbol, never by the call's text.
+    std::optional<Name> member_call;
     std::vector<ExpressionId> operands;
     std::vector<std::string> argument_names;
     std::vector<CallAssociation> call_arguments;
@@ -637,6 +663,20 @@ struct Expression {
         && expression.text.find('.') == expression.text.rfind('.');
 }
 
+/// Whether an index also selects members of its element (`a[i].x.y`, IEEE
+/// 1800-2023 7.2, 7.4): Expression::index_members (gate BE H6). In verify
+/// mode the parser's `index.x.y` text cross-checks the members.
+[[nodiscard]] bool index_selects_members(const Expression& expression);
+
+/// Verify mode: whether an index's members (Expression::index_members) are
+/// those its `index.x.y` text spells; a mismatch is reported for `site`.
+void verify_index_members(const Expression& expression, const char* site);
+
+/// The member path an index selects after its element (`a[i].x.y`: `x.y`),
+/// from Expression::index_members, for a consumer that takes a dotted path
+/// (gate BE H6: never split from the index's text). Empty for none.
+[[nodiscard]] std::string index_member_path(const Expression& expression);
+
 /// The name `<iterator>.index` (IEEE 1800-2023 7.12.4), the index query of
 /// an array method's iterator: the parser flags a selected name whose second
 /// component is `index`. `exact` rejects a longer selection.
@@ -722,6 +762,10 @@ struct Sensitivity {
     /// `signal` as a name expression of the parser's components, so analysis
     /// records it as a hierarchical name (IEEE 1800-2023 23.6, gate BE H3).
     std::optional<ExpressionId> signal_name { };
+    /// A simple name with no expression of its own (`@(s)`, `@e`): `signal`
+    /// as a name expression, so analysis selects its declaration (gate BE
+    /// H6). A scoped name (`pkg::e`) has none.
+    std::optional<ExpressionId> simple_name { };
 };
 
 struct TaskAssociation {
@@ -1576,6 +1620,9 @@ struct ClassDeclaration {
 
 struct PackedMember {
     std::string name;
+    /// The interned `name` (IEEE 1800-2023 5.6), set when the HIR is built
+    /// (intern_names): elaboration finds a member by it (gate BE H6).
+    support::SymbolId symbol { };
     TypeReference type;
     std::uint64_t lsb_offset { };
     SourceSpanId source;
@@ -1610,6 +1657,11 @@ struct TypeDefinition {
     std::vector<EnumerationLiteral> enumeration_literals;
     std::optional<ContainerType> container;
     std::string resolution_function;
+    // The function a user-defined nettype names (`nettype T n with f;`,
+    // IEEE 1800-2023 6.6.7) as a name expression of the nettype's scope, so
+    // analysis selects it and the linker keeps a package function's
+    // selection; none without `with`.
+    std::optional<ExpressionId> resolution_function_name;
     SourceSpanId source;
     OriginId origin;
 };
@@ -1753,6 +1805,10 @@ struct ModportMember {
     // The port-visible name of a modport expression `.alias(name)`
     // (IEEE 1800-2017 25.5.4); empty for an ordinary member.
     std::string alias { };
+    // A modport expression naming an object of a nested interface instance
+    // (`.w(inner.val)`, 25.5.4): the name expression analysis records as a
+    // hierarchical name (23.6).
+    std::optional<ExpressionId> expression { };
 };
 
 struct Modport {

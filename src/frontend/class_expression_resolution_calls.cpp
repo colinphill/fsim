@@ -15,6 +15,24 @@ namespace fsim::frontend::class_resolution_detail {
 
 namespace {
 
+// The components of an element `base[index]` of an instance array named in
+// a longer name (IEEE 1800-2023 23.6): the base name's own, with the index
+// on its last component.
+[[nodiscard]] support::RareVector<NameComponent> element_name_components(
+    const Expression& base, const Expression& index)
+{
+  support::RareVector<NameComponent> components;
+  if (base.name_components.empty()) {
+    components.push_back({base.text, false});
+  } else {
+    for (const auto& component : base.name_components) {
+      components.push_back(component);
+    }
+  }
+  components.back().indices.push_back(index);
+  return components;
+}
+
 // Turns `expression` into the synthesized node `marker` with `argument`; the
 // text of a marked node is empty.
 void mark_expression(Expression& expression,
@@ -561,6 +579,9 @@ void Resolver::retain_task_profile(
           "index." + std::string{member},
           {std::move(property), std::move(element.operands[1])},
           expression.span};
+      // The member as the parser records one after an index, so analysis
+      // keeps it on the index (Expression::index_members, gate BE H6).
+      selected.name_components.push_back({std::string{member}, false});
       selected.builtin_method = support::builtin_method_named(member)
               == support::BuiltinMethod::triggered
           ? support::BuiltinMethod::triggered
@@ -590,6 +611,11 @@ void Resolver::retain_task_profile(
               + std::string{member},
           {}, expression.span};
       named.systemverilog_source_order = expression.systemverilog_source_order;
+      // Its components, the index on the element's own (gate BE H6), so
+      // analysis records the name.
+      named.name_components = element_name_components(
+          element.operands[0], element.operands[1]);
+      named.name_components.push_back({std::string{member}, false});
       if (auto type = resolve_expression(named, scope);
           type && class_identity(*type)) {
         expression = std::move(named);
@@ -1900,6 +1926,13 @@ std::optional<Type> Resolver::resolve_expression(
               + "]." + expression.text.substr(std::string_view{"index."}.size()),
           {}, expression.span};
       named.systemverilog_source_order = expression.systemverilog_source_order;
+      // Its components (gate BE H6): the element's, then the members the
+      // parser recorded after the index.
+      named.name_components = element_name_components(
+          expression.operands[0], expression.operands[1]);
+      for (const auto& component : expression.name_components) {
+        named.name_components.push_back(component);
+      }
       if (auto type = resolve_expression(named, scope);
           type && class_identity(*type)) {
         expression = std::move(named);

@@ -861,6 +861,10 @@ const auto verify_generated_behavior =
         std::cerr << '\n';
       }
       assert(cold.simulation.final_values == expected_values);
+      if (cold.simulation.process_count != expected_processes) {
+        std::cerr << behavior_config.project.name << " processes: "
+                  << cold.simulation.process_count << '\n';
+      }
       assert(cold.simulation.process_count == expected_processes);
       for (const auto local_path : local_paths) {
         const auto local_separator = local_path.find_last_of('.');
@@ -996,14 +1000,20 @@ const auto block_interface_baseline = verify_generated_behavior(
     generated_block_interface_vhdl_config,
     {"interface_scope.default_value",
      "interface_scope.unused_output"},
-    {"0111", "0011", "0101", "UUUU", "0011"},
-    4);
+    {"0111", "0011", "0101", "0011", "UUUU"},
+    // An open input port with a default takes it at initialization and
+    // has no driver process (one port model; IEEE 1076-2019 6.5.6.3,
+    // 14.7.5.2).
+    3);
 verify_generated_behavior(
     generated_block_interface_vhdl_o0_config,
     {"interface_scope.default_value",
      "interface_scope.unused_output"},
-    {"0111", "0011", "0101", "UUUU", "0011"},
-    4);
+    {"0111", "0011", "0101", "0011", "UUUU"},
+    // An open input port with a default takes it at initialization and
+    // has no driver process (one port model; IEEE 1076-2019 6.5.6.3,
+    // 14.7.5.2).
+    3);
 const std::vector<std::pair<std::string_view, std::string_view>>
     block_nonvalue_identities{
         {"__block:nonvalue_scope:item_t", "vhdl-type-v"},
@@ -1149,7 +1159,7 @@ const auto block_interface_edited = run_generated_behavior(
 assert(block_interface_edited.keys != block_interface_baseline.keys);
 assert((block_interface_edited.simulation.final_values
         == std::vector<std::string>{
-            "1000", "0011", "0101", "UUUU", "0011"}));
+            "1000", "0011", "0101", "0011", "UUUU"}));
 #if defined(FSIM_HAS_LLVM)
 assert(block_interface_edited.simulation.native_cache.hits == 0);
 #endif

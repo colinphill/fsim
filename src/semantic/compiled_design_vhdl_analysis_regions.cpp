@@ -1437,7 +1437,7 @@ struct Regions::State {
             if (scope.role == ScopeRole::named && scope.parent
                 && owner != nullptr && owner->scope != scope.id
                 && !scope.name.empty()) {
-                undeclare(*scope.parent, support::vhdl_symbol(scope.name), false);
+                undeclare(*scope.parent, scope_label_symbol(scope), false);
             }
         }
         // A labeled statement's or instance's label (11.1, 10.1): an entity
@@ -1450,7 +1450,7 @@ struct Regions::State {
         }
         for (const auto& instance : source_design.vhdl_hir.instances()) {
             if (!instance.name.empty()) {
-                undeclare(instance.scope, support::vhdl_symbol(instance.name),
+                undeclare(instance.scope, instance_label_symbol(instance),
                     false);
             }
         }

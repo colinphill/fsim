@@ -34,6 +34,10 @@ void rename_expression(Expression& expression, const NameMap& names,
       expression.text = found->second
           + (dot == std::string::npos ? std::string{}
                                       : expression.text.substr(dot));
+      // The renamed head is the name's first component (gate BE H6).
+      if (!expression.name_components.empty()) {
+        expression.name_components.front().name = found->second;
+      }
     } else if (types != nullptr && dot == std::string::npos) {
       // An interface typedef named in an expression (`$bits(row_t)`,
       // IEEE 1800-2017 20.6.2) is imported with the type that names it.
@@ -663,6 +667,8 @@ void VerilogParser::import_interface_member_references(DesignUnit& unit) {
                 segments.front(), path, operand.span,
                 InterfaceMemberKind::object)) {
           operand.text = *hidden;
+          // One hidden name, no longer the dotted one (gate BE H6).
+          operand.name_components.clear();
           return;
         }
       }
@@ -679,11 +685,23 @@ void VerilogParser::import_interface_member_references(DesignUnit& unit) {
                   segments.front(), path, expression.span,
                   InterfaceMemberKind::parameter)) {
             auto text = *hidden;
+            // The hidden parameter, then the members selected of it: the
+            // components analysis reads (gate BE H6); a lone hidden name
+            // has none.
+            std::vector<NameComponent> components;
             for (std::size_t rest = count + 1U; rest < segments.size();
                  ++rest) {
               text += "." + segments[rest];
+              if (components.empty()) {
+                components.push_back({*hidden, false});
+              }
+              components.push_back(
+                  rest < expression.name_components.size()
+                      ? std::move(expression.name_components[rest])
+                      : NameComponent{segments[rest], false});
             }
             expression.text = std::move(text);
+            expression.name_components = std::move(components);
             return;
           }
         }

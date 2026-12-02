@@ -746,8 +746,13 @@ void ElaboratedDesign::freeze_hierarchy_paths()
     interface_port_handles_.clear();
     interface_handle_occurrences_.clear();
     interface_port_aliases_.clear();
+    interface_port_alias_paths_.clear();
     interface_handles_by_unit_.clear();
     clockvar_signals_.clear();
+    class_heap_notifier_.reset();
+    vhdl_support_storage_.clear();
+    class_static_storage_.clear();
+    procedural_assign_owners_.clear();
     signal_by_name_.clear();
     string_by_name_.clear();
     container_by_name_.clear();

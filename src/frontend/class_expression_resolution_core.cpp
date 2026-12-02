@@ -1518,6 +1518,9 @@ void Resolver::resolve_member_sensitivity(
       ExpressionKind::Identifier, name, {}, sensitivity.span};
   sensitivity.expression.systemverilog_source_order
       = sensitivity.systemverilog_source_order;
+  // The parser's components, so analysis records the object and its
+  // members (gate BE H6: elaboration never splits the text).
+  sensitivity.expression.name_components = sensitivity.signal_components;
   sensitivity.signal.clear();
 }
 // An actual of a class selection naming another class's constant

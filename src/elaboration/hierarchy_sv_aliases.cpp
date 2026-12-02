@@ -12,9 +12,13 @@ void HierarchyBuilder::add_systemverilog_alias_connections(
 {
     std::size_t ordinal { };
     for (const auto& connection : plan.connections) {
-        const auto left = signals.find(connection.left);
-        const auto right = signals.find(connection.right);
-        if (left == signals.end() || right == signals.end()) {
+        // The nets by their declarations (gate BE H6).
+        const auto left = bound_systemverilog_object(signals,
+            connection.left_declaration, connection.left, "alias connection");
+        const auto right = bound_systemverilog_object(signals,
+            connection.right_declaration, connection.right,
+            "alias connection");
+        if (!left || !right) {
             report(
                 "FSIM-ELAB-SVALIAS-002",
                 "cannot bind a SystemVerilog alias connection to its "
@@ -22,7 +26,7 @@ void HierarchyBuilder::add_systemverilog_alias_connections(
                 connection.source);
             continue;
         }
-        if (left->second == right->second
+        if (*left == *right
             && connection.left_offset == connection.right_offset) {
             continue;
         }
@@ -38,8 +42,8 @@ void HierarchyBuilder::add_systemverilog_alias_connections(
         process.origin = support::GeneratedObjectOrigin::alias_adapter;
         process.scheduling_domain
             = ProcessSchedulingDomain::systemverilog;
-        process.switch_source = left->second;
-        process.switch_target = right->second;
+        process.switch_source = *left;
+        process.switch_target = *right;
         process.switch_source_offset = connection.left_offset;
         process.switch_target_offset = connection.right_offset;
         process.switch_width = connection.width;

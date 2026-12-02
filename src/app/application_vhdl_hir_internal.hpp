@@ -388,7 +388,8 @@ private:
         const std::string_view scope_name,
         const semantic::SourceSpanId span,
         const semantic::OriginId scope_origin,
-        semantic::ScopeRole role = semantic::ScopeRole::named);
+        semantic::ScopeRole role = semantic::ScopeRole::named,
+        std::string_view spelling = {});
 
     [[nodiscard]] semantic::DeclarationId add_function_argument(
         const frontend::FunctionArgument& input,
@@ -660,5 +661,11 @@ private:
         return found == map.end() ? none : found->second;
     }
 };
+
+// The pathname of an external name's path node (IEEE 1076-2008 8.7), from
+// the components the parser records (gate BE H6); nullopt for any other
+// node or a generate index literal that is not a decimal integer.
+[[nodiscard]] std::optional<semantic::vhdl::ExternalPathname>
+vhdl_external_pathname(const frontend::Expression& path);
 
 } // namespace fsim::app::application_detail

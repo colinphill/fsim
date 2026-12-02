@@ -27,10 +27,12 @@
 #include "fsim/semantic/model.hpp"
 #include "fsim/semantic/systemverilog_hir.hpp"
 #include "fsim/semantic/vhdl_hir.hpp"
+#include "fsim/semantic/lookup_verify.hpp"
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <functional>
 #include <limits>
 #include <map>
@@ -56,6 +58,39 @@ using runtime::Logic4;
 using runtime::PackedLogic4;
 using namespace runtime::simir;
 using namespace elaboration_detail;
+
+/// The object `declaration` binds in the scoped map `map` (gate BE H6): by
+/// its declaration's storage key; `local` keeps to the innermost layer. The
+/// declared name only verifies it: a mismatch is a name that binds another
+/// object, or that binds where the key finds none.
+template <typename Map>
+[[nodiscard]] std::optional<typename Map::mapped_type> bound_systemverilog_object(
+    const Map& map, const std::optional<semantic::DeclarationId> declaration,
+    const std::string_view name, const char* const site,
+    const bool local = false)
+{
+    std::optional<typename Map::mapped_type> keyed;
+    if (declaration) {
+        const auto key = systemverilog_object_key(*declaration);
+        if (const auto* const found
+            = local ? map.find_storage_local(key) : map.find_storage(key)) {
+            keyed = *found;
+        }
+    }
+    if (semantic::lookup_verify_enabled() && !name.empty()) {
+        const std::string spelled { name };
+        const auto found = local ? map.find_local(spelled) : map.find(spelled);
+        if (found != map.end() && (!keyed || found->second != *keyed)) {
+            std::fprintf(stderr,
+                "%s: '%s' declaration %d: keyed %s, name binds another\n",
+                site, spelled.c_str(),
+                declaration ? static_cast<int>(declaration->value()) : -1,
+                keyed ? "found" : "none");
+            semantic::lookup_mismatch(site);
+        }
+    }
+    return keyed;
+}
 
 /// Whether a process's scope is that of an unlabeled process (IEEE 1800-2023
 /// 9.2; IEEE 1076-2019 11.3), whose name the tool makes.
@@ -479,9 +514,15 @@ private:
     // Port associations are consumed in binding order. Actual materialization
     // may append DesignIR state before a later binding fails, matching the
     // caller's existing partial-write behavior.
+    // One port model (gate BE R4 V28): the port map of a component
+    // instantiation statement and the port map of a block header bind their
+    // formals by these same rules (IEEE 1076-2019 6.5.6.3, 6.5.7.1, 11.2).
     struct CompiledVhdlPortAssociationContext {
         const semantic::vhdl::Unit& architecture;
-        const semantic::vhdl::Instance& record;
+        // The instantiation statement; none for a block header.
+        const semantic::vhdl::Instance* record { };
+        // The instance's or the block's label, for messages.
+        std::string_view label;
         const semantic::vhdl::Declaration* component { };
         const semantic::vhdl::Unit* target_entity { };
         const semantic::SpecializedHirAssociationResult& port_bindings;
@@ -500,7 +541,8 @@ private:
         ReadOnlyStringSet& read_only_strings;
         ContainerMap& container_objects;
         ReadOnlyContainerSet& read_only_containers;
-        std::size_t specialization_id { };
+        // The processes of the specialization the adapters join.
+        std::vector<ProcessId>& specialization_processes;
         std::size_t& concurrent_order;
         SignalMap& child_aliases;
         // The signals the component's local ports denote when the instance
@@ -508,6 +550,9 @@ private:
         const VhdlDeclarationSignals* component_port_signals { };
         // The occurrence of the scope that holds the instance (Block H1).
         std::optional<OccurrenceId> parent_occurrence { };
+        // The occurrence whose formals these are: the instance's, or the
+        // block's (gate BE H5).
+        std::optional<OccurrenceId> child_occurrence { };
     };
 
     // The formal conversions of a binding indication's port map
@@ -572,49 +617,26 @@ private:
         const std::optional<semantic::SpecializedHirUnit>&
             child_interface_specialization;
         semantic::SourceSpanId binding_source;
+        // A block header's port (one port model, gate BE R4 V28): a
+        // mismatch is reported as the block's (FSIM-ELAB-VHBLOCK-003).
+        bool block_port { };
     };
 
     struct VhdlHirMaterialization {
-        struct BlockInputAdapter {
-            semantic::ExpressionId expression;
-            SignalId destination { };
-            std::optional<semantic::vhdl::SubtypeIndication> subtype;
-            semantic::SourceSpanId source;
-        };
-
-        // An out or buffer block port of its own signal drives its actual
-        // `expression` (IEEE 1076-2019 14.7.3.2).
-        struct BlockOutputAdapter {
-            SignalId port { };
-            semantic::ExpressionId expression;
-            semantic::SourceSpanId source;
-        };
-
-        // A scalar part of a mode-view block port copies between the port
-        // and the part of the actual signal associated with it (IEEE
-        // 1076-2019 6.5.2, 6.5.7.1): input parts follow the actual, output
-        // parts drive it.
-        struct BlockViewRoute {
-            SignalId from { };
-            std::uint32_t from_offset { };
-            SignalId to { };
-            std::uint32_t to_offset { };
-            std::uint32_t width { };
-        };
-
         const semantic::vhdl::GenerateRegion* region { };
         semantic::SpecializedHirUnit specialization;
         std::string path;
         SignalMap signals;
         ReadOnlySignalSet read_only_signals;
         std::unordered_set<std::string> declared_signal_names;
-        std::vector<BlockInputAdapter> block_input_adapters;
-        std::vector<BlockOutputAdapter> block_output_adapters;
+        // The processes the block's port map made (its ports' actual
+        // adapters, one-port model: gate BE R4 V28), joined to the unit's
+        // specialization with the region's own processes.
+        std::vector<ProcessId> port_processes;
         std::string generate_relative_discriminator;
         // Declaration identities from all enclosing generated regions and
         // this region, retained so descendant processes can bind local reads.
         std::vector<semantic::DeclarationId> signal_declarations;
-        std::vector<BlockViewRoute> block_view_routes;
         // The elaborated occurrence this block is (Block H1).
         std::optional<OccurrenceId> occurrence { };
     };
@@ -637,6 +659,12 @@ private:
         std::span<const semantic::DeclarationId>
             ancestor_signal_declarations;
         std::optional<OccurrenceId> occurrence { };
+        // The enclosing region's occurrence, where the port map's actuals
+        // are evaluated (IEEE 1076-2019 11.2).
+        std::optional<OccurrenceId> parent_occurrence { };
+        StringMap& string_objects;
+        ReadOnlyStringSet& read_only_strings;
+        ReadOnlyContainerSet& read_only_containers;
     };
 
     enum class CompiledVhdlGeneratedOccurrenceStatus {
@@ -662,6 +690,9 @@ private:
         // occurrence's position in the specializer's result (Block H1).
         std::unordered_map<std::size_t, std::size_t>& materialized_positions;
         std::size_t position { };
+        StringMap& string_objects;
+        ReadOnlyStringSet& read_only_strings;
+        ReadOnlyContainerSet& read_only_containers;
     };
 
     // Entries borrow their specialization, binding maps, and path from the
@@ -1128,6 +1159,26 @@ private:
         // The occurrence that owns the new signal (gate BE H5).
         std::optional<OccurrenceId> owner,
         std::optional<semantic::ExpressionId> value = std::nullopt);
+    // The constant signals made for VHDL constant declarations, by owner
+    // occurrence and declaration (gate BE H6): what a second elaboration of
+    // the same declaration finds, never by its path name. `name` only
+    // verifies the key.
+    std::map<std::pair<std::uint64_t, std::uint64_t>, SignalId>
+        vhdl_constant_signals_;
+    [[nodiscard]] static std::pair<std::uint64_t, std::uint64_t>
+    vhdl_constant_signal_key(const std::optional<OccurrenceId> owner,
+        const semantic::vhdl::Declaration& declaration) noexcept
+    {
+        return { owner ? static_cast<std::uint64_t>(owner->value())
+                       : ~std::uint64_t { },
+            static_cast<std::uint64_t>(declaration.id.value()) };
+    }
+    [[nodiscard]] bool vhdl_constant_signal_made(
+        std::optional<OccurrenceId> owner,
+        const semantic::vhdl::Declaration& declaration,
+        const std::string& name) const;
+    void note_vhdl_constant_signal(std::optional<OccurrenceId> owner,
+        const semantic::vhdl::Declaration& declaration, SignalId signal);
     // A scalar INTEGER or BOOLEAN constant whose initializer is computed
     // (not a literal), materialized as a read-only signal found only by its
     // hierarchy path `name` so a foreign interface can read its elaborated
@@ -1248,19 +1299,6 @@ private:
         std::string_view compatibility_profile,
         const semantic::vhdl::Declaration& declaration);
 
-    // The routes of a mode-view port `formal` (signal `formal_signal`)
-    // associated part by part with whole signals, `actual` being the
-    // combined `@vhdl-formal-subelements` association (IEEE 1076-2019 6.5.2,
-    // 6.5.7.1); nullopt when a part is not a whole signal of the part's
-    // layout.
-    std::optional<std::vector<VhdlHirMaterialization::BlockViewRoute>>
-    compiled_vhdl_view_subelement_routes(
-        const semantic::SpecializedHirUnit& specialization,
-        const semantic::vhdl::Declaration& formal,
-        SignalId formal_signal,
-        semantic::ExpressionId actual,
-        const SignalMap& actual_signals);
-
     // Expression and path inputs borrow from the active binding worklist and
     // compiled HIR. They are consumed synchronously; returned metadata owns
     // its values while its IDs still refer to builder/compiled state.
@@ -1283,7 +1321,8 @@ private:
         ReadOnlyStringSet& read_only_strings,
         ContainerMap& container_objects,
         ReadOnlyContainerSet& read_only_containers,
-        std::size_t specialization_id,
+        // The processes of the specialization the adapters belong to.
+        std::vector<ProcessId>& specialization_processes,
         std::size_t& concurrent_order,
         const VhdlDeclarationSignals* component_port_signals,
         // The kind of the implicit signal of an expression actual:
@@ -1738,7 +1777,15 @@ private:
         bool input_direction,
         bool clocking_event,
         SignalMap& child_aliases,
-        bool expression_port);
+        bool expression_port,
+        // The member's signal by occurrence keys when the source instance
+        // is known (gate BE H6): it decides; the path only verifies it.
+        std::optional<std::optional<SignalId>> keyed_signal = std::nullopt,
+        // The occurrence owning the member's name in the instance when it
+        // is not its storage's owner: a clocking block named through a
+        // modport (`p.cb`) is a member of the interface instance, whatever
+        // signal its event reads (IEEE 1800-2023 14.3, 25.5; gate BE H5).
+        std::optional<OccurrenceId> member_owner = std::nullopt);
 
     std::optional<CompiledSystemVerilogInterfaceDiagnostic>
     connect_compiled_systemverilog_modport_members(
@@ -1747,7 +1794,8 @@ private:
         std::string_view source_path,
         std::string_view formal_name,
         std::string_view child_path,
-        SignalMap& child_aliases);
+        SignalMap& child_aliases,
+        std::optional<OccurrenceId> source_occurrence = std::nullopt);
 
     bool forward_compiled_systemverilog_interface_port(
         const semantic::sv::Declaration& formal,
@@ -1758,8 +1806,78 @@ private:
         std::vector<CompiledSystemVerilogInterfaceDiagnostic>& diagnostics,
         CompiledSystemVerilogSpecializationFactory specialize,
         SignalMap& child_aliases,
-        const InterfacePortKey* port_key = nullptr);
+        const InterfacePortKey* port_key = nullptr,
+        std::optional<OccurrenceId> source_occurrence = std::nullopt,
+        const std::string* source_restriction = nullptr);
 
+    // The interface instance an interface port (or port array element) of
+    // the instance occurrence `holder` is bound to (25.5; gate BE H6).
+    [[nodiscard]] std::optional<OccurrenceId> bound_interface_port_occurrence(
+        OccurrenceId holder, semantic::DeclarationId formal,
+        const std::vector<std::int64_t>& element) const;
+    // The occurrence the first `count` components of an SV hierarchical
+    // name reach from `base` (23.6, 23.8; gate BE H6): the walk the lowering
+    // takes, with `specialization` evaluating the selects.
+    [[nodiscard]] std::optional<OccurrenceId> systemverilog_prefix_occurrence(
+        const semantic::SpecializedHirUnit& specialization,
+        const semantic::sv::HierarchicalName& reference, std::size_t count,
+        OccurrenceId base) const;
+    // The signal an SV name expression denotes from the scope of `working`
+    // (gate BE H6): a simple name by its declaration's key in `working`; a
+    // hierarchical name by the occurrence its record reaches from `base`
+    // and the declaration's storage there. `name` only verifies it.
+    [[nodiscard]] std::optional<SignalId> systemverilog_named_signal(
+        const semantic::SpecializedHirUnit& specialization,
+        std::optional<semantic::ExpressionId> expression,
+        const SignalMap& working, std::optional<OccurrenceId> base,
+        std::string_view name, const char* site,
+        std::optional<semantic::DeclarationId> associated
+        = std::nullopt) const;
+    // The interface instance an interface port actual names from the scope
+    // of `base` (23.3.3, 25.5; gate BE H6): an instance, an element of an
+    // instance array, an interface port of the instantiating module, or a
+    // hierarchical name, by occurrences; with the modport the actual
+    // selects (`bus.mp`). Nullopt when the actual names no single instance.
+    struct InterfaceActual {
+        OccurrenceId occurrence;
+        std::string modport;
+        // The modport an interface port actual restricts the instance to
+        // (25.5): empty for an instance or an unrestricted port.
+        std::string restriction;
+    };
+    [[nodiscard]] std::optional<InterfaceActual> interface_actual_occurrence(
+        const semantic::SpecializedHirUnit& specialization,
+        semantic::ExpressionId expression, OccurrenceId base) const;
+    // The interface instance a simple name (`symbol`, elements `indices`)
+    // denotes from the scope of `base`: the instance an interface port
+    // `selected` of the enclosing instance is bound to, else the instance of
+    // that name in the scope or an enclosing one (23.9). A `.*` association
+    // (23.3.2.4) names the formal's own name this way.
+    // The elements of the interface instance array or interface port array
+    // a name (`symbol`, bound to `selected`) denotes from the scope of
+    // `base`, with their indices, in element order (23.3.3.5, 25.5).
+    [[nodiscard]] std::optional<
+        std::vector<std::pair<std::vector<std::int64_t>, OccurrenceId>>>
+    interface_array_named_elements(
+        std::optional<semantic::DeclarationId> selected,
+        support::SymbolId symbol, OccurrenceId base,
+        std::string* restriction) const;
+    [[nodiscard]] std::optional<InterfaceActual> interface_actual_named(
+        std::optional<semantic::DeclarationId> selected,
+        support::SymbolId symbol, const std::vector<std::int64_t>& indices,
+        OccurrenceId base) const;
+    // The interface instances an interface array actual denotes from the
+    // scope of `base`, in element order (23.3.3.5, 25.5; gate BE H6): an
+    // instance array or an interface port array of the instantiating
+    // instance, after leading constant selects and a slice `[l:r]`,
+    // `[b+:w]` or `[b-:w]`. Nullopt when it names no array; empty when a
+    // slice leaves its elements. `restriction` receives the modport a port
+    // array restricts its instances to.
+    [[nodiscard]] std::optional<std::vector<OccurrenceId>>
+    interface_array_actual_occurrences(
+        const semantic::SpecializedHirUnit& specialization,
+        semantic::ExpressionId expression, OccurrenceId base,
+        std::string* restriction = nullptr) const;
     bool bind_compiled_systemverilog_ports(
         const CompiledSystemVerilogPortBindingContext& context);
 
@@ -2217,17 +2335,28 @@ private:
         }
     };
 
+    // A net an alias statement names (IEEE 1800-2023 10.11): found by its
+    // declaration (gate BE H6); the name only verifies it.
+    struct SystemVerilogAliasMember {
+        semantic::DeclarationId declaration;
+        std::string name;
+    };
     struct SystemVerilogAliasConnection {
         std::string left;
         std::uint64_t left_offset { };
         std::string right;
         std::uint64_t right_offset { };
+        semantic::DeclarationId left_declaration;
+        semantic::DeclarationId right_declaration;
         std::uint64_t width { };
         frontend::SourceSpan source;
     };
 
     struct SystemVerilogAliasPlan {
-        std::vector<std::vector<std::string>> whole_groups;
+        // Merged groups leave an empty group behind.
+        std::vector<std::vector<SystemVerilogAliasMember>> whole_groups;
+        // The group of each member, by its declaration.
+        std::unordered_map<std::uint32_t, std::size_t> group_of;
         std::vector<SystemVerilogAliasConnection> connections;
         // Whole-net aliases of names already bound to distinct nets, such
         // as two port formals connected to different actuals: the nets are
@@ -2296,6 +2425,11 @@ private:
         std::optional<semantic::sv::TypeReference> source_type;
         semantic::SourceSpanId source;
         const semantic::SpecializedHirUnit* specialization { };
+        // The scope the initializer is evaluated in, its expression and the
+        // declaration a simple name in it is bound to (gate BE H6).
+        std::optional<OccurrenceId> occurrence;
+        std::optional<semantic::ExpressionId> initializer;
+        std::optional<semantic::DeclarationId> source_declaration;
     };
 
     struct PendingSystemVerilogPackageInitializer {
@@ -2797,6 +2931,16 @@ private:
         std::string code,
         std::string message,
         frontend::SourceSpan source);
+    // FSIM-ELAB-HIR-001 for a statement or process the lowering failed
+    // (`message` + the lowerer's rejection `detail`), except when it has no
+    // rejection detail and the lowering already reported its error (every
+    // elaboration diagnostic is an error) after `diagnostics_before`: that
+    // line would only repeat it (F-K-V160).
+    void report_hir_lowering_failure(
+        std::size_t diagnostics_before,
+        std::string message,
+        const std::string& detail,
+        frontend::SourceSpan source);
 
     semantic::ValidatedCompiledDesign validated_compiled_;
     const semantic::CompiledDesign* compiled_ { };
@@ -3091,8 +3235,7 @@ private:
     OccurrenceId package_occurrence(semantic::UnitId unit, std::string_view path);
     // The instance that defines each subroutine a modport exports, keyed
     // "<interface handle>:<name>" (IEEE 1800-2017 25.7.3).
-    std::unordered_map<std::string, std::string>
-        systemverilog_interface_exports_;
+    InterfaceExportMap systemverilog_interface_exports_;
     std::unordered_map<std::string,
         std::vector<std::pair<std::string, std::string>>>
         systemverilog_interface_parameter_identities_;
@@ -3111,6 +3254,21 @@ private:
         systemverilog_instance_specializations_;
     // The same tables by occurrence (gate BE H2/H3).
     OccurrenceInterfaceTables occurrence_interface_tables_;
+    // The elements of each interface instance array, by the array's naming
+    // parent and name, in elaboration order: row-major, leftmost first
+    // (IEEE 1800-2023 23.3.3.5; gate BE H6).
+    std::unordered_map<OccurrenceNameKey, std::vector<OccurrenceId>,
+        OccurrenceNameKeyHash>
+        interface_array_elements_;
+    // The element indices of each interface port array, in element order,
+    // by its port (25.5; gate BE H6).
+    std::unordered_map<InterfacePortKey,
+        std::vector<std::vector<std::int64_t>>, InterfacePortKeyHash>
+        interface_port_array_indices_;
+    // The modport each interface port restricts its instance to (25.5;
+    // empty when unrestricted), by its port (gate BE H6).
+    std::unordered_map<InterfacePortKey, std::string, InterfacePortKeyHash>
+        interface_port_views_;
     // The source-token ordinal of the continuous assignment each concurrent
     // process was lowered from, by process: its place among the static
     // processes of its instance (IEEE 1800-2023 18.14.1).
@@ -3146,6 +3304,10 @@ private:
         systemverilog_interface_modport_views_;
     std::unordered_map<std::string, SignalId>
         systemverilog_clocking_event_signals_;
+    // Each clocking block's clocking event signal, by its occurrence and
+    // name (the clockvar key with no member; gate BE H6).
+    std::unordered_map<ClockvarKey, SignalId, ClockvarKeyHash>
+        clocking_block_events_;
     std::unordered_set<std::string>
         systemverilog_read_only_interface_member_paths_;
 
@@ -3445,7 +3607,6 @@ private:
     std::size_t systemverilog_clocking_process_occurrences_ { };
     std::size_t vhdl_lowerer_generated_processes_ { };
     std::size_t systemverilog_lowerer_generated_processes_ { };
-    std::size_t vhdl_generated_input_actual_occurrences_ { };
     std::size_t vhdl_port_input_actual_occurrences_ { };
     std::size_t vhdl_port_output_actual_occurrences_ { };
     std::size_t vhdl_generated_concurrent_occurrences_ { };

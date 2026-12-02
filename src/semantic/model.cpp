@@ -328,7 +328,8 @@ ScopeId Model::add_scope(
     std::string name,
     const SourceSpanId source,
     const OriginId origin,
-    const ScopeRole role) {
+    const ScopeRole role,
+    std::string spelling) {
     require_id(unit, units_, "scope has an invalid unit");
     if (parent) {
         require_id(*parent, scopes_, "scope has an invalid parent");
@@ -337,7 +338,8 @@ ScopeId Model::add_scope(
     require_id(origin, origins_, "scope has an invalid origin");
     const auto id = next_id<ScopeId>(scopes_.size());
     scopes_.push_back(
-        {id, unit, parent, std::move(name), source, origin, role});
+        {id, unit, parent, std::move(name), source, origin, role,
+            std::move(spelling)});
     return id;
 }
 

@@ -278,6 +278,15 @@ public:
             std::forward<ValueArgument>(value));
     }
 
+    /// Each identity binding of this layer, in no order.
+    template <typename Visit>
+    void for_each_storage_local(const Visit& visit) const
+    {
+        for (const auto& [key, value] : storage_) {
+            visit(key, value);
+        }
+    }
+
     /// Rebuild the former flat-map view for rare callers whose decision must
     /// retain unordered-map iteration order. Normal lookups use the overlay.
     [[nodiscard]] Storage compatibility_snapshot() const
@@ -370,6 +379,8 @@ using ContainerDeclarationBindings
     = ScopedBindingMap<std::uint32_t, ContainerDeclarationBinding>;
 using ReadOnlySignalBindings = ScopedBindingSet<SignalId>;
 using ReadOnlyStringBindings = ScopedBindingSet<StringObjectId>;
-using ReadOnlyContainerBindings = ScopedBindingSet<std::string>;
+// By object, as the signal and string sets (gate BE H6): an input port's
+// actual is read-only in the scope that holds the port.
+using ReadOnlyContainerBindings = ScopedBindingSet<ContainerObjectId>;
 
 } // namespace fsim::elaboration::elaboration_detail

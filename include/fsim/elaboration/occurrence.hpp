@@ -369,6 +369,23 @@ private:
             *occurrence.parent, occurrence.kind, identity, occurrence.indices
         };
         if (const auto found = children_.find(key); found != children_.end()) {
+            // A child made before its name and region were known (a VHDL
+            // binding's child, made for its formals) takes them from the
+            // call that knows them (gate BE H6).
+            auto& existing = occurrences_.at(found->second.value());
+            if (!existing.name.valid() && occurrence.name.valid()) {
+                existing.name = occurrence.name;
+                named_children_.try_emplace(
+                    OccurrenceNameKey { *existing.naming_parent,
+                        existing.name, existing.indices },
+                    found->second);
+            }
+            if (!existing.scope.valid() && occurrence.scope.valid()) {
+                existing.scope = occurrence.scope;
+            }
+            if (!existing.unit_name.valid() && occurrence.unit_name.valid()) {
+                existing.unit_name = occurrence.unit_name;
+            }
             return found->second;
         }
         const auto id = OccurrenceId::from_index(
@@ -413,6 +430,13 @@ enum class StorageRole : std::uint8_t {
     /// The flag a clocking block toggles at its clocking event (IEEE
     /// 1800-2023 14.10, 14.13); `declaration` is the clocking block's.
     clocking_event,
+    /// The change notifier of a declaration's local event or string (15.5,
+    /// gate BE H6).
+    local_event,
+    /// The read-only signal a VHDL constant is materialized as for foreign
+    /// interfaces and external names (IEEE 1076-2008 8.7, 19.4.3; gate BE
+    /// H6); never the constant's value to the lowering.
+    constant_signal,
 };
 
 struct DeclarationStorageKey {

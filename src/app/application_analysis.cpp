@@ -2208,6 +2208,7 @@ std::vector<project::ProjectSection::TopLevel> selected_tops(
               return std::isgraph(character) != 0;
             });
     const bool valid_alias = escaped_alias
+        || support::vhdl_extended_target_alias(top.target, top.alias)
         || ((std::isalpha(static_cast<unsigned char>(top.alias.front())) != 0
              || top.alias.front() == '_')
             && std::ranges::all_of(

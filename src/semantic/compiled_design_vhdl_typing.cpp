@@ -112,6 +112,13 @@ struct Meaning {
     /// The count of those suffixes (verify mode checks that a decided
     /// reading stores a position for each, store_element_positions).
     std::size_t element_suffixes { };
+    /// The suffixes after the object that are `all` (vhdl::Name::
+    /// all_suffixes: bit i the i-th suffix after the object's parts).
+    std::uint64_t all_suffixes { };
+    /// A selected name read as an object: its parts, and those denoting
+    /// the object (vhdl::Name::part_count, object_parts).
+    std::uint8_t part_count { };
+    std::uint8_t object_parts { };
 };
 
 struct Interpretations {
@@ -2223,11 +2230,17 @@ private:
                     std::vector<std::uint32_t> positions;
                     bool positioned = true;
                     std::size_t element_suffixes { };
+                    std::uint64_t all_suffixes { };
                     for (std::size_t index = consumed; index < parts.size() && type; ++index) {
                         // 8.3: the suffix `all` denotes the object the
                         // access value designates (`p.all.m` of a protected
                         // object p designates, 5.4.1).
                         if (parts[index] == all) {
+                            if (index - consumed < 64U) {
+                                all_suffixes |= std::uint64_t { 1 } << (index - consumed);
+                            } else {
+                                positioned = false;
+                            }
                             type = types_.class_of(type) == TypeClass::access
                                 ? types_.designated(type) : Type { };
                             continue;
@@ -2292,6 +2305,11 @@ private:
                         object->element_positions = std::move(positions);
                     }
                     object->element_suffixes = element_suffixes;
+                    object->all_suffixes = positioned ? all_suffixes : 0U;
+                    if (parts.size() < 256U) {
+                        object->part_count = static_cast<std::uint8_t>(parts.size());
+                        object->object_parts = static_cast<std::uint8_t>(consumed);
+                    }
                     result.list.push_back(std::move(*object));
                     return result;
                 }
@@ -3763,6 +3781,9 @@ private:
                     // `rec.field(a to b)` select (Name::element_positions).
                     meaning.element_positions = prefix->element_positions;
                     meaning.element_suffixes = prefix->element_suffixes;
+                    meaning.all_suffixes = prefix->all_suffixes;
+                    meaning.part_count = prefix->part_count;
+                    meaning.object_parts = prefix->object_parts;
                     meaning.cost = *cost;
                     meaning.operands = { want };
                     meaning.formals.resize(1U, vhdl::no_formal);
@@ -3781,6 +3802,9 @@ private:
                     // `rec.field(i)` select (Name::element_positions).
                     meaning.element_positions = prefix->element_positions;
                     meaning.element_suffixes = prefix->element_suffixes;
+                    meaning.all_suffixes = prefix->all_suffixes;
+                    meaning.part_count = prefix->part_count;
+                    meaning.object_parts = prefix->object_parts;
                     for (std::size_t dimension { }; dimension < e.operands.size(); ++dimension) {
                         const auto want = index_of(type, dimension);
                         const auto cost = operand_cost(e.operands[dimension], want);
@@ -5798,8 +5822,14 @@ private:
     /// typing accepts has its stored position; a gap aborts.
     void store_element_positions(Expression& e, const Meaning& meaning)
     {
-        if (e.referenced_name && !meaning.element_positions.empty()) {
+        if (e.referenced_name
+            && (!meaning.element_positions.empty() || meaning.all_suffixes != 0U)) {
             e.referenced_name->element_positions = meaning.element_positions;
+            e.referenced_name->all_suffixes = meaning.all_suffixes;
+        }
+        if (e.referenced_name && meaning.part_count != 0U) {
+            e.referenced_name->part_count = meaning.part_count;
+            e.referenced_name->object_parts = meaning.object_parts;
         }
         if (semantic::lookup_verify_enabled() && meaning.element_suffixes != 0U
             && (!e.referenced_name

@@ -4,6 +4,7 @@
 #include "lowerer_internal.hpp"
 
 #include "fsim/support/vhdl_identifier.hpp"
+#include <cstdio>
 #include <array>
 
 #include <algorithm>
@@ -364,7 +365,9 @@ bool vhdl_static_signal_name(
     const auto& source = *expression->vhdl;
     using Kind = semantic::vhdl::ExpressionKind;
     if (source.kind == Kind::name) {
-        return depth != 0U || source.text.find('.') != std::string::npos;
+        // A selected name of an element (`r.f`); an expanded name of a
+        // whole signal (`pkg.s`) is the signal itself (8.3).
+        return depth != 0U || elaboration_detail::vhdl_selects_subelement(source);
     }
     if ((source.kind != Kind::index && source.kind != Kind::slice)
         || source.operands.size() < 2U) {
@@ -440,8 +443,7 @@ bool vhdl_conversion_actual(
                     return operand && operand->vhdl != nullptr
                         && operand->vhdl->kind
                             == semantic::vhdl::ExpressionKind::name
-                        && operand->vhdl->text.find_first_of(".(")
-                            == std::string::npos;
+                        && !elaboration_detail::vhdl_selects_subelement(*operand->vhdl);
                 }
                 // A type conversion or conversion function of a signal name
                 // (`p(3 downto 2) => std_ulogic_vector(s)`).
@@ -461,7 +463,7 @@ bool vhdl_conversion_actual(
                     || vhdl_static_signal_name(
                         specialization, association.value)
                     || (kind == semantic::vhdl::ExpressionKind::name
-                        && value->vhdl->text.find('.') == std::string::npos);
+                        && !elaboration_detail::vhdl_selects_subelement(*value->vhdl));
             });
     };
     if (expression && expression->vhdl != nullptr
@@ -1216,7 +1218,14 @@ bool HierarchyBuilder::lower_compiled_vhdl_binding_formal_conversions(
         return compiled_source_span(*compiled_,
             association.source.valid() ? association.source : record.source);
     };
-    const auto child_signal = [&](const std::string_view name)
+    // The bound entity's port in the child instance, by its declaration in
+    // the child's occurrence (gate BE H6); the path only verifies it.
+    const auto child_occurrence = context.working_occurrence
+        ? design_.occurrences_.child(OccurrenceChildKey {
+              *context.working_occurrence, OccurrenceKind::instance,
+              record.id.value(), { } })
+        : std::nullopt;
+    const auto text_child_signal = [&](const std::string_view name)
         -> std::optional<SignalId> {
         const auto path = context.child_path + "." + std::string { name };
         if (const auto found = design_.signal_by_name_.find(path);
@@ -1259,9 +1268,30 @@ bool HierarchyBuilder::lower_compiled_vhdl_binding_formal_conversions(
                 ? specialization.find_declaration(
                       *choice->vhdl->referenced_name->selected)
                 : std::nullopt;
-            const auto formal = port && port->vhdl != nullptr
-                ? child_signal(port->vhdl->name)
-                : std::nullopt;
+            std::optional<SignalId> formal;
+            if (port && port->vhdl != nullptr && child_occurrence) {
+                if (const auto* const found = find_occurrence_storage(
+                        design_.occurrences_, design_.declaration_signals_,
+                        child_occurrence, port->vhdl->id,
+                        StorageRole::value)) {
+                    formal = *found;
+                }
+                if (semantic::lookup_verify_enabled()) {
+                    if (const auto text = text_child_signal(port->vhdl->name);
+                        text && text != formal) {
+                        std::fprintf(stderr,
+                            "binding conversion port '%s.%s': keyed %d, "
+                            "path %u\n",
+                            context.child_path.c_str(),
+                            port->vhdl->name.c_str(),
+                            formal ? static_cast<int>(*formal) : -1,
+                            static_cast<unsigned>(*text));
+                        semantic::lookup_mismatch("binding conversion port");
+                    }
+                }
+            }
+            // Without the child's occurrence the port has no signal here:
+            // the path text never decided (gate BE H6 close-out).
             // The local port the conversion drives: the element's value.
             const auto value = specialization.find_expression(element.value);
             const auto local = value && value->vhdl != nullptr

@@ -50,26 +50,6 @@ inline constexpr std::array<char, 5U> vital_default_result_map_values {
             || entry->name == Name::std_ulogic_vector);
 }
 
-// Whether a name is unqualified or selected from `package`, optionally
-// through library IEEE.
-[[nodiscard]] inline bool has_vital_package_qualification(
-    const std::string_view name, const std::string_view package)
-{
-    const auto member_separator = name.find_last_of('.');
-    if (member_separator == std::string_view::npos) {
-        return true;
-    }
-    const auto owner = name.substr(0U, member_separator);
-    const auto package_separator = owner.find_last_of('.');
-    if (package_separator == std::string_view::npos) {
-        return elaboration_detail::equal_ignoring_ascii_case(owner, package);
-    }
-    return elaboration_detail::equal_ignoring_ascii_case(
-               owner.substr(package_separator + 1U), package)
-        && elaboration_detail::equal_ignoring_ascii_case(
-            owner.substr(0U, package_separator), "ieee");
-}
-
 // The simple name of the enumeration literal a name expression denotes.
 [[nodiscard]] inline std::optional<std::string_view> vital_literal_name(
     const semantic::vhdl::Expression& expression)

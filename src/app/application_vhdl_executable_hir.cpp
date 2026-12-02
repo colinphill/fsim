@@ -181,6 +181,9 @@ class VhdlExecutableBuilder final {
       if (input.vhdl_attribute_signature) {
           output.attribute_signature = signature(*input.vhdl_attribute_signature);
       }
+      if (input.vhdl_not_a_name && !input.name_components.empty()) {
+          output.external_pathname = vhdl_external_pathname(input);
+      }
       if (input.kind == frontend::ExpressionKind::Call
           && input.marker == support::ExpressionMarker::vhdl_external
           && input.operands.size() == 2U

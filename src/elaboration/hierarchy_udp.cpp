@@ -982,13 +982,17 @@ bool HierarchyBuilder::instantiate_compiled_udp(
                 name = selected->systemverilog->name;
             }
         }
-        const auto found = parent_signals.find(name);
-        if (found == parent_signals.end()
-            || found->second >= design_.signal_info_.size()
-            || design_.signal_info_[found->second].width != 1U) {
+        // By the declaration the name is bound to (gate BE H6).
+        const auto found = bound_systemverilog_object(parent_signals,
+            record.referenced_name ? record.referenced_name->selected
+                                   : std::nullopt,
+            name, "udp scalar terminal");
+        if (!found
+            || *found >= design_.signal_info_.size()
+            || design_.signal_info_[*found].width != 1U) {
             return std::nullopt;
         }
-        return found->second;
+        return *found;
     };
     std::vector<SignalId> inputs;
     std::vector<bool> direct_inputs;
@@ -1088,9 +1092,13 @@ bool HierarchyBuilder::instantiate_compiled_udp(
                 name = declaration_record->systemverilog->name;
             }
         }
-        const auto found = parent_signals.find(name);
-        if (found == parent_signals.end()
-            || found->second >= design_.signal_info_.size()) {
+        // By the declaration the name is bound to (gate BE H6).
+        const auto found = bound_systemverilog_object(parent_signals,
+            record.referenced_name ? record.referenced_name->selected
+                                   : std::nullopt,
+            name, "udp array terminal");
+        if (!found
+            || *found >= design_.signal_info_.size()) {
             report(
                 "FSIM-ELAB-HIR-001",
                 "compiled UDP terminal '" + name
@@ -1098,9 +1106,9 @@ bool HierarchyBuilder::instantiate_compiled_udp(
                 compiled_source_span(*compiled_, association_source));
             return std::nullopt;
         }
-        const auto& info = design_.signal_info_[found->second];
+        const auto& info = design_.signal_info_[*found];
         if (info.width == 1U) {
-            return SelectedArrayTerminal { found->second, 0U, false };
+            return SelectedArrayTerminal { *found, 0U, false };
         }
         if (info.width != instance.array_indices.size()
             || !info.packed_range) {
@@ -1130,7 +1138,7 @@ bool HierarchyBuilder::instantiate_compiled_udp(
             return std::nullopt;
         }
         return SelectedArrayTerminal {
-            found->second, static_cast<std::uint32_t>(offset), true
+            *found, static_cast<std::uint32_t>(offset), true
         };
     };
 
@@ -1144,6 +1152,9 @@ bool HierarchyBuilder::instantiate_compiled_udp(
         result.set_vhdl_lowering_index(
             &vhdl_lowering_index_);
         result.set_specialized_hir_unit(&specialization);
+        // The terminals' actuals are expressions of the instantiating
+        // scope (IEEE 1800-2023 29.8; gate BE H6).
+        result.set_occurrence(owner);
         return result;
     };
 
@@ -1483,13 +1494,17 @@ void HierarchyBuilder::record_verilog_primitives(
                 name = selected->systemverilog->name;
             }
         }
-        const auto found = signals.find(name);
-        if (found == signals.end()
-            || found->second >= design_.signal_info_.size()) {
+        // By the declaration the name is bound to (gate BE H6).
+        const auto found = bound_systemverilog_object(signals,
+            record.referenced_name ? record.referenced_name->selected
+                                   : std::nullopt,
+            name, "udp terminal selection");
+        if (!found
+            || *found >= design_.signal_info_.size()) {
             return result;
         }
         const auto selection = resolve_verilog_specify_selection(
-            expression, found->second, design_.signal_info_[found->second],
+            expression, *found, design_.signal_info_[*found],
             specialization);
         if (selection) {
             result.signal = selection->signal;

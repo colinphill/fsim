@@ -14959,10 +14959,11 @@ private:
                     Storage::enumeration, "std", "standard");
                 break;
             case SD::file_open_kind: {
-                // READ_WRITE_MODE came with VHDL-2008 (16.3).
+                // READ_WRITE_MODE came with VHDL-2019 (IEEE 1076-2019
+                // 16.3; 1076-2008 16.3 has three literals; found F-BE-19).
                 std::vector<std::string> modes { "READ_MODE", "WRITE_MODE",
                     "APPEND_MODE" };
-                if (standard_revision() >= 2008) {
+                if (standard_revision() >= 2019) {
                     modes.emplace_back("READ_WRITE_MODE");
                 }
                 type = enumeration("FILE_OPEN_KIND", std::move(modes),

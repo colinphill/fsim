@@ -220,6 +220,22 @@ struct VhdlTargetSpelling {
     return true;
 }
 
+/// Whether `alias` is the root alias of an extended VHDL top: the decoded
+/// name of the extended unit (`\a.b\`) a `vhdl:[lib.]unit[(arch)]` target
+/// names. An extended identifier may hold any graphic character (IEEE
+/// 1076-2008 15.4.3), so such a top is its own root as an extended instance
+/// label is (gate BE H6 risk probe s03).
+[[nodiscard]] inline bool vhdl_extended_target_alias(
+    const std::string_view target, const std::string_view alias)
+{
+    constexpr std::string_view prefix { "vhdl:" };
+    VhdlTargetSpelling spelling;
+    return target.starts_with(prefix)
+        && split_vhdl_target(target.substr(prefix.size()), spelling)
+        && is_extended_vhdl_identifier(spelling.unit)
+        && decode_vhdl_identifier(spelling.unit) == alias;
+}
+
 /// Whether two spellings denote the same identifier.
 [[nodiscard]] constexpr bool same_vhdl_identifier(
     const std::string_view left, const std::string_view right) noexcept

@@ -397,7 +397,38 @@ std::optional<VhdlContextItem> VhdlParser::parse_context_item()
         }
     }
     item.span = span_from(start, previous());
+    if (item.kind == VhdlContextItemKind::UseClause && !malformed) {
+        use_vhdl_external_aliases(item);
+    }
     return item;
+}
+
+void VhdlParser::use_vhdl_external_aliases(const VhdlContextItem& item)
+{
+    auto& visible = vhdl_external_alias_units_ == 0U
+        ? vhdl_context_external_aliases_
+        : vhdl_external_aliases_;
+    for (const auto& name : item.selected_names) {
+        // `[library.]package.all` or `[library.]package.alias`.
+        const auto parts = support::split_vhdl_selected_name(name);
+        if (parts.size() < 2U) {
+            continue;
+        }
+        const auto package = vhdl_primary_external_aliases_.find(
+            std::string { parts[parts.size() - 2U] });
+        if (package == vhdl_primary_external_aliases_.end()) {
+            continue;
+        }
+        const std::string suffix { parts.back() };
+        if (suffix == "all") {
+            for (const auto& [alias, expression] : package->second) {
+                visible.insert_or_assign(alias, expression);
+            }
+        } else if (const auto alias = package->second.find(suffix);
+                   alias != package->second.end()) {
+            visible.insert_or_assign(alias->first, alias->second);
+        }
+    }
 }
 
 Token VhdlParser::expect_identifier(std::string_view description)
@@ -441,6 +472,7 @@ bool VhdlParser::require_vhdl_standard(const Token& token,
 
 DesignUnit VhdlParser::parse_context_declaration(const Token& start)
 {
+    ExternalAliasUnit external_aliases { *this };
     DesignUnit unit;
     const VhdlDeclarationIndexes::Frame unit_declarations{
         declaration_indexes_, unit};
@@ -511,6 +543,7 @@ DesignUnit VhdlParser::parse_package(const Token& start, const bool body)
 {
     vhdl_named_types_.clear();
     vhdl_named_type_kinds_.clear();
+    ExternalAliasUnit external_aliases { *this };
     DesignUnit unit;
     const VhdlDeclarationIndexes::Frame unit_declarations{
         declaration_indexes_, unit};
@@ -525,6 +558,9 @@ DesignUnit VhdlParser::parse_package(const Token& start, const bool body)
         // unit until elaboration merges its bounded subprogram bodies.
         unit.primary_name = unit.name;
         unit.vhdl_extended_primary_name = unit.vhdl_extended_name;
+        external_aliases.secondary_of(unit.name);
+    } else {
+        external_aliases.primary(unit.name);
     }
     expect_keyword("is", true, "FSIM-VHDL-PARSE-086");
     while (!at_end() && !keyword("end", 0, true)) {
@@ -747,6 +783,7 @@ DesignUnit VhdlParser::parse_entity(const Token& start)
 {
     vhdl_named_types_.clear();
     vhdl_named_type_kinds_.clear();
+    ExternalAliasUnit external_aliases { *this };
     DesignUnit unit;
     const VhdlDeclarationIndexes::Frame unit_declarations{
         declaration_indexes_, unit};
@@ -754,6 +791,7 @@ DesignUnit VhdlParser::parse_entity(const Token& start)
     unit.language = Language::Vhdl2008;
     const auto name = expect_identifier("entity name");
     unit.name = vhdl_name(name.text);
+    external_aliases.primary(unit.name);
     unit.vhdl_extended_name = support::is_extended_vhdl_identifier(name.text);
     expect_keyword("is", true, "FSIM-VHDL-PARSE-002");
 
@@ -1938,6 +1976,7 @@ DesignUnit VhdlParser::parse_architecture(const Token& start)
 {
     vhdl_named_types_.clear();
     vhdl_named_type_kinds_.clear();
+    ExternalAliasUnit external_aliases { *this };
     DesignUnit unit;
     const VhdlDeclarationIndexes::Frame unit_declarations{
         declaration_indexes_, unit};
@@ -1949,6 +1988,7 @@ DesignUnit VhdlParser::parse_architecture(const Token& start)
     expect_keyword("of", true, "FSIM-VHDL-PARSE-014");
     const auto entity = expect_identifier("entity name");
     unit.primary_name = vhdl_name(entity.text);
+    external_aliases.secondary_of(unit.primary_name);
     unit.vhdl_extended_primary_name
         = support::is_extended_vhdl_identifier(entity.text);
     expect_keyword("is", true, "FSIM-VHDL-PARSE-015");

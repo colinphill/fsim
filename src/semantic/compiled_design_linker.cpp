@@ -1703,6 +1703,58 @@ std::string reference_library(
     return std::string { text.substr(0, separator) };
 }
 
+// The library and unit of a VHDL `[library.]unit` reference spelling, split
+// at the selected-name dots outside extended identifiers (IEEE 1076-2008
+// 8.3, 15.4.3): `work.\a.b\` is unit `\a.b\` of `work`, never unit `b\`
+// (gate BE H6 risk probes v09/v10). A name of more parts keeps its first
+// as the library and its last as the unit, as the plain split did.
+// Each part is in the form unit_key gives a unit name: a basic identifier
+// folded, an extended one as written.
+std::string vhdl_reference_part(const std::string_view part)
+{
+    return support::is_extended_vhdl_identifier(part)
+        ? std::string { part }
+        : support::ascii_lower(part);
+}
+
+std::pair<std::string, std::string> vhdl_reference_parts(
+    const std::string_view text, const std::string_view owner_library)
+{
+    const auto parts = support::split_vhdl_selected_name(text);
+    if (parts.empty()) {
+        return { std::string { normalized_library(owner_library) },
+            std::string { text } };
+    }
+    return { parts.size() >= 2U
+            ? vhdl_reference_part(parts.front())
+            : std::string { normalized_library(owner_library) },
+        vhdl_reference_part(parts.back()) };
+}
+
+// add_reference for a VHDL name (vhdl_reference_parts).
+void add_vhdl_reference(std::vector<CompiledReference>& output,
+    const CompiledReferenceKind kind, const UnitId owner,
+    const std::string_view owner_library, const vhdl::Name& name,
+    const SourceSpanId source, const std::string_view secondary = {})
+{
+    const auto spelling = name.canonical.empty()
+        ? std::string_view { name.spelling }
+        : std::string_view { name.canonical };
+    if (spelling.empty()) {
+        return;
+    }
+    auto [library, unit] = vhdl_reference_parts(spelling, owner_library);
+    output.push_back(CompiledReference {
+        kind,
+        owner,
+        std::move(library),
+        std::move(unit),
+        std::string { secondary },
+        source,
+        std::nullopt,
+    });
+}
+
 template <typename Name>
 void add_reference(std::vector<CompiledReference>& output,
     const CompiledReferenceKind kind, const UnitId owner,
@@ -1940,6 +1992,25 @@ bool reference_name_matches(
             && vhdl::unit_name_matches(*package, reference.name)
             && (reference.secondary_name.empty()
                 || equals(unit.secondary_name, reference.secondary_name));
+    }
+    // A VHDL unit stores its decoded names with extended flags; a reference
+    // names it in the lexical form (an extended identifier as written), so
+    // the two compare as identities (IEEE 1076-2008 15.4.3; gate BE H6 risk
+    // probe v09).
+    if (vhdl) {
+        if (const auto* const record = hir.vhdl(unit.id)) {
+            if (unit.kind == UnitKind::vhdl_architecture) {
+                return !reference.secondary_name.empty()
+                    && support::vhdl_name_matches_spelling(
+                        record->primary_name, record->extended_primary_name,
+                        reference.name)
+                    && support::vhdl_name_matches_spelling(record->name,
+                        record->extended_name, reference.secondary_name);
+            }
+            return vhdl::unit_name_matches(*record, reference.name)
+                && (reference.secondary_name.empty()
+                    || equals(unit.secondary_name, reference.secondary_name));
+        }
     }
     if (unit.kind == UnitKind::vhdl_architecture) {
         return equals(unit.secondary_name, reference.name)
@@ -2614,11 +2685,12 @@ void add_vhdl_entity_instance_references(
     const SourceSpanId source)
 {
     const auto [entity, architecture] = vhdl_entity_aspect(target);
+    const auto [library, unit] = vhdl_reference_parts(entity, owner_library);
     references.push_back(CompiledReference {
         CompiledReferenceKind::entity,
         owner,
-        reference_library(entity, owner_library),
-        reference_name(entity),
+        library,
+        unit,
         {},
         source,
         std::nullopt,
@@ -2629,8 +2701,8 @@ void add_vhdl_entity_instance_references(
     references.push_back(CompiledReference {
         CompiledReferenceKind::architecture,
         owner,
-        reference_library(entity, owner_library),
-        reference_name(entity),
+        library,
+        unit,
         std::string { architecture },
         source,
         std::nullopt,
@@ -3108,18 +3180,18 @@ void add_vhdl_binding_references(const VhdlUnitIndex& units,
     const vhdl::BindingIndication& binding)
 {
     if (binding.kind == vhdl::BindingKind::entity) {
-        add_reference(references, CompiledReferenceKind::entity,
+        add_vhdl_reference(references, CompiledReferenceKind::entity,
             owner, owner_library, binding.entity, binding.source);
         if (!binding.architecture.empty()) {
-            add_reference(references, CompiledReferenceKind::architecture,
-                owner, owner_library, binding.entity, binding.source,
-                binding.architecture);
+            add_vhdl_reference(references,
+                CompiledReferenceKind::architecture, owner, owner_library,
+                binding.entity, binding.source, binding.architecture);
         } else {
             add_vhdl_default_architecture_references(
                 units, references, owner, owner_library, binding);
         }
     } else if (binding.kind == vhdl::BindingKind::configuration) {
-        add_reference(references, CompiledReferenceKind::configuration,
+        add_vhdl_reference(references, CompiledReferenceKind::configuration,
             owner, owner_library, binding.configuration, binding.source);
     }
 }
@@ -3916,6 +3988,22 @@ void mark_projected_package_member_use(
     }
 }
 
+// The name whose resolution a name expression's package member use keeps:
+// its referenced name, or, for a scoped member select (`pkg::obj.m`, 7.2,
+// 26.3) whose dotted referenced name selects nothing, the name of the item
+// it selects from (gate BE H6). Saving and restoring pick it alike.
+template <typename ExpressionRecord>
+auto& systemverilog_package_use_name(ExpressionRecord& expression)
+{
+    auto& referenced = *expression.referenced_name;
+    if (!referenced.selected && referenced.overloads.empty()
+        && expression.member_select && expression.item_member
+        && !expression.item_member->components.empty()) {
+        return expression.item_member->components.front().name;
+    }
+    return referenced;
+}
+
 std::vector<CompiledReference> project_systemverilog_package_member_uses(
     const CompiledDesign& design, const Projection& projection)
 {
@@ -4073,7 +4161,8 @@ std::vector<CompiledReference> project_systemverilog_package_member_uses(
                 || expression.kind == sv::ExpressionKind::name)
             && expression.referenced_name) {
             append_use(expression.scope, expression.source,
-                *expression.referenced_name, expression.id, std::nullopt);
+                systemverilog_package_use_name(expression), expression.id,
+                std::nullopt);
         }
     }
     for (const auto& statement : design.systemverilog_hir.statements()) {
@@ -4259,7 +4348,8 @@ void restore_systemverilog_package_member_uses(CompiledDesign& design)
             auto& record
                 = design.systemverilog_hir.mutable_expressions()[position];
             if (record.referenced_name) {
-                restore_name(*record.referenced_name, use, callsite);
+                restore_name(systemverilog_package_use_name(record), use,
+                    callsite);
             }
         }
     }
@@ -4529,11 +4619,13 @@ void link_vhdl_entity_instances(CompiledDesign& design)
                 const auto [entity, architecture]
                     = vhdl_entity_aspect(instance.target);
                 (void)architecture;
+                auto [entity_library, entity_unit]
+                    = vhdl_reference_parts(entity, unit.library);
                 const CompiledReference wanted {
                     CompiledReferenceKind::entity,
                     unit.id,
-                    reference_library(entity, unit.library),
-                    reference_name(entity),
+                    std::move(entity_library),
+                    std::move(entity_unit),
                     {},
                     instance.source,
                     std::nullopt,
@@ -4651,21 +4743,28 @@ void refresh_compiled_design_metadata(CompiledDesign& design)
                       == vhdl::DeclarationForm::generic_function_instance
                   || declaration.form
                       == vhdl::DeclarationForm::generic_procedure_instance) {
-                  auto template_name = declaration.package->template_name;
-                  const auto spelling
-                      = std::string { template_name.text() };
-                  const auto separator = spelling.rfind('.');
-                  if (separator == std::string::npos) {
+                  // `[lib.]pkg.subprogram`: the package is the part before
+                  // the last, split outside extended identifiers and kept
+                  // as written (8.3, 15.4.3; gate BE H6).
+                  const auto parts = support::split_vhdl_selected_name(
+                      declaration.package->template_name.text());
+                  if (parts.size() < 2U) {
                       return;
                   }
-                  template_name.spelling = spelling.substr(0U, separator);
-                  template_name.canonical
-                      = support::ascii_lower(template_name.spelling);
-                  add_reference(references, CompiledReferenceKind::package,
-                      owner, library, template_name, declaration.source);
+                  references.push_back(CompiledReference {
+                      CompiledReferenceKind::package,
+                      owner,
+                      parts.size() >= 3U
+                          ? vhdl_reference_part(parts.front())
+                          : std::string { normalized_library(library) },
+                      vhdl_reference_part(parts[parts.size() - 2U]),
+                      {},
+                      declaration.source,
+                      std::nullopt,
+                  });
                   return;
               }
-              add_reference(references, CompiledReferenceKind::package,
+              add_vhdl_reference(references, CompiledReferenceKind::package,
                   owner, library, declaration.package->template_name,
                   declaration.source);
           };
@@ -4798,7 +4897,7 @@ void refresh_compiled_design_metadata(CompiledDesign& design)
             continue;
         }
         if (instance.configuration) {
-            add_reference(references,
+            add_vhdl_reference(references,
                 CompiledReferenceKind::configuration,
                 owner->id, owner->library, instance.target,
                 instance.source);

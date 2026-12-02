@@ -32,6 +32,12 @@ struct StorageKey {
         /// found by that declaration, never by its simple name, which an
         /// inner declaration may hide.
         vhdl_object,
+        /// A SystemVerilog object a scope binds (a variable, net, port or
+        /// parameter kept as storage): `declarations` holds its declaration;
+        /// `name` is empty. A name denotes the declaration analysis bound
+        /// it to (IEEE 1800-2023 23.9), so the builder finds the object by
+        /// that declaration, never by its spelling (gate BE H6).
+        systemverilog_object,
     };
 
     Kind kind { };

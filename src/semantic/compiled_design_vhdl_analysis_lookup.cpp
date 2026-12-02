@@ -1155,8 +1155,20 @@ Denotation Lookup::denote(const support::SymbolId designator,
             break;
         }
         const auto* const named = regions_.design().find_scope(current);
+        // The construct's identifier (15.4.3): a label as written, a unit's
+        // name with its extended flag (the root scope of an entity or
+        // architecture), so `\E\` names only the extended entity.
+        const auto named_symbol = [&] {
+            const auto unit = regions_.design().find_unit(named->unit);
+            if (named->spelling.empty() && unit && unit->vhdl != nullptr
+                && unit->vhdl->scope == named->id) {
+                return unit_name_symbol(unit->vhdl->name,
+                    unit->vhdl->extended_name);
+            }
+            return scope_label_symbol(*named);
+        };
         if ((named != nullptr && named->role == ScopeRole::named
-                && support::vhdl_symbol(named->name) == designator)
+                && named_symbol() == designator)
             || region->label == designator) {
             Denotation result;
             result.kind = Denotation::Kind::region;
