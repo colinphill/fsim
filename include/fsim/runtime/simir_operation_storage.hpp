@@ -45,7 +45,7 @@ using SignalOperationGroup = OperationGroup<ReadSignal, SignalEvent, SignalLastV
     WriteProjectedDynamicSlice,
     WriteProjectedWaveformDynamicSlice, SignalLastActive,
     SignalDriving, SignalDrivingValue, ReadSimulationTime,
-    VitalTimingCheck, VitalDelay,
+    VitalDelay,
     WriteInertialDynamicPartSlice, WriteDelayed, WriteNetDelay,
     EventArrayElement>;
 
@@ -104,6 +104,12 @@ using ClassOperationGroup = OperationGroup<
     ClassStaticPropertyRead, ClassStaticPropertyWrite,
     ClassStaticMethodCall>;
 
+// A VITAL timing check carries its limits, limit registers, element
+// selections and report names (IEEE 1076.4-2000 8.2): boxed in a group of
+// its own, so the signal operations' box keeps their size instead of the
+// check's (gate BE F-BE-G-PERFGEN).
+using VitalOperationGroup = OperationGroup<VitalTimingCheck>;
+
 template <typename Alternative, typename Variant>
 struct VariantContains;
 
@@ -124,7 +130,8 @@ inline constexpr bool is_operation_alternative_v = operation_group_contains_v<Al
     || operation_group_contains_v<Alternative, SchedulingOperationGroup>
     || operation_group_contains_v<Alternative, ControlOperationGroup>
     || operation_group_contains_v<Alternative, OutputOperationGroup>
-    || operation_group_contains_v<Alternative, ClassOperationGroup>;
+    || operation_group_contains_v<Alternative, ClassOperationGroup>
+    || operation_group_contains_v<Alternative, VitalOperationGroup>;
 
 template <typename Alternative>
 struct OperationGroupSelector {
@@ -159,7 +166,11 @@ struct OperationGroupSelector {
                                     operation_group_contains_v<
                                         Type, OutputOperationGroup>,
                                     OutputOperationGroup,
-                                    ClassOperationGroup>>>>>>>>;
+                                    std::conditional_t<
+                                        operation_group_contains_v<
+                                            Type, ClassOperationGroup>,
+                                        ClassOperationGroup,
+                                        VitalOperationGroup>>>>>>>>>;
 };
 
 template <typename Alternative>
@@ -173,7 +184,8 @@ inline constexpr bool boxed_operation_group_v
     || std::is_same_v<Group, ContainerOperationGroup>
     || std::is_same_v<Group, FileOperationGroup>
     || std::is_same_v<Group, OutputOperationGroup>
-    || std::is_same_v<Group, ClassOperationGroup>;
+    || std::is_same_v<Group, ClassOperationGroup>
+    || std::is_same_v<Group, VitalOperationGroup>;
 
 template <typename Group>
 struct BoxedOperationGroup {
@@ -224,7 +236,8 @@ struct Operation {
         OperationStorageFor<SchedulingOperationGroup>,
         OperationStorageFor<ControlOperationGroup>,
         OperationStorageFor<OutputOperationGroup>,
-        OperationStorageFor<ClassOperationGroup>>;
+        OperationStorageFor<ClassOperationGroup>,
+        OperationStorageFor<VitalOperationGroup>>;
 
     Storage storage;
 
@@ -334,6 +347,7 @@ static_assert(
         + std::variant_size_v<ControlOperationGroup::Storage>
         + std::variant_size_v<OutputOperationGroup::Storage>
         + std::variant_size_v<ClassOperationGroup::Storage>
+        + std::variant_size_v<VitalOperationGroup::Storage>
     == 207);
 
 template <typename Alternative>

@@ -1990,6 +1990,7 @@ namespace codec_detail {
     void write_operation_group(Writer& writer, const runtime::simir::ControlOperationGroup& group);
     void write_operation_group(Writer& writer, const runtime::simir::OutputOperationGroup& group);
     void write_operation_group(Writer& writer, const runtime::simir::ClassOperationGroup& group);
+    void write_operation_group(Writer& writer, const runtime::simir::VitalOperationGroup& group);
 
     bool read_operation_group(Reader& reader, runtime::simir::ValueOperationGroup& group);
     bool read_operation_group(Reader& reader, runtime::simir::SignalOperationGroup& group);
@@ -2000,6 +2001,7 @@ namespace codec_detail {
     bool read_operation_group(Reader& reader, runtime::simir::ControlOperationGroup& group);
     bool read_operation_group(Reader& reader, runtime::simir::OutputOperationGroup& group);
     bool read_operation_group(Reader& reader, runtime::simir::ClassOperationGroup& group);
+    bool read_operation_group(Reader& reader, runtime::simir::VitalOperationGroup& group);
 
     // Keep the initial allocation bounded: the hint is intended to eliminate
     // geometric string growth for the common artifact payload, not to reserve

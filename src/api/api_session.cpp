@@ -519,8 +519,9 @@ std::optional<ScopeObjectKind> debug_scope_kind(
       if (!scope.instance && !scope.object) {
         return std::nullopt;
       }
+      // A root scope's name is its whole path.
       if (!scope.parent && !has_synthetic_root(design)
-          && is_design_root(design, design.path(scope.path))) {
+          && is_design_root(design, scope.name)) {
         return std::nullopt;
       }
       return ScopeObjectKind::instance;
@@ -641,8 +642,13 @@ bool rebuild_debug_objects(Session& session) {
   // it there (gate BE H5).
   const auto& design_scopes = design.scopes();
   session.debug_scope_by_design_scope.resize(design_scopes.size());
+  // Each scope's path: its parent's and its own name (DesignIr::scope_path).
+  std::vector<std::string> design_scope_paths(design_scopes.size());
   for (std::size_t index = 0; index < design_scopes.size(); ++index) {
     const auto& scope = design_scopes[index];
+    design_scope_paths[index] = scope.parent
+        ? design_scope_paths[scope.parent->value()] + "." + scope.name
+        : scope.name;
     const auto parent = scope.parent
         ? session.debug_scope_by_design_scope[scope.parent->value()]
         : std::nullopt;
@@ -657,7 +663,7 @@ bool rebuild_debug_objects(Session& session) {
     ScopeObject debug;
     debug.kind = *kind;
     debug.parent_scope = parent;
-    debug.full_name = std::string { design.path(scope.path) };
+    debug.full_name = design_scope_paths[index];
     debug.name = scope.name;
     if (scope.object) {
       // A SystemC module instance.
@@ -818,7 +824,8 @@ bool rebuild_debug_objects(Session& session) {
     auto leaf = occurrence.name;
     if (occurrence.scope) {
       const auto& scope = design_scopes[occurrence.scope->value()];
-      const auto scope_path = design.path(scope.path);
+      const std::string_view scope_path
+          = design_scope_paths[occurrence.scope->value()];
       const std::string_view name = occurrence.name;
       if (name == scope_path) {
         leaf = scope.name;

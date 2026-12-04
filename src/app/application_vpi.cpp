@@ -2612,6 +2612,8 @@ SystemVerilogVpiPublishedDesign make_systemverilog_vpi_design(
     std::map<std::string, fsim_vpi_handle_v1, std::less<>> instance_paths;
     std::map<std::string, fsim_vpi_handle_v1, std::less<>> published_scopes;
     std::set<std::uint32_t> visiting_instances;
+    // The paths of the design scopes, each composed once (gate BE H5).
+    semantic::design::ScopePaths scope_paths { project.design_ir };
     // The design scopes strictly below `top` down to `scope`, outermost
     // first (gate BE H5); none when `scope` is not below `top`.
     const auto scopes_below = [&](const semantic::design::HierarchyScopeId top,
@@ -2992,8 +2994,7 @@ SystemVerilogVpiPublishedDesign make_systemverilog_vpi_design(
             if (between) {
                 for (const auto* const between_scope : *between) {
                     const std::string component { between_scope->name };
-                    prefix = std::string {
-                        project.design_ir.path(between_scope->path) };
+                    prefix = std::string { scope_paths(between_scope->id) };
                     if (const auto existing_scope
                         = published_scopes.find(prefix);
                         existing_scope != published_scopes.end()) {
@@ -4378,8 +4379,7 @@ SystemVerilogVpiPublishedDesign make_systemverilog_vpi_design(
             : std::nullopt;
         if (between) {
             for (const auto* const between_scope : *between) {
-                const std::string prefix {
-                    project.design_ir.path(between_scope->path) };
+                const std::string prefix { scope_paths(between_scope->id) };
                 if (const auto nested_object = published_paths.find(prefix);
                     nested_object != published_paths.end()) {
                     object_parent = nested_object->second.second;
@@ -4726,8 +4726,7 @@ SystemVerilogVpiPublishedDesign make_systemverilog_vpi_design(
         for (const auto* const between_scope :
             between ? *between
                     : std::vector<const semantic::design::HierarchyScope*> { }) {
-            const std::string prefix {
-                project.design_ir.path(between_scope->path) };
+            const std::string prefix { scope_paths(between_scope->id) };
             if (const auto nested_instance = instance_paths.find(prefix);
                 nested_instance != instance_paths.end()) {
                 parent = nested_instance->second;
@@ -5072,8 +5071,7 @@ SystemVerilogVpiPublishedDesign make_systemverilog_vpi_design(
         for (const auto* const between_scope :
             between ? *between
                     : std::vector<const semantic::design::HierarchyScope*> { }) {
-            const std::string prefix {
-                project.design_ir.path(between_scope->path) };
+            const std::string prefix { scope_paths(between_scope->id) };
             if (const auto nested_instance = instance_paths.find(prefix);
                 nested_instance != instance_paths.end()) {
                 parent = nested_instance->second;
@@ -5211,10 +5209,10 @@ SystemVerilogVpiPublishedDesign make_systemverilog_vpi_design(
         if (process.scope) {
             const auto& scopes = project.design_ir.scopes();
             const auto* scope = &scopes.at(process.scope->value());
-            if (project.design_ir.path(scope->path) == path && scope->parent) {
+            if (scope_paths(scope->id) == path && scope->parent) {
                 scope = &scopes.at(scope->parent->value());
             }
-            const auto scope_path = project.design_ir.path(scope->path);
+            const auto scope_path = scope_paths(scope->id);
             if (path.size() > scope_path.size()
                 && path.starts_with(scope_path)
                 && path[scope_path.size()] == '.') {

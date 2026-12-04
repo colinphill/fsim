@@ -2763,11 +2763,11 @@ private:
     // and the storage of each declaration in each occurrence, keyed by HIR
     // identity, never by path text. Cleared before the design is published.
     OccurrenceTable occurrences_;
-    std::unordered_map<DeclarationStorageKey, runtime::simir::SignalId,
+    boost::unordered_node_map<DeclarationStorageKey, runtime::simir::SignalId,
         DeclarationStorageKeyHash> declaration_signals_;
-    std::unordered_map<DeclarationStorageKey, runtime::simir::StringObjectId,
+    boost::unordered_node_map<DeclarationStorageKey, runtime::simir::StringObjectId,
         DeclarationStorageKeyHash> declaration_strings_;
-    std::unordered_map<DeclarationStorageKey,
+    boost::unordered_node_map<DeclarationStorageKey,
         runtime::simir::ContainerObjectId, DeclarationStorageKeyHash>
         declaration_containers_;
     // The occurrence each signal, string and container object was made in,

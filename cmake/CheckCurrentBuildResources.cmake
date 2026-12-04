@@ -90,6 +90,15 @@ string(REGEX REPLACE "^[^=]*=" "" FSIM_BOOST_INCLUDE_DIR
 if(NOT EXISTS "${FSIM_BOOST_INCLUDE_DIR}/boost/pfr/core.hpp")
   message(FATAL_ERROR "configured Boost.PFR header is unavailable")
 endif()
+file(STRINGS "${FSIM_BOOST_INCLUDE_DIR}/boost/version.hpp"
+  FSIM_BOOST_VERSION_LINE REGEX "^#define BOOST_VERSION [0-9]+")
+string(REGEX REPLACE "^#define BOOST_VERSION ([0-9]+).*$" "\\1"
+  FSIM_CONFIGURED_BOOST_VERSION "${FSIM_BOOST_VERSION_LINE}")
+if(NOT EXISTS
+    "${FSIM_BOOST_INCLUDE_DIR}/boost/unordered/unordered_flat_set.hpp"
+    OR NOT FSIM_CONFIGURED_BOOST_VERSION GREATER_EQUAL 109100)
+  message(FATAL_ERROR "configured Boost is not 1.91+ with Boost.Unordered")
+endif()
 
 execute_process(
   COMMAND "${FSIM_CTEST_COMMAND}" --test-dir "${FSIM_BINARY_DIR}"

@@ -28,6 +28,7 @@ FSIM_DEFINE_OPERATION_GROUP_CODEC(Scheduling)
 FSIM_DEFINE_OPERATION_GROUP_CODEC(Control)
 FSIM_DEFINE_OPERATION_GROUP_CODEC(Output)
 FSIM_DEFINE_OPERATION_GROUP_CODEC(Class)
+FSIM_DEFINE_OPERATION_GROUP_CODEC(Vital)
 
 #undef FSIM_DEFINE_OPERATION_GROUP_CODEC
 
@@ -74,6 +75,7 @@ bool read_operation(Reader& reader, runtime::simir::Operation& operation)
     case 6: return select_operation_group<runtime::simir::ControlOperationGroup>(reader, operation);
     case 7: return select_operation_group<runtime::simir::OutputOperationGroup>(reader, operation);
     case 8: return select_operation_group<runtime::simir::ClassOperationGroup>(reader, operation);
+    case 9: return select_operation_group<runtime::simir::VitalOperationGroup>(reader, operation);
     default: return reader.invalid_variant();
     }
 }
@@ -731,8 +733,7 @@ constexpr std::size_t kHierarchyPathHeaderBytes = 8U + 4U + 4U;
     if (!remap_records(records.instances)
         || !remap_records(records.objects)
         || !remap_records(records.conversions)
-        || !remap_records(records.boundaries)
-        || !remap_records(records.scopes)) {
+        || !remap_records(records.boundaries)) {
         diagnostics.error(std::string { kCode },
             "DesignIR path is absent from the canonical table");
         return std::nullopt;

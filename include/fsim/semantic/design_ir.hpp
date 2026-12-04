@@ -59,15 +59,17 @@ enum class HierarchyScopeKind : std::uint8_t {
     clocking_block,
 };
 
-/// A scope of the elaborated hierarchy (gate BE H5): its parent scope, its
-/// own name component as displayed (`g[1]`, an escaped identifier whole),
-/// and its hierarchical path.
+/// A scope of the elaborated hierarchy (gate BE H5): its parent scope and its
+/// own name component as displayed (`g[1]`, an escaped identifier whole).
+/// Its name is its path below its parent's path (a root's is its whole
+/// path), so no path is stored: DesignIr::scope_path joins the names. A
+/// design with many generate blocks would otherwise carry each block's
+/// full path in the hierarchy path table.
 struct HierarchyScope {
     HierarchyScopeId id;
     std::optional<HierarchyScopeId> parent;
     HierarchyScopeKind kind{HierarchyScopeKind::root};
     std::string name;
-    HierarchyPathId path;
     /// The instance occurrence this scope is (instances, roots, packages
     /// and primitive instances).
     std::optional<InstanceOccurrenceId> instance;
@@ -347,6 +349,9 @@ class DesignIr final {
 public:
     [[nodiscard]] const HierarchyPathTable& hierarchy_paths() const noexcept;
     [[nodiscard]] std::string_view path(HierarchyPathId id) const;
+    /// The hierarchical path of a scope: its ancestors' names and its own,
+    /// joined by '.'.
+    [[nodiscard]] std::string scope_path(HierarchyScopeId id) const;
     [[nodiscard]] HierarchyPathId top_path_id() const noexcept;
     [[nodiscard]] std::string_view top() const;
     [[nodiscard]] const std::vector<HierarchyPathId>& roots() const noexcept;
@@ -408,6 +413,18 @@ private:
     std::vector<Boundary> boundaries_;
     std::vector<HierarchyScope> scopes_;
     std::vector<ProcessAssertionControls> assertion_controls_;
+};
+
+/// The paths of a design's scopes, each composed once from its parent's
+/// (DesignIr::scope_path), for a reader that asks for many.
+class ScopePaths final {
+public:
+    explicit ScopePaths(const DesignIr& design);
+    [[nodiscard]] std::string_view operator()(HierarchyScopeId id);
+
+private:
+    const DesignIr& design_;
+    std::vector<std::optional<std::string>> paths_;
 };
 
 } // namespace fsim::semantic::design

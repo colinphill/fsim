@@ -4915,8 +4915,7 @@ private:
                 if (!scope || scope->value() >= design_ir.scopes().size()) {
                     return fsim_vpi_handle_v1 { };
                 }
-                auto handle = object(std::string { design_ir.path(
-                    design_ir.scopes()[scope->value()].path) });
+                auto handle = object(design_ir.scope_path(*scope));
                 for (const auto& block : blocks) {
                     if (handle == 0U) {
                         break;

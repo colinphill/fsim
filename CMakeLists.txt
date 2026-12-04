@@ -270,10 +270,35 @@ else()
   message(STATUS "fsim LLVM backend disabled by FSIM_LLVM_MODE=OFF")
 endif()
 
-# Portable owning-unit serialization uses Boost.PFR only as a compile-time
-# aggregate field enumerator. It contributes no runtime ABI and field order is
-# fixed by the fsim portable schema, so any installed PFR is sufficient.
+# Header-only Boost: portable owning-unit serialization uses Boost.PFR only as
+# a compile-time aggregate field enumerator (no runtime ABI; field order is
+# fixed by the fsim portable schema), and the elaboration occurrence and
+# declaration-storage tables use Boost.Unordered open-addressing containers
+# (gate BE F-BE-G-PERFGEN, owner 12-04). An installed Boost serves only from
+# 1.91 on: 1.83's unordered_node_map corrupts a non-empty map that an empty
+# one is copy-assigned to (owner 12-04: require 1.91+); otherwise the pinned
+# Boost is fetched.
+set(FSIM_BOOST_MINIMUM_VERSION 109100)
 find_path(FSIM_BOOST_PFR_INCLUDE_DIR boost/pfr/core.hpp)
+if(FSIM_BOOST_PFR_INCLUDE_DIR)
+  set(FSIM_BOOST_INSTALLED_VERSION 0)
+  if(EXISTS "${FSIM_BOOST_PFR_INCLUDE_DIR}/boost/version.hpp"
+      AND EXISTS
+        "${FSIM_BOOST_PFR_INCLUDE_DIR}/boost/unordered/unordered_flat_set.hpp")
+    file(STRINGS "${FSIM_BOOST_PFR_INCLUDE_DIR}/boost/version.hpp"
+      FSIM_BOOST_VERSION_LINE REGEX "^#define BOOST_VERSION [0-9]+")
+    string(REGEX REPLACE "^#define BOOST_VERSION ([0-9]+).*$" "\\1"
+      FSIM_BOOST_INSTALLED_VERSION "${FSIM_BOOST_VERSION_LINE}")
+  endif()
+  if(FSIM_BOOST_INSTALLED_VERSION LESS FSIM_BOOST_MINIMUM_VERSION)
+    message(STATUS "Boost at ${FSIM_BOOST_PFR_INCLUDE_DIR} "
+      "(${FSIM_BOOST_INSTALLED_VERSION}) is older than 1.91")
+    # Drop both the cache entry and any normal variable: a normal variable
+    # would shadow the cache entry the fetch below writes.
+    unset(FSIM_BOOST_PFR_INCLUDE_DIR CACHE)
+    unset(FSIM_BOOST_PFR_INCLUDE_DIR)
+  endif()
+endif()
 if(NOT FSIM_BOOST_PFR_INCLUDE_DIR)
   include(FetchContent)
   string(
@@ -291,12 +316,17 @@ if(NOT FSIM_BOOST_PFR_INCLUDE_DIR)
   )
   message(
     STATUS
-    "Boost.PFR was not found; fetching pinned Boost ${FSIM_BOOST_VERSION}"
+    "Boost 1.91+ was not found; fetching pinned Boost ${FSIM_BOOST_VERSION}"
   )
   FetchContent_MakeAvailable(fsim_boost)
   # The build-resource contract inspects the configured path from CMakeCache.
   set(FSIM_BOOST_PFR_INCLUDE_DIR "${fsim_boost_SOURCE_DIR}"
     CACHE PATH "Boost.PFR include directory" FORCE)
+endif()
+if(NOT IS_ABSOLUTE "${FSIM_BOOST_PFR_INCLUDE_DIR}"
+    OR NOT EXISTS "${FSIM_BOOST_PFR_INCLUDE_DIR}/boost/version.hpp")
+  message(FATAL_ERROR "Boost include directory '${FSIM_BOOST_PFR_INCLUDE_DIR}' "
+    "has no boost/version.hpp")
 endif()
 add_library(fsim_boost_pfr_headers INTERFACE)
 target_include_directories(
@@ -1091,8 +1121,10 @@ add_library(fsim::elaboration ALIAS fsim_elaboration)
 fsim_configure_subsystem_library(fsim_elaboration)
 target_link_libraries(
   fsim_elaboration
-  PUBLIC fsim_frontend fsim_runtime
-  PRIVATE fsim_boost_pfr_headers fsim_support
+  # The occurrence and declaration-storage tables in its public headers are
+  # Boost.Unordered containers.
+  PUBLIC fsim_frontend fsim_runtime fsim_boost_pfr_headers
+  PRIVATE fsim_support
 )
 
 # Artifact and library code is part of fsim_frontend, whose coverage

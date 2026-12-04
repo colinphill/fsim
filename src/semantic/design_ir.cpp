@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "fsim/semantic/design_ir.hpp"
 
+#include <optional>
+#include <string>
 #include <utility>
+#include <vector>
 
 namespace fsim::semantic::design {
 namespace {
@@ -27,6 +30,51 @@ const HierarchyPathTable& DesignIr::hierarchy_paths() const noexcept
 std::string_view DesignIr::path(const HierarchyPathId id) const
 {
     return hierarchy_paths_.view(id);
+}
+
+ScopePaths::ScopePaths(const DesignIr& design)
+    : design_ { design }
+    , paths_(design.scopes().size())
+{
+}
+
+std::string_view ScopePaths::operator()(const HierarchyScopeId id)
+{
+    const auto& scopes = design_.scopes();
+    // The scopes up to the nearest one already composed, innermost first.
+    std::vector<std::size_t> pending;
+    for (std::optional<HierarchyScopeId> at = id;
+         at && !paths_.at(at->value()); at = scopes[at->value()].parent) {
+        pending.push_back(at->value());
+    }
+    for (auto index = pending.rbegin(); index != pending.rend(); ++index) {
+        const auto& scope = scopes[*index];
+        paths_[*index] = scope.parent
+            ? *paths_[scope.parent->value()] + "." + scope.name
+            : scope.name;
+    }
+    return *paths_.at(id.value());
+}
+
+std::string DesignIr::scope_path(const HierarchyScopeId id) const
+{
+    // Outermost first: a scope's parent comes before it (valid()).
+    std::vector<const HierarchyScope*> chain;
+    std::size_t size = 0U;
+    for (std::optional<HierarchyScopeId> at = id; at;
+         at = scopes_.at(at->value()).parent) {
+        chain.push_back(&scopes_.at(at->value()));
+        size += chain.back()->name.size() + 1U;
+    }
+    std::string path;
+    path.reserve(size);
+    for (auto scope = chain.rbegin(); scope != chain.rend(); ++scope) {
+        if (!path.empty()) {
+            path.push_back('.');
+        }
+        path.append((*scope)->name);
+    }
+    return path;
 }
 
 HierarchyPathId DesignIr::top_path_id() const noexcept
@@ -153,11 +201,6 @@ bool DesignIr::rebind_path_table(HierarchyPathTable paths) noexcept
             return false;
         }
     }
-    for (const auto& scope : scopes_) {
-        if (!contains_path(scope.path, paths)) {
-            return false;
-        }
-    }
     hierarchy_paths_ = std::move(paths);
     return true;
 }
@@ -195,8 +238,7 @@ bool DesignIr::valid() const noexcept {
     // A scope's parent comes before it (gate BE H5).
     for (std::size_t index = 0; index < scopes_.size(); ++index) {
         const auto& item = scopes_[index];
-        if (item.id.value() != index
-            || !contains_path(item.path, hierarchy_paths_)
+        if (item.id.value() != index || item.name.empty()
             || (item.parent && item.parent->value() >= index)
             || (item.instance && !contains(*item.instance, instances_))
             || (item.object && !contains(*item.object, objects_))) {

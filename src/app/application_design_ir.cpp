@@ -854,6 +854,7 @@ class DesignIrBuilder final {
     };
     auto& scopes = result_.mutable_scopes();
     scopes.reserve(occurrences.size());
+    scope_paths_.reserve(occurrences.size());
     scope_of_occurrence_.assign(occurrences.size(), std::nullopt);
     for (std::size_t index = 0; index < occurrences.size(); ++index) {
       const auto& occurrence = occurrences.at(
@@ -872,7 +873,7 @@ class DesignIrBuilder final {
       }
       std::string name = occurrence.path;
       if (parent) {
-        const auto parent_path = paths_.view(scopes[parent->value()].path);
+        const auto parent_path = scope_paths_[parent->value()];
         if (occurrence.path.size() > parent_path.size() + 1U
             && occurrence.path.starts_with(parent_path)
             && occurrence.path[parent_path.size()] == '.') {
@@ -886,8 +887,8 @@ class DesignIrBuilder final {
       const auto id = di::HierarchyScopeId::from_index(
           static_cast<std::uint32_t>(scopes.size()));
       scopes.push_back({ id, parent, kind_of(occurrence.kind),
-          std::move(name), paths_.intern(occurrence.path),
-          instance_of[index], std::nullopt });
+          std::move(name), instance_of[index], std::nullopt });
+      scope_paths_.push_back(occurrence.path);
       scope_of_occurrence_[index] = id;
     }
     // The scopes of each specialization's VPI parameter assignments (gate
@@ -933,8 +934,7 @@ class DesignIrBuilder final {
       const std::optional<semantic::SourceSpanId> declaration_source
       = std::nullopt) const {
     if (const auto scope = scope_of(owner)) {
-      const auto scope_path
-          = paths_.view(result_.scopes()[scope->value()].path);
+      const auto scope_path = scope_paths_[scope->value()];
       if (path.size() > scope_path.size() + 1U && path.starts_with(scope_path)
           && path[scope_path.size()] == '.') {
         for (auto at = std::optional { *scope }; at;
@@ -1056,7 +1056,7 @@ class DesignIrBuilder final {
         ++failures;
         continue;
       }
-      const auto scope = paths_.view(result_.scopes()[object.scope->value()].path);
+      const auto scope = scope_paths_[object.scope->value()];
       if (path.size() <= scope.size() + 1U || !path.starts_with(scope)
           || path[scope.size()] != '.') {
         std::fprintf(stderr, "FSIM_VERIFY_LOOKUP_INDEXES: object '%.*s' is"
@@ -1090,7 +1090,7 @@ class DesignIrBuilder final {
         ++failures;
         continue;
       }
-      const auto scope = paths_.view(result_.scopes()[process.scope->value()].path);
+      const auto scope = scope_paths_[process.scope->value()];
       if (name != scope && (name.size() <= scope.size() + 1U
               || !name.starts_with(scope) || name[scope.size()] != '.')) {
         std::fprintf(stderr, "FSIM_VERIFY_LOOKUP_INDEXES: process '%.*s' is"
@@ -2502,6 +2502,10 @@ class DesignIrBuilder final {
   std::size_t hdl_specialization_count_{};
   std::set<std::string, std::less<>> instance_path_texts_;
   std::vector<std::optional<di::HierarchyScopeId>> scope_of_occurrence_;
+  // Each scope's path while the design IR is built: its occurrence's path,
+  // owned by the elaborated design. The design IR stores none
+  // (DesignIr::scope_path).
+  std::vector<std::string_view> scope_paths_;
   // Built after all instance occurrences are appended and kept read-only
   // while objects and aliases are projected.
   std::map<semantic::HierarchyPathId, InstancePathPositions>

@@ -1,14 +1,27 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
 #include <vector>
+
+#include <boost/unordered/unordered_flat_set.hpp>
+#include <boost/unordered/unordered_node_map.hpp>
+#include <boost/version.hpp>
+
+// Boost 1.83's unordered_node_map corrupts a non-empty map that an empty one
+// is copy-assigned to; a target that reaches these headers without the
+// configured Boost (fsim_boost_pfr_headers) would also mix two Boost versions.
+static_assert(BOOST_VERSION >= 109100,
+    "fsim elaboration headers need the configured Boost 1.91+");
 
 #include "fsim/semantic/model.hpp"
 #include "fsim/support/symbol.hpp"
@@ -71,6 +84,9 @@ struct Occurrence {
     /// None for a root or a package.
     std::optional<OccurrenceId> parent;
     OccurrenceKind kind { OccurrenceKind::root };
+    /// The HIR identity of the statement that creates the occurrence within
+    /// its parent (OccurrenceChildKey::identity); 0 for a root or package.
+    std::uint32_t child_identity { };
     /// The design element instance statement the occurrence elaborates
     /// (kind instance), in the parent's unit.
     semantic::InstanceId instance;
@@ -142,19 +158,43 @@ struct OccurrenceNameKey {
     bool operator==(const OccurrenceNameKey&) const = default;
 };
 
+[[nodiscard]] inline std::size_t occurrence_name_hash(
+    const OccurrenceId parent, const support::SymbolId name,
+    const std::span<const std::int64_t> indices) noexcept
+{
+    std::size_t seed = std::hash<std::uint32_t> { }(parent.value());
+    const auto mix = [&seed](const std::size_t value) {
+        seed ^= value + 0x9e3779b97f4a7c15ULL + (seed << 6U) + (seed >> 2U);
+    };
+    mix(name.index());
+    for (const auto index : indices) {
+        mix(std::hash<std::int64_t> { }(index));
+    }
+    return seed;
+}
+
+[[nodiscard]] inline std::size_t occurrence_child_hash(
+    const OccurrenceId parent, const OccurrenceKind kind,
+    const std::uint32_t identity,
+    const std::span<const std::int64_t> indices) noexcept
+{
+    std::size_t seed = std::hash<std::uint32_t> { }(parent.value());
+    const auto mix = [&seed](const std::size_t value) {
+        seed ^= value + 0x9e3779b97f4a7c15ULL + (seed << 6U) + (seed >> 2U);
+    };
+    mix(static_cast<std::size_t>(kind));
+    mix(identity);
+    for (const auto index : indices) {
+        mix(std::hash<std::int64_t> { }(index));
+    }
+    return seed;
+}
+
 struct OccurrenceNameKeyHash {
     [[nodiscard]] std::size_t operator()(
         const OccurrenceNameKey& key) const noexcept
     {
-        std::size_t seed = std::hash<std::uint32_t> { }(key.parent.value());
-        const auto mix = [&seed](const std::size_t value) {
-            seed ^= value + 0x9e3779b97f4a7c15ULL + (seed << 6U) + (seed >> 2U);
-        };
-        mix(key.name.index());
-        for (const auto index : key.indices) {
-            mix(std::hash<std::int64_t> { }(index));
-        }
-        return seed;
+        return occurrence_name_hash(key.parent, key.name, key.indices);
     }
 };
 
@@ -162,16 +202,8 @@ struct OccurrenceChildKeyHash {
     [[nodiscard]] std::size_t operator()(
         const OccurrenceChildKey& key) const noexcept
     {
-        std::size_t seed = std::hash<std::uint32_t> { }(key.parent.value());
-        const auto mix = [&seed](const std::size_t value) {
-            seed ^= value + 0x9e3779b97f4a7c15ULL + (seed << 6U) + (seed >> 2U);
-        };
-        mix(static_cast<std::size_t>(key.kind));
-        mix(key.identity);
-        for (const auto index : key.indices) {
-            mix(std::hash<std::int64_t> { }(index));
-        }
-        return seed;
+        return occurrence_child_hash(
+            key.parent, key.kind, key.identity, key.indices);
     }
 };
 
@@ -240,6 +272,32 @@ struct ClockvarKeyHash {
 /// key already exists returns the existing occurrence.
 class OccurrenceTable final {
 public:
+    OccurrenceTable() = default;
+    // A copy rebuilds its id sets: their hash and equality read the copy's
+    // own records.
+    OccurrenceTable(const OccurrenceTable& other)
+        : occurrences_(std::make_unique<Occurrences>(
+              other.occurrences_ ? *other.occurrences_ : Occurrences { }))
+        , roots_by_name_(other.roots_by_name_)
+    {
+        children_.reserve(other.children_.size());
+        children_.insert(other.children_.begin(), other.children_.end());
+        named_children_.reserve(other.named_children_.size());
+        named_children_.insert(
+            other.named_children_.begin(), other.named_children_.end());
+    }
+    OccurrenceTable(OccurrenceTable&&) = default;
+    OccurrenceTable& operator=(const OccurrenceTable& other)
+    {
+        if (this != &other) {
+            OccurrenceTable copy { other };
+            *this = std::move(copy);
+        }
+        return *this;
+    }
+    OccurrenceTable& operator=(OccurrenceTable&&) = default;
+    ~OccurrenceTable() = default;
+
     /// A root or package occurrence; a named root is what the first
     /// component of a hierarchical name searched from the top names
     /// (IEEE 1800-2023 23.3.1, 23.8).
@@ -250,7 +308,7 @@ public:
         const std::optional<OccurrenceId> enclosing = std::nullopt)
     {
         const auto id = OccurrenceId::from_index(
-            static_cast<std::uint32_t>(occurrences_.size()));
+            static_cast<std::uint32_t>(occurrences_->size()));
         Occurrence occurrence;
         occurrence.kind = kind;
         occurrence.enclosing = enclosing;
@@ -259,9 +317,9 @@ public:
         occurrence.unit_name = unit_name;
         occurrence.name = kind == OccurrenceKind::root ? name
                                                        : support::SymbolId { };
-        occurrences_.push_back(std::move(occurrence));
-        if (occurrences_.back().name.valid()) {
-            roots_by_name_.try_emplace(occurrences_.back().name.index(), id);
+        occurrences_->push_back(std::move(occurrence));
+        if (occurrences_->back().name.valid()) {
+            roots_by_name_.try_emplace(occurrences_->back().name.index(), id);
         }
         return id;
     }
@@ -324,15 +382,14 @@ public:
 
     [[nodiscard]] const Occurrence& at(const OccurrenceId id) const
     {
-        return occurrences_.at(id.value());
+        return occurrences_->at(id.value());
     }
 
     [[nodiscard]] std::optional<OccurrenceId> child(
         const OccurrenceChildKey& key) const
     {
-        const auto found = children_.find(key);
-        return found == children_.end() ? std::nullopt
-                                        : std::optional { found->second };
+        return find_child(
+            ChildView { key.parent, key.kind, key.identity, key.indices });
     }
 
     /// The child of `parent` a hierarchical name component names (gate BE
@@ -342,10 +399,10 @@ public:
         const std::vector<std::int64_t>& indices) const
     {
         const auto found
-            = named_children_.find(OccurrenceNameKey { parent, name, indices });
+            = named_children_.find(NameView { parent, name, indices });
         return found == named_children_.end()
             ? std::nullopt
-            : std::optional { found->second };
+            : std::optional { OccurrenceId::from_index(*found) };
     }
 
     /// The root occurrence named `name` (23.3.1).
@@ -359,26 +416,139 @@ public:
 
     [[nodiscard]] std::size_t size() const noexcept
     {
-        return occurrences_.size();
+        return occurrences_ ? occurrences_->size() : 0U;
     }
 
 private:
+    using Occurrences = std::vector<Occurrence>;
+
+    // The children and named children are sets of occurrence ids whose
+    // hash and equality read the keys from the occurrence records (gate BE
+    // F-BE-G-PERFGEN: no key copy and no node per occurrence). The records
+    // live on the heap, so a moved table's sets still reach them.
+    struct ChildView {
+        OccurrenceId parent;
+        OccurrenceKind kind;
+        std::uint32_t identity;
+        std::span<const std::int64_t> indices;
+    };
+    struct NameView {
+        OccurrenceId parent;
+        support::SymbolId name;
+        std::span<const std::int64_t> indices;
+    };
+
+    [[nodiscard]] static ChildView child_view(const Occurrence& occurrence)
+    {
+        return ChildView { *occurrence.parent, occurrence.kind,
+            occurrence.child_identity, occurrence.indices };
+    }
+    [[nodiscard]] static NameView name_view(const Occurrence& occurrence)
+    {
+        return NameView { *occurrence.naming_parent, occurrence.name,
+            occurrence.indices };
+    }
+
+    struct ChildHash {
+        using is_transparent = void;
+        const Occurrences* records { };
+        [[nodiscard]] std::size_t operator()(const ChildView& key) const noexcept
+        {
+            return occurrence_child_hash(
+                key.parent, key.kind, key.identity, key.indices);
+        }
+        [[nodiscard]] std::size_t operator()(const std::uint32_t id) const noexcept
+        {
+            return (*this)(child_view((*records)[id]));
+        }
+    };
+    struct ChildEqual {
+        using is_transparent = void;
+        const Occurrences* records { };
+        [[nodiscard]] static bool same(
+            const ChildView& left, const ChildView& right) noexcept
+        {
+            return left.parent == right.parent && left.kind == right.kind
+                && left.identity == right.identity
+                && std::ranges::equal(left.indices, right.indices);
+        }
+        [[nodiscard]] bool operator()(
+            const std::uint32_t left, const std::uint32_t right) const noexcept
+        {
+            return same(child_view((*records)[left]),
+                child_view((*records)[right]));
+        }
+        [[nodiscard]] bool operator()(
+            const ChildView& key, const std::uint32_t id) const noexcept
+        {
+            return same(key, child_view((*records)[id]));
+        }
+        [[nodiscard]] bool operator()(
+            const std::uint32_t id, const ChildView& key) const noexcept
+        {
+            return same(key, child_view((*records)[id]));
+        }
+    };
+    struct NameHash {
+        using is_transparent = void;
+        const Occurrences* records { };
+        [[nodiscard]] std::size_t operator()(const NameView& key) const noexcept
+        {
+            return occurrence_name_hash(key.parent, key.name, key.indices);
+        }
+        [[nodiscard]] std::size_t operator()(const std::uint32_t id) const noexcept
+        {
+            return (*this)(name_view((*records)[id]));
+        }
+    };
+    struct NameEqual {
+        using is_transparent = void;
+        const Occurrences* records { };
+        [[nodiscard]] static bool same(
+            const NameView& left, const NameView& right) noexcept
+        {
+            return left.parent == right.parent && left.name == right.name
+                && std::ranges::equal(left.indices, right.indices);
+        }
+        [[nodiscard]] bool operator()(
+            const std::uint32_t left, const std::uint32_t right) const noexcept
+        {
+            return same(name_view((*records)[left]),
+                name_view((*records)[right]));
+        }
+        [[nodiscard]] bool operator()(
+            const NameView& key, const std::uint32_t id) const noexcept
+        {
+            return same(key, name_view((*records)[id]));
+        }
+        [[nodiscard]] bool operator()(
+            const std::uint32_t id, const NameView& key) const noexcept
+        {
+            return same(key, name_view((*records)[id]));
+        }
+    };
+
+    [[nodiscard]] std::optional<OccurrenceId> find_child(
+        const ChildView& key) const
+    {
+        const auto found = children_.find(key);
+        return found == children_.end()
+            ? std::nullopt
+            : std::optional { OccurrenceId::from_index(*found) };
+    }
+
     OccurrenceId add_child(const std::uint32_t identity, Occurrence occurrence)
     {
-        OccurrenceChildKey key {
-            *occurrence.parent, occurrence.kind, identity, occurrence.indices
-        };
-        if (const auto found = children_.find(key); found != children_.end()) {
+        if (const auto found = find_child(ChildView { *occurrence.parent,
+                occurrence.kind, identity, occurrence.indices })) {
             // A child made before its name and region were known (a VHDL
             // binding's child, made for its formals) takes them from the
             // call that knows them (gate BE H6).
-            auto& existing = occurrences_.at(found->second.value());
+            auto& existing = occurrences_->at(found->value());
             if (!existing.name.valid() && occurrence.name.valid()) {
                 existing.name = occurrence.name;
-                named_children_.try_emplace(
-                    OccurrenceNameKey { *existing.naming_parent,
-                        existing.name, existing.indices },
-                    found->second);
+                // The first occurrence with a name keeps it.
+                named_children_.insert(found->value());
             }
             if (!existing.scope.valid() && occurrence.scope.valid()) {
                 existing.scope = occurrence.scope;
@@ -386,33 +556,36 @@ private:
             if (!existing.unit_name.valid() && occurrence.unit_name.valid()) {
                 existing.unit_name = occurrence.unit_name;
             }
-            return found->second;
+            return *found;
         }
         const auto id = OccurrenceId::from_index(
-            static_cast<std::uint32_t>(occurrences_.size()));
+            static_cast<std::uint32_t>(occurrences_->size()));
         // A parent that adds no name (an unnamed `else`, 27.5) passes its
         // named children to its own naming parent.
-        const auto& parent = occurrences_.at(occurrence.parent->value());
+        const auto& parent = occurrences_->at(occurrence.parent->value());
         occurrence.naming_parent
             = !parent.adds_scope && parent.naming_parent
             ? parent.naming_parent
             : occurrence.parent;
-        if (occurrence.name.valid()) {
-            named_children_.try_emplace(
-                OccurrenceNameKey { *occurrence.naming_parent, occurrence.name,
-                    occurrence.indices },
-                id);
+        occurrence.child_identity = identity;
+        const bool named = occurrence.name.valid();
+        occurrences_->push_back(std::move(occurrence));
+        children_.insert(id.value());
+        if (named) {
+            // The first occurrence with a name keeps it.
+            named_children_.insert(id.value());
         }
-        occurrences_.push_back(std::move(occurrence));
-        children_.emplace(std::move(key), id);
         return id;
     }
 
-    std::vector<Occurrence> occurrences_;
-    std::unordered_map<OccurrenceChildKey, OccurrenceId, OccurrenceChildKeyHash>
-        children_;
-    std::unordered_map<OccurrenceNameKey, OccurrenceId, OccurrenceNameKeyHash>
-        named_children_;
+    std::unique_ptr<Occurrences> occurrences_
+        = std::make_unique<Occurrences>();
+    boost::unordered_flat_set<std::uint32_t, ChildHash, ChildEqual> children_ {
+        0U, ChildHash { occurrences_.get() }, ChildEqual { occurrences_.get() }
+    };
+    boost::unordered_flat_set<std::uint32_t, NameHash, NameEqual>
+        named_children_ { 0U, NameHash { occurrences_.get() },
+            NameEqual { occurrences_.get() } };
     std::unordered_map<std::uint32_t, OccurrenceId> roots_by_name_;
 };
 

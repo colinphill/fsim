@@ -5281,7 +5281,7 @@ private:
         // root has no enclosing path.
         build_design_indexes();
         if (const auto listed
-            = dix_.instances_by_parent_path.find(std::string_view { region.path });
+            = dix_.instances_by_parent_path.find(std::string { region.path });
             listed != dix_.instances_by_parent_path.end()) {
             for (const auto* const instance : listed->second) {
                 result.push_back(instance_object(*instance, &region));
@@ -20451,7 +20451,8 @@ private:
         std::unordered_map<std::uint32_t,
             std::vector<const semantic::design::ProcessOccurrence*>>
             processes_by_source_span;
-        std::unordered_map<std::string_view,
+        // Keyed by the composed scope path (DesignIr::scope_path).
+        std::unordered_map<std::string,
             std::vector<const semantic::design::InstanceOccurrence*>>
             instances_by_parent_path;
         std::unordered_map<std::string,
@@ -20482,8 +20483,8 @@ private:
             if (instance.scope) {
                 if (const auto parent
                     = design_.scopes().at(instance.scope->value()).parent) {
-                    indexes.instances_by_parent_path[design_.path(
-                        design_.scopes().at(parent->value()).path)]
+                    indexes.instances_by_parent_path[
+                        design_.scope_path(*parent)]
                         .push_back(&instance);
                 }
             }
