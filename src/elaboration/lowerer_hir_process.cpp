@@ -3894,6 +3894,35 @@ std::optional<Process> Lowerer::lower_hir_process(
         description.always_comb_or_latch = input.kind
                 == semantic::sv::ProcessKind::always_comb
             || input.kind == semantic::sv::ProcessKind::always_latch;
+        description.implicit_sensitivity_list
+            = description.always_comb_or_latch;
+        // A component reached through a virtual interface is used only in
+        // procedural statements, never in a sensitivity list (IEEE
+        // 1800-2023 25.9): the event control of an always or always_ff
+        // procedure is one (9.2.2.1, 9.2.2.4), a wait inside the body is not.
+        if (input.kind == semantic::sv::ProcessKind::always
+            || input.kind == semantic::sv::ProcessKind::always_ff
+            || input.kind == semantic::sv::ProcessKind::always_latch) {
+            std::vector<semantic::ExpressionId> operands;
+            for (const auto& sensitivity : input.sensitivities) {
+                if (sensitivity.expression) {
+                    operands.push_back(*sensitivity.expression);
+                }
+                if (sensitivity.signal_name) {
+                    operands.push_back(*sensitivity.signal_name);
+                }
+            }
+            if (const auto span = hir_virtual_interface_component_in(
+                    std::move(operands))) {
+                report("FSIM-ELAB-SVIFACE-014",
+                    "a component reached through a virtual interface cannot "
+                    "be used in the sensitivity list of an always procedure; "
+                    "wait for it inside the procedure's body (IEEE 1800-2023 "
+                    "25.9)",
+                    *span);
+                return std::nullopt;
+            }
+        }
         description.start_after_procedures
             = description.always_comb_or_latch;
         description.excludes_written_dependencies
@@ -6346,8 +6375,10 @@ std::optional<Process> Lowerer::lower_hir_process_body(
     const frontend::Language language,
     const std::string_view hierarchy)
 {
+    implicit_virtual_interface_reported_ = false;
     auto lowered = lower_hir_process_body_attempts(
         description, language, hierarchy);
+    implicit_sensitivity_process_.reset();
     // The reads of the final attempt through hierarchical names belong to
     // the process that is published with its identifier.
     if (lowered) {
@@ -6519,6 +6550,9 @@ std::optional<Process> Lowerer::lower_hir_process_body_once(
     generated_processes_.clear();
     implicit_signal_dependencies_.clear();
     hierarchical_marks_.clear();
+    implicit_sensitivity_process_ = description.implicit_sensitivity_list
+        ? std::optional { hir_source_span(description.source) }
+        : std::nullopt;
     // The event controls through hierarchical names: the process waits on a
     // load port's delayed copy there too (IEEE 1364-2005 16.2.4).
     for (const auto& [signal, path] : description.hierarchical_sensitivities) {

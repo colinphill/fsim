@@ -6,15 +6,18 @@
 // Queue values verified on Vivado xsim 2025.2.1 (its kernel aborts on the
 // fixed-size case).
 module top;
+  // An equality operand takes a typed pattern (10.9: an untyped '{...} needs
+  // an assignment-like context).
+  typedef int int_queue_t[$];
   int q[$] = '{3, 1, 2};
   int a[2:4] = '{5, 9, 1};
   initial begin
     bit ok;
     ok = 1;
     q.sort() with (item.index);
-    ok &= q == '{3, 1, 2};
+    ok &= q == int_queue_t'{3, 1, 2};
     q.rsort() with (item.index);
-    ok &= q == '{2, 1, 3};
+    ok &= q == int_queue_t'{2, 1, 3};
     a.rsort() with (item.index);
     ok &= a[2] == 1 && a[3] == 9 && a[4] == 5;
     a.sort() with (-item);

@@ -445,6 +445,7 @@ std::vector<std::size_t> Lowerer::hir_callable_body_side_state() const
         readonly_signal_write_operations_.size(),
         diagnostics_.size(),
         hir_static_storage_signals_.size(),
+        virtual_interface_reads_,
     };
 }
 

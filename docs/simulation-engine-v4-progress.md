@@ -6922,7 +6922,7 @@ Gate BE (Block H) replaces the elaborator's hierarchical path strings with a tab
 The changed results are recorded in docs/lrm-compliance-notes.md (the gate BE round R5 sections).
 
 **Validation** (d8-dbglibs, `FSIM_VERIFY_LOOKUP_INDEXES=1`, v4):
-- Full ctest under `FSIM_VERIFY_KEEP_GOING`: 4013/4033. The 20 failures are the injected-fault verify guards, which fail by design in keep-going mode; the guard run alone passes 19/19.
+- Full ctest under `FSIM_VERIFY_KEEP_GOING`: 4013/4033. 19 of the 20 failures are the injected-fault verify guards, which fail by design in keep-going mode; the guard run alone passes 19/19. The 20th, `fsim.application.core_mixed`, was misread as guard noise and pushed failing: the test still expected the case-generate alternative's label as the scope name, which the R5 ALTLABEL rule (14.5.3, 16.2.5) changed. It is fixed in the follow-up below.
 - UVM 123/123.
 
 | Suite | Passed / in scope (BD2 final) | Passed / in scope (BE R5) | Excluded |
@@ -6936,3 +6936,20 @@ The changed results are recorded in docs/lrm-compliance-notes.md (the gate BE ro
 
 - The six new ivtest exclusions are procedural assign/deassign and force/release of bit- and part-selects of variables, which the owner ruled strict (IEEE 1800-2023 10.6.1, 10.6.2).
 - The baseline failures nvc gensub7 and issue1366 and vhdl-compliance tb_099 now pass (NGF-VHDL-GENERIC).
+
+## Gate BE follow-up: owner rulings 12-04, gate findings, V8 load time (2026-12-04)
+
+**Owner rulings 12-04.**
+- A component reached through a virtual interface in the sensitivity list of an always procedure is an elaboration error (25.9 "cannot be used in ... sensitivity lists").
+  - The event control of always, always_ff or always_latch gives FSIM-ELAB-SVIFACE-014.
+  - A read in always_comb or always_latch, or in a function they call, gives FSIM-ELAB-SVIFACE-015. Such a read is in the implicit list (9.2.2.2.1); a task's reads are not.
+  - A wait inside a procedure's body is procedural and stays legal. A null handle there is fatal at run time.
+- An untyped assignment pattern as an equality operand is FSIM-SV-SEM-486 (10.9). The two fsim fixtures that used one now use typed patterns.
+- xsim deviates from both rulings (X-BE-R5-VIALWAYS, X-BE-R5-APEQ). Its 43-3254 rejection of `always @(vif.cb)` is a support limit: xsim also rejects the same wait inside the body.
+
+**Gate findings fixed.**
+- core_mixed now expects the ALTLABEL scope name.
+- V8 VHDL tc1032: array profiles are cached per type, bound scope and mode, replacing 566M instructions of repeated profiling on tc1032; V8 VHDL on the gate2 Release tree is 0.877.
+- The main thread's stack bound is computed from /proc/self/maps without sscanf.
+
+**V8 SV: load-time relocations.** 84% of a short SV compile's instructions were the dynamic loader resolving symbol relocations, in bbg3 as well. 78% of the eager ones belong to the SystemC and SCV runtimes: libscv 11482, libsystemc 4548. Linking those two with `-Bsymbolic-functions` binds each library's references to its own functions at link time. Data stays interposable, so an inline function's static locals remain unique. That leaves 3538 and 2120 eager relocations. On the profiled ch11 compile, instructions drop from 55.44M to 50.68M; bbg3 is 52.71M.

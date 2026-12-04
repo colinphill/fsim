@@ -9685,6 +9685,76 @@ Lowerer::hir_this_class_property(const std::string_view identifier) const
     return property;
 }
 
+bool Lowerer::hir_through_virtual_interface(
+    const semantic::sv::Expression& source) const
+{
+    // Whether the expression reaches a component of an interface instance
+    // through a virtual interface handle (IEEE 1800-2023 25.9).
+    if (specialized_hir_unit_ == nullptr) {
+        return false;
+    }
+    const auto& compiled = specialized_hir_unit_->design();
+    const auto virtual_declaration = [&](const semantic::DeclarationId candidate) {
+        const auto view = compiled.find_declaration(candidate);
+        return view && view->systemverilog != nullptr
+            && hir_systemverilog_virtual_interface_type(*view->systemverilog);
+    };
+    if (source.member_call && !source.operands.empty()
+        && hir_virtual_interface_callee(source.operands.front(), 0U)) {
+        return true;
+    }
+    if (!source.hierarchical || source.hierarchical->components.size() < 2U) {
+        return false;
+    }
+    const auto& record = *source.hierarchical;
+    if (record.start == semantic::sv::HierarchicalStart::virtual_interface) {
+        return true;
+    }
+    if (record.start != semantic::sv::HierarchicalStart::data_object) {
+        return false;
+    }
+    // `vifs[0].d`: an element of an array of handles.
+    if (virtual_declaration(record.declaration)) {
+        return true;
+    }
+    // `obj.vif.d`: a handle the object's class holds.
+    const auto view = compiled.find_declaration(record.declaration);
+    if (record.components.size() < 3U || !view
+        || view->systemverilog == nullptr || !view->systemverilog->type
+        || view->systemverilog->type->class_identity.empty()) {
+        return false;
+    }
+    const auto* const property = hir_resolver()
+        .resolve_systemverilog_class_property(support::member_identity(
+            view->systemverilog->type->class_identity,
+            record.components[1].name.spelling))
+        .unique();
+    return property != nullptr && virtual_declaration(property->declaration);
+}
+
+std::optional<frontend::SourceSpan>
+Lowerer::hir_virtual_interface_component_in(
+    std::vector<semantic::ExpressionId> pending) const
+{
+    while (!pending.empty()) {
+        const auto id = pending.back();
+        pending.pop_back();
+        const auto expression = specialized_hir_unit_ != nullptr
+            ? specialized_hir_unit_->find_expression(id)
+            : std::nullopt;
+        if (!expression || expression->systemverilog == nullptr) {
+            continue;
+        }
+        const auto& source = *expression->systemverilog;
+        if (hir_through_virtual_interface(source)) {
+            return hir_source_span(source.source);
+        }
+        pending.insert(pending.end(), source.operands.begin(),
+            source.operands.end());
+    }
+    return std::nullopt;
+}
+
 std::optional<frontend::SourceSpan>
 Lowerer::hir_continuous_virtual_interface_component(
     const semantic::StatementId statement_id) const
@@ -9699,46 +9769,6 @@ Lowerer::hir_continuous_virtual_interface_component(
             != semantic::sv::AssignmentKind::continuous) {
         return std::nullopt;
     }
-    const auto& compiled = specialized_hir_unit_->design();
-    const auto virtual_declaration = [&](const semantic::DeclarationId candidate) {
-        const auto view = compiled.find_declaration(candidate);
-        return view && view->systemverilog != nullptr
-            && hir_systemverilog_virtual_interface_type(*view->systemverilog);
-    };
-    // Whether the expression reaches a component through a handle.
-    const auto through_handle = [&](const semantic::sv::Expression& source) {
-        if (source.member_call && !source.operands.empty()
-            && hir_virtual_interface_callee(source.operands.front(), 0U)) {
-            return true;
-        }
-        if (!source.hierarchical || source.hierarchical->components.size() < 2U) {
-            return false;
-        }
-        const auto& record = *source.hierarchical;
-        if (record.start == semantic::sv::HierarchicalStart::virtual_interface) {
-            return true;
-        }
-        if (record.start != semantic::sv::HierarchicalStart::data_object) {
-            return false;
-        }
-        // `vifs[0].d`: an element of an array of handles.
-        if (virtual_declaration(record.declaration)) {
-            return true;
-        }
-        // `obj.vif.d`: a handle the object's class holds.
-        const auto view = compiled.find_declaration(record.declaration);
-        if (record.components.size() < 3U || !view
-            || view->systemverilog == nullptr || !view->systemverilog->type
-            || view->systemverilog->type->class_identity.empty()) {
-            return false;
-        }
-        const auto* const property = hir_resolver()
-            .resolve_systemverilog_class_property(support::member_identity(
-                view->systemverilog->type->class_identity,
-                record.components[1].name.spelling))
-            .unique();
-        return property != nullptr && virtual_declaration(property->declaration);
-    };
     std::vector<semantic::ExpressionId> pending;
     if (statement->systemverilog->target) {
         pending.push_back(*statement->systemverilog->target);
@@ -9746,21 +9776,7 @@ Lowerer::hir_continuous_virtual_interface_component(
     if (statement->systemverilog->value) {
         pending.push_back(*statement->systemverilog->value);
     }
-    while (!pending.empty()) {
-        const auto id = pending.back();
-        pending.pop_back();
-        const auto expression = specialized_hir_unit_->find_expression(id);
-        if (!expression || expression->systemverilog == nullptr) {
-            continue;
-        }
-        const auto& source = *expression->systemverilog;
-        if (through_handle(source)) {
-            return hir_source_span(source.source);
-        }
-        pending.insert(pending.end(), source.operands.begin(),
-            source.operands.end());
-    }
-    return std::nullopt;
+    return hir_virtual_interface_component_in(std::move(pending));
 }
 
 std::optional<Lowerer::HirVirtualInterfaceCallee>

@@ -1940,6 +1940,7 @@ tests/fixtures/compliance/analysis_errors/aggregate_choice_range.vhd
 tests/fixtures/compliance/analysis_errors/alias_of_type.vhd
 tests/fixtures/compliance/analysis_errors/allocator_to_scalar.vhd
 tests/fixtures/compliance/analysis_errors/ambiguous_bit_literals.vhd
+tests/fixtures/compliance/analysis_errors/be_r5_sv_untyped_pattern_equality.sv
 tests/fixtures/compliance/analysis_errors/be_sv_out_of_block_return_type_unscoped.sv
 tests/fixtures/compliance/analysis_errors/be_sv_undeclared_type_in_class_and_package.sv
 tests/fixtures/compliance/analysis_errors/call_arity.vhd
@@ -2494,6 +2495,8 @@ tests/fixtures/compliance/e7_user_real_operator_constant.vhd
 tests/fixtures/compliance/e8_interface_predefined_operations.vhd
 tests/fixtures/compliance/e8b_psl_parameterless_names.vhd
 tests/fixtures/compliance/elaboration_errors/be1_sv_real_array_reduction.sv
+tests/fixtures/compliance/elaboration_errors/be_r5_sv_virtual_interface_always_comb_read.sv
+tests/fixtures/compliance/elaboration_errors/be_r5_sv_virtual_interface_always_event_control.sv
 tests/fixtures/compliance/elaboration_errors/be_r5_sv_virtual_interface_continuous_assignment.sv
 tests/fixtures/compliance/elaboration_errors/be_r5_vhdl_view_dynamic_index_input_element.vhd
 tests/fixtures/compliance/elaboration_errors/be_sv_assertion_class_property.sv

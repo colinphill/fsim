@@ -848,6 +848,15 @@ public:
     [[nodiscard]] std::optional<frontend::SourceSpan>
     hir_continuous_virtual_interface_component(
         semantic::StatementId statement) const;
+    // Whether the expression reaches a component of an interface instance
+    // through a virtual interface handle (IEEE 1800-2023 25.9).
+    [[nodiscard]] bool hir_through_virtual_interface(
+        const semantic::sv::Expression& source) const;
+    // The first expression under `pending` that reaches a component through
+    // a virtual interface handle.
+    [[nodiscard]] std::optional<frontend::SourceSpan>
+    hir_virtual_interface_component_in(
+        std::vector<semantic::ExpressionId> pending) const;
     [[nodiscard]] bool hierarchical_reference_missed() const noexcept
     {
         return hierarchical_reference_missed_;
@@ -1378,6 +1387,10 @@ private:
         std::vector<std::pair<semantic::ExpressionId, frontend::SourceSpan>>
             implicit_state_sensitivities;
         bool always_comb_or_latch { };
+        // A source always_comb or always_latch: its implicit sensitivity
+        // list holds what it reads (IEEE 1800-2023 9.2.2.2.1), which a
+        // component reached through a virtual interface may not be (25.9).
+        bool implicit_sensitivity_list { };
         // A source always_comb or always_latch first runs after every
         // initial and always procedure has started (IEEE 1800-2017
         // 9.2.2.2.2).
@@ -9302,6 +9315,16 @@ private:
         hir_interface_callable_indices_;
     std::deque<std::size_t> pending_hir_callables_;
     std::optional<std::size_t> active_hir_callable_;
+    // The source span of the always_comb or always_latch being lowered
+    // (HirProcessDescription::implicit_sensitivity_list), whose reads
+    // through a virtual interface are errors (IEEE 1800-2023 25.9); once
+    // reported, not again on a later attempt at the same process.
+    std::optional<frontend::SourceSpan> implicit_sensitivity_process_;
+    bool implicit_virtual_interface_reported_ { };
+    // Reads through a virtual interface lowered so far: a callable body
+    // that makes one is not recorded for replay, so each process that
+    // calls it lowers the read (and is checked) itself.
+    std::size_t virtual_interface_reads_ { };
     // The class specialization a method's static variable initializers run
     // in while no callable frame is active (IEEE 1800-2023 6.21, 8.25).
     std::optional<std::uint32_t> hir_static_initializer_specialization_;

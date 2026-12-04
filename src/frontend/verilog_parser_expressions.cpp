@@ -627,13 +627,30 @@ Expression VerilogParser::parse_expression(int minimum_precedence)
                 "FSIM-VERILOG-SEM-004",
                 "wildcard equality operators require SystemVerilog");
         }
-        advance();
+        const auto operator_token = advance();
         // An attribute instance may follow a binary operator (IEEE
         // 1800-2017 5.12).
         if (verilog_attribute_instance_start()) {
             parse_verilog_attribute_instances();
         }
         Expression right = parse_expression(operation->precedence + 1);
+        // An untyped assignment pattern `'{...}` takes its type from an
+        // assignment-like context alone (IEEE 1800-2023 10.9); an operand
+        // of an equality operator is not one. `T'{...}` names its type.
+        const auto untyped_pattern = [](const Expression& operand) {
+            return operand.kind == ExpressionKind::Aggregate
+                && operand.nominal_type.empty();
+        };
+        if (operation->precedence == 6
+            && (untyped_pattern(left) || untyped_pattern(right))) {
+            error(operator_token,
+                "FSIM-SV-SEM-486",
+                "an untyped assignment pattern is an operand of '"
+                    + operation->name
+                    + "'; it is allowed only where an assignment-like "
+                      "context gives its type: write a typed pattern "
+                      "T'{...} (IEEE 1800-2023 10.9)");
+        }
         const auto combined = cover(left.span, right.span);
         left = Expression { ExpressionKind::Binary, operation->name,
             { std::move(left), std::move(right) }, combined };

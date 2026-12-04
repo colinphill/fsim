@@ -16132,6 +16132,34 @@ std::optional<RegisterId> Lowerer::lower_hir_virtual_interface_read(
            })) {
         return load_constant(member.parameters.front().second, member.domain);
     }
+    ++virtual_interface_reads_;
+    // An always_comb or always_latch is sensitive to what it and the
+    // functions it calls read (IEEE 1800-2023 9.2.2.2.1), and a component
+    // reached through a virtual interface may not be in a sensitivity list
+    // (25.9). A task's reads are not in the list.
+    const auto in_task = [&] {
+        if (!active_hir_callable_
+            || *active_hir_callable_ >= hir_callable_frames_.size()) {
+            return false;
+        }
+        const auto callable = specialized_hir_unit_->design().find_declaration(
+            hir_callable_frames_[*active_hir_callable_].declaration);
+        return callable && callable->systemverilog != nullptr
+            && callable->systemverilog->callable
+            && !callable->systemverilog->callable->function;
+    };
+    if (implicit_sensitivity_process_ && !implicit_virtual_interface_reported_
+        && !in_task()) {
+        implicit_virtual_interface_reported_ = true;
+        report("FSIM-ELAB-SVIFACE-015",
+            "an always_comb or always_latch procedure reads a component "
+            "through a virtual interface, which its implicit sensitivity "
+            "list would hold; use an always procedure that waits for the "
+            "component inside its body (IEEE 1800-2023 9.2.2.2.1, 25.9)",
+            *implicit_sensitivity_process_);
+        // The read itself lowers: the procedure, or a function body it
+        // calls, does not fail a second time (FSIM-ELAB-HIR-001).
+    }
     const auto handle = lower_hir_virtual_interface_member_handle(member);
     if (!handle) {
         return std::nullopt;

@@ -16,6 +16,12 @@
 #include <sys/mman.h>
 #include <ucontext.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <cstring>
+#include <fcntl.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#endif
 #endif
 
 namespace fsim::support::stack_growth_detail {
@@ -98,6 +104,118 @@ void run_on_segment(void (*entry)(void*), void* argument)
 
 #else
 
+#if defined(__linux__)
+namespace {
+
+// The low bound of the main thread's stack, as glibc's pthread_getattr_np
+// computes it (nptl/pthread_getattr_np.c): the stack mapping ends at `to`,
+// grows down by at most RLIMIT_STACK (page aligned) and never below the
+// end of the mapping before it. glibc finds the mapping by sscanf over every
+// line of /proc/self/maps, about 0.5M instructions per process with fsim's
+// libraries mapped; the lines' leading `from-to` hex fields are all this
+// reads. False for another thread or when the maps cannot be read, and the
+// caller asks pthread_getattr_np.
+bool main_thread_low_bound(std::uintptr_t& low) noexcept
+{
+    if (static_cast<pid_t>(syscall(SYS_gettid)) != getpid()) {
+        return false;
+    }
+    rlimit limit { };
+    if (getrlimit(RLIMIT_STACK, &limit) != 0) {
+        return false;
+    }
+    const int file = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+    if (file < 0) {
+        return false;
+    }
+    char marker;
+    const auto here = reinterpret_cast<std::uintptr_t>(&marker);
+    const auto hex = [](const char*& cursor, const char* end,
+                         std::uintptr_t& value) {
+        value = 0U;
+        const char* const start = cursor;
+        while (cursor < end) {
+            const char c = *cursor;
+            unsigned digit = 0U;
+            if (c >= '0' && c <= '9') {
+                digit = static_cast<unsigned>(c - '0');
+            } else if (c >= 'a' && c <= 'f') {
+                digit = static_cast<unsigned>(c - 'a' + 10);
+            } else {
+                break;
+            }
+            value = (value << 4U) | digit;
+            ++cursor;
+        }
+        return cursor != start;
+    };
+    char buffer[8192];
+    std::size_t held = 0U;
+    std::uintptr_t last_to = 0U;
+    bool found = false;
+    std::uintptr_t to = 0U;
+    bool at_end = false;
+    while (!found && !at_end) {
+        const auto count = read(file, buffer + held, sizeof buffer - held);
+        if (count < 0) {
+            break;
+        }
+        at_end = count == 0;
+        held += static_cast<std::size_t>(count);
+        const char* line = buffer;
+        const char* const end = buffer + held;
+        while (!found) {
+            const auto* newline = static_cast<const char*>(
+                std::memchr(line, '\n', static_cast<std::size_t>(end - line)));
+            if (newline == nullptr && !at_end) {
+                break;
+            }
+            const char* const line_end = newline != nullptr ? newline : end;
+            if (line == line_end) {
+                break;
+            }
+            const char* cursor = line;
+            std::uintptr_t from = 0U;
+            std::uintptr_t line_to = 0U;
+            if (!hex(cursor, line_end, from) || cursor == line_end
+                || *cursor++ != '-' || !hex(cursor, line_end, line_to)) {
+                close(file);
+                return false;
+            }
+            if (from <= here && here < line_to) {
+                to = line_to;
+                found = true;
+                break;
+            }
+            last_to = line_to;
+            if (newline == nullptr) {
+                break;
+            }
+            line = newline + 1;
+        }
+        const auto consumed = static_cast<std::size_t>(line - buffer);
+        if (consumed == 0U && held == sizeof buffer) {
+            break;
+        }
+        std::memmove(buffer, line, held - consumed);
+        held -= consumed;
+    }
+    close(file);
+    if (!found) {
+        return false;
+    }
+    const auto page = static_cast<std::uintptr_t>(sysconf(_SC_PAGESIZE));
+    const auto room = to - last_to;
+    const auto limited = limit.rlim_cur == RLIM_INFINITY
+        ? room
+        : static_cast<std::uintptr_t>(limit.rlim_cur) & ~(page - 1U);
+    low = limited >= room ? last_to : to - limited;
+    return true;
+}
+
+} // namespace
+#endif
+
 void discover_bounds() noexcept
 {
     current_bounds.known = true;
@@ -110,6 +228,11 @@ void discover_bounds() noexcept
         pthread_get_stackaddr_np(self));
     current_bounds.low = high - pthread_get_stacksize_np(self);
 #else
+#if defined(__linux__)
+    if (main_thread_low_bound(current_bounds.low)) {
+        return;
+    }
+#endif
     pthread_attr_t attributes;
     if (pthread_getattr_np(pthread_self(), &attributes) != 0) {
         return;

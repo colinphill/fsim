@@ -4461,3 +4461,15 @@ It compares TIME'LOW with -1 fs because comparing it with 0 fs is F-K-V74 (the c
   element, FSIM-ELAB-VHVIEW-007. A static index `p(0).g` drives only that
   element and stays legal. nvc rejects the design at initialization ("element F of
   signal P has multiple sources"; nvc regress driver22).
+
+## Virtual interfaces in sensitivity lists, untyped patterns as equality operands (gate BE, owner 12-04)
+
+- IEEE 1800-2023 25.9 says the components reached through a virtual interface "cannot be used in continuous assignments or sensitivity lists". The owner ruled that this covers every always procedure's sensitivity list:
+  - The event control of an always, always_ff or always_latch (`always @(vif.cb)`, `always_ff @(posedge vif.clk)`, `@(vifs[0].d)`, `@(h.vif.d)`) is FSIM-ELAB-SVIFACE-014.
+  - A read in an always_comb or always_latch, or in a function either calls, is FSIM-ELAB-SVIFACE-015. Those reads form the implicit sensitivity list (9.2.2.2.1); a task's reads do not.
+  - `always begin @(vif.cb); ... end` waits in a procedural statement and stays legal, as do waits in initial procedures, tasks and class methods. A null handle there is a fatal run-time error.
+- Changed result: before R5, fsim ran `always @(vif.cb)` with a handle assigned later by waiting. R5 made it a fatal run-time error at time 0. It is now rejected at elaboration.
+- Vivado xsim 2025.2.1 runs the edge, value, always_ff and always_comb forms. It rejects the clocking-event form in both positions, including inside the body (XSIM 43-3254, a support limit). Recorded as X-BE-R5-VIALWAYS.
+- An untyped assignment pattern takes its type only from an assignment-like context (10.9). As an operand of `==`, `!=`, `===`, `!==`, `==?` or `!=?` it is FSIM-SV-SEM-486, reported by the parser.
+  - Before, elaboration typed it from the other operand in some forms and rejected it in others (SVTYPE-005, HIR-001).
+  - xsim runs all three comparisons in the fixture. Recorded as X-BE-R5-APEQ.

@@ -96,10 +96,10 @@ module sv_mailbox_unpacked_messages;
     fixed_static = '{1, 2, 3};
     fixed_box.put(fixed_static);
     fixed_receive(fixed_got);
-    `CHECK("fixed array into an output formal", fixed_got == '{1, 2, 3})
+    `CHECK("fixed array into an output formal", fixed_got == fixed_t'{1, 2, 3})
     fixed_send(fixed_static);
     fixed_box.get(fixed_got);
-    `CHECK("fixed array from an input formal", fixed_got == '{1, 2, 3})
+    `CHECK("fixed array from an input formal", fixed_got == fixed_t'{1, 2, 3})
 
     plain_static.a = 7;
     plain_static.b = 8;

@@ -31,6 +31,7 @@
 #include <set>
 #include <tuple>
 #include <limits>
+#include <map>
 #include <numeric>
 #include <optional>
 #include <ranges>
@@ -2115,8 +2116,24 @@ private:
                         definition->enumeration_literals.size() - 1U);
                 }
                 break;
-            case TypeForm::array:
+            case TypeForm::array: {
                 result.kind = ProfileKind::array;
+                // The array part of a profile is a function of the
+                // definition, the scope its bounds are read in and the
+                // static mode: a nested array type (`array (TWO) of A8`)
+                // is profiled once, not again for every indexed name that
+                // selects through it.
+                const ArrayProfileKey key {
+                    definition->id.value(), nested_scope.value(), globally_,
+                    mark_scope_ ? mark_scope_->value()
+                                : std::numeric_limits<std::uint32_t>::max() };
+                if (const auto found = array_profiles_.find(key);
+                    found != array_profiles_.end()) {
+                    result.dimensions = found->second.dimensions;
+                    result.indefinite_element
+                        = found->second.indefinite_element;
+                    break;
+                }
                 result.dimensions.clear();
                 for (std::size_t dimension_index { };
                     dimension_index < definition->array_dimensions.size();
@@ -2182,7 +2199,11 @@ private:
                 } else {
                     result.indefinite_element = true;
                 }
+                array_profiles_.emplace(key,
+                    ArrayProfile { result.dimensions,
+                        result.indefinite_element });
                 break;
+            }
             case TypeForm::record:
                 result.kind = ProfileKind::record;
                 break;
@@ -14908,6 +14929,15 @@ private:
     };
     mutable std::unordered_map<std::size_t, std::vector<SpecializedSubtype>>
         specialized_subtypes_;
+    // The array part of profile() by definition, bound scope, globally_ and
+    // mark_scope_ (profile).
+    using ArrayProfileKey = std::tuple<std::uint32_t, std::uint32_t, bool,
+        std::uint32_t>;
+    struct ArrayProfile {
+        std::vector<ArrayDimensionProfile> dimensions;
+        bool indefinite_element { };
+    };
+    mutable std::map<ArrayProfileKey, ArrayProfile> array_profiles_;
     // The elements of record types by lexical identity (IEEE 1076-2019
     // 15.4.3), one table per record type.
     semantic::vhdl::RecordElementIndex record_elements_;

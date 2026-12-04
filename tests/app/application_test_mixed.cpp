@@ -933,14 +933,17 @@ verify_generated_behavior(
     {"0111", "0110", "00000000000000000000000000000110", "0110",
      "00000000000000000000000000000101", "00000000000000000000000000000110"},
     3);
+// A case generate alternative is the generate statement's block, named by
+// the generate label, not by the alternative label (IEEE 1076-2019 14.5.3,
+// 16.2.5; gate BE R5).
 verify_generated_behavior(
     generated_range_behavior_vhdl_config,
-    {"selected.selected_value"},
+    {"selection.selected_value"},
     {"1001", "1001"},
     2);
 const auto generated_enum_baseline = verify_generated_behavior(
     generated_enum_behavior_vhdl_config,
-    {"selected.selected_value"},
+    {"selection.selected_value"},
     {"1001", "1001"},
     2);
 verify_generated_behavior(
