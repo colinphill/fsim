@@ -115,8 +115,11 @@ public:
 
     [[nodiscard]] const std::filesystem::path& root() const;
     [[nodiscard]] std::filesystem::path managed_directory() const;
+    // Each library's catalog is loaded to validate it, unless the caller
+    // reads every catalog itself (`CatalogCheck::caller_reads`).
+    enum class CatalogCheck : std::uint8_t { load, caller_reads };
     [[nodiscard]] std::optional<std::vector<LibraryLocation>> library_locations(
-        std::string& error) const;
+        std::string& error, CatalogCheck check = CatalogCheck::load) const;
     // `path` names a library directory, or an exported .fsimlib file whose
     // units elaborate reads in place; such a library takes no compiles.
     [[nodiscard]] bool map_library(std::string_view name,

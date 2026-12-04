@@ -648,7 +648,8 @@ static std::optional<CompilationWorkspace> check_project_pass(
       const auto& design = input->result.design;
       for (const auto& unit : design.units) {
         if (unit.kind == frontend::UnitKind::SystemVerilogPackage
-            && std::ranges::binary_search(uvm_library->packages, unit.name)) {
+            && std::ranges::binary_search(
+                uvm_library_packages(*uvm_library), unit.name)) {
           diagnostics.error("FSIM-UVM-LIBRARY-001",
               "package '" + unit.name + "' is declared by fsim's precompiled "
                   "UVM " + std::string { project::to_string(uvm_library->release) }
@@ -664,8 +665,9 @@ static std::optional<CompilationWorkspace> check_project_pass(
     if (diagnostics.has_error()) {
       return std::nullopt;
     }
-    const bool names_library = std::ranges::any_of(uvm_library->packages,
-        [&](const std::string& package) { return named.contains(package); });
+    const bool names_library = !named.empty()
+        && std::ranges::any_of(uvm_library_packages(*uvm_library),
+            [&](const std::string& package) { return named.contains(package); });
     if (names_library && !uvm_library->loaded) {
       if (uvm_library->root.empty()) {
         for (const auto& diagnostic : uvm_library->unavailable) {

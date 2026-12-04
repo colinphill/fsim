@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cctype>
 #include <charconv>
+#include <initializer_list>
 #include <optional>
 #include <set>
 #include <type_traits>
@@ -1201,7 +1202,27 @@ bool CompiledDesign::lookup_section_has_content(const std::string_view name)
 
 void CompiledDesign::reset_lookup_indexes() noexcept
 {
-    lookup_indexes_ = LookupIndexes { };
+    // Only built sections hold anything: an unbuilt section is empty
+    // (lookup_section builds into it in place and marks it built last), so
+    // the reset clears the built ones instead of value-initializing every
+    // section's state and tables on each refresh and move (gate BE V8).
+    for (std::size_t index { }; index < lookup_section_count; ++index) {
+        auto& state = lookup_indexes_.sections[index];
+        if (!state.built.load(std::memory_order_relaxed)) {
+            continue;
+        }
+        visit_lookup_section(static_cast<LookupSection>(index),
+            [&]<typename Section>(std::type_identity<Section>) {
+                static_cast<Section&>(lookup_indexes_) = Section { };
+            });
+        state = LookupSectionState { };
+    }
+    for (auto* positions : { &lookup_indexes_.units,
+             &lookup_indexes_.declarations, &lookup_indexes_.types,
+             &lookup_indexes_.expressions, &lookup_indexes_.statements,
+             &lookup_indexes_.processes, &lookup_indexes_.instances }) {
+        *positions = RecordPositions { };
+    }
     for (auto& holder : lookup_section_holders_) {
         holder.store(nullptr, std::memory_order_relaxed);
     }

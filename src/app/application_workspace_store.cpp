@@ -274,7 +274,7 @@ std::filesystem::path Store::managed_directory() const
 }
 
 std::optional<std::vector<LibraryLocation>> Store::library_locations(
-    std::string& error) const
+    std::string& error, const CatalogCheck check) const
 {
     error.clear();
     const auto mappings = detail::read_mappings(*this, error);
@@ -324,8 +324,9 @@ std::optional<std::vector<LibraryLocation>> Store::library_locations(
     for (const auto& name : names) {
         auto location = detail::locate_library(*this, name, false, error);
         if (!location
-            || !detail::load_catalog(*location, false,
-                detail::CatalogAccess::read_only, error))
+            || (check == CatalogCheck::load
+                && !detail::load_catalog(*location, false,
+                    detail::CatalogAccess::read_only, error)))
             return std::nullopt;
         result.push_back(std::move(*location));
     }

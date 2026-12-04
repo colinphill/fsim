@@ -1157,7 +1157,9 @@ void test_simir_text_files()
     // and a relative one through `..` reach a file outside the workspace.
     TestDirectory outside { "simir-files-outside" };
     {
-        std::ofstream outside_file(outside.path / "outside.txt");
+        // Binary, as the runtime reads it: no CRLF on Windows.
+        std::ofstream outside_file(
+            outside.path / "outside.txt", std::ios::binary);
         outside_file << "outside line\n";
     }
     const auto read_first_line = [&](const std::string& name) {

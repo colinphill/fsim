@@ -6950,6 +6950,36 @@ The changed results are recorded in docs/lrm-compliance-notes.md (the gate BE ro
 **Gate findings fixed.**
 - core_mixed now expects the ALTLABEL scope name.
 - V8 VHDL tc1032: array profiles are cached per type, bound scope and mode, replacing 566M instructions of repeated profiling on tc1032; V8 VHDL on the gate2 Release tree is 0.877.
-- The main thread's stack bound is computed from /proc/self/maps without sscanf.
 
-**V8 SV: load-time relocations.** 84% of a short SV compile's instructions were the dynamic loader resolving symbol relocations, in bbg3 as well. 78% of the eager ones belong to the SystemC and SCV runtimes: libscv 11482, libsystemc 4548. Linking those two with `-Bsymbolic-functions` binds each library's references to its own functions at link time. Data stays interposable, so an inline function's static locals remain unique. That leaves 3538 and 2120 eager relocations. On the profiled ch11 compile, instructions drop from 55.44M to 50.68M; bbg3 is 52.71M.
+**V8 SV: no platform-only optimizations (owner 12-04).** The owner ruled that Linux-only speedups are not used, so two earlier changes are withdrawn:
+- `-Bsymbolic-functions` on the SystemC and SCV runtimes.
+- A /proc/self/maps reader for the main thread's stack bound.
+
+Work was removed instead, each item measured by callgrind on a passing ch11 compile against bbg3:
+- The UVM library's package names are read only when the check needs them: a source declares a SystemVerilog package or names a scope prefix (−0.99M). A catalog that cannot be read still gives FSIM-UVM-LIBRARY-002 then.
+- `workspace_catalogs` no longer loads each library's catalog in `library_locations` only to validate it before reading it again (−0.70M).
+- A new library's catalog is created by its first commit, not at `begin_library` and then reopened by the commit. A compile that fails leaves no catalog.
+- `CompiledDesign::reset_lookup_indexes` clears only built sections. Before, it value-initialized all 34 section states and tables on every refresh and move. An unbuilt section is empty, because it is built in place and marked built last.
+
+Release ab.py against bbg3: SV 1.0085, VHDL 0.861, no return-code differences.
+
+The remaining SV excess is process startup, not compile work:
+- `fsim --version` costs 48.81M instructions against bbg3's 48.31M.
+- A ch11 compile's work after startup is 7.39M against 7.42M, including the stack-safety bound query.
+- Startup is dynamic-loader symbol binding, mostly in runtimes a compile never uses: libLLVM 25,962 symbol relocations, libscv 13,063, libsystemc 5,635, libz3 2,052.
+
+Owner 12-04: V8 is accepted at SV 1.0085 for gate BE. Loading those runtimes on demand moves to BF (V8-BF-LAZYLOAD).
+
+Two portable attempts at the stack-bound query were measured and reverted:
+- A depth gate in `prepare_statement` only moved the first query to class resolution.
+- Deferring discovery for the first 64 KiB after a thread's first check did not fire: both threads are about 240-280 KiB deep at their first checks. A larger allowance would assume more stack than macOS secondary threads (512 KiB) guarantee.
+
+Measurement note: callgrind counts each iteration of a `rep stos` memset, while `perf instructions:u` counts it about once. Memset-heavy savings therefore look larger in callgrind than in ab.py.
+
+**Windows CI on R5 (run 47281318691).** Both Windows lanes failed 11 tests and both Linux lanes only core_mixed (fixed in this follow-up). The Windows-only failures were test bugs:
+- workspace-store, workspace-systemc and workspace-application compared library paths with the runner's 8.3 temporary directory (`RUNNER~1`), while the store resolves its root (NGF 161). The test helpers now canonicalize their directory.
+- fsim.runtime wrote its fixture in text mode (CRLF), while the runtime reads in binary. The fixture is now written in binary.
+- sv_files put a native `C:\...` path inside an SV string literal, where backslashes start escapes. It now uses forward slashes.
+- fsim.runtime.text_files and four closure matrices failed only because they depend on those tests.
+
+A regression found by the b78 verify run is also fixed: deferring catalog creation had stopped `library map` onto an empty directory from creating that library's catalog. Only `begin_library` now defers creation.

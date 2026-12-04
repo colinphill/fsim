@@ -33,6 +33,9 @@ namespace {
         TemporaryWorkspace()
         {
             std::filesystem::create_directories(path);
+            // Resolved as the store resolves its root (Store::Store), so a
+            // short (8.3) or linked temporary directory compares equal.
+            path = std::filesystem::canonical(path);
             std::filesystem::current_path(path);
         }
 

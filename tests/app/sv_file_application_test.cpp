@@ -267,7 +267,10 @@ void verify_os_path(
                                  .time_since_epoch()
                                  .count()));
     std::filesystem::create_directories(outside / "nested");
-    const auto written = (outside / "nested" / ".." / "os_path.txt").string();
+    // Forward slashes: a backslash in the SystemVerilog string literal
+    // would start an escape sequence (IEEE 1800-2023 5.9.1).
+    const auto written
+        = (outside / "nested" / ".." / "os_path.txt").generic_string();
     write_text(
         source,
         "module file_top;\n"

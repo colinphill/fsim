@@ -528,7 +528,10 @@ std::optional<WorkspaceCatalogs> workspace_catalogs(const workspace::Store& stor
     const workspace::LibraryCatalog* target, diagnostic::Engine& diagnostics)
 {
     std::string error;
-    auto locations = store.library_locations(error);
+    // Each catalog is read (and so validated) below, except the target's,
+    // which its transaction already holds (gate BE V8).
+    auto locations = store.library_locations(
+        error, workspace::Store::CatalogCheck::caller_reads);
     if (!locations) {
         workspace_error(diagnostics, std::move(error));
         return std::nullopt;

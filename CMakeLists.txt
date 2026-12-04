@@ -144,16 +144,6 @@ endif()
 
 fsim_scv_add_official_runtime(
   "${FSIM_SCV_2_0_1_ARCHIVE}" "${FSIM_SCV_WORK_ROOT}")
-# Every fsim invocation loads the SystemC and SCV runtimes, and resolving
-# their symbol relocations at load was most of a short compile's work (gate BE
-# V8: 16k of 23k eager relocations). Binding each library's references to its
-# own functions at link time leaves those for the loader to skip; data, which
-# carries identity (an inline function's static locals), stays interposable.
-if(NOT WIN32 AND NOT APPLE)
-  target_link_options("${FSIM_SYSTEMC_UPSTREAM_RUNTIME_TARGET}"
-    PRIVATE "LINKER:-Bsymbolic-functions")
-  target_link_options(scv PRIVATE "LINKER:-Bsymbolic-functions")
-endif()
 
 add_library(
   fsim_systemc_accellera_runtime

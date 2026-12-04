@@ -1070,8 +1070,10 @@ struct UvmLibraryRequest {
     // reason (FSIM-UVM-LIBRARY-002) in `unavailable`.
     std::filesystem::path root;
     std::vector<diagnostic::Diagnostic> unavailable;
-    // The SystemVerilog packages the library declares (its catalog).
-    std::vector<std::string> packages;
+    // The SystemVerilog packages the library declares (its catalog), read
+    // on first use by uvm_library_packages: only a compile whose sources
+    // declare a package or name a scope prefix needs them (gate BE V8).
+    std::optional<std::vector<std::string>> packages;
     // The library's key sources digest: the object provenance of the kit.
     std::string identity;
     // The compile's environment holds the library.
@@ -1080,6 +1082,12 @@ struct UvmLibraryRequest {
     // environment does not hold the library.
     bool needed { false };
 };
+
+// The packages `request`'s library declares, read from its catalog on the
+// first call. A catalog that cannot be read makes the library unavailable
+// (FSIM-UVM-LIBRARY-002 in `unavailable`, `root` cleared) and leaves uvm_pkg.
+[[nodiscard]] const std::vector<std::string>& uvm_library_packages(
+    UvmLibraryRequest& request);
 
 // The request of `config`'s SystemVerilog source sets: nullopt when none
 // selects a UVM release.

@@ -47,6 +47,9 @@ public:
         path = fs::temp_directory_path() / ("fsim-workspace-application-"
             + std::to_string(stamp) + "-" + std::to_string(sequence++));
         fs::create_directories(path);
+        // Resolved as the store resolves its root (Store::Store), so a
+        // short (8.3) or linked temporary directory compares equal.
+        path = fs::canonical(path);
         fs::current_path(path);
     }
 

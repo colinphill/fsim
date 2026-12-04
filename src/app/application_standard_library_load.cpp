@@ -216,27 +216,39 @@ UvmLibraryRequest uvm_library_request(const project::SystemVerilogUvmRelease rel
     request.release = release;
     diagnostic::Engine unavailable;
     const auto root = checked_uvm_library_root(request.release, unavailable);
-    std::string error;
-    // Only the package names: the catalog itself joins a compile when a
-    // source names one of them or an object depends on the library.
-    auto packages = root
-        ? workspace::Store(*root, workspace::StandardLibraryStore { })
-              .read_library_unit_names(uvm_library_name, "systemverilog", "package", error)
-        : std::nullopt;
-    if (root && !packages) {
-        unavailable.error("FSIM-UVM-LIBRARY-002",
-            "the precompiled UVM library '" + support::path_to_utf8(*root)
-                + "' cannot be read: " + error);
-    }
-    if (!packages) {
+    if (!root) {
         request.unavailable = unavailable.diagnostics();
-        request.packages.emplace_back(uvm_standard_package);
+        request.packages.emplace(1U, std::string { uvm_standard_package });
         return request;
     }
+    // The package names are read when a check needs them
+    // (uvm_library_packages); the catalog itself joins a compile when a
+    // source names one of them or an object depends on the library.
     request.root = *root;
-    request.packages = std::move(*packages);
     request.identity = expected_uvm_library_artifact_key(request.release).sources_digest;
     return request;
+}
+
+const std::vector<std::string>& uvm_library_packages(UvmLibraryRequest& request)
+{
+    if (request.packages) {
+        return *request.packages;
+    }
+    std::string error;
+    auto packages = workspace::Store(request.root, workspace::StandardLibraryStore { })
+        .read_library_unit_names(uvm_library_name, "systemverilog", "package", error);
+    if (!packages) {
+        diagnostic::Engine unavailable;
+        unavailable.error("FSIM-UVM-LIBRARY-002",
+            "the precompiled UVM library '" + support::path_to_utf8(request.root)
+                + "' cannot be read: " + error);
+        request.unavailable = unavailable.diagnostics();
+        request.root.clear();
+        request.identity.clear();
+        packages.emplace(1U, std::string { uvm_standard_package });
+    }
+    request.packages = std::move(packages);
+    return *request.packages;
 }
 
 std::vector<std::filesystem::path> uvm_library_object_paths(

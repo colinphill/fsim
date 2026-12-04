@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <system_error>
 
 namespace fsim::app::workspace {
@@ -378,8 +379,20 @@ std::unique_ptr<LibraryTransaction> Store::begin_library(
     impl->lock = detail::lock_directory(location->directory / ".writer-lock", error);
     if (!impl->lock)
         return nullptr;
-    auto catalog = detail::load_catalog(*location, !location->mapped,
-        detail::CatalogAccess::writer_lock_held, error);
+    // A local library with no catalog yet starts empty: its first commit
+    // creates the catalog (save_catalog), so the schema is written once and
+    // a compile that fails leaves none (gate BE V8). A mapped library's
+    // catalog was created when it was mapped.
+    std::error_code code;
+    std::optional<LibraryCatalog> catalog;
+    if (!location->mapped
+        && !support::native_fs::exists(location->directory / "library.sqlite3", code)
+        && !code) {
+        catalog.emplace(LibraryCatalog { *location, { } });
+    } else {
+        catalog = detail::load_catalog(*location, false,
+            detail::CatalogAccess::writer_lock_held, error);
+    }
     if (!catalog)
         return nullptr;
     impl->catalog = std::move(*catalog);
